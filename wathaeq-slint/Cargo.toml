@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "wathaeq-slint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+wathaeq-core.workspace = true
+wathaeq-render.workspace = true
+slint.workspace = true
+arboard.workspace = true
+tracing.workspace = true
+
+[features]
+# Exposes worker/testing hooks for workspace tests. Not for external hosts.
+test-probe = []
+
+[dev-dependencies]
+pdf-writer.workspace = true

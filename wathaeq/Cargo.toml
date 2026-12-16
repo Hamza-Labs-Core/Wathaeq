@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "wathaeq"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+wathaeq-core.workspace = true
+wathaeq-render.workspace = true
+wathaeq-slint.workspace = true
+tracing.workspace = true
+# `accessibility` exposes viewer controls to OS screen readers (AccessKit).
+slint = { workspace = true, features = ["backend-winit", "renderer-software", "accessibility"] }
+
+[dev-dependencies]
+pdf-writer.workspace = true
+wathaeq-slint = { workspace = true, features = ["test-probe"] }
