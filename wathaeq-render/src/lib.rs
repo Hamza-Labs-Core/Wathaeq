@@ -234,7 +234,7 @@ pub fn render_checked(
 /// maps pure white paper `(255, 255, 255)` to warm dark charcoal `(28, 30, 29)`
 /// and pure black ink `(0, 0, 0)` to soft off-white `(232, 231, 227)` while preserving chroma/hue.
 fn apply_smart_invert(rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let r = px[0] as f32 / 255.0;
         let g = px[1] as f32 / 255.0;
         let b = px[2] as f32 / 255.0;

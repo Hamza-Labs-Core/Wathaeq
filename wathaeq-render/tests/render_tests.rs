@@ -55,7 +55,9 @@ fn render_checked_draws_non_blank_page_and_encodes_png() {
     // Must contain non-white pixels (the blue banner and black text).
     let non_white = rendered
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[0] < 240 || px[1] < 240 || px[2] < 240)
         .count();
     assert!(non_white > 10_000, "expected drawn banner and text, got {non_white} pixels");

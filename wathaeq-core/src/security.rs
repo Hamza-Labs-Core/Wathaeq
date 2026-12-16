@@ -183,8 +183,10 @@ pub fn decode_pdf_string(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let rest = &bytes[2..];
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[a, b]| u16::from_be_bytes([a, b]))
             .collect();
         return String::from_utf16_lossy(&units);
     }

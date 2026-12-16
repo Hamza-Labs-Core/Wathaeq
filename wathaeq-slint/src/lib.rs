@@ -191,7 +191,7 @@ impl LruCache {
         let bytes = (pixels.width() as usize)
             .saturating_mul(pixels.height() as usize)
             .saturating_mul(4);
-        while self.entries.len() >= 1 && self.used + bytes > self.budget {
+        while !self.entries.is_empty() && self.used + bytes > self.budget {
             if let Some(oldest) = self.entries.pop_front() {
                 self.used = self.used.saturating_sub(oldest.bytes);
             }

@@ -13,4 +13,3 @@ tracing.workspace = true
 
 [dev-dependencies]
 pdf-writer.workspace = true
-image.workspace = true
