@@ -339,11 +339,31 @@ export component WathaeqViewer inherits Rectangle {
                                 tip: root.rtl ? "تصغير" : "Zoom out";
                                 clicked => { root.zoom = max(0.25, root.scale / 1.2); }
                             }
-                            ToolBtn {
-                                label: Math.round(root.scale * 100) + "%";
-                                dark: root.dark;
-                                tip: root.rtl ? "ملاءمة العرض" : "Fit width";
-                                clicked => { root.zoom = 0; }
+                            // Fixed-width zoom indicator so scale text never feeds back into layout width
+                            Rectangle {
+                                width: 48px;
+                                height: 30px;
+                                border-radius: 5px;
+                                background: zoom-reset-touch.has-hover ? (root.dark ? #2d302e : #f0f0ed) : transparent;
+                                Text {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    text: Math.round(root.scale * 100) + "%";
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    color: root.ink-primary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                zoom-reset-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.zoom = 0; }
+                                }
+                                accessible-role: button;
+                                accessible-label: root.rtl ? "ملاءمة العرض" : "Fit width";
+                                accessible-action-default => { root.zoom = 0; }
                             }
                             ToolBtn {
                                 label: "+";

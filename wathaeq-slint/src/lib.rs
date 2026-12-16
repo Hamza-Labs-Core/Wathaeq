@@ -4,7 +4,7 @@
 //! No desktop `winit` dependency is forced here, so both **Bareed Desktop** and
 //! **Bareed Mobile** can embed `WathaeqViewer` cleanly.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::cell::RefCell;
