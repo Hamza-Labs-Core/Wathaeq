@@ -291,3 +291,105 @@ fn outline_tree_handles_cycles_safely() {
     assert_eq!(doc.outline()[0].page, Some(0));
     assert_eq!(doc.outline()[1].title, "Chapter 2");
 }
+
+#[test]
+fn embedded_files_and_partial_signature_byte_range_are_reported() {
+    let mut pdf = Pdf::new();
+    let catalog_id = Ref::new(1);
+    let pages_id = Ref::new(2);
+    let page_id = Ref::new(3);
+    let content_id = Ref::new(4);
+    let names_id = Ref::new(5);
+    let ef_tree_id = Ref::new(6);
+    let fs_safe_id = Ref::new(7);
+    let fs_exe_id = Ref::new(8);
+    let acro_id = Ref::new(9);
+    let sig_field_id = Ref::new(10);
+    let sig_val_id = Ref::new(11);
+
+    {
+        let mut cat = pdf.catalog(catalog_id);
+        cat.pages(pages_id);
+        cat.pair(Name(b"Names"), names_id);
+        cat.pair(Name(b"AcroForm"), acro_id);
+    }
+    pdf.pages(pages_id).kids([page_id]).count(1);
+    {
+        let mut p = pdf.page(page_id);
+        p.media_box(WriterRect::new(0.0, 0.0, 612.0, 792.0));
+        p.parent(pages_id);
+        p.contents(content_id);
+    }
+    pdf.stream(content_id, b"");
+
+    {
+        let mut names = pdf.indirect(names_id).dict();
+        names.pair(Name(b"EmbeddedFiles"), ef_tree_id);
+    }
+    {
+        let mut ef = pdf.indirect(ef_tree_id).dict();
+        ef.insert(Name(b"Names"))
+            .array()
+            .item(Str(b"report.csv"))
+            .item(fs_safe_id)
+            .item(Str(b"payload.exe"))
+            .item(fs_exe_id);
+    }
+    {
+        let mut fs = pdf.indirect(fs_safe_id).dict();
+        fs.pair(Name(b"Type"), Name(b"Filespec"));
+        fs.pair(Name(b"UF"), Str(b"report.csv"));
+        fs.pair(Name(b"Desc"), Str(b"Quarterly ledger"));
+    }
+    {
+        let mut fs = pdf.indirect(fs_exe_id).dict();
+        fs.pair(Name(b"Type"), Name(b"Filespec"));
+        fs.pair(Name(b"UF"), Str(b"invoice_viewer.exe"));
+    }
+    {
+        let mut acro = pdf.indirect(acro_id).dict();
+        acro.insert(Name(b"Fields")).array().item(sig_field_id);
+    }
+    {
+        let mut field = pdf.indirect(sig_field_id).dict();
+        field.pair(Name(b"FT"), Name(b"Sig"));
+        field.pair(Name(b"T"), Str(b"Signature1"));
+        field.pair(Name(b"V"), sig_val_id);
+    }
+    {
+        let mut sig = pdf.indirect(sig_val_id).dict();
+        sig.pair(Name(b"Type"), Name(b"Sig"));
+        sig.pair(Name(b"Name"), Str(b"Alice Finance"));
+        sig.pair(Name(b"SubFilter"), Name(b"adbe.pkcs7.detached"));
+        sig.pair(Name(b"Contents"), Str(b"deadbeef"));
+        // Partial ByteRange (does not cover entire file -> potential incremental shadow update)
+        sig.insert(Name(b"ByteRange")).array().items([0i32, 100, 120, 50]);
+    }
+
+    let doc = Document::open(pdf.finish(), Limits::attachment()).expect("opens cleanly");
+    assert_eq!(doc.embedded_files().len(), 2);
+    assert_eq!(doc.embedded_files()[0].name, "report.csv");
+    assert!(!doc.embedded_files()[0].potentially_executable);
+    assert_eq!(doc.embedded_files()[1].name, "invoice_viewer.exe");
+    assert!(doc.embedded_files()[1].potentially_executable);
+
+    let sigs = &doc.security_report().signatures;
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0].field_name, "Signature1");
+    assert_eq!(sigs[0].signer_name.as_deref(), Some("Alice Finance"));
+    assert!(!sigs[0].covers_whole_document);
+}
+
+#[test]
+fn malformed_and_corrupt_inputs_fail_cleanly_without_panicking() {
+    for bad in [
+        Vec::new(),
+        b"not a pdf at all".to_vec(),
+        b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\n".to_vec(),
+        b"%PDF-2.0\n%%EOF".to_vec(),
+        vec![0u8; 512],
+    ] {
+        let err = Document::open(bad, Limits::attachment()).expect_err("corrupt input must error");
+        assert!(matches!(err, Error::InvalidPdf(_)), "unexpected error: {err:?}");
+    }
+}
