@@ -1,0 +1,72 @@
+# Wathaeq · وثائق
+
+[![Made with Slint](https://slint.dev/logo/MadeWithSlint-logo-light.svg)](https://slint.dev/)
+
+**Wathaeq** (*وثائق*, Arabic for "documents") is the PDF viewer and full Acrobat-parity PDF editor in the **Maktab** Arabic-native office suite alongside **Nosos** (documents & shared `nosos-text` engine), **Jadawel** (spreadsheets), **Shara2e7** (presentations), and **Rosoom** (drawings).
+
+**Thesis:** *Acrobat parity, better security, better performance, free.*
+
+Like the rest of Maktab, Wathaeq starts with a **security-hardened, read-only desktop attachment viewer** embeddable in **Bareed** (and then **Bareed Mobile**), built in **100% pure Rust** (`#![forbid(unsafe_code)]`, zero C/C++ parser attack surface, zero GPL/AGPL dependencies), and grows cleanly through every Acrobat capability—from page organization, AcroForms, annotations, and cryptographic PAdES signatures to true destructive redaction, in-place Arabic/Latin text editing, offline OCR, and PDF/A archival.
+
+---
+
+## Roadmap
+
+1. **Phase 1 — Read-Only Desktop & Bareed Attachment Viewer (First Milestone):**
+   Pure-Rust PDF viewer embeddable in **Bareed** (and standalone desktop binary) with lazy `xref` loading, async bounded rendering, thumbnails rail, bookmarks/outline, read-only AcroForm & annotation rendering, cryptographic signature verification status, EN/AR bilingual UI, Arabic-aware search & text selection, zoom/rotate/dark mode, untrusted link classification, and strict attachment security budgets.
+2. **Phase 1.5 — Mobile Viewer:**
+   Embed `wathaeq-core` + `wathaeq-render` + `wathaeq-slint` (no forced desktop `winit` backend) in **Bareed Mobile** with touch panning, pinch zoom, and low-memory tiled rendering.
+3. **Phase 2 — Page Organization & Export:**
+   Lossless object-graph operations: merge, split, reorder, rotate, crop, extract, delete, insert blank/image pages, headers/footers/watermarks/Bates numbering, and PNG/JPEG/text/print export.
+4. **Phase 3 — Forms, Annotations & Cryptographic Signing:**
+   Full AcroForm filling & form designer (with safe declarative calculations—no arbitrary JavaScript), complete PDF annotation suite, handwritten + **PAdES cryptographic digital signatures** via lossless incremental updates, and AES-256 encryption & permissions.
+5. **Phase 4 — True Redaction & In-Place Content Editing:**
+   Destructive content-stream redaction (removing underlying glyphs, vectors, and pixels—never black-box overlays), one-click metadata/hidden-object sanitizer, and in-place text & image editing with subsetted-font fallback and full Arabic/RTL shaping via `nosos-text`.
+6. **Phase 5 — Pro Workflows (OCR, PDF/A, Compare, Optimize, Accessibility):**
+   Offline local OCR generating searchable PDFs, PDF/A-1b/2b/3b/4 conversion & validation, visual + textual PDF comparison, stream/image compression & linearization, Tagged PDF / PDF/UA accessibility tooling, and batch workflows.
+
+---
+
+## Planned Workspace Architecture
+
+```text
+Wathaeq/
+├── wathaeq-core/    # Pure-Rust GUI-free PDF security scanner, lazy xref/object reader,
+│                    # document model, text extraction, Arabic-aware search, outline,
+│                    # link classifier, signature verifier, and (Phases 2-5) incremental
+│                    # writer & content-stream editor.
+├── wathaeq-render/  # Pure-Rust bounded CPU rasterizer (Hayro-based, zero C++),
+│                    # cooperative cancellation, Rendered::partial reporting,
+│                    # tiled/HiDPI rendering, and golden PNG verification.
+├── wathaeq-slint/   # Embeddable Slint 1.19.1 WathaeqViewer component & coalescing
+│                    # background Session matching Bareed's light/dark theme & RTL UI.
+├── wathaeq/         # Standalone desktop application (winit software renderer + CLI).
+├── fuzz/            # cargo-fuzz targets for untrusted PDF attachments.
+├── deny.toml        # cargo-deny license policy (MPL-2.0 + permissive only).
+└── docs/            # Complete specifications, security model, and verification plan.
+```
+
+---
+
+## Specifications
+
+Start at [`docs/SPEC.md`](docs/SPEC.md) for the full specification suite:
+
+| Document | Scope |
+| --- | --- |
+| [`docs/spec/01-architecture.md`](docs/spec/01-architecture.md) | Crate boundaries, engine evaluation (Hayro vs PDFium vs Poppler/MuPDF), performance budgets, Bareed desktop/mobile integration |
+| [`docs/spec/02-security-model.md`](docs/spec/02-security-model.md) | Threat model, zero-JS / zero-XFA-script policy, untrusted action/URL blocking, resource budgets, true redaction, fuzzing |
+| [`docs/spec/03-phase1-viewer.md`](docs/spec/03-phase1-viewer.md) | **Phase 1: Read-Only Viewer** (Bareed attachment viewer + standalone app, UI/UX, Arabic RTL, Slint contract) |
+| [`docs/spec/04-phase2-pages-and-export.md`](docs/spec/04-phase2-pages-and-export.md) | **Phase 2:** Page organization, merge/split/rotate/crop, headers/watermarks/Bates, export & print |
+| [`docs/spec/05-phase3-forms-annotations-signing.md`](docs/spec/05-phase3-forms-annotations-signing.md) | **Phase 3:** AcroForm filling & builder, safe declarative formulas, annotations, PAdES cryptographic signing, encryption |
+| [`docs/spec/06-phase4-editing-and-redaction.md`](docs/spec/06-phase4-editing-and-redaction.md) | **Phase 4:** Destructive redaction, document sanitizer, in-place text/image/link editing with `nosos-text` |
+| [`docs/spec/07-phase5-pro-workflows.md`](docs/spec/07-phase5-pro-workflows.md) | **Phase 5:** Offline OCR, PDF/A archival, Compare PDFs, Optimize/Compress, PDF/UA accessibility, batch actions |
+| [`docs/spec/08-verification-and-tdd.md`](docs/spec/08-verification-and-tdd.md) | TDD methodology, golden PNGs, adversarial PDF corpus, fuzzing, logging/tracing, CI gates |
+
+---
+
+## License
+
+Wathaeq code is distributed under [MPL-2.0](LICENSE). All crate dependencies are enforced by [`deny.toml`](deny.toml) to be MPL-2.0 or permissive (MIT, Apache-2.0, BSD, Zlib, ISC, Unicode-3.0, OFL)—zero GPL or AGPL dependencies.
+
+Slint is used under its royalty-free license (`LicenseRef-Slint-Royalty-free-2.0`). The standalone viewer includes the `AboutSlint` widget in its About dialog; applications embedding `wathaeq-slint` must meet [Slint's license terms](https://slint.dev/pricing.html).

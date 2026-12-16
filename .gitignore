@@ -1,0 +1,6 @@
+target/
+fuzz/artifacts/
+fuzz/corpus/
+*.log
+.DS_Store
+Thumbs.db
