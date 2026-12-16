@@ -312,8 +312,10 @@ impl Device<'_> for TextExtractorDevice {
         for (idx, glyph) in glyphs.iter().enumerate() {
             let transform = props.transform * glyph.transform();
             let [a, b, c, d, _, _] = transform.as_coeffs();
-            let font_size = ((c * c + d * d).sqrt() as f32)
-                .max((a * a + b * b).sqrt() as f32)
+            // `hayro-interpret` scales `glyph.transform()` by `1 / UNITS_PER_EM` (1 / 1000).
+            const UNITS_PER_EM: f64 = 1000.0;
+            let font_size = (((c * c + d * d).sqrt() * UNITS_PER_EM) as f32)
+                .max(((a * a + b * b).sqrt() * UNITS_PER_EM) as f32)
                 .clamp(4.0, 240.0);
             let origin = transform * Point::ZERO;
             let next_x = glyphs.get(idx + 1).map(|next| {
@@ -380,8 +382,9 @@ fn run_bounds(
     for g in glyphs {
         let t = props_transform * g.transform();
         let [a, b, c, d, _, _] = t.as_coeffs();
-        font_size = ((c * c + d * d).sqrt() as f32)
-            .max((a * a + b * b).sqrt() as f32)
+        const UNITS_PER_EM: f64 = 1000.0;
+        font_size = (((c * c + d * d).sqrt() * UNITS_PER_EM) as f32)
+            .max(((a * a + b * b).sqrt() * UNITS_PER_EM) as f32)
             .clamp(4.0, 240.0);
         let p = t * Point::ZERO;
         let x = p.x as f32;

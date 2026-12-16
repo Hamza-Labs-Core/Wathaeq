@@ -15,5 +15,4 @@ tracing.workspace = true
 slint = { workspace = true, features = ["backend-winit", "renderer-software", "accessibility"] }
 
 [dev-dependencies]
-pdf-writer.workspace = true
 wathaeq-slint = { workspace = true, features = ["test-probe"] }

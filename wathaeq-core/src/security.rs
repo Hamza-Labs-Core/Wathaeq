@@ -2,7 +2,7 @@
 //! Security inspection, active-content neutralization reporting, and untrusted link classification.
 
 use crate::limits::Limits;
-use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
+use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, String as PdfString};
 use hayro_syntax::Pdf;
 use url::Url;
 
@@ -204,14 +204,10 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
     let mut report = SecurityReport::default();
     let xref = pdf.xref();
 
-    // Check catalog-level active content: /OpenAction, /AA, /Names (/JavaScript, /EmbeddedFiles), /AcroForm (/XFA, /Fields).
+    // Check catalog-level structures: /Names (/JavaScript) and /AcroForm (/XFA, /Fields).
+    // Actions (/OpenAction, /AA, /A, /Next) are inspected below via bounded indirect + inline traversal
+    // so both indirect and inline action dicts are caught once without double-counting.
     if let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) {
-        if let Some(open_action) = catalog.get::<Dict<'_>>(b"OpenAction") {
-            inspect_action_dict(&open_action, &mut report);
-        }
-        if let Some(aa) = catalog.get::<Dict<'_>>(b"AA") {
-            inspect_additional_actions(&aa, &mut report);
-        }
         if let Some(names) = catalog.get::<Dict<'_>>(b"Names") {
             if names.contains_key(b"JavaScript") {
                 report.javascript_count = report.javascript_count.saturating_add(1);
@@ -229,7 +225,8 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
         }
     }
 
-    // Bounded scan of indirect objects for hidden scripts, launch actions, external streams, and signatures.
+    // Bounded scan of indirect objects (and nested inline dicts/arrays) for hidden scripts,
+    // launch/submit actions, external streams, active media, and signatures.
     let mut scanned = 0usize;
     for obj in pdf.objects() {
         scanned += 1;
@@ -238,7 +235,12 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
             break;
         }
         match obj {
-            Object::Dict(dict) => inspect_dict_security(&dict, raw_bytes.len(), &mut report),
+            Object::Dict(dict) => {
+                inspect_dict_security(&dict, raw_bytes.len(), &mut report, 0, limits.max_depth)
+            }
+            Object::Array(arr) => {
+                inspect_array_security(&arr, raw_bytes.len(), &mut report, 0, limits.max_depth)
+            }
             Object::Stream(stream) => {
                 let dict = stream.dict();
                 // /F on a stream can be either an external file specification (String or Dict)
@@ -247,7 +249,7 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
                 {
                     report.record_blocked(BlockedActionKind::ExternalStream);
                 }
-                inspect_dict_security(dict, raw_bytes.len(), &mut report);
+                inspect_dict_security(dict, raw_bytes.len(), &mut report, 0, limits.max_depth);
             }
             _ => {}
         }
@@ -274,52 +276,53 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
     report
 }
 
-fn inspect_additional_actions(aa: &Dict<'_>, report: &mut SecurityReport) {
-    for (key, _) in aa.entries() {
-        if let Some(action) = aa.get::<Dict<'_>>(key.as_ref()) {
-            inspect_action_dict(&action, report);
+fn inspect_array_security(
+    arr: &Array<'_>,
+    file_len: usize,
+    report: &mut SecurityReport,
+    depth: usize,
+    max_depth: usize,
+) {
+    if depth >= max_depth {
+        report.truncated = true;
+        return;
+    }
+    for item in arr.raw_iter() {
+        if let MaybeRef::NotRef(obj) = item {
+            match obj {
+                Object::Dict(d) => {
+                    inspect_dict_security(&d, file_len, report, depth + 1, max_depth)
+                }
+                Object::Array(a) => {
+                    inspect_array_security(&a, file_len, report, depth + 1, max_depth)
+                }
+                _ => {}
+            }
         }
     }
 }
 
-fn inspect_action_dict(action: &Dict<'_>, report: &mut SecurityReport) {
-    if action.contains_key(b"JS") {
+fn inspect_dict_security(
+    dict: &Dict<'_>,
+    file_len: usize,
+    report: &mut SecurityReport,
+    depth: usize,
+    max_depth: usize,
+) {
+    if depth >= max_depth {
+        report.truncated = true;
+        return;
+    }
+    let has_js_key = dict.contains_key(b"JS");
+    let action_s = dict.get::<Name<'_>>(b"S");
+    let is_js_action = action_s.as_ref().is_some_and(|n| n.as_str() == "JavaScript");
+    if has_js_key || is_js_action {
         report.javascript_count = report.javascript_count.saturating_add(1);
         report.record_blocked(BlockedActionKind::JavaScript);
     }
-    if let Some(s) = action.get::<Name<'_>>(b"S") {
+    if let Some(s) = action_s {
         match s.as_str() {
-            "JavaScript" => {
-                report.javascript_count = report.javascript_count.saturating_add(1);
-                report.record_blocked(BlockedActionKind::JavaScript);
-            }
-            "Launch" => report.record_blocked(BlockedActionKind::Launch),
-            "SubmitForm" => report.record_blocked(BlockedActionKind::SubmitForm),
-            "ImportData" => report.record_blocked(BlockedActionKind::ImportData),
-            "GoToR" => report.record_blocked(BlockedActionKind::GoToRemote),
-            "GoToE" => report.record_blocked(BlockedActionKind::GoToEmbedded),
-            "Sound" | "Movie" | "Rendition" | "RichMediaExecute" => {
-                report.record_blocked(BlockedActionKind::ActiveMedia)
-            }
-            "URI" => {
-                report.external_links = report.external_links.saturating_add(1);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn inspect_dict_security(dict: &Dict<'_>, file_len: usize, report: &mut SecurityReport) {
-    if dict.contains_key(b"JS") {
-        report.javascript_count = report.javascript_count.saturating_add(1);
-        report.record_blocked(BlockedActionKind::JavaScript);
-    }
-    if let Some(s) = dict.get::<Name<'_>>(b"S") {
-        match s.as_str() {
-            "JavaScript" => {
-                report.javascript_count = report.javascript_count.saturating_add(1);
-                report.record_blocked(BlockedActionKind::JavaScript);
-            }
+            "JavaScript" => {}
             "Launch" => report.record_blocked(BlockedActionKind::Launch),
             "SubmitForm" => report.record_blocked(BlockedActionKind::SubmitForm),
             "ImportData" => report.record_blocked(BlockedActionKind::ImportData),
@@ -352,6 +355,21 @@ fn inspect_dict_security(dict: &Dict<'_>, file_len: usize, report: &mut Security
             .any(|s| s.contents_len == summary.contents_len && s.signing_time == summary.signing_time)
         {
             report.signatures.push(summary);
+        }
+    }
+
+    // Recurse into nested inline dictionaries & arrays (indirect refs are visited by `pdf.objects()`).
+    for (_, val) in dict.entries() {
+        if let MaybeRef::NotRef(obj) = val {
+            match obj {
+                Object::Dict(child) => {
+                    inspect_dict_security(&child, file_len, report, depth + 1, max_depth);
+                }
+                Object::Array(arr) => {
+                    inspect_array_security(&arr, file_len, report, depth + 1, max_depth);
+                }
+                _ => {}
+            }
         }
     }
 }
