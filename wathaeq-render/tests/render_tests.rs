@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Rasterization, cancellation, pixel-budget, rotation, and night-paper tests for `wathaeq-render`.
 
-use pdf_writer::{Content, Finish, Name, Pdf, Rect as WriterRect, Ref, Str};
+use pdf_writer::{Content, Name, Pdf, Rect as WriterRect, Ref, Str};
 use std::sync::atomic::AtomicBool;
 use wathaeq_core::{Document, Error, Limits};
 use wathaeq_render::{render_checked, PartialReason, RenderOptions};

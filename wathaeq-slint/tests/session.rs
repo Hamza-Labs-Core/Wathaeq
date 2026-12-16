@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Session tests for `wathaeq-slint` (raster cache, search, selection, link classification, security cues).
 
-use pdf_writer::{Content, Finish, Name, Pdf, Rect as WriterRect, Ref, Str};
+use pdf_writer::{Content, Name, Pdf, Rect as WriterRect, Ref, Str};
 use wathaeq_core::Limits;
 use wathaeq_slint::{ActivatedTarget, Session};
 

@@ -316,6 +316,16 @@ impl Document {
     }
 }
 
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Document")
+            .field("pages", &self.pages.len())
+            .field("pdf_version", &self.metadata.pdf_version)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
 fn format_version(v: PdfVersion) -> String {
     match v {
         PdfVersion::Pdf10 => "1.0",
