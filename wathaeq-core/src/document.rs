@@ -10,9 +10,8 @@ use crate::outline::{
 use crate::search::{find_matches, SearchMatch};
 use crate::security::{decode_pdf_string, scan_security, LinkTarget, SecurityReport};
 use crate::text::{extract_page_text, PageText};
-use hayro_syntax::crypto::DecryptionError;
 use hayro_syntax::object::ObjectIdentifier;
-use hayro_syntax::{LoadPdfError, Pdf, PdfVersion};
+use hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfVersion};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
