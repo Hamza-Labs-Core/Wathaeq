@@ -406,7 +406,7 @@ fn assemble_logical_page_text(
 
     let mut lines: Vec<Line> = Vec::new();
     for (idx, c) in clusters.into_iter().enumerate() {
-        if idx % 1024 == 0 && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        if idx.is_multiple_of(1024) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return PageText {
                 truncated: true,
                 ..Default::default()
@@ -435,7 +435,7 @@ fn assemble_logical_page_text(
         if assembly_truncated {
             break;
         }
-        if line_idx % 64 == 0 && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        if line_idx.is_multiple_of(64) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             assembly_truncated = true;
             break;
         }

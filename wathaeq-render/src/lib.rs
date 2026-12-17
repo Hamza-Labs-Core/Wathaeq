@@ -231,7 +231,7 @@ fn preflight_page_budgets(
     let mut iter = raw_page.operations();
     while iter.next().is_some() {
         ops += 1;
-        if ops % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+        if ops.is_multiple_of(1024) && cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
         if ops > limits.max_ops_per_page {
