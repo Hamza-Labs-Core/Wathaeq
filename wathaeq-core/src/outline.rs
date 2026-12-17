@@ -1,22 +1,27 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Outline (bookmark) tree, embedded-files listing, and page link annotations.
+//! Outline (bookmark) tree, named destinations, embedded-files listing, and page link annotations.
 
 use crate::document::{PageLink, Rect};
 use crate::limits::Limits;
-use crate::security::{decode_pdf_string, BlockedActionKind, LinkTarget};
+use crate::security::{decode_pdf_string_bounded, BlockedActionKind, LinkTarget};
 use hayro_interpret::kurbo::Point;
 use hayro_interpret::util::TransformExt;
-use hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Rect as PdfRect, Stream, String as PdfString};
+use hayro_syntax::object::{
+    Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Rect as PdfRect, Stream,
+    String as PdfString,
+};
 use hayro_syntax::page::Page;
+use hayro_syntax::xref::XRef;
 use hayro_syntax::Pdf;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 /// A flattened bookmark item from `/Outlines`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OutlineItem {
     /// Decoded bookmark title.
     pub title: String,
-    /// Zero-based destination page index, if resolved.
+    /// Zero-based destination page index, if resolved and in bounds.
     pub page: Option<usize>,
     /// Nesting depth (`0` = top-level).
     pub depth: usize,
@@ -24,17 +29,38 @@ pub struct OutlineItem {
     pub has_children: bool,
 }
 
+impl fmt::Debug for OutlineItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutlineItem")
+            .field("title_len", &self.title.len())
+            .field("page", &self.page)
+            .field("depth", &self.depth)
+            .field("has_children", &self.has_children)
+            .finish()
+    }
+}
+
 /// Read-only metadata for an embedded file inside `/Names -> /EmbeddedFiles`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EmbeddedFile {
-    /// Display filename (`/UF` or `/F`).
+    /// Sanitized display filename (`/UF` or `/F`).
     pub name: String,
     /// Optional human description (`/Desc`).
     pub description: Option<String>,
-    /// Uncompressed/declared size in bytes if available.
+    /// Uncompressed/declared size in bytes if available (`/Params /Size`, else `/Length`).
     pub size_bytes: Option<usize>,
     /// True if filename has a potentially executable extension (UI warning cue).
     pub potentially_executable: bool,
+}
+
+impl fmt::Debug for EmbeddedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmbeddedFile")
+            .field("name_len", &self.name.len())
+            .field("size_bytes", &self.size_bytes)
+            .field("potentially_executable", &self.potentially_executable)
+            .finish()
+    }
 }
 
 /// Build a map from page dictionary `ObjectIdentifier` -> zero-based page index.
@@ -48,10 +74,159 @@ pub(crate) fn page_id_map(pdf: &Pdf, max_pages: usize) -> HashMap<ObjectIdentifi
     map
 }
 
+/// Build a bounded lookup map of named destinations from catalog `/Dests` and `/Names -> /Dests`.
+pub(crate) fn extract_named_dests(
+    pdf: &Pdf,
+    page_ids: &HashMap<ObjectIdentifier, usize>,
+    page_count: usize,
+    limits: Limits,
+) -> HashMap<String, usize> {
+    let xref = pdf.xref();
+    let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    let cap = limits.max_outline_items.max(4_096);
+
+    // Legacy PDF 1.1 catalog `/Dests` dictionary.
+    if let Some(dests_dict) = catalog.get::<Dict<'_>>(b"Dests") {
+        for (k, _) in dests_dict.entries() {
+            if map.len() >= cap {
+                break;
+            }
+            let key = decode_pdf_string_bounded(k.as_ref(), limits.max_string_bytes);
+            if let Some(page) = resolve_named_dest_value(&dests_dict, k.as_ref(), page_ids, page_count) {
+                map.insert(key, page);
+            }
+        }
+    }
+
+    // PDF 1.2+ `/Names -> /Dests` name tree.
+    if let Some(names) = catalog.get::<Dict<'_>>(b"Names") {
+        if let Some(dests_tree) = names.get::<Dict<'_>>(b"Dests") {
+            let mut visited = HashSet::new();
+            let mut nodes = 0usize;
+            if let Some(id) = dests_tree.obj_id() {
+                visited.insert(id);
+            }
+            walk_dest_name_tree(
+                xref,
+                &dests_tree,
+                page_ids,
+                page_count,
+                0,
+                limits,
+                cap,
+                &mut visited,
+                &mut nodes,
+                &mut map,
+            );
+        }
+    }
+
+    map
+}
+
+fn resolve_named_dest_value(
+    dict: &Dict<'_>,
+    key: &[u8],
+    page_ids: &HashMap<ObjectIdentifier, usize>,
+    page_count: usize,
+) -> Option<usize> {
+    if let Some(arr) = dict.get::<Array<'_>>(key) {
+        return dest_array_to_page(&arr, page_ids, page_count);
+    }
+    if let Some(sub) = dict.get::<Dict<'_>>(key) {
+        if let Some(arr) = sub.get::<Array<'_>>(b"D") {
+            return dest_array_to_page(&arr, page_ids, page_count);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_dest_name_tree(
+    xref: &XRef,
+    node: &Dict<'_>,
+    page_ids: &HashMap<ObjectIdentifier, usize>,
+    page_count: usize,
+    depth: usize,
+    limits: Limits,
+    cap: usize,
+    visited: &mut HashSet<ObjectIdentifier>,
+    nodes: &mut usize,
+    out: &mut HashMap<String, usize>,
+) {
+    if depth >= limits.max_depth || out.len() >= cap || *nodes >= limits.max_objects {
+        return;
+    }
+    *nodes += 1;
+
+    if let Some(names_arr) = node.get::<Array<'_>>(b"Names") {
+        let mut iter = names_arr.iter::<Object<'_>>();
+        while let (Some(key_obj), Some(val_obj)) = (iter.next(), iter.next()) {
+            if out.len() >= cap {
+                break;
+            }
+            let key = match key_obj {
+                Object::String(s) => decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes),
+                Object::Name(n) => decode_pdf_string_bounded(n.as_ref(), limits.max_string_bytes),
+                _ => continue,
+            };
+            let page = match val_obj {
+                Object::Array(arr) => dest_array_to_page(&arr, page_ids, page_count),
+                Object::Dict(d) => d
+                    .get::<Array<'_>>(b"D")
+                    .and_then(|arr| dest_array_to_page(&arr, page_ids, page_count)),
+                _ => None,
+            };
+            if let Some(p) = page {
+                out.insert(key, p);
+            }
+        }
+    }
+
+    if let Some(kids) = node.get::<Array<'_>>(b"Kids") {
+        for item in kids.raw_iter() {
+            if out.len() >= cap || *nodes >= limits.max_objects {
+                break;
+            }
+            let kid = match item {
+                MaybeRef::Ref(r) => {
+                    let id: ObjectIdentifier = r.into();
+                    if !visited.insert(id) {
+                        continue;
+                    }
+                    let Some(d) = xref.get::<Dict<'_>>(id) else {
+                        continue;
+                    };
+                    d
+                }
+                MaybeRef::NotRef(Object::Dict(d)) => d,
+                _ => continue,
+            };
+            walk_dest_name_tree(
+                xref,
+                &kid,
+                page_ids,
+                page_count,
+                depth + 1,
+                limits,
+                cap,
+                visited,
+                nodes,
+                out,
+            );
+        }
+    }
+}
+
 /// Extract bookmarks from `/Outlines` with strict cycle detection and item/depth caps.
 pub(crate) fn extract_outline(
     pdf: &Pdf,
     page_ids: &HashMap<ObjectIdentifier, usize>,
+    named_dests: &HashMap<String, usize>,
+    page_count: usize,
     limits: Limits,
 ) -> Vec<OutlineItem> {
     let xref = pdf.xref();
@@ -72,6 +247,8 @@ pub(crate) fn extract_outline(
         first_ref.into(),
         0,
         page_ids,
+        named_dests,
+        page_count,
         limits,
         &mut visited,
         &mut out,
@@ -79,11 +256,14 @@ pub(crate) fn extract_outline(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_outline_siblings(
     pdf: &Pdf,
     mut current: ObjectIdentifier,
     depth: usize,
     page_ids: &HashMap<ObjectIdentifier, usize>,
+    named_dests: &HashMap<String, usize>,
+    page_count: usize,
     limits: Limits,
     visited: &mut HashSet<ObjectIdentifier>,
     out: &mut Vec<OutlineItem>,
@@ -100,9 +280,9 @@ fn walk_outline_siblings(
         };
         let title = dict
             .get::<PdfString<'_>>(b"Title")
-            .map(|s| decode_pdf_string(s.as_bytes()))
+            .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes))
             .unwrap_or_default();
-        let page = resolve_dest_page(&dict, page_ids);
+        let page = resolve_dest_page(&dict, page_ids, named_dests, page_count, limits.max_string_bytes);
         let child_ref = dict.get_ref(b"First");
         out.push(OutlineItem {
             title,
@@ -112,7 +292,17 @@ fn walk_outline_siblings(
         });
 
         if let Some(child) = child_ref {
-            walk_outline_siblings(pdf, child.into(), depth + 1, page_ids, limits, visited, out);
+            walk_outline_siblings(
+                pdf,
+                child.into(),
+                depth + 1,
+                page_ids,
+                named_dests,
+                page_count,
+                limits,
+                visited,
+                out,
+            );
         }
 
         match dict.get_ref(b"Next") {
@@ -122,19 +312,45 @@ fn walk_outline_siblings(
     }
 }
 
-fn resolve_dest_page(dict: &Dict<'_>, page_ids: &HashMap<ObjectIdentifier, usize>) -> Option<usize> {
-    if let Some(dest) = dict.get::<Array<'_>>(b"Dest") {
-        return dest_array_to_page(&dest, page_ids);
+fn resolve_dest_page(
+    dict: &Dict<'_>,
+    page_ids: &HashMap<ObjectIdentifier, usize>,
+    named_dests: &HashMap<String, usize>,
+    page_count: usize,
+    max_string_bytes: usize,
+) -> Option<usize> {
+    if let Some(p) = resolve_dest_entry(dict, b"Dest", page_ids, named_dests, page_count, max_string_bytes) {
+        return Some(p);
     }
     if let Some(action) = dict.get::<Dict<'_>>(b"A") {
         if action
             .get::<Name<'_>>(b"S")
             .is_some_and(|n| n.as_str() == "GoTo")
         {
-            if let Some(d) = action.get::<Array<'_>>(b"D") {
-                return dest_array_to_page(&d, page_ids);
-            }
+            return resolve_dest_entry(&action, b"D", page_ids, named_dests, page_count, max_string_bytes);
         }
+    }
+    None
+}
+
+fn resolve_dest_entry(
+    dict: &Dict<'_>,
+    key: &[u8],
+    page_ids: &HashMap<ObjectIdentifier, usize>,
+    named_dests: &HashMap<String, usize>,
+    page_count: usize,
+    max_string_bytes: usize,
+) -> Option<usize> {
+    if let Some(arr) = dict.get::<Array<'_>>(key) {
+        return dest_array_to_page(&arr, page_ids, page_count);
+    }
+    if let Some(s) = dict.get::<PdfString<'_>>(key) {
+        let name = decode_pdf_string_bounded(s.as_bytes(), max_string_bytes);
+        return named_dests.get(&name).copied().filter(|&p| p < page_count);
+    }
+    if let Some(n) = dict.get::<Name<'_>>(key) {
+        let name = decode_pdf_string_bounded(n.as_ref(), max_string_bytes);
+        return named_dests.get(&name).copied().filter(|&p| p < page_count);
     }
     None
 }
@@ -142,67 +358,104 @@ fn resolve_dest_page(dict: &Dict<'_>, page_ids: &HashMap<ObjectIdentifier, usize
 fn dest_array_to_page(
     dest: &Array<'_>,
     page_ids: &HashMap<ObjectIdentifier, usize>,
+    page_count: usize,
 ) -> Option<usize> {
     let first = dest.raw_iter().next()?;
-    match first {
-        hayro_syntax::object::MaybeRef::Ref(r) => page_ids.get(&r.into()).copied(),
-        hayro_syntax::object::MaybeRef::NotRef(Object::Number(n)) => {
-            let idx = n.as_i64();
-            usize::try_from(idx).ok()
-        }
-        _ => None,
-    }
+    let page = match first {
+        MaybeRef::Ref(r) => page_ids.get(&r.into()).copied()?,
+        MaybeRef::NotRef(Object::Number(n)) => usize::try_from(n.as_i64()).ok()?,
+        _ => return None,
+    };
+    (page < page_count).then_some(page)
 }
 
 /// Extract read-only embedded file listings from `/Catalog -> /Names -> /EmbeddedFiles`.
-pub(crate) fn extract_embedded_files(pdf: &Pdf, limits: Limits) -> Vec<EmbeddedFile> {
+pub(crate) fn extract_embedded_files(pdf: &Pdf, limits: Limits) -> (Vec<EmbeddedFile>, bool) {
     let xref = pdf.xref();
     let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(names) = catalog.get::<Dict<'_>>(b"Names") else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(ef_tree) = names.get::<Dict<'_>>(b"EmbeddedFiles") else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
 
     let mut out = Vec::new();
-    walk_name_tree(&ef_tree, 0, limits, &mut out);
-    out
+    let mut visited = HashSet::new();
+    let mut nodes = 0usize;
+    let mut truncated = false;
+    if let Some(id) = ef_tree.obj_id() {
+        visited.insert(id);
+    }
+    walk_name_tree(
+        xref,
+        &ef_tree,
+        0,
+        limits,
+        &mut visited,
+        &mut nodes,
+        &mut truncated,
+        &mut out,
+    );
+    (out, truncated)
 }
 
-fn walk_name_tree(node: &Dict<'_>, depth: usize, limits: Limits, out: &mut Vec<EmbeddedFile>) {
-    if depth >= limits.max_depth || out.len() >= limits.max_embedded_files {
+#[allow(clippy::too_many_arguments)]
+fn walk_name_tree(
+    xref: &XRef,
+    node: &Dict<'_>,
+    depth: usize,
+    limits: Limits,
+    visited: &mut HashSet<ObjectIdentifier>,
+    nodes: &mut usize,
+    truncated: &mut bool,
+    out: &mut Vec<EmbeddedFile>,
+) {
+    if depth >= limits.max_depth || *nodes >= limits.max_objects {
+        *truncated = true;
         return;
     }
+    if out.len() >= limits.max_embedded_files {
+        return;
+    }
+    *nodes += 1;
+
     if let Some(names_arr) = node.get::<Array<'_>>(b"Names") {
         let mut iter = names_arr.iter::<Object<'_>>();
         while let (Some(key_obj), Some(val_obj)) = (iter.next(), iter.next()) {
             if out.len() >= limits.max_embedded_files {
+                *truncated = true;
                 break;
             }
             let fallback_name = match key_obj {
-                Object::String(s) => decode_pdf_string(s.as_bytes()),
+                Object::String(s) => decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes),
                 _ => String::new(),
             };
             if let Some(filespec) = val_obj.into_dict() {
-                let name = filespec
+                let raw_name = filespec
                     .get::<PdfString<'_>>(b"UF")
                     .or_else(|| filespec.get::<PdfString<'_>>(b"F"))
-                    .map(|s| decode_pdf_string(s.as_bytes()))
+                    .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes))
                     .filter(|s| !s.is_empty())
                     .unwrap_or(fallback_name);
+                let name = sanitize_filename(&raw_name);
                 let description = filespec
                     .get::<PdfString<'_>>(b"Desc")
-                    .map(|s| decode_pdf_string(s.as_bytes()));
+                    .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes));
                 let size_bytes = filespec
                     .get::<Dict<'_>>(b"EF")
                     .and_then(|ef| {
                         ef.get::<Stream<'_>>(b"UF")
                             .or_else(|| ef.get::<Stream<'_>>(b"F"))
                     })
-                    .and_then(|s| s.dict().get::<i64>(b"Length"))
+                    .and_then(|s| {
+                        s.dict()
+                            .get::<Dict<'_>>(b"Params")
+                            .and_then(|p| p.get::<i64>(b"Size"))
+                            .or_else(|| s.dict().get::<i64>(b"Length"))
+                    })
                     .and_then(|n| usize::try_from(n).ok());
                 let potentially_executable = is_dangerous_extension(&name);
                 out.push(EmbeddedFile {
@@ -214,27 +467,81 @@ fn walk_name_tree(node: &Dict<'_>, depth: usize, limits: Limits, out: &mut Vec<E
             }
         }
     }
+
     if let Some(kids) = node.get::<Array<'_>>(b"Kids") {
-        for kid in kids.filter_iter::<Dict<'_>>() {
-            walk_name_tree(&kid, depth + 1, limits, out);
+        for item in kids.raw_iter() {
+            if out.len() >= limits.max_embedded_files {
+                break;
+            }
+            if *nodes >= limits.max_objects {
+                *truncated = true;
+                break;
+            }
+            let kid = match item {
+                MaybeRef::Ref(r) => {
+                    let id: ObjectIdentifier = r.into();
+                    if !visited.insert(id) {
+                        continue;
+                    }
+                    let Some(d) = xref.get::<Dict<'_>>(id) else {
+                        continue;
+                    };
+                    d
+                }
+                MaybeRef::NotRef(Object::Dict(d)) => d,
+                _ => continue,
+            };
+            walk_name_tree(
+                xref,
+                &kid,
+                depth + 1,
+                limits,
+                visited,
+                nodes,
+                truncated,
+                out,
+            );
         }
     }
 }
 
+/// Strip BiDi overrides, zero-width spoofing characters, and ASCII controls from attachment filenames.
+fn sanitize_filename(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 fn is_dangerous_extension(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
+    let cleaned = sanitize_filename(name);
+    let trimmed = cleaned.trim_end_matches(['.', ' ']).to_ascii_lowercase();
     [
-        ".exe", ".bat", ".cmd", ".com", ".msi", ".ps1", ".vbs", ".js", ".jse", ".wsf", ".scr",
-        ".hta", ".lnk", ".jar", ".app", ".dmg", ".pkg", ".sh", ".dll",
+        ".exe", ".bat", ".cmd", ".com", ".msi", ".msix", ".appx", ".ps1", ".vbs", ".vbe", ".js",
+        ".jse", ".wsf", ".scr", ".pif", ".cpl", ".msc", ".reg", ".scf", ".url", ".hta", ".lnk",
+        ".jar", ".app", ".dmg", ".pkg", ".sh", ".command", ".desktop", ".dll", ".iso", ".img",
+        ".vhd", ".vhdx", ".chm", ".apk", ".deb", ".rpm", ".html", ".htm", ".svg", ".svgz",
+        ".docm", ".xlsm", ".pptm",
     ]
     .iter()
-    .any(|ext| lower.ends_with(ext))
+    .any(|ext| trimmed.ends_with(ext))
 }
 
 /// Extract clickable `/Link` annotations for one page in rendered top-left page coordinates.
 pub(crate) fn extract_page_links(
     page: &Page<'_>,
     page_ids: &HashMap<ObjectIdentifier, usize>,
+    named_dests: &HashMap<String, usize>,
     page_count: usize,
     limits: Limits,
 ) -> Vec<PageLink> {
@@ -270,26 +577,33 @@ pub(crate) fn extract_page_links(
             h: (max_y - min_y).max(1.0),
         };
 
-        let target = if let Some(dest_page) = resolve_dest_page(&annot, page_ids) {
-            if dest_page < page_count {
-                LinkTarget::InternalPage(dest_page)
-            } else {
-                continue;
-            }
+        let target = if let Some(dest_page) = resolve_dest_page(
+            &annot,
+            page_ids,
+            named_dests,
+            page_count,
+            limits.max_string_bytes,
+        ) {
+            LinkTarget::InternalPage(dest_page)
         } else if let Some(action) = annot.get::<Dict<'_>>(b"A") {
             match action.get::<Name<'_>>(b"S").as_deref() {
                 Some(b"URI") => {
                     let Some(uri) = action.get::<PdfString<'_>>(b"URI") else {
                         continue;
                     };
-                    LinkTarget::ExternalUri(decode_pdf_string(uri.as_bytes()))
+                    LinkTarget::ExternalUri(decode_pdf_string_bounded(
+                        uri.as_bytes(),
+                        limits.max_string_bytes,
+                    ))
                 }
                 Some(b"JavaScript") => LinkTarget::Blocked(BlockedActionKind::JavaScript),
                 Some(b"Launch") => LinkTarget::Blocked(BlockedActionKind::Launch),
                 Some(b"SubmitForm") => LinkTarget::Blocked(BlockedActionKind::SubmitForm),
+                Some(b"ResetForm") => LinkTarget::Blocked(BlockedActionKind::ResetForm),
                 Some(b"ImportData") => LinkTarget::Blocked(BlockedActionKind::ImportData),
                 Some(b"GoToR") => LinkTarget::Blocked(BlockedActionKind::GoToRemote),
                 Some(b"GoToE") => LinkTarget::Blocked(BlockedActionKind::GoToEmbedded),
+                Some(b"GoTo3DView") => LinkTarget::Blocked(BlockedActionKind::GoTo3DView),
                 _ => continue,
             }
         } else {

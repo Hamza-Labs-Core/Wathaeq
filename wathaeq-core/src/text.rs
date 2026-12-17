@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Bounded logical text extraction, Arabic presentation-form normalization,
-//! hit testing, and selection highlight rectangles.
+//! Bounded logical text extraction with UAX #9 BiDi line reconstruction, Arabic
+//! presentation-form normalization, multi-run `/ActualText` support, cooperative
+//! cancellation, hit testing, and selection highlight rectangles.
 
 use crate::document::Rect;
 use crate::limits::Limits;
+use crate::security::decode_pdf_string_bounded;
 use hayro_interpret::font::GlyphRun;
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
@@ -14,7 +16,10 @@ use hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
 };
+use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use unicode_bidi::{bidi_class, BidiClass};
 use unicode_normalization::UnicodeNormalization;
 
 /// A single extracted glyph (or ligature cluster) with its UTF-8 byte range in `PageText::text`
@@ -43,14 +48,25 @@ pub struct Caret {
 }
 
 /// Extracted logical text and per-glyph visual geometry for one PDF page.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct PageText {
     /// Logical UTF-8 text of the page.
     pub text: String,
     /// Per-glyph boxes aligned to byte ranges in `text`.
     pub glyphs: Vec<GlyphBox>,
-    /// True if extraction hit `Limits::max_page_text_bytes` or `Limits::max_page_glyphs`.
+    /// True if extraction hit `Limits::max_page_text_bytes`, `max_page_glyphs`,
+    /// `max_ops_per_page`, or was cancelled.
     pub truncated: bool,
+}
+
+impl fmt::Debug for PageText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageText")
+            .field("text_bytes", &self.text.len())
+            .field("glyphs", &self.glyphs.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 impl PageText {
@@ -70,7 +86,18 @@ impl PageText {
         }
         let (_, g) = best?;
         let mid = g.rect.x + g.rect.w * 0.5;
-        let (byte, cx) = if x <= mid {
+        let is_rtl_glyph = self
+            .slice(g.byte_start..g.byte_end)
+            .chars()
+            .any(|c| matches!(bidi_class(c), BidiClass::R | BidiClass::AL));
+        let (byte, cx) = if is_rtl_glyph {
+            // In RTL scripts, the logical start is on the right edge and end on the left edge.
+            if x >= mid {
+                (g.byte_start, g.rect.x + g.rect.w)
+            } else {
+                (g.byte_end, g.rect.x)
+            }
+        } else if x <= mid {
             (g.byte_start, g.rect.x)
         } else {
             (g.byte_end, g.rect.x + g.rect.w)
@@ -97,11 +124,7 @@ impl PageText {
         if raw.is_empty() {
             return raw;
         }
-        // Merge adjacent glyphs on the same visual line into clean highlight boxes.
-        raw.sort_by(|a, b| {
-            a.y.total_cmp(&b.y)
-                .then_with(|| a.x.total_cmp(&b.x))
-        });
+        raw.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
         let mut merged: Vec<Rect> = Vec::new();
         for r in raw {
             if let Some(last) = merged.last_mut() {
@@ -137,10 +160,53 @@ impl PageText {
     }
 }
 
-/// Extract text and glyph geometry from a single `hayro_syntax::page::Page` under `Limits`.
-#[tracing::instrument(level = "debug", skip(page), fields(max_bytes = limits.max_page_text_bytes))]
-pub(crate) fn extract_page_text(page: &Page<'_>, limits: Limits) -> PageText {
+#[derive(Clone)]
+struct RawCluster {
+    text: String,
+    rect: Rect,
+    baseline_y: f32,
+    font_size: f32,
+    stream_idx: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClusterDir {
+    Ltr,
+    Rtl,
+    Neutral,
+}
+
+struct ActualTextFrame {
+    replacement: Option<String>,
+    bounds: Option<(Rect, f32, f32)>,
+}
+
+/// Extract text and glyph geometry from a single `hayro_syntax::page::Page` under `Limits`,
+/// checking an optional cooperative cancellation flag.
+#[tracing::instrument(level = "debug", skip(page, cancel), fields(max_bytes = limits.max_page_text_bytes))]
+pub(crate) fn extract_page_text(
+    page: &Page<'_>,
+    limits: Limits,
+    cancel: Option<&AtomicBool>,
+) -> PageText {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return PageText {
+            truncated: true,
+            ..Default::default()
+        };
+    }
+
     let (w, h) = page.render_dimensions();
+    let w = if w.is_finite() && w > 0.0 {
+        w.min(limits.max_page_dim_pt)
+    } else {
+        612.0
+    };
+    let h = if h.is_finite() && h > 0.0 {
+        h.min(limits.max_page_dim_pt)
+    } else {
+        792.0
+    };
     let initial = page.initial_transform(true).to_kurbo();
     let cache = InterpreterCache::new();
     let settings = InterpreterSettings::default();
@@ -153,83 +219,73 @@ pub(crate) fn extract_page_text(page: &Page<'_>, limits: Limits) -> PageText {
     );
 
     let mut device = TextExtractorDevice {
-        out: PageText::default(),
+        clusters: Vec::new(),
         limits,
-        last_baseline_y: None,
-        last_right_x: None,
-        last_font_size: 12.0,
+        cancel,
+        ops: 0,
+        truncated: false,
         actual_text_stack: Vec::new(),
     };
 
     interpret_page(page, &mut ctx, &mut device);
-    device.out
+    // Flush any unclosed /ActualText frames safely.
+    while let Some(frame) = device.actual_text_stack.pop() {
+        device.flush_actual_text(frame);
+    }
+
+    assemble_logical_page_text(device.clusters, limits, device.truncated)
 }
 
-struct ActualTextFrame {
-    replacement: Option<String>,
-    emitted: bool,
-}
-
-struct TextExtractorDevice {
-    out: PageText,
+struct TextExtractorDevice<'c> {
+    clusters: Vec<RawCluster>,
     limits: Limits,
-    last_baseline_y: Option<f32>,
-    last_right_x: Option<f32>,
-    last_font_size: f32,
+    cancel: Option<&'c AtomicBool>,
+    ops: usize,
+    truncated: bool,
     actual_text_stack: Vec<ActualTextFrame>,
 }
 
-impl TextExtractorDevice {
-    fn push_piece(&mut self, piece: &str, rect: Rect, baseline_y: f32, font_size: f32) {
-        if self.out.truncated {
-            return;
+impl TextExtractorDevice<'_> {
+    fn check_budget(&mut self) -> bool {
+        if self.truncated {
+            return false;
         }
-        if self.out.glyphs.len() >= self.limits.max_page_glyphs
-            || self.out.text.len() + piece.len() > self.limits.max_page_text_bytes
+        self.ops = self.ops.saturating_add(1);
+        if self.ops > self.limits.max_ops_per_page
+            || self.clusters.len() >= self.limits.max_page_glyphs
+            || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
         {
-            self.out.truncated = true;
+            self.truncated = true;
+            return false;
+        }
+        true
+    }
+
+    fn push_cluster(&mut self, piece: &str, rect: Rect, baseline_y: f32, font_size: f32) {
+        if self.truncated || self.clusters.len() >= self.limits.max_page_glyphs {
+            self.truncated = true;
             return;
         }
-
-        // Insert synthetic line break or word space when geometry jumps between runs.
-        if let (Some(prev_y), Some(prev_r)) = (self.last_baseline_y, self.last_right_x) {
-            let line_jump = (baseline_y - prev_y).abs() > self.last_font_size.max(font_size) * 0.55;
-            if line_jump {
-                if !self.out.text.ends_with('\n') && !self.out.text.is_empty() {
-                    self.out.text.push('\n');
-                }
-            } else {
-                let gap = (rect.x - prev_r).abs();
-                let space_threshold = font_size * 0.25;
-                if gap > space_threshold
-                    && !self.out.text.ends_with(char::is_whitespace)
-                    && !piece.starts_with(char::is_whitespace)
-                {
-                    self.out.text.push(' ');
-                }
-            }
-        }
-
         let normalized = normalize_extracted_piece(piece);
         if normalized.is_empty() {
             return;
         }
-        if self.out.text.len() + normalized.len() > self.limits.max_page_text_bytes {
-            self.out.truncated = true;
-            return;
-        }
-
-        let byte_start = self.out.text.len();
-        self.out.text.push_str(&normalized);
-        let byte_end = self.out.text.len();
-        self.out.glyphs.push(GlyphBox {
-            byte_start,
-            byte_end,
+        let stream_idx = self.clusters.len();
+        self.clusters.push(RawCluster {
+            text: normalized,
             rect,
+            baseline_y,
+            font_size,
+            stream_idx,
         });
-        self.last_baseline_y = Some(baseline_y);
-        self.last_right_x = Some(rect.x + rect.w);
-        self.last_font_size = font_size;
+    }
+
+    fn flush_actual_text(&mut self, frame: ActualTextFrame) {
+        if let (Some(replacement), Some((rect, baseline_y, font_size))) =
+            (frame.replacement, frame.bounds)
+        {
+            self.push_cluster(&replacement, rect, baseline_y, font_size);
+        }
     }
 }
 
@@ -246,8 +302,249 @@ fn normalize_extracted_piece(piece: &str) -> String {
     }
 }
 
-impl Device<'_> for TextExtractorDevice {
-    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'_>, _: &DrawMode) {}
+fn classify_cluster(text: &str) -> ClusterDir {
+    let mut rtl = 0usize;
+    let mut ltr = 0usize;
+    for ch in text.chars() {
+        match bidi_class(ch) {
+            BidiClass::R | BidiClass::AL => rtl += 1,
+            BidiClass::L | BidiClass::EN | BidiClass::AN => ltr += 1,
+            _ => {}
+        }
+    }
+    if rtl > 0 && rtl >= ltr {
+        ClusterDir::Rtl
+    } else if ltr > 0 {
+        ClusterDir::Ltr
+    } else {
+        ClusterDir::Neutral
+    }
+}
+
+/// Group positioned clusters into horizontal lines, reconstruct UAX #9 visual-to-logical order
+/// (handling both visual-order and logical-order Arabic/mixed-direction lines), and emit
+/// exact UTF-8 byte offsets per cluster.
+fn assemble_logical_page_text(
+    clusters: Vec<RawCluster>,
+    limits: Limits,
+    mut truncated: bool,
+) -> PageText {
+    if clusters.is_empty() {
+        return PageText {
+            truncated,
+            ..Default::default()
+        };
+    }
+
+    // Group clusters into horizontal lines by baseline Y proximity.
+    struct Line {
+        baseline_y: f32,
+        font_size: f32,
+        items: Vec<RawCluster>,
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    for c in clusters {
+        if let Some(line) = lines.iter_mut().rev().find(|l| {
+            (c.baseline_y - l.baseline_y).abs() <= l.font_size.max(c.font_size) * 0.55
+        }) {
+            let n = line.items.len() as f32;
+            line.baseline_y = (line.baseline_y * n + c.baseline_y) / (n + 1.0);
+            line.font_size = line.font_size.max(c.font_size);
+            line.items.push(c);
+        } else {
+            lines.push(Line {
+                baseline_y: c.baseline_y,
+                font_size: c.font_size,
+                items: vec![c],
+            });
+        }
+    }
+
+    lines.sort_by(|a, b| a.baseline_y.total_cmp(&b.baseline_y));
+
+    let mut out = PageText {
+        truncated,
+        ..Default::default()
+    };
+
+    for (line_idx, mut line) in lines.into_iter().enumerate() {
+        if out.truncated {
+            break;
+        }
+        if line_idx > 0 && !out.text.is_empty() && !out.text.ends_with('\n') {
+            if out.text.len() + 1 > limits.max_page_text_bytes {
+                out.truncated = true;
+                break;
+            }
+            out.text.push('\n');
+        }
+
+        // Determine dominant line base direction from strong characters.
+        let mut rtl_strong = 0usize;
+        let mut ltr_strong = 0usize;
+        for item in &line.items {
+            for ch in item.text.chars() {
+                match bidi_class(ch) {
+                    BidiClass::R | BidiClass::AL => rtl_strong += 1,
+                    BidiClass::L => ltr_strong += 1,
+                    _ => {}
+                }
+            }
+        }
+        let line_is_rtl = rtl_strong > ltr_strong;
+
+        // Sort visually left-to-right first so we can segment directional runs reliably.
+        line.items.sort_by(|a, b| {
+            a.rect
+                .x
+                .total_cmp(&b.rect.x)
+                .then_with(|| a.stream_idx.cmp(&b.stream_idx))
+        });
+
+        // Resolve neutral clusters to the adjacent strong run or line base direction.
+        let base_dir = if line_is_rtl {
+            ClusterDir::Rtl
+        } else {
+            ClusterDir::Ltr
+        };
+        let mut dirs: Vec<ClusterDir> = line.items.iter().map(|c| classify_cluster(&c.text)).collect();
+        for idx in 0..dirs.len() {
+            if dirs[idx] == ClusterDir::Neutral {
+                let prev_strong = dirs[..idx].iter().rev().find(|&&d| d != ClusterDir::Neutral).copied();
+                let next_strong = dirs[idx + 1..].iter().find(|&&d| d != ClusterDir::Neutral).copied();
+                dirs[idx] = match (prev_strong, next_strong) {
+                    (Some(a), Some(b)) if a == b => a,
+                    _ => base_dir,
+                };
+            }
+        }
+
+        // Partition into contiguous visual runs of identical direction.
+        struct Run {
+            dir: ClusterDir,
+            items: Vec<RawCluster>,
+        }
+        let mut runs: Vec<Run> = Vec::new();
+        for (item, dir) in line.items.into_iter().zip(dirs) {
+            if let Some(last) = runs.last_mut() {
+                if last.dir == dir {
+                    last.items.push(item);
+                    continue;
+                }
+            }
+            runs.push(Run {
+                dir,
+                items: vec![item],
+            });
+        }
+
+        // Order runs in logical reading order (RTL lines read rightmost run first).
+        if line_is_rtl {
+            runs.reverse();
+        }
+
+        let mut prev_run_bounds: Option<(f32, f32, f32)> = None; // (left, right, font_size)
+
+        for mut run in runs {
+            if out.truncated {
+                break;
+            }
+            // Within an RTL run, logical order is right-to-left (highest X first).
+            // Within an LTR run, logical order is left-to-right (lowest X first).
+            if run.dir == ClusterDir::Rtl {
+                run.items.reverse();
+            }
+
+            // Insert a word space between adjacent runs if separated visually.
+            if let (Some((prev_l, prev_r, prev_fs)), Some(first)) =
+                (prev_run_bounds, run.items.first())
+            {
+                let visual_gap = if line_is_rtl {
+                    prev_l - (first.rect.x + first.rect.w)
+                } else {
+                    first.rect.x - prev_r
+                };
+                if visual_gap > prev_fs.max(first.font_size) * 0.20
+                    && !out.text.is_empty()
+                    && !out.text.ends_with(char::is_whitespace)
+                    && !first.text.starts_with(char::is_whitespace)
+                {
+                    if out.text.len() + 1 > limits.max_page_text_bytes {
+                        out.truncated = true;
+                        break;
+                    }
+                    out.text.push(' ');
+                }
+            }
+
+            let mut prev_item: Option<(f32, f32, f32)> = None;
+            let mut run_min_x = f32::INFINITY;
+            let mut run_max_x = f32::NEG_INFINITY;
+            let mut run_fs = 12.0f32;
+
+            for item in run.items {
+                if out.glyphs.len() >= limits.max_page_glyphs {
+                    truncated = true;
+                    out.truncated = true;
+                    break;
+                }
+                if let Some((pl, pr, pfs)) = prev_item {
+                    // Signed gap in reading direction: prevents false spaces in RTL Arabic.
+                    let gap = if run.dir == ClusterDir::Rtl {
+                        pl - (item.rect.x + item.rect.w)
+                    } else {
+                        item.rect.x - pr
+                    };
+                    let space_threshold = pfs.max(item.font_size) * 0.25;
+                    if gap > space_threshold
+                        && !out.text.ends_with(char::is_whitespace)
+                        && !item.text.starts_with(char::is_whitespace)
+                    {
+                        if out.text.len() + 1 > limits.max_page_text_bytes {
+                            out.truncated = true;
+                            break;
+                        }
+                        out.text.push(' ');
+                    }
+                }
+
+                if out.text.len() + item.text.len() > limits.max_page_text_bytes {
+                    out.truncated = true;
+                    break;
+                }
+
+                let byte_start = out.text.len();
+                out.text.push_str(&item.text);
+                let byte_end = out.text.len();
+                out.glyphs.push(GlyphBox {
+                    byte_start,
+                    byte_end,
+                    rect: item.rect,
+                });
+
+                run_min_x = run_min_x.min(item.rect.x);
+                run_max_x = run_max_x.max(item.rect.x + item.rect.w);
+                run_fs = run_fs.max(item.font_size);
+                prev_item = Some((item.rect.x, item.rect.x + item.rect.w, item.font_size));
+            }
+
+            if run_min_x.is_finite() {
+                prev_run_bounds = Some((run_min_x, run_max_x, run_fs));
+            }
+        }
+    }
+
+    if truncated {
+        out.truncated = true;
+    }
+    out
+}
+
+impl Device<'_> for TextExtractorDevice<'_> {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'_>, _: &DrawMode) {
+        self.check_budget();
+    }
     fn push_clip_path(&mut self, _: &ClipPath) {}
     fn push_transparency_group(
         &mut self,
@@ -260,20 +557,28 @@ impl Device<'_> for TextExtractorDevice {
     }
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
-    fn draw_image(&mut self, _: Image<'_, '_>, _: ImageDrawProps<'_>) {}
+    fn draw_image(&mut self, _: Image<'_, '_>, _: ImageDrawProps<'_>) {
+        self.check_budget();
+    }
 
     fn begin_marked_content(&mut self, _tag: &[u8], properties: Option<&Dict<'_>>) {
+        if self.actual_text_stack.len() >= self.limits.max_marked_content_depth {
+            self.truncated = true;
+            return;
+        }
         let replacement = properties
             .and_then(|d| d.get::<PdfString<'_>>(b"ActualText"))
-            .map(|s| crate::security::decode_pdf_string(s.as_bytes()));
+            .map(|s| decode_pdf_string_bounded(s.as_bytes(), self.limits.max_page_text_bytes));
         self.actual_text_stack.push(ActualTextFrame {
             replacement,
-            emitted: false,
+            bounds: None,
         });
     }
 
     fn end_marked_content(&mut self) {
-        self.actual_text_stack.pop();
+        if let Some(frame) = self.actual_text_stack.pop() {
+            self.flush_actual_text(frame);
+        }
     }
 
     fn draw_glyph_run(
@@ -282,7 +587,7 @@ impl Device<'_> for TextExtractorDevice {
         props: DrawProps<'_>,
         _: &DrawMode,
     ) {
-        if self.out.truncated {
+        if !self.check_budget() {
             return;
         }
         let glyphs = glyph_run.glyphs();
@@ -290,26 +595,41 @@ impl Device<'_> for TextExtractorDevice {
             return;
         }
 
-        // If an enclosing marked-content sequence supplied /ActualText, emit it once
-        // using the combined run bounding box.
+        // If an enclosing marked-content sequence supplied /ActualText, accumulate the
+        // union bounding box across ALL glyph runs in the frame and emit on `end_marked_content`.
         if let Some(frame) = self
             .actual_text_stack
             .iter_mut()
             .rev()
             .find(|f| f.replacement.is_some())
         {
-            if frame.emitted {
-                return;
-            }
-            if let Some(replacement) = frame.replacement.clone() {
-                frame.emitted = true;
-                let (rect, baseline_y, font_size) = run_bounds(props.transform, glyphs);
-                self.push_piece(&replacement, rect, baseline_y, font_size);
-                return;
-            }
+            let (rect, baseline_y, font_size) = run_bounds(props.transform, glyphs);
+            frame.bounds = Some(match frame.bounds {
+                None => (rect, baseline_y, font_size),
+                Some((prev, prev_by, prev_fs)) => {
+                    let min_x = prev.x.min(rect.x);
+                    let min_y = prev.y.min(rect.y);
+                    let max_x = (prev.x + prev.w).max(rect.x + rect.w);
+                    let max_y = (prev.y + prev.h).max(rect.y + rect.h);
+                    (
+                        Rect {
+                            x: min_x,
+                            y: min_y,
+                            w: (max_x - min_x).max(1.0),
+                            h: (max_y - min_y).max(4.0),
+                        },
+                        prev_by,
+                        prev_fs.max(font_size),
+                    )
+                }
+            });
+            return;
         }
 
         for (idx, glyph) in glyphs.iter().enumerate() {
+            if self.truncated {
+                return;
+            }
             let transform = props.transform * glyph.transform();
             let [a, b, c, d, _, _] = transform.as_coeffs();
             // `hayro-interpret` scales `glyph.transform()` by `1 / UNITS_PER_EM` (1 / 1000).
@@ -318,28 +638,26 @@ impl Device<'_> for TextExtractorDevice {
                 .max(((a * a + b * b).sqrt() * UNITS_PER_EM) as f32)
                 .clamp(4.0, 240.0);
             let origin = transform * Point::ZERO;
-            let next_x = glyphs.get(idx + 1).map(|next| {
+            let next_pos = glyphs.get(idx + 1).map(|next| {
                 let nt = props.transform * next.transform();
-                (nt * Point::ZERO).x as f32
+                let p = nt * Point::ZERO;
+                (p.x as f32, p.y as f32)
             });
             let x = origin.x as f32;
             let baseline_y = origin.y as f32;
-            let est_w = match next_x {
-                Some(nx) if (nx - x).abs() > 0.5 && (nx - x).abs() < font_size * 2.2 => {
+            let est_w = match next_pos {
+                Some((nx, ny))
+                    if (ny - baseline_y).abs() < font_size * 0.55
+                        && (nx - x).abs() > 0.5
+                        && (nx - x).abs() < font_size * 2.2 =>
+                {
                     (nx - x).abs()
                 }
                 _ => font_size * 0.55,
             };
+            // Always anchor each glyph at its own origin `x` (never steal the next glyph's box).
             let rect = Rect {
-                x: if let Some(nx) = next_x {
-                    if nx < x && (x - nx) < font_size * 2.2 {
-                        nx
-                    } else {
-                        x
-                    }
-                } else {
-                    x
-                },
+                x,
                 y: (baseline_y - font_size * 0.85).max(0.0),
                 w: est_w.max(1.0),
                 h: (font_size * 1.15).max(4.0),
@@ -349,10 +667,10 @@ impl Device<'_> for TextExtractorDevice {
                 Some(BfString::Char(ch)) => {
                     let mut buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut buf);
-                    self.push_piece(s, rect, baseline_y, font_size);
+                    self.push_cluster(s, rect, baseline_y, font_size);
                 }
                 Some(BfString::String(s)) => {
-                    self.push_piece(&s, rect, baseline_y, font_size);
+                    self.push_cluster(&s, rect, baseline_y, font_size);
                 }
                 None => {
                     let code = glyph.char_code();
@@ -360,7 +678,7 @@ impl Device<'_> for TextExtractorDevice {
                         if let Some(ch) = char::from_u32(code) {
                             let mut buf = [0u8; 4];
                             let s = ch.encode_utf8(&mut buf);
-                            self.push_piece(s, rect, baseline_y, font_size);
+                            self.push_cluster(s, rect, baseline_y, font_size);
                         }
                     }
                 }
@@ -399,10 +717,10 @@ fn run_bounds(
             Rect {
                 x: 0.0,
                 y: 0.0,
-                w: 0.0,
-                h: 0.0,
+                w: 1.0,
+                h: 10.0,
             },
-            0.0,
+            10.0,
             12.0,
         );
     }

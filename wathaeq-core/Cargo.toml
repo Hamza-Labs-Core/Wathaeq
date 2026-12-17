@@ -6,12 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["logging"]
+# Rolling file logging helper for standalone apps (hosts like Bareed can disable this).
+logging = ["dep:tracing-subscriber", "dep:tracing-appender"]
+
 [dependencies]
 hayro-interpret.workspace = true
 hayro-syntax.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-tracing-appender.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+tracing-appender = { workspace = true, optional = true }
+unicode-bidi.workspace = true
 unicode-casefold.workspace = true
 unicode-normalization.workspace = true
 url.workspace = true

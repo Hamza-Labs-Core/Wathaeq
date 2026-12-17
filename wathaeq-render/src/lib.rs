@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Pure-Rust, bounded CPU rasterizer for Wathaeq backed by `hayro`.
 //!
-//! Enforces pixel-count budgets, cooperative cancellation, partial-page reporting
-//! (`Rendered::partial`), view-only rotation (`0/90/180/270`), and optional smart
-//! night-reading paper inversion.
+//! Enforces hard pixel-count ceilings (`width * height <= max_render_pixels`),
+//! cooperative cancellation, partial-page reporting (`Rendered::partial`),
+//! view-only rotation (`0/90/180/270`), and warm-charcoal night-reading paper inversion.
 
 #![forbid(unsafe_code)]
 
@@ -12,7 +12,8 @@ use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
-use hayro::{render_into, RenderCache, RenderSettings};
+use hayro::{render_into, RenderSettings};
+pub use hayro::RenderCache;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wathaeq_core::{Document, Error, Result};
@@ -31,10 +32,12 @@ pub struct RenderOptions {
     pub invert_paper: bool,
 }
 
-/// Reasons a rendered page may be marked `partial == true`.
+/// Reasons a rendered page may have degraded resolution or omitted content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PartialReason {
-    /// Output scale was clamped to stay inside `Limits::max_render_pixels`.
+    /// Output resolution was clamped to stay strictly inside `Limits::max_render_pixels`.
+    /// This degrades sharpness only (no content omitted) and sets `Rendered::resolution_clamped`.
     PixelBudgetClamped,
     /// A font could not be loaded cleanly.
     UnsupportedFont,
@@ -42,6 +45,23 @@ pub enum PartialReason {
     ImageDecodeFailure,
     /// An annotation appearance stream could not be resolved.
     UnresolvedAnnotationAppearance,
+    /// A stream decode budget was hit.
+    DecodeBudget,
+    /// An embedded image exceeded `Limits::max_image_pixels`.
+    ImageTooLarge,
+    /// A page content-stream op budget was hit.
+    OpBudget,
+    /// Form XObject nesting depth exceeded `Limits::max_xobject_depth`.
+    XObjectDepth,
+    /// Another non-fatal interpreter warning occurred.
+    UnknownWarning,
+}
+
+impl PartialReason {
+    /// True when this reason indicates content could not be rendered (not merely resolution clamping).
+    pub const fn omits_content(self) -> bool {
+        !matches!(self, Self::PixelBudgetClamped)
+    }
 }
 
 /// Output RGBA8 bitmap produced by `render_checked`.
@@ -53,21 +73,32 @@ pub struct Rendered {
     pub height: u32,
     /// Straight RGBA8 pixel buffer (`width * height * 4` bytes, opaque white/inverted paper).
     pub rgba: Vec<u8>,
-    /// True if any content or scale was degraded or omitted under safety budgets.
+    /// True if page content (font, image, annotation, or budget) could not be fully rendered.
     pub partial: bool,
-    /// Specific degradation causes when `partial == true`.
+    /// True if output resolution was reduced to respect `Limits::max_render_pixels`.
+    pub resolution_clamped: bool,
+    /// Specific degradation causes.
     pub reasons: Vec<PartialReason>,
 }
 
 impl Rendered {
     /// Encode the rendered bitmap as a PNG byte buffer (for CLI `--render-png` and golden tests).
     pub fn to_png(&self) -> Result<Vec<u8>> {
-        let mut pixmap = Pixmap::new(
-            u16::try_from(self.width)
-                .map_err(|_| Error::BudgetExceeded("width exceeds u16".to_string()))?,
-            u16::try_from(self.height)
-                .map_err(|_| Error::BudgetExceeded("height exceeds u16".to_string()))?,
-        );
+        let w = u16::try_from(self.width)
+            .map_err(|_| Error::BudgetExceeded("width exceeds u16".to_string()))?;
+        let h = u16::try_from(self.height)
+            .map_err(|_| Error::BudgetExceeded("height exceeds u16".to_string()))?;
+        let expected_len = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| Error::BudgetExceeded("bitmap byte length overflow".to_string()))?;
+        if self.rgba.len() != expected_len {
+            return Err(Error::InvalidPdf(format!(
+                "RGBA buffer length mismatch: expected {expected_len}, got {}",
+                self.rgba.len()
+            )));
+        }
+        let mut pixmap = Pixmap::new(w, h);
         pixmap
             .data_as_u8_slice_mut()
             .copy_from_slice(&self.rgba);
@@ -75,6 +106,79 @@ impl Rendered {
             .into_png()
             .map_err(|e| Error::InvalidPdf(format!("PNG encode failed: {e}")))
     }
+}
+
+/// Compute exact integer output dimensions `(width, height, effective_scale, clamped)` strictly
+/// obeying `(width as u64) * (height as u64) <= max_pixels` and `width, height <= u16::MAX`.
+fn compute_bounded_dimensions(
+    base_w: f64,
+    base_h: f64,
+    requested_scale: f64,
+    max_pixels: usize,
+) -> Result<(u16, u16, f64, bool)> {
+    if !base_w.is_finite() || !base_h.is_finite() || base_w <= 0.0 || base_h <= 0.0 {
+        return Err(Error::InvalidPdf(
+            "page has non-finite or non-positive dimensions".to_string(),
+        ));
+    }
+    if !requested_scale.is_finite() || requested_scale <= 0.0 {
+        return Err(Error::InvalidPdf(
+            "render scale must be finite and positive".to_string(),
+        ));
+    }
+
+    let max_px = (max_pixels.max(1) as u64).min((u16::MAX as u64) * (u16::MAX as u64));
+    let mut eff_scale = requested_scale.min(8.0);
+    let mut clamped = false;
+
+    // Respect single-axis u16::MAX ceiling preserving aspect ratio.
+    let max_axis_scale = ((u16::MAX as f64) / base_w).min((u16::MAX as f64) / base_h);
+    if eff_scale > max_axis_scale {
+        eff_scale = max_axis_scale;
+        clamped = true;
+    }
+
+    // Respect exact total pixel ceiling (`base_w * base_h * eff_scale^2 <= max_px`) with NO 0.1 floor.
+    let area = base_w * base_h;
+    if area * eff_scale * eff_scale > max_px as f64 {
+        eff_scale = ((max_px as f64) / area).sqrt();
+        clamped = true;
+    }
+
+    let mut width = if clamped {
+        (base_w * eff_scale).floor()
+    } else {
+        (base_w * eff_scale).round()
+    }
+    .clamp(1.0, u16::MAX as f64) as u64;
+
+    let mut height = if clamped {
+        (base_h * eff_scale).floor()
+    } else {
+        (base_h * eff_scale).round()
+    }
+    .clamp(1.0, u16::MAX as f64) as u64;
+
+    // Guarantee exact product invariant even after integer rounding/clamping.
+    if width.saturating_mul(height) > max_px {
+        clamped = true;
+        let shrink = ((max_px as f64) / (width as f64 * height as f64)).sqrt();
+        width = ((width as f64 * shrink).floor() as u64).max(1);
+        height = ((height as f64 * shrink).floor() as u64).max(1);
+        while width.saturating_mul(height) > max_px {
+            if width >= height && width > 1 {
+                width -= 1;
+            } else if height > 1 {
+                height -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Recompute effective scale from final bounded pixels so content fits the exact bitmap.
+    let final_scale = (width as f64 / base_w).min(height as f64 / base_h);
+    Ok((width as u16, height as u16, final_scale, clamped))
 }
 
 /// Render `page` of `doc` at `scale` pixels-per-point under `doc.limits()`, checking `cancel`.
@@ -90,6 +194,19 @@ pub fn render_checked(
     options: RenderOptions,
     cancel: &AtomicBool,
 ) -> Result<Rendered> {
+    let cache = RenderCache::new();
+    render_checked_with_cache(doc, page, scale, options, cancel, &cache)
+}
+
+/// Render `page` of `doc` reusing a shared `RenderCache` across pages in the same worker thread.
+pub fn render_checked_with_cache(
+    doc: &Document,
+    page: usize,
+    scale: f32,
+    options: RenderOptions,
+    cancel: &AtomicBool,
+    cache: &RenderCache<'_>,
+) -> Result<Rendered> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
@@ -99,28 +216,24 @@ pub fn render_checked(
 
     let norm_rot = options.rotation % 360;
     let swap_axes = matches!(norm_rot, 90 | 270);
-    let base_w = if swap_axes { info.height } else { info.width };
-    let base_h = if swap_axes { info.width } else { info.height };
+    let base_w = if swap_axes { info.height } else { info.width } as f64;
+    let base_h = if swap_axes { info.width } else { info.height } as f64;
 
-    let mut eff_scale = scale.clamp(0.1, 8.0);
-    let max_pixels = doc.limits().max_render_pixels.max(1) as f64;
-    let requested_pixels = (base_w as f64 * eff_scale as f64) * (base_h as f64 * eff_scale as f64);
+    let (width, height, eff_scale, resolution_clamped) =
+        compute_bounded_dimensions(base_w, base_h, scale as f64, doc.limits().max_render_pixels)?;
 
     let mut reasons = Vec::new();
-    if requested_pixels > max_pixels {
-        let shrink = (max_pixels / requested_pixels).sqrt() as f32;
-        eff_scale = (eff_scale * shrink).max(0.1);
+    if resolution_clamped {
         reasons.push(PartialReason::PixelBudgetClamped);
         tracing::warn!(
             page,
             requested_scale = scale,
             clamped_scale = eff_scale,
-            "clamped render scale to pixel budget"
+            width,
+            height,
+            "clamped render resolution to pixel budget"
         );
     }
-
-    let width = ((base_w * eff_scale).round() as u32).clamp(1, u16::MAX as u32) as u16;
-    let height = ((base_h * eff_scale).round() as u32).clamp(1, u16::MAX as u32) as u16;
 
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
@@ -136,7 +249,7 @@ pub fn render_checked(
                 InterpreterWarning::UnresolvedAnnotationAppearance => {
                     PartialReason::UnresolvedAnnotationAppearance
                 }
-                _ => PartialReason::UnsupportedFont,
+                _ => PartialReason::UnknownWarning,
             };
             if let Ok(mut guard) = sink_ref.lock() {
                 if !guard.contains(&reason) {
@@ -164,15 +277,14 @@ pub fn render_checked(
     };
 
     let transform = view_rot_transform
-        * Affine::scale_non_uniform(eff_scale as f64, eff_scale as f64)
+        * Affine::scale_non_uniform(eff_scale, eff_scale)
         * raw_page.initial_transform(true).to_kurbo();
 
-    let cache = RenderCache::new();
     let render_settings = RenderSettings::default();
     let mut ctx = RenderContext::new(width, height);
     render_into(
         raw_page,
-        &cache,
+        cache,
         &interpreter_settings,
         &render_settings,
         &mut ctx,
@@ -211,13 +323,14 @@ pub fn render_checked(
             }
         }
     }
-    let partial = !reasons.is_empty();
+    let partial = reasons.iter().any(|r| r.omits_content());
 
     tracing::debug!(
         page,
         width,
         height,
         partial,
+        resolution_clamped,
         "page render completed"
     );
 
@@ -226,25 +339,46 @@ pub fn render_checked(
         height: u32::from(height),
         rgba,
         partial,
+        resolution_clamped,
         reasons,
     })
 }
 
-/// Hue-preserving luminance inversion for comfortable night reading:
-/// maps pure white paper `(255, 255, 255)` to warm dark charcoal `(28, 30, 29)`
-/// and pure black ink `(0, 0, 0)` to soft off-white `(232, 231, 227)` while preserving chroma/hue.
+/// Hue-preserving warm-charcoal luminance inversion for comfortable night reading:
+/// maps pure white paper `(255, 255, 255)` to `(28, 30, 29)` and pure black ink `(0, 0, 0)`
+/// to `(232, 231, 227)` while preserving chroma without channel-clipping hue distortion.
 fn apply_smart_invert(rgba: &mut [u8]) {
+    const PAPER: [f32; 3] = [28.0 / 255.0, 30.0 / 255.0, 29.0 / 255.0];
+    const INK: [f32; 3] = [232.0 / 255.0, 231.0 / 255.0, 227.0 / 255.0];
+
     for px in rgba.as_chunks_mut::<4>().0 {
         let r = px[0] as f32 / 255.0;
         let g = px[1] as f32 / 255.0;
         let b = px[2] as f32 / 255.0;
-        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        // Target luminance mapped cleanly into [0.11, 0.91] to avoid harsh pure black/white glare.
-        let inv_luma = 0.11 + (1.0 - luma) * 0.80;
-        let delta = inv_luma - luma;
-        px[0] = ((r + delta).clamp(0.0, 1.0) * 255.0).round() as u8;
-        px[1] = ((g + delta).clamp(0.0, 1.0) * 255.0).round() as u8;
-        px[2] = ((b + delta).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+
+        // Warm neutral ramp between INK (for luma=0) and PAPER (for luma=1).
+        let base_r = INK[0] + (PAPER[0] - INK[0]) * luma;
+        let base_g = INK[1] + (PAPER[1] - INK[1]) * luma;
+        let base_b = INK[2] + (PAPER[2] - INK[2]) * luma;
+
+        // Chroma deviation from neutral gray; scale uniformly if needed to stay in [0, 1] without hue shift.
+        let cr = r - luma;
+        let cg = g - luma;
+        let cb = b - luma;
+        let mut s = 1.0f32;
+        for (base, c) in [(base_r, cr), (base_g, cg), (base_b, cb)] {
+            if c > 0.0 && base + c > 1.0 {
+                s = s.min((1.0 - base) / c);
+            } else if c < 0.0 && base + c < 0.0 {
+                s = s.min(-base / c);
+            }
+        }
+        s = s.clamp(0.0, 1.0);
+
+        px[0] = ((base_r + cr * s).clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[1] = ((base_g + cg * s).clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[2] = ((base_b + cb * s).clamp(0.0, 1.0) * 255.0).round() as u8;
         px[3] = 255;
     }
 }

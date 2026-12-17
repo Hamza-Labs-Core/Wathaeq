@@ -6,16 +6,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["desktop-clipboard"]
+# Desktop clipboard fallback (`arboard`). Mobile hosts disable this and handle `copy-text`.
+desktop-clipboard = ["dep:arboard"]
+# Exposes worker/testing hooks for workspace tests. Not for external hosts.
+test-probe = []
+
 [dependencies]
 wathaeq-core.workspace = true
 wathaeq-render.workspace = true
 slint.workspace = true
-arboard.workspace = true
+arboard = { workspace = true, optional = true }
 tracing.workspace = true
-
-[features]
-# Exposes worker/testing hooks for workspace tests. Not for external hosts.
-test-probe = []
 
 [dev-dependencies]
 pdf-writer.workspace = true

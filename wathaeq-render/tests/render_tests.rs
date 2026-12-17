@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Rasterization, cancellation, pixel-budget, rotation, and night-paper tests for `wathaeq-render`.
+//! Rasterization, cancellation, hard pixel-budget, rotation, and night-paper tests for `wathaeq-render`.
 
 use pdf_writer::{Content, Name, Pdf, Rect as WriterRect, Ref, Str};
 use std::sync::atomic::AtomicBool;
 use wathaeq_core::{Document, Error, Limits};
-use wathaeq_render::{render_checked, PartialReason, RenderOptions};
+use wathaeq_render::{render_checked, PartialReason, RenderOptions, Rendered};
 
 fn sample_pdf() -> Vec<u8> {
     let mut pdf = Pdf::new();
@@ -26,14 +26,16 @@ fn sample_pdf() -> Vec<u8> {
     }
 
     let mut c = Content::new();
-    // Draw a crisp dark banner rectangle and text.
+    // Draw a crisp blue banner rectangle, a solid pure black square, and text.
     c.set_fill_rgb(0.08, 0.46, 0.71);
     c.rect(20.0, 130.0, 360.0, 50.0);
     c.fill_nonzero();
     c.set_fill_rgb(0.0, 0.0, 0.0);
+    c.rect(20.0, 20.0, 30.0, 30.0);
+    c.fill_nonzero();
     c.begin_text();
     c.set_font(Name(b"F1"), 20.0);
-    c.next_line(24.0, 80.0);
+    c.next_line(60.0, 80.0);
     c.show(Str(b"Wathaeq Pure-Rust PDF Viewer"));
     c.end_text();
     pdf.stream(content, &c.finish());
@@ -50,9 +52,10 @@ fn render_checked_draws_non_blank_page_and_encodes_png() {
     assert_eq!(rendered.width, 800);
     assert_eq!(rendered.height, 400);
     assert!(!rendered.partial);
+    assert!(!rendered.resolution_clamped);
     assert_eq!(rendered.rgba.len(), 800 * 400 * 4);
 
-    // Must contain non-white pixels (the blue banner and black text).
+    // Must contain non-white pixels (the blue banner, black box, and black text).
     let non_white = rendered
         .rgba
         .as_chunks::<4>()
@@ -60,14 +63,28 @@ fn render_checked_draws_non_blank_page_and_encodes_png() {
         .iter()
         .filter(|px| px[0] < 240 || px[1] < 240 || px[2] < 240)
         .count();
-    assert!(non_white > 10_000, "expected drawn banner and text, got {non_white} pixels");
+    assert!(
+        non_white > 10_000,
+        "expected drawn banner and text, got {non_white} pixels"
+    );
 
     let png = rendered.to_png().expect("valid PNG bytes");
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Guard: corrupted RGBA buffer length must return Err instead of panicking.
+    let bad = Rendered {
+        width: 10,
+        height: 10,
+        rgba: vec![0; 12],
+        partial: false,
+        resolution_clamped: false,
+        reasons: Vec::new(),
+    };
+    assert!(bad.to_png().is_err());
 }
 
 #[test]
-fn render_checked_supports_rotation_and_night_paper_inversion() {
+fn render_checked_supports_rotation_and_exact_night_paper_endpoints() {
     let doc = Document::open(sample_pdf(), Limits::attachment()).unwrap();
     let cancel = AtomicBool::new(false);
 
@@ -96,12 +113,17 @@ fn render_checked_supports_rotation_and_night_paper_inversion() {
         &cancel,
     )
     .unwrap();
-    // Corner background pixel (was white 255) should now be dark charcoal (~28).
-    assert!(night.rgba[0] < 50 && night.rgba[1] < 50 && night.rgba[2] < 50);
+    // Pure white corner background pixel must map to exact warm charcoal (28, 30, 29).
+    assert_eq!(&night.rgba[0..4], &[28, 30, 29, 255]);
+
+    // Pure black square at PDF (20..50, 20..50) -> top-left y=150..180, x=20..50 (sample 35, 165)
+    // must map to exact soft off-white (232, 231, 227).
+    let black_idx = (165 * night.width as usize + 35) * 4;
+    assert_eq!(&night.rgba[black_idx..black_idx + 4], &[232, 231, 227, 255]);
 }
 
 #[test]
-fn render_checked_respects_cancellation_and_pixel_budget() {
+fn render_checked_enforces_exact_pixel_ceiling_cancellation_and_rejects_bad_scale() {
     let mut limits = Limits::attachment();
     limits.max_render_pixels = 20_000;
     let doc = Document::open(sample_pdf(), limits).unwrap();
@@ -111,8 +133,37 @@ fn render_checked_respects_cancellation_and_pixel_budget() {
     assert_eq!(err, Error::Cancelled);
 
     let active = AtomicBool::new(false);
+    // Reject NaN, infinite, and non-positive scales cleanly.
+    for bad_scale in [f32::NAN, f32::INFINITY, 0.0, -1.5] {
+        assert!(
+            render_checked(&doc, 0, bad_scale, RenderOptions::default(), &active).is_err(),
+            "expected error for scale {bad_scale}"
+        );
+    }
+
+    // Hard pixel cap: width * height MUST NOT exceed configured 20,000 pixels,
+    // and resolution clamping alone must NOT raise content-missing `partial`.
     let clamped = render_checked(&doc, 0, 4.0, RenderOptions::default(), &active).unwrap();
-    assert!(clamped.partial);
+    assert!(clamped.resolution_clamped);
+    assert!(!clamped.partial);
     assert!(clamped.reasons.contains(&PartialReason::PixelBudgetClamped));
-    assert!((clamped.width as usize) * (clamped.height as usize) <= 21_000);
+    assert!(
+        (clamped.width as usize) * (clamped.height as usize) <= 20_000,
+        "exceeded exact ceiling: {}x{} = {}",
+        clamped.width,
+        clamped.height,
+        (clamped.width as usize) * (clamped.height as usize)
+    );
+
+    // Even a tiny pixel budget (500 px) on a 400x200 page must NOT be overridden by a 0.1 scale floor.
+    let mut tiny = Limits::attachment();
+    tiny.max_render_pixels = 500;
+    let doc_tiny = Document::open(sample_pdf(), tiny).unwrap();
+    let tiny_r = render_checked(&doc_tiny, 0, 1.0, RenderOptions::default(), &active).unwrap();
+    assert!(
+        (tiny_r.width as usize) * (tiny_r.height as usize) <= 500,
+        "0.1 floor must not override pixel budget: {}x{}",
+        tiny_r.width,
+        tiny_r.height
+    );
 }

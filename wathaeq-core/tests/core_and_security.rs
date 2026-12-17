@@ -198,13 +198,29 @@ fn classify_link_blocks_dangerous_schemes_and_flags_punycode() {
         LinkClass::Allowed {
             ref scheme,
             ref host,
-            punycode_host: false
+            punycode_host: false,
+            has_userinfo: false,
+            is_ip_literal: false,
         } if scheme == "https" && host == "bareed.hamzalabs.dev"
     ));
     assert!(matches!(
         classify_link("https://xn--pple-43d.com/login"),
         LinkClass::Allowed {
             punycode_host: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        classify_link("https://bank.com@evil.example/login"),
+        LinkClass::Allowed {
+            has_userinfo: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        classify_link("http://192.168.1.10/admin"),
+        LinkClass::Allowed {
+            is_ip_literal: true,
             ..
         }
     ));

@@ -10,6 +10,7 @@
 pub mod document;
 pub mod error;
 pub mod limits;
+#[cfg(feature = "logging")]
 pub mod logging;
 pub mod outline;
 pub mod search;
@@ -22,7 +23,7 @@ pub use limits::Limits;
 pub use outline::{EmbeddedFile, OutlineItem};
 pub use search::{find_matches, normalize_for_search, SearchMatch};
 pub use security::{
-    classify_link, decode_pdf_string, BlockedActionKind, EncryptionInfo, LinkClass, LinkTarget,
-    SecurityReport, SignatureSummary,
+    classify_link, decode_pdf_string, decode_pdf_string_bounded, BlockedActionKind, EncryptionInfo,
+    LinkClass, LinkTarget, SecurityReport, SignatureSummary,
 };
 pub use text::{Caret, GlyphBox, PageText};

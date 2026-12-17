@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Session tests for `wathaeq-slint` (raster cache, search, selection, link classification, security cues).
+//! Session tests for `wathaeq-slint` (raster cache, rotated coordinates, boundary scroll,
+//! truncation & unverified signature displays, search, selection, and link classification).
 
-use pdf_writer::{Content, Name, Pdf, Rect as WriterRect, Ref, Str};
+use pdf_writer::{Content, Finish, Name, Pdf, Rect as WriterRect, Ref, Str};
 use wathaeq_core::Limits;
-use wathaeq_slint::{ActivatedTarget, Session};
+use wathaeq_slint::{compute_visible_pages, ActivatedTarget, PageMetrics, Session};
 
 fn sample_pdf_with_link() -> Vec<u8> {
     let mut pdf = Pdf::new();
@@ -36,6 +37,7 @@ fn sample_pdf_with_link() -> Vec<u8> {
     pdf.stream(content, &c.finish());
 
     {
+        // PDF Rect [20, 200, 180, 230] on 400x300 page -> unrotated top-left (20..180, 70..100).
         let mut a = pdf.indirect(uri_annot).dict();
         a.pair(Name(b"Subtype"), Name(b"Link"));
         a.insert(Name(b"Rect")).array().items([20.0, 200.0, 180.0, 230.0]);
@@ -56,7 +58,7 @@ fn sample_pdf_with_link() -> Vec<u8> {
 }
 
 #[test]
-fn session_search_highlights_rotation_and_link_safety() {
+fn session_search_highlights_rotated_links_and_link_safety() {
     let mut session = Session::open_with_limits(
         sample_pdf_with_link(),
         Limits::attachment(),
@@ -73,28 +75,132 @@ fn session_search_highlights_rotation_and_link_safety() {
     let (page, _y, status) = session.find("specification", false, false);
     assert_eq!(page, 0);
     assert_eq!(status, "Match 1 of 1");
-    let boxes = session.highlights_for_page(0);
-    assert!(!boxes.is_empty());
-    assert!(boxes.iter().any(|b| b.active));
+    let boxes_0 = session.highlights_for_page(0);
+    assert!(!boxes_0.is_empty());
+    assert!(boxes_0.iter().any(|b| b.active));
 
-    // Safe link activates; javascript: link is blocked silently
-    // PDF y=200..230 on 300pt page maps to rendered top-left y=70..100.
-    assert_eq!(
-        session.activate(0, 50.0, 85.0),
-        Some(ActivatedTarget::ExternalUri(
-            "https://hamzalabs.dev/wathaeq".to_string()
-        ))
-    );
-    // PDF y=100..130 maps to rendered y=170..200.
+    // Safe link activates at 0 deg; javascript: link is blocked silently
+    // Unrotated top-left (x=50, y=85) is inside (20..180, 70..100).
+    let expected = Some(ActivatedTarget::ExternalUri(
+        "https://hamzalabs.dev/wathaeq".to_string(),
+    ));
+    assert_eq!(session.activate(0, 50.0, 85.0), expected);
     assert_eq!(session.activate(0, 50.0, 185.0), None);
 
-    // Rotation swaps metrics
+    // Rotation 90 deg CW: view_w=300, view_h=400.
+    // Unrotated (50, 85) -> rotated (300 - 85 = 215, 50).
     session.set_rotation(90);
     assert_eq!(session.page_metrics()[0].w, 300.0);
     assert_eq!(session.page_metrics()[0].h, 400.0);
+    assert_eq!(session.activate(0, 215.0, 50.0), expected);
+    assert_eq!(session.activate(0, 50.0, 85.0), None, "unrotated click must miss at 90 deg");
+
+    let boxes_90 = session.highlights_for_page(0);
+    assert!(!boxes_90.is_empty());
+    // At 90 deg, highlight width/height swap relative to 0 deg.
+    assert!((boxes_90[0].w - boxes_0[0].h).abs() < 1.0);
+
+    // Rotation 180 deg: (50, 85) -> (400 - 50 = 350, 300 - 85 = 215).
+    session.set_rotation(180);
+    assert_eq!(session.activate(0, 350.0, 215.0), expected);
+
+    // Rotation 270 deg: (50, 85) -> (85, 400 - 50 = 350).
+    session.set_rotation(270);
+    assert_eq!(session.activate(0, 85.0, 350.0), expected);
 
     // Security cue reflects clean document
     let (alert, label, _summary) = session.security_display(false);
     assert!(!alert);
     assert!(label.contains("Protected"));
+}
+
+#[test]
+fn compute_visible_pages_does_not_stick_at_page_boundary() {
+    let metrics = vec![
+        PageMetrics {
+            w: 612.0,
+            h: 792.0,
+            offset: 0.0,
+        },
+        PageMetrics {
+            w: 612.0,
+            h: 792.0,
+            offset: 792.0,
+        },
+        PageMetrics {
+            w: 612.0,
+            h: 792.0,
+            offset: 1584.0,
+        },
+    ];
+    let scale = 1.0;
+    let gap = 18.0;
+    // Jump directly to top of page 1: y = 792 + 18 = 810.
+    let (visible, dominant) = compute_visible_pages(&metrics, 810.0, 700.0, scale, gap);
+    assert_eq!(dominant, Some(1), "jumping to page 2 must not stick on page 1");
+    assert_eq!(visible, vec![1]);
+}
+
+#[test]
+fn truncation_notice_and_unverified_signature_labels_are_honest_in_en_and_ar() {
+    let mut pdf = Pdf::new();
+    let catalog = Ref::new(1);
+    let pages = Ref::new(2);
+    let p0 = Ref::new(3);
+    let p1 = Ref::new(4);
+    let p2 = Ref::new(5);
+    let acro = Ref::new(6);
+    let field = Ref::new(7);
+    let sig = Ref::new(8);
+
+    {
+        let mut cat = pdf.catalog(catalog);
+        cat.pages(pages);
+        cat.pair(Name(b"AcroForm"), acro);
+    }
+    pdf.pages(pages).kids([p0, p1, p2]).count(3);
+    for p in [p0, p1, p2] {
+        let mut page = pdf.page(p);
+        page.media_box(WriterRect::new(0.0, 0.0, 400.0, 400.0));
+        page.parent(pages);
+        page.finish();
+    }
+    {
+        let mut a = pdf.indirect(acro).dict();
+        a.insert(Name(b"Fields")).array().item(field);
+    }
+    {
+        let mut f = pdf.indirect(field).dict();
+        f.pair(Name(b"FT"), Name(b"Sig"));
+        f.pair(Name(b"T"), Str(b"Sig1"));
+        f.pair(Name(b"V"), sig);
+    }
+    {
+        let mut s = pdf.indirect(sig).dict();
+        s.pair(Name(b"Type"), Name(b"Sig"));
+        s.pair(Name(b"Name"), Str(b"Claimed Signer"));
+        s.pair(Name(b"Contents"), Str(b"abcd"));
+        s.insert(Name(b"ByteRange")).array().items([0i32, 10, 20, 10]);
+    }
+
+    let mut limits = Limits::attachment();
+    limits.max_pages = 2;
+    let session = Session::open_with_limits(pdf.finish(), limits, "signed.pdf".to_string())
+        .expect("opens truncated");
+
+    let trunc_en = session.truncation_notice(false);
+    let trunc_ar = session.truncation_notice(true);
+    assert!(trunc_en.contains("2 of 3"), "got {trunc_en}");
+    assert!(trunc_ar.contains("2") && trunc_ar.contains("3"), "got {trunc_ar}");
+
+    let (_alert, label_en, summary_en) = session.security_display(false);
+    let (_, label_ar, _) = session.security_display(true);
+    assert!(
+        label_en.contains("Unverified") || summary_en.contains("Unverified"),
+        "must clearly mark Phase 1 signatures as unverified: {label_en} / {summary_en}"
+    );
+    assert!(
+        label_ar.contains("غير متحققة") || !label_ar.contains("موقّع"),
+        "Arabic label must not claim verified: {label_ar}"
+    );
 }

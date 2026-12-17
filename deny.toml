@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: MPL-2.0
-# License policy for Wathaeq: MPL-2.0 and permissive licenses only (no GPL/AGPL/LGPL-only crates).
+# License, advisory, ban, and source policy for Wathaeq:
+# MPL-2.0 and permissive licenses only (no GPL/AGPL/LGPL-only crates).
 # Slint is used under its royalty-free license (`LicenseRef-Slint-Royalty-free-2.0`).
 
 [graph]
 all-features = false
 
+[advisories]
+version = 2
+ignore = []
+
 [licenses]
+version = 2
 confidence-threshold = 0.8
 allow = [
     "MIT",
@@ -29,3 +35,13 @@ allow = [
 exceptions = [
     { allow = ["Apache-2.0"], crate = "self_cell" },
 ]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -2,6 +2,7 @@
 //! Arabic-aware and case-folded search preserving exact UTF-8 byte offsets into original page text.
 
 use unicode_casefold::UnicodeCaseFold;
+use unicode_normalization::UnicodeNormalization;
 
 /// A single match inside a page's logical UTF-8 text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,7 @@ pub struct SearchMatch {
 ///
 /// Folds:
 /// - Unicode case (`unicode-casefold`)
+/// - Combining accents / Latin NFC decomposition equivalence
 /// - Arabic diacritics (tashkeel `U+064B..=U+065F`, `U+0670`, `U+06D6..=U+06ED`)
 /// - Tatweel (`U+0640`)
 /// - Common alef/hamza/taa-marbuta/alef-maksura variants (`أ إ آ ٱ` -> `ا`, `ى` -> `ي`, `ة` -> `ه`, `ؤ` -> `و`, `ئ` -> `ي`)
@@ -27,22 +29,48 @@ pub fn normalize_for_search(input: &str) -> (String, Vec<(usize, usize)>) {
     let mut normalized = String::with_capacity(input.len());
     let mut map: Vec<(usize, usize)> = Vec::with_capacity(input.len());
 
-    for (byte_idx, ch) in input.char_indices() {
-        let byte_end = byte_idx + ch.len_utf8();
-        if is_ignored_arabic_mark(ch) {
-            continue;
+    // Group base characters with any following combining marks so decomposed Latin (`e` + `\u{0301}`)
+    // normalizes via NFC identically to precomposed (`é`) while preserving exact original UTF-8 spans.
+    let chars: Vec<(usize, char)> = input.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte_idx, ch) = chars[i];
+        let mut group_end = byte_idx + ch.len_utf8();
+        let mut next = i + 1;
+        while next < chars.len() && is_combining_mark(chars[next].1) {
+            let (nb, nc) = chars[next];
+            group_end = nb + nc.len_utf8();
+            next += 1;
         }
-        let mapped = fold_arabic_char(ch);
-        for folded in mapped.case_fold() {
-            let start = normalized.len();
-            normalized.push(folded);
-            for _ in start..normalized.len() {
-                map.push((byte_idx, byte_end));
+
+        let cluster = &input[byte_idx..group_end];
+        for nfc_ch in cluster.nfc() {
+            if is_ignored_arabic_mark(nfc_ch) {
+                continue;
+            }
+            let mapped = fold_arabic_char(nfc_ch);
+            for folded in mapped.case_fold() {
+                let start = normalized.len();
+                normalized.push(folded);
+                for _ in start..normalized.len() {
+                    map.push((byte_idx, group_end));
+                }
             }
         }
+        i = next;
     }
 
     (normalized, map)
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}'
+    )
 }
 
 fn is_ignored_arabic_mark(ch: char) -> bool {
@@ -68,7 +96,8 @@ fn fold_arabic_char(ch: char) -> char {
 }
 
 /// Find all non-overlapping matches of `query` in `haystack`, returning exact UTF-8 byte ranges
-/// in `haystack` (even when Arabic diacritics, tatweel, or Eastern digits appear inside the match).
+/// in `haystack` (even when Arabic diacritics, tatweel, Eastern digits, or expanding case folds
+/// like `ß` -> `ss` appear inside the match).
 pub fn find_matches(page: usize, haystack: &str, query: &str) -> Vec<SearchMatch> {
     let (needle, _) = normalize_for_search(query.trim());
     if needle.is_empty() {
@@ -82,6 +111,8 @@ pub fn find_matches(page: usize, haystack: &str, query: &str) -> Vec<SearchMatch
 
     let mut matches = Vec::new();
     let mut cursor = 0usize;
+    let mut last_orig_end = 0usize;
+
     while cursor <= norm_haystack.len().saturating_sub(needle.len()) {
         let Some(rel) = norm_haystack[cursor..].find(&needle) else {
             break;
@@ -91,11 +122,16 @@ pub fn find_matches(page: usize, haystack: &str, query: &str) -> Vec<SearchMatch
         if let (Some(&(orig_start, _)), Some(&(_, orig_end))) =
             (offset_map.get(norm_start), offset_map.get(norm_end - 1))
         {
-            matches.push(SearchMatch {
-                page,
-                start: orig_start,
-                end: orig_end,
-            });
+            // Enforce non-overlap in original UTF-8 source coordinates so expanding case folds
+            // (`ß` -> `ss`) cannot emit duplicate matches for the same original character.
+            if orig_start >= last_orig_end && orig_end > orig_start {
+                matches.push(SearchMatch {
+                    page,
+                    start: orig_start,
+                    end: orig_end,
+                });
+                last_orig_end = orig_end;
+            }
         }
         cursor = norm_end;
     }

@@ -22,6 +22,9 @@ export struct OutlineEntry {
     title: string,
     page: int,
     depth: int,
+    has-children: bool,
+    expanded: bool,
+    index: int,
 }
 
 export struct AttachmentEntry {
@@ -34,6 +37,7 @@ export struct SignatureEntry {
     signer: string,
     detail: string,
     whole-doc: bool,
+    verified: bool,
 }
 
 component ToolBtn inherits Rectangle {
@@ -47,6 +51,8 @@ component ToolBtn inherits Rectangle {
     height: 30px;
     min-width: 30px;
     border-radius: 5px;
+    border-width: focus-scope.has-focus ? 1.5px : 0px;
+    border-color: root.accent;
     background: active
         ? (dark ? #303330 : #f0f0ed)
         : (touch.has-hover ? (dark ? #2d302e : #f0f0ed) : transparent);
@@ -67,6 +73,16 @@ component ToolBtn inherits Rectangle {
         }
     }
 
+    focus-scope := FocusScope {
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
@@ -83,6 +99,7 @@ export component WathaeqViewer inherits Rectangle {
     in property <int> pages: 0;
     in property <float> paper-width: 612;
     in property <float> paper-height: 792;
+    in property <float> max-paper-width: 612;
     in property <[PageMetrics]> sizes;
     in property <[int]> versions;
     in property <[int]> marks;
@@ -97,14 +114,23 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <float> zoom: 0; // 0 = fit width
     in-out property <int> rotation: 0; // 0, 90, 180, 270
     in-out property <int> current-page: 1;
+    in-out property <bool> single-page-mode: false;
     in-out property <bool> sidebar-open: true;
     in-out property <int> sidebar-tab: 0; // 0=Thumbs, 1=Outline, 2=Attachments, 3=Signatures
     in-out property <bool> security-popover-open: false;
+
+    // Password unlock & safe link confirmation states
+    in-out property <bool> password-required: false;
+    in property <string> password-error: "";
+    in-out property <string> pending-link-url: "";
+    in property <string> pending-link-host: "";
+    in property <bool> pending-link-warning: false;
 
     // Status, search & security cues
     in property <string> status: "";
     in property <string> footer-meta: "";
     in property <string> error-text: "";
+    in property <string> truncation-notice: "";
     in property <float> match-y: 0;
     in property <bool> partial-notice: false;
     in property <bool> security-alert: false;
@@ -127,11 +153,16 @@ export component WathaeqViewer inherits Rectangle {
     pure callback highlights(int, int) -> [HighlightBox];
     callback scrolled(float, float, float, float);
     callback select(int, float, float, bool);
+    callback select-all(int);
     callback copy();
     callback find(string, bool) -> int;
     callback activate(int, float, float);
     callback rotate-changed(int);
     callback invert-changed(bool);
+    callback rtl-changed(bool);
+    callback toggle-outline(int);
+    callback unlock-password(string);
+    callback confirm-link(string);
     callback about();
 
     // Design tokens (from Wathaeq design direction)
@@ -150,10 +181,12 @@ export component WathaeqViewer inherits Rectangle {
     private property <color> border-shield: root.dark ? #2f4039 : #dedbd5;
     private property <color> accent-blue: #1676b6;
     private property <color> accent-green: #16a38d;
+    private property <color> accent-amber: #b98900;
     private property <color> accent-coral: #d97758;
 
+    private property <bool> compact: root.width < 760px;
     private property <length> gap: 18px;
-    private property <length> sidebar-w: root.sidebar-open ? 224px : 0px;
+    private property <length> sidebar-w: root.sidebar-open ? (root.compact ? 184px : 224px) : 0px;
     private property <float> dpr: 1px / 1phx;
 
     pure function page-width(i: int) -> float {
@@ -163,9 +196,10 @@ export component WathaeqViewer inherits Rectangle {
         return max(1, i < sizes.length ? sizes[i].h : paper-height);
     }
 
+    private property <float> fit-width-ref: max(1, max(root.paper-width, root.max-paper-width));
     private property <float> scale: zoom > 0
         ? zoom
-        : max(0.1, floor((book.width / 1px - 44) * 64 / max(1, paper-width)) / 64);
+        : max(0.1, floor((book.width / 1px - 44) * 64 / fit-width-ref) / 64);
     private property <length> stride: paper-height * scale * 1px + root.gap;
     private property <float> view-top: -book.content-y / 1px;
     private property <float> view-height: book.visible-height / 1px;
@@ -176,28 +210,45 @@ export component WathaeqViewer inherits Rectangle {
     changed view-top => { root.report(); }
     changed view-height => { root.report(); }
     changed scale => { root.report(); }
+    changed rtl => {
+        pan.value = root.rtl ? 1 : 0;
+        root.rtl-changed(root.rtl);
+    }
+    changed rotation => {
+        root.rotate-changed(root.rotation);
+    }
+    changed invert-paper => {
+        root.invert-changed(root.invert-paper);
+    }
 
     public function jump(page: int, y: float) {
         if page >= 0 && page < root.pages {
             root.current-page = page + 1;
-            book.content-y = -min(
-                (page < sizes.length
-                    ? sizes[page].offset * root.scale * 1px + page * root.gap
-                    : page * stride)
-                + max(0px, y * root.scale * 1px - book.height / 3),
-                max(0px, book.content-height - book.height)
-            );
+            if !root.single-page-mode {
+                book.content-y = -min(
+                    (page < sizes.length
+                        ? sizes[page].offset * root.scale * 1px + page * root.gap
+                        : page * stride)
+                    + max(0px, y * root.scale * 1px - book.height / 3),
+                    max(0px, book.content-height - book.height)
+                );
+            }
         }
     }
 
     function search(back: bool) {
         let idx = root.find(query.text, back);
-        root.jump(idx, root.match-y);
+        if idx >= 0 {
+            root.jump(idx, root.match-y);
+        }
     }
 
-    function cycle-rotation() {
-        root.rotation = root.rotation >= 270 ? 0 : root.rotation + 90;
-        root.rotate-changed(root.rotation);
+    function step-rotation(ccw: bool) {
+        if ccw {
+            root.rotation = root.rotation <= 0 ? 270 : root.rotation - 90;
+        } else {
+            root.rotation = root.rotation >= 270 ? 0 : root.rotation + 90;
+        }
     }
 
     background: root.bg-paper;
@@ -205,16 +256,28 @@ export component WathaeqViewer inherits Rectangle {
 
     keys := FocusScope {
         key-pressed(e) => {
-            if e.modifiers.control && (e.text == "f" || e.text == "F") {
+            if e.modifiers.control && (e.text == "f" || e.text == "F" || e.text == "ب") {
                 query.focus();
                 return accept;
             }
-            if e.modifiers.control && (e.text == "c" || e.text == "C") {
+            if e.modifiers.control && (e.text == "c" || e.text == "C" || e.text == "ؤ") {
                 root.copy();
                 return accept;
             }
+            if e.modifiers.control && (e.text == "a" || e.text == "A" || e.text == "ش") {
+                root.select-all(max(0, root.current-page - 1));
+                return accept;
+            }
+            if e.modifiers.control && (e.text == "r" || e.text == "R" || e.text == "ق") {
+                root.step-rotation(e.modifiers.shift);
+                return accept;
+            }
+            if e.modifiers.control && (e.text == "g" || e.text == "G" || e.text == "ل") {
+                root.jump(min(root.pages - 1, root.current-page), 0);
+                return accept;
+            }
             if e.modifiers.control && (e.text == "+" || e.text == "=") {
-                root.zoom = min(4.0, root.scale * 1.2);
+                root.zoom = min(8.0, root.scale * 1.2);
                 return accept;
             }
             if e.modifiers.control && e.text == "-" {
@@ -225,9 +288,31 @@ export component WathaeqViewer inherits Rectangle {
                 root.zoom = 0;
                 return accept;
             }
-            if e.text == Key.Escape && root.security-popover-open {
-                root.security-popover-open = false;
+            if e.text == Key.PageDown {
+                root.jump(min(root.pages - 1, root.current-page), 0);
                 return accept;
+            }
+            if e.text == Key.PageUp {
+                root.jump(max(0, root.current-page - 2), 0);
+                return accept;
+            }
+            if e.text == Key.Home {
+                root.jump(0, 0);
+                return accept;
+            }
+            if e.text == Key.End {
+                root.jump(max(0, root.pages - 1), 0);
+                return accept;
+            }
+            if e.text == Key.Escape {
+                if root.security-popover-open {
+                    root.security-popover-open = false;
+                    return accept;
+                }
+                if root.pending-link-url != "" {
+                    root.pending-link-url = "";
+                    return accept;
+                }
             }
             return reject;
         }
@@ -243,8 +328,8 @@ export component WathaeqViewer inherits Rectangle {
             border-width: 0px;
 
             HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
+                padding-left: 10px;
+                padding-right: 10px;
                 spacing: 6px;
                 alignment: space-between;
 
@@ -269,23 +354,23 @@ export component WathaeqViewer inherits Rectangle {
                         vertical-alignment: center;
                     }
 
-                    if root.doc-title != "": Text {
+                    if !root.compact && root.doc-title != "": Text {
                         text: "· " + root.doc-title;
                         font-size: 12px;
                         font-weight: 500;
                         color: root.ink-secondary;
                         vertical-alignment: center;
                         overflow: elide;
-                        max-width: 180px;
+                        max-width: 160px;
                     }
                 }
 
-                // Center group: Page nav + Zoom + Rotate + Search
+                // Center group: Page nav + Zoom + View mode + Rotate + Search
                 HorizontalLayout {
-                    spacing: 6px;
+                    spacing: 5px;
                     alignment: center;
 
-                    // Page navigation pill
+                    // Page navigation pill (mirrors prev/next visually in RTL)
                     Rectangle {
                         height: 30px;
                         border-radius: 5px;
@@ -298,7 +383,7 @@ export component WathaeqViewer inherits Rectangle {
                             padding-right: 6px;
                             spacing: 4px;
                             ToolBtn {
-                                label: "‹";
+                                label: root.rtl ? "›" : "‹";
                                 dark: root.dark;
                                 tip: root.rtl ? "الصفحة السابقة" : "Previous page";
                                 clicked => { root.jump(max(0, root.current-page - 2), 0); }
@@ -313,7 +398,7 @@ export component WathaeqViewer inherits Rectangle {
                                 vertical-alignment: center;
                             }
                             ToolBtn {
-                                label: "›";
+                                label: root.rtl ? "‹" : "›";
                                 dark: root.dark;
                                 tip: root.rtl ? "الصفحة التالية" : "Next page";
                                 clicked => { root.jump(min(root.pages - 1, root.current-page), 0); }
@@ -321,7 +406,7 @@ export component WathaeqViewer inherits Rectangle {
                         }
                     }
 
-                    // Zoom pill
+                    // Zoom pill (up to 800%)
                     Rectangle {
                         height: 30px;
                         border-radius: 5px;
@@ -369,20 +454,28 @@ export component WathaeqViewer inherits Rectangle {
                                 label: "+";
                                 dark: root.dark;
                                 tip: root.rtl ? "تكبير" : "Zoom in";
-                                clicked => { root.zoom = min(4.0, root.scale * 1.2); }
+                                clicked => { root.zoom = min(8.0, root.scale * 1.2); }
                             }
                         }
+                    }
+
+                    ToolBtn {
+                        label: root.single-page-mode ? "▯" : "☰";
+                        dark: root.dark;
+                        active: root.single-page-mode;
+                        tip: root.rtl ? "صفحة واحدة / تمرير متواصل" : "Toggle single-page mode";
+                        clicked => { root.single-page-mode = !root.single-page-mode; }
                     }
 
                     ToolBtn {
                         label: "↻";
                         dark: root.dark;
                         tip: root.rtl ? "تدوير العرض" : "Rotate view";
-                        clicked => { root.cycle-rotation(); }
+                        clicked => { root.step-rotation(false); }
                     }
 
                     query := LineEdit {
-                        width: 175px;
+                        width: root.compact ? 110px : 165px;
                         height: 30px;
                         placeholder-text: root.rtl ? "بحث في المستند" : "Find in document";
                         accepted => { root.search(false); }
@@ -404,7 +497,7 @@ export component WathaeqViewer inherits Rectangle {
 
                 // Trailing group: Security Shield + Copy + Theme + Night Paper + Lang + About
                 HorizontalLayout {
-                    spacing: 5px;
+                    spacing: 4px;
                     alignment: end;
 
                     // Security shield pill
@@ -416,8 +509,8 @@ export component WathaeqViewer inherits Rectangle {
                         border-color: root.security-alert ? root.accent-coral : root.border-shield;
 
                         HorizontalLayout {
-                            padding-left: 9px;
-                            padding-right: 9px;
+                            padding-left: 8px;
+                            padding-right: 8px;
                             spacing: 5px;
                             Text {
                                 text: root.security-alert ? "⚠" : "✓";
@@ -426,7 +519,7 @@ export component WathaeqViewer inherits Rectangle {
                                 color: root.security-alert ? root.accent-coral : root.accent-green;
                                 vertical-alignment: center;
                             }
-                            Text {
+                            if !root.compact: Text {
                                 text: root.security-label != ""
                                     ? root.security-label
                                     : (root.rtl ? "محمي" : "Protected");
@@ -441,6 +534,10 @@ export component WathaeqViewer inherits Rectangle {
                             mouse-cursor: pointer;
                             clicked => { root.security-popover-open = !root.security-popover-open; }
                         }
+
+                        accessible-role: button;
+                        accessible-label: root.security-label != "" ? root.security-label : "Security details";
+                        accessible-action-default => { root.security-popover-open = !root.security-popover-open; }
                     }
 
                     ToolBtn {
@@ -461,10 +558,7 @@ export component WathaeqViewer inherits Rectangle {
                         dark: root.dark;
                         active: root.invert-paper;
                         tip: root.rtl ? "ورق ليلي" : "Night paper contrast";
-                        clicked => {
-                            root.invert-paper = !root.invert-paper;
-                            root.invert-changed(root.invert-paper);
-                        }
+                        clicked => { root.invert-paper = !root.invert-paper; }
                     }
 
                     ToolBtn {
@@ -490,13 +584,79 @@ export component WathaeqViewer inherits Rectangle {
             background: root.border-hairline;
         }
 
-        // Error banner (when opening fails)
+        // Persistent truncation notice banner (non-dismissible when document hit max_pages/budget)
+        if root.truncation-notice != "": Rectangle {
+            background: root.dark ? #3a3118 : #fff6d6;
+            border-width: 1px;
+            border-color: root.accent-amber;
+            HorizontalLayout {
+                padding: 6px;
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: "⚠ " + root.truncation-notice;
+                    color: root.dark ? #fde69a : #523b00;
+                    font-size: 12px;
+                    font-weight: 500;
+                    wrap: word-wrap;
+                    accessible-label: root.truncation-notice;
+                }
+            }
+        }
+
+        // Safe link confirmation bar (when user clicks an external link in standalone mode)
+        if root.pending-link-url != "": Rectangle {
+            background: root.pending-link-warning
+                ? (root.dark ? #3d2222 : #fdecec)
+                : (root.dark ? #1e2d38 : #eaf4fc);
+            border-width: 1px;
+            border-color: root.pending-link-warning ? root.accent-coral : root.accent-blue;
+            HorizontalLayout {
+                padding: 6px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: space-between;
+                Text {
+                    text: (root.pending-link-warning ? "⚠ " : "")
+                        + (root.rtl ? "فتح رابط خارجي: " : "Open external link: ")
+                        + (root.pending-link-host != "" ? root.pending-link-host : root.pending-link-url);
+                    color: root.ink-primary;
+                    font-size: 12px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    ToolBtn {
+                        label: root.rtl ? "فتح" : "Open";
+                        dark: root.dark;
+                        active: true;
+                        clicked => {
+                            let u = root.pending-link-url;
+                            root.pending-link-url = "";
+                            root.confirm-link(u);
+                        }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "إلغاء" : "Cancel";
+                        dark: root.dark;
+                        clicked => { root.pending-link-url = ""; }
+                    }
+                }
+            }
+        }
+
+        // Error banner (when opening or rendering fails)
         if root.error-text != "": Rectangle {
             background: root.dark ? #3d2222 : #fdecec;
             border-width: 1px;
             border-color: root.accent-coral;
             HorizontalLayout {
                 padding: 6px;
+                padding-left: 12px;
+                padding-right: 12px;
                 Text {
                     text: root.error-text;
                     color: root.dark ? #ffc5c5 : #9b1b1b;
@@ -511,14 +671,15 @@ export component WathaeqViewer inherits Rectangle {
             vertical-stretch: 1;
             clip: true;
 
-            // Main scrollable PDF canvas
+            // Main scrollable PDF canvas (Continuous or Single-Page)
             book := ListView {
                 x: root.rtl ? 0px : root.sidebar-w;
                 width: max(0px, parent.width - root.sidebar-w);
                 height: max(0px, parent.height - (pan-bar.visible ? pan-bar.height : 0px));
 
-                for page[i] in root.pages: Rectangle {
-                    height: root.page-height(i) * root.scale * 1px + root.gap;
+                for page[i] in (root.single-page-mode ? (root.pages > 0 ? 1 : 0) : root.pages): Rectangle {
+                    private property <int> page-idx: root.single-page-mode ? max(0, min(root.pages - 1, root.current-page - 1)) : i;
+                    height: root.page-height(page-idx) * root.scale * 1px + root.gap;
                     width: book.width;
                     clip: true;
 
@@ -527,8 +688,8 @@ export component WathaeqViewer inherits Rectangle {
                         x: max(0px, (parent.width - self.width) / 2)
                             - pan.value * max(0px, self.width - parent.width);
                         y: root.gap / 2;
-                        width: root.page-width(i) * root.scale * 1px;
-                        height: root.page-height(i) * root.scale * 1px;
+                        width: root.page-width(page-idx) * root.scale * 1px;
+                        height: root.page-height(page-idx) * root.scale * 1px;
                         border-radius: 4px;
                         background: root.invert-paper ? #1c1e1d : #ffffff;
                         drop-shadow-blur: 16px;
@@ -540,16 +701,20 @@ export component WathaeqViewer inherits Rectangle {
                             width: parent.width;
                             height: parent.height;
                             source: root.raster(
-                                i,
+                                page-idx,
                                 root.scale * root.dpr,
                                 false,
-                                2 * i < root.versions.length ? root.versions[2 * i] : 0
+                                2 * page-idx < root.versions.length ? root.versions[2 * page-idx] : 0
                             );
                             image-fit: fill;
+                            accessible-role: image;
+                            accessible-label: root.rtl
+                                ? ("صفحة " + (page-idx + 1))
+                                : ("Page " + (page-idx + 1));
                         }
 
                         // Text selection and search highlights
-                        for mark in root.highlights(i, i < root.marks.length ? root.marks[i] : 0): Rectangle {
+                        for mark in root.highlights(page-idx, page-idx < root.marks.length ? root.marks[page-idx] : 0): Rectangle {
                             x: mark.x * root.scale * 1px;
                             y: mark.y * root.scale * 1px;
                             width: mark.w * root.scale * 1px;
@@ -568,18 +733,18 @@ export component WathaeqViewer inherits Rectangle {
                                     self.dragging = true;
                                     self.down-x = self.mouse-x;
                                     self.down-y = self.mouse-y;
-                                    root.current-page = i + 1;
-                                    root.select(i, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, false);
+                                    root.current-page = page-idx + 1;
+                                    root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, false);
                                 } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging {
                                     self.dragging = false;
                                     if abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px {
-                                        root.activate(i, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
+                                        root.activate(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
                                     }
                                 }
                             }
                             moved => {
                                 if self.dragging {
-                                    root.select(i, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, true);
+                                    root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, true);
                                 }
                             }
                         }
@@ -587,9 +752,9 @@ export component WathaeqViewer inherits Rectangle {
                 }
             }
 
-            // Horizontal pan slider when zoomed wider than viewport (starts from right in RTL)
+            // Horizontal pan slider when widest page exceeds viewport width (starts from right in RTL)
             pan-bar := Rectangle {
-                visible: root.paper-width * root.scale * 1px > book.width;
+                visible: root.fit-width-ref * root.scale * 1px > book.width;
                 x: book.x;
                 y: parent.height - 22px;
                 width: book.width;
@@ -605,7 +770,7 @@ export component WathaeqViewer inherits Rectangle {
                 }
             }
 
-            // Collapsible Sidebar (224px): Thumbnails | Outline | Attachments | Signatures
+            // Collapsible Sidebar: Thumbnails | Outline | Attachments | Signatures
             if root.sidebar-open: Rectangle {
                 x: root.rtl ? parent.width - root.sidebar-w : 0px;
                 width: root.sidebar-w;
@@ -662,6 +827,11 @@ export component WathaeqViewer inherits Rectangle {
                         for page[i] in root.pages: Rectangle {
                             height: 168px;
                             width: root.sidebar-w - 4px;
+                            accessible-role: button;
+                            accessible-label: root.rtl
+                                ? ("مصغرة الصفحة " + (i + 1))
+                                : ("Thumbnail page " + (i + 1));
+                            accessible-action-default => { root.jump(i, 0); }
 
                             VerticalLayout {
                                 padding: 8px;
@@ -689,7 +859,7 @@ export component WathaeqViewer inherits Rectangle {
                                         image-fit: contain;
                                     }
 
-                                    // Partial page warning pill on thumbnail
+                                    // Partial page warning pill on thumbnail (synced with page partial state)
                                     if root.partial(
                                         i,
                                         0.22 * root.dpr,
@@ -732,15 +902,30 @@ export component WathaeqViewer inherits Rectangle {
                         }
                     }
 
-                    // Tab 1: Outline / Bookmarks
+                    // Tab 1: Collapsible Outline / Bookmarks
                     if root.sidebar-tab == 1: ListView {
                         vertical-stretch: 1;
                         for entry in root.outline: Rectangle {
                             height: 30px;
                             width: root.sidebar-w - 4px;
+                            accessible-role: button;
+                            accessible-label: entry.title;
+                            accessible-action-default => {
+                                if entry.page >= 0 {
+                                    root.jump(entry.page, 0);
+                                }
+                            }
+
                             HorizontalLayout {
-                                padding-left: 10px + entry.depth * 12px;
-                                padding-right: 10px;
+                                padding-left: 8px + entry.depth * 12px;
+                                padding-right: 8px;
+                                spacing: 4px;
+                                if entry.has-children: ToolBtn {
+                                    label: entry.expanded ? "▾" : (root.rtl ? "◂" : "▸");
+                                    dark: root.dark;
+                                    tip: entry.expanded ? "Collapse" : "Expand";
+                                    clicked => { root.toggle-outline(entry.index); }
+                                }
                                 Text {
                                     text: entry.title;
                                     font-size: 12px;
@@ -750,6 +935,8 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
                             TouchArea {
+                                x: entry.has-children ? (38px + entry.depth * 12px) : 0px;
+                                width: max(0px, parent.width - self.x);
                                 mouse-cursor: pointer;
                                 clicked => {
                                     if entry.page >= 0 {
@@ -786,28 +973,92 @@ export component WathaeqViewer inherits Rectangle {
                         }
                     }
 
-                    // Tab 3: Cryptographic Signatures
+                    // Tab 3: Cryptographic Signatures (never claims verified unless `verified == true`)
                     if root.sidebar-tab == 3: ListView {
                         vertical-stretch: 1;
                         for sig in root.signatures: Rectangle {
-                            height: 52px;
+                            height: 60px;
                             width: root.sidebar-w - 4px;
                             VerticalLayout {
                                 padding: 8px;
                                 spacing: 2px;
                                 Text {
-                                    text: (sig.whole-doc ? "✓ " : "⚠ ") + sig.signer;
+                                    text: (sig.verified ? "✓ " : (sig.whole-doc ? "○ " : "⚠ ")) + sig.signer;
                                     font-size: 12px;
                                     font-weight: 600;
-                                    color: sig.whole-doc ? root.accent-green : root.accent-coral;
+                                    color: sig.verified
+                                        ? root.accent-green
+                                        : (sig.whole-doc ? root.accent-amber : root.accent-coral);
                                     overflow: elide;
                                 }
                                 Text {
-                                    text: sig.detail;
+                                    text: sig.verified
+                                        ? (root.rtl ? "توقيع متحقق" : "Verified")
+                                        : (sig.whole-doc
+                                            ? (root.rtl ? "توقيع غير متحقق · يغطي كامل المستند" : "Unverified · full file range")
+                                            : (root.rtl ? "توقيع غير متحقق · تغطية جزئية" : "Unverified · partial range"));
                                     font-size: 10px;
                                     color: root.ink-secondary;
                                     overflow: elide;
                                 }
+                                if sig.detail != "": Text {
+                                    text: sig.detail;
+                                    font-size: 10px;
+                                    color: root.ink-muted;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Password unlock overlay (when opening an encrypted PDF)
+            if root.password-required: Rectangle {
+                width: parent.width;
+                height: parent.height;
+                background: root.dark ? #141615e6 : #f5f4f0e6;
+
+                Rectangle {
+                    width: 340px;
+                    height: 176px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 10px;
+                    background: root.bg-surface;
+                    border-width: 1px;
+                    border-color: root.border-hairline;
+                    drop-shadow-blur: 20px;
+                    drop-shadow-color: #00000033;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Text {
+                            text: root.rtl ? "المستند محمي بكلمة مرور" : "Password-Protected Document";
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: root.ink-primary;
+                        }
+                        pw-input := LineEdit {
+                            input-type: InputType.password;
+                            placeholder-text: root.rtl ? "أدخل كلمة المرور" : "Enter document password";
+                            accepted => { root.unlock-password(self.text); }
+                        }
+                        if root.password-error != "": Text {
+                            text: root.password-error;
+                            font-size: 11px;
+                            color: root.accent-coral;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 6px;
+                            ToolBtn {
+                                label: root.rtl ? "فتح" : "Unlock";
+                                dark: root.dark;
+                                active: true;
+                                clicked => { root.unlock-password(pw-input.text); }
                             }
                         }
                     }
@@ -861,20 +1112,25 @@ export component WathaeqViewer inherits Rectangle {
                     padding: 14px;
                     spacing: 8px;
 
-                    Text {
-                        text: root.rtl ? "حالة أمان المستند" : "Document Security";
-                        font-size: 13px;
-                        font-weight: 600;
-                        color: root.ink-primary;
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: root.rtl ? "حماية المستند" : "Document Protection";
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: root.ink-primary;
+                            vertical-alignment: center;
+                        }
+                        ToolBtn {
+                            label: "×";
+                            dark: root.dark;
+                            clicked => { root.security-popover-open = false; }
+                        }
                     }
 
                     Text {
-                        text: root.security-summary != ""
-                            ? root.security-summary
-                            : (root.rtl
-                                ? "تم فحص المستند: لا توجد نصوص برمجية نشطة."
-                                : "Inspected safely: JavaScript and external actions disabled.");
-                        font-size: 12px;
+                        text: root.security-summary;
+                        font-size: 11px;
                         color: root.ink-secondary;
                         wrap: word-wrap;
                     }
@@ -882,12 +1138,14 @@ export component WathaeqViewer inherits Rectangle {
             }
         }
 
-        // Bottom Status Bar (30px)
+        // Bottom Status Bar (26px)
         Rectangle {
-            height: 30px;
+            height: 1px;
+            background: root.border-hairline;
+        }
+        Rectangle {
+            height: 26px;
             background: root.bg-toolbar;
-            border-width: 1px;
-            border-color: root.border-hairline;
 
             HorizontalLayout {
                 padding-left: 12px;
@@ -895,14 +1153,16 @@ export component WathaeqViewer inherits Rectangle {
                 alignment: space-between;
 
                 Text {
-                    text: root.footer-meta;
+                    text: root.status != "" ? root.status : root.footer-meta;
                     font-size: 11px;
                     color: root.ink-secondary;
                     vertical-alignment: center;
                 }
 
                 Text {
-                    text: root.status;
+                    text: root.rtl
+                        ? ("وثائق · قراءة آمنة · " + Math.round(root.scale * 100) + "%")
+                        : ("Wathaeq · Read-only safe mode · " + Math.round(root.scale * 100) + "%");
                     font-size: 11px;
                     color: root.ink-muted;
                     vertical-alignment: center;

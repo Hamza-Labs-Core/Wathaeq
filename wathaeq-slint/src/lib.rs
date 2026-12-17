@@ -3,17 +3,23 @@
 //!
 //! No desktop `winit` dependency is forced here, so both **Bareed Desktop** and
 //! **Bareed Mobile** can embed `WathaeqViewer` cleanly.
+//!
+//! `#![deny(unsafe_code)]` is used instead of `forbid` solely because the generated
+//! `slint::slint!` macro emits `#[allow(unsafe_code)]` inside its internal VTable glue.
 
 #![deny(unsafe_code)]
 
 use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use wathaeq_core::{classify_link, Document, Limits, LinkClass, LinkTarget, Result, SearchMatch};
-use wathaeq_render::{render_checked, RenderOptions, Rendered};
+use wathaeq_core::{
+    classify_link, Document, Error, Limits, LinkClass, LinkTarget, PageInfo, Rect, Result,
+    SearchMatch,
+};
+use wathaeq_render::{render_checked_with_cache, RenderCache, RenderOptions, Rendered};
 
 pub use wathaeq_render::{PARTIAL_NOTICE, PARTIAL_NOTICE_AR};
 
@@ -38,6 +44,7 @@ slint::slint! {
         in property <int> pages <=> view.pages;
         in property <float> paper-width <=> view.paper-width;
         in property <float> paper-height <=> view.paper-height;
+        in property <float> max-paper-width <=> view.max-paper-width;
         in property <[PageMetrics]> sizes <=> view.sizes;
         in property <[int]> versions <=> view.versions;
         in property <[int]> marks <=> view.marks;
@@ -50,10 +57,17 @@ slint::slint! {
         in-out property <float> zoom <=> view.zoom;
         in-out property <int> rotation <=> view.rotation;
         in-out property <int> current-page <=> view.current-page;
+        in-out property <bool> single-page-mode <=> view.single-page-mode;
         in-out property <bool> sidebar-open <=> view.sidebar-open;
+        in-out property <bool> password-required <=> view.password-required;
+        in property <string> password-error <=> view.password-error;
+        in-out property <string> pending-link-url <=> view.pending-link-url;
+        in property <string> pending-link-host <=> view.pending-link-host;
+        in property <bool> pending-link-warning <=> view.pending-link-warning;
         in property <string> status <=> view.status;
         in property <string> footer-meta <=> view.footer-meta;
         in property <string> error-text <=> view.error-text;
+        in property <string> truncation-notice <=> view.truncation-notice;
         in property <float> match-y <=> view.match-y;
         in property <bool> partial-notice <=> view.partial-notice;
         in property <bool> security-alert <=> view.security-alert;
@@ -70,16 +84,23 @@ slint::slint! {
         }
 
         callback drain();
+        callback drain-search();
         pure callback raster <=> view.raster;
         pure callback partial <=> view.partial;
         pure callback highlights <=> view.highlights;
         callback scrolled <=> view.scrolled;
         callback select <=> view.select;
+        callback select-all <=> view.select-all;
         callback copy <=> view.copy;
+        callback copy-text(string);
         callback find <=> view.find;
         callback activate <=> view.activate;
         callback rotate-changed <=> view.rotate-changed;
         callback invert-changed <=> view.invert-changed;
+        callback rtl-changed <=> view.rtl-changed;
+        callback toggle-outline <=> view.toggle-outline;
+        callback unlock-password <=> view.unlock-password;
+        callback confirm-link <=> view.confirm-link;
         callback link(string);
 
         forward-focus: view;
@@ -138,9 +159,14 @@ struct RenderKey {
 
 impl RenderKey {
     fn new(page: usize, scale: f32, thumbnail: bool, options: RenderOptions) -> Self {
+        let clamped = if scale.is_finite() {
+            scale.clamp(0.05, 8.0)
+        } else {
+            1.0
+        };
         Self {
             page,
-            scale_q: (scale.clamp(0.1, 8.0) * 64.0).round() as u32,
+            scale_q: ((clamped * 64.0).round() as u32).max(1),
             thumbnail,
             rotation: options.rotation % 360,
             invert_paper: options.invert_paper,
@@ -148,7 +174,7 @@ impl RenderKey {
     }
 
     fn scale(&self) -> f32 {
-        (self.scale_q as f32 / 64.0).max(0.1)
+        (self.scale_q as f32 / 64.0).max(0.015625)
     }
 }
 
@@ -159,6 +185,8 @@ struct CachedPage {
     bytes: usize,
 }
 
+/// Bounded LRU bitmap cache that strictly enforces `used <= budget` and prefers keeping
+/// currently visible pages resident.
 struct LruCache {
     budget: usize,
     used: usize,
@@ -182,18 +210,29 @@ impl LruCache {
         Some(res)
     }
 
-    fn insert(&mut self, key: RenderKey, pixels: Pixels, partial: bool) {
+    /// Insert an entry while strictly keeping `used <= budget`. Returns `false` if the single
+    /// entry exceeds `budget` (so existing entries are NOT wiped and `budget` is never exceeded).
+    fn insert(&mut self, key: RenderKey, pixels: Pixels, partial: bool, pinned: &[usize]) -> bool {
+        let bytes = (pixels.width() as usize)
+            .saturating_mul(pixels.height() as usize)
+            .saturating_mul(4);
+        if bytes > self.budget {
+            return false;
+        }
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             if let Some(old) = self.entries.remove(pos) {
                 self.used = self.used.saturating_sub(old.bytes);
             }
         }
-        let bytes = (pixels.width() as usize)
-            .saturating_mul(pixels.height() as usize)
-            .saturating_mul(4);
+        // Evict non-visible entries first; fall back to oldest pinned entry only if needed.
         while !self.entries.is_empty() && self.used + bytes > self.budget {
-            if let Some(oldest) = self.entries.pop_front() {
-                self.used = self.used.saturating_sub(oldest.bytes);
+            let victim = self
+                .entries
+                .iter()
+                .position(|e| !pinned.contains(&e.key.page))
+                .unwrap_or(0);
+            if let Some(evicted) = self.entries.remove(victim) {
+                self.used = self.used.saturating_sub(evicted.bytes);
             }
         }
         self.used = self.used.saturating_add(bytes);
@@ -203,56 +242,125 @@ impl LruCache {
             partial,
             bytes,
         });
+        true
     }
 
     fn clear(&mut self) {
         self.entries.clear();
         self.used = 0;
     }
+
+    #[cfg(any(test, feature = "test-probe"))]
+    fn used_bytes(&self) -> usize {
+        self.used
+    }
+
+    #[cfg(any(test, feature = "test-probe"))]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
-/// LIFO coalescing render queue with cooperative cancellation of superseded jobs.
+/// Generation-tagged LIFO coalescing render queue with completion retirement and off-screen pruning.
+///
+/// Unlike a sticky `desired` map, every job retires cleanly on completion or failure so
+/// pages evicted by LRU always re-enqueue and re-render on revisit.
 #[derive(Default)]
 struct Requests {
-    desired: HashMap<(usize, bool), RenderKey>,
-    queue: VecDeque<RenderKey>,
-    running: Option<(RenderKey, Arc<AtomicBool>)>,
+    generation: u64,
+    pending: VecDeque<(u64, RenderKey)>,
+    in_flight: Option<(u64, RenderKey, Arc<AtomicBool>)>,
 }
 
 impl Requests {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn request(&mut self, key: RenderKey) -> bool {
-        let slot = (key.page, key.thumbnail);
-        if self.desired.insert(slot, key) == Some(key) {
+        let gen = self.generation;
+        if let Some((fg, fk, _)) = &self.in_flight {
+            if *fg == gen && *fk == key {
+                return false;
+            }
+        }
+        if self.pending.iter().any(|&(g, k)| g == gen && k == key) {
             return false;
         }
+        let slot = (key.page, key.thumbnail);
         self.abandon(slot);
-        self.queue.retain(|j| (j.page, j.thumbnail) != slot);
-        self.queue.push_back(key);
+        self.pending.retain(|&(_, j)| (j.page, j.thumbnail) != slot);
+        self.pending.push_back((gen, key));
         true
     }
 
-    fn start(&mut self) -> Option<(RenderKey, Arc<AtomicBool>)> {
-        let job = self.queue.pop_back()?;
+    fn start(&mut self) -> Option<(u64, RenderKey, Arc<AtomicBool>)> {
+        let (gen, job) = self.pending.pop_back()?;
         let stop = Arc::new(AtomicBool::new(false));
-        self.running = Some((job, stop.clone()));
-        Some((job, stop))
+        self.in_flight = Some((gen, job, stop.clone()));
+        Some((gen, job, stop))
+    }
+
+    fn finish(&mut self, gen: u64, key: RenderKey) {
+        if let Some((fg, fk, _)) = &self.in_flight {
+            if *fg == gen && *fk == key {
+                self.in_flight = None;
+            }
+        }
     }
 
     fn abandon(&mut self, slot: (usize, bool)) {
-        if let Some((job, stop)) = &self.running {
+        if let Some((_, job, stop)) = &self.in_flight {
             if (job.page, job.thumbnail) == slot {
                 stop.store(true, Ordering::Relaxed);
             }
         }
     }
 
-    fn clear_all(&mut self) {
-        self.desired.clear();
-        self.queue.clear();
-        if let Some((_, stop)) = &self.running {
-            stop.store(true, Ordering::Relaxed);
+    fn prune_offscreen(&mut self, visible: &[usize]) {
+        let (Some(&min_v), Some(&max_v)) = (visible.iter().min(), visible.iter().max()) else {
+            return;
+        };
+        let lo = min_v.saturating_sub(1);
+        let hi = max_v.saturating_add(1);
+        self.pending
+            .retain(|&(_, k)| k.thumbnail || (k.page >= lo && k.page <= hi));
+        if let Some((_, job, stop)) = &self.in_flight {
+            if !job.thumbnail && (job.page < lo || job.page > hi) {
+                stop.store(true, Ordering::Relaxed);
+            }
         }
     }
+
+    fn clear_all(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending.clear();
+        if let Some((_, _, stop)) = &self.in_flight {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.generation
+    }
+}
+
+enum RenderOutcome {
+    Ready {
+        gen: u64,
+        key: RenderKey,
+        pixels: Pixels,
+        partial: bool,
+    },
+    Failed {
+        gen: u64,
+        key: RenderKey,
+    },
+}
+
+struct SearchOutcome {
+    gen: u64,
+    query: String,
+    matches: Vec<SearchMatch>,
+    backward: bool,
+    rtl: bool,
 }
 
 /// Interactive state bridging a `Document` with `WathaeqViewer`.
@@ -269,6 +377,7 @@ pub struct Session {
     last_query: String,
     visible_pages: Vec<usize>,
     partial_pages: HashMap<usize, bool>,
+    collapsed_outline: HashSet<usize>,
 }
 
 impl Session {
@@ -279,7 +388,17 @@ impl Session {
 
     /// Open a PDF document with explicit `limits` and display filename/title.
     pub fn open_with_limits(bytes: Vec<u8>, limits: Limits, filename: String) -> Result<Self> {
-        let doc = Arc::new(Document::open(bytes, limits)?);
+        Self::open_with_password(bytes, "", limits, filename)
+    }
+
+    /// Open a password-protected or unprotected PDF document with explicit `password` and `limits`.
+    pub fn open_with_password(
+        bytes: Vec<u8>,
+        password: &str,
+        limits: Limits,
+        filename: String,
+    ) -> Result<Self> {
+        let doc = Arc::new(Document::open_with_password(bytes, password, limits)?);
         let title = doc
             .metadata()
             .title
@@ -299,6 +418,7 @@ impl Session {
             last_query: String::new(),
             visible_pages: vec![0],
             partial_pages: HashMap::new(),
+            collapsed_outline: HashSet::new(),
         })
     }
 
@@ -317,22 +437,24 @@ impl Session {
         self.options
     }
 
-    /// Update view-only rotation (`0`, `90`, `180`, `270`), clearing cached bitmaps.
+    /// Update view-only rotation (`0`, `90`, `180`, `270`), clearing cached bitmaps and partial flags.
     pub fn set_rotation(&mut self, rotation: u16) {
         let norm = rotation % 360;
         if self.options.rotation != norm {
             self.options.rotation = norm;
             self.page_cache.clear();
             self.thumb_cache.clear();
+            self.partial_pages.clear();
         }
     }
 
-    /// Toggle night-reading paper inversion, clearing cached bitmaps.
+    /// Toggle night-reading paper inversion, clearing cached bitmaps and partial flags.
     pub fn set_invert_paper(&mut self, invert: bool) {
         if self.options.invert_paper != invert {
             self.options.invert_paper = invert;
             self.page_cache.clear();
             self.thumb_cache.clear();
+            self.partial_pages.clear();
         }
     }
 
@@ -353,9 +475,48 @@ impl Session {
         out
     }
 
+    /// Widest rotated page width across the document (for mixed-width fit & horizontal panning).
+    pub fn max_page_width(&self) -> f32 {
+        self.page_metrics()
+            .iter()
+            .map(|m| m.w)
+            .fold(1.0f32, f32::max)
+    }
+
+    /// Clamp a requested render scale so the resulting RGBA bitmap fits comfortably inside its cache budget.
+    fn fit_scale_to_cache(&self, page: usize, requested: f32, thumbnail: bool) -> f32 {
+        let budget = if thumbnail {
+            self.thumb_cache.budget
+        } else {
+            self.page_cache.budget
+        };
+        let Ok(info) = self.doc.page_info(page) else {
+            return requested;
+        };
+        let swap = matches!(self.options.rotation, 90 | 270);
+        let (bw, bh) = if swap {
+            (info.height as f64, info.width as f64)
+        } else {
+            (info.width as f64, info.height as f64)
+        };
+        // Keep each individual page under half the page cache (or full budget if very small) so
+        // two visible pages can coexist without evicting each other in a loop.
+        let entry_cap_bytes = if thumbnail {
+            budget
+        } else {
+            (budget / 2).max(1024 * 1024)
+        };
+        let max_px = (entry_cap_bytes / 4) as f64;
+        let area = (bw * bh).max(1.0);
+        let max_scale = (max_px / area).sqrt() as f32;
+        requested.min(max_scale).max(0.05)
+    }
+
     /// Synchronous raster adapter for headless tests and custom hosts.
     pub fn raster_sync(&mut self, page: usize, scale: f32, thumbnail: bool) -> Option<Image> {
-        let key = RenderKey::new(page, scale, thumbnail, self.options);
+        let bounded_scale = self.fit_scale_to_cache(page, scale, thumbnail);
+        let key = RenderKey::new(page, bounded_scale, thumbnail, self.options);
+        let pinned = self.visible_pages.clone();
         let cache = if thumbnail {
             &mut self.thumb_cache
         } else {
@@ -369,25 +530,38 @@ impl Session {
         }
 
         let cancel = AtomicBool::new(false);
-        let rendered = render_checked(&self.doc, page, key.scale(), self.options, &cancel).ok()?;
+        let render_cache = RenderCache::new();
+        let rendered = render_checked_with_cache(
+            &self.doc,
+            page,
+            key.scale(),
+            self.options,
+            &cancel,
+            &render_cache,
+        )
+        .ok()?;
         let pixels = rendered_to_pixels(&rendered);
         let partial = rendered.partial;
-        cache.insert(key, pixels.clone(), partial);
+        cache.insert(key, pixels.clone(), partial, &pinned);
         if !thumbnail {
             self.partial_pages.insert(page, partial);
         }
         Some(Image::from_rgba8(pixels))
     }
 
-    /// True if any currently visible page rendered partially.
+    /// True if any currently visible page rendered partially (content omitted).
     pub fn any_visible_partial(&self) -> bool {
         self.visible_pages
             .iter()
             .any(|p| self.partial_pages.get(p).copied().unwrap_or(false))
     }
 
-    /// Update pointer selection on `page` at `(x, y)` in rendered page points.
-    pub fn select(&mut self, page: usize, x: f32, y: f32, extend: bool) {
+    /// Update pointer selection on `page` at `(vx, vy)` in *rotated view* page points.
+    pub fn select(&mut self, page: usize, vx: f32, vy: f32, extend: bool) {
+        let Ok(info) = self.doc.page_info(page) else {
+            return;
+        };
+        let (x, y) = view_to_page(info, self.options.rotation, vx, vy);
         let Ok(pt) = self.doc.page_text(page) else {
             return;
         };
@@ -413,6 +587,17 @@ impl Session {
         }
     }
 
+    /// Select all text on `page` (for `Ctrl+A`).
+    pub fn select_all(&mut self, page: usize) {
+        let Ok(pt) = self.doc.page_text(page) else {
+            return;
+        };
+        if !pt.text.is_empty() {
+            self.selection_anchor = Some((page, 0));
+            self.selection = Some((page, 0, pt.text.len()));
+        }
+    }
+
     /// Return the currently selected logical UTF-8 text, if any.
     pub fn selected_text(&self) -> Option<String> {
         let (page, start, end) = self.selection?;
@@ -425,13 +610,31 @@ impl Session {
         }
     }
 
-    /// Run or step through Arabic-aware search matches, returning `(page_index, y_offset, status)`.
+    /// Run or step through Arabic-aware search matches, returning `(page_index, rotated_y_offset, status)`.
     pub fn find(&mut self, query: &str, backward: bool, rtl: bool) -> (i32, f32, String) {
         if query != self.last_query {
             self.last_query = query.to_string();
             self.matches = self.doc.search(query);
             self.active_match = None;
         }
+        self.step_match(query, backward, rtl)
+    }
+
+    /// Apply search results produced on a background worker and step to the requested match.
+    fn apply_search_results(
+        &mut self,
+        query: String,
+        matches: Vec<SearchMatch>,
+        backward: bool,
+        rtl: bool,
+    ) -> (i32, f32, String) {
+        self.last_query = query.clone();
+        self.matches = matches;
+        self.active_match = None;
+        self.step_match(&query, backward, rtl)
+    }
+
+    fn step_match(&mut self, query: &str, backward: bool, rtl: bool) -> (i32, f32, String) {
         if self.matches.is_empty() {
             let msg = if query.trim().is_empty() {
                 String::new()
@@ -468,20 +671,51 @@ impl Session {
         let m = self.matches[next];
         let y = self
             .doc
-            .page_text(m.page)
+            .page_info(m.page)
             .ok()
-            .and_then(|pt| pt.selection_rects(m.start..m.end).first().map(|r| r.y))
+            .and_then(|info| {
+                let pt = self.doc.page_text(m.page).ok()?;
+                let r = *pt.selection_rects(m.start..m.end).first()?;
+                Some(page_rect_to_view(info, self.options.rotation, r).y)
+            })
             .unwrap_or(0.0);
-        let status = if rtl {
-            format!("النتيجة {} من {}", next + 1, len)
-        } else {
-            format!("Match {} of {}", next + 1, len)
-        };
+        let status = self.format_search_status(rtl);
         (m.page as i32, y, status)
     }
 
-    /// Return all highlight rectangles (search matches + text selection) for `page`.
+    /// Format current search match status in EN or AR (for runtime language switches).
+    pub fn format_search_status(&self, rtl: bool) -> String {
+        if self.last_query.trim().is_empty() {
+            return String::new();
+        }
+        if self.matches.is_empty() {
+            return if rtl {
+                "لا توجد نتائج".to_string()
+            } else {
+                "No matches".to_string()
+            };
+        }
+        let idx = self.active_match.unwrap_or(0) + 1;
+        let len = self.matches.len();
+        if rtl {
+            format!("النتيجة {idx} من {len}")
+        } else {
+            format!("Match {idx} of {len}")
+        }
+    }
+
+    /// Return all highlight rectangles (search matches + text selection) in *rotated view* points.
+    ///
+    /// Returns immediately without extracting text when neither search nor selection targets `page`.
     pub fn highlights_for_page(&self, page: usize) -> Vec<HighlightBox> {
+        let has_match = self.matches.iter().any(|m| m.page == page);
+        let has_selection = self.selection.is_some_and(|(p, _, _)| p == page);
+        if !has_match && !has_selection {
+            return Vec::new();
+        }
+        let Ok(info) = self.doc.page_info(page) else {
+            return Vec::new();
+        };
         let Ok(pt) = self.doc.page_text(page) else {
             return Vec::new();
         };
@@ -491,11 +725,12 @@ impl Session {
             if m.page == page {
                 let active = self.active_match == Some(idx);
                 for r in pt.selection_rects(m.start..m.end) {
+                    let vr = page_rect_to_view(info, self.options.rotation, r);
                     out.push(HighlightBox {
-                        x: r.x,
-                        y: r.y,
-                        w: r.w,
-                        h: r.h,
+                        x: vr.x,
+                        y: vr.y,
+                        w: vr.w,
+                        h: vr.h,
                         active,
                     });
                 }
@@ -505,11 +740,12 @@ impl Session {
         if let Some((sel_page, start, end)) = self.selection {
             if sel_page == page {
                 for r in pt.selection_rects(start..end) {
+                    let vr = page_rect_to_view(info, self.options.rotation, r);
                     out.push(HighlightBox {
-                        x: r.x,
-                        y: r.y,
-                        w: r.w,
-                        h: r.h,
+                        x: vr.x,
+                        y: vr.y,
+                        w: vr.w,
+                        h: vr.h,
                         active: false,
                     });
                 }
@@ -519,8 +755,11 @@ impl Session {
         out
     }
 
-    /// Resolve a user click on `page` at `(x, y)` into an internal jump or safe external URI.
-    pub fn activate(&self, page: usize, x: f32, y: f32) -> Option<ActivatedTarget> {
+    /// Resolve a user click on `page` at `(vx, vy)` in *rotated view* points into an internal jump
+    /// or classified external URI.
+    pub fn activate(&self, page: usize, vx: f32, vy: f32) -> Option<ActivatedTarget> {
+        let info = self.doc.page_info(page).ok()?;
+        let (x, y) = view_to_page(info, self.options.rotation, vx, vy);
         let link = self.doc.link_at(page, x, y).ok()??;
         match &link.target {
             LinkTarget::InternalPage(target_page) => Some(ActivatedTarget::JumpPage(*target_page)),
@@ -538,21 +777,104 @@ impl Session {
         }
     }
 
+    /// Persistent localized truncation notice when the document hit page/object budgets.
+    pub fn truncation_notice(&self, rtl: bool) -> String {
+        if !self.doc.truncated() {
+            return String::new();
+        }
+        let shown = self.doc.page_count();
+        let total = self.doc.total_pages();
+        if total > shown {
+            if rtl {
+                format!("تم اقتطاع المستند للحماية: عرض {shown} من أصل {total} صفحة")
+            } else {
+                format!("Document truncated for safety: showing {shown} of {total} pages")
+            }
+        } else if rtl {
+            "تم اقتطاع فحص المستند بعد بلوغ حدود الأمان".to_string()
+        } else {
+            "Document inspection was truncated under safety budgets".to_string()
+        }
+    }
+
+    /// Localized footer summary string.
+    pub fn footer_meta(&self, rtl: bool) -> String {
+        let shown = self.doc.page_count();
+        let total = self.doc.total_pages();
+        let ver = &self.doc.metadata().pdf_version;
+        if total > shown {
+            if rtl {
+                format!("PDF {ver} · {shown} / {total} صفحة (مقتطع)")
+            } else {
+                format!("PDF {ver} · {shown}/{total} pages (truncated)")
+            }
+        } else if rtl {
+            format!("PDF {ver} · {shown} صفحة")
+        } else {
+            format!("PDF {ver} · {shown} pages")
+        }
+    }
+
+    /// Toggle collapse/expand state of a bookmark entry and return the updated visible outline rows.
+    pub fn toggle_outline_node(&mut self, index: usize) -> Vec<OutlineEntry> {
+        if !self.collapsed_outline.remove(&index) {
+            self.collapsed_outline.insert(index);
+        }
+        self.visible_outline()
+    }
+
+    /// Build the visible outline rows honoring collapsed ancestor branches.
+    pub fn visible_outline(&self) -> Vec<OutlineEntry> {
+        let mut out = Vec::new();
+        let mut skip_deeper_than: Option<usize> = None;
+        for (idx, item) in self.doc.outline().iter().enumerate() {
+            if let Some(d) = skip_deeper_than {
+                if item.depth > d {
+                    continue;
+                }
+                skip_deeper_than = None;
+            }
+            let expanded = !self.collapsed_outline.contains(&idx);
+            if item.has_children && !expanded {
+                skip_deeper_than = Some(item.depth);
+            }
+            out.push(OutlineEntry {
+                title: item.title.clone().into(),
+                page: item.page.map(|p| p as i32).unwrap_or(-1),
+                depth: item.depth as i32,
+                has_children: item.has_children,
+                expanded,
+                index: idx as i32,
+            });
+        }
+        out
+    }
+
     /// Build localized security badge label and detailed summary from `Document::security_report`.
+    ///
+    /// Never displays unverified signatures as verified.
     pub fn security_display(&self, rtl: bool) -> (bool, String, String) {
         let r = self.doc.security_report();
-        let alert = r.has_neutralized_active_content();
-        let label = if alert {
+        let any_partial_sig = r.signatures.iter().any(|s| !s.covers_whole_document);
+        let alert = r.has_neutralized_active_content() || r.encryption.weak_cipher || any_partial_sig;
+        let label = if r.has_neutralized_active_content() {
+            let count = r.javascript_count.max(r.blocked_actions.len());
             if rtl {
-                format!("تم حظر {} إجراء نشط", r.javascript_count.max(r.blocked_actions.len()))
+                format!("تم حظر {count} إجراء نشط")
             } else {
-                format!("{} active item(s) blocked", r.javascript_count.max(r.blocked_actions.len()))
+                format!("{count} active item(s) blocked")
+            }
+        } else if r.encryption.weak_cipher {
+            if rtl {
+                "تشفير قديم ضعيف".to_string()
+            } else {
+                "Legacy weak encryption".to_string()
             }
         } else if !r.signatures.is_empty() {
             if rtl {
-                format!("موقّع ({})", r.signatures.len())
+                format!("توقيعات غير متحققة ({})", r.signatures.len())
             } else {
-                format!("Signed ({})", r.signatures.len())
+                format!("Unverified signatures ({})", r.signatures.len())
             }
         } else if rtl {
             "محمي · بدون نصوص برمجية".to_string()
@@ -560,9 +882,20 @@ impl Session {
             "Protected · No scripts".to_string()
         };
 
+        let enc_line = if r.encryption.encrypted {
+            let cipher = r.encryption.cipher.as_deref().unwrap_or("Encrypted");
+            if rtl {
+                format!("\nالتشفير: {cipher}")
+            } else {
+                format!("\nEncryption: {cipher}")
+            }
+        } else {
+            String::new()
+        };
+
         let summary = if rtl {
             format!(
-                "إصدار PDF {}\nنصوص جافاسكربت محظورة: {}\nإجراءات محظورة: {}\nالتوقيعات: {}\nالمرفقات: {}",
+                "إصدار PDF {}{enc_line}\nنصوص جافاسكربت محظورة: {}\nإجراءات محظورة: {}\nتوقيعات غير متحققة: {}\nالمرفقات: {}",
                 self.doc.metadata().pdf_version,
                 r.javascript_count,
                 r.blocked_actions.len(),
@@ -571,7 +904,7 @@ impl Session {
             )
         } else {
             format!(
-                "PDF {}\nJavaScript blocked: {}\nBlocked actions: {}\nSignatures: {}\nEmbedded files: {}",
+                "PDF {}{enc_line}\nJavaScript blocked: {}\nBlocked actions: {}\nUnverified signatures: {}\nEmbedded files: {}",
                 self.doc.metadata().pdf_version,
                 r.javascript_count,
                 r.blocked_actions.len(),
@@ -582,6 +915,76 @@ impl Session {
 
         (alert, label, summary)
     }
+
+    /// Test-only helper exposing cache byte usage to verify LRU bounds.
+    #[cfg(any(test, feature = "test-probe"))]
+    pub fn page_cache_stats(&self) -> (usize, usize) {
+        (self.page_cache.used_bytes(), self.page_cache.len())
+    }
+}
+
+/// Transform rotated view-space page point `(vx, vy)` back into unrotated page points `(px, py)`.
+pub fn view_to_page(info: PageInfo, rotation: u16, vx: f32, vy: f32) -> (f32, f32) {
+    match rotation % 360 {
+        90 => (vy, info.height - vx),
+        180 => (info.width - vx, info.height - vy),
+        270 => (info.width - vy, vx),
+        _ => (vx, vy),
+    }
+}
+
+/// Transform an unrotated page-space rectangle into rotated view-space coordinates.
+pub fn page_rect_to_view(info: PageInfo, rotation: u16, r: Rect) -> Rect {
+    match rotation % 360 {
+        90 => Rect {
+            x: (info.height - (r.y + r.h)).max(0.0),
+            y: r.x.max(0.0),
+            w: r.h,
+            h: r.w,
+        },
+        180 => Rect {
+            x: (info.width - (r.x + r.w)).max(0.0),
+            y: (info.height - (r.y + r.h)).max(0.0),
+            w: r.w,
+            h: r.h,
+        },
+        270 => Rect {
+            x: r.y.max(0.0),
+            y: (info.width - (r.x + r.w)).max(0.0),
+            w: r.h,
+            h: r.w,
+        },
+        _ => r,
+    }
+}
+
+/// Determine visible pages and dominant current page using half-open overlap excluding inter-page gaps,
+/// so jumping cleanly to the top of page `N` never sticks on page `N - 1`.
+pub fn compute_visible_pages(
+    metrics: &[PageMetrics],
+    view_top: f32,
+    view_h: f32,
+    scale: f32,
+    gap: f32,
+) -> (Vec<usize>, Option<usize>) {
+    let view_bottom = view_top + view_h.max(1.0);
+    let mut visible = Vec::new();
+    let mut best: Option<(usize, f32)> = None;
+
+    for (idx, m) in metrics.iter().enumerate() {
+        let row_top = m.offset * scale + (idx as f32) * gap;
+        let sheet_top = row_top + gap * 0.5;
+        let sheet_bottom = sheet_top + m.h * scale;
+        let overlap = sheet_bottom.min(view_bottom) - sheet_top.max(view_top);
+        if overlap > 0.5 {
+            visible.push(idx);
+            if best.is_none_or(|(_, best_ov)| overlap > best_ov) {
+                best = Some((idx, overlap));
+            }
+        }
+    }
+
+    (visible, best.map(|(i, _)| i))
 }
 
 /// Action returned when clicking an interactive element in the viewer.
@@ -597,13 +1000,70 @@ fn rendered_to_pixels(r: &Rendered) -> Pixels {
     SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&r.rgba, r.width, r.height)
 }
 
-/// Build and wire a standalone `ViewerWindow` with background worker rendering.
+/// Build and wire a standalone `ViewerWindow` with background worker rendering and search.
 pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, slint::PlatformError> {
     let win = ViewerWindow::new()?;
+    bind_session(&win, session, rtl)?;
+    Ok(win)
+}
+
+/// Build a `ViewerWindow` prompting for a password before unlocking `bytes`.
+pub fn window_locked(
+    bytes: Vec<u8>,
+    limits: Limits,
+    filename: String,
+    rtl: bool,
+) -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    let win = ViewerWindow::new()?;
+    win.set_rtl(rtl);
+    win.set_doc_title(filename.clone().into());
+    win.set_password_required(true);
+
+    let weak = win.as_weak();
+    let bytes = Rc::new(bytes);
+    win.on_unlock_password(move |pw| {
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        let rtl_now = w.get_rtl();
+        match Session::open_with_password((*bytes).clone(), pw.as_str(), limits, filename.clone()) {
+            Ok(session) => {
+                w.set_password_error("".into());
+                w.set_password_required(false);
+                if let Err(err) = bind_session(&w, session, rtl_now) {
+                    w.set_error_text(format!("Viewer setup error: {err}").into());
+                }
+            }
+            Err(Error::PasswordRequired) => {
+                w.set_password_error(
+                    if rtl_now {
+                        "كلمة المرور غير صحيحة. حاول مرة أخرى."
+                    } else {
+                        "Incorrect password. Please try again."
+                    }
+                    .into(),
+                );
+            }
+            Err(err) => {
+                w.set_password_error(format!("{err}").into());
+            }
+        }
+    });
+
+    Ok(win)
+}
+
+/// Populate `win` properties and wire all background render/search/interaction callbacks for `session`.
+fn bind_session(
+    win: &ViewerWindow,
+    session: Session,
+    rtl: bool,
+) -> std::result::Result<(), slint::PlatformError> {
     win.set_rtl(rtl);
 
     let page_count = session.document().page_count();
     let metrics = session.page_metrics();
+    let max_w = session.max_page_width();
     let (paper_w, paper_h) = metrics
         .first()
         .map(|m| (m.w, m.h))
@@ -613,6 +1073,7 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
     win.set_pages(page_count as i32);
     win.set_paper_width(paper_w);
     win.set_paper_height(paper_h);
+    win.set_max_paper_width(max_w);
     win.set_sizes(Rc::new(VecModel::from(metrics)).into());
 
     let versions = Rc::new(VecModel::from(vec![0i32; page_count * 2]));
@@ -620,17 +1081,7 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
     win.set_versions(versions.clone().into());
     win.set_marks(marks.clone().into());
 
-    let outline_entries: Vec<OutlineEntry> = session
-        .document()
-        .outline()
-        .iter()
-        .map(|o| OutlineEntry {
-            title: o.title.clone().into(),
-            page: o.page.map(|p| p as i32).unwrap_or(-1),
-            depth: o.depth as i32,
-        })
-        .collect();
-    win.set_outline(Rc::new(VecModel::from(outline_entries)).into());
+    win.set_outline(Rc::new(VecModel::from(session.visible_outline())).into());
 
     let att_entries: Vec<AttachmentEntry> = session
         .document()
@@ -666,6 +1117,7 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
                 .unwrap_or_default()
                 .into(),
             whole_doc: s.covers_whole_document,
+            verified: s.verified,
         })
         .collect();
     win.set_signatures(Rc::new(VecModel::from(sig_entries)).into());
@@ -674,27 +1126,21 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
     win.set_security_alert(sec_alert);
     win.set_security_label(sec_label.into());
     win.set_security_summary(sec_summary.into());
-    win.set_footer_meta(
-        format!(
-            "PDF {} · {} {}",
-            session.document().metadata().pdf_version,
-            page_count,
-            if rtl { "صفحة" } else { "pages" }
-        )
-        .into(),
-    );
+    win.set_truncation_notice(session.truncation_notice(rtl).into());
+    win.set_footer_meta(session.footer_meta(rtl).into());
 
-    // Background render worker with coalescing LIFO queue.
+    // Background render worker with LIFO coalescing queue, generation tagging, and reusable RenderCache.
     let doc_arc = Arc::clone(session.document());
     let reqs = Arc::new(Mutex::new(Requests::default()));
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
-    let (done_tx, done_rx) = mpsc::channel::<(RenderKey, Pixels, bool)>();
+    let (done_tx, done_rx) = mpsc::channel::<RenderOutcome>();
     let worker_reqs = Arc::clone(&reqs);
     let weak_for_worker = win.as_weak();
 
-    std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("wathaeq-render".to_string())
         .spawn(move || {
+            let render_cache = RenderCache::new();
             while wake_rx.recv().is_ok() {
                 loop {
                     let next = {
@@ -703,85 +1149,205 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
                         };
                         guard.start()
                     };
-                    let Some((job, stop)) = next else {
+                    let Some((gen, job, stop)) = next else {
                         break;
                     };
                     let opts = RenderOptions {
                         rotation: job.rotation,
                         invert_paper: job.invert_paper,
                     };
-                    if let Ok(rendered) = render_checked(&doc_arc, job.page, job.scale(), opts, &stop) {
-                        let pixels = rendered_to_pixels(&rendered);
-                        let _ = done_tx.send((job, pixels, rendered.partial));
-                        let weak_clone = weak_for_worker.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_clone.upgrade() {
-                                w.invoke_drain();
-                            }
-                        });
+                    let res = render_checked_with_cache(
+                        &doc_arc,
+                        job.page,
+                        job.scale(),
+                        opts,
+                        &stop,
+                        &render_cache,
+                    );
+                    if let Ok(mut guard) = worker_reqs.lock() {
+                        guard.finish(gen, job);
+                    }
+                    match res {
+                        Ok(rendered) => {
+                            let pixels = rendered_to_pixels(&rendered);
+                            let _ = done_tx.send(RenderOutcome::Ready {
+                                gen,
+                                key: job,
+                                pixels,
+                                partial: rendered.partial,
+                            });
+                            let weak_clone = weak_for_worker.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak_clone.upgrade() {
+                                    w.invoke_drain();
+                                }
+                            });
+                        }
+                        Err(Error::Cancelled) => {}
+                        Err(err) => {
+                            tracing::warn!(page = job.page, %err, "page render failed");
+                            let _ = done_tx.send(RenderOutcome::Failed { gen, key: job });
+                            let weak_clone = weak_for_worker.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = weak_clone.upgrade() {
+                                    w.invoke_drain();
+                                }
+                            });
+                        }
                     }
                 }
             }
         })
-        .ok();
+    {
+        tracing::error!(%err, "failed to spawn background render worker");
+        win.set_error_text(
+            if rtl {
+                "تعذّر بدء خيط العرض في الخلفية."
+            } else {
+                "Could not start background render worker."
+            }
+            .into(),
+        );
+    }
 
     let state = Rc::new(RefCell::new(session));
     let done_rx = Rc::new(RefCell::new(done_rx));
 
-    // Drain completed renders whenever `raster` or `partial` is queried.
-    let drain_completed = {
+    // Background search coordination (cancels superseded queries cleanly).
+    let search_gen = Rc::new(RefCell::new(0u64));
+    let search_cancel: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+    let (search_done_tx, search_done_rx) = mpsc::channel::<SearchOutcome>();
+    let search_done_rx = Rc::new(RefCell::new(search_done_rx));
+
+    // Drain completed renders ONLY in `on_drain` (keeps pure `raster`/`partial` callbacks side-effect-free).
+    {
         let state = Rc::clone(&state);
+        let reqs = Arc::clone(&reqs);
         let done_rx = Rc::clone(&done_rx);
         let versions = Rc::clone(&versions);
         let weak = win.as_weak();
-        move || {
-            let mut updated = false;
-            while let Ok((key, pixels, partial)) = done_rx.borrow().try_recv() {
-                let mut s = state.borrow_mut();
-                if key.thumbnail {
-                    s.thumb_cache.insert(key, pixels, partial);
-                } else {
-                    s.page_cache.insert(key, pixels, partial);
-                    s.partial_pages.insert(key.page, partial);
-                }
-                let slot = key.page * 2 + usize::from(key.thumbnail);
-                if let Some(v) = versions.row_data(slot) {
-                    versions.set_row_data(slot, v.wrapping_add(1));
-                }
-                updated = true;
-            }
-            if updated {
-                if let Some(w) = weak.upgrade() {
-                    w.set_partial_notice(state.borrow().any_visible_partial());
-                }
-            }
-        }
-    };
-
-    {
-        let drain = drain_completed.clone();
         win.on_drain(move || {
-            drain();
+            let current_gen = reqs.lock().map(|q| q.generation()).unwrap_or(0);
+            let mut updated = false;
+            let mut render_failed = false;
+            while let Ok(outcome) = done_rx.borrow().try_recv() {
+                match outcome {
+                    RenderOutcome::Ready {
+                        gen,
+                        key,
+                        pixels,
+                        partial,
+                    } => {
+                        if gen != current_gen {
+                            continue;
+                        }
+                        let mut s = state.borrow_mut();
+                        if key.rotation != s.options.rotation
+                            || key.invert_paper != s.options.invert_paper
+                        {
+                            continue;
+                        }
+                        let pinned = s.visible_pages.clone();
+                        if key.thumbnail {
+                            s.thumb_cache.insert(key, pixels, partial, &pinned);
+                        } else {
+                            s.page_cache.insert(key, pixels, partial, &pinned);
+                            s.partial_pages.insert(key.page, partial);
+                        }
+                        let slot = key.page * 2 + usize::from(key.thumbnail);
+                        if let Some(v) = versions.row_data(slot) {
+                            versions.set_row_data(slot, v.wrapping_add(1));
+                        }
+                        // Also bump thumbnail version when main page partial flag changes so
+                        // thumbnail `!` pill stays synchronized with the page banner.
+                        if !key.thumbnail {
+                            let thumb_slot = key.page * 2 + 1;
+                            if let Some(tv) = versions.row_data(thumb_slot) {
+                                versions.set_row_data(thumb_slot, tv.wrapping_add(1));
+                            }
+                        }
+                        updated = true;
+                    }
+                    RenderOutcome::Failed { gen, key: _ } => {
+                        if gen == current_gen {
+                            render_failed = true;
+                        }
+                    }
+                }
+            }
+            if let Some(w) = weak.upgrade() {
+                if updated {
+                    w.set_partial_notice(state.borrow().any_visible_partial());
+                    w.set_error_text("".into());
+                } else if render_failed {
+                    let rtl_now = w.get_rtl();
+                    w.set_error_text(
+                        if rtl_now {
+                            "تعذّر عرض إحدى الصفحات."
+                        } else {
+                            "Failed to render a page."
+                        }
+                        .into(),
+                    );
+                }
+            }
         });
     }
 
-    // Wire `raster` callback
+    // Drain completed background searches
+    {
+        let state = Rc::clone(&state);
+        let search_gen = Rc::clone(&search_gen);
+        let search_done_rx = Rc::clone(&search_done_rx);
+        let marks = Rc::clone(&marks);
+        let weak = win.as_weak();
+        win.on_drain_search(move || {
+            let cur_gen = *search_gen.borrow();
+            while let Ok(outcome) = search_done_rx.borrow().try_recv() {
+                if outcome.gen != cur_gen {
+                    continue;
+                }
+                let (page_idx, y, status) = state.borrow_mut().apply_search_results(
+                    outcome.query,
+                    outcome.matches,
+                    outcome.backward,
+                    outcome.rtl,
+                );
+                for i in 0..marks.row_count() {
+                    if let Some(v) = marks.row_data(i) {
+                        marks.set_row_data(i, v.wrapping_add(1));
+                    }
+                }
+                if let Some(w) = weak.upgrade() {
+                    w.set_match_y(y);
+                    w.set_status(status.into());
+                    if page_idx >= 0 {
+                        w.invoke_jump(page_idx, y);
+                    }
+                }
+            }
+        });
+    }
+
+    // Wire `raster` callback (strictly read-only wrt Slint models)
     {
         let state = Rc::clone(&state);
         let reqs = Arc::clone(&reqs);
         let wake_tx = wake_tx.clone();
-        let drain = drain_completed.clone();
         win.on_raster(move |page, scale, thumb, _ver| {
-            drain();
             let page = page.max(0) as usize;
             let mut s = state.borrow_mut();
-            let key = RenderKey::new(page, scale, thumb, s.options);
+            let bounded_scale = s.fit_scale_to_cache(page, scale, thumb);
+            let key = RenderKey::new(page, bounded_scale, thumb, s.options);
             let cached = if thumb {
                 s.thumb_cache.get(key)
             } else {
                 s.page_cache.get(key)
             };
-            if let Some((pixels, _)) = cached {
+            if let Some((pixels, partial)) = cached {
+                if !thumb {
+                    s.partial_pages.insert(page, partial);
+                }
                 return Image::from_rgba8(pixels);
             }
             if let Ok(mut q) = reqs.lock() {
@@ -793,51 +1359,49 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
         });
     }
 
-    // Wire `partial` callback
+    // Wire `partial` callback (authoritative page degradation status across banner & thumbnails)
     {
         let state = Rc::clone(&state);
-        let drain = drain_completed.clone();
-        win.on_partial(move |page, scale, thumb, _ver| {
-            drain();
+        win.on_partial(move |page, _scale, _thumb, _ver| {
             let page = page.max(0) as usize;
-            let mut s = state.borrow_mut();
-            let key = RenderKey::new(page, scale, thumb, s.options);
-            if thumb {
-                s.thumb_cache.get(key).map(|(_, p)| p).unwrap_or(false)
-            } else {
-                s.partial_pages.get(&page).copied().unwrap_or(false)
-            }
+            state
+                .borrow()
+                .partial_pages
+                .get(&page)
+                .copied()
+                .unwrap_or(false)
         });
     }
 
-    // Wire `scrolled` callback
+    // Wire `scrolled` callback (half-open overlap + off-screen queue pruning)
     {
         let state = Rc::clone(&state);
+        let reqs = Arc::clone(&reqs);
         let weak = win.as_weak();
         win.on_scrolled(move |view_top, view_h, scale, gap| {
             let mut s = state.borrow_mut();
             let metrics = s.page_metrics();
-            let mut visible = Vec::new();
-            for (idx, m) in metrics.iter().enumerate() {
-                let top = m.offset * scale + (idx as f32) * gap;
-                let bottom = top + m.h * scale + gap;
-                if bottom >= view_top && top <= view_top + view_h {
-                    visible.push(idx);
-                }
-            }
-            if let Some(&first) = visible.first() {
+            let (visible, dominant) = compute_visible_pages(&metrics, view_top, view_h, scale, gap);
+            if let Some(best_page) = dominant {
                 if let Some(w) = weak.upgrade() {
-                    w.set_current_page((first + 1) as i32);
+                    if !w.get_single_page_mode() {
+                        w.set_current_page((best_page + 1) as i32);
+                    }
                 }
             }
-            s.visible_pages = visible;
+            if !visible.is_empty() {
+                if let Ok(mut q) = reqs.lock() {
+                    q.prune_offscreen(&visible);
+                }
+                s.visible_pages = visible;
+            }
             if let Some(w) = weak.upgrade() {
                 w.set_partial_notice(s.any_visible_partial());
             }
         });
     }
 
-    // Wire `highlights`
+    // Wire `highlights` (returns immediately with zero extraction when unused)
     {
         let state = Rc::clone(&state);
         win.on_highlights(move |page, _mark| {
@@ -846,7 +1410,7 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
         });
     }
 
-    // Wire `select`
+    // Wire `select` and `select-all`
     {
         let state = Rc::clone(&state);
         let marks = Rc::clone(&marks);
@@ -858,41 +1422,137 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
             }
         });
     }
-
-    // Wire `copy`
-    {
-        let state = Rc::clone(&state);
-        win.on_copy(move || {
-            if let Some(text) = state.borrow().selected_text() {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(text);
-                }
-            }
-        });
-    }
-
-    // Wire `find`
     {
         let state = Rc::clone(&state);
         let marks = Rc::clone(&marks);
-        let weak = win.as_weak();
-        win.on_find(move |query, back| {
-            let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
-            let (page_idx, y, status) = state.borrow_mut().find(&query, back, rtl_now);
-            if let Some(w) = weak.upgrade() {
-                w.set_match_y(y);
-                w.set_status(status.into());
+        win.on_select_all(move |page| {
+            let p = page.max(0) as usize;
+            state.borrow_mut().select_all(p);
+            if let Some(v) = marks.row_data(p) {
+                marks.set_row_data(p, v.wrapping_add(1));
             }
-            for i in 0..marks.row_count() {
-                if let Some(v) = marks.row_data(i) {
-                    marks.set_row_data(i, v.wrapping_add(1));
-                }
-            }
-            page_idx
         });
     }
 
-    // Wire `activate` (links)
+    // Wire `copy` (single long-lived clipboard behind `desktop-clipboard` + `copy-text` callback)
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        #[cfg(feature = "desktop-clipboard")]
+        let clipboard: Rc<RefCell<Option<arboard::Clipboard>>> = Rc::new(RefCell::new(None));
+        win.on_copy(move || {
+            if let Some(text) = state.borrow().selected_text() {
+                if let Some(w) = weak.upgrade() {
+                    w.invoke_copy_text(text.clone().into());
+                }
+                #[cfg(feature = "desktop-clipboard")]
+                {
+                    let mut guard = clipboard.borrow_mut();
+                    if guard.is_none() {
+                        *guard = arboard::Clipboard::new().ok();
+                    }
+                    if let Some(cb) = guard.as_mut() {
+                        let _ = cb.set_text(text);
+                    }
+                }
+            }
+        });
+    }
+
+    // Wire `find`: instant stepping when query unchanged; cancellable background worker for new query
+    {
+        let state = Rc::clone(&state);
+        let marks = Rc::clone(&marks);
+        let search_gen = Rc::clone(&search_gen);
+        let search_cancel = Rc::clone(&search_cancel);
+        let search_done_tx = search_done_tx.clone();
+        let weak = win.as_weak();
+        win.on_find(move |query, back| {
+            let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
+            let q_str = query.to_string();
+            let same_query = state.borrow().last_query == q_str;
+            if same_query || q_str.trim().is_empty() {
+                let (page_idx, y, status) = state.borrow_mut().find(&q_str, back, rtl_now);
+                if let Some(w) = weak.upgrade() {
+                    w.set_match_y(y);
+                    w.set_status(status.into());
+                }
+                for i in 0..marks.row_count() {
+                    if let Some(v) = marks.row_data(i) {
+                        marks.set_row_data(i, v.wrapping_add(1));
+                    }
+                }
+                return page_idx;
+            }
+
+            // Cancel any previous search worker and launch a new visible-pages-first search.
+            if let Some(prev) = search_cancel.borrow_mut().take() {
+                prev.store(true, Ordering::Relaxed);
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            *search_cancel.borrow_mut() = Some(Arc::clone(&cancel));
+            let gen = {
+                let mut g = search_gen.borrow_mut();
+                *g = g.wrapping_add(1);
+                *g
+            };
+
+            let (doc, page_order) = {
+                let s = state.borrow();
+                let total = s.doc.page_count();
+                let mut order = Vec::with_capacity(total);
+                for &vp in &s.visible_pages {
+                    if vp < total && !order.contains(&vp) {
+                        order.push(vp);
+                    }
+                }
+                for p in 0..total {
+                    if !order.contains(&p) {
+                        order.push(p);
+                    }
+                }
+                (Arc::clone(&s.doc), order)
+            };
+
+            if let Some(w) = weak.upgrade() {
+                w.set_status(if rtl_now { "جارٍ البحث…" } else { "Searching…" }.into());
+            }
+
+            let tx = search_done_tx.clone();
+            let weak_cb = weak.clone();
+            if std::thread::Builder::new()
+                .name("wathaeq-search".to_string())
+                .spawn(move || {
+                    if let Ok(matches) = doc.search_cancellable(&q_str, &page_order, &cancel) {
+                        let _ = tx.send(SearchOutcome {
+                            gen,
+                            query: q_str,
+                            matches,
+                            backward: back,
+                            rtl: rtl_now,
+                        });
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_cb.upgrade() {
+                                w.invoke_drain_search();
+                            }
+                        });
+                    }
+                })
+                .is_err()
+            {
+                let (page_idx, y, status) = state.borrow_mut().find(query.as_str(), back, rtl_now);
+                if let Some(w) = weak.upgrade() {
+                    w.set_match_y(y);
+                    w.set_status(status.into());
+                }
+                return page_idx;
+            }
+
+            -1
+        });
+    }
+
+    // Wire `activate` (links -> internal jump or safe confirmation bar / host callback)
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
@@ -906,18 +1566,71 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
                         w.invoke_jump(dest as i32, 0.0);
                     }
                     ActivatedTarget::ExternalUri(uri) => {
-                        w.invoke_link(uri.into());
+                        if let LinkClass::Allowed {
+                            host,
+                            punycode_host,
+                            has_userinfo,
+                            is_ip_literal,
+                            ..
+                        } = classify_link(&uri)
+                        {
+                            w.set_pending_link_host(host.into());
+                            w.set_pending_link_warning(punycode_host || has_userinfo || is_ip_literal);
+                            w.set_pending_link_url(uri.into());
+                        }
                     }
                 }
             }
         });
     }
+    {
+        let weak = win.as_weak();
+        win.on_confirm_link(move |uri| {
+            if let Some(w) = weak.upgrade() {
+                w.invoke_link(uri);
+            }
+        });
+    }
 
-    // Wire `rotate-changed` and `invert-changed`
+    // Wire `toggle-outline` (collapsible bookmarks)
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        win.on_toggle_outline(move |idx| {
+            let entries = state.borrow_mut().toggle_outline_node(idx.max(0) as usize);
+            if let Some(w) = weak.upgrade() {
+                w.set_outline(Rc::new(VecModel::from(entries)).into());
+            }
+        });
+    }
+
+    // Wire `rtl-changed` (recompute all Rust-formatted localized strings on runtime switch)
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        win.on_rtl_changed(move |rtl_now| {
+            let s = state.borrow();
+            let (sec_alert, sec_label, sec_summary) = s.security_display(rtl_now);
+            let trunc = s.truncation_notice(rtl_now);
+            let footer = s.footer_meta(rtl_now);
+            let status = s.format_search_status(rtl_now);
+            if let Some(w) = weak.upgrade() {
+                w.set_security_alert(sec_alert);
+                w.set_security_label(sec_label.into());
+                w.set_security_summary(sec_summary.into());
+                w.set_truncation_notice(trunc.into());
+                w.set_footer_meta(footer.into());
+                w.set_status(status.into());
+            }
+        });
+    }
+
+    // Wire `rotate-changed` and `invert-changed` (bumps generation, resets partial flags)
     {
         let state = Rc::clone(&state);
         let reqs = Arc::clone(&reqs);
         let versions = Rc::clone(&versions);
+        let marks = Rc::clone(&marks);
         let weak = win.as_weak();
         win.on_rotate_changed(move |rot| {
             if let Ok(mut q) = reqs.lock() {
@@ -926,16 +1639,24 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
             let mut s = state.borrow_mut();
             s.set_rotation(rot.max(0) as u16);
             let metrics = s.page_metrics();
+            let max_w = s.max_page_width();
             if let Some(w) = weak.upgrade() {
                 if let Some(first) = metrics.first() {
                     w.set_paper_width(first.w);
                     w.set_paper_height(first.h);
                 }
+                w.set_max_paper_width(max_w);
                 w.set_sizes(Rc::new(VecModel::from(metrics)).into());
+                w.set_partial_notice(false);
             }
             for i in 0..versions.row_count() {
                 if let Some(v) = versions.row_data(i) {
                     versions.set_row_data(i, v.wrapping_add(1));
+                }
+            }
+            for i in 0..marks.row_count() {
+                if let Some(v) = marks.row_data(i) {
+                    marks.set_row_data(i, v.wrapping_add(1));
                 }
             }
         });
@@ -944,11 +1665,15 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
         let state = Rc::clone(&state);
         let reqs = Arc::clone(&reqs);
         let versions = Rc::clone(&versions);
+        let weak = win.as_weak();
         win.on_invert_changed(move |invert| {
             if let Ok(mut q) = reqs.lock() {
                 q.clear_all();
             }
             state.borrow_mut().set_invert_paper(invert);
+            if let Some(w) = weak.upgrade() {
+                w.set_partial_notice(false);
+            }
             for i in 0..versions.row_count() {
                 if let Some(v) = versions.row_data(i) {
                     versions.set_row_data(i, v.wrapping_add(1));
@@ -957,5 +1682,85 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
         });
     }
 
-    Ok(win)
+    Ok(())
+}
+
+#[cfg(test)]
+mod queue_and_cache_tests {
+    use super::*;
+
+    #[test]
+    fn evicted_page_re_enqueues_after_completion_and_stale_generation_is_rejected() {
+        let mut reqs = Requests::default();
+        let k0 = RenderKey::new(0, 1.0, false, RenderOptions::default());
+
+        // First request enqueues; duplicate while pending is coalesced.
+        assert!(reqs.request(k0));
+        assert!(!reqs.request(k0));
+
+        // Start & finish retires in_flight so revisiting after LRU eviction re-enqueues!
+        let (g0, started, _stop) = reqs.start().expect("job starts");
+        assert_eq!(started, k0);
+        assert!(!reqs.request(k0), "duplicate while in-flight is coalesced");
+        reqs.finish(g0, k0);
+
+        assert!(
+            reqs.request(k0),
+            "after completion + LRU eviction, requesting same page+scale must re-enqueue"
+        );
+
+        // Generation bumps on clear_all (rotation / invert) and cancels active job.
+        let (g1, _, stop1) = reqs.start().unwrap();
+        let g2 = reqs.clear_all();
+        assert_ne!(g1, g2);
+        assert!(stop1.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn lru_cache_strictly_obeys_budget_and_pins_visible_pages() {
+        let mut cache = LruCache::new(400); // 100 pixels max
+        let make_px = |w: u32, h: u32| SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+        let k0 = RenderKey::new(0, 1.0, false, RenderOptions::default());
+        let k1 = RenderKey::new(1, 1.0, false, RenderOptions::default());
+        let k2 = RenderKey::new(2, 1.0, false, RenderOptions::default());
+
+        // Oversized single entry (20x20 = 1600 bytes > 400) is refused without overflowing budget.
+        assert!(!cache.insert(k0, make_px(20, 20), false, &[0]));
+        assert_eq!(cache.used_bytes(), 0);
+
+        // Insert page 0 (10x5 = 200B) and page 1 (10x5 = 200B) -> full 400B.
+        assert!(cache.insert(k0, make_px(10, 5), false, &[0]));
+        assert!(cache.insert(k1, make_px(10, 5), false, &[0]));
+        assert_eq!(cache.used_bytes(), 400);
+
+        // Inserting page 2 with page 0 pinned must evict page 1 (not visible page 0)!
+        assert!(cache.insert(k2, make_px(10, 5), false, &[0]));
+        assert!(cache.used_bytes() <= 400);
+        assert!(cache.get(k0).is_some(), "pinned visible page 0 must stay resident");
+        assert!(cache.get(k1).is_none(), "unpinned page 1 should be evicted");
+        assert!(cache.get(k2).is_some());
+    }
+
+    #[test]
+    fn offscreen_pruning_drops_distant_pages_and_keeps_neighbors_and_thumbs() {
+        let mut reqs = Requests::default();
+        let k0 = RenderKey::new(0, 1.0, false, RenderOptions::default());
+        let k5 = RenderKey::new(5, 1.0, false, RenderOptions::default());
+        let k6 = RenderKey::new(6, 1.0, false, RenderOptions::default());
+        let kt0 = RenderKey::new(0, 0.2, true, RenderOptions::default());
+        reqs.request(k0);
+        reqs.request(k5);
+        reqs.request(k6);
+        reqs.request(kt0);
+
+        reqs.prune_offscreen(&[5]);
+        let mut popped = Vec::new();
+        while let Some((_, k, _)) = reqs.start() {
+            popped.push(k);
+        }
+        assert!(!popped.contains(&k0), "distant page 0 should be pruned");
+        assert!(popped.contains(&k5));
+        assert!(popped.contains(&k6), "neighbor page 6 should stay");
+        assert!(popped.contains(&kt0), "thumbnail should stay");
+    }
 }

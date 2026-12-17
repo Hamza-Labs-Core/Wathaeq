@@ -4,15 +4,17 @@
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::outline::{
-    extract_embedded_files, extract_outline, extract_page_links, page_id_map, EmbeddedFile,
-    OutlineItem,
+    extract_embedded_files, extract_named_dests, extract_outline, extract_page_links, page_id_map,
+    EmbeddedFile, OutlineItem,
 };
 use crate::search::{find_matches, SearchMatch};
-use crate::security::{decode_pdf_string, scan_security, LinkTarget, SecurityReport};
+use crate::security::{decode_pdf_string_bounded, scan_security, LinkTarget, SecurityReport};
 use crate::text::{extract_page_text, PageText};
 use hayro_syntax::object::ObjectIdentifier;
 use hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfVersion};
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Axis-aligned rectangle in rendered page points (top-left origin).
@@ -44,8 +46,8 @@ pub struct PageLink {
     pub target: LinkTarget,
 }
 
-/// Decoded document metadata.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Decoded document metadata (Debug output is redacted to avoid leaking document titles/authors).
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Metadata {
     /// PDF version string (e.g., `"1.7"`, `"2.0"`).
     pub pdf_version: String,
@@ -59,6 +61,19 @@ pub struct Metadata {
     pub creator: Option<String>,
     /// Producer library (`/Producer`).
     pub producer: Option<String>,
+}
+
+impl fmt::Debug for Metadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Metadata")
+            .field("pdf_version", &self.pdf_version)
+            .field("has_title", &self.title.is_some())
+            .field("has_author", &self.author.is_some())
+            .field("has_subject", &self.subject.is_some())
+            .field("has_creator", &self.creator.is_some())
+            .field("has_producer", &self.producer.is_some())
+            .finish()
+    }
 }
 
 /// Geometry of a single page in points.
@@ -82,7 +97,9 @@ pub struct Document {
     limits: Limits,
     metadata: Metadata,
     pages: Vec<PageInfo>,
+    total_pages: usize,
     page_ids: HashMap<ObjectIdentifier, usize>,
+    named_dests: HashMap<String, usize>,
     security: SecurityReport,
     outline: Vec<OutlineItem>,
     embedded_files: Vec<EmbeddedFile>,
@@ -100,6 +117,7 @@ impl Document {
     /// Open a PDF from raw bytes using `password` under `limits`.
     #[tracing::instrument(level = "info", skip(bytes, password), fields(bytes = bytes.len()))]
     pub fn open_with_password(bytes: Vec<u8>, password: &str, limits: Limits) -> Result<Self> {
+        let limits = limits.clamped();
         if bytes.len() > limits.max_input_bytes {
             tracing::warn!(
                 actual = bytes.len(),
@@ -110,6 +128,17 @@ impl Document {
                 actual: bytes.len(),
                 limit: limits.max_input_bytes,
             });
+        }
+
+        // Pre-check `/Prev` xref chain count to guard against excessive incremental xref chains.
+        let prev_occurrences = bytes
+            .windows(b"/Prev".len())
+            .filter(|w| *w == b"/Prev")
+            .count();
+        if prev_occurrences > limits.max_xref_prev_depth * 4 {
+            return Err(Error::BudgetExceeded(format!(
+                "PDF xref /Prev chain count ({prev_occurrences}) exceeds budget"
+            )));
         }
 
         let pdf = Pdf::new_with_password(bytes, password).map_err(|err| match err {
@@ -139,15 +168,24 @@ impl Document {
         }
 
         let raw_pages = pdf.pages();
-        let truncated_pages = raw_pages.len() > limits.max_pages;
-        let exposed_count = raw_pages.len().min(limits.max_pages);
+        let total_pages = raw_pages.len();
+        let truncated_pages = total_pages > limits.max_pages;
+        let exposed_count = total_pages.min(limits.max_pages);
         if exposed_count == 0 {
             return Err(Error::InvalidPdf("PDF contains no pages".to_string()));
         }
 
         let mut pages = Vec::with_capacity(exposed_count);
         for (index, page) in raw_pages.iter().take(exposed_count).enumerate() {
-            let (width, height) = page.render_dimensions();
+            let (raw_w, raw_h) = page.render_dimensions();
+            if !raw_w.is_finite() || !raw_h.is_finite() || raw_w <= 0.0 || raw_h <= 0.0 {
+                return Err(Error::InvalidPdf(format!(
+                    "page {} has invalid non-finite or non-positive dimensions",
+                    index + 1
+                )));
+            }
+            let width = raw_w.clamp(1.0, limits.max_page_dim_pt);
+            let height = raw_h.clamp(1.0, limits.max_page_dim_pt);
             let rotation = match page.rotation() {
                 hayro_syntax::page::Rotation::None => 0,
                 hayro_syntax::page::Rotation::Horizontal => 90,
@@ -156,30 +194,47 @@ impl Document {
             };
             pages.push(PageInfo {
                 index,
-                width: width.max(1.0),
-                height: height.max(1.0),
+                width,
+                height,
                 rotation,
             });
         }
 
         let page_ids = page_id_map(&pdf, exposed_count);
-        let embedded_files = extract_embedded_files(&pdf, limits);
-        let outline = extract_outline(&pdf, &page_ids, limits);
+        let named_dests = extract_named_dests(&pdf, &page_ids, exposed_count, limits);
+        let (embedded_files, ef_truncated) = extract_embedded_files(&pdf, limits);
+        let outline = extract_outline(&pdf, &page_ids, &named_dests, exposed_count, limits);
         let mut security = scan_security(&pdf, pdf.data().as_ref(), limits);
         security.embedded_files = embedded_files.len();
-        if truncated_pages {
+        if truncated_pages || ef_truncated {
             security.truncated = true;
         }
         let truncated = security.truncated;
 
         let raw_meta = pdf.metadata();
+        let max_s = limits.max_string_bytes;
         let metadata = Metadata {
             pdf_version: format_version(pdf.version()),
-            title: raw_meta.title.as_deref().map(decode_pdf_string),
-            author: raw_meta.author.as_deref().map(decode_pdf_string),
-            subject: raw_meta.subject.as_deref().map(decode_pdf_string),
-            creator: raw_meta.creator.as_deref().map(decode_pdf_string),
-            producer: raw_meta.producer.as_deref().map(decode_pdf_string),
+            title: raw_meta
+                .title
+                .as_deref()
+                .map(|b| decode_pdf_string_bounded(b, max_s)),
+            author: raw_meta
+                .author
+                .as_deref()
+                .map(|b| decode_pdf_string_bounded(b, max_s)),
+            subject: raw_meta
+                .subject
+                .as_deref()
+                .map(|b| decode_pdf_string_bounded(b, max_s)),
+            creator: raw_meta
+                .creator
+                .as_deref()
+                .map(|b| decode_pdf_string_bounded(b, max_s)),
+            producer: raw_meta
+                .producer
+                .as_deref()
+                .map(|b| decode_pdf_string_bounded(b, max_s)),
         };
 
         let text_cache = (0..exposed_count).map(|_| OnceLock::new()).collect();
@@ -187,6 +242,7 @@ impl Document {
 
         tracing::info!(
             pages = exposed_count,
+            total_pages,
             version = %metadata.pdf_version,
             truncated,
             outline_items = outline.len(),
@@ -199,7 +255,9 @@ impl Document {
             limits,
             metadata,
             pages,
+            total_pages,
             page_ids,
+            named_dests,
             security,
             outline,
             embedded_files,
@@ -214,7 +272,7 @@ impl Document {
         &self.pdf
     }
 
-    /// Active resource limits.
+    /// Active resource limits (clamped to hard ceilings).
     pub fn limits(&self) -> Limits {
         self.limits
     }
@@ -222,6 +280,11 @@ impl Document {
     /// Number of exposed pages.
     pub fn page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    /// Total pages declared by the PDF before any `Limits::max_pages` truncation.
+    pub fn total_pages(&self) -> usize {
+        self.total_pages
     }
 
     /// Metadata extracted from the document info dictionary and version header.
@@ -273,8 +336,32 @@ impl Document {
             })?;
         Ok(slot.get_or_init(|| {
             let raw_page = &self.pdf.pages()[page];
-            extract_page_text(raw_page, self.limits)
+            extract_page_text(raw_page, self.limits, None)
         }))
+    }
+
+    /// Extract text for `page` cooperatively checking `cancel` (caches result only if not cancelled).
+    pub fn page_text_cancellable(&self, page: usize, cancel: &AtomicBool) -> Result<PageText> {
+        let slot = self
+            .text_cache
+            .get(page)
+            .ok_or(Error::PageOutOfBounds {
+                page,
+                count: self.pages.len(),
+            })?;
+        if let Some(cached) = slot.get() {
+            return Ok(cached.clone());
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let raw_page = &self.pdf.pages()[page];
+        let extracted = extract_page_text(raw_page, self.limits, Some(cancel));
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let _ = slot.set(extracted.clone());
+        Ok(extracted)
     }
 
     /// Lazily extract and cache link annotations for `page`.
@@ -289,7 +376,13 @@ impl Document {
         Ok(slot
             .get_or_init(|| {
                 let raw_page = &self.pdf.pages()[page];
-                extract_page_links(raw_page, &self.page_ids, self.pages.len(), self.limits)
+                extract_page_links(
+                    raw_page,
+                    &self.page_ids,
+                    &self.named_dests,
+                    self.pages.len(),
+                    self.limits,
+                )
             })
             .as_slice())
     }
@@ -314,12 +407,38 @@ impl Document {
         }
         out
     }
+
+    /// Search across all exposed pages in `page_order` while cooperatively checking `cancel`.
+    pub fn search_cancellable(
+        &self,
+        query: &str,
+        page_order: &[usize],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<SearchMatch>> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for &page_idx in page_order {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            if page_idx >= self.pages.len() {
+                continue;
+            }
+            let pt = self.page_text_cancellable(page_idx, cancel)?;
+            out.extend(find_matches(page_idx, &pt.text, query));
+        }
+        out.sort_by_key(|m| (m.page, m.start));
+        Ok(out)
+    }
 }
 
-impl std::fmt::Debug for Document {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Document {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Document")
             .field("pages", &self.pages.len())
+            .field("total_pages", &self.total_pages)
             .field("pdf_version", &self.metadata.pdf_version)
             .field("truncated", &self.truncated)
             .finish()
