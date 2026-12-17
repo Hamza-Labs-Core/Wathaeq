@@ -138,8 +138,9 @@ impl Document {
         }
 
         // Walk the real `startxref` -> `/Prev` (and `/XRefStm`) trailer chain (never confused by
-        // bookmark `/Prev` keys), strictly rejecting cycles and excessive depth.
-        let xref_outcome = verify_xref_prev_chain(&bytes, limits.max_xref_prev_depth)?;
+        // bookmark `/Prev` keys), strictly rejecting cycles, excessive depth, and XRef / ObjStm
+        // decompression bombs before `Pdf::new_with_password` decodes them.
+        let xref_outcome = verify_xref_prev_chain(&bytes, limits)?;
 
         let pdf = Pdf::new_with_password(bytes, password).map_err(|err| match err {
             LoadPdfError::Decryption(DecryptionError::PasswordProtected) => Error::PasswordRequired,
@@ -442,14 +443,10 @@ impl Document {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            let remaining = MAX_SEARCH_MATCHES.saturating_sub(out.len());
-            if remaining == 0 {
-                capped = true;
-                break;
-            }
             if page_idx >= self.pages.len() {
                 continue;
             }
+            let remaining = MAX_SEARCH_MATCHES.saturating_sub(out.len());
             let pt = self.page_text_cancellable(page_idx, cancel)?;
             let (page_matches, page_capped) =
                 find_matches_bounded(page_idx, &pt.text, query, remaining, Some(cancel))?;

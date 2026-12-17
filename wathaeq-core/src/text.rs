@@ -535,6 +535,7 @@ fn assemble_logical_page_text(
 ) -> PageText {
     if clusters.is_empty() {
         return PageText {
+            rotation: rotation_degrees(page_rot),
             truncated: collection_truncated,
             ..Default::default()
         };

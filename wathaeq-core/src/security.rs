@@ -3,11 +3,12 @@
 
 use crate::error::{Error, Result};
 use crate::limits::Limits;
+use crate::preflight::{decode_raw_bytes_bounded, StreamDecodeErr};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, String as PdfString};
 use hayro_syntax::reader::{Reader, ReaderContext, ReaderExt};
 use hayro_syntax::xref::XRef;
 use hayro_syntax::Pdf;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use url::{Host, Url};
 
@@ -280,7 +281,7 @@ pub fn decode_pdf_string_bounded(bytes: &[u8], max_bytes: usize) -> String {
         return String::from_utf16_lossy(&units);
     }
     if bounded.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        let rest = trim_incomplete_utf8_tail(&bounded[3..], was_truncated);
+        let rest = trim_truncated_utf8_suffix(&bounded[3..], was_truncated);
         return String::from_utf8_lossy(rest).into_owned();
     }
     // PDFDocEncoding uses 0x18..=0x1F for diacritics (breve, caron, etc.), so only accept
@@ -308,6 +309,36 @@ fn trim_incomplete_utf8_tail(bytes: &[u8], was_truncated: bool) -> &[u8] {
         Err(err) if err.error_len().is_none() => &bytes[..err.valid_up_to()],
         Err(_) => bytes,
     }
+}
+
+/// Trim an incomplete trailing multi-byte UTF-8 sequence at a truncation boundary even when
+/// an earlier interior invalid byte is also present (used for UTF-8 BOM strings before lossy decode).
+fn trim_truncated_utf8_suffix(bytes: &[u8], was_truncated: bool) -> &[u8] {
+    if !was_truncated || bytes.is_empty() {
+        return bytes;
+    }
+    let max_back = 3.min(bytes.len());
+    for back in 1..=max_back {
+        let lead_idx = bytes.len() - back;
+        let lead = bytes[lead_idx];
+        let expected_len = if (0xC2..=0xDF).contains(&lead) {
+            2
+        } else if (0xE0..=0xEF).contains(&lead) {
+            3
+        } else if (0xF0..=0xF4).contains(&lead) {
+            4
+        } else {
+            continue;
+        };
+        if expected_len > back
+            && bytes[lead_idx + 1..]
+                .iter()
+                .all(|&b| (0x80..=0xBF).contains(&b))
+        {
+            return &bytes[..lead_idx];
+        }
+    }
+    bytes
 }
 
 /// Decode a PDF text string with a default 16 KiB safety cap.
@@ -594,13 +625,24 @@ pub(crate) fn find_last_startxref_offset(raw_bytes: &[u8]) -> Option<usize> {
 }
 
 /// Parse the trailer dictionary at xref section `offset` using `hayro-syntax`'s structured `Reader`
-/// (supports both traditional `xref ... trailer <<...>>` tables of arbitrary size AND xref
-/// streams `N G obj <<...>>`, properly handling literal strings containing `>>` and comments).
+/// (supports both traditional `xref ... trailer <<...>>` tables of arbitrary size AND genuine
+/// `/Type /XRef` streams `N G obj << /Type /XRef ... >> stream`, properly handling literal
+/// strings containing `>>` and comments).
 pub(crate) fn read_trailer_dict_at<'a>(
     raw_bytes: &'a [u8],
     offset: usize,
     ctx: &ReaderContext<'a>,
 ) -> Option<Dict<'a>> {
+    read_trailer_section_at(raw_bytes, offset, ctx).map(|(dict, _)| dict)
+}
+
+/// Like [`read_trailer_dict_at`], also returning the raw compressed stream body slice when the
+/// section at `offset` is a genuine `/Type /XRef` stream object.
+fn read_trailer_section_at<'a>(
+    raw_bytes: &'a [u8],
+    offset: usize,
+    ctx: &ReaderContext<'a>,
+) -> Option<(Dict<'a>, Option<&'a [u8]>)> {
     if offset >= raw_bytes.len() {
         return None;
     }
@@ -608,7 +650,7 @@ pub(crate) fn read_trailer_dict_at<'a>(
     r.jump(offset);
     r.skip_white_spaces_and_comments();
 
-    // Case 1: Cross-reference stream object (`N G obj << ... >>`).
+    // Case 1: Cross-reference stream object (`N G obj << /Type /XRef ... >> stream ... endstream`).
     let mut probe = r.clone();
     if probe.read_without_context::<u32>().is_some() {
         probe.skip_white_spaces_and_comments();
@@ -616,7 +658,17 @@ pub(crate) fn read_trailer_dict_at<'a>(
             probe.skip_white_spaces_and_comments();
             if probe.forward_tag(b"obj").is_some() {
                 probe.skip_white_spaces_and_comments();
-                return probe.read_with_context::<Dict<'a>>(ctx);
+                let dict = probe.read_with_context::<Dict<'a>>(ctx)?;
+                // Require genuine `/Type /XRef` AND a following `stream` keyword so arbitrary
+                // indirect dictionaries at bad offsets are never mistaken for XRef streams.
+                if !dict
+                    .get::<Name<'_>>(b"Type")
+                    .is_some_and(|n| n.as_str() == "XRef")
+                {
+                    return None;
+                }
+                let body = slice_raw_stream_after_dict(&mut probe, &dict)?;
+                return Some((dict, Some(body)));
             }
         }
     }
@@ -629,7 +681,8 @@ pub(crate) fn read_trailer_dict_at<'a>(
         r.skip_white_spaces_and_comments();
         if r.forward_tag(b"trailer").is_some() {
             r.skip_white_spaces_and_comments();
-            return r.read_with_context::<Dict<'a>>(ctx);
+            let dict = r.read_with_context::<Dict<'a>>(ctx)?;
+            return Some((dict, None));
         }
         // Parse subsection header: `<first_obj_num> <entry_count>`.
         let _start_obj = r.read_without_context::<u32>()?;
@@ -658,38 +711,84 @@ pub(crate) fn read_trailer_dict_at<'a>(
     }
 }
 
+/// Extract the raw byte slice of a PDF `stream ... endstream` immediately following a parsed
+/// stream dictionary in `reader`.
+fn slice_raw_stream_after_dict<'a>(reader: &mut Reader<'a>, dict: &Dict<'a>) -> Option<&'a [u8]> {
+    reader.skip_white_spaces_and_comments();
+    reader.forward_tag(b"stream")?;
+    // Per ISO 32000-1 §7.3.8.1, `stream` is followed by CRLF or LF (or lone CR in lenient files).
+    if reader.peek_byte() == Some(b'\r') {
+        reader.forward();
+        if reader.peek_byte() == Some(b'\n') {
+            reader.forward();
+        }
+    } else if reader.peek_byte() == Some(b'\n') {
+        reader.forward();
+    } else {
+        return None;
+    }
+    let start = reader.offset();
+    let tail = reader.data.get(start..)?;
+    if let Some(len) = dict.get::<i64>(b"Length").and_then(|n| usize::try_from(n).ok()) {
+        if let Some(slice) = tail.get(..len) {
+            return Some(slice);
+        }
+    }
+    let end_rel = tail
+        .windows(b"endstream".len())
+        .position(|w| w == b"endstream")?;
+    let mut slice = &tail[..end_rel];
+    if slice.ends_with(b"\r\n") {
+        slice = &slice[..slice.len() - 2];
+    } else if slice.ends_with(b"\n") || slice.ends_with(b"\r") {
+        slice = &slice[..slice.len() - 1];
+    }
+    Some(slice)
+}
+
 /// Walk the actual xref `/Prev` (and hybrid `/XRefStm`) trailer chain starting from `startxref`,
-/// strictly rejecting cycles and chains exceeding `max_depth`, and flagging incomplete tails.
-pub(crate) fn verify_xref_prev_chain(raw_bytes: &[u8], max_depth: usize) -> Result<XrefChainOutcome> {
+/// strictly rejecting cycles, excessive depth (with subtree-height memoization for deeper
+/// revisits), and XRef / Object Stream decompression bombs BEFORE `Pdf::new_with_password` runs.
+pub(crate) fn verify_xref_prev_chain(raw_bytes: &[u8], limits: Limits) -> Result<XrefChainOutcome> {
+    let max_depth = limits.max_xref_prev_depth;
     let Some(start_offset) = find_last_startxref_offset(raw_bytes) else {
+        // Still pre-check any uncompressed `/ObjStm` streams before Hayro's fallback repair scans them.
+        let mut total_decoded = 0usize;
+        preflight_raw_object_streams(raw_bytes, limits, false, &mut total_decoded)?;
         return Ok(XrefChainOutcome::Incomplete);
     };
     if start_offset >= raw_bytes.len() {
+        let mut total_decoded = 0usize;
+        preflight_raw_object_streams(raw_bytes, limits, false, &mut total_decoded)?;
         return Ok(XrefChainOutcome::Incomplete);
     }
 
     let ctx = ReaderContext::dummy();
     let mut active = HashSet::new();
-    let mut visited_complete = HashSet::new();
-    let mut max_seen_depth = 0usize;
-    let mut incomplete = false;
+    let mut memo: HashMap<usize, (usize, bool)> = HashMap::new();
+    let mut total_decoded = 0usize;
+    let mut has_encrypt = false;
 
-    walk_xref_chain(
+    let (root_height, incomplete) = walk_xref_chain(
         raw_bytes,
         start_offset,
         0,
         max_depth,
+        limits,
         &ctx,
         &mut active,
-        &mut visited_complete,
-        &mut max_seen_depth,
-        &mut incomplete,
+        &mut memo,
+        &mut total_decoded,
+        &mut has_encrypt,
     )?;
+
+    // Pre-verify all `/Type /ObjStm` streams before `Pdf::new_with_password` can decode them.
+    preflight_raw_object_streams(raw_bytes, limits, has_encrypt, &mut total_decoded)?;
 
     if incomplete {
         Ok(XrefChainOutcome::Incomplete)
     } else {
-        Ok(XrefChainOutcome::Complete(max_seen_depth))
+        Ok(XrefChainOutcome::Complete(root_height))
     }
 }
 
@@ -699,12 +798,13 @@ fn walk_xref_chain(
     offset: usize,
     depth: usize,
     max_depth: usize,
+    limits: Limits,
     ctx: &ReaderContext<'_>,
     active: &mut HashSet<usize>,
-    visited_complete: &mut HashSet<usize>,
-    max_seen_depth: &mut usize,
-    incomplete: &mut bool,
-) -> Result<()> {
+    memo: &mut HashMap<usize, (usize, bool)>,
+    total_decoded: &mut usize,
+    has_encrypt: &mut bool,
+) -> Result<(usize, bool)> {
     if !active.insert(offset) {
         return Err(Error::BudgetExceeded(
             "PDF xref /Prev chain contains a cycle".to_string(),
@@ -716,45 +816,188 @@ fn walk_xref_chain(
             "PDF xref /Prev chain depth ({depth}) exceeds limit ({max_depth})"
         )));
     }
-    *max_seen_depth = (*max_seen_depth).max(depth);
 
-    if visited_complete.contains(&offset) {
+    if let Some(&(subtree_height, had_incomplete)) = memo.get(&offset) {
         active.remove(&offset);
-        return Ok(());
+        if depth.saturating_add(subtree_height) > max_depth {
+            return Err(Error::BudgetExceeded(format!(
+                "PDF xref /Prev chain depth ({}) exceeds limit ({max_depth})",
+                depth.saturating_add(subtree_height)
+            )));
+        }
+        return Ok((subtree_height, had_incomplete));
     }
 
-    let Some(trailer) = read_trailer_dict_at(raw_bytes, offset, ctx) else {
-        *incomplete = true;
+    let Some((trailer, xref_stream_body)) = read_trailer_section_at(raw_bytes, offset, ctx) else {
         active.remove(&offset);
-        return Ok(());
+        memo.insert(offset, (0, true));
+        return Ok((0, true));
     };
 
-    for key in [b"Prev".as_slice(), b"XRefStm".as_slice()] {
-        if let Some(val) = trailer.get::<i64>(key) {
-            let Ok(next_off) = usize::try_from(val) else {
-                *incomplete = true;
-                continue;
-            };
-            if next_off >= raw_bytes.len() {
-                *incomplete = true;
-            } else {
-                walk_xref_chain(
-                    raw_bytes,
-                    next_off,
-                    depth + 1,
-                    max_depth,
-                    ctx,
-                    active,
-                    visited_complete,
-                    max_seen_depth,
-                    incomplete,
-                )?;
+    if trailer.contains_key(b"Encrypt") {
+        *has_encrypt = true;
+    }
+
+    // Bounded decompression check on `/Type /XRef` stream before Hayro decodes it!
+    // (Per ISO 32000-1 §7.5.8.2, cross-reference streams are never encrypted.)
+    if let Some(body) = xref_stream_body {
+        let remaining = limits
+            .max_total_decompressed_bytes
+            .saturating_sub(*total_decoded);
+        match decode_raw_bytes_bounded(body, &trailer, limits, remaining, None, false) {
+            Ok((_, decoded_len)) => {
+                *total_decoded = total_decoded.saturating_add(decoded_len);
+                if *total_decoded > limits.max_total_decompressed_bytes {
+                    active.remove(&offset);
+                    return Err(Error::BudgetExceeded(
+                        "PDF XRef streams exceed total decompression budget".to_string(),
+                    ));
+                }
+            }
+            Err(StreamDecodeErr::BudgetExceeded | StreamDecodeErr::Malformed) => {
+                active.remove(&offset);
+                return Err(Error::BudgetExceeded(
+                    "PDF XRef stream exceeds decompression budget or failed bounded decode"
+                        .to_string(),
+                ));
+            }
+            Err(StreamDecodeErr::ImageTooLarge) => {
+                active.remove(&offset);
+                return Err(Error::BudgetExceeded(
+                    "PDF XRef stream uses disallowed image codec".to_string(),
+                ));
+            }
+            Err(StreamDecodeErr::Cancelled) => {
+                active.remove(&offset);
+                return Err(Error::Cancelled);
             }
         }
     }
 
+    let mut max_child_height = 0usize;
+    let mut incomplete = false;
+
+    for key in [b"Prev".as_slice(), b"XRefStm".as_slice()] {
+        if !trailer.contains_key(key) {
+            continue;
+        }
+        let Some(next_off) = trailer
+            .get::<i64>(key)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&off| off < raw_bytes.len())
+        else {
+            // Present `/Prev` or `/XRefStm` that is unreadable or out of range marks incomplete.
+            incomplete = true;
+            continue;
+        };
+        let (child_h, child_inc) = walk_xref_chain(
+            raw_bytes,
+            next_off,
+            depth + 1,
+            max_depth,
+            limits,
+            ctx,
+            active,
+            memo,
+            total_decoded,
+            has_encrypt,
+        )?;
+        max_child_height = max_child_height.max(child_h.saturating_add(1));
+        incomplete |= child_inc;
+    }
+
     active.remove(&offset);
-    visited_complete.insert(offset);
+    memo.insert(offset, (max_child_height, incomplete));
+    Ok((max_child_height, incomplete))
+}
+
+/// Pre-verify `/Type /ObjStm` streams in `raw_bytes` before `Pdf::new_with_password` can invoke
+/// `hayro-syntax`'s unbounded `ObjectStream::new` decoder.
+fn preflight_raw_object_streams(
+    raw_bytes: &[u8],
+    limits: Limits,
+    is_encrypted: bool,
+    total_decoded: &mut usize,
+) -> Result<()> {
+    let needle = b"/ObjStm";
+    let ctx = ReaderContext::dummy();
+    let mut checked_dict_starts = HashSet::new();
+    let mut pos = 0usize;
+
+    while let Some(rel) = raw_bytes[pos..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+    {
+        let hit = pos + rel;
+        pos = hit + needle.len();
+
+        // Walk back at most 4 KiB to locate the enclosing stream dictionary `<<`.
+        let search_lo = hit.saturating_sub(4096);
+        let mut dict_start = None;
+        let mut scan = hit;
+        while scan >= search_lo + 2 {
+            scan -= 1;
+            if raw_bytes[scan - 1] == b'<' && raw_bytes[scan] == b'<' {
+                let candidate = scan - 1;
+                let mut r = Reader::new(raw_bytes);
+                r.jump(candidate);
+                if let Some(dict) = r.read_with_context::<Dict<'_>>(&ctx) {
+                    if r.offset() > hit
+                        && dict
+                            .get::<Name<'_>>(b"Type")
+                            .is_some_and(|n| n.as_str() == "ObjStm")
+                    {
+                        dict_start = Some((candidate, dict, r));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some((start_off, dict, mut after_dict)) = dict_start else {
+            continue;
+        };
+        if !checked_dict_starts.insert(start_off) {
+            continue;
+        }
+        let Some(body) = slice_raw_stream_after_dict(&mut after_dict, &dict) else {
+            continue;
+        };
+        if body.len() > limits.max_stream_bytes {
+            return Err(Error::BudgetExceeded(
+                "PDF Object Stream exceeds single-stream size budget".to_string(),
+            ));
+        }
+        if is_encrypted {
+            // Encrypted ObjStm streams cannot be inflated before password-key derivation.
+            continue;
+        }
+        let remaining = limits
+            .max_total_decompressed_bytes
+            .saturating_sub(*total_decoded);
+        match decode_raw_bytes_bounded(body, &dict, limits, remaining, None, false) {
+            Ok((_, decoded_len)) => {
+                *total_decoded = total_decoded.saturating_add(decoded_len);
+                if *total_decoded > limits.max_total_decompressed_bytes {
+                    return Err(Error::BudgetExceeded(
+                        "PDF Object Streams exceed total decompression budget".to_string(),
+                    ));
+                }
+            }
+            Err(StreamDecodeErr::BudgetExceeded | StreamDecodeErr::Malformed) => {
+                return Err(Error::BudgetExceeded(
+                    "PDF Object Stream exceeds decompression budget or failed bounded decode"
+                        .to_string(),
+                ));
+            }
+            Err(StreamDecodeErr::ImageTooLarge) => {
+                return Err(Error::BudgetExceeded(
+                    "PDF Object Stream uses disallowed image codec".to_string(),
+                ));
+            }
+            Err(StreamDecodeErr::Cancelled) => return Err(Error::Cancelled),
+        }
+    }
     Ok(())
 }
 
@@ -774,12 +1017,18 @@ fn parse_encrypt_dict(dict: &Dict<'_>) -> EncryptionInfo {
     let key_len = dict.get::<i64>(b"Length").unwrap_or(40);
 
     let resolve_cfm = |key: &[u8], optional: bool| -> Option<CfmKind> {
-        let name = match dict.get::<Name<'_>>(key) {
-            Some(n) => n.as_str().to_string(),
-            None if optional => return None,
-            // Per ISO 32000-1 Table 20, omitted /StmF or /StrF defaults to /Identity.
-            None => return Some(CfmKind::Identity),
+        // Distinguish absent keys (spec default) from present-but-unreadable selectors (Unknown).
+        if !dict.contains_key(key) {
+            return if optional {
+                None
+            } else {
+                Some(CfmKind::Identity)
+            };
+        }
+        let Some(name_obj) = dict.get::<Name<'_>>(key) else {
+            return Some(CfmKind::Unknown);
         };
+        let name = name_obj.as_str();
         if name == "Identity" {
             return Some(CfmKind::Identity);
         }
@@ -1295,8 +1544,94 @@ mod security_unit_tests {
         assert!(tr.contains_key(b"Root"));
         assert!(tr.contains_key(b"Info"));
         assert_eq!(
-            verify_xref_prev_chain(&pdf, 16).unwrap(),
+            verify_xref_prev_chain(&pdf, Limits::attachment()).unwrap(),
             XrefChainOutcome::Complete(0)
         );
+    }
+
+    #[test]
+    fn round5_xref_stream_and_objstm_bombs_unreadable_selectors_and_bom_dual_defect() {
+        // 1. Pre-open /Type /XRef Flate bomb rejected with BudgetExceeded BEFORE Pdf::new_with_password.
+        let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; 200 * 1024], 6);
+        let mut xref_bomb = b"%PDF-1.7\n".to_vec();
+        let xref_off = xref_bomb.len();
+        xref_bomb.extend_from_slice(
+            format!(
+                "1 0 obj\n<< /Type /XRef /Size 2 /W [1 2 1] /Filter /FlateDecode /Length {} >>\nstream\n",
+                bomb.len()
+            )
+            .as_bytes(),
+        );
+        xref_bomb.extend_from_slice(&bomb);
+        xref_bomb.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+        );
+        let err = verify_xref_prev_chain(&xref_bomb, Limits::attachment()).unwrap_err();
+        assert!(matches!(err, Error::BudgetExceeded(_)));
+
+        // 2. Pre-open /Type /ObjStm Flate bomb rejected with BudgetExceeded BEFORE Pdf::new_with_password.
+        let mut objstm_bomb = b"%PDF-1.7\n".to_vec();
+        let o1 = objstm_bomb.len();
+        objstm_bomb.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let o2 = objstm_bomb.len();
+        objstm_bomb.extend_from_slice(
+            format!(
+                "2 0 obj\n<< /Type /ObjStm /N 1 /First 0 /Filter /FlateDecode /Length {} >>\nstream\n",
+                bomb.len()
+            )
+            .as_bytes(),
+        );
+        objstm_bomb.extend_from_slice(&bomb);
+        objstm_bomb.extend_from_slice(b"\nendstream\nendobj\n");
+        let xoff = objstm_bomb.len();
+        objstm_bomb.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n\
+                 trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xoff}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let err_os = verify_xref_prev_chain(&objstm_bomb, Limits::attachment()).unwrap_err();
+        assert!(matches!(err_os, Error::BudgetExceeded(_)));
+
+        // 3. Non-XRef indirect dict at startxref must NOT be accepted as a valid XRef stream.
+        let non_xref = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\nstartxref\n9\n%%EOF\n";
+        assert_eq!(
+            verify_xref_prev_chain(non_xref, Limits::attachment()).unwrap(),
+            XrefChainOutcome::Incomplete
+        );
+
+        // 4. Present but unreadable /Prev (bogus) must mark Incomplete, never Complete(0).
+        let mut bad_prev = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".to_vec();
+        let bp_off = bad_prev.len();
+        bad_prev.extend_from_slice(
+            format!(
+                "xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \n\
+                 trailer\n<< /Size 2 /Root 1 0 R /Prev (bogus) >>\nstartxref\n{bp_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            verify_xref_prev_chain(&bad_prev, Limits::attachment()).unwrap(),
+            XrefChainOutcome::Incomplete
+        );
+
+        // 5. Present but unreadable /StmF or /EFF selectors must classify as Unknown + weak_cipher.
+        let bad_stmf = parse_dict_bytes(b"<< /Filter /Standard /V 4 /R 4 /StmF 123 /StrF /Identity >>");
+        let info_s = parse_encrypt_dict(&bad_stmf);
+        assert_eq!(info_s.cipher.as_deref(), Some("Unknown"));
+        assert!(info_s.weak_cipher);
+
+        let bad_eff = parse_dict_bytes(
+            b"<< /Filter /Standard /V 4 /R 4 /StmF /Aes /StrF /Aes /EFF (bad) /CF << /Aes << /CFM /AESV2 >> >> >>",
+        );
+        let info_e = parse_encrypt_dict(&bad_eff);
+        assert_eq!(info_e.cipher.as_deref(), Some("Unknown"));
+        assert!(info_e.weak_cipher);
+
+        // 6. UTF-8 BOM with BOTH an interior invalid byte (0xFF) AND a truncated 4-byte trailing
+        //    scalar preserves post-invalid text and omits a trailing replacement char for the cut tail.
+        let dual = [0xEF, 0xBB, 0xBF, b'H', 0xFF, b'i', 0xF0, 0x9F, 0x98, 0x80];
+        assert_eq!(decode_pdf_string_bounded(&dual, 9), "H\u{FFFD}i");
     }
 }
