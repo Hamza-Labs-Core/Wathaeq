@@ -4065,13 +4065,62 @@ mod tests {
             ..Default::default()
         }));
         let saved = session.save_bytes(SaveMode::Compact).unwrap();
-        let ff2_count = saved
-            .windows(b"/FontFile2".len())
-            .filter(|w| *w == b"/FontFile2")
-            .count();
+        let reopened = Document::open(saved, Limits::standalone()).unwrap();
+        let xref = reopened.raw_pdf().xref();
+        let mut type0_ids: HashSet<ObjectIdentifier> = HashSet::new();
+        let mut ff2_ids: HashSet<ObjectIdentifier> = HashSet::new();
+        for p in 0..2 {
+            let page = &reopened.raw_pdf().pages()[p];
+            let xobjs = page
+                .raw()
+                .get::<HDict<'_>>(b"Resources")
+                .unwrap()
+                .get::<HDict<'_>>(b"XObject")
+                .unwrap();
+            for (_, v) in xobjs.entries() {
+                let MaybeRef::Ref(r) = v else { continue };
+                let Some(HObject::Stream(form)) = xref.get::<HObject<'_>>(r.into()) else {
+                    continue;
+                };
+                if form.dict().get::<HName<'_>>(b"WathaeqOverlayKind").is_none() {
+                    continue;
+                }
+                let fonts = form
+                    .dict()
+                    .get::<HDict<'_>>(b"Resources")
+                    .unwrap()
+                    .get::<HDict<'_>>(b"Font")
+                    .unwrap();
+                for (_, fv) in fonts.entries() {
+                    if let MaybeRef::Ref(fr) = fv {
+                        let fid: ObjectIdentifier = fr.into();
+                        if let Some(fdict) = xref.get::<HDict<'_>>(fid) {
+                            if fdict.get::<HName<'_>>(b"Subtype").as_deref() == Some(b"Type0") {
+                                type0_ids.insert(fid);
+                                if let Some(descs) = fdict.get::<HArray<'_>>(b"DescendantFonts") {
+                                    for d in descs.iter::<HDict<'_>>() {
+                                        if let Some(fd) = d.get::<HDict<'_>>(b"FontDescriptor") {
+                                            if let Some(ff2_ref) = fd.get_ref(b"FontFile2") {
+                                                ff2_ids.insert(ff2_ref.into());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         assert_eq!(
-            ff2_count, 1,
-            "shared custom TTF must embed /FontFile2 exactly once across multi-page headers, found {ff2_count}"
+            type0_ids.len(),
+            1,
+            "multi-page custom TTF header must share one Type0 font object, found {type0_ids:?}"
+        );
+        assert_eq!(
+            ff2_ids.len(),
+            1,
+            "multi-page custom TTF header must share one /FontFile2 stream, found {ff2_ids:?}"
         );
 
         // 2. Verify Type3 built-in font splits cleanly when >255 unique characters are prepared
