@@ -374,13 +374,23 @@ fn parse_merge_input_spec(raw: &str) -> (PathBuf, Option<String>) {
 }
 
 fn parse_print_scale(val: &str) -> Result<PrintScale, String> {
-    match val.trim().to_ascii_lowercase().as_str() {
-        "fit" | "fit-to-margins" => Ok(PrintScale::FitToMargins),
-        "actual" | "actual-size" => Ok(PrintScale::ActualSize),
+    let lower = val.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "fit" | "fit-to-margins" => Ok(PrintScale::Fit),
+        "actual" | "actual-size" => Ok(PrintScale::Actual),
         "shrink" | "shrink-oversized" => Ok(PrintScale::ShrinkOversized),
-        other => Err(format!(
-            "unsupported --scale '{other}' (expected fit, actual, shrink)"
-        )),
+        other => {
+            if let Some(pct_str) = other.strip_suffix('%') {
+                if let Ok(pct) = pct_str.trim().parse::<f32>() {
+                    if pct.is_finite() && pct > 0.0 {
+                        return Ok(PrintScale::CustomPercent(pct));
+                    }
+                }
+            }
+            Err(format!(
+                "unsupported --scale '{other}' (expected fit, actual, shrink, or <pct>%)"
+            ))
+        }
     }
 }
 
@@ -917,7 +927,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 .map(|item| match item {
                     Loaded::Pdf(doc, pages, title) => MergeInput::Pdf {
                         doc: doc.as_ref(),
-                        pages: pages.clone(),
+                        pages: pages.as_deref(),
                         bookmark_title: title.clone(),
                     },
                     Loaded::Img(bytes, title) => MergeInput::Image {
@@ -1432,7 +1442,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             };
             let print_scale = match &scale_raw {
                 Some(v) => parse_print_scale(v)?,
-                None => PrintScale::FitToMargins,
+                None => PrintScale::Fit,
             };
             let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
             let doc = Document::open_with_password(bytes, &password, limits)
