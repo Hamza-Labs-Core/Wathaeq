@@ -213,6 +213,16 @@ impl Document {
         let (outline, outline_truncated) =
             extract_outline(&pdf, &page_ids, &named_dests, exposed_count, limits);
         let mut security = scan_security(&pdf, pdf.data().as_ref(), limits);
+        if security.depth_exceeded {
+            tracing::warn!(
+                limit = limits.max_depth,
+                "rejected PDF containing object nesting beyond max_depth"
+            );
+            return Err(Error::BudgetExceeded(format!(
+                "PDF object nesting exceeds configured depth limit ({})",
+                limits.max_depth
+            )));
+        }
         security.embedded_files = embedded_files.len();
         if truncated_pages
             || dests_truncated

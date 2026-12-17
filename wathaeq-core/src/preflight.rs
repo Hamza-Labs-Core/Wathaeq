@@ -162,6 +162,16 @@ fn dict_identity(d: &Dict<'_>) -> DictId {
     (d.data().as_ptr() as usize, d.data().len())
 }
 
+fn array_identity(a: &Array<'_>) -> DictId {
+    (a.data().as_ptr() as usize, a.data().len())
+}
+
+#[derive(Debug, Clone)]
+struct FunctionSummary {
+    subtree_height: usize,
+    violations: Vec<PreflightViolation>,
+}
+
 #[derive(Debug, Clone)]
 struct FormSummary {
     ops: usize,
@@ -207,7 +217,9 @@ struct PreflightCtx<'c> {
     active_fonts: HashSet<DictId>,
     font_memo: HashMap<DictId, FontSummary>,
     checked_streams: HashMap<ObjectIdentifier, (usize, Option<PreflightViolation>)>,
-    active_functions: HashSet<DictId>,
+    active_functions: HashSet<(DictId, bool)>,
+    function_memo: HashMap<(DictId, bool), FunctionSummary>,
+    function_visits: usize,
     active_cmaps: HashSet<DictId>,
     active_cmap_ids: HashSet<ObjectIdentifier>,
 }
@@ -314,6 +326,8 @@ pub fn preflight_page(
         font_memo: HashMap::new(),
         checked_streams: HashMap::new(),
         active_functions: HashSet::new(),
+        function_memo: HashMap::new(),
+        function_visits: 0,
         active_cmaps: HashSet::new(),
         active_cmap_ids: HashSet::new(),
     };
@@ -608,13 +622,13 @@ fn inspect_content_bytes<'a>(
                             max_child_height = max_child_height.max(child_height + 1);
                         }
                         if let Some(tr_obj) = smask_dict.get::<Object<'_>>(b"TR") {
-                            inspect_function_or_array(&tr_obj, 0, ctx)?;
+                            let _ = inspect_function_or_array(&tr_obj, 0, ctx)?;
                         }
                     }
                     // 2. Transfer / black-generation / undercolor-removal functions.
                     for fn_key in [b"TR".as_slice(), b"TR2", b"BG", b"BG2", b"UCR", b"UCR2"] {
                         if let Some(fn_obj) = gs_dict.get::<Object<'_>>(fn_key) {
-                            inspect_function_or_array(&fn_obj, 0, ctx)?;
+                            let _ = inspect_function_or_array(&fn_obj, 0, ctx)?;
                         }
                     }
                     // 3. `/ExtGState /Font [font_dict size]` font selection: match
@@ -857,7 +871,7 @@ fn inspect_color_space(cs: &Object<'_>, depth: usize, ctx: &mut PreflightCtx<'_>
                 inspect_color_space(alt, depth + 1, ctx)?;
             }
             if let Some(tint_fn) = items.get(3) {
-                inspect_function_or_array(tint_fn, depth + 1, ctx)?;
+                let _ = inspect_function_or_array(tint_fn, depth + 1, ctx)?;
             }
         }
         _ => {}
@@ -875,7 +889,7 @@ fn inspect_shading_object(obj: &Object<'_>, ctx: &mut PreflightCtx<'_>) -> Resul
                 inspect_color_space(&cs, 0, ctx)?;
             }
             if let Some(f) = dict.get::<Object<'_>>(b"Function") {
-                inspect_function_or_array(&f, 0, ctx)?;
+                let _ = inspect_function_or_array(&f, 0, ctx)?;
             }
         }
         Object::Dict(dict) => {
@@ -883,7 +897,7 @@ fn inspect_shading_object(obj: &Object<'_>, ctx: &mut PreflightCtx<'_>) -> Resul
                 inspect_color_space(&cs, 0, ctx)?;
             }
             if let Some(f) = dict.get::<Object<'_>>(b"Function") {
-                inspect_function_or_array(&f, 0, ctx)?;
+                let _ = inspect_function_or_array(&f, 0, ctx)?;
             }
         }
         _ => {}
@@ -891,39 +905,108 @@ fn inspect_shading_object(obj: &Object<'_>, ctx: &mut PreflightCtx<'_>) -> Resul
     Ok(())
 }
 
-fn inspect_function_or_array(obj: &Object<'_>, depth: usize, ctx: &mut PreflightCtx<'_>) -> Result<()> {
+/// Inspect a PDF function (Type 0/2/3/4) or function array with:
+/// - a cumulative per-page traversal visit budget (`max_ops_per_page.min(16_384)` -> `OpBudget`),
+/// - active-set cycle detection on both `Dict` and `Array` nodes, and
+/// - depth-aware subtree-height memoization (`function_memo`) so shared DAG subfunctions cannot
+///   blow up exponentially and still enforce `limits.max_depth` regardless of traversal order.
+fn inspect_function_or_array(
+    obj: &Object<'_>,
+    depth: usize,
+    ctx: &mut PreflightCtx<'_>,
+) -> Result<usize> {
     ctx.check_cancel()?;
+    let visit_cap = ctx.limits.max_ops_per_page.min(16_384);
+    ctx.function_visits = ctx.function_visits.saturating_add(1);
+    if ctx.function_visits > visit_cap {
+        ctx.report.record(PreflightViolation::OpBudget);
+        return Ok(0);
+    }
     if depth >= ctx.limits.max_depth {
         ctx.report.record(PreflightViolation::XObjectDepth);
-        return Ok(());
+        return Ok(0);
     }
     match obj {
         Object::Stream(stream) => {
             // Type 0 (sampled) or Type 4 (PostScript calculator) function stream.
             ctx.verify_aux_stream(stream)?;
+            Ok(0)
         }
         Object::Dict(dict) => {
-            let key = dict_identity(dict);
+            let key = (dict_identity(dict), false);
+            if let Some(summary) = ctx.function_memo.get(&key).cloned() {
+                for v in summary.violations {
+                    ctx.report.record(v);
+                }
+                if depth.saturating_add(summary.subtree_height) >= ctx.limits.max_depth {
+                    ctx.report.record(PreflightViolation::XObjectDepth);
+                }
+                return Ok(summary.subtree_height);
+            }
             if !ctx.active_functions.insert(key) {
                 ctx.report.record(PreflightViolation::XObjectDepth);
-                return Ok(());
+                return Ok(0);
             }
+            let violations_before = ctx.report.violations.len();
+            let mut max_child_height = 0usize;
             // Type 3 (stitching) function holds `/Functions` array of sub-functions.
             if let Some(subs) = dict.get::<Array<'_>>(b"Functions") {
                 for sub in subs.iter::<Object<'_>>() {
-                    inspect_function_or_array(&sub, depth + 1, ctx)?;
+                    if ctx.function_visits > visit_cap {
+                        break;
+                    }
+                    let child_h = inspect_function_or_array(&sub, depth + 1, ctx)?;
+                    max_child_height = max_child_height.max(child_h.saturating_add(1));
                 }
             }
+            let new_violations = ctx.report.violations[violations_before..].to_vec();
             ctx.active_functions.remove(&key);
+            ctx.function_memo.insert(
+                key,
+                FunctionSummary {
+                    subtree_height: max_child_height,
+                    violations: new_violations,
+                },
+            );
+            Ok(max_child_height)
         }
         Object::Array(arr) => {
-            for item in arr.iter::<Object<'_>>() {
-                inspect_function_or_array(&item, depth + 1, ctx)?;
+            let key = (array_identity(arr), true);
+            if let Some(summary) = ctx.function_memo.get(&key).cloned() {
+                for v in summary.violations {
+                    ctx.report.record(v);
+                }
+                if depth.saturating_add(summary.subtree_height) >= ctx.limits.max_depth {
+                    ctx.report.record(PreflightViolation::XObjectDepth);
+                }
+                return Ok(summary.subtree_height);
             }
+            if !ctx.active_functions.insert(key) {
+                ctx.report.record(PreflightViolation::XObjectDepth);
+                return Ok(0);
+            }
+            let violations_before = ctx.report.violations.len();
+            let mut max_child_height = 0usize;
+            for item in arr.iter::<Object<'_>>() {
+                if ctx.function_visits > visit_cap {
+                    break;
+                }
+                let child_h = inspect_function_or_array(&item, depth + 1, ctx)?;
+                max_child_height = max_child_height.max(child_h.saturating_add(1));
+            }
+            let new_violations = ctx.report.violations[violations_before..].to_vec();
+            ctx.active_functions.remove(&key);
+            ctx.function_memo.insert(
+                key,
+                FunctionSummary {
+                    subtree_height: max_child_height,
+                    violations: new_violations,
+                },
+            );
+            Ok(max_child_height)
         }
-        _ => {}
+        _ => Ok(0),
     }
-    Ok(())
 }
 
 fn inspect_cmap_stream(stream: &Stream<'_>, depth: usize, ctx: &mut PreflightCtx<'_>) -> Result<()> {
@@ -4208,6 +4291,234 @@ mod preflight_unit_tests {
         assert!(
             rep_reuse.violations.contains(&PreflightViolation::XObjectDepth),
             "cached font subtree reused deeper than max_depth must trigger XObjectDepth: {rep_reuse:?}"
+        );
+
+        // 5. Reverse-order traversal (`/Deep` before `/Shared`) and exact-limit acceptance
+        //    (chain of depth 7 under `max_depth = 8` must pass cleanly with zero violations).
+        let mut rev_pdf = WPdf::new();
+        rev_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        rev_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = rev_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            let mut res = p.resources();
+            let mut fonts = res.fonts();
+            fonts.pair(WName(b"Shared"), WRef::new(10));
+            fonts.pair(WName(b"Deep"), WRef::new(5));
+        }
+        rev_pdf.stream(WRef::new(4), b"BT /Deep 12 Tf /Shared 12 Tf ET");
+        for (id, next) in [(5, 6), (6, 7), (7, 8), (8, 10)] {
+            let mut f = rev_pdf.indirect(WRef::new(id)).dict();
+            f.pair(WName(b"Type"), WName(b"Font"));
+            f.pair(WName(b"Subtype"), WName(b"Type0"));
+            f.insert(WName(b"DescendantFonts"))
+                .array()
+                .item(WRef::new(next));
+        }
+        for id in 10..=15 {
+            let mut f = rev_pdf.indirect(WRef::new(id)).dict();
+            f.pair(WName(b"Type"), WName(b"Font"));
+            f.pair(WName(b"Subtype"), WName(b"Type0"));
+            if id < 15 {
+                f.insert(WName(b"DescendantFonts"))
+                    .array()
+                    .item(WRef::new(id + 1));
+            }
+        }
+        let doc_rev = Document::open(rev_pdf.finish(), depth_lim).unwrap();
+        let rep_rev =
+            preflight_page(&doc_rev.raw_pdf().pages()[0], doc_rev.limits(), None).unwrap();
+        assert!(
+            rep_rev.violations.contains(&PreflightViolation::XObjectDepth),
+            "reverse-order font traversal must also trigger XObjectDepth: {rep_rev:?}"
+        );
+
+        let mut exact_pdf = WPdf::new();
+        exact_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        exact_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = exact_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources().fonts().pair(WName(b"Ok"), WRef::new(5));
+        }
+        exact_pdf.stream(WRef::new(4), b"BT /Ok 12 Tf ET");
+        // 8 nodes (depths 0..=7) -> exact `max_depth = 8` acceptance!
+        for id in 5..=12 {
+            let mut f = exact_pdf.indirect(WRef::new(id)).dict();
+            f.pair(WName(b"Type"), WName(b"Font"));
+            f.pair(WName(b"Subtype"), WName(b"Type0"));
+            if id < 12 {
+                f.insert(WName(b"DescendantFonts"))
+                    .array()
+                    .item(WRef::new(id + 1));
+            }
+        }
+        let doc_exact = Document::open(exact_pdf.finish(), depth_lim).unwrap();
+        let rep_exact =
+            preflight_page(&doc_exact.raw_pdf().pages()[0], doc_exact.limits(), None).unwrap();
+        assert!(
+            rep_exact.violations.is_empty(),
+            "exact-limit font chain (depths 0..=7, max_depth=8) must pass: {rep_exact:?}"
+        );
+    }
+
+    #[test]
+    fn round11_function_dag_memo_depth_reuse_and_visit_budget() {
+        // 1. Exponential Type 3 stitching-function DAG (2^24 paths across 24 shared nodes)
+        //    completes instantaneously via `function_memo` with zero false-positive violations.
+        let mut dag_pdf = WPdf::new();
+        dag_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        dag_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = dag_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources()
+                .insert(WName(b"Shading"))
+                .dict()
+                .pair(WName(b"Sh"), WRef::new(5));
+        }
+        dag_pdf.stream(WRef::new(4), b"/Sh sh");
+        {
+            let mut sh = dag_pdf.indirect(WRef::new(5)).dict();
+            sh.pair(WName(b"ShadingType"), 2i32);
+            sh.pair(WName(b"ColorSpace"), WName(b"DeviceRGB"));
+            sh.insert(WName(b"Coords"))
+                .array()
+                .items([0.0f32, 0.0, 100.0, 100.0]);
+            sh.pair(WName(b"Function"), WRef::new(10));
+        }
+        for id in 10..34 {
+            let mut st = dag_pdf.indirect(WRef::new(id)).dict();
+            st.pair(WName(b"FunctionType"), 3i32);
+            st.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+            st.insert(WName(b"Bounds")).array().item(0.5f32);
+            st.insert(WName(b"Encode"))
+                .array()
+                .items([0.0f32, 1.0, 0.0, 1.0]);
+            let mut fns = st.insert(WName(b"Functions")).array();
+            fns.item(WRef::new(id + 1));
+            fns.item(WRef::new(id + 1));
+        }
+        {
+            let mut leaf = dag_pdf.indirect(WRef::new(34)).dict();
+            leaf.pair(WName(b"FunctionType"), 2i32);
+            leaf.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+            leaf.insert(WName(b"C0")).array().items([0.0f32, 0.0, 0.0]);
+            leaf.insert(WName(b"C1")).array().items([1.0f32, 1.0, 1.0]);
+            leaf.pair(WName(b"N"), 1.0f32);
+        }
+        let doc_dag = Document::open(dag_pdf.finish(), Limits::attachment()).unwrap();
+        let rep_dag =
+            preflight_page(&doc_dag.raw_pdf().pages()[0], doc_dag.limits(), None).unwrap();
+        assert!(
+            rep_dag.violations.is_empty(),
+            "2^24 stitching-function DAG within max_depth=64 must memoize cleanly: {rep_dag:?}"
+        );
+
+        // 2. Cached function subtree reused deeper than `max_depth` triggers `XObjectDepth`
+        //    regardless of whether the shallow or deep shading executes first.
+        let mut depth_lim = Limits::attachment();
+        depth_lim.max_depth = 8;
+        for ops in [b"/Shallow sh /Deep sh".as_slice(), b"/Deep sh /Shallow sh"] {
+            let mut reuse = WPdf::new();
+            reuse.catalog(WRef::new(1)).pages(WRef::new(2));
+            reuse.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+            {
+                let mut p = reuse.page(WRef::new(3));
+                p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+                p.parent(WRef::new(2));
+                p.contents(WRef::new(4));
+                let mut res = p.resources();
+                let mut shs = res.insert(WName(b"Shading")).dict();
+                shs.pair(WName(b"Shallow"), WRef::new(5));
+                shs.pair(WName(b"Deep"), WRef::new(6));
+            }
+            reuse.stream(WRef::new(4), ops);
+            for (sid, fn_ref) in [(5, 20), (6, 10)] {
+                let mut sh = reuse.indirect(WRef::new(sid)).dict();
+                sh.pair(WName(b"ShadingType"), 2i32);
+                sh.pair(WName(b"ColorSpace"), WName(b"DeviceRGB"));
+                sh.insert(WName(b"Coords"))
+                    .array()
+                    .items([0.0f32, 0.0, 100.0, 100.0]);
+                sh.pair(WName(b"Function"), WRef::new(fn_ref));
+            }
+            // Prefix chain 10 -> 11 -> 12 -> 13 -> 20 (depth 4 at obj 20)
+            for (id, next) in [(10, 11), (11, 12), (12, 13), (13, 20)] {
+                let mut st = reuse.indirect(WRef::new(id)).dict();
+                st.pair(WName(b"FunctionType"), 3i32);
+                st.insert(WName(b"Functions")).array().item(WRef::new(next));
+            }
+            // Shared subtree 20 -> 21 -> 22 -> 23 -> 24 -> 25 (height 5)
+            for id in 20..=25 {
+                let mut st = reuse.indirect(WRef::new(id)).dict();
+                st.pair(WName(b"FunctionType"), if id < 25 { 3i32 } else { 2i32 });
+                if id < 25 {
+                    st.insert(WName(b"Functions"))
+                        .array()
+                        .item(WRef::new(id + 1));
+                }
+            }
+            let doc_r = Document::open(reuse.finish(), depth_lim).unwrap();
+            let rep_r =
+                preflight_page(&doc_r.raw_pdf().pages()[0], doc_r.limits(), None).unwrap();
+            assert!(
+                rep_r.violations.contains(&PreflightViolation::XObjectDepth),
+                "shared function subtree depth reuse must trigger XObjectDepth for {ops:?}: {rep_r:?}"
+            );
+        }
+
+        // 3. Cumulative function-visit budget triggers `OpBudget` when distinct function visits
+        //    exceed `max_ops_per_page.min(16_384)`.
+        let mut op_lim = Limits::attachment();
+        op_lim.max_ops_per_page = 12;
+        let mut wide = WPdf::new();
+        wide.catalog(WRef::new(1)).pages(WRef::new(2));
+        wide.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = wide.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources()
+                .insert(WName(b"Shading"))
+                .dict()
+                .pair(WName(b"Sh"), WRef::new(5));
+        }
+        wide.stream(WRef::new(4), b"/Sh sh");
+        {
+            let mut sh = wide.indirect(WRef::new(5)).dict();
+            sh.pair(WName(b"ShadingType"), 2i32);
+            sh.pair(WName(b"ColorSpace"), WName(b"DeviceRGB"));
+            sh.insert(WName(b"Coords"))
+                .array()
+                .items([0.0f32, 0.0, 100.0, 100.0]);
+            sh.pair(WName(b"Function"), WRef::new(6));
+        }
+        {
+            let mut root_fn = wide.indirect(WRef::new(6)).dict();
+            root_fn.pair(WName(b"FunctionType"), 3i32);
+            let mut arr = root_fn.insert(WName(b"Functions")).array();
+            for id in 10..30 {
+                arr.item(WRef::new(id));
+            }
+        }
+        for id in 10..30 {
+            let mut leaf = wide.indirect(WRef::new(id)).dict();
+            leaf.pair(WName(b"FunctionType"), 2i32);
+        }
+        let doc_wide = Document::open(wide.finish(), op_lim).unwrap();
+        let rep_wide =
+            preflight_page(&doc_wide.raw_pdf().pages()[0], doc_wide.limits(), None).unwrap();
+        assert!(
+            rep_wide.violations.contains(&PreflightViolation::OpBudget),
+            "excessive function visits must trigger OpBudget: {rep_wide:?}"
         );
     }
 }
