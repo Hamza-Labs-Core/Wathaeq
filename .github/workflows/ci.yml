@@ -22,16 +22,9 @@ jobs:
           toolchain: 1.100.1
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -j 4
-      - run: cargo test --release -j 4
-      - run: cargo clippy --release -j 4 --workspace --all-targets -- -D warnings
-      - name: Upload resolved Cargo.lock
-        if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: cargo-lock
-          path: Cargo.lock
-          retention-days: 1
+      - run: cargo build --release --locked -j 4
+      - run: cargo test --release --locked -j 4
+      - run: cargo clippy --release --locked -j 4 --workspace --all-targets -- -D warnings
   fuzz-check:
     runs-on: ubuntu-latest
     steps:
