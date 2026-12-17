@@ -17,7 +17,7 @@
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 use hayro_syntax::content::ops::TypedInstruction;
-use hayro_syntax::content::{TypedIter, UntypedIter};
+use hayro_syntax::content::TypedIter;
 use hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::{Page, Resources};
 use hayro_syntax::Filter;
@@ -296,7 +296,7 @@ fn inspect_content_bytes<'a>(
 ) -> Result<(usize, usize)> {
     let mut ops_here = 0usize;
     let mut max_child_height = 0usize;
-    let mut iter = TypedIter::from_untyped(UntypedIter::new(bytes));
+    let mut iter = TypedIter::new(bytes);
 
     while let Some(op) = iter.next() {
         ops_here = ops_here.saturating_add(1);
