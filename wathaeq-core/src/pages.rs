@@ -2883,7 +2883,7 @@ impl EditSession {
             for (title, sid) in &self.current.added_bookmarks {
                 if let Some(&pid) = slot_to_page_id.get(sid) {
                     outline_forest.push(OutlineTreeNode {
-                        title: PdfVal::utf16_text(title),
+                        title: PdfVal::text_str(title),
                         dest: Some(PdfVal::Array(vec![
                             PdfVal::obj_ref(pid),
                             PdfVal::name(b"Fit"),
@@ -3335,7 +3335,7 @@ impl EditSession {
                     for (title, sid) in &self.current.added_bookmarks {
                         if let Some(&(pid, pgen)) = slot_to_page_ref.get(sid) {
                             outline_forest.push(OutlineTreeNode {
-                                title: PdfVal::utf16_text(title),
+                                title: PdfVal::text_str(title),
                                 dest: Some(PdfVal::Array(vec![
                                     PdfVal::Ref(pid, pgen),
                                     PdfVal::name(b"Fit"),
