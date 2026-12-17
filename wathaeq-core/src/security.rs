@@ -982,7 +982,7 @@ fn has_non_crypt_or_unresolved_filter(dict: &Dict<'_>) -> bool {
                     return true;
                 }
             }
-            Object::Null => {}
+            Object::Null(_) => {}
             _ => return true,
         }
     }
