@@ -44,7 +44,14 @@ fn headless_viewer_lazy_raster_rtl_mirroring_dark_truncation_and_password_overla
     let seen = Rc::clone(&requests);
     viewer.on_raster(move |page, scale, thumb, _| {
         seen.borrow_mut().push((page, scale, thumb));
-        Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::new(4, 4))
+        let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(4, 4);
+        let fill = if thumb {
+            Rgb8Pixel::new(0, 200, 0)
+        } else {
+            Rgb8Pixel::new(255, 255, 255)
+        };
+        buf.make_mut_slice().fill(fill);
+        Image::from_rgb8(buf)
     });
 
     let rtl_events: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
@@ -80,12 +87,22 @@ fn headless_viewer_lazy_raster_rtl_mirroring_dark_truncation_and_password_overla
         );
     }
 
-    // In LTR light mode, sidebar is on the left (#fbfbfb) and paper canvas is on the right (#f5f4f0).
-    let ltr_left_sidebar = light_buf.as_slice()[120 * 1120 + 20];
-    let ltr_right_canvas = light_buf.as_slice()[120 * 1120 + 1100];
+    // In LTR mode, the green thumbnail sidebar is on the left (x < 224) and absent on the right (x >= 896).
+    let count_green = |buf: &SharedPixelBuffer<Rgb8Pixel>, x0: usize, x1: usize| -> usize {
+        let mut count = 0usize;
+        for y in 90..350 {
+            for x in x0..x1 {
+                let px = buf.as_slice()[y * 1120 + x];
+                if px.g > 180 && px.r < 20 && px.b < 20 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
     assert!(
-        ltr_left_sidebar.b > ltr_right_canvas.b,
-        "LTR sidebar (left) should be cooler/brighter (#fbfbfb) than paper canvas (right #f5f4f0): left={ltr_left_sidebar:?} right={ltr_right_canvas:?}"
+        count_green(&light_buf, 0, 224) > 500 && count_green(&light_buf, 896, 1120) == 0,
+        "LTR thumbnail sidebar must render on left edge"
     );
 
     // Check EN partial-render text and incomplete-text(0)
@@ -106,11 +123,9 @@ fn headless_viewer_lazy_raster_rtl_mirroring_dark_truncation_and_password_overla
     assert!(surface.draw_if_needed(|renderer| {
         renderer.render(rtl_light_buf.make_mut_slice(), 1120);
     }));
-    let rtl_left_canvas = rtl_light_buf.as_slice()[120 * 1120 + 20];
-    let rtl_right_sidebar = rtl_light_buf.as_slice()[120 * 1120 + 1100];
     assert!(
-        rtl_right_sidebar.b > rtl_left_canvas.b,
-        "RTL sidebar (right) should mirror to right edge: left={rtl_left_canvas:?} right={rtl_right_sidebar:?}"
+        count_green(&rtl_light_buf, 896, 1120) > 500 && count_green(&rtl_light_buf, 0, 224) == 0,
+        "RTL thumbnail sidebar must mirror to right edge"
     );
 
     // 3. Toggle dark theme + partial notice + truncation notice + password overlay

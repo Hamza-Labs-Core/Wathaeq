@@ -351,7 +351,6 @@ enum RenderOutcome {
     },
     Failed {
         gen: u64,
-        key: RenderKey,
     },
 }
 
@@ -1186,7 +1185,7 @@ fn bind_session(
                         Err(Error::Cancelled) => {}
                         Err(err) => {
                             tracing::warn!(page = job.page, %err, "page render failed");
-                            let _ = done_tx.send(RenderOutcome::Failed { gen, key: job });
+                            let _ = done_tx.send(RenderOutcome::Failed { gen });
                             let weak_clone = weak_for_worker.clone();
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(w) = weak_clone.upgrade() {
@@ -1268,7 +1267,7 @@ fn bind_session(
                         }
                         updated = true;
                     }
-                    RenderOutcome::Failed { gen, key: _ } => {
+                    RenderOutcome::Failed { gen } => {
                         if gen == current_gen {
                             render_failed = true;
                         }
