@@ -429,6 +429,13 @@ fn inspect_content_bytes<'a>(
                 }
             }
             TypedInstruction::XObject(x) => {
+                if let Some(x_ref) = resources.x_objects.get_ref(x.0.as_ref()) {
+                    let x_id: ObjectIdentifier = x_ref.into();
+                    if ctx.active_forms.contains(&x_id) || ctx.active_images.contains(&x_id) {
+                        ctx.report.record(PreflightViolation::XObjectDepth);
+                        continue;
+                    }
+                }
                 if let Some(stream) = resources.get_x_object(x.0) {
                     let subtype = stream.dict().get::<Name<'_>>(b"Subtype");
                     match subtype.as_ref().map(|n| n.as_str()) {
@@ -1058,9 +1065,18 @@ fn inspect_image_stream(
     };
 
     // Inspect optional soft mask (`/SMask`) and explicit image mask (`/Mask`) streams with depth+1.
+    // Check `get_ref` against `active_images` BEFORE resolving via `dict.get::<Stream>` because
+    // `hayro-syntax`'s `IndirectObject::read` silently returns `None` on indirect parent-chain cycles.
     let mut child_bytes = 0usize;
     let mut max_child_height = 0usize;
     for mask_key in [b"SMask".as_slice(), b"Mask"] {
+        if let Some(mask_ref) = dict.get_ref(mask_key) {
+            let mask_id: ObjectIdentifier = mask_ref.into();
+            if ctx.active_images.contains(&mask_id) {
+                ctx.report.record(PreflightViolation::XObjectDepth);
+                continue;
+            }
+        }
         if let Some(mask_stream) = dict.get::<Stream<'_>>(mask_key) {
             let (mb, mh) = inspect_image_stream(&mask_stream, depth + 1, ctx)?;
             child_bytes = child_bytes.saturating_add(mb);
