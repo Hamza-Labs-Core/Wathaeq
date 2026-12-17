@@ -3896,6 +3896,7 @@ fn action_is_dangling_goto(
 /// Look up a named destination `name` inside `src_pdf` following ISO 32000-1 §12.3.2.3:
 /// - PDF Name destinations (`is_name == true`) resolve ONLY in legacy `/Catalog /Dests`.
 /// - PDF String destinations (`is_name == false`) resolve ONLY in `/Catalog /Names /Dests`.
+///
 /// Converts the target destination array via `copier` (so surviving page refs map to destination
 /// page IDs and excluded page refs become `PdfVal::Null`).
 fn lookup_and_convert_source_named_dest(
