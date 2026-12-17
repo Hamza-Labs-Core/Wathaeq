@@ -579,7 +579,11 @@ fn shape_and_reorder_visual(text: &str, rtl_hint: bool) -> Vec<(char, String)> {
             .filter_map(|(rel_b, _)| byte_to_idx.get(&(run.start + rel_b)).copied())
             .collect();
         // Reverse character order inside RTL runs.
-        if let Some(&first_b) = shaped_str[run.clone()].char_indices().next().map(|(b, _)| &(run.start + b)) {
+        if let Some(first_b) = shaped_str[run.clone()]
+            .char_indices()
+            .next()
+            .map(|(b, _)| run.start + b)
+        {
             if bidi.levels[first_b].is_rtl() {
                 run_indices.reverse();
             }
@@ -3237,7 +3241,7 @@ mod tests {
     fn svg_and_pdf_page_watermarks_apply_cleanly() {
         let raw = make_pdf(&["Target Page"]);
         let stamp_pdf = make_pdf(&["STAMP PDF VECTOR"]);
-        let svg = br#"<svg viewBox="0 0 100 100"><rect x="10" y="10" width="80" height="80" fill="#aa2222" stroke="black" stroke-width="2"/><circle cx="50" cy="50" r="20" fill="none" stroke="blue"/></svg>"#;
+        let svg = br##"<svg viewBox="0 0 100 100"><rect x="10" y="10" width="80" height="80" fill="#aa2222" stroke="black" stroke-width="2"/><circle cx="50" cy="50" r="20" fill="none" stroke="blue"/></svg>"##;
 
         let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
         session.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
