@@ -2147,7 +2147,6 @@ fn scan_dict_span_pass3(
                 let mut suffix_closes = 0usize;
                 let mut min_after_first_close = usize::MAX;
                 let mut min_between = usize::MAX;
-                let mut used_inner_shortcut = false;
                 while pos < len {
                     charge_preopen_budget(parse_budget, 1)?;
                     match raw_bytes[pos] {
@@ -2163,10 +2162,39 @@ fn scan_dict_span_pass3(
                                 for p in paren_stack {
                                     cache.insert_unclosed_paren(p);
                                 }
+                                let min_tail = if first_close.is_some() {
+                                    min_after_first_close.min(cur_depth)
+                                } else {
+                                    prefix_opens
+                                };
+                                let unclosed_prefix = prefix_opens.min(min_tail);
+                                if unclosed_prefix > 1
+                                    && cache
+                                        .unclosed_paren_cursor
+                                        .as_ref()
+                                        .is_none_or(|c| c.opens_left == 0 || start >= c.end_pos)
+                                {
+                                    cache.unclosed_paren_cursor = Some(UnclosedParenCursor {
+                                        cur_pos: paren_start + 1,
+                                        end_pos: first_close.unwrap_or(pos),
+                                        opens_left: unclosed_prefix - 1,
+                                    });
+                                }
                                 return finish(None, first_resume, stack, cache);
                             }
                             if let Some(&after_inner) = cache.paren_spans.get(&pos) {
-                                used_inner_shortcut = true;
+                                // Proven balanced inner literal string `[pos, after_inner)`:
+                                // depth stays `>= cur_depth` across `[pos, after_inner)` and
+                                // returns to `cur_depth` at `raw_bytes[after_inner - 1] == b')'`.
+                                // Preserve exact cursor bounds across the shortcut so mixed
+                                // unclosed-wrapping-balanced runs still construct O(1) cursors.
+                                if first_close.is_none() {
+                                    first_close = Some(pos);
+                                }
+                                min_between = min_between.min(min_after_first_close).min(cur_depth);
+                                min_after_first_close = min_after_first_close.min(cur_depth);
+                                last_open = after_inner - 1;
+                                suffix_closes = 0;
                                 pos = after_inner;
                             } else {
                                 if first_close.is_none() {
@@ -2211,45 +2239,41 @@ fn scan_dict_span_pass3(
                     for p in paren_stack {
                         cache.insert_unclosed_paren(p);
                     }
-                    if !used_inner_shortcut {
-                        let min_tail = if first_close.is_some() {
-                            min_after_first_close.min(cur_depth)
-                        } else {
-                            prefix_opens
-                        };
-                        let unclosed_prefix = prefix_opens.min(min_tail);
-                        if unclosed_prefix > 1
-                            && cache
-                                .unclosed_paren_cursor
-                                .as_ref()
-                                .is_none_or(|c| c.opens_left == 0 || start >= c.end_pos)
-                        {
-                            cache.unclosed_paren_cursor = Some(UnclosedParenCursor {
-                                cur_pos: paren_start + 1,
-                                end_pos: first_close.unwrap_or(len),
-                                opens_left: unclosed_prefix - 1,
-                            });
-                        }
+                    let min_tail = if first_close.is_some() {
+                        min_after_first_close.min(cur_depth)
+                    } else {
+                        prefix_opens
+                    };
+                    let unclosed_prefix = prefix_opens.min(min_tail);
+                    if unclosed_prefix > 1
+                        && cache
+                            .unclosed_paren_cursor
+                            .as_ref()
+                            .is_none_or(|c| c.opens_left == 0 || start >= c.end_pos)
+                    {
+                        cache.unclosed_paren_cursor = Some(UnclosedParenCursor {
+                            cur_pos: paren_start + 1,
+                            end_pos: first_close.unwrap_or(len),
+                            opens_left: unclosed_prefix - 1,
+                        });
                     }
                     return finish(None, first_resume, stack, cache);
                 }
-                if !used_inner_shortcut {
-                    if let Some(fc) = first_close {
-                        let outer_matched = min_between.min(prefix_opens).min(suffix_closes);
-                        if outer_matched > 1
-                            && cache
-                                .balanced_paren_cursor
-                                .as_ref()
-                                .is_none_or(|c| c.pairs_left == 0 || start >= c.left_end)
-                        {
-                            cache.balanced_paren_cursor = Some(BalancedParenCursor {
-                                left_pos: paren_start + 1,
-                                left_end: fc,
-                                right_pos: pos - 1,
-                                right_min: last_open,
-                                pairs_left: outer_matched - 1,
-                            });
-                        }
+                if let Some(fc) = first_close {
+                    let outer_matched = min_between.min(prefix_opens).min(suffix_closes);
+                    if outer_matched > 1
+                        && cache
+                            .balanced_paren_cursor
+                            .as_ref()
+                            .is_none_or(|c| c.pairs_left == 0 || start >= c.left_end)
+                    {
+                        cache.balanced_paren_cursor = Some(BalancedParenCursor {
+                            left_pos: paren_start + 1,
+                            left_end: fc,
+                            right_pos: pos - 1,
+                            right_min: last_open,
+                            pairs_left: outer_matched - 1,
+                        });
                     }
                 }
             }
@@ -4624,6 +4648,52 @@ mod security_unit_tests {
         assert!(
             Document::open(rpdf.finish(), depth_lim).is_ok(),
             "valid uncompressed raster with repeated incomplete `<<`, `<< <`, `<< %`, `<< (` tokens must open cleanly"
+        );
+
+        // 3b. Mixed unclosed-outer wrapping deeply balanced inner runs (1 unclosed outer +
+        //     10,000 balanced inner, AND 5,000 unclosed outer + 10,000 balanced inner):
+        //     initial outer scan caches only the innermost 2,048 matched pairs; subsequent scans
+        //     must still construct `BalancedParenCursor` across proven balanced inner shortcuts
+        //     so total scanning stays strictly linear and never trips `parse_budget`.
+        let mut mixed_raster = Vec::with_capacity(256 * 1024);
+        mixed_raster.extend_from_slice(b" << ( ");
+        for _ in 0..10_000 {
+            mixed_raster.extend_from_slice(b" << ( ");
+        }
+        mixed_raster.extend_from_slice(&[0x7F; 8 * 1024]);
+        mixed_raster.extend_from_slice(&[b')'; 10_000]);
+        for _ in 0..5_000 {
+            mixed_raster.extend_from_slice(b" << ( ");
+        }
+        for _ in 0..10_000 {
+            mixed_raster.extend_from_slice(b" << ( ");
+        }
+        mixed_raster.extend_from_slice(&[0x7F; 8 * 1024]);
+        mixed_raster.extend_from_slice(&[b')'; 10_000]);
+        mixed_raster.resize(256 * 1024, 0x7F);
+        let mut mpdf = WPdf::new();
+        mpdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        mpdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = mpdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources().x_objects().pair(WName(b"Im"), WRef::new(5));
+        }
+        mpdf.stream(WRef::new(4), b"/Im Do");
+        {
+            let mut im = mpdf.stream(WRef::new(5), &mixed_raster);
+            im.pair(WName(b"Type"), WName(b"XObject"));
+            im.pair(WName(b"Subtype"), WName(b"Image"));
+            im.pair(WName(b"Width"), 256i32);
+            im.pair(WName(b"Height"), (mixed_raster.len() / 256) as i32);
+            im.pair(WName(b"ColorSpace"), WName(b"DeviceGray"));
+            im.pair(WName(b"BitsPerComponent"), 8i32);
+        }
+        assert!(
+            Document::open(mpdf.finish(), depth_lim).is_ok(),
+            "valid uncompressed raster with mixed unclosed-outer + deeply balanced inner `<< (` runs must open cleanly"
         );
     }
 }
