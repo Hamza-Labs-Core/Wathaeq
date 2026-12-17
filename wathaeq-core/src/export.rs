@@ -2102,10 +2102,10 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                             if img_filters.is_empty() {
                                 img_filters.push(Vec::new());
                             }
-                        } else if matches!(last_key.as_slice(), b"CS" | b"ColorSpace") {
-                            if slice.windows(b"/I".len()).any(|w| w == b"/I") {
-                                img_channels = Some(1);
-                            }
+                        } else if matches!(last_key.as_slice(), b"CS" | b"ColorSpace")
+                            && slice.windows(b"/I".len()).any(|w| w == b"/I")
+                        {
+                            img_channels = Some(1);
                         }
                         last_key.clear();
                     }
