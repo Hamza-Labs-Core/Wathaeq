@@ -3924,7 +3924,8 @@ mod preflight_unit_tests {
             p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
             p.parent(WRef::new(2));
             p.contents(WRef::new(4));
-            let mut xobjs = p.resources().x_objects();
+            let mut res = p.resources();
+            let mut xobjs = res.x_objects();
             xobjs.pair(WName(b"F1"), WRef::new(5));
             xobjs.pair(WName(b"F2"), WRef::new(6));
             xobjs.pair(WName(b"F3"), WRef::new(7));
