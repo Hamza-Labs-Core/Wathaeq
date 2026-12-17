@@ -3138,123 +3138,129 @@ mod tests {
         );
 
         // 4. Invalid explicit /Mask (missing `/ImageMask true`) and invalid color-key /Mask (`lo > hi`
-        //    or out of `bpc` bounds) must NOT produce bogus alpha or panic.
-        let mut b = PdfBuilder::new();
-        let cat = b.alloc_id();
-        let pages = b.alloc_id();
-        let page_id = b.alloc_id();
-        let content_id = b.alloc_id();
-        let bad_mask_id = b.alloc_id();
-        let img_bad_exp = b.alloc_id();
-        let img_bad_ck = b.alloc_id();
-
-        b.set_object(
-            bad_mask_id,
-            PdfVal::Stream {
-                dict: vec![
-                    (b"Type".to_vec(), PdfVal::name(b"XObject")),
-                    (b"Subtype".to_vec(), PdfVal::name(b"Image")),
-                    (b"Width".to_vec(), PdfVal::Int(2)),
-                    (b"Height".to_vec(), PdfVal::Int(1)),
-                    (b"BitsPerComponent".to_vec(), PdfVal::Int(1)),
-                    // Intentionally OMIT `/ImageMask true`!
-                ],
-                data: vec![0x80],
-            },
-        );
-        b.set_object(
-            img_bad_exp,
-            PdfVal::Stream {
-                dict: vec![
-                    (b"Type".to_vec(), PdfVal::name(b"XObject")),
-                    (b"Subtype".to_vec(), PdfVal::name(b"Image")),
-                    (b"Width".to_vec(), PdfVal::Int(2)),
-                    (b"Height".to_vec(), PdfVal::Int(1)),
-                    (b"ColorSpace".to_vec(), PdfVal::name(b"DeviceRGB")),
-                    (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
-                    (b"Mask".to_vec(), PdfVal::obj_ref(bad_mask_id)),
-                ],
-                data: vec![255, 0, 0, 0, 255, 0],
-            },
-        );
-        b.set_object(
-            img_bad_ck,
-            PdfVal::Stream {
-                dict: vec![
-                    (b"Type".to_vec(), PdfVal::name(b"XObject")),
-                    (b"Subtype".to_vec(), PdfVal::name(b"Image")),
-                    (b"Width".to_vec(), PdfVal::Int(2)),
-                    (b"Height".to_vec(), PdfVal::Int(1)),
-                    (b"ColorSpace".to_vec(), PdfVal::name(b"DeviceRGB")),
-                    (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
-                    // Inverted bounds `200 > 100` AND out-of-range `300 > 255`!
-                    (
-                        b"Mask".to_vec(),
-                        PdfVal::Array(vec![
-                            PdfVal::Int(200),
-                            PdfVal::Int(100),
-                            PdfVal::Int(0),
-                            PdfVal::Int(300),
-                            PdfVal::Int(0),
-                            PdfVal::Int(0),
-                        ]),
-                    ),
-                ],
-                data: vec![150, 0, 0, 0, 255, 0],
-            },
-        );
-        b.set_object(
-            content_id,
-            PdfVal::Stream {
-                dict: Vec::new(),
-                data: b"q 2 0 0 1 0 0 cm /ImBadExp Do /ImBadCK Do Q".to_vec(),
-            },
-        );
-        b.set_object(
-            page_id,
-            PdfVal::Dict(vec![
-                (b"Type".to_vec(), PdfVal::name(b"Page")),
-                (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
-                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 100.0, 100.0)),
-                (
-                    b"Resources".to_vec(),
-                    PdfVal::Dict(vec![(
-                        b"XObject".to_vec(),
-                        PdfVal::Dict(vec![
-                            (b"ImBadExp".to_vec(), PdfVal::obj_ref(img_bad_exp)),
-                            (b"ImBadCK".to_vec(), PdfVal::obj_ref(img_bad_ck)),
-                        ]),
-                    )]),
-                ),
-                (b"Contents".to_vec(), PdfVal::obj_ref(content_id)),
-            ]),
-        );
-        b.set_object(
-            pages,
-            PdfVal::Dict(vec![
-                (b"Type".to_vec(), PdfVal::name(b"Pages")),
-                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(page_id)])),
-                (b"Count".to_vec(), PdfVal::Int(1)),
-            ]),
-        );
-        b.set_object(
-            cat,
-            PdfVal::Dict(vec![
-                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
-                (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
-            ]),
-        );
-        b.set_catalog_id(cat);
-        let doc = Document::open(b.finish_compact(Limits::standalone()).unwrap(), Limits::standalone()).unwrap();
-        let imgs = extract_embedded_images(&doc, None).unwrap();
-        assert_eq!(imgs.len(), 2);
-        for img in &imgs {
-            let dec = decode_image(&img.bytes, Limits::standalone()).unwrap();
-            assert!(
-                dec.alpha.is_none(),
-                "malformed /Mask on {} must not produce corrupt alpha",
-                img.name
+        //    or out of `bpc` bounds) must fail closed with `Err(Error::InvalidPdf(_))`!
+        let make_single_img_doc = |add_img: &dyn Fn(&mut PdfBuilder) -> u32| -> Document {
+            let mut b = PdfBuilder::new();
+            let cat = b.alloc_id();
+            let pages = b.alloc_id();
+            let page_id = b.alloc_id();
+            let content_id = b.alloc_id();
+            let img_id = add_img(&mut b);
+            b.set_object(
+                content_id,
+                PdfVal::Stream {
+                    dict: Vec::new(),
+                    data: b"q 2 0 0 1 0 0 cm /Im0 Do Q".to_vec(),
+                },
             );
-        }
+            b.set_object(
+                page_id,
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Page")),
+                    (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+                    (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 100.0, 100.0)),
+                    (
+                        b"Resources".to_vec(),
+                        PdfVal::Dict(vec![(
+                            b"XObject".to_vec(),
+                            PdfVal::Dict(vec![(b"Im0".to_vec(), PdfVal::obj_ref(img_id))]),
+                        )]),
+                    ),
+                    (b"Contents".to_vec(), PdfVal::obj_ref(content_id)),
+                ]),
+            );
+            b.set_object(
+                pages,
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                    (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(page_id)])),
+                    (b"Count".to_vec(), PdfVal::Int(1)),
+                ]),
+            );
+            b.set_object(
+                cat,
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                    (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+                ]),
+            );
+            b.set_catalog_id(cat);
+            Document::open(b.finish_compact(Limits::standalone()).unwrap(), Limits::standalone())
+                .unwrap()
+        };
+
+        let bad_exp_doc = make_single_img_doc(&|b| {
+            let bad_mask_id = b.alloc_id();
+            let img_id = b.alloc_id();
+            b.set_object(
+                bad_mask_id,
+                PdfVal::Stream {
+                    dict: vec![
+                        (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                        (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                        (b"Width".to_vec(), PdfVal::Int(2)),
+                        (b"Height".to_vec(), PdfVal::Int(1)),
+                        (b"BitsPerComponent".to_vec(), PdfVal::Int(1)),
+                        // Intentionally OMIT `/ImageMask true`!
+                    ],
+                    data: vec![0x80],
+                },
+            );
+            b.set_object(
+                img_id,
+                PdfVal::Stream {
+                    dict: vec![
+                        (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                        (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                        (b"Width".to_vec(), PdfVal::Int(2)),
+                        (b"Height".to_vec(), PdfVal::Int(1)),
+                        (b"ColorSpace".to_vec(), PdfVal::name(b"DeviceRGB")),
+                        (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
+                        (b"Mask".to_vec(), PdfVal::obj_ref(bad_mask_id)),
+                    ],
+                    data: vec![255, 0, 0, 0, 255, 0],
+                },
+            );
+            img_id
+        });
+        assert!(
+            matches!(extract_embedded_images(&bad_exp_doc, None), Err(Error::InvalidPdf(_))),
+            "explicit /Mask stream lacking /ImageMask true must fail closed"
+        );
+
+        let bad_ck_doc = make_single_img_doc(&|b| {
+            let img_id = b.alloc_id();
+            b.set_object(
+                img_id,
+                PdfVal::Stream {
+                    dict: vec![
+                        (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                        (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                        (b"Width".to_vec(), PdfVal::Int(2)),
+                        (b"Height".to_vec(), PdfVal::Int(1)),
+                        (b"ColorSpace".to_vec(), PdfVal::name(b"DeviceRGB")),
+                        (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
+                        // Inverted bounds `200 > 100` AND out-of-range `300 > 255`!
+                        (
+                            b"Mask".to_vec(),
+                            PdfVal::Array(vec![
+                                PdfVal::Int(200),
+                                PdfVal::Int(100),
+                                PdfVal::Int(0),
+                                PdfVal::Int(300),
+                                PdfVal::Int(0),
+                                PdfVal::Int(0),
+                            ]),
+                        ),
+                    ],
+                    data: vec![150, 0, 0, 0, 255, 0],
+                },
+            );
+            img_id
+        });
+        assert!(
+            matches!(extract_embedded_images(&bad_ck_doc, None), Err(Error::InvalidPdf(_))),
+            "color-key /Mask with inverted or out-of-bpc bounds must fail closed"
+        );
     }
 }

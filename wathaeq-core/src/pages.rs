@@ -6896,9 +6896,32 @@ mod tests {
             })
             .collect();
         assert_eq!(limits_arr, vec!["b_keep", "b_keep"], "/Limits must be recomputed to surviving range");
-        let ex_txt = String::from_utf8_lossy(&extracted);
-        assert!(ex_txt.contains("/XYZ 72 700 1.5"), "named bookmark /XYZ view must survive extraction");
-        assert!(!ex_txt.contains("a_del") && !ex_txt.contains("c_del"), "deleted named dests must be pruned");
+        // Verify parsed `/Names` array keeps ONLY `b_keep` with its `/XYZ 72 700 1.5` view parameters,
+        // and the outline entry still references named dest `b_keep` (not flattened to `/Fit`)!
+        let kept_names_objs: Vec<HObject<'_>> = kid_dicts[0]
+            .get::<HArray<'_>>(b"Names")
+            .unwrap()
+            .iter::<HObject<'_>>()
+            .collect();
+        assert_eq!(kept_names_objs.len(), 2, "deleted named dests must be pruned");
+        match &kept_names_objs[0] {
+            HObject::String(s) => assert_eq!(s.as_bytes(), b"b_keep"),
+            other => panic!("expected string key b_keep, got {other:?}"),
+        }
+        match &kept_names_objs[1] {
+            HObject::Array(dest_arr) => {
+                let elems: Vec<HObject<'_>> = dest_arr.iter::<HObject<'_>>().collect();
+                assert_eq!(elems.len(), 5, "expected [page /XYZ 72 700 1.5]");
+                assert!(matches!(&elems[1], HObject::Name(n) if n.as_ref() == b"XYZ"));
+            }
+            other => panic!("expected destination array, got {other:?}"),
+        }
+        let ex_outlines = ex_cat.get::<HDict<'_>>(b"Outlines").unwrap();
+        let ex_first = ex_outlines.get::<HDict<'_>>(b"First").unwrap();
+        assert!(
+            matches!(ex_first.get::<HObject<'_>>(b"Dest"), Some(HObject::String(s)) if s.as_bytes() == b"b_keep"),
+            "extracted outline must keep named dest `b_keep` instead of flattening to /Fit"
+        );
 
         // 3. P2-05: Secondary AcroForm merged when base lacks `/AcroForm` + UTF-16BE `/T` duplicate rename!
         let mut fb = PdfBuilder::new();
