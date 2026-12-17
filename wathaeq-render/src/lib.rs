@@ -833,7 +833,7 @@ mod export_tests {
             b.set_catalog_id(cat);
             b.finish_compact(Limits::standalone()).unwrap()
         };
-        let render_word = |word: &str| -> RenderedImage {
+        let render_word = |word: &str| -> Rendered {
             let mut sess = EditSession::open(wide_blank.clone(), Limits::standalone()).unwrap();
             sess.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
                 content: WatermarkContent::Text {
