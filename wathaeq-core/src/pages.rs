@@ -3881,7 +3881,7 @@ fn action_is_dangling_goto(
 /// name tree, converting the target destination array via `copier` (so surviving page refs map to
 /// destination page IDs and excluded page refs become `PdfVal::Null`).
 fn lookup_and_convert_source_named_dest(
-    src_pdf: &HPdf,
+    src_pdf: &Pdf,
     copier: &mut PdfCopier<'_>,
     name: &[u8],
     builder: &mut PdfBuilder,
@@ -3960,7 +3960,7 @@ fn lookup_and_convert_source_named_dest(
 /// against that secondary source's own `/Dests` / `/Names /Dests` registry, converting surviving
 /// targets into explicit destination arrays and stripping unresolved/dangling ones.
 fn resolve_secondary_named_dests_on_page(
-    src_pdf: &HPdf,
+    src_pdf: &Pdf,
     copier: &mut PdfCopier<'_>,
     page_id: u32,
     builder: &mut PdfBuilder,
