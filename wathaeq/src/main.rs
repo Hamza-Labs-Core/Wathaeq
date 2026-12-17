@@ -2230,7 +2230,9 @@ mod cli_tests {
         let report_merged = dir.join("report-edited.pdf");
         std::fs::copy(&src_pdf, &report_base).unwrap();
         std::fs::copy(&src_pdf, &report_merged).unwrap();
-        let chosen = resolve_safe_edited_output_path(&report_base, &[report_merged.clone()]).unwrap();
+        let chosen =
+            resolve_safe_edited_output_path(&report_base, std::slice::from_ref(&report_merged))
+                .unwrap();
         assert_ne!(
             chosen, report_merged,
             "save output must never collide with a contributing merged source"
