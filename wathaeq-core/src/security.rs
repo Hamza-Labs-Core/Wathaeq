@@ -3195,8 +3195,8 @@ mod security_unit_tests {
         ));
 
         let mut deep_arr = b"%PDF-1.7\n1 0 obj\n<< /A ".to_vec();
-        deep_arr.extend_from_slice(&vec![b'['; 20]);
-        deep_arr.extend_from_slice(&vec![b']'; 20]);
+        deep_arr.extend_from_slice(&[b'['; 20]);
+        deep_arr.extend_from_slice(&[b']'; 20]);
         deep_arr.extend_from_slice(b" >>\nendobj\n");
         assert!(matches!(
             verify_xref_prev_chain(&deep_arr, depth_lim),
