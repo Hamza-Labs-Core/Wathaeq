@@ -3,6 +3,7 @@
 
 use crate::limits::Limits;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, String as PdfString};
+use hayro_syntax::reader::ReaderExt;
 use hayro_syntax::xref::XRef;
 use hayro_syntax::Pdf;
 use std::collections::HashSet;
