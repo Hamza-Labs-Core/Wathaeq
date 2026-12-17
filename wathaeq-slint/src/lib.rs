@@ -1005,7 +1005,7 @@ impl Session {
                 }
                 staged.push(AtomicInsertSource::Image {
                     label: item.label.clone(),
-                    bytes: item.bytes.to_vec(),
+                    bytes: Arc::clone(&item.bytes),
                     page_size: PageSize::A4,
                     margin_pt: 0.0,
                 });
