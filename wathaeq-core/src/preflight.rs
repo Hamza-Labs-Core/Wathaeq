@@ -191,6 +191,7 @@ struct FormSummary {
 #[derive(Debug, Clone)]
 struct ImageSummary {
     decoded_bytes: usize,
+    function_visits: usize,
     subtree_height: usize,
     violations: Vec<PreflightViolation>,
 }
@@ -617,6 +618,15 @@ fn inspect_content_bytes<'a>(
                     //    Hayro evaluates soft-mask groups in a fresh context (+1 Form frame).
                     if let Some(smask_dict) = gs_dict.get::<Dict<'_>>(b"SMask") {
                         if let Some(group_stream) = smask_dict.get::<Stream<'_>>(b"G") {
+                            // `hayro-interpret/src/x_object/soft_mask.rs:93-101` constructs the
+                            // transparency group's `/Group /CS` color space for luminosity masks.
+                            if let Some(group_cs) = group_stream
+                                .dict()
+                                .get::<Dict<'_>>(b"Group")
+                                .and_then(|g| g.get::<Object<'_>>(b"CS"))
+                            {
+                                inspect_color_space(&group_cs, 0, ctx)?;
+                            }
                             let (child_ops, child_bytes, child_height, _) = inspect_form_stream(
                                 &group_stream,
                                 resources,
@@ -885,6 +895,12 @@ fn inspect_color_space(cs: &Object<'_>, depth: usize, ctx: &mut PreflightCtx<'_>
             }
             if let Some(tint_fn) = items.get(3) {
                 let _ = inspect_function_or_array(tint_fn, depth + 1, ctx)?;
+            }
+        }
+        "Pattern" => {
+            // `hayro-interpret/src/color/mod.rs:241-247` constructs uncolored Pattern base CS.
+            if let Some(base) = items.get(1) {
+                inspect_color_space(base, depth + 1, ctx)?;
             }
         }
         _ => {}
@@ -1289,6 +1305,10 @@ fn inspect_type3_font<'a>(
         return Ok(summary);
     };
     let violations_before = ctx.report.violations.len();
+    // Save `ctx.function_visits` so one-time CharProc inspection never inflates the caller's
+    // recurring `FormSummary::function_visits` (recurring execution is charged per glyph in
+    // `charge_type3_glyphs`, keeping accounting strictly independent of traversal order).
+    let visits_before_t3 = ctx.function_visits;
 
     for (name, _) in char_procs.entries() {
         ctx.check_cancel()?;
@@ -1298,7 +1318,7 @@ fn inspect_type3_font<'a>(
         if let Some(glyph_stream) = char_procs.get::<Stream<'a>>(name.as_ref()) {
             // Per `hayro-interpret/src/font/type3.rs:34`, glyph procedures reset text state
             // and execute in a fresh `Context`.
-            let fn_before = ctx.function_visits;
+            ctx.function_visits = visits_before_t3;
             let (ops, bytes, h, _) = inspect_form_stream(
                 &glyph_stream,
                 effective_res,
@@ -1307,7 +1327,7 @@ fn inspect_type3_font<'a>(
                 FormInvocationMode::Type3CharProc,
                 ctx,
             )?;
-            let fn_delta = ctx.function_visits.saturating_sub(fn_before);
+            let fn_delta = ctx.function_visits.saturating_sub(visits_before_t3);
             summary.max_charproc_ops = summary.max_charproc_ops.max(ops);
             summary.max_charproc_bytes = summary.max_charproc_bytes.max(bytes);
             summary.max_charproc_function_visits =
@@ -1315,6 +1335,7 @@ fn inspect_type3_font<'a>(
             summary.max_subtree_height = summary.max_subtree_height.max(h);
         }
     }
+    ctx.function_visits = visits_before_t3;
     summary.violations = ctx.report.violations[violations_before..].to_vec();
     Ok(summary)
 }
@@ -1531,6 +1552,10 @@ fn inspect_image_stream(
             if depth.saturating_add(summary.subtree_height) > ctx.limits.max_xobject_depth {
                 ctx.report.record(PreflightViolation::XObjectDepth);
             }
+            ctx.function_visits = ctx.function_visits.saturating_add(summary.function_visits);
+            if ctx.function_visits > ctx.limits.max_ops_per_page.min(16_384) {
+                ctx.report.record(PreflightViolation::OpBudget);
+            }
             ctx.charge_decoded_bytes(summary.decoded_bytes);
             return Ok((summary.decoded_bytes, summary.subtree_height));
         }
@@ -1538,6 +1563,7 @@ fn inspect_image_stream(
 
     let violations_before = ctx.report.violations.len();
     let bytes_before = ctx.report.total_decoded_bytes;
+    let fn_visits_before = ctx.function_visits;
     let dict = stream.dict();
     // Match `hayro-interpret/src/x_object/image.rs:108-109` (checks `/W` & `/H` before `/Width` & `/Height`);
     // take the maximum of short and long keys so neither can spoof a smaller dimension.
@@ -1559,6 +1585,7 @@ fn inspect_image_stream(
                 key,
                 ImageSummary {
                     decoded_bytes: 0,
+                    function_visits: 0,
                     subtree_height: 0,
                     violations: vec![PreflightViolation::ImageTooLarge],
                 },
@@ -1626,6 +1653,7 @@ fn inspect_image_stream(
     }
 
     let total_bytes = ctx.report.total_decoded_bytes.saturating_sub(bytes_before);
+    let fn_visits_here = ctx.function_visits.saturating_sub(fn_visits_before);
     if let Some(key) = memo_key {
         ctx.active_images.remove(&id);
         let new_violations = ctx.report.violations[violations_before..].to_vec();
@@ -1633,6 +1661,7 @@ fn inspect_image_stream(
             key,
             ImageSummary {
                 decoded_bytes: total_bytes,
+                function_visits: fn_visits_here,
                 subtree_height: max_child_height,
                 violations: new_violations,
             },
@@ -4704,102 +4733,302 @@ mod preflight_unit_tests {
             "cached function reuse must charge expanded decoded bytes: {rep_fdag:?}"
         );
 
-        // 2a. Memoized Form invoking `/GS1 gs` (whose `/TR` stitching function costs 5 visits)
-        //     4 times (`4 * 5 = 20 > max_ops_per_page = 16`) must replay `function_visits` and
-        //     trigger `OpBudget`!
+        // 2a. Memoized Form invoking `/GS1 gs` (with a complete valid Type 3 `/TR` stitching
+        //     function costing 5 visits): 4 calls (`4 * 5 = 20 > 16`) triggers `OpBudget`, while
+        //     3 calls (`3 * 5 = 15 <= 16`) passes cleanly as a positive boundary control.
         let mut fn_op_lim = Limits::attachment();
         fn_op_lim.max_ops_per_page = 16;
-        let mut form_fn = WPdf::new();
-        form_fn.catalog(WRef::new(1)).pages(WRef::new(2));
-        form_fn.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        for (page_ops, expect_op_budget) in [
+            (b"/Fm Do /Fm Do /Fm Do /Fm Do".as_slice(), true),
+            (b"/Fm Do /Fm Do /Fm Do".as_slice(), false),
+        ] {
+            let mut form_fn = WPdf::new();
+            form_fn.catalog(WRef::new(1)).pages(WRef::new(2));
+            form_fn.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+            {
+                let mut p = form_fn.page(WRef::new(3));
+                p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+                p.parent(WRef::new(2));
+                p.contents(WRef::new(4));
+                let mut res = p.resources();
+                res.x_objects().pair(WName(b"Fm"), WRef::new(5));
+                res.ext_g_states().pair(WName(b"GS1"), WRef::new(6));
+            }
+            form_fn.stream(WRef::new(4), page_ops);
+            {
+                let mut fm = form_fn.stream(WRef::new(5), b"/GS1 gs");
+                fm.pair(WName(b"Type"), WName(b"XObject"));
+                fm.pair(WName(b"Subtype"), WName(b"Form"));
+                fm.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+            }
+            {
+                let mut gs = form_fn.indirect(WRef::new(6)).dict();
+                gs.pair(WName(b"Type"), WName(b"ExtGState"));
+                gs.pair(WName(b"TR"), WRef::new(7));
+            }
+            {
+                let mut tr = form_fn.indirect(WRef::new(7)).dict();
+                tr.pair(WName(b"FunctionType"), 3i32);
+                tr.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+                tr.insert(WName(b"Bounds"))
+                    .array()
+                    .items([0.25f32, 0.5, 0.75]);
+                tr.insert(WName(b"Encode"))
+                    .array()
+                    .items([0.0f32, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+                let mut fns = tr.insert(WName(b"Functions")).array();
+                for id in 8..12 {
+                    fns.item(WRef::new(id));
+                }
+            }
+            for id in 8..12 {
+                let mut leaf = form_fn.indirect(WRef::new(id)).dict();
+                leaf.pair(WName(b"FunctionType"), 2i32);
+                leaf.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+                leaf.insert(WName(b"C0")).array().item(0.0f32);
+                leaf.insert(WName(b"C1")).array().item(1.0f32);
+                leaf.pair(WName(b"N"), 1.0f32);
+            }
+            let doc_ffn = Document::open(form_fn.finish(), fn_op_lim).unwrap();
+            let rep_ffn =
+                preflight_page(&doc_ffn.raw_pdf().pages()[0], doc_ffn.limits(), None).unwrap();
+            assert_eq!(
+                rep_ffn.violations.contains(&PreflightViolation::OpBudget),
+                expect_op_budget,
+                "memoized Form function_visits expectation mismatch for {page_ops:?}: {rep_ffn:?}"
+            );
+        }
+
+        // 2b. Repeated Type3 glyph inside a memoized Form (testing BOTH recurring charging AND
+        //     order independence so one-time CharProc inspection never inflates FormSummary):
+        //     - Form executes `BT /T3 12 Tf (a) Tj ET` (4 ops) + CharProc `/GS1 gs` (1 op) +
+        //       page `/Fm Do` (1 op) = 6 total_ops and 11 function_visits (1 Type3 + 10 leaves).
+        //     - With `max_ops_per_page = 25`:
+        //       * 2 calls (`12 ops <= 25`, `22 fn_visits <= 25`) MUST pass cleanly (previously
+        //         failed because the 1st call double-counted 11 one-time + 11 glyph = 22 ->
+        //         2 * 22 = 44 > 25!).
+        //       * 3 calls (`18 ops <= 25`, `33 fn_visits > 25`) triggers `OpBudget` purely on
+        //         `function_visits`.
+        let mut t3_lim = Limits::attachment();
+        t3_lim.max_ops_per_page = 25;
+        for (page_ops, expect_op_budget) in [
+            (b"/Fm Do /Fm Do /Fm Do".as_slice(), true),
+            (b"/Fm Do /Fm Do".as_slice(), false),
+        ] {
+            let mut t3_fn = WPdf::new();
+            t3_fn.catalog(WRef::new(1)).pages(WRef::new(2));
+            t3_fn.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+            {
+                let mut p = t3_fn.page(WRef::new(3));
+                p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+                p.parent(WRef::new(2));
+                p.contents(WRef::new(4));
+                let mut res = p.resources();
+                res.x_objects().pair(WName(b"Fm"), WRef::new(20));
+                res.fonts().pair(WName(b"T3"), WRef::new(5));
+                res.ext_g_states().pair(WName(b"GS1"), WRef::new(7));
+            }
+            t3_fn.stream(WRef::new(4), page_ops);
+            {
+                let mut fm = t3_fn.stream(WRef::new(20), b"BT /T3 12 Tf (a) Tj ET");
+                fm.pair(WName(b"Type"), WName(b"XObject"));
+                fm.pair(WName(b"Subtype"), WName(b"Form"));
+                fm.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+            }
+            {
+                let mut f = t3_fn.indirect(WRef::new(5)).dict();
+                f.pair(WName(b"Type"), WName(b"Font"));
+                f.pair(WName(b"Subtype"), WName(b"Type3"));
+                f.insert(WName(b"CharProcs"))
+                    .dict()
+                    .pair(WName(b"a"), WRef::new(6));
+            }
+            t3_fn.stream(WRef::new(6), b"/GS1 gs");
+            {
+                let mut gs = t3_fn.indirect(WRef::new(7)).dict();
+                gs.pair(WName(b"Type"), WName(b"ExtGState"));
+                gs.pair(WName(b"TR"), WRef::new(8));
+            }
+            {
+                let mut tr = t3_fn.indirect(WRef::new(8)).dict();
+                tr.pair(WName(b"FunctionType"), 3i32);
+                tr.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+                tr.insert(WName(b"Bounds")).array().items([
+                    0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9,
+                ]);
+                tr.insert(WName(b"Encode")).array().items([
+                    0.0f32, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+                    1.0, 0.0, 1.0, 0.0, 1.0,
+                ]);
+                let mut fns = tr.insert(WName(b"Functions")).array();
+                for id in 9..19 {
+                    fns.item(WRef::new(id));
+                }
+            }
+            for id in 9..19 {
+                let mut leaf = t3_fn.indirect(WRef::new(id)).dict();
+                leaf.pair(WName(b"FunctionType"), 2i32);
+                leaf.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+                leaf.insert(WName(b"C0")).array().item(0.0f32);
+                leaf.insert(WName(b"C1")).array().item(1.0f32);
+                leaf.pair(WName(b"N"), 1.0f32);
+            }
+            let doc_t3fn = Document::open(t3_fn.finish(), t3_lim).unwrap();
+            let rep_t3fn =
+                preflight_page(&doc_t3fn.raw_pdf().pages()[0], doc_t3fn.limits(), None).unwrap();
+            assert_eq!(
+                rep_t3fn.violations.contains(&PreflightViolation::OpBudget),
+                expect_op_budget,
+                "Type3 inside memoized Form must separate one-time inspection from recurring visits for {page_ops:?}: {rep_t3fn:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round14_image_memo_visits_pattern_base_cs_and_luminosity_smask_group_cs() {
+        // 1. Memoized Image XObject with a `/Separation` tint function costing 5 visits:
+        //    invoking `/Im Do` 4 times (`4 * 5 = 20 > 16`) triggers `OpBudget`, while 3 times
+        //    (`3 * 5 = 15 <= 16`) passes cleanly.
+        let mut fn_lim = Limits::attachment();
+        fn_lim.max_ops_per_page = 16;
+        for (page_ops, expect_op_budget) in [
+            (b"/Im Do /Im Do /Im Do /Im Do".as_slice(), true),
+            (b"/Im Do /Im Do /Im Do".as_slice(), false),
+        ] {
+            let mut im_pdf = WPdf::new();
+            im_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+            im_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+            {
+                let mut p = im_pdf.page(WRef::new(3));
+                p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+                p.parent(WRef::new(2));
+                p.contents(WRef::new(4));
+                p.resources().x_objects().pair(WName(b"Im"), WRef::new(5));
+            }
+            im_pdf.stream(WRef::new(4), page_ops);
+            {
+                let mut im = im_pdf.stream(WRef::new(5), &[0u8; 4]);
+                im.pair(WName(b"Type"), WName(b"XObject"));
+                im.pair(WName(b"Subtype"), WName(b"Image"));
+                im.pair(WName(b"Width"), 2i32);
+                im.pair(WName(b"Height"), 2i32);
+                im.pair(WName(b"BitsPerComponent"), 8i32);
+                let mut cs = im.insert(WName(b"ColorSpace")).array();
+                cs.item(WName(b"Separation"));
+                cs.item(WName(b"Spot"));
+                cs.item(WName(b"DeviceGray"));
+                cs.item(WRef::new(6));
+            }
+            {
+                let mut tr = im_pdf.indirect(WRef::new(6)).dict();
+                tr.pair(WName(b"FunctionType"), 3i32);
+                tr.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+                tr.insert(WName(b"Bounds"))
+                    .array()
+                    .items([0.25f32, 0.5, 0.75]);
+                tr.insert(WName(b"Encode"))
+                    .array()
+                    .items([0.0f32, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+                let mut fns = tr.insert(WName(b"Functions")).array();
+                for id in 7..11 {
+                    fns.item(WRef::new(id));
+                }
+            }
+            for id in 7..11 {
+                let mut leaf = im_pdf.indirect(WRef::new(id)).dict();
+                leaf.pair(WName(b"FunctionType"), 2i32);
+                leaf.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+                leaf.insert(WName(b"C0")).array().item(0.0f32);
+                leaf.insert(WName(b"C1")).array().item(1.0f32);
+                leaf.pair(WName(b"N"), 1.0f32);
+            }
+            let doc_im = Document::open(im_pdf.finish(), fn_lim).unwrap();
+            let rep_im =
+                preflight_page(&doc_im.raw_pdf().pages()[0], doc_im.limits(), None).unwrap();
+            assert_eq!(
+                rep_im.violations.contains(&PreflightViolation::OpBudget),
+                expect_op_budget,
+                "ImageSummary function_visits replay mismatch for {page_ops:?}: {rep_im:?}"
+            );
+        }
+
+        // 2. Uncolored `[/Pattern [/ICCBased <bomb>]]` base color space AND luminosity soft-mask
+        //    transparency group `/Group << /CS [/ICCBased <bomb>] >>` must both trigger DecodeBudget!
+        let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; 200 * 1024], 6);
+
+        let mut pat_cs_pdf = WPdf::new();
+        pat_cs_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        pat_cs_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
         {
-            let mut p = form_fn.page(WRef::new(3));
+            let mut p = pat_cs_pdf.page(WRef::new(3));
             p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
             p.parent(WRef::new(2));
             p.contents(WRef::new(4));
-            let mut res = p.resources();
-            res.x_objects().pair(WName(b"Fm"), WRef::new(5));
-            res.ext_g_states().pair(WName(b"GS1"), WRef::new(6));
+            p.resources()
+                .insert(WName(b"ColorSpace"))
+                .dict()
+                .pair(WName(b"CS1"), WRef::new(5));
         }
-        form_fn.stream(WRef::new(4), b"/Fm Do /Fm Do /Fm Do /Fm Do");
+        pat_cs_pdf.stream(WRef::new(4), b"/CS1 cs");
         {
-            let mut fm = form_fn.stream(WRef::new(5), b"/GS1 gs");
-            fm.pair(WName(b"Type"), WName(b"XObject"));
-            fm.pair(WName(b"Subtype"), WName(b"Form"));
-            fm.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
-        }
-        {
-            let mut gs = form_fn.indirect(WRef::new(6)).dict();
-            gs.pair(WName(b"Type"), WName(b"ExtGState"));
-            gs.pair(WName(b"TR"), WRef::new(7));
+            let mut arr = pat_cs_pdf.indirect(WRef::new(5)).array();
+            arr.item(WName(b"Pattern"));
+            let mut icc_arr = arr.push().array();
+            icc_arr.item(WName(b"ICCBased"));
+            icc_arr.item(WRef::new(6));
         }
         {
-            let mut tr = form_fn.indirect(WRef::new(7)).dict();
-            tr.pair(WName(b"FunctionType"), 3i32);
-            let mut fns = tr.insert(WName(b"Functions")).array();
-            for id in 8..12 {
-                fns.item(WRef::new(id));
-            }
+            let mut icc = pat_cs_pdf.stream(WRef::new(6), &bomb);
+            icc.pair(WName(b"N"), 3i32);
+            icc.filter(pdf_writer::Filter::FlateDecode);
         }
-        for id in 8..12 {
-            let mut leaf = form_fn.indirect(WRef::new(id)).dict();
-            leaf.pair(WName(b"FunctionType"), 2i32);
-        }
-        let doc_ffn = Document::open(form_fn.finish(), fn_op_lim).unwrap();
-        let rep_ffn =
-            preflight_page(&doc_ffn.raw_pdf().pages()[0], doc_ffn.limits(), None).unwrap();
+        let doc_pcs = Document::open(pat_cs_pdf.finish(), Limits::attachment()).unwrap();
+        let rep_pcs =
+            preflight_page(&doc_pcs.raw_pdf().pages()[0], doc_pcs.limits(), None).unwrap();
         assert!(
-            rep_ffn.violations.contains(&PreflightViolation::OpBudget),
-            "repeated memoized Form must replay function_visits and trigger OpBudget: {rep_ffn:?}"
+            rep_pcs.violations.contains(&PreflightViolation::DecodeBudget),
+            "Pattern base color space ICC bomb must trigger DecodeBudget: {rep_pcs:?}"
         );
 
-        // 2b. Repeated Type3 glyph `(aaaa) Tj` whose CharProc invokes `/GS1 gs` (5 visits per
-        //     glyph -> 4 * 5 = 20 > 16) must also replay `function_visits` and trigger `OpBudget`!
-        let mut t3_fn = WPdf::new();
-        t3_fn.catalog(WRef::new(1)).pages(WRef::new(2));
-        t3_fn.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        let mut sm_cs_pdf = WPdf::new();
+        sm_cs_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        sm_cs_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
         {
-            let mut p = t3_fn.page(WRef::new(3));
+            let mut p = sm_cs_pdf.page(WRef::new(3));
             p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
             p.parent(WRef::new(2));
             p.contents(WRef::new(4));
-            let mut res = p.resources();
-            res.fonts().pair(WName(b"T3"), WRef::new(5));
-            res.ext_g_states().pair(WName(b"GS1"), WRef::new(7));
+            p.resources().ext_g_states().pair(WName(b"GS1"), WRef::new(5));
         }
-        t3_fn.stream(WRef::new(4), b"BT /T3 12 Tf (aaaa) Tj ET");
+        sm_cs_pdf.stream(WRef::new(4), b"/GS1 gs");
         {
-            let mut f = t3_fn.indirect(WRef::new(5)).dict();
-            f.pair(WName(b"Type"), WName(b"Font"));
-            f.pair(WName(b"Subtype"), WName(b"Type3"));
-            f.insert(WName(b"CharProcs"))
-                .dict()
-                .pair(WName(b"a"), WRef::new(6));
-        }
-        t3_fn.stream(WRef::new(6), b"/GS1 gs");
-        {
-            let mut gs = t3_fn.indirect(WRef::new(7)).dict();
+            let mut gs = sm_cs_pdf.indirect(WRef::new(5)).dict();
             gs.pair(WName(b"Type"), WName(b"ExtGState"));
-            gs.pair(WName(b"TR"), WRef::new(8));
+            let mut sm = gs.insert(WName(b"SMask")).dict();
+            sm.pair(WName(b"S"), WName(b"Luminosity"));
+            sm.pair(WName(b"G"), WRef::new(6));
         }
         {
-            let mut tr = t3_fn.indirect(WRef::new(8)).dict();
-            tr.pair(WName(b"FunctionType"), 3i32);
-            let mut fns = tr.insert(WName(b"Functions")).array();
-            for id in 9..13 {
-                fns.item(WRef::new(id));
-            }
+            let mut grp = sm_cs_pdf.stream(WRef::new(6), b"");
+            grp.pair(WName(b"Type"), WName(b"XObject"));
+            grp.pair(WName(b"Subtype"), WName(b"Form"));
+            grp.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+            let mut gdict = grp.insert(WName(b"Group")).dict();
+            gdict.pair(WName(b"S"), WName(b"Transparency"));
+            let mut cs = gdict.insert(WName(b"CS")).array();
+            cs.item(WName(b"ICCBased"));
+            cs.item(WRef::new(7));
         }
-        for id in 9..13 {
-            let mut leaf = t3_fn.indirect(WRef::new(id)).dict();
-            leaf.pair(WName(b"FunctionType"), 2i32);
+        {
+            let mut icc = sm_cs_pdf.stream(WRef::new(7), &bomb);
+            icc.pair(WName(b"N"), 3i32);
+            icc.filter(pdf_writer::Filter::FlateDecode);
         }
-        let doc_t3fn = Document::open(t3_fn.finish(), fn_op_lim).unwrap();
-        let rep_t3fn =
-            preflight_page(&doc_t3fn.raw_pdf().pages()[0], doc_t3fn.limits(), None).unwrap();
+        let doc_sm = Document::open(sm_cs_pdf.finish(), Limits::attachment()).unwrap();
+        let rep_sm = preflight_page(&doc_sm.raw_pdf().pages()[0], doc_sm.limits(), None).unwrap();
         assert!(
-            rep_t3fn.violations.contains(&PreflightViolation::OpBudget),
-            "repeated Type3 glyphs must charge CharProc function_visits and trigger OpBudget: {rep_t3fn:?}"
+            rep_sm.violations.contains(&PreflightViolation::DecodeBudget),
+            "Luminosity soft-mask /Group /CS ICC bomb must trigger DecodeBudget: {rep_sm:?}"
         );
     }
 }
