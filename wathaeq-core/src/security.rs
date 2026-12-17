@@ -1824,65 +1824,23 @@ impl BalancedParenCursor {
     }
 }
 
-/// O(1)-memory monotonic cursor for unclosed nested literal-string prefixes reaching EOF,
-/// handling arbitrarily many overflow cycles without repeated prefix scans.
-struct UnclosedParenCursor {
-    cur_pos: usize,
-    end_pos: usize,
-    opens_left: usize,
-}
-
-impl UnclosedParenCursor {
-    fn contains(
-        &mut self,
-        raw_bytes: &[u8],
-        query_pos: usize,
-        parse_budget: &mut usize,
-    ) -> Result<bool> {
-        if self.opens_left == 0 || query_pos < self.cur_pos || query_pos >= self.end_pos {
-            return Ok(false);
-        }
-        while self.cur_pos < query_pos {
-            charge_preopen_budget(parse_budget, 1)?;
-            match raw_bytes[self.cur_pos] {
-                b'\\' => {
-                    self.cur_pos += 1;
-                    if self.cur_pos < self.end_pos {
-                        charge_preopen_budget(parse_budget, 1)?;
-                        self.cur_pos += 1;
-                    }
-                }
-                b'(' => {
-                    self.cur_pos += 1;
-                    self.opens_left = self.opens_left.saturating_sub(1);
-                    if self.opens_left == 0 {
-                        return Ok(false);
-                    }
-                }
-                _ => {
-                    self.cur_pos += 1;
-                }
-            }
-        }
-        if self.cur_pos > query_pos || self.opens_left == 0 {
-            return Ok(false);
-        }
-        self.cur_pos += 1;
-        self.opens_left = self.opens_left.saturating_sub(1);
-        Ok(true)
-    }
-}
-
 struct Pass3DictCache {
     spans: HashMap<usize, Option<(usize, bool)>>,
     unclosed_parens: HashSet<usize>,
+    /// Lazily-allocated 1-bit-per-byte bitmap `(base, covered_end, bits)` of proven unclosed `(`
+    /// offsets (<= `raw_bytes.len() / 8` bytes, allocated at most once per file) populated via an
+    /// O(N)-time, O(1)-stack backward pass whenever an unclosed literal string overflows
+    /// `MAX_PASS3_TEMP_STACK` or `unclosed_parens`. Exact across arbitrary intervening `()` pairs
+    /// and deep temporary `(...)` spikes.
+    unclosed_paren_bitmap: Option<(usize, usize, Vec<u8>)>,
     /// Memoized balanced literal-string spans `open_paren_pos -> after_close_paren` so repeated
     /// nested `<< ( ... )` raster patterns skip the body in O(1) without rescanning.
     paren_spans: HashMap<usize, usize>,
     /// O(1)-memory monotonic cursor covering arbitrarily deep balanced `(((...)))` runs.
     balanced_paren_cursor: Option<BalancedParenCursor>,
-    /// O(1)-memory monotonic cursor covering arbitrarily deep unclosed `(((...` runs.
-    unclosed_paren_cursor: Option<UnclosedParenCursor>,
+    /// Most-recent flat (depth-1, zero nested unescaped `(`) balanced literal string
+    /// `(open_pos, after_close)` so escaped `\(` prefixes inside flat strings resolve in O(1).
+    last_flat_paren_span: Option<(usize, usize)>,
     /// Memoized continuation results after jumping past a hex `<...>`, balanced `(...)`, or
     /// comment `%...\n` at `dict_depth == 1 && array_depth == 0`, eliminating overlapping re-scans
     /// across repeated incomplete `" << < "` / `" << % "` / `" << ( ... ) "` raster tokens.
@@ -1910,9 +1868,10 @@ impl Pass3DictCache {
         Self {
             spans: HashMap::new(),
             unclosed_parens: HashSet::new(),
+            unclosed_paren_bitmap: None,
             paren_spans: HashMap::new(),
             balanced_paren_cursor: None,
-            unclosed_paren_cursor: None,
+            last_flat_paren_span: None,
             resume_after_skip: HashMap::new(),
             last_resume_close: None,
             last_hex_span: None,
@@ -1933,6 +1892,84 @@ impl Pass3DictCache {
         if self.unclosed_parens.len() < self.max_entries {
             self.unclosed_parens.insert(pos);
         }
+    }
+
+    fn is_unclosed_paren(&self, pos: usize) -> bool {
+        if self.unclosed_parens.contains(&pos) {
+            return true;
+        }
+        if let Some((base, _, ref bits)) = self.unclosed_paren_bitmap {
+            if let Some(rel) = pos.checked_sub(base) {
+                if let Some(&byte) = bits.get(rel >> 3) {
+                    if (byte & (1u8 << (rel & 7))) != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn mark_unclosed_paren_bitmap(
+        &mut self,
+        raw_bytes: &[u8],
+        paren_start: usize,
+        scan_end: usize,
+        end_depth: usize,
+        parse_budget: &mut usize,
+    ) -> Result<()> {
+        if let Some((base, covered_end, _)) = self.unclosed_paren_bitmap {
+            if paren_start >= base && scan_end <= covered_end {
+                return Ok(());
+            }
+        }
+        let len = raw_bytes.len();
+        if self
+            .unclosed_paren_bitmap
+            .as_ref()
+            .is_none_or(|&(base, _, _)| paren_start < base)
+        {
+            let bit_len = len.saturating_sub(paren_start).div_ceil(8);
+            self.unclosed_paren_bitmap = Some((paren_start, scan_end, vec![0u8; bit_len]));
+        }
+        let Some((base, ref mut covered_end, ref mut bits)) = self.unclosed_paren_bitmap else {
+            return Ok(());
+        };
+        let mut cur = end_depth;
+        let mut min_right = end_depth;
+        let mut idx = scan_end;
+        while idx > paren_start {
+            idx -= 1;
+            charge_preopen_budget(parse_budget, 1)?;
+            let ch = raw_bytes[idx];
+            if ch != b'(' && ch != b')' {
+                continue;
+            }
+            let mut bs = 0usize;
+            while idx > paren_start + bs && raw_bytes[idx - 1 - bs] == b'\\' {
+                charge_preopen_budget(parse_budget, 1)?;
+                bs += 1;
+            }
+            if bs & 1 == 1 {
+                idx = idx.saturating_sub(bs);
+                continue;
+            }
+            if ch == b')' {
+                cur = cur.saturating_add(1);
+            } else {
+                cur = cur.saturating_sub(1);
+                if cur < min_right {
+                    min_right = cur;
+                    if let Some(rel) = idx.checked_sub(base) {
+                        if let Some(slot) = bits.get_mut(rel >> 3) {
+                            *slot |= 1u8 << (rel & 7);
+                        }
+                    }
+                }
+            }
+        }
+        *covered_end = (*covered_end).max(scan_end);
+        Ok(())
     }
 
     fn insert_paren_span(&mut self, open_pos: usize, after_close: usize) {
@@ -2117,18 +2154,19 @@ fn scan_dict_span_pass3(
         }
         if b == b'(' {
             if cache.last_close_paren.is_none_or(|last| pos >= last)
-                || cache.unclosed_parens.contains(&pos)
+                || cache.is_unclosed_paren(pos)
             {
                 return finish(None, first_resume, stack, cache);
-            }
-            if let Some(ref mut cursor) = cache.unclosed_paren_cursor {
-                if cursor.contains(raw_bytes, pos, parse_budget)? {
-                    return finish(None, first_resume, stack, cache);
-                }
             }
             let cached_after = if let Some(&after_paren) = cache.paren_spans.get(&pos) {
                 charge_preopen_budget(parse_budget, 1)?;
                 Some(after_paren)
+            } else if let Some((_, fe)) = cache
+                .last_flat_paren_span
+                .filter(|&(fs, fe)| pos > fs && pos + 1 < fe)
+            {
+                charge_preopen_budget(parse_budget, 1)?;
+                Some(fe)
             } else if let Some(ref mut cursor) = cache.balanced_paren_cursor {
                 cursor.lookup(raw_bytes, pos, parse_budget)?
             } else {
@@ -2138,9 +2176,11 @@ fn scan_dict_span_pass3(
                 pos = after_paren;
             } else {
                 let paren_start = pos;
-                let mut paren_stack: VecDeque<usize> = VecDeque::new();
-                let mut paren_overflow = 0usize;
+                let mut paren_stack: Vec<usize> = Vec::new();
+                let mut inner_depth = 0usize;
+                let mut inner_entry_pos: Option<usize> = None;
                 let mut cur_depth = 0usize;
+                let mut max_paren_depth = 0usize;
                 let mut first_close: Option<usize> = None;
                 let mut prefix_opens = 0usize;
                 let mut last_open = paren_start;
@@ -2158,27 +2198,22 @@ fn scan_dict_span_pass3(
                             }
                         }
                         b'(' => {
-                            if cache.unclosed_parens.contains(&pos) {
-                                for p in paren_stack {
-                                    cache.insert_unclosed_paren(p);
-                                }
-                                let min_tail = if first_close.is_some() {
-                                    min_after_first_close.min(cur_depth)
-                                } else {
-                                    prefix_opens
-                                };
-                                let unclosed_prefix = prefix_opens.min(min_tail);
-                                if unclosed_prefix > 1
-                                    && cache
-                                        .unclosed_paren_cursor
-                                        .as_ref()
-                                        .is_none_or(|c| c.opens_left == 0 || start >= c.end_pos)
+                            if cache.is_unclosed_paren(pos) {
+                                if inner_depth > 0
+                                    || cache.unclosed_parens.len().saturating_add(paren_stack.len())
+                                        > cache.max_entries
                                 {
-                                    cache.unclosed_paren_cursor = Some(UnclosedParenCursor {
-                                        cur_pos: paren_start + 1,
-                                        end_pos: first_close.unwrap_or(pos),
-                                        opens_left: unclosed_prefix - 1,
-                                    });
+                                    cache.mark_unclosed_paren_bitmap(
+                                        raw_bytes,
+                                        paren_start,
+                                        pos,
+                                        cur_depth,
+                                        parse_budget,
+                                    )?;
+                                } else {
+                                    for p in paren_stack {
+                                        cache.insert_unclosed_paren(p);
+                                    }
                                 }
                                 return finish(None, first_resume, stack, cache);
                             }
@@ -2188,6 +2223,7 @@ fn scan_dict_span_pass3(
                                 // returns to `cur_depth` at `raw_bytes[after_inner - 1] == b')'`.
                                 // Preserve exact cursor bounds across the shortcut so mixed
                                 // unclosed-wrapping-balanced runs still construct O(1) cursors.
+                                max_paren_depth = max_paren_depth.max(cur_depth.saturating_add(1));
                                 if first_close.is_none() {
                                     first_close = Some(pos);
                                 }
@@ -2205,11 +2241,15 @@ fn scan_dict_span_pass3(
                                 last_open = pos;
                                 suffix_closes = 0;
                                 cur_depth = cur_depth.saturating_add(1);
-                                if paren_stack.len() >= MAX_PASS3_TEMP_STACK {
-                                    paren_stack.pop_front();
-                                    paren_overflow = paren_overflow.saturating_add(1);
+                                max_paren_depth = max_paren_depth.max(cur_depth);
+                                if paren_stack.len() < MAX_PASS3_TEMP_STACK {
+                                    paren_stack.push(pos);
+                                } else {
+                                    if inner_depth == 0 {
+                                        inner_entry_pos = Some(pos);
+                                    }
+                                    inner_depth = inner_depth.saturating_add(1);
                                 }
-                                paren_stack.push_back(pos);
                                 pos += 1;
                             }
                         }
@@ -2220,12 +2260,17 @@ fn scan_dict_span_pass3(
                             cur_depth = cur_depth.saturating_sub(1);
                             suffix_closes = suffix_closes.saturating_add(1);
                             pos += 1;
-                            if let Some(open_p) = paren_stack.pop_back() {
+                            if inner_depth > 0 {
+                                inner_depth -= 1;
+                                if inner_depth == 0 {
+                                    if let Some(entry_pos) = inner_entry_pos.take() {
+                                        cache.insert_paren_span(entry_pos, pos);
+                                    }
+                                }
+                            } else if let Some(open_p) = paren_stack.pop() {
                                 cache.insert_paren_span(open_p, pos);
-                            } else {
-                                paren_overflow = paren_overflow.saturating_sub(1);
                             }
-                            if paren_stack.is_empty() && paren_overflow == 0 {
+                            if paren_stack.is_empty() && inner_depth == 0 {
                                 break;
                             }
                             min_after_first_close = min_after_first_close.min(cur_depth);
@@ -2235,29 +2280,27 @@ fn scan_dict_span_pass3(
                         }
                     }
                 }
-                if !paren_stack.is_empty() || paren_overflow > 0 {
-                    for p in paren_stack {
-                        cache.insert_unclosed_paren(p);
-                    }
-                    let min_tail = if first_close.is_some() {
-                        min_after_first_close.min(cur_depth)
-                    } else {
-                        prefix_opens
-                    };
-                    let unclosed_prefix = prefix_opens.min(min_tail);
-                    if unclosed_prefix > 1
-                        && cache
-                            .unclosed_paren_cursor
-                            .as_ref()
-                            .is_none_or(|c| c.opens_left == 0 || start >= c.end_pos)
+                if !paren_stack.is_empty() || inner_depth > 0 {
+                    if inner_depth > 0
+                        || cache.unclosed_parens.len().saturating_add(paren_stack.len())
+                            > cache.max_entries
                     {
-                        cache.unclosed_paren_cursor = Some(UnclosedParenCursor {
-                            cur_pos: paren_start + 1,
-                            end_pos: first_close.unwrap_or(len),
-                            opens_left: unclosed_prefix - 1,
-                        });
+                        cache.mark_unclosed_paren_bitmap(
+                            raw_bytes,
+                            paren_start,
+                            len,
+                            cur_depth,
+                            parse_budget,
+                        )?;
+                    } else {
+                        for p in paren_stack {
+                            cache.insert_unclosed_paren(p);
+                        }
                     }
                     return finish(None, first_resume, stack, cache);
+                }
+                if max_paren_depth == 1 {
+                    cache.last_flat_paren_span = Some((paren_start, pos));
                 }
                 if let Some(fc) = first_close {
                     let outer_matched = min_between.min(prefix_opens).min(suffix_closes);
@@ -4695,5 +4738,90 @@ mod security_unit_tests {
             Document::open(mpdf.finish(), depth_lim).is_ok(),
             "valid uncompressed raster with mixed unclosed-outer + deeply balanced inner `<< (` runs must open cleanly"
         );
+
+        // 3c. Separated unclosed prefixes (`3,000x " << ( () "`) followed by a deep temporary
+        //     `3,000x "(" + 3,000x ")"` spike (which would evict and empty a 2,048-entry ring
+        //     stack!) plus a 64 KiB tail and a trailing `)` (forcing every uncached probe to
+        //     scan the 64 KiB tail -> ~390 MB >> 1.31 MB 8x budget without the O(N) unclosed
+        //     bitmap). Also verify directly that `scan_dict_span_pass3` stays strictly linear
+        //     (<= 4x input size) across all probes in both mixed and separated-unclosed payloads!
+        let mut sep_raster = Vec::with_capacity(160 * 1024);
+        for _ in 0..3_000 {
+            sep_raster.extend_from_slice(b" << ( () ");
+        }
+        sep_raster.extend_from_slice(&[b'('; 3_000]);
+        sep_raster.extend_from_slice(&[b')'; 3_000]);
+        sep_raster.extend_from_slice(&[0x7F; 64 * 1024]);
+        sep_raster.extend_from_slice(b") ");
+        sep_raster.resize(160 * 1024, 0x7F);
+        let mut spdf = WPdf::new();
+        spdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        spdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = spdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources().x_objects().pair(WName(b"Im"), WRef::new(5));
+        }
+        spdf.stream(WRef::new(4), b"/Im Do");
+        {
+            let mut im = spdf.stream(WRef::new(5), &sep_raster);
+            im.pair(WName(b"Type"), WName(b"XObject"));
+            im.pair(WName(b"Subtype"), WName(b"Image"));
+            im.pair(WName(b"Width"), 256i32);
+            im.pair(WName(b"Height"), (sep_raster.len() / 256) as i32);
+            im.pair(WName(b"ColorSpace"), WName(b"DeviceGray"));
+            im.pair(WName(b"BitsPerComponent"), 8i32);
+        }
+        let spdf_bytes = spdf.finish();
+        assert!(
+            Document::open(spdf_bytes.clone(), depth_lim).is_ok(),
+            "separated unclosed prefixes with deep temporary spike + 64 KiB tail must open cleanly in O(N)"
+        );
+
+        // Directly verify strict linear accounting (`<= 4x raw_bytes.len()`) on `scan_dict_span_pass3`
+        // across every `<<` probe in the separated-unclosed + spike payload AND in a 25,000-deep
+        // mixed unclosed-outer + balanced-inner payload (distinguishing cursor-preserved linear
+        // scans from multi-cycle prefix rescans).
+        for (label, payload) in [
+            ("separated-unclosed-spike", spdf_bytes),
+            ("mixed-25k-balanced", {
+                let mut buf = Vec::with_capacity(200 * 1024);
+                buf.extend_from_slice(b" << ( ");
+                for _ in 0..25_000 {
+                    buf.extend_from_slice(b" << ( ");
+                }
+                buf.extend_from_slice(&[0x7F; 8 * 1024]);
+                buf.extend_from_slice(&[b')'; 25_000]);
+                buf.extend_from_slice(b" >> ");
+                buf
+            }),
+        ] {
+            let initial_budget = payload.len() * 4;
+            let mut budget = initial_budget;
+            let mut cache = Pass3DictCache::new(&payload, depth_lim.max_object_count);
+            for idx in 0..payload.len().saturating_sub(1) {
+                if &payload[idx..idx + 2] == b"<<" {
+                    let _ = scan_dict_span_pass3(
+                        &payload,
+                        idx,
+                        depth_lim.max_depth,
+                        &mut budget,
+                        &mut cache,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("{label} exceeded strict 4x linear parse_budget at offset {idx}: {e}")
+                    });
+                }
+            }
+            let used = initial_budget - budget;
+            assert!(
+                used <= payload.len() * 4,
+                "{label} used {used} bytes (> 4x {} = {})",
+                payload.len(),
+                payload.len() * 4
+            );
+        }
     }
 }
