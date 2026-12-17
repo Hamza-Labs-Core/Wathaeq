@@ -114,15 +114,16 @@ fn headless_viewer_lazy_raster_rtl_mirroring_dark_truncation_and_password_overla
 
     // 2. Toggle AR RTL in light mode to verify sidebar physically mirrors to right edge!
     viewer.set_rtl(true);
-    assert!(
-        rtl_events.borrow().contains(&true),
-        "changing rtl must notify rtl-changed callback"
-    );
+    platform::update_timers_and_animations();
     viewer.window().request_redraw();
     let mut rtl_light_buf = SharedPixelBuffer::<Rgb8Pixel>::new(1120, 820);
     assert!(surface.draw_if_needed(|renderer| {
         renderer.render(rtl_light_buf.make_mut_slice(), 1120);
     }));
+    assert!(
+        rtl_events.borrow().contains(&true),
+        "changing rtl must notify rtl-changed callback"
+    );
     assert!(
         count_green(&rtl_light_buf, 896, 1120) > 500 && count_green(&rtl_light_buf, 0, 224) == 0,
         "RTL thumbnail sidebar must mirror to right edge"
