@@ -1735,6 +1735,10 @@ struct ParenMinTree {
     /// Cached `drop -> rel_after_close` (`1..=64`, `0xFF` = absent) for the most-recent hit block,
     /// where `drop = block_start_d[b] - target - 1` is always in `0..64`.
     cached_close: Option<(usize, [u8; 64])>,
+    /// Memoized last tree search `(start_block, hit_block, min_skipped)` where `min_skipped` is
+    /// the exact minimum `block_min_d` across `[start_block, hit_block.unwrap_or(M))`, giving an
+    /// O(1) verified fast path for subsequent monotonic queries with `target < min_skipped`.
+    last_tree_query: Option<(usize, Option<usize>, i32)>,
 }
 
 impl ParenMinTree {
@@ -1821,6 +1825,7 @@ impl ParenMinTree {
             levels,
             cached_open: None,
             cached_close: None,
+            last_tree_query: None,
         })
     }
 
@@ -1945,17 +1950,41 @@ impl ParenMinTree {
     }
 
     fn find_first_block_le(
-        &self,
+        &mut self,
         start_block: usize,
         target: i32,
         parse_budget: &mut usize,
     ) -> Result<Option<usize>> {
+        if let Some((prev_start, prev_hit, prev_min_skipped)) = self.last_tree_query {
+            if start_block >= prev_start && target < prev_min_skipped {
+                match prev_hit {
+                    None => {
+                        charge_preopen_budget(parse_budget, 1)?;
+                        return Ok(None);
+                    }
+                    Some(hit) if start_block <= hit => {
+                        charge_preopen_budget(parse_budget, 1)?;
+                        if self
+                            .levels
+                            .first()
+                            .and_then(|row| row.get(hit))
+                            .is_some_and(|&m| m <= target)
+                        {
+                            return Ok(Some(hit));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut lvl = 0usize;
         let mut idx = start_block;
         let mut found = false;
+        let mut min_skipped = i32::MAX;
         while lvl < self.levels.len() {
             let row = &self.levels[lvl];
             if idx >= row.len() {
+                self.last_tree_query = Some((start_block, None, min_skipped));
                 return Ok(None);
             }
             if (idx & 3) == 0 && lvl + 1 < self.levels.len() {
@@ -1970,22 +1999,26 @@ impl ParenMinTree {
             };
             while idx < group_end {
                 charge_preopen_budget(parse_budget, 1)?;
-                if row[idx] <= target {
+                let val = row[idx];
+                if val <= target {
                     found = true;
                     break;
                 }
+                min_skipped = min_skipped.min(val);
                 idx += 1;
             }
             if found {
                 break;
             }
             if idx >= row.len() {
+                self.last_tree_query = Some((start_block, None, min_skipped));
                 return Ok(None);
             }
             idx >>= 2;
             lvl += 1;
         }
         if !found {
+            self.last_tree_query = Some((start_block, None, min_skipped));
             return Ok(None);
         }
         while lvl > 0 {
@@ -1996,16 +2029,19 @@ impl ParenMinTree {
             let mut child_found = false;
             while idx < group_end {
                 charge_preopen_budget(parse_budget, 1)?;
-                if row[idx] <= target {
+                let val = row[idx];
+                if val <= target {
                     child_found = true;
                     break;
                 }
+                min_skipped = min_skipped.min(val);
                 idx += 1;
             }
             if !child_found {
                 return Ok(None);
             }
         }
+        self.last_tree_query = Some((start_block, Some(idx), min_skipped));
         Ok(Some(idx))
     }
 
