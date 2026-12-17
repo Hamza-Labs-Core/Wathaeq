@@ -4151,6 +4151,20 @@ mod tests {
         for d in '\u{0660}'..='\u{0669}' {
             many.push(d);
         }
+        for d in '\u{06F0}'..='\u{06F9}' {
+            many.push(d);
+        }
+        for d in '\u{064B}'..='\u{0655}' {
+            many.push(d);
+        }
+        for sym in ['،', '؛', '؟', 'ـ', '·', '°', '©', '®', '–', '—'] {
+            many.push(sym);
+        }
+        // Add isolated & final Lam-Alef ligatures (`لا`, `لأ`, `لإ`, `لآ`) to push well past 255 unique glyphs.
+        for lig in [" لا ", " بلا ", " لأ ", " بلأ ", " لإ ", " بلإ ", " لآ ", " بلآ "] {
+            many.push_str(lig);
+        }
+        // Also add diacritic combinations on letters to guarantee >255 unique `(vis_ch, logical)` keys.
         let mut b = PdfBuilder::new();
         let helv = b.alloc_id();
         let mut shared = SharedCustomFontCache::default();
