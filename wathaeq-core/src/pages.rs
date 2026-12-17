@@ -1044,7 +1044,7 @@ fn extract_remapped_outline_forest(
     // Build source named-dest -> source page index lookup so named destinations pointing to
     // deleted pages are pruned cleanly (and rewritten cleanly in cross-document merges).
     let src_page_ids = crate::outline::page_id_map(pdf, src_doc.page_count());
-    let (named_dests, _) =
+    let (named_dests, dests_truncated) =
         crate::outline::extract_named_dests(pdf, &src_page_ids, src_doc.page_count(), limits);
 
     let mut visited = HashSet::new();
@@ -1058,6 +1058,7 @@ fn extract_remapped_outline_forest(
         src_page_to_dst: &HashMap<ObjectIdentifier, (u32, u16)>,
         old_idx_to_dst: &HashMap<usize, (u32, u16)>,
         named_dests: &HashMap<(bool, Vec<u8>), usize>,
+        dests_truncated: bool,
         keep_named_dests: bool,
         copier_builder: &mut Option<(&mut PdfCopier<'_>, &mut PdfBuilder)>,
         limits: Limits,
@@ -1088,6 +1089,7 @@ fn extract_remapped_outline_forest(
                     src_page_to_dst,
                     old_idx_to_dst,
                     named_dests,
+                    dests_truncated,
                     keep_named_dests,
                     copier_builder,
                     limits,
@@ -1110,23 +1112,36 @@ fn extract_remapped_outline_forest(
                 Dangling,
             }
 
-            let resolve_named = |is_name: bool, name_bytes: &[u8], raw_val: PdfVal| -> LinkOutcome {
+            let resolve_named = |is_name: bool, name_bytes: &[u8]| -> Result<LinkOutcome> {
                 if name_bytes.len() > limits.max_string_bytes {
-                    return LinkOutcome::Dangling;
+                    return Err(Error::BudgetExceeded(
+                        "outline destination name exceeds max_string_bytes".to_string(),
+                    ));
                 }
-                let Some(&old_p) = named_dests.get(&(is_name, name_bytes.to_vec())) else {
-                    return LinkOutcome::Dangling;
+                let key = (is_name, name_bytes.to_vec());
+                let Some(&old_p) = named_dests.get(&key) else {
+                    if dests_truncated {
+                        return Err(Error::BudgetExceeded(
+                            "named destination table truncated while remapping outline".to_string(),
+                        ));
+                    }
+                    return Ok(LinkOutcome::Dangling);
                 };
                 let Some(&(dst_num, dst_gen)) = old_idx_to_dst.get(&old_p) else {
-                    return LinkOutcome::Dangling;
+                    return Ok(LinkOutcome::Dangling);
                 };
                 if keep_named_dests {
-                    LinkOutcome::Dest(raw_val)
+                    let raw_val = if is_name {
+                        PdfVal::Name(key.1)
+                    } else {
+                        PdfVal::Str(key.1)
+                    };
+                    Ok(LinkOutcome::Dest(raw_val))
                 } else {
-                    LinkOutcome::Dest(PdfVal::Array(vec![
+                    Ok(LinkOutcome::Dest(PdfVal::Array(vec![
                         PdfVal::Ref(dst_num, dst_gen),
                         PdfVal::name(b"Fit"),
-                    ]))
+                    ])))
                 }
             };
 
@@ -1144,12 +1159,8 @@ fn extract_remapped_outline_forest(
                             None => LinkOutcome::Dangling,
                         }
                     }
-                    HObject::String(s) => {
-                        resolve_named(false, s.as_bytes(), PdfVal::Str(s.as_bytes().to_vec()))
-                    }
-                    HObject::Name(n) => {
-                        resolve_named(true, n.as_ref(), PdfVal::Name(n.as_ref().to_vec()))
-                    }
+                    HObject::String(s) => resolve_named(false, s.as_bytes())?,
+                    HObject::Name(n) => resolve_named(true, n.as_ref())?,
                     _ => LinkOutcome::Dangling,
                 }
             } else if let Some(action_dict) = dict.get::<HDict<'_>>(b"A") {
@@ -1180,36 +1191,32 @@ fn extract_remapped_outline_forest(
                                 None => LinkOutcome::Dangling,
                             }
                         }
-                        Some(HObject::String(s)) => {
-                            match resolve_named(false, s.as_bytes(), PdfVal::Str(s.as_bytes().to_vec())) {
-                                LinkOutcome::Dest(new_d) => {
-                                    let mut act = convert_outline_dict(
-                                        &action_dict,
-                                        copier_builder,
-                                        limits.max_depth,
-                                        &[b"D"],
-                                    )?;
-                                    act.dict_set(b"D", new_d);
-                                    LinkOutcome::Action(act)
-                                }
-                                _ => LinkOutcome::Dangling,
+                        Some(HObject::String(s)) => match resolve_named(false, s.as_bytes())? {
+                            LinkOutcome::Dest(new_d) => {
+                                let mut act = convert_outline_dict(
+                                    &action_dict,
+                                    copier_builder,
+                                    limits.max_depth,
+                                    &[b"D"],
+                                )?;
+                                act.dict_set(b"D", new_d);
+                                LinkOutcome::Action(act)
                             }
-                        }
-                        Some(HObject::Name(n)) => {
-                            match resolve_named(true, n.as_ref(), PdfVal::Name(n.as_ref().to_vec())) {
-                                LinkOutcome::Dest(new_d) => {
-                                    let mut act = convert_outline_dict(
-                                        &action_dict,
-                                        copier_builder,
-                                        limits.max_depth,
-                                        &[b"D"],
-                                    )?;
-                                    act.dict_set(b"D", new_d);
-                                    LinkOutcome::Action(act)
-                                }
-                                _ => LinkOutcome::Dangling,
+                            _ => LinkOutcome::Dangling,
+                        },
+                        Some(HObject::Name(n)) => match resolve_named(true, n.as_ref())? {
+                            LinkOutcome::Dest(new_d) => {
+                                let mut act = convert_outline_dict(
+                                    &action_dict,
+                                    copier_builder,
+                                    limits.max_depth,
+                                    &[b"D"],
+                                )?;
+                                act.dict_set(b"D", new_d);
+                                LinkOutcome::Action(act)
                             }
-                        }
+                            _ => LinkOutcome::Dangling,
+                        },
                         _ => LinkOutcome::Dangling,
                     }
                 } else {
@@ -1291,6 +1298,7 @@ fn extract_remapped_outline_forest(
         src_page_to_dst,
         old_idx_to_dst,
         &named_dests,
+        dests_truncated,
         keep_named_dests,
         &mut copier_builder,
         limits,
@@ -7580,6 +7588,8 @@ mod tests {
         let bm_foo_goto_str = ob.alloc_id();
         let bm_bar_name = ob.alloc_id();
         let bm_bar_str = ob.alloc_id();
+        let bm_bar_goto_name = ob.alloc_id();
+        let bm_bar_goto_str = ob.alloc_id();
         ob.set_object(
             op0,
             PdfVal::Dict(vec![
@@ -7679,7 +7689,39 @@ mod tests {
                 (b"Title".to_vec(), PdfVal::text_str("BarStrKeep")),
                 (b"Parent".to_vec(), PdfVal::obj_ref(outlines_root)),
                 (b"Prev".to_vec(), PdfVal::obj_ref(bm_bar_name)),
+                (b"Next".to_vec(), PdfVal::obj_ref(bm_bar_goto_name)),
                 (b"Dest".to_vec(), PdfVal::Str(b"bar".to_vec())),
+            ]),
+        );
+        ob.set_object(
+            bm_bar_goto_name,
+            PdfVal::Dict(vec![
+                (b"Title".to_vec(), PdfVal::text_str("BarGotoNameDrop")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(outlines_root)),
+                (b"Prev".to_vec(), PdfVal::obj_ref(bm_bar_str)),
+                (b"Next".to_vec(), PdfVal::obj_ref(bm_bar_goto_str)),
+                (
+                    b"A".to_vec(),
+                    PdfVal::Dict(vec![
+                        (b"S".to_vec(), PdfVal::name(b"GoTo")),
+                        (b"D".to_vec(), PdfVal::name(b"bar")),
+                    ]),
+                ),
+            ]),
+        );
+        ob.set_object(
+            bm_bar_goto_str,
+            PdfVal::Dict(vec![
+                (b"Title".to_vec(), PdfVal::text_str("BarGotoStrKeep")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(outlines_root)),
+                (b"Prev".to_vec(), PdfVal::obj_ref(bm_bar_goto_name)),
+                (
+                    b"A".to_vec(),
+                    PdfVal::Dict(vec![
+                        (b"S".to_vec(), PdfVal::name(b"GoTo")),
+                        (b"D".to_vec(), PdfVal::Str(b"bar".to_vec())),
+                    ]),
+                ),
             ]),
         );
         ob.set_object(
@@ -7687,8 +7729,8 @@ mod tests {
             PdfVal::Dict(vec![
                 (b"Type".to_vec(), PdfVal::name(b"Outlines")),
                 (b"First".to_vec(), PdfVal::obj_ref(bm_foo_name)),
-                (b"Last".to_vec(), PdfVal::obj_ref(bm_bar_str)),
-                (b"Count".to_vec(), PdfVal::Int(6)),
+                (b"Last".to_vec(), PdfVal::obj_ref(bm_bar_goto_str)),
+                (b"Count".to_vec(), PdfVal::Int(8)),
             ]),
         );
         ob.set_object(
@@ -7745,9 +7787,11 @@ mod tests {
                 ("FooGotoStrDrop", Some(1)),
                 ("BarNameDrop", Some(1)),
                 ("BarStrKeep", Some(0)),
+                ("BarGotoNameDrop", Some(1)),
+                ("BarGotoStrKeep", Some(0)),
             ]
         );
-        // Deleting page 1 must preserve the 3 page-0 bookmarks and prune the 3 page-1 bookmarks
+        // Deleting page 1 must preserve the 4 page-0 bookmarks and prune the 4 page-1 bookmarks
         // in both Compact and Incremental save modes.
         for mode in [SaveMode::Compact, SaveMode::Incremental] {
             let mut s_bm = EditSession::open(bm_reg_bytes.clone(), Limits::standalone()).unwrap();
@@ -7764,9 +7808,184 @@ mod tests {
                     ("FooNameKeep", Some(0)),
                     ("FooGotoNameKeep", Some(0)),
                     ("BarStrKeep", Some(0)),
+                    ("BarGotoStrKeep", Some(0)),
                 ],
                 "bookmark registry collision remapping must separate /Dests (Name) and /Names /Dests (String) in {mode:?}"
             );
         }
+
+        // 6. Round 10 (P2): Oversized outline destination names and truncated named-dest tables
+        //    must fail closed with `Error::BudgetExceeded` rather than silently dropping bookmarks.
+        let tight = Limits {
+            max_string_bytes: 16,
+            ..Limits::standalone()
+        };
+        let mut lb = PdfBuilder::new();
+        let lcat = lb.alloc_id();
+        let lpages = lb.alloc_id();
+        let lp0 = lb.alloc_id();
+        let lp1 = lb.alloc_id();
+        let lout = lb.alloc_id();
+        let lbm = lb.alloc_id();
+        lb.set_object(
+            lp0,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(lpages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+            ]),
+        );
+        lb.set_object(
+            lp1,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(lpages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+            ]),
+        );
+        lb.set_object(
+            lpages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (
+                    b"Kids".to_vec(),
+                    PdfVal::Array(vec![PdfVal::obj_ref(lp0), PdfVal::obj_ref(lp1)]),
+                ),
+                (b"Count".to_vec(), PdfVal::Int(2)),
+            ]),
+        );
+        // Bookmark references a 32-byte key (> tight.max_string_bytes == 16) while `/Dests` itself
+        // only has a short key so `EditSession::open(..., tight)` succeeds and `save_bytes` hits
+        // the `resolve_named` length guard.
+        lb.set_object(
+            lbm,
+            PdfVal::Dict(vec![
+                (b"Title".to_vec(), PdfVal::text_str("LongDestBm")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(lout)),
+                (b"Dest".to_vec(), PdfVal::Str(vec![b'x'; 32])),
+            ]),
+        );
+        lb.set_object(
+            lout,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Outlines")),
+                (b"First".to_vec(), PdfVal::obj_ref(lbm)),
+                (b"Last".to_vec(), PdfVal::obj_ref(lbm)),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        lb.set_object(
+            lcat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(lpages)),
+                (b"Outlines".to_vec(), PdfVal::obj_ref(lout)),
+                (
+                    b"Dests".to_vec(),
+                    PdfVal::Dict(vec![(
+                        b"short".to_vec(),
+                        PdfVal::Array(vec![PdfVal::obj_ref(lp0), PdfVal::name(b"Fit")]),
+                    )]),
+                ),
+            ]),
+        );
+        lb.set_catalog_id(lcat);
+        let long_bm_bytes = lb.finish_compact(Limits::standalone()).unwrap();
+        for mode in [SaveMode::Compact, SaveMode::Incremental] {
+            let mut s_long = EditSession::open(long_bm_bytes.clone(), tight).unwrap();
+            s_long.delete_pages(&[1]).unwrap();
+            let err = s_long
+                .save_bytes(mode)
+                .expect_err("oversized outline destination name must fail closed with BudgetExceeded");
+            assert!(
+                matches!(err, Error::BudgetExceeded(_)),
+                "expected BudgetExceeded for oversized outline dest in {mode:?}, got {err:?}"
+            );
+        }
+
+        // Also verify `dests_truncated` fails closed when a bookmark targets a missing entry
+        // in a truncated `/Names /Dests` table (e.g., another entry exceeded `max_string_bytes`).
+        let mut tb = PdfBuilder::new();
+        let tcat = tb.alloc_id();
+        let tpages = tb.alloc_id();
+        let tp0 = tb.alloc_id();
+        let tout = tb.alloc_id();
+        let tbm = tb.alloc_id();
+        tb.set_object(
+            tp0,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(tpages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+            ]),
+        );
+        tb.set_object(
+            tpages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(tp0)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        tb.set_object(
+            tbm,
+            PdfVal::Dict(vec![
+                (b"Title".to_vec(), PdfVal::text_str("ShortMissing")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(tout)),
+                (b"Dest".to_vec(), PdfVal::Str(b"missing".to_vec())),
+            ]),
+        );
+        tb.set_object(
+            tout,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Outlines")),
+                (b"First".to_vec(), PdfVal::obj_ref(tbm)),
+                (b"Last".to_vec(), PdfVal::obj_ref(tbm)),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        tb.set_object(
+            tcat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(tpages)),
+                (b"Outlines".to_vec(), PdfVal::obj_ref(tout)),
+                (
+                    b"Names".to_vec(),
+                    PdfVal::Dict(vec![(
+                        b"Dests".to_vec(),
+                        PdfVal::Dict(vec![(
+                            b"Names".to_vec(),
+                            PdfVal::Array(vec![
+                                PdfVal::Str(vec![b'z'; 32]),
+                                PdfVal::Array(vec![PdfVal::obj_ref(tp0), PdfVal::name(b"Fit")]),
+                            ]),
+                        )]),
+                    )]),
+                ),
+            ]),
+        );
+        tb.set_catalog_id(tcat);
+        let trunc_doc =
+            Document::open(tb.finish_compact(Limits::standalone()).unwrap(), Limits::standalone())
+                .unwrap();
+        let mut idx_map = HashMap::new();
+        idx_map.insert(0usize, (tp0, 0u16));
+        let err = extract_remapped_outline_forest(
+            &trunc_doc,
+            &HashMap::new(),
+            &idx_map,
+            true,
+            None,
+            tight,
+        )
+        .expect_err("truncated named destination table must fail closed with BudgetExceeded");
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "expected BudgetExceeded on truncated dests table, got {err:?}"
+        );
     }
 }

@@ -186,14 +186,24 @@ fn walk_dest_name_tree(
                 break;
             }
             let key = match key_obj {
-                Object::String(s) => s.as_bytes().to_vec(),
-                Object::Name(n) => n.as_ref().to_vec(),
+                Object::String(s) => {
+                    let raw = s.as_bytes();
+                    if raw.len() > limits.max_string_bytes {
+                        *truncated = true;
+                        continue;
+                    }
+                    raw.to_vec()
+                }
+                Object::Name(n) => {
+                    let raw = n.as_ref();
+                    if raw.len() > limits.max_string_bytes {
+                        *truncated = true;
+                        continue;
+                    }
+                    raw.to_vec()
+                }
                 _ => continue,
             };
-            if key.len() > limits.max_string_bytes {
-                *truncated = true;
-                continue;
-            }
             let page = match val_obj {
                 Object::Array(arr) => dest_array_to_page(&arr, page_ids, page_count),
                 Object::Dict(d) => d
