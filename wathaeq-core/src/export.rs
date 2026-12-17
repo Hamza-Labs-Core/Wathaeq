@@ -1699,7 +1699,7 @@ mod tests {
 
         // Preflight budget violations must propagate explicitly as Err instead of emitting blank pages.
         let mut tight = Limits::standalone();
-        tight.max_page_ops = 1;
+        tight.max_ops_per_page = 1;
         let doc_tight = Document::open(doc.raw_pdf().data().as_ref().to_vec(), tight).unwrap();
         let err = impose_for_print(&doc_tight, None, PrintOptions::default()).unwrap_err();
         assert!(
