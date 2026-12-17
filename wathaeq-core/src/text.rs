@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Bounded logical text extraction with UAX #9 BiDi line reconstruction, Arabic
-//! presentation-form normalization, multi-run `/ActualText` support, cooperative
-//! cancellation, hit testing, and selection highlight rectangles.
+//! Bounded logical text extraction with BiDi line reconstruction, `/Rotate`-aware
+//! unrotated line grouping, Arabic presentation-form normalization, multi-run
+//! `/ActualText` support, cooperative cancellation, hit testing, and O(log N) highlight lookup.
 
 use crate::document::Rect;
 use crate::limits::Limits;
@@ -9,9 +9,8 @@ use crate::security::decode_pdf_string_bounded;
 use hayro_interpret::font::GlyphRun;
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
-use hayro_interpret::hayro_syntax::page::Page;
+use hayro_interpret::hayro_syntax::page::{Page, Rotation};
 use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect as KurboRect};
-use hayro_interpret::util::TransformExt;
 use hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
@@ -52,7 +51,7 @@ pub struct Caret {
 pub struct PageText {
     /// Logical UTF-8 text of the page.
     pub text: String,
-    /// Per-glyph boxes aligned to byte ranges in `text`.
+    /// Per-glyph boxes aligned monotonically to byte ranges in `text`.
     pub glyphs: Vec<GlyphBox>,
     /// True if extraction hit `Limits::max_page_text_bytes`, `max_page_glyphs`,
     /// `max_ops_per_page`, or was cancelled.
@@ -78,7 +77,6 @@ impl PageText {
             let cy = g.rect.y + g.rect.h * 0.5;
             let dy = (y - cy).abs();
             let dx = (x - cx).abs();
-            // Strongly prefer glyphs on the same horizontal band.
             let dist = dy * 4.0 + dx;
             if best.is_none_or(|(d, _)| dist < d) {
                 best = Some((dist, g));
@@ -91,7 +89,6 @@ impl PageText {
             .chars()
             .any(|c| matches!(bidi_class(c), BidiClass::R | BidiClass::AL));
         let (byte, cx) = if is_rtl_glyph {
-            // In RTL scripts, the logical start is on the right edge and end on the left edge.
             if x >= mid {
                 (g.byte_start, g.rect.x + g.rect.w)
             } else {
@@ -110,17 +107,22 @@ impl PageText {
         })
     }
 
-    /// Compute merged visual highlight rectangles for a UTF-8 byte range in `self.text`.
+    /// Compute merged visual highlight rectangles for a UTF-8 byte range in `self.text` in O(log N + K).
     pub fn selection_rects(&self, range: Range<usize>) -> Vec<Rect> {
-        if range.start >= range.end {
+        if range.start >= range.end || self.glyphs.is_empty() {
             return Vec::new();
         }
-        let mut raw: Vec<Rect> = self
-            .glyphs
-            .iter()
-            .filter(|g| g.byte_end > range.start && g.byte_start < range.end)
-            .map(|g| g.rect)
-            .collect();
+        // `self.glyphs` is monotonically ordered by `byte_start` / `byte_end`.
+        let first_idx = self.glyphs.partition_point(|g| g.byte_end <= range.start);
+        let mut raw: Vec<Rect> = Vec::new();
+        for g in &self.glyphs[first_idx..] {
+            if g.byte_start >= range.end {
+                break;
+            }
+            if g.byte_end > range.start {
+                raw.push(g.rect);
+            }
+        }
         if raw.is_empty() {
             return raw;
         }
@@ -181,8 +183,38 @@ struct ActualTextFrame {
     bounds: Option<(Rect, f32, f32)>,
 }
 
+/// Transform a rectangle from unrotated top-left page coordinates into rendered page coordinates
+/// matching `page.rotation()`.
+fn apply_page_rotation(base_w: f32, base_h: f32, rot: Rotation, r: Rect) -> Rect {
+    match rot {
+        Rotation::None => r,
+        Rotation::Horizontal => Rect {
+            x: (base_h - (r.y + r.h)).max(0.0),
+            y: r.x.max(0.0),
+            w: r.h,
+            h: r.w,
+        },
+        Rotation::Flipped => Rect {
+            x: (base_w - (r.x + r.w)).max(0.0),
+            y: (base_h - (r.y + r.h)).max(0.0),
+            w: r.w,
+            h: r.h,
+        },
+        Rotation::FlippedHorizontal => Rect {
+            x: r.y.max(0.0),
+            y: (base_w - (r.x + r.w)).max(0.0),
+            w: r.h,
+            h: r.w,
+        },
+    }
+}
+
 /// Extract text and glyph geometry from a single `hayro_syntax::page::Page` under `Limits`,
 /// checking an optional cooperative cancellation flag.
+///
+/// Interprets glyphs in unrotated page space so pages with built-in `/Rotate 90/180/270`
+/// group lines and order reading direction accurately, then rotates final glyph boxes into
+/// rendered display coordinates.
 #[tracing::instrument(level = "debug", skip(page, cancel), fields(max_bytes = limits.max_page_text_bytes))]
 pub(crate) fn extract_page_text(
     page: &Page<'_>,
@@ -196,23 +228,27 @@ pub(crate) fn extract_page_text(
         };
     }
 
-    let (w, h) = page.render_dimensions();
-    let w = if w.is_finite() && w > 0.0 {
-        w.min(limits.max_page_dim_pt)
+    let (base_w, base_h) = page.base_dimensions();
+    let base_w = if base_w.is_finite() && base_w > 0.0 {
+        base_w.min(limits.max_page_dim_pt)
     } else {
         612.0
     };
-    let h = if h.is_finite() && h > 0.0 {
-        h.min(limits.max_page_dim_pt)
+    let base_h = if base_h.is_finite() && base_h > 0.0 {
+        base_h.min(limits.max_page_dim_pt)
     } else {
         792.0
     };
-    let initial = page.initial_transform(true).to_kurbo();
+    let crop = page.intersected_crop_box();
+    // Unrotated top-left coordinate transform: flip Y within `base_h` and shift by `-crop.origin`.
+    let unrotated = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, base_h as f64])
+        * Affine::translate((-crop.x0, -crop.y0));
+
     let cache = InterpreterCache::new();
     let settings = InterpreterSettings::default();
     let mut ctx = Context::new(
-        initial,
-        KurboRect::new(0.0, 0.0, w as f64, h as f64),
+        unrotated,
+        KurboRect::new(0.0, 0.0, base_w as f64, base_h as f64),
         &cache,
         page.xref(),
         settings,
@@ -220,29 +256,40 @@ pub(crate) fn extract_page_text(
 
     let mut device = TextExtractorDevice {
         clusters: Vec::new(),
+        collected_bytes: 0,
         limits,
         cancel,
         ops: 0,
         truncated: false,
         actual_text_stack: Vec::new(),
+        overflow_marked_depth: 0,
     };
 
     interpret_page(page, &mut ctx, &mut device);
-    // Flush any unclosed /ActualText frames safely.
     while let Some(frame) = device.actual_text_stack.pop() {
         device.flush_actual_text(frame);
     }
 
-    assemble_logical_page_text(device.clusters, limits, device.truncated)
+    assemble_logical_page_text(
+        device.clusters,
+        base_w,
+        base_h,
+        page.rotation(),
+        limits,
+        device.truncated,
+        cancel,
+    )
 }
 
 struct TextExtractorDevice<'c> {
     clusters: Vec<RawCluster>,
+    collected_bytes: usize,
     limits: Limits,
     cancel: Option<&'c AtomicBool>,
     ops: usize,
     truncated: bool,
     actual_text_stack: Vec<ActualTextFrame>,
+    overflow_marked_depth: usize,
 }
 
 impl TextExtractorDevice<'_> {
@@ -253,6 +300,7 @@ impl TextExtractorDevice<'_> {
         self.ops = self.ops.saturating_add(1);
         if self.ops > self.limits.max_ops_per_page
             || self.clusters.len() >= self.limits.max_page_glyphs
+            || self.collected_bytes >= self.limits.max_page_text_bytes
             || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
         {
             self.truncated = true;
@@ -270,6 +318,11 @@ impl TextExtractorDevice<'_> {
         if normalized.is_empty() {
             return;
         }
+        if self.collected_bytes.saturating_add(normalized.len()) > self.limits.max_page_text_bytes {
+            self.truncated = true;
+            return;
+        }
+        self.collected_bytes += normalized.len();
         let stream_idx = self.clusters.len();
         self.clusters.push(RawCluster {
             text: normalized,
@@ -289,8 +342,6 @@ impl TextExtractorDevice<'_> {
     }
 }
 
-/// Normalize Arabic Presentation Forms (FB50..FDFF / FE70..FEFF) back to canonical logical Arabic
-/// codepoints so extracted text is clean, copyable, and searchable.
 fn normalize_extracted_piece(piece: &str) -> String {
     let has_presentation = piece
         .chars()
@@ -321,22 +372,32 @@ fn classify_cluster(text: &str) -> ClusterDir {
     }
 }
 
-/// Group positioned clusters into horizontal lines, reconstruct UAX #9 visual-to-logical order
-/// (handling both visual-order and logical-order Arabic/mixed-direction lines), and emit
-/// exact UTF-8 byte offsets per cluster.
+/// Group positioned clusters into horizontal lines in O(N log N) time (no quadratic scan),
+/// reconstruct visual-to-logical reading order per line, preserve any collected prefix even
+/// when extraction truncated, and rotate final glyph rectangles into display coordinates.
 fn assemble_logical_page_text(
-    clusters: Vec<RawCluster>,
+    mut clusters: Vec<RawCluster>,
+    base_w: f32,
+    base_h: f32,
+    page_rot: Rotation,
     limits: Limits,
-    mut truncated: bool,
+    collection_truncated: bool,
+    cancel: Option<&AtomicBool>,
 ) -> PageText {
     if clusters.is_empty() {
         return PageText {
-            truncated,
+            truncated: collection_truncated,
             ..Default::default()
         };
     }
 
-    // Group clusters into horizontal lines by baseline Y proximity.
+    // Sort by baseline Y first so line grouping runs in a single O(N) linear pass!
+    clusters.sort_by(|a, b| {
+        a.baseline_y
+            .total_cmp(&b.baseline_y)
+            .then_with(|| a.stream_idx.cmp(&b.stream_idx))
+    });
+
     struct Line {
         baseline_y: f32,
         font_size: f32,
@@ -344,43 +405,48 @@ fn assemble_logical_page_text(
     }
 
     let mut lines: Vec<Line> = Vec::new();
-    for c in clusters {
-        if let Some(line) = lines.iter_mut().rev().find(|l| {
-            (c.baseline_y - l.baseline_y).abs() <= l.font_size.max(c.font_size) * 0.55
-        }) {
-            let n = line.items.len() as f32;
-            line.baseline_y = (line.baseline_y * n + c.baseline_y) / (n + 1.0);
-            line.font_size = line.font_size.max(c.font_size);
-            line.items.push(c);
-        } else {
-            lines.push(Line {
-                baseline_y: c.baseline_y,
-                font_size: c.font_size,
-                items: vec![c],
-            });
+    for (idx, c) in clusters.into_iter().enumerate() {
+        if idx % 1024 == 0 && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return PageText {
+                truncated: true,
+                ..Default::default()
+            };
         }
+        if let Some(last) = lines.last_mut() {
+            if (c.baseline_y - last.baseline_y).abs() <= last.font_size.max(c.font_size) * 0.55 {
+                let n = last.items.len() as f32;
+                last.baseline_y = (last.baseline_y * n + c.baseline_y) / (n + 1.0);
+                last.font_size = last.font_size.max(c.font_size);
+                last.items.push(c);
+                continue;
+            }
+        }
+        lines.push(Line {
+            baseline_y: c.baseline_y,
+            font_size: c.font_size,
+            items: vec![c],
+        });
     }
 
-    lines.sort_by(|a, b| a.baseline_y.total_cmp(&b.baseline_y));
-
-    let mut out = PageText {
-        truncated,
-        ..Default::default()
-    };
+    let mut out = PageText::default();
+    let mut assembly_truncated = false;
 
     for (line_idx, mut line) in lines.into_iter().enumerate() {
-        if out.truncated {
+        if assembly_truncated {
+            break;
+        }
+        if line_idx % 64 == 0 && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            assembly_truncated = true;
             break;
         }
         if line_idx > 0 && !out.text.is_empty() && !out.text.ends_with('\n') {
             if out.text.len() + 1 > limits.max_page_text_bytes {
-                out.truncated = true;
+                assembly_truncated = true;
                 break;
             }
             out.text.push('\n');
         }
 
-        // Determine dominant line base direction from strong characters.
         let mut rtl_strong = 0usize;
         let mut ltr_strong = 0usize;
         for item in &line.items {
@@ -394,7 +460,6 @@ fn assemble_logical_page_text(
         }
         let line_is_rtl = rtl_strong > ltr_strong;
 
-        // Sort visually left-to-right first so we can segment directional runs reliably.
         line.items.sort_by(|a, b| {
             a.rect
                 .x
@@ -402,7 +467,6 @@ fn assemble_logical_page_text(
                 .then_with(|| a.stream_idx.cmp(&b.stream_idx))
         });
 
-        // Resolve neutral clusters to the adjacent strong run or line base direction.
         let base_dir = if line_is_rtl {
             ClusterDir::Rtl
         } else {
@@ -420,15 +484,23 @@ fn assemble_logical_page_text(
             }
         }
 
-        // Partition into contiguous visual runs of identical direction.
         struct Run {
             dir: ClusterDir,
             items: Vec<RawCluster>,
+            min_x: f32,
+            max_x: f32,
+            max_fs: f32,
         }
         let mut runs: Vec<Run> = Vec::new();
         for (item, dir) in line.items.into_iter().zip(dirs) {
+            let ix0 = item.rect.x;
+            let ix1 = item.rect.x + item.rect.w;
+            let ifs = item.font_size;
             if let Some(last) = runs.last_mut() {
                 if last.dir == dir {
+                    last.min_x = last.min_x.min(ix0);
+                    last.max_x = last.max_x.max(ix1);
+                    last.max_fs = last.max_fs.max(ifs);
                     last.items.push(item);
                     continue;
                 }
@@ -436,42 +508,43 @@ fn assemble_logical_page_text(
             runs.push(Run {
                 dir,
                 items: vec![item],
+                min_x: ix0,
+                max_x: ix1,
+                max_fs: ifs,
             });
         }
 
-        // Order runs in logical reading order (RTL lines read rightmost run first).
         if line_is_rtl {
             runs.reverse();
         }
 
-        let mut prev_run_bounds: Option<(f32, f32, f32)> = None; // (left, right, font_size)
+        let mut prev_run_bounds: Option<(f32, f32, f32)> = None;
 
         for mut run in runs {
-            if out.truncated {
+            if assembly_truncated {
                 break;
             }
-            // Within an RTL run, logical order is right-to-left (highest X first).
-            // Within an LTR run, logical order is left-to-right (lowest X first).
             if run.dir == ClusterDir::Rtl {
                 run.items.reverse();
             }
 
-            // Insert a word space between adjacent runs if separated visually.
+            // Compute inter-run gap using true visual run edges `[min_x, max_x]` so RTL/LTR boundaries
+            // never measure from the opposite end of the run.
             if let (Some((prev_l, prev_r, prev_fs)), Some(first)) =
                 (prev_run_bounds, run.items.first())
             {
                 let visual_gap = if line_is_rtl {
-                    prev_l - (first.rect.x + first.rect.w)
+                    prev_l - run.max_x
                 } else {
-                    first.rect.x - prev_r
+                    run.min_x - prev_r
                 };
-                if visual_gap > prev_fs.max(first.font_size) * 0.20
+                if visual_gap > prev_fs.max(run.max_fs) * 0.20
                     && !out.text.is_empty()
                     && !out.text.ends_with(char::is_whitespace)
                     && !first.text.starts_with(char::is_whitespace)
                 {
                     if out.text.len() + 1 > limits.max_page_text_bytes {
-                        out.truncated = true;
+                        assembly_truncated = true;
                         break;
                     }
                     out.text.push(' ');
@@ -479,18 +552,13 @@ fn assemble_logical_page_text(
             }
 
             let mut prev_item: Option<(f32, f32, f32)> = None;
-            let mut run_min_x = f32::INFINITY;
-            let mut run_max_x = f32::NEG_INFINITY;
-            let mut run_fs = 12.0f32;
 
             for item in run.items {
                 if out.glyphs.len() >= limits.max_page_glyphs {
-                    truncated = true;
-                    out.truncated = true;
+                    assembly_truncated = true;
                     break;
                 }
                 if let Some((pl, pr, pfs)) = prev_item {
-                    // Signed gap in reading direction: prevents false spaces in RTL Arabic.
                     let gap = if run.dir == ClusterDir::Rtl {
                         pl - (item.rect.x + item.rect.w)
                     } else {
@@ -502,7 +570,7 @@ fn assemble_logical_page_text(
                         && !item.text.starts_with(char::is_whitespace)
                     {
                         if out.text.len() + 1 > limits.max_page_text_bytes {
-                            out.truncated = true;
+                            assembly_truncated = true;
                             break;
                         }
                         out.text.push(' ');
@@ -510,34 +578,28 @@ fn assemble_logical_page_text(
                 }
 
                 if out.text.len() + item.text.len() > limits.max_page_text_bytes {
-                    out.truncated = true;
+                    assembly_truncated = true;
                     break;
                 }
 
                 let byte_start = out.text.len();
                 out.text.push_str(&item.text);
                 let byte_end = out.text.len();
+                let display_rect = apply_page_rotation(base_w, base_h, page_rot, item.rect);
                 out.glyphs.push(GlyphBox {
                     byte_start,
                     byte_end,
-                    rect: item.rect,
+                    rect: display_rect,
                 });
 
-                run_min_x = run_min_x.min(item.rect.x);
-                run_max_x = run_max_x.max(item.rect.x + item.rect.w);
-                run_fs = run_fs.max(item.font_size);
                 prev_item = Some((item.rect.x, item.rect.x + item.rect.w, item.font_size));
             }
 
-            if run_min_x.is_finite() {
-                prev_run_bounds = Some((run_min_x, run_max_x, run_fs));
-            }
+            prev_run_bounds = Some((run.min_x, run.max_x, run.max_fs));
         }
     }
 
-    if truncated {
-        out.truncated = true;
-    }
+    out.truncated = collection_truncated || assembly_truncated;
     out
 }
 
@@ -563,6 +625,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
 
     fn begin_marked_content(&mut self, _tag: &[u8], properties: Option<&Dict<'_>>) {
         if self.actual_text_stack.len() >= self.limits.max_marked_content_depth {
+            self.overflow_marked_depth = self.overflow_marked_depth.saturating_add(1);
             self.truncated = true;
             return;
         }
@@ -576,6 +639,10 @@ impl Device<'_> for TextExtractorDevice<'_> {
     }
 
     fn end_marked_content(&mut self) {
+        if self.overflow_marked_depth > 0 {
+            self.overflow_marked_depth -= 1;
+            return;
+        }
         if let Some(frame) = self.actual_text_stack.pop() {
             self.flush_actual_text(frame);
         }
@@ -595,8 +662,6 @@ impl Device<'_> for TextExtractorDevice<'_> {
             return;
         }
 
-        // If an enclosing marked-content sequence supplied /ActualText, accumulate the
-        // union bounding box across ALL glyph runs in the frame and emit on `end_marked_content`.
         if let Some(frame) = self
             .actual_text_stack
             .iter_mut()
@@ -632,7 +697,6 @@ impl Device<'_> for TextExtractorDevice<'_> {
             }
             let transform = props.transform * glyph.transform();
             let [a, b, c, d, _, _] = transform.as_coeffs();
-            // `hayro-interpret` scales `glyph.transform()` by `1 / UNITS_PER_EM` (1 / 1000).
             const UNITS_PER_EM: f64 = 1000.0;
             let font_size = (((c * c + d * d).sqrt() * UNITS_PER_EM) as f32)
                 .max(((a * a + b * b).sqrt() * UNITS_PER_EM) as f32)
@@ -655,7 +719,6 @@ impl Device<'_> for TextExtractorDevice<'_> {
                 }
                 _ => font_size * 0.55,
             };
-            // Always anchor each glyph at its own origin `x` (never steal the next glyph's box).
             let rect = Rect {
                 x,
                 y: (baseline_y - font_size * 0.85).max(0.0),

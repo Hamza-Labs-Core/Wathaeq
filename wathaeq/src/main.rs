@@ -8,10 +8,11 @@
 #![forbid(unsafe_code)]
 
 use slint::ComponentHandle;
-use std::fs::File;
-use std::io::Read;
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::AtomicBool;
 use wathaeq_core::logging::{default_log_dir, init_file_logging};
 use wathaeq_core::{classify_link, Document, Error, Limits, LinkClass};
@@ -20,7 +21,7 @@ use wathaeq_slint::{window, window_locked, Session};
 
 const USAGE: &str = "Usage: wathaeq [--lang=ar|en] [--password <pw>] [--render-png out.png --page 1 --scale 2.0] <file.pdf>";
 
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 struct CliArgs {
     file: PathBuf,
     lang: Option<String>,
@@ -28,6 +29,18 @@ struct CliArgs {
     render_png: Option<PathBuf>,
     page: usize,
     scale: f32,
+}
+
+impl fmt::Debug for CliArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliArgs")
+            .field("has_lang", &self.lang.is_some())
+            .field("has_password", &self.password.is_some())
+            .field("render_png_mode", &self.render_png.is_some())
+            .field("page", &self.page)
+            .field("scale", &self.scale)
+            .finish()
+    }
 }
 
 fn validate_lang(val: &str) -> Result<String, String> {
@@ -198,7 +211,9 @@ fn same_file_target(input: &Path, output: &Path) -> bool {
     }
 }
 
-/// Write `bytes` safely via a sibling temporary file followed by rename (never clobbers on partial write).
+/// Write `bytes` safely via an exclusively-created (`create_new(true)`) sibling temporary file
+/// followed by atomic rename, guaranteeing existing files and symlinks at the temporary path
+/// can never be clobbered.
 fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = out_path
         .parent()
@@ -208,13 +223,70 @@ fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("wathaeq");
-    let tmp = parent.join(format!(".{stem}.wathaeq-tmp-{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    if let Err(err) = std::fs::rename(&tmp, out_path) {
-        let _ = std::fs::remove_file(&tmp);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+
+    let mut created: Option<(PathBuf, File)> = None;
+    for attempt in 0u32..64 {
+        let candidate = parent.join(format!(".{stem}.wathaeq-tmp-{pid}-{nanos}-{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                created = Some((candidate, f));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary file",
+        )
+    })?;
+
+    if let Err(err) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp_file);
+
+    if let Err(err) = std::fs::rename(&tmp_path, out_path) {
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
     Ok(())
+}
+
+/// Launch a user-confirmed, strictly validated `http`/`https`/`mailto` link in the OS default handler
+/// without invoking a shell interpreter.
+fn open_external_link_safely(raw_url: &str) {
+    let LinkClass::Allowed { scheme, host, .. } = classify_link(raw_url) else {
+        tracing::warn!("refused unvalidated external link");
+        return;
+    };
+    tracing::info!(scheme = %scheme, has_host = !host.is_empty(), "opening user-confirmed external link");
+
+    #[cfg(windows)]
+    let status = Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", raw_url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open").arg(raw_url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = Command::new("xdg-open").arg(raw_url).spawn();
+
+    if let Err(err) = status {
+        tracing::warn!(kind = ?err.kind(), "failed to launch OS URL handler");
+    }
 }
 
 fn run() -> ExitCode {
@@ -314,7 +386,8 @@ fn run() -> ExitCode {
         .to_string();
     let rtl = detect_rtl(cli.lang.as_deref());
 
-    let win = match Session::open_with_password(bytes.clone(), password, limits, filename.clone()) {
+    // Open once; only retain raw bytes for interactive unlock if PasswordRequired occurs.
+    let win = match Session::open_with_password(bytes, password, limits, filename.clone()) {
         Ok(session) => match window(session, rtl) {
             Ok(w) => w,
             Err(err) => {
@@ -323,14 +396,23 @@ fn run() -> ExitCode {
                 return ExitCode::from(1);
             }
         },
-        Err(Error::PasswordRequired) => match window_locked(bytes, limits, filename, rtl) {
-            Ok(w) => w,
-            Err(err) => {
-                tracing::error!(%err, "failed to create password unlock window");
-                eprintln!("Failed to create viewer window: {err}");
-                return ExitCode::from(1);
+        Err(Error::PasswordRequired) => {
+            let locked_bytes = match read_bounded(&cli.file, limits.max_input_bytes) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("Failed to re-read encrypted PDF: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            match window_locked(locked_bytes, limits, filename, rtl) {
+                Ok(w) => w,
+                Err(err) => {
+                    tracing::error!(%err, "failed to create password unlock window");
+                    eprintln!("Failed to create viewer window: {err}");
+                    return ExitCode::from(1);
+                }
             }
-        },
+        }
         Err(err) => {
             tracing::error!(%err, "failed to open PDF");
             eprintln!("Failed to open PDF: {err}");
@@ -339,9 +421,7 @@ fn run() -> ExitCode {
     };
 
     win.on_link(|target| {
-        if let LinkClass::Allowed { scheme, host, .. } = classify_link(target.as_str()) {
-            tracing::info!(scheme = %scheme, has_host = !host.is_empty(), "user confirmed external link");
-        }
+        open_external_link_safely(target.as_str());
     });
 
     if let Err(err) = win.run() {
@@ -379,10 +459,14 @@ mod cli_tests {
         assert!(parse(&["--scale", "-2.0", "doc.pdf"]).is_err());
         assert!(parse(&["--unknown-flag", "doc.pdf"]).is_err());
 
-        let ok = parse(&["--lang", "ar", "--page", "2", "--scale", "1.5", "doc.pdf"]).unwrap();
+        let ok = parse(&["--lang", "ar", "--page", "2", "--scale", "1.5", "--password", "s3cr3t", "doc.pdf"]).unwrap();
         assert_eq!(ok.lang.as_deref(), Some("ar"));
         assert_eq!(ok.page, 2);
         assert_eq!(ok.scale, 1.5);
+        // Debug formatting must never leak password or file path.
+        let dbg = format!("{ok:?}");
+        assert!(!dbg.contains("s3cr3t"));
+        assert!(!dbg.contains("doc.pdf"));
     }
 
     #[test]

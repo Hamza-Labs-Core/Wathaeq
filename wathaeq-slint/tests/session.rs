@@ -193,14 +193,49 @@ fn truncation_notice_and_unverified_signature_labels_are_honest_in_en_and_ar() {
     assert!(trunc_en.contains("2 of 3"), "got {trunc_en}");
     assert!(trunc_ar.contains("2") && trunc_ar.contains("3"), "got {trunc_ar}");
 
-    let (_alert, label_en, summary_en) = session.security_display(false);
+    let (alert, label_en, summary_en) = session.security_display(false);
     let (_, label_ar, _) = session.security_display(true);
+    assert!(alert, "partial ByteRange signature must raise alert");
+    assert_eq!(session.security_state(), 2);
     assert!(
         label_en.contains("Unverified") || summary_en.contains("Unverified"),
         "must clearly mark Phase 1 signatures as unverified: {label_en} / {summary_en}"
     );
     assert!(
-        label_ar.contains("غير متحققة") || !label_ar.contains("موقّع"),
-        "Arabic label must not claim verified: {label_ar}"
+        label_ar.contains("غير متحققة"),
+        "Arabic label must explicitly say unverified: {label_ar}"
     );
+
+    // Moving selection between pages updates `selection_page()` cleanly.
+    let mut pdf2 = Pdf::new();
+    pdf2.catalog(Ref::new(1)).pages(Ref::new(2));
+    pdf2.pages(Ref::new(2)).kids([Ref::new(3), Ref::new(4)]).count(2);
+    pdf2.type1_font(Ref::new(7)).base_font(Name(b"Helvetica"));
+    for (p_ref, c_ref, txt) in [
+        (Ref::new(3), Ref::new(5), b"Alpha Page One".as_slice()),
+        (Ref::new(4), Ref::new(6), b"Beta Page Two".as_slice()),
+    ] {
+        let mut p = pdf2.page(p_ref);
+        p.media_box(WriterRect::new(0.0, 0.0, 400.0, 300.0));
+        p.parent(Ref::new(2));
+        p.contents(c_ref);
+        p.resources().fonts().pair(Name(b"F1"), Ref::new(7));
+        p.finish();
+        let mut c = Content::new();
+        c.begin_text();
+        c.set_font(Name(b"F1"), 14.0);
+        c.next_line(30.0, 250.0);
+        c.show(Str(txt));
+        c.end_text();
+        pdf2.stream(c_ref, &c.finish());
+    }
+    let mut s2 = Session::open(pdf2.finish()).unwrap();
+    assert_eq!(s2.security_state(), 0, "clean unsigned doc has green state 0");
+    s2.select_all(0);
+    assert_eq!(s2.selection_page(), Some(0));
+    assert!(!s2.highlights_for_page(0).is_empty());
+    s2.select_all(1);
+    assert_eq!(s2.selection_page(), Some(1));
+    assert!(s2.highlights_for_page(0).is_empty(), "old page highlights must clear");
+    assert!(!s2.highlights_for_page(1).is_empty());
 }

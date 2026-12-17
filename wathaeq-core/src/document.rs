@@ -8,7 +8,9 @@ use crate::outline::{
     EmbeddedFile, OutlineItem,
 };
 use crate::search::{find_matches, SearchMatch};
-use crate::security::{decode_pdf_string_bounded, scan_security, LinkTarget, SecurityReport};
+use crate::security::{
+    decode_pdf_string_bounded, scan_security, verify_xref_prev_chain, LinkTarget, SecurityReport,
+};
 use crate::text::{extract_page_text, PageText};
 use hayro_syntax::object::ObjectIdentifier;
 use hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfVersion};
@@ -16,6 +18,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+
+/// Hard upper bound on search matches returned for a single query (prevents memory blowup on
+/// common 1-character queries across huge documents).
+pub const MAX_SEARCH_MATCHES: usize = 10_000;
 
 /// Axis-aligned rectangle in rendered page points (top-left origin).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -130,14 +136,11 @@ impl Document {
             });
         }
 
-        // Pre-check `/Prev` xref chain count to guard against excessive incremental xref chains.
-        let prev_occurrences = bytes
-            .windows(b"/Prev".len())
-            .filter(|w| *w == b"/Prev")
-            .count();
-        if prev_occurrences > limits.max_xref_prev_depth * 4 {
+        // Walk the real `startxref` -> `/Prev` trailer chain (never confused by bookmark `/Prev` keys).
+        if let Err(depth) = verify_xref_prev_chain(&bytes, limits.max_xref_prev_depth) {
             return Err(Error::BudgetExceeded(format!(
-                "PDF xref /Prev chain count ({prev_occurrences}) exceeds budget"
+                "PDF xref /Prev chain depth ({depth}) exceeds limit ({})",
+                limits.max_xref_prev_depth
             )));
         }
 
@@ -184,8 +187,13 @@ impl Document {
                     index + 1
                 )));
             }
-            let width = raw_w.clamp(1.0, limits.max_page_dim_pt);
-            let height = raw_h.clamp(1.0, limits.max_page_dim_pt);
+            if raw_w > limits.max_page_dim_pt || raw_h > limits.max_page_dim_pt {
+                return Err(Error::BudgetExceeded(format!(
+                    "page {} dimensions ({raw_w}x{raw_h} pt) exceed limit ({} pt)",
+                    index + 1,
+                    limits.max_page_dim_pt
+                )));
+            }
             let rotation = match page.rotation() {
                 hayro_syntax::page::Rotation::None => 0,
                 hayro_syntax::page::Rotation::Horizontal => 90,
@@ -194,19 +202,21 @@ impl Document {
             };
             pages.push(PageInfo {
                 index,
-                width,
-                height,
+                width: raw_w.max(1.0),
+                height: raw_h.max(1.0),
                 rotation,
             });
         }
 
         let page_ids = page_id_map(&pdf, exposed_count);
-        let named_dests = extract_named_dests(&pdf, &page_ids, exposed_count, limits);
+        let (named_dests, dests_truncated) =
+            extract_named_dests(&pdf, &page_ids, exposed_count, limits);
         let (embedded_files, ef_truncated) = extract_embedded_files(&pdf, limits);
-        let outline = extract_outline(&pdf, &page_ids, &named_dests, exposed_count, limits);
+        let (outline, outline_truncated) =
+            extract_outline(&pdf, &page_ids, &named_dests, exposed_count, limits);
         let mut security = scan_security(&pdf, pdf.data().as_ref(), limits);
         security.embedded_files = embedded_files.len();
-        if truncated_pages || ef_truncated {
+        if truncated_pages || dests_truncated || ef_truncated || outline_truncated {
             security.truncated = true;
         }
         let truncated = security.truncated;
@@ -340,8 +350,8 @@ impl Document {
         }))
     }
 
-    /// Extract text for `page` cooperatively checking `cancel` (caches result only if not cancelled).
-    pub fn page_text_cancellable(&self, page: usize, cancel: &AtomicBool) -> Result<PageText> {
+    /// Extract text for `page` cooperatively checking `cancel` without cloning cached `PageText`.
+    pub fn page_text_cancellable(&self, page: usize, cancel: &AtomicBool) -> Result<&PageText> {
         let slot = self
             .text_cache
             .get(page)
@@ -350,7 +360,7 @@ impl Document {
                 count: self.pages.len(),
             })?;
         if let Some(cached) = slot.get() {
-            return Ok(cached.clone());
+            return Ok(cached);
         }
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
@@ -360,8 +370,7 @@ impl Document {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        let _ = slot.set(extracted.clone());
-        Ok(extracted)
+        Ok(slot.get_or_init(|| extracted))
     }
 
     /// Lazily extract and cache link annotations for `page`.
@@ -393,7 +402,7 @@ impl Document {
         Ok(links.iter().find(|l| l.rect.contains(x, y)))
     }
 
-    /// Search across all exposed pages using Arabic-aware and case-folded matching.
+    /// Search across all exposed pages using Arabic-aware and case-folded matching (capped at `MAX_SEARCH_MATCHES`).
     #[tracing::instrument(level = "debug", skip(self, query))]
     pub fn search(&self, query: &str) -> Vec<SearchMatch> {
         if query.trim().is_empty() {
@@ -401,8 +410,16 @@ impl Document {
         }
         let mut out = Vec::new();
         for page_idx in 0..self.pages.len() {
+            if out.len() >= MAX_SEARCH_MATCHES {
+                break;
+            }
             if let Ok(pt) = self.page_text(page_idx) {
-                out.extend(find_matches(page_idx, &pt.text, query));
+                for m in find_matches(page_idx, &pt.text, query) {
+                    out.push(m);
+                    if out.len() >= MAX_SEARCH_MATCHES {
+                        break;
+                    }
+                }
             }
         }
         out
@@ -423,11 +440,19 @@ impl Document {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
+            if out.len() >= MAX_SEARCH_MATCHES {
+                break;
+            }
             if page_idx >= self.pages.len() {
                 continue;
             }
             let pt = self.page_text_cancellable(page_idx, cancel)?;
-            out.extend(find_matches(page_idx, &pt.text, query));
+            for m in find_matches(page_idx, &pt.text, query) {
+                out.push(m);
+                if out.len() >= MAX_SEARCH_MATCHES {
+                    break;
+                }
+            }
         }
         out.sort_by_key(|m| (m.page, m.start));
         Ok(out)

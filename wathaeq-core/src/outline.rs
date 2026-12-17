@@ -75,23 +75,26 @@ pub(crate) fn page_id_map(pdf: &Pdf, max_pages: usize) -> HashMap<ObjectIdentifi
 }
 
 /// Build a bounded lookup map of named destinations from catalog `/Dests` and `/Names -> /Dests`.
+/// Returns `(map, truncated)`.
 pub(crate) fn extract_named_dests(
     pdf: &Pdf,
     page_ids: &HashMap<ObjectIdentifier, usize>,
     page_count: usize,
     limits: Limits,
-) -> HashMap<String, usize> {
+) -> (HashMap<String, usize>, bool) {
     let xref = pdf.xref();
     let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) else {
-        return HashMap::new();
+        return (HashMap::new(), false);
     };
     let mut map = HashMap::new();
+    let mut truncated = false;
     let cap = limits.max_outline_items.max(4_096);
 
     // Legacy PDF 1.1 catalog `/Dests` dictionary.
     if let Some(dests_dict) = catalog.get::<Dict<'_>>(b"Dests") {
         for (k, _) in dests_dict.entries() {
             if map.len() >= cap {
+                truncated = true;
                 break;
             }
             let key = decode_pdf_string_bounded(k.as_ref(), limits.max_string_bytes);
@@ -119,12 +122,13 @@ pub(crate) fn extract_named_dests(
                 cap,
                 &mut visited,
                 &mut nodes,
+                &mut truncated,
                 &mut map,
             );
         }
     }
 
-    map
+    (map, truncated)
 }
 
 fn resolve_named_dest_value(
@@ -155,9 +159,15 @@ fn walk_dest_name_tree(
     cap: usize,
     visited: &mut HashSet<ObjectIdentifier>,
     nodes: &mut usize,
+    truncated: &mut bool,
     out: &mut HashMap<String, usize>,
 ) {
-    if depth >= limits.max_depth || out.len() >= cap || *nodes >= limits.max_objects {
+    if depth >= limits.max_depth || *nodes >= limits.max_objects {
+        *truncated = true;
+        return;
+    }
+    if out.len() >= cap {
+        *truncated = true;
         return;
     }
     *nodes += 1;
@@ -166,6 +176,7 @@ fn walk_dest_name_tree(
         let mut iter = names_arr.iter::<Object<'_>>();
         while let (Some(key_obj), Some(val_obj)) = (iter.next(), iter.next()) {
             if out.len() >= cap {
+                *truncated = true;
                 break;
             }
             let key = match key_obj {
@@ -189,6 +200,7 @@ fn walk_dest_name_tree(
     if let Some(kids) = node.get::<Array<'_>>(b"Kids") {
         for item in kids.raw_iter() {
             if out.len() >= cap || *nodes >= limits.max_objects {
+                *truncated = true;
                 break;
             }
             let kid = match item {
@@ -215,6 +227,7 @@ fn walk_dest_name_tree(
                 cap,
                 visited,
                 nodes,
+                truncated,
                 out,
             );
         }
@@ -222,26 +235,28 @@ fn walk_dest_name_tree(
 }
 
 /// Extract bookmarks from `/Outlines` with strict cycle detection and item/depth caps.
+/// Returns `(items, truncated)`.
 pub(crate) fn extract_outline(
     pdf: &Pdf,
     page_ids: &HashMap<ObjectIdentifier, usize>,
     named_dests: &HashMap<String, usize>,
     page_count: usize,
     limits: Limits,
-) -> Vec<OutlineItem> {
+) -> (Vec<OutlineItem>, bool) {
     let xref = pdf.xref();
     let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(outlines) = catalog.get::<Dict<'_>>(b"Outlines") else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(first_ref) = outlines.get_ref(b"First") else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
 
     let mut out = Vec::new();
     let mut visited = HashSet::new();
+    let mut truncated = false;
     walk_outline_siblings(
         pdf,
         first_ref.into(),
@@ -251,9 +266,10 @@ pub(crate) fn extract_outline(
         page_count,
         limits,
         &mut visited,
+        &mut truncated,
         &mut out,
     );
-    out
+    (out, truncated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -266,12 +282,18 @@ fn walk_outline_siblings(
     page_count: usize,
     limits: Limits,
     visited: &mut HashSet<ObjectIdentifier>,
+    truncated: &mut bool,
     out: &mut Vec<OutlineItem>,
 ) {
     if depth >= limits.max_depth {
+        *truncated = true;
         return;
     }
-    while out.len() < limits.max_outline_items {
+    loop {
+        if out.len() >= limits.max_outline_items {
+            *truncated = true;
+            break;
+        }
         if !visited.insert(current) {
             break;
         }
@@ -301,6 +323,7 @@ fn walk_outline_siblings(
                 page_count,
                 limits,
                 visited,
+                truncated,
                 out,
             );
         }
@@ -418,6 +441,7 @@ fn walk_name_tree(
         return;
     }
     if out.len() >= limits.max_embedded_files {
+        *truncated = true;
         return;
     }
     *nodes += 1;
@@ -470,10 +494,7 @@ fn walk_name_tree(
 
     if let Some(kids) = node.get::<Array<'_>>(b"Kids") {
         for item in kids.raw_iter() {
-            if out.len() >= limits.max_embedded_files {
-                break;
-            }
-            if *nodes >= limits.max_objects {
+            if out.len() >= limits.max_embedded_files || *nodes >= limits.max_objects {
                 *truncated = true;
                 break;
             }

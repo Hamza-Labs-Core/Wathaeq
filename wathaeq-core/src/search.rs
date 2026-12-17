@@ -29,8 +29,6 @@ pub fn normalize_for_search(input: &str) -> (String, Vec<(usize, usize)>) {
     let mut normalized = String::with_capacity(input.len());
     let mut map: Vec<(usize, usize)> = Vec::with_capacity(input.len());
 
-    // Group base characters with any following combining marks so decomposed Latin (`e` + `\u{0301}`)
-    // normalizes via NFC identically to precomposed (`é`) while preserving exact original UTF-8 spans.
     let chars: Vec<(usize, char)> = input.char_indices().collect();
     let mut i = 0usize;
     while i < chars.len() {
@@ -122,8 +120,6 @@ pub fn find_matches(page: usize, haystack: &str, query: &str) -> Vec<SearchMatch
         if let (Some(&(orig_start, _)), Some(&(_, orig_end))) =
             (offset_map.get(norm_start), offset_map.get(norm_end - 1))
         {
-            // Enforce non-overlap in original UTF-8 source coordinates so expanding case folds
-            // (`ß` -> `ss`) cannot emit duplicate matches for the same original character.
             if orig_start >= last_orig_end && orig_end > orig_start {
                 matches.push(SearchMatch {
                     page,
@@ -131,9 +127,18 @@ pub fn find_matches(page: usize, haystack: &str, query: &str) -> Vec<SearchMatch
                     end: orig_end,
                 });
                 last_orig_end = orig_end;
+                cursor = norm_end;
+                continue;
             }
         }
-        cursor = norm_end;
+        // On a rejected overlap in original coordinates (e.g., `"sßss"` searched for `"ss"`),
+        // advance by just one normalized character so subsequent non-overlapping matches are not skipped.
+        let step = norm_haystack[norm_start..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        cursor = norm_start.saturating_add(step);
     }
 
     matches

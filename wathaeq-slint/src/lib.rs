@@ -12,6 +12,7 @@
 use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -71,6 +72,7 @@ slint::slint! {
         in property <float> match-y <=> view.match-y;
         in property <bool> partial-notice <=> view.partial-notice;
         in property <bool> security-alert <=> view.security-alert;
+        in property <int> security-state <=> view.security-state;
         in property <string> security-label <=> view.security-label;
         in property <string> security-summary <=> view.security-summary;
         out property <string> partial-text: view.partial-text;
@@ -158,15 +160,16 @@ struct RenderKey {
 }
 
 impl RenderKey {
+    /// Quantize scale *downward* (`floor`) so cache-clamped scales never round above budget.
     fn new(page: usize, scale: f32, thumbnail: bool, options: RenderOptions) -> Self {
         let clamped = if scale.is_finite() {
-            scale.clamp(0.05, 8.0)
+            scale.clamp(0.015625, 8.0)
         } else {
             1.0
         };
         Self {
             page,
-            scale_q: ((clamped * 64.0).round() as u32).max(1),
+            scale_q: ((clamped * 64.0).floor() as u32).max(1),
             thumbnail,
             rotation: options.rotation % 360,
             invert_paper: options.invert_paper,
@@ -211,7 +214,7 @@ impl LruCache {
     }
 
     /// Insert an entry while strictly keeping `used <= budget`. Returns `false` if the single
-    /// entry exceeds `budget` (so existing entries are NOT wiped and `budget` is never exceeded).
+    /// entry exceeds `budget` (existing entries are preserved and `budget` is never exceeded).
     fn insert(&mut self, key: RenderKey, pixels: Pixels, partial: bool, pinned: &[usize]) -> bool {
         let bytes = (pixels.width() as usize)
             .saturating_mul(pixels.height() as usize)
@@ -224,7 +227,7 @@ impl LruCache {
                 self.used = self.used.saturating_sub(old.bytes);
             }
         }
-        // Evict non-visible entries first; fall back to oldest pinned entry only if needed.
+        // Evict non-visible entries first (and stale scales of visible pages before current ones).
         while !self.entries.is_empty() && self.used + bytes > self.budget {
             let victim = self
                 .entries
@@ -261,13 +264,12 @@ impl LruCache {
     }
 }
 
-/// Generation-tagged LIFO coalescing render queue with completion retirement and off-screen pruning.
-///
-/// Unlike a sticky `desired` map, every job retires cleanly on completion or failure so
-/// pages evicted by LRU always re-enqueue and re-render on revisit.
+/// Generation-tagged LIFO coalescing render queue with completion retirement, cancelled-job
+/// replacement, desired-key tracking per slot, and off-screen pruning.
 #[derive(Default)]
 struct Requests {
     generation: u64,
+    last_requested: HashMap<(usize, bool), RenderKey>,
     pending: VecDeque<(u64, RenderKey)>,
     in_flight: Option<(u64, RenderKey, Arc<AtomicBool>)>,
 }
@@ -277,17 +279,24 @@ impl Requests {
         self.generation
     }
 
+    fn is_desired(&self, key: RenderKey) -> bool {
+        self.last_requested.get(&(key.page, key.thumbnail)) == Some(&key)
+    }
+
     fn request(&mut self, key: RenderKey) -> bool {
         let gen = self.generation;
-        if let Some((fg, fk, _)) = &self.in_flight {
-            if *fg == gen && *fk == key {
+        let slot = (key.page, key.thumbnail);
+        self.last_requested.insert(slot, key);
+
+        // Only coalesce against an active, NOT-cancelled in-flight job!
+        if let Some((fg, fk, stop)) = &self.in_flight {
+            if *fg == gen && *fk == key && !stop.load(Ordering::Relaxed) {
                 return false;
             }
         }
         if self.pending.iter().any(|&(g, k)| g == gen && k == key) {
             return false;
         }
-        let slot = (key.page, key.thumbnail);
         self.abandon(slot);
         self.pending.retain(|&(_, j)| (j.page, j.thumbnail) != slot);
         self.pending.push_back((gen, key));
@@ -334,6 +343,7 @@ impl Requests {
 
     fn clear_all(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
+        self.last_requested.clear();
         self.pending.clear();
         if let Some((_, _, stop)) = &self.in_flight {
             stop.store(true, Ordering::Relaxed);
@@ -349,6 +359,10 @@ enum RenderOutcome {
         pixels: Pixels,
         partial: bool,
     },
+    Cancelled {
+        gen: u64,
+        key: RenderKey,
+    },
     Failed {
         gen: u64,
     },
@@ -359,7 +373,6 @@ struct SearchOutcome {
     query: String,
     matches: Vec<SearchMatch>,
     backward: bool,
-    rtl: bool,
 }
 
 /// Interactive state bridging a `Document` with `WathaeqViewer`.
@@ -436,6 +449,11 @@ impl Session {
         self.options
     }
 
+    /// Currently selected page index, if any.
+    pub fn selection_page(&self) -> Option<usize> {
+        self.selection.map(|(p, _, _)| p)
+    }
+
     /// Update view-only rotation (`0`, `90`, `180`, `270`), clearing cached bitmaps and partial flags.
     pub fn set_rotation(&mut self, rotation: u16) {
         let norm = rotation % 360;
@@ -482,7 +500,8 @@ impl Session {
             .fold(1.0f32, f32::max)
     }
 
-    /// Clamp a requested render scale so the resulting RGBA bitmap fits comfortably inside its cache budget.
+    /// Clamp a requested render scale strictly downward so the resulting RGBA bitmap fits
+    /// inside its cache budget with zero risk of round-up eviction loops.
     fn fit_scale_to_cache(&self, page: usize, requested: f32, thumbnail: bool) -> f32 {
         let budget = if thumbnail {
             self.thumb_cache.budget
@@ -498,17 +517,16 @@ impl Session {
         } else {
             (info.width as f64, info.height as f64)
         };
-        // Keep each individual page under half the page cache (or full budget if very small) so
-        // two visible pages can coexist without evicting each other in a loop.
+        // Keep a 5% rounding margin below budget (and half page-cache so two visible pages coexist).
         let entry_cap_bytes = if thumbnail {
-            budget
+            (budget * 19) / 20
         } else {
-            (budget / 2).max(1024 * 1024)
+            ((budget / 2) * 19) / 20
         };
-        let max_px = (entry_cap_bytes / 4) as f64;
+        let max_px = (entry_cap_bytes / 4).max(1) as f64;
         let area = (bw * bh).max(1.0);
         let max_scale = (max_px / area).sqrt() as f32;
-        requested.min(max_scale).max(0.05)
+        requested.min(max_scale).max(0.015625)
     }
 
     /// Synchronous raster adapter for headless tests and custom hosts.
@@ -849,13 +867,30 @@ impl Session {
         out
     }
 
+    /// Security visual state for the toolbar shield:
+    /// - `0`: Clean / no scripts / no unverified signatures (green ✓)
+    /// - `1`: Unverified signatures present (neutral amber ○ — NEVER green ✓)
+    /// - `2`: Alert (neutralized active content, weak cipher, or partial signature range — coral ⚠)
+    pub fn security_state(&self) -> i32 {
+        let r = self.doc.security_report();
+        let any_partial_sig = r.signatures.iter().any(|s| !s.covers_whole_document);
+        let any_unverified_sig = r.signatures.iter().any(|s| !s.verified);
+        if r.has_neutralized_active_content() || r.encryption.weak_cipher || any_partial_sig {
+            2
+        } else if any_unverified_sig {
+            1
+        } else {
+            0
+        }
+    }
+
     /// Build localized security badge label and detailed summary from `Document::security_report`.
     ///
     /// Never displays unverified signatures as verified.
     pub fn security_display(&self, rtl: bool) -> (bool, String, String) {
         let r = self.doc.security_report();
-        let any_partial_sig = r.signatures.iter().any(|s| !s.covers_whole_document);
-        let alert = r.has_neutralized_active_content() || r.encryption.weak_cipher || any_partial_sig;
+        let state = self.security_state();
+        let alert = state == 2;
         let label = if r.has_neutralized_active_content() {
             let count = r.javascript_count.max(r.blocked_actions.len());
             if rtl {
@@ -987,12 +1022,21 @@ pub fn compute_visible_pages(
 }
 
 /// Action returned when clicking an interactive element in the viewer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ActivatedTarget {
     /// Jump to zero-based internal page.
     JumpPage(usize),
     /// Emit classified external URI to the host (`Bareed` or standalone app).
     ExternalUri(String),
+}
+
+impl fmt::Debug for ActivatedTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::JumpPage(p) => f.debug_tuple("JumpPage").field(p).finish(),
+            Self::ExternalUri(u) => f.debug_tuple("ExternalUri").field(&u.len()).finish(),
+        }
+    }
 }
 
 fn rendered_to_pixels(r: &Rendered) -> Pixels {
@@ -1019,14 +1063,19 @@ pub fn window_locked(
     win.set_password_required(true);
 
     let weak = win.as_weak();
-    let bytes = Rc::new(bytes);
+    let bytes = Rc::new(RefCell::new(Some(bytes)));
     win.on_unlock_password(move |pw| {
         let Some(w) = weak.upgrade() else {
             return;
         };
         let rtl_now = w.get_rtl();
-        match Session::open_with_password((*bytes).clone(), pw.as_str(), limits, filename.clone()) {
+        let Some(raw) = bytes.borrow().clone() else {
+            return;
+        };
+        match Session::open_with_password(raw, pw.as_str(), limits, filename.clone()) {
             Ok(session) => {
+                // Drop retained raw buffer once unlocked so memory isn't held twice.
+                *bytes.borrow_mut() = None;
                 w.set_password_error("".into());
                 w.set_password_required(false);
                 if let Err(err) = bind_session(&w, session, rtl_now) {
@@ -1123,6 +1172,7 @@ fn bind_session(
 
     let (sec_alert, sec_label, sec_summary) = session.security_display(rtl);
     win.set_security_alert(sec_alert);
+    win.set_security_state(session.security_state());
     win.set_security_label(sec_label.into());
     win.set_security_summary(sec_summary.into());
     win.set_truncation_notice(session.truncation_notice(rtl).into());
@@ -1166,34 +1216,26 @@ fn bind_session(
                     if let Ok(mut guard) = worker_reqs.lock() {
                         guard.finish(gen, job);
                     }
-                    match res {
-                        Ok(rendered) => {
-                            let pixels = rendered_to_pixels(&rendered);
-                            let _ = done_tx.send(RenderOutcome::Ready {
-                                gen,
-                                key: job,
-                                pixels,
-                                partial: rendered.partial,
-                            });
-                            let weak_clone = weak_for_worker.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = weak_clone.upgrade() {
-                                    w.invoke_drain();
-                                }
-                            });
-                        }
-                        Err(Error::Cancelled) => {}
+                    let outcome = match res {
+                        Ok(rendered) => RenderOutcome::Ready {
+                            gen,
+                            key: job,
+                            pixels: rendered_to_pixels(&rendered),
+                            partial: rendered.partial,
+                        },
+                        Err(Error::Cancelled) => RenderOutcome::Cancelled { gen, key: job },
                         Err(err) => {
                             tracing::warn!(page = job.page, %err, "page render failed");
-                            let _ = done_tx.send(RenderOutcome::Failed { gen });
-                            let weak_clone = weak_for_worker.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = weak_clone.upgrade() {
-                                    w.invoke_drain();
-                                }
-                            });
+                            RenderOutcome::Failed { gen }
                         }
-                    }
+                    };
+                    let _ = done_tx.send(outcome);
+                    let weak_clone = weak_for_worker.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_clone.upgrade() {
+                            w.invoke_drain();
+                        }
+                    });
                 }
             }
         })
@@ -1226,7 +1268,6 @@ fn bind_session(
         let versions = Rc::clone(&versions);
         let weak = win.as_weak();
         win.on_drain(move || {
-            let current_gen = reqs.lock().map(|q| q.generation()).unwrap_or(0);
             let mut updated = false;
             let mut render_failed = false;
             while let Ok(outcome) = done_rx.borrow().try_recv() {
@@ -1237,7 +1278,11 @@ fn bind_session(
                         pixels,
                         partial,
                     } => {
-                        if gen != current_gen {
+                        let valid_slot = reqs
+                            .lock()
+                            .map(|q| q.generation() == gen && q.is_desired(key))
+                            .unwrap_or(false);
+                        if !valid_slot {
                             continue;
                         }
                         let mut s = state.borrow_mut();
@@ -1247,18 +1292,24 @@ fn bind_session(
                             continue;
                         }
                         let pinned = s.visible_pages.clone();
-                        if key.thumbnail {
-                            s.thumb_cache.insert(key, pixels, partial, &pinned);
+                        let inserted = if key.thumbnail {
+                            s.thumb_cache.insert(key, pixels, partial, &pinned)
                         } else {
-                            s.page_cache.insert(key, pixels, partial, &pinned);
-                            s.partial_pages.insert(key.page, partial);
+                            s.page_cache.insert(key, pixels, partial, &pinned)
+                        };
+                        if !inserted {
+                            // Never bump versions if insertion failed; avoids infinite render loops.
+                            tracing::warn!(page = key.page, thumb = key.thumbnail, "rendered bitmap exceeded cache budget");
+                            continue;
+                        }
+                        if !key.thumbnail || partial {
+                            let existing = s.partial_pages.get(&key.page).copied().unwrap_or(false);
+                            s.partial_pages.insert(key.page, if key.thumbnail { existing || partial } else { partial });
                         }
                         let slot = key.page * 2 + usize::from(key.thumbnail);
                         if let Some(v) = versions.row_data(slot) {
                             versions.set_row_data(slot, v.wrapping_add(1));
                         }
-                        // Also bump thumbnail version when main page partial flag changes so
-                        // thumbnail `!` pill stays synchronized with the page banner.
                         if !key.thumbnail {
                             let thumb_slot = key.page * 2 + 1;
                             if let Some(tv) = versions.row_data(thumb_slot) {
@@ -1267,8 +1318,26 @@ fn bind_session(
                         }
                         updated = true;
                     }
+                    RenderOutcome::Cancelled { gen, key } => {
+                        // If a previously cancelled page is currently visible & still desired,
+                        // bump its version so Slint re-queries `raster` cleanly.
+                        let still_desired = reqs
+                            .lock()
+                            .map(|q| q.generation() == gen && q.is_desired(key))
+                            .unwrap_or(false);
+                        if still_desired {
+                            let is_visible = state.borrow().visible_pages.contains(&key.page);
+                            if is_visible && !key.thumbnail {
+                                let slot = key.page * 2;
+                                if let Some(v) = versions.row_data(slot) {
+                                    versions.set_row_data(slot, v.wrapping_add(1));
+                                }
+                            }
+                        }
+                    }
                     RenderOutcome::Failed { gen } => {
-                        if gen == current_gen {
+                        let cur_gen = reqs.lock().map(|q| q.generation()).unwrap_or(0);
+                        if gen == cur_gen {
                             render_failed = true;
                         }
                     }
@@ -1293,7 +1362,7 @@ fn bind_session(
         });
     }
 
-    // Drain completed background searches
+    // Drain completed background searches using current UI language
     {
         let state = Rc::clone(&state);
         let search_gen = Rc::clone(&search_gen);
@@ -1302,6 +1371,7 @@ fn bind_session(
         let weak = win.as_weak();
         win.on_drain_search(move || {
             let cur_gen = *search_gen.borrow();
+            let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
             while let Ok(outcome) = search_done_rx.borrow().try_recv() {
                 if outcome.gen != cur_gen {
                     continue;
@@ -1310,7 +1380,7 @@ fn bind_session(
                     outcome.query,
                     outcome.matches,
                     outcome.backward,
-                    outcome.rtl,
+                    rtl_now,
                 );
                 for i in 0..marks.row_count() {
                     if let Some(v) = marks.row_data(i) {
@@ -1328,7 +1398,7 @@ fn bind_session(
         });
     }
 
-    // Wire `raster` callback (strictly read-only wrt Slint models)
+    // Wire `raster` callback (no Slint model mutations inside pure callback)
     {
         let state = Rc::clone(&state);
         let reqs = Arc::clone(&reqs);
@@ -1343,10 +1413,7 @@ fn bind_session(
             } else {
                 s.page_cache.get(key)
             };
-            if let Some((pixels, partial)) = cached {
-                if !thumb {
-                    s.partial_pages.insert(page, partial);
-                }
+            if let Some((pixels, _partial)) = cached {
                 return Image::from_rgba8(pixels);
             }
             if let Ok(mut q) = reqs.lock() {
@@ -1372,22 +1439,36 @@ fn bind_session(
         });
     }
 
-    // Wire `scrolled` callback (half-open overlap + off-screen queue pruning)
+    // Wire `scrolled` callback (handles BOTH continuous-scroll and single-page mode accurately!)
     {
         let state = Rc::clone(&state);
         let reqs = Arc::clone(&reqs);
         let weak = win.as_weak();
         win.on_scrolled(move |view_top, view_h, scale, gap| {
             let mut s = state.borrow_mut();
-            let metrics = s.page_metrics();
-            let (visible, dominant) = compute_visible_pages(&metrics, view_top, view_h, scale, gap);
-            if let Some(best_page) = dominant {
-                if let Some(w) = weak.upgrade() {
-                    if !w.get_single_page_mode() {
+            let total = s.doc.page_count();
+            if total == 0 {
+                return;
+            }
+            let (single_mode, cur_page_1based) = weak
+                .upgrade()
+                .map(|w| (w.get_single_page_mode(), w.get_current_page()))
+                .unwrap_or((false, 1));
+
+            let visible = if single_mode {
+                let idx = (cur_page_1based.max(1) as usize - 1).min(total - 1);
+                vec![idx]
+            } else {
+                let metrics = s.page_metrics();
+                let (vis, dominant) = compute_visible_pages(&metrics, view_top, view_h, scale, gap);
+                if let Some(best_page) = dominant {
+                    if let Some(w) = weak.upgrade() {
                         w.set_current_page((best_page + 1) as i32);
                     }
                 }
-            }
+                vis
+            };
+
             if !visible.is_empty() {
                 if let Ok(mut q) = reqs.lock() {
                     q.prune_offscreen(&visible);
@@ -1409,13 +1490,21 @@ fn bind_session(
         });
     }
 
-    // Wire `select` and `select-all`
+    // Wire `select` and `select-all` (also invalidates previous page's stale selection highlights)
     {
         let state = Rc::clone(&state);
         let marks = Rc::clone(&marks);
         win.on_select(move |page, x, y, extend| {
             let p = page.max(0) as usize;
+            let prev = state.borrow().selection_page();
             state.borrow_mut().select(p, x, y, extend);
+            if let Some(old_p) = prev {
+                if old_p != p {
+                    if let Some(v) = marks.row_data(old_p) {
+                        marks.set_row_data(old_p, v.wrapping_add(1));
+                    }
+                }
+            }
             if let Some(v) = marks.row_data(p) {
                 marks.set_row_data(p, v.wrapping_add(1));
             }
@@ -1426,7 +1515,15 @@ fn bind_session(
         let marks = Rc::clone(&marks);
         win.on_select_all(move |page| {
             let p = page.max(0) as usize;
+            let prev = state.borrow().selection_page();
             state.borrow_mut().select_all(p);
+            if let Some(old_p) = prev {
+                if old_p != p {
+                    if let Some(v) = marks.row_data(old_p) {
+                        marks.set_row_data(old_p, v.wrapping_add(1));
+                    }
+                }
+            }
             if let Some(v) = marks.row_data(p) {
                 marks.set_row_data(p, v.wrapping_add(1));
             }
@@ -1458,7 +1555,7 @@ fn bind_session(
         });
     }
 
-    // Wire `find`: instant stepping when query unchanged; cancellable background worker for new query
+    // Wire `find`: ALWAYS invalidate outstanding background search before ANY query transition!
     {
         let state = Rc::clone(&state);
         let marks = Rc::clone(&marks);
@@ -1467,6 +1564,16 @@ fn bind_session(
         let search_done_tx = search_done_tx.clone();
         let weak = win.as_weak();
         win.on_find(move |query, back| {
+            // Always cancel in-flight worker and advance generation so stale results can never resurrect.
+            if let Some(prev) = search_cancel.borrow_mut().take() {
+                prev.store(true, Ordering::Relaxed);
+            }
+            let gen = {
+                let mut g = search_gen.borrow_mut();
+                *g = g.wrapping_add(1);
+                *g
+            };
+
             let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
             let q_str = query.to_string();
             let same_query = state.borrow().last_query == q_str;
@@ -1484,29 +1591,22 @@ fn bind_session(
                 return page_idx;
             }
 
-            // Cancel any previous search worker and launch a new visible-pages-first search.
-            if let Some(prev) = search_cancel.borrow_mut().take() {
-                prev.store(true, Ordering::Relaxed);
-            }
             let cancel = Arc::new(AtomicBool::new(false));
             *search_cancel.borrow_mut() = Some(Arc::clone(&cancel));
-            let gen = {
-                let mut g = search_gen.borrow_mut();
-                *g = g.wrapping_add(1);
-                *g
-            };
 
             let (doc, page_order) = {
                 let s = state.borrow();
                 let total = s.doc.page_count();
+                let mut seen = vec![false; total];
                 let mut order = Vec::with_capacity(total);
                 for &vp in &s.visible_pages {
-                    if vp < total && !order.contains(&vp) {
+                    if vp < total && !seen[vp] {
+                        seen[vp] = true;
                         order.push(vp);
                     }
                 }
-                for p in 0..total {
-                    if !order.contains(&p) {
+                for (p, was_seen) in seen.iter().enumerate() {
+                    if !*was_seen {
                         order.push(p);
                     }
                 }
@@ -1528,7 +1628,6 @@ fn bind_session(
                             query: q_str,
                             matches,
                             backward: back,
-                            rtl: rtl_now,
                         });
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = weak_cb.upgrade() {
@@ -1610,11 +1709,13 @@ fn bind_session(
         win.on_rtl_changed(move |rtl_now| {
             let s = state.borrow();
             let (sec_alert, sec_label, sec_summary) = s.security_display(rtl_now);
+            let sec_state = s.security_state();
             let trunc = s.truncation_notice(rtl_now);
             let footer = s.footer_meta(rtl_now);
             let status = s.format_search_status(rtl_now);
             if let Some(w) = weak.upgrade() {
                 w.set_security_alert(sec_alert);
+                w.set_security_state(sec_state);
                 w.set_security_label(sec_label.into());
                 w.set_security_summary(sec_summary.into());
                 w.set_truncation_notice(trunc.into());
@@ -1689,50 +1790,53 @@ mod queue_and_cache_tests {
     use super::*;
 
     #[test]
-    fn evicted_page_re_enqueues_after_completion_and_stale_generation_is_rejected() {
+    fn cancelled_in_flight_job_can_be_re_enqueued_immediately_and_evicted_page_reloads() {
         let mut reqs = Requests::default();
         let k0 = RenderKey::new(0, 1.0, false, RenderOptions::default());
 
-        // First request enqueues; duplicate while pending is coalesced.
         assert!(reqs.request(k0));
         assert!(!reqs.request(k0));
 
-        // Start & finish retires in_flight so revisiting after LRU eviction re-enqueues!
-        let (g0, started, _stop) = reqs.start().expect("job starts");
+        let (g0, started, stop0) = reqs.start().expect("job starts");
         assert_eq!(started, k0);
-        assert!(!reqs.request(k0), "duplicate while in-flight is coalesced");
-        reqs.finish(g0, k0);
+        assert!(!reqs.request(k0), "active non-cancelled in-flight job coalesces");
 
+        // Scroll away cancels in-flight job; returning BEFORE worker retires it MUST re-enqueue!
+        reqs.prune_offscreen(&[10]);
+        assert!(stop0.load(Ordering::Relaxed));
         assert!(
             reqs.request(k0),
-            "after completion + LRU eviction, requesting same page+scale must re-enqueue"
+            "revisiting a page whose in-flight render was cancelled must re-enqueue immediately"
         );
 
-        // Generation bumps on clear_all (rotation / invert) and cancels active job.
-        let (g1, _, stop1) = reqs.start().unwrap();
-        let g2 = reqs.clear_all();
-        assert_ne!(g1, g2);
-        assert!(stop1.load(Ordering::Relaxed));
+        reqs.finish(g0, k0);
+        let (g1, started2, _stop1) = reqs.start().expect("re-enqueued job starts");
+        assert_eq!(started2, k0);
+        reqs.finish(g1, k0);
+
+        // After normal completion + LRU eviction, revisiting re-enqueues cleanly.
+        assert!(reqs.request(k0));
     }
 
     #[test]
-    fn lru_cache_strictly_obeys_budget_and_pins_visible_pages() {
-        let mut cache = LruCache::new(400); // 100 pixels max
+    fn scale_quantizes_downward_and_lru_cache_strictly_obeys_budget() {
+        // 0.1874 * 64 = 11.9936 -> must floor to 11/64 (0.171875), never round up to 12/64!
+        let k = RenderKey::new(0, 0.1874, true, RenderOptions::default());
+        assert!(k.scale() <= 0.1874, "scale must quantize downward: {}", k.scale());
+
+        let mut cache = LruCache::new(400);
         let make_px = |w: u32, h: u32| SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
         let k0 = RenderKey::new(0, 1.0, false, RenderOptions::default());
         let k1 = RenderKey::new(1, 1.0, false, RenderOptions::default());
         let k2 = RenderKey::new(2, 1.0, false, RenderOptions::default());
 
-        // Oversized single entry (20x20 = 1600 bytes > 400) is refused without overflowing budget.
         assert!(!cache.insert(k0, make_px(20, 20), false, &[0]));
         assert_eq!(cache.used_bytes(), 0);
 
-        // Insert page 0 (10x5 = 200B) and page 1 (10x5 = 200B) -> full 400B.
         assert!(cache.insert(k0, make_px(10, 5), false, &[0]));
         assert!(cache.insert(k1, make_px(10, 5), false, &[0]));
         assert_eq!(cache.used_bytes(), 400);
 
-        // Inserting page 2 with page 0 pinned must evict page 1 (not visible page 0)!
         assert!(cache.insert(k2, make_px(10, 5), false, &[0]));
         assert!(cache.used_bytes() <= 400);
         assert!(cache.get(k0).is_some(), "pinned visible page 0 must stay resident");
@@ -1757,9 +1861,9 @@ mod queue_and_cache_tests {
         while let Some((_, k, _)) = reqs.start() {
             popped.push(k);
         }
-        assert!(!popped.contains(&k0), "distant page 0 should be pruned");
+        assert!(!popped.contains(&k0));
         assert!(popped.contains(&k5));
-        assert!(popped.contains(&k6), "neighbor page 6 should stay");
-        assert!(popped.contains(&kt0), "thumbnail should stay");
+        assert!(popped.contains(&k6));
+        assert!(popped.contains(&kt0));
     }
 }

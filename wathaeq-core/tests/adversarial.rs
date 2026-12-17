@@ -304,3 +304,130 @@ fn signatures_deduplicate_by_object_id_and_mark_unverified_and_pdfdoc_encoding_m
         .blocked_actions
         .contains(&BlockedActionKind::ResetForm));
 }
+
+#[test]
+fn hundred_uncompressed_outline_items_with_prev_links_open_cleanly() {
+    let mut pdf = Pdf::new();
+    let catalog = Ref::new(1);
+    let pages = Ref::new(2);
+    let page = Ref::new(3);
+    let content = Ref::new(4);
+    let outlines = Ref::new(5);
+
+    pdf.catalog(catalog).pages(pages).outlines(outlines);
+    pdf.pages(pages).kids([page]).count(1);
+    {
+        let mut p = pdf.page(page);
+        p.media_box(WriterRect::new(0.0, 0.0, 612.0, 792.0));
+        p.parent(pages);
+        p.contents(content);
+    }
+    pdf.stream(content, b"");
+
+    let count = 100i32;
+    let first_id = Ref::new(10);
+    let last_id = Ref::new(10 + count - 1);
+    {
+        let mut o = pdf.indirect(outlines).dict();
+        o.pair(Name(b"First"), first_id);
+        o.pair(Name(b"Last"), last_id);
+    }
+    for i in 0..count {
+        let id = Ref::new(10 + i);
+        let mut item = pdf.indirect(id).dict();
+        item.pair(Name(b"Title"), Str(format!("Heading {i}").as_bytes()));
+        item.pair(Name(b"Parent"), outlines);
+        if i > 0 {
+            item.pair(Name(b"Prev"), Ref::new(10 + i - 1));
+        }
+        if i + 1 < count {
+            item.pair(Name(b"Next"), Ref::new(10 + i + 1));
+        }
+        item.insert(Name(b"Dest")).array().item(page).item(Name(b"Fit"));
+    }
+
+    let doc = Document::open(pdf.finish(), Limits::attachment())
+        .expect("100 uncompressed outline /Prev keys must NOT trigger xref /Prev rejection");
+    assert_eq!(doc.outline().len(), 100);
+}
+
+#[test]
+fn truncated_text_preserves_prefix_rotated_page_extracts_line_and_search_s_eszett_works() {
+    // 1. Search edge case: "sßss" searched for "ss" finds both ß and trailing "ss".
+    let hits = find_matches(0, "sßss", "ss");
+    assert_eq!(hits.len(), 2, "expected ß and trailing ss: {hits:?}");
+    assert_eq!(&"sßss"[hits[0].start..hits[0].end], "ß");
+    assert_eq!(&"sßss"[hits[1].start..hits[1].end], "ss");
+
+    // 2. PDFDocEncoding 0x18 maps to BREVE (\u{02D8}), not ASCII control 0x18.
+    assert_eq!(decode_pdf_string(&[0x18]), "\u{02D8}");
+
+    // 3. Truncated extraction must preserve collected prefix rather than dropping all text.
+    let mut pdf = Pdf::new();
+    pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+    pdf.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    pdf.type1_font(Ref::new(5)).base_font(Name(b"Helvetica"));
+    {
+        let mut p = pdf.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 612.0, 792.0));
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(4));
+        p.resources().fonts().pair(Name(b"F1"), Ref::new(5));
+    }
+    let mut c = Content::new();
+    c.begin_text();
+    c.set_font(Name(b"F1"), 14.0);
+    c.next_line(72.0, 720.0);
+    c.show(Str(b"ABCDEFGHIJKLMNO"));
+    c.end_text();
+    pdf.stream(Ref::new(4), &c.finish());
+
+    let mut tiny_glyphs = Limits::attachment();
+    tiny_glyphs.max_page_glyphs = 5;
+    let doc = Document::open(pdf.finish(), tiny_glyphs).unwrap();
+    let pt = doc.page_text(0).unwrap();
+    assert!(pt.truncated, "should mark truncated");
+    assert_eq!(pt.text, "ABCDE", "must preserve collected prefix on truncation");
+
+    // 4. Built-in /Rotate 90 page must extract horizontal text cleanly on one line.
+    let mut rpdf = Pdf::new();
+    rpdf.catalog(Ref::new(1)).pages(Ref::new(2));
+    rpdf.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    rpdf.type1_font(Ref::new(5)).base_font(Name(b"Helvetica"));
+    {
+        let mut p = rpdf.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 612.0, 792.0));
+        p.rotate(90);
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(4));
+        p.resources().fonts().pair(Name(b"F1"), Ref::new(5));
+    }
+    let mut rc = Content::new();
+    rc.begin_text();
+    rc.set_font(Name(b"F1"), 14.0);
+    rc.next_line(72.0, 720.0);
+    rc.show(Str(b"Rotated Landscape Title"));
+    rc.end_text();
+    rpdf.stream(Ref::new(4), &rc.finish());
+
+    let rdoc = Document::open(rpdf.finish(), Limits::attachment()).unwrap();
+    let rpt = rdoc.page_text(0).unwrap();
+    assert!(
+        rpt.text.contains("Rotated") && rpt.text.contains("Landscape"),
+        "expected intact rotated line, got {:?}",
+        rpt.text
+    );
+    assert!(!rpt.text.contains('\n'), "single rotated line must not split per glyph: {:?}", rpt.text);
+    assert_eq!(rdoc.search("landscape").len(), 1);
+
+    // 5. Oversized page dimensions must be rejected cleanly rather than silently cropped.
+    let mut big = Pdf::new();
+    big.catalog(Ref::new(1)).pages(Ref::new(2));
+    big.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    {
+        let mut p = big.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 20_000.0, 792.0));
+        p.parent(Ref::new(2));
+    }
+    assert!(Document::open(big.finish(), Limits::attachment()).is_err());
+}

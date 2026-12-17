@@ -2,21 +2,26 @@
 //! Pure-Rust, bounded CPU rasterizer for Wathaeq backed by `hayro`.
 //!
 //! Enforces hard pixel-count ceilings (`width * height <= max_render_pixels`),
-//! cooperative cancellation, partial-page reporting (`Rendered::partial`),
-//! view-only rotation (`0/90/180/270`), and warm-charcoal night-reading paper inversion.
+//! pre-flight op/XObject-depth/image-pixel/stream-size budgets, cooperative
+//! cancellation, partial-page reporting (`Rendered::partial`), view-only rotation
+//! (`0/90/180/270`), and warm-charcoal night-reading paper inversion.
 
 #![forbid(unsafe_code)]
 
+use hayro::hayro_interpret::hayro_syntax::object::{Dict, Name, ObjectIdentifier, Stream};
+use hayro::hayro_interpret::hayro_syntax::page::Page;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{render_into, RenderSettings};
-pub use hayro::RenderCache;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use wathaeq_core::{Document, Error, Result};
+use wathaeq_core::{Document, Error, Limits, Result};
+
+pub use hayro::RenderCache;
 
 /// English partial-render banner text (matching `Nosos`).
 pub const PARTIAL_NOTICE: &str = "Part of a page in view couldn't be shown";
@@ -45,11 +50,11 @@ pub enum PartialReason {
     ImageDecodeFailure,
     /// An annotation appearance stream could not be resolved.
     UnresolvedAnnotationAppearance,
-    /// A stream decode budget was hit.
+    /// A stream decode budget (`max_stream_bytes` / `max_stream_expansion_ratio`) was exceeded.
     DecodeBudget,
     /// An embedded image exceeded `Limits::max_image_pixels`.
     ImageTooLarge,
-    /// A page content-stream op budget was hit.
+    /// A page content-stream op budget (`max_ops_per_page`) was exceeded.
     OpBudget,
     /// Form XObject nesting depth exceeded `Limits::max_xobject_depth`.
     XObjectDepth,
@@ -129,16 +134,14 @@ fn compute_bounded_dimensions(
 
     let max_px = (max_pixels.max(1) as u64).min((u16::MAX as u64) * (u16::MAX as u64));
     let mut eff_scale = requested_scale.min(8.0);
-    let mut clamped = false;
+    let mut clamped = requested_scale > 8.0;
 
-    // Respect single-axis u16::MAX ceiling preserving aspect ratio.
     let max_axis_scale = ((u16::MAX as f64) / base_w).min((u16::MAX as f64) / base_h);
     if eff_scale > max_axis_scale {
         eff_scale = max_axis_scale;
         clamped = true;
     }
 
-    // Respect exact total pixel ceiling (`base_w * base_h * eff_scale^2 <= max_px`) with NO 0.1 floor.
     let area = base_w * base_h;
     if area * eff_scale * eff_scale > max_px as f64 {
         eff_scale = ((max_px as f64) / area).sqrt();
@@ -159,7 +162,6 @@ fn compute_bounded_dimensions(
     }
     .clamp(1.0, u16::MAX as f64) as u64;
 
-    // Guarantee exact product invariant even after integer rounding/clamping.
     if width.saturating_mul(height) > max_px {
         clamped = true;
         let shrink = ((max_px as f64) / (width as f64 * height as f64)).sqrt();
@@ -176,9 +178,146 @@ fn compute_bounded_dimensions(
         }
     }
 
-    // Recompute effective scale from final bounded pixels so content fits the exact bitmap.
     let final_scale = (width as f64 / base_w).min(height as f64 / base_h);
     Ok((width as u16, height as u16, final_scale, clamped))
+}
+
+/// Pre-flight page resource budget scan: enforces `max_ops_per_page`, `max_xobject_depth`,
+/// `max_image_pixels`, `max_stream_bytes`, and `max_stream_expansion_ratio` with cooperative
+/// cancellation before handing the page to `hayro::render_into`.
+fn preflight_page_budgets(
+    raw_page: &Page<'_>,
+    limits: Limits,
+    cancel: &AtomicBool,
+    reasons: &mut Vec<PartialReason>,
+) -> Result<()> {
+    // 1. Inspect XObject resources recursively (with visited set) for oversized images,
+    //    excessive Form XObject nesting depth, and oversized streams.
+    if let Some(res) = raw_page.raw().get::<Dict<'_>>(b"Resources") {
+        let mut active_forms = HashSet::new();
+        let mut visited_xobjs = HashSet::new();
+        let mut total_bytes = 0usize;
+        inspect_resources_xobjects(
+            &res,
+            0,
+            limits,
+            cancel,
+            &mut active_forms,
+            &mut visited_xobjs,
+            &mut total_bytes,
+            reasons,
+        )?;
+    }
+
+    // 2. Check page content-stream decoded size & operator count with periodic cancellation checks.
+    if let Some(stream_bytes) = raw_page.page_stream() {
+        if stream_bytes.len() > limits.max_stream_bytes {
+            push_unique(reasons, PartialReason::DecodeBudget);
+            return Ok(());
+        }
+        // Check raw compressed vs decoded expansion ratio when `/Contents` is a single stream.
+        if let Some(raw_stream) = raw_page.raw().get::<Stream<'_>>(b"Contents") {
+            let raw_len = raw_stream.raw_data().len().max(1);
+            if stream_bytes.len() > raw_len.saturating_mul(limits.max_stream_expansion_ratio)
+                && stream_bytes.len() > 64 * 1024
+            {
+                push_unique(reasons, PartialReason::DecodeBudget);
+                return Ok(());
+            }
+        }
+    }
+
+    let mut ops = 0usize;
+    let mut iter = raw_page.operations();
+    while iter.next().is_some() {
+        ops += 1;
+        if ops % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        if ops > limits.max_ops_per_page {
+            push_unique(reasons, PartialReason::OpBudget);
+            return Ok(());
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_resources_xobjects(
+    resources: &Dict<'_>,
+    depth: usize,
+    limits: Limits,
+    cancel: &AtomicBool,
+    active_forms: &mut HashSet<ObjectIdentifier>,
+    visited_xobjs: &mut HashSet<ObjectIdentifier>,
+    total_bytes: &mut usize,
+    reasons: &mut Vec<PartialReason>,
+) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    let Some(xobjects) = resources.get::<Dict<'_>>(b"XObject") else {
+        return Ok(());
+    };
+    for (name, _) in xobjects.entries() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let Some(stream) = xobjects.get::<Stream<'_>>(name.as_ref()) else {
+            continue;
+        };
+        let id = stream.obj_id();
+        let dict = stream.dict();
+        let subtype = dict.get::<Name<'_>>(b"Subtype");
+
+        if let Some(len) = dict.get::<i64>(b"Length").and_then(|n| usize::try_from(n).ok()) {
+            *total_bytes = total_bytes.saturating_add(len);
+            if len > limits.max_stream_bytes || *total_bytes > limits.max_total_decompressed_bytes {
+                push_unique(reasons, PartialReason::DecodeBudget);
+                return Ok(());
+            }
+        }
+
+        match subtype.as_ref().map(|n| n.as_str()) {
+            Some("Image") => {
+                let iw = dict.get::<i64>(b"Width").unwrap_or(0).max(0) as u64;
+                let ih = dict.get::<i64>(b"Height").unwrap_or(0).max(0) as u64;
+                if iw.saturating_mul(ih) > limits.max_image_pixels as u64 {
+                    push_unique(reasons, PartialReason::ImageTooLarge);
+                }
+            }
+            Some("Form") => {
+                if depth >= limits.max_xobject_depth || !active_forms.insert(id) {
+                    push_unique(reasons, PartialReason::XObjectDepth);
+                    return Ok(());
+                }
+                if visited_xobjs.insert(id) {
+                    if let Some(sub_res) = dict.get::<Dict<'_>>(b"Resources") {
+                        inspect_resources_xobjects(
+                            &sub_res,
+                            depth + 1,
+                            limits,
+                            cancel,
+                            active_forms,
+                            visited_xobjs,
+                            total_bytes,
+                            reasons,
+                        )?;
+                    }
+                }
+                active_forms.remove(&id);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn push_unique(vec: &mut Vec<PartialReason>, reason: PartialReason) {
+    if !vec.contains(&reason) {
+        vec.push(reason);
+    }
 }
 
 /// Render `page` of `doc` at `scale` pixels-per-point under `doc.limits()`, checking `cancel`.
@@ -224,7 +363,7 @@ pub fn render_checked_with_cache<'a>(
 
     let mut reasons = Vec::new();
     if resolution_clamped {
-        reasons.push(PartialReason::PixelBudgetClamped);
+        push_unique(&mut reasons, PartialReason::PixelBudgetClamped);
         tracing::warn!(
             page,
             requested_scale = scale,
@@ -235,61 +374,77 @@ pub fn render_checked_with_cache<'a>(
         );
     }
 
+    // Enforce pre-flight op/XObject-depth/image-pixel/stream budgets with cooperative cancellation.
+    preflight_page_budgets(raw_page, doc.limits(), cancel, &mut reasons)?;
+
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
 
-    let warning_reasons: Arc<Mutex<Vec<PartialReason>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink_ref = Arc::clone(&warning_reasons);
-    let interpreter_settings = InterpreterSettings {
-        warning_sink: Arc::new(move |warn| {
-            let reason = match warn {
-                InterpreterWarning::UnsupportedFont => PartialReason::UnsupportedFont,
-                InterpreterWarning::ImageDecodeFailure => PartialReason::ImageDecodeFailure,
-                InterpreterWarning::UnresolvedAnnotationAppearance => {
-                    PartialReason::UnresolvedAnnotationAppearance
-                }
-                _ => PartialReason::UnknownWarning,
-            };
-            if let Ok(mut guard) = sink_ref.lock() {
-                if !guard.contains(&reason) {
-                    guard.push(reason);
-                }
-            }
-        }),
-        ..InterpreterSettings::default()
-    };
+    let skip_interpret = reasons.iter().any(|r| {
+        matches!(
+            r,
+            PartialReason::OpBudget
+                | PartialReason::XObjectDepth
+                | PartialReason::ImageTooLarge
+                | PartialReason::DecodeBudget
+        )
+    });
 
-    let view_rot_transform = match norm_rot {
-        90 => {
-            Affine::translate((width as f64, 0.0))
-                * Affine::rotate(std::f64::consts::FRAC_PI_2)
-        }
-        180 => {
-            Affine::translate((width as f64, height as f64))
-                * Affine::rotate(std::f64::consts::PI)
-        }
-        270 => {
-            Affine::translate((0.0, height as f64))
-                * Affine::rotate(-std::f64::consts::FRAC_PI_2)
-        }
-        _ => Affine::IDENTITY,
-    };
-
-    let transform = view_rot_transform
-        * Affine::scale_non_uniform(eff_scale, eff_scale)
-        * raw_page.initial_transform(true).to_kurbo();
-
-    let render_settings = RenderSettings::default();
     let mut ctx = RenderContext::new(width, height);
-    render_into(
-        raw_page,
-        cache,
-        &interpreter_settings,
-        &render_settings,
-        &mut ctx,
-        transform,
-    );
+    let warning_reasons: Arc<Mutex<Vec<PartialReason>>> = Arc::new(Mutex::new(Vec::new()));
+
+    if !skip_interpret {
+        let sink_ref = Arc::clone(&warning_reasons);
+        let interpreter_settings = InterpreterSettings {
+            warning_sink: Arc::new(move |warn| {
+                let reason = match warn {
+                    InterpreterWarning::UnsupportedFont => PartialReason::UnsupportedFont,
+                    InterpreterWarning::ImageDecodeFailure => PartialReason::ImageDecodeFailure,
+                    InterpreterWarning::UnresolvedAnnotationAppearance => {
+                        PartialReason::UnresolvedAnnotationAppearance
+                    }
+                    _ => PartialReason::UnknownWarning,
+                };
+                if let Ok(mut guard) = sink_ref.lock() {
+                    if !guard.contains(&reason) {
+                        guard.push(reason);
+                    }
+                }
+            }),
+            ..InterpreterSettings::default()
+        };
+
+        let view_rot_transform = match norm_rot {
+            90 => {
+                Affine::translate((width as f64, 0.0))
+                    * Affine::rotate(std::f64::consts::FRAC_PI_2)
+            }
+            180 => {
+                Affine::translate((width as f64, height as f64))
+                    * Affine::rotate(std::f64::consts::PI)
+            }
+            270 => {
+                Affine::translate((0.0, height as f64))
+                    * Affine::rotate(-std::f64::consts::FRAC_PI_2)
+            }
+            _ => Affine::IDENTITY,
+        };
+
+        let transform = view_rot_transform
+            * Affine::scale_non_uniform(eff_scale, eff_scale)
+            * raw_page.initial_transform(true).to_kurbo();
+
+        let render_settings = RenderSettings::default();
+        render_into(
+            raw_page,
+            cache,
+            &interpreter_settings,
+            &render_settings,
+            &mut ctx,
+            transform,
+        );
+    }
 
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
@@ -318,9 +473,7 @@ pub fn render_checked_with_cache<'a>(
 
     if let Ok(guard) = warning_reasons.lock() {
         for &r in guard.iter() {
-            if !reasons.contains(&r) {
-                reasons.push(r);
-            }
+            push_unique(&mut reasons, r);
         }
     }
     let partial = reasons.iter().any(|r| r.omits_content());
@@ -357,12 +510,10 @@ fn apply_smart_invert(rgba: &mut [u8]) {
         let b = px[2] as f32 / 255.0;
         let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
 
-        // Warm neutral ramp between INK (for luma=0) and PAPER (for luma=1).
         let base_r = INK[0] + (PAPER[0] - INK[0]) * luma;
         let base_g = INK[1] + (PAPER[1] - INK[1]) * luma;
         let base_b = INK[2] + (PAPER[2] - INK[2]) * luma;
 
-        // Chroma deviation from neutral gray; scale uniformly if needed to stay in [0, 1] without hue shift.
         let cr = r - luma;
         let cg = g - luma;
         let cb = b - luma;

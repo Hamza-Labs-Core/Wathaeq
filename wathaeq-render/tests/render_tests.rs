@@ -167,3 +167,42 @@ fn render_checked_enforces_exact_pixel_ceiling_cancellation_and_rejects_bad_scal
         tiny_r.height
     );
 }
+
+#[test]
+fn render_checked_enforces_op_budget_and_image_pixel_budget() {
+    let active = AtomicBool::new(false);
+
+    // 1. Page exceeding max_ops_per_page triggers PartialReason::OpBudget cleanly.
+    let mut op_lim = Limits::attachment();
+    op_lim.max_ops_per_page = 3;
+    let doc_ops = Document::open(sample_pdf(), op_lim).unwrap();
+    let r_ops = render_checked(&doc_ops, 0, 1.0, RenderOptions::default(), &active).unwrap();
+    assert!(r_ops.partial);
+    assert!(r_ops.reasons.contains(&PartialReason::OpBudget));
+
+    // 2. Page referencing an Image XObject declaring 10,000x10,000 pixels triggers ImageTooLarge.
+    let mut pdf = Pdf::new();
+    pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+    pdf.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    {
+        let mut p = pdf.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 200.0, 200.0));
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(4));
+        p.resources().x_objects().pair(Name(b"Im1"), Ref::new(5));
+    }
+    pdf.stream(Ref::new(4), b"");
+    {
+        let mut img = pdf.stream(Ref::new(5), &[0u8; 4]);
+        img.pair(Name(b"Type"), Name(b"XObject"));
+        img.pair(Name(b"Subtype"), Name(b"Image"));
+        img.pair(Name(b"Width"), 10_000i32);
+        img.pair(Name(b"Height"), 10_000i32);
+        img.pair(Name(b"ColorSpace"), Name(b"DeviceGray"));
+        img.pair(Name(b"BitsPerComponent"), 8i32);
+    }
+    let doc_img = Document::open(pdf.finish(), Limits::attachment()).unwrap();
+    let r_img = render_checked(&doc_img, 0, 1.0, RenderOptions::default(), &active).unwrap();
+    assert!(r_img.partial);
+    assert!(r_img.reasons.contains(&PartialReason::ImageTooLarge));
+}

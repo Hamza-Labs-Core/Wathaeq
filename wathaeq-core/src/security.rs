@@ -43,9 +43,9 @@ pub enum BlockedActionKind {
 /// Read-only encryption summary.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EncryptionInfo {
-    /// Whether the input file had an `/Encrypt` dictionary.
+    /// Whether the active trailer specifies an `/Encrypt` dictionary.
     pub encrypted: bool,
-    /// Whether a legacy/weak cipher (RC4 / V <= 3) was detected.
+    /// Whether a legacy/weak cipher (RC4, V <= 3, or legacy V5/R5) was detected.
     pub weak_cipher: bool,
     /// PDF encryption algorithm version (`/V`), if present.
     pub version: Option<i32>,
@@ -75,7 +75,7 @@ pub struct SignatureSummary {
     pub sub_filter: Option<String>,
     /// Whether cryptographic verification succeeded (always `false` in Phase 1).
     pub verified: bool,
-    /// Whether `/ByteRange` is structurally valid and covers the entire file with `/Contents` in the gap.
+    /// Whether `/ByteRange` is structurally valid, covers the entire file, and its gap matches `/Contents`.
     pub covers_whole_document: bool,
     /// Byte length of the signature `/Contents` payload.
     pub contents_len: usize,
@@ -86,7 +86,7 @@ impl fmt::Debug for SignatureSummary {
         f.debug_struct("SignatureSummary")
             .field("has_field_name", &!self.field_name.is_empty())
             .field("has_signer_name", &self.signer_name.is_some())
-            .field("sub_filter", &self.sub_filter)
+            .field("has_sub_filter", &self.sub_filter.is_some())
             .field("verified", &self.verified)
             .field("covers_whole_document", &self.covers_whole_document)
             .field("contents_len", &self.contents_len)
@@ -109,7 +109,7 @@ pub struct SecurityReport {
     pub embedded_files: usize,
     /// Count of image streams whose declared dimensions exceed `Limits::max_image_pixels`.
     pub oversized_images: usize,
-    /// Encryption metadata.
+    /// Encryption metadata from the active trailer `/Encrypt` entry.
     pub encryption: EncryptionInfo,
     /// Signature fields discovered during inspection.
     pub signatures: Vec<SignatureSummary>,
@@ -241,11 +241,8 @@ pub fn classify_link(raw: &str) -> LinkClass {
 /// capping the input slice at `max_bytes` so a shared giant indirect string cannot blow up memory.
 pub fn decode_pdf_string_bounded(bytes: &[u8], max_bytes: usize) -> String {
     let cap = max_bytes.max(2);
-    let bounded = if bytes.len() > cap {
-        &bytes[..cap]
-    } else {
-        bytes
-    };
+    let was_truncated = bytes.len() > cap;
+    let bounded = if was_truncated { &bytes[..cap] } else { bytes };
 
     if bounded.starts_with(&[0xFE, 0xFF]) {
         let rest = &bounded[2..];
@@ -258,12 +255,44 @@ pub fn decode_pdf_string_bounded(bytes: &[u8], max_bytes: usize) -> String {
         return String::from_utf16_lossy(&units);
     }
     if bounded.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(&bounded[3..]).into_owned();
+        return decode_utf8_prefix(&bounded[3..]);
     }
-    if let Ok(s) = std::str::from_utf8(bounded) {
-        return s.to_string();
+    // PDFDocEncoding uses 0x18..=0x1F for diacritics (breve, caron, etc.), so only accept
+    // BOM-less UTF-8 when no bytes fall in the PDFDocEncoding 0x18..=0x1F range and there is
+    // at least one non-ASCII valid UTF-8 sequence or pure ASCII.
+    let has_pdfdoc_ctrl = bounded.iter().any(|&b| (0x18..=0x1F).contains(&b));
+    if !has_pdfdoc_ctrl {
+        let prefix = trim_incomplete_utf8_tail(bounded, was_truncated);
+        if let Ok(s) = std::str::from_utf8(prefix) {
+            return s.to_string();
+        }
     }
     bounded.iter().map(|&b| pdf_doc_encoding_char(b)).collect()
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8], was_truncated: bool) -> &[u8] {
+    if !was_truncated || bytes.is_empty() {
+        return bytes;
+    }
+    // Walk back up to 3 trailing continuation bytes if truncation split a multi-byte scalar.
+    let mut end = bytes.len();
+    for back in 1..=3.min(bytes.len()) {
+        if std::str::from_utf8(&bytes[..end]).is_ok() {
+            return &bytes[..end];
+        }
+        end = bytes.len() - back;
+    }
+    bytes
+}
+
+fn decode_utf8_prefix(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(e) => {
+            let valid = &bytes[..e.valid_up_to()];
+            String::from_utf8_lossy(valid).into_owned()
+        }
+    }
 }
 
 /// Decode a PDF text string with a default 16 KiB safety cap.
@@ -327,6 +356,9 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
     let xref = pdf.xref();
     let mut seen_sig_ids: HashSet<ObjectIdentifier> = HashSet::new();
 
+    // Parse encryption metadata strictly from the active trailer's `/Encrypt` entry.
+    report.encryption = inspect_trailer_encryption(xref, raw_bytes);
+
     // Check catalog-level structures: /Names (/JavaScript) and /AcroForm (/XFA, /Fields).
     if let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) {
         if let Some(names) = catalog.get::<Dict<'_>>(b"Names") {
@@ -359,8 +391,9 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
     }
 
     // Bounded scan of indirect objects (and nested inline dicts/arrays) for hidden scripts,
-    // launch/submit actions, external streams, active media, encryption dicts, and signatures.
+    // launch/submit actions, external streams, active media, oversized images, and signatures.
     let mut scanned = 0usize;
+    let mut total_stream_bytes = 0usize;
     for obj in pdf.objects() {
         scanned += 1;
         if scanned > limits.max_objects {
@@ -369,7 +402,6 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
         }
         match obj {
             Object::Dict(dict) => {
-                maybe_record_encryption(&dict, &mut report.encryption);
                 inspect_dict_security(
                     &dict,
                     raw_bytes,
@@ -391,6 +423,14 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
             }
             Object::Stream(stream) => {
                 let dict = stream.dict();
+                if let Some(len) = dict.get::<i64>(b"Length").and_then(|n| usize::try_from(n).ok()) {
+                    total_stream_bytes = total_stream_bytes.saturating_add(len);
+                    if len > limits.max_stream_bytes
+                        || total_stream_bytes > limits.max_total_decompressed_bytes
+                    {
+                        report.truncated = true;
+                    }
+                }
                 if dict.get::<PdfString<'_>>(b"F").is_some() || dict.get::<Dict<'_>>(b"F").is_some()
                 {
                     report.record_blocked(BlockedActionKind::ExternalStream);
@@ -438,36 +478,207 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
     report
 }
 
-fn maybe_record_encryption(dict: &Dict<'_>, enc: &mut EncryptionInfo) {
-    if enc.encrypted {
-        return;
-    }
-    let is_standard = dict
-        .get::<Name<'_>>(b"Filter")
-        .is_some_and(|n| n.as_str() == "Standard");
-    let has_v = dict.get::<i64>(b"V");
-    let has_ou = dict.contains_key(b"O") && dict.contains_key(b"U");
-    if !(is_standard && has_v.is_some()) && !(has_v.is_some() && has_ou) {
-        return;
+/// Locate the active trailer dictionary (from `startxref`) and inspect its `/Encrypt` entry
+/// (either an indirect object reference or an inline dictionary).
+fn inspect_trailer_encryption(xref: &XRef, raw_bytes: &[u8]) -> EncryptionInfo {
+    let Some(trailer_slice) = find_active_trailer_dict_slice(raw_bytes) else {
+        return EncryptionInfo::default();
+    };
+    let Some(enc_pos) = find_token(trailer_slice, b"/Encrypt") else {
+        return EncryptionInfo::default();
+    };
+    let after = skip_pdf_ws(&trailer_slice[enc_pos + b"/Encrypt".len()..]);
+
+    // Case 1: Indirect reference `N G R` -> resolve via `xref`.
+    if let Some((obj_num, gen_num)) = parse_indirect_ref(after) {
+        let id = ObjectIdentifier::new(obj_num, gen_num);
+        if let Some(dict) = xref.get::<Dict<'_>>(id) {
+            return parse_encrypt_dict(&dict);
+        }
+        return EncryptionInfo {
+            encrypted: true,
+            ..Default::default()
+        };
     }
 
-    let version = has_v.and_then(|v| i32::try_from(v).ok());
+    // Case 2: Direct inline dictionary `<< ... >>`.
+    if after.starts_with(b"<<") {
+        let mut r = hayro_syntax::reader::Reader::new(after);
+        let ctx = hayro_syntax::reader::ReaderContext::dummy();
+        if let Some(dict) = r.read_with_context::<Dict<'_>>(&ctx) {
+            return parse_encrypt_dict(&dict);
+        }
+        return EncryptionInfo {
+            encrypted: true,
+            ..Default::default()
+        };
+    }
+
+    EncryptionInfo::default()
+}
+
+/// Find the byte slice of the active trailer dictionary (traditional `trailer <<...>>` or xref stream dict).
+pub(crate) fn find_active_trailer_dict_slice(raw_bytes: &[u8]) -> Option<&[u8]> {
+    let tail_start = raw_bytes.len().saturating_sub(2048);
+    let tail = &raw_bytes[tail_start..];
+    let sx_rel = rfind_token(tail, b"startxref")?;
+    let sx_offset = parse_first_usize(skip_pdf_ws(&tail[sx_rel + b"startxref".len()..]))?;
+    if sx_offset >= raw_bytes.len() {
+        return None;
+    }
+    let at_xref = &raw_bytes[sx_offset..];
+    // Traditional xref table: look for `trailer` after `sx_offset` (within 1 MiB or EOF).
+    let scan_end = at_xref.len().min(1024 * 1024);
+    let window = &at_xref[..scan_end];
+    if let Some(tr_pos) = find_token(window, b"trailer") {
+        let after = skip_pdf_ws(&window[tr_pos + b"trailer".len()..]);
+        if after.starts_with(b"<<") {
+            return extract_balanced_dict(after);
+        }
+    }
+    // Cross-reference stream object (`N G obj << ... >> stream`): find first `<<`.
+    let head = &at_xref[..at_xref.len().min(4096)];
+    if let Some(dict_pos) = find_token(head, b"<<") {
+        return extract_balanced_dict(&head[dict_pos..]);
+    }
+    None
+}
+
+/// Walk the actual xref `/Prev` chain starting from `startxref`, bounded by `max_depth`.
+/// Returns `Ok(depth)` or `Err(depth)` if the chain exceeds `max_depth`.
+pub(crate) fn verify_xref_prev_chain(raw_bytes: &[u8], max_depth: usize) -> std::result::Result<usize, usize> {
+    let tail_start = raw_bytes.len().saturating_sub(2048);
+    let tail = &raw_bytes[tail_start..];
+    let Some(sx_rel) = rfind_token(tail, b"startxref") else {
+        return Ok(0);
+    };
+    let Some(mut offset) = parse_first_usize(skip_pdf_ws(&tail[sx_rel + b"startxref".len()..])) else {
+        return Ok(0);
+    };
+    let mut visited = HashSet::new();
+    let mut depth = 0usize;
+
+    while offset < raw_bytes.len() && visited.insert(offset) {
+        let at = &raw_bytes[offset..];
+        let dict_slice = if let Some(tr_pos) = find_token(&at[..at.len().min(256 * 1024)], b"trailer") {
+            let after = skip_pdf_ws(&at[tr_pos + b"trailer".len()..]);
+            extract_balanced_dict(after)
+        } else if let Some(d_pos) = find_token(&at[..at.len().min(4096)], b"<<") {
+            extract_balanced_dict(&at[d_pos..])
+        } else {
+            None
+        };
+        let Some(dict) = dict_slice else {
+            break;
+        };
+        let Some(prev_pos) = find_token(dict, b"/Prev") else {
+            break;
+        };
+        let Some(next_off) = parse_first_usize(skip_pdf_ws(&dict[prev_pos + b"/Prev".len()..])) else {
+            break;
+        };
+        depth += 1;
+        if depth > max_depth {
+            return Err(depth);
+        }
+        offset = next_off;
+    }
+    Ok(depth)
+}
+
+fn extract_balanced_dict(slice: &[u8]) -> Option<&[u8]> {
+    if !slice.starts_with(b"<<") {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let limit = slice.len().min(64 * 1024);
+    while i + 1 < limit {
+        if slice[i] == b'<' && slice[i + 1] == b'<' {
+            depth += 1;
+            i += 2;
+        } else if slice[i] == b'>' && slice[i + 1] == b'>' {
+            depth = depth.saturating_sub(1);
+            i += 2;
+            if depth == 0 {
+                return Some(&slice[..i]);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn find_token(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn rfind_token(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+fn skip_pdf_ws(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0x00) {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn parse_first_usize(s: &[u8]) -> Option<usize> {
+    let end = s.iter().take_while(|b| b.is_ascii_digit()).count();
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&s[..end]).ok()?.parse::<usize>().ok()
+}
+
+fn parse_indirect_ref(s: &[u8]) -> Option<(u32, i32)> {
+    let n_len = s.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n_len == 0 {
+        return None;
+    }
+    let obj_num = std::str::from_utf8(&s[..n_len]).ok()?.parse::<u32>().ok()?;
+    let rest = skip_pdf_ws(&s[n_len..]);
+    let g_len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if g_len == 0 {
+        return None;
+    }
+    let gen_num = std::str::from_utf8(&rest[..g_len]).ok()?.parse::<i32>().ok()?;
+    let rest2 = skip_pdf_ws(&rest[g_len..]);
+    if rest2.first() == Some(&b'R') {
+        Some((obj_num, gen_num))
+    } else {
+        None
+    }
+}
+
+fn parse_encrypt_dict(dict: &Dict<'_>) -> EncryptionInfo {
+    let version = dict.get::<i64>(b"V").and_then(|v| i32::try_from(v).ok());
     let revision = dict.get::<i64>(b"R").and_then(|r| i32::try_from(r).ok());
     let permissions = dict.get::<i64>(b"P").and_then(|p| i32::try_from(p).ok());
     let key_len = dict.get::<i64>(b"Length").unwrap_or(40);
 
-    let cfm = dict
-        .get::<Dict<'_>>(b"CF")
-        .and_then(|cf| {
-            let filter_name = dict
-                .get::<Name<'_>>(b"StmF")
-                .map(|n| n.as_str().to_string())
-                .unwrap_or_else(|| "StdCF".to_string());
-            cf.get::<Dict<'_>>(filter_name.as_bytes())
-                .or_else(|| cf.get::<Dict<'_>>(b"StdCF"))
-        })
-        .and_then(|entry| entry.get::<Name<'_>>(b"CFM"))
-        .map(|n| n.as_str().to_string());
+    let resolve_cfm = |key: &[u8]| -> Option<String> {
+        let name = dict
+            .get::<Name<'_>>(key)
+            .map(|n| n.as_str().to_string())
+            .unwrap_or_else(|| "Identity".to_string());
+        if name == "Identity" {
+            return Some("Identity".to_string());
+        }
+        dict.get::<Dict<'_>>(b"CF")
+            .and_then(|cf| cf.get::<Dict<'_>>(name.as_bytes()))
+            .and_then(|entry| entry.get::<Name<'_>>(b"CFM"))
+            .map(|n| n.as_str().to_string())
+    };
+
+    let stm_cfm = resolve_cfm(b"StmF");
+    let str_cfm = resolve_cfm(b"StrF");
 
     let (cipher, weak_cipher) = match version {
         Some(1) => ("RC4-40".to_string(), true),
@@ -478,21 +689,34 @@ fn maybe_record_encryption(dict: &Dict<'_>, enc: &mut EncryptionInfo) {
                 ("RC4-128".to_string(), true)
             }
         }
-        Some(4) => match cfm.as_deref() {
-            Some("AESV2") => ("AES-128".to_string(), false),
-            Some("None") => ("None".to_string(), false),
-            _ => ("RC4-128".to_string(), true),
-        },
-        Some(5) => ("AES-256".to_string(), false),
+        Some(4) => {
+            let filters = [stm_cfm.as_deref(), str_cfm.as_deref()];
+            let any_rc4 = filters.iter().any(|f| matches!(f, Some("V2")));
+            let any_aes = filters.iter().any(|f| matches!(f, Some("AESV2")));
+            if any_rc4 {
+                ("RC4-128".to_string(), true)
+            } else if any_aes {
+                ("AES-128".to_string(), false)
+            } else {
+                ("Identity".to_string(), false)
+            }
+        }
+        Some(5) => {
+            // PDF 1.7 ExtensionLevel 3 V5/R5 had a known password-hash flaw fixed in R6 (ISO 32000-2).
+            let legacy_r5 = revision == Some(5);
+            ("AES-256".to_string(), legacy_r5)
+        }
         _ => ("Unknown".to_string(), true),
     };
 
-    enc.encrypted = true;
-    enc.weak_cipher = weak_cipher;
-    enc.version = version;
-    enc.revision = revision;
-    enc.cipher = Some(cipher);
-    enc.permissions = permissions;
+    EncryptionInfo {
+        encrypted: true,
+        weak_cipher,
+        version,
+        revision,
+        cipher: Some(cipher),
+        permissions,
+    }
 }
 
 fn inspect_array_security(
@@ -726,17 +950,19 @@ fn parse_sig_dict(
         .get::<PdfString<'_>>(b"M")
         .map(|s| decode_pdf_string_bounded(s.as_bytes(), max_string_bytes));
     let sub_filter = v.get::<Name<'_>>(b"SubFilter").map(|n| n.as_str().to_string());
-    let contents_len = v
+    let contents_bytes = v
         .get::<PdfString<'_>>(b"Contents")
-        .map(|s| s.as_bytes().len())
-        .unwrap_or(0);
+        .map(|s| s.as_bytes().to_vec());
+    let contents_len = contents_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
 
     let file_len = raw_bytes.len();
     let covers_whole_document = v
         .get::<Array<'_>>(b"ByteRange")
         .map(|arr| {
+            // Require strictly 4 integer items (do not silently skip non-integer entries).
+            let raw_count = arr.raw_iter().count();
             let nums: Vec<i64> = arr.iter::<i64>().collect();
-            if nums.len() != 4 || nums.iter().any(|&n| n < 0) {
+            if raw_count != 4 || nums.len() != 4 || nums.iter().any(|&n| n < 0) {
                 return false;
             }
             let (a0, l0, a1, l1) = (
@@ -755,13 +981,12 @@ fn parse_sig_dict(
                 return false;
             }
             let gap = &raw_bytes[gap_start..a1];
-            // Validate the excluded ByteRange gap is strictly a PDF hex string `<...>`.
-            gap.len() >= 2
-                && gap.first() == Some(&b'<')
-                && gap.last() == Some(&b'>')
-                && gap[1..gap.len() - 1]
-                    .iter()
-                    .all(|&b| b.is_ascii_hexdigit() || b.is_ascii_whitespace())
+            let Some(expected_contents) = contents_bytes.as_deref() else {
+                return false;
+            };
+            // Verify the excluded ByteRange gap is a PDF hex string `<...>` whose decoded bytes
+            // match this signature dictionary's `/Contents` payload.
+            decode_pdf_hex_gap(gap).is_some_and(|decoded| decoded == expected_contents)
         })
         .unwrap_or(false);
 
@@ -775,4 +1000,32 @@ fn parse_sig_dict(
         covers_whole_document,
         contents_len,
     }
+}
+
+fn decode_pdf_hex_gap(gap: &[u8]) -> Option<Vec<u8>> {
+    if gap.len() < 2 || gap.first() != Some(&b'<') || gap.last() != Some(&b'>') {
+        return None;
+    }
+    let mut nibbles = Vec::with_capacity(gap.len());
+    for &b in &gap[1..gap.len() - 1] {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let v = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        nibbles.push(v);
+    }
+    let mut out = Vec::with_capacity(nibbles.len().div_ceil(2));
+    let mut i = 0;
+    while i < nibbles.len() {
+        let hi = nibbles[i];
+        let lo = nibbles.get(i + 1).copied().unwrap_or(0);
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
 }
