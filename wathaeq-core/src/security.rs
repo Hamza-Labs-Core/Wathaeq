@@ -1717,6 +1717,13 @@ fn scan_container_span(
     Ok(None)
 }
 
+struct CachedOpenBlock {
+    block: usize,
+    d_after: [i32; 64],
+    is_close: [bool; 64],
+    min_from_right: [i32; 64],
+}
+
 /// Lazy file-wide 4-ary block min-depth index over `raw_bytes` (`BLOCK = 64` bytes).
 ///
 /// Allocated at most ONCE per file (zero bytes on normal PDFs; `<= 15%` of `raw_bytes.len()` if a
@@ -1730,8 +1737,8 @@ struct ParenMinTree {
     /// 4-ary min-tree over per-block minimum unescaped-`)` balance (`levels[0]` = leaf blocks,
     /// `levels.last()` = 1-element root). Blocks with no unescaped `)` store `i32::MAX`.
     levels: Vec<Vec<i32>>,
-    /// Cached per-byte `(d_after, is_close, min_close_from_right)` for the most-recent open block.
-    cached_open: Option<(usize, [i32; 64], [bool; 64], [i32; 64])>,
+    /// Cached per-byte `(d_after, is_close, min_from_right)` for the most-recent open block.
+    cached_open: Option<CachedOpenBlock>,
     /// Cached `drop -> rel_after_close` (`1..=64`, `0xFF` = absent) for the most-recent hit block,
     /// where `drop = block_start_d[b] - target - 1` is always in `0..64`.
     cached_close: Option<(usize, [u8; 64])>,
@@ -1841,7 +1848,7 @@ impl ParenMinTree {
         block: usize,
         parse_budget: &mut usize,
     ) -> Result<()> {
-        if self.cached_open.as_ref().is_some_and(|&(b, _, _, _)| b == block) {
+        if self.cached_open.as_ref().is_some_and(|c| c.block == block) {
             return Ok(());
         }
         let base = block << 6;
@@ -1892,7 +1899,12 @@ impl ParenMinTree {
             }
             min_close_from_right[j] = running_min;
         }
-        self.cached_open = Some((block, d_after, is_close, min_close_from_right));
+        self.cached_open = Some(CachedOpenBlock {
+            block,
+            d_after,
+            is_close,
+            min_from_right: min_close_from_right,
+        });
         Ok(())
     }
 
@@ -2059,14 +2071,12 @@ impl ParenMinTree {
         let rel = query_pos & 63;
         let base = b0 << 6;
         let blen = raw_bytes.len().saturating_sub(base).min(64);
-        let target = if let Some((_, ref d_after, ref is_close, ref min_from_right)) =
-            self.cached_open
-        {
-            let tgt = d_after[rel] - 1;
-            if rel + 1 < blen && min_from_right[rel + 1] <= tgt {
+        let target = if let Some(ref open) = self.cached_open {
+            let tgt = open.d_after[rel] - 1;
+            if rel + 1 < blen && open.min_from_right[rel + 1] <= tgt {
                 for j in (rel + 1)..blen {
                     charge_preopen_budget(parse_budget, 1)?;
-                    if is_close[j] && d_after[j] == tgt {
+                    if open.is_close[j] && open.d_after[j] == tgt {
                         return Ok(Some(base + j + 1));
                     }
                 }
