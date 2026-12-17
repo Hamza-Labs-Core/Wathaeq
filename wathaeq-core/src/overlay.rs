@@ -3896,7 +3896,9 @@ mod tests {
     #[test]
     fn round3_svg_malformed_utf8_color_returns_error_without_panic() {
         let raw = make_pdf(&["Target"]);
-        let bad_svg = br##"<svg viewBox="0 0 100 100"><rect x="0" y="0" width="50" height="50" fill="#é1"/></svg>"##;
+        let bad_svg =
+            r##"<svg viewBox="0 0 100 100"><rect x="0" y="0" width="50" height="50" fill="#é1"/></svg>"##
+                .as_bytes();
         let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
         session.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
             content: WatermarkContent::Svg {
