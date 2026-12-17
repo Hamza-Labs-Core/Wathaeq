@@ -1111,9 +1111,6 @@ impl ParsedTtf {
         })
     }
 
-    /// Resolve a shaped visual glyph to a nonzero TrueType GID using:
-    /// 1. OpenType GSUB (`isol`/`init`/`medi`/`fina`) applied to the logical base codepoint,
-    /// 2. Direct `cmap` lookup on the shaped character (Presentation Forms-B),
     /// Shape logical `text` through OpenType `GSUB` (`isol`/`init`/`medi`/`fina` single
     /// substitutions and general `rlig`/`liga` multi-glyph ligatures) BEFORE visual BiDi
     /// reordering. Never collapses Lam-Alef unless a matching GSUB ligature or Presentation
@@ -1501,7 +1498,7 @@ fn parse_ttf_gsub(
     }
     // Ensure longest ligature matches are tried first for each starting GID.
     for candidates in lig_out.values_mut() {
-        candidates.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()));
+        candidates.sort_by_key(|(a, _)| std::cmp::Reverse(a.len()));
     }
     (single_out, lig_out)
 }
