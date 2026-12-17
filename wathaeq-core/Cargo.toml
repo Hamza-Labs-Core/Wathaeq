@@ -14,6 +14,7 @@ logging = ["dep:tracing-subscriber", "dep:tracing-appender"]
 [dependencies]
 hayro-interpret.workspace = true
 hayro-syntax.workspace = true
+miniz_oxide.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
 tracing-appender = { workspace = true, optional = true }

@@ -432,3 +432,229 @@ fn truncated_text_preserves_prefix_rotated_page_extracts_line_and_search_s_eszet
     }
     assert!(Document::open(big.finish(), Limits::attachment()).is_err());
 }
+
+#[test]
+fn xref_cycle_and_excessive_prev_chain_are_rejected_while_full_sig_coverage_and_rotated_hit_work() {
+    use std::sync::atomic::AtomicBool;
+    use wathaeq_core::find_matches_bounded;
+
+    // 1. Cyclic xref /Prev chain must be rejected with BudgetExceeded.
+    let mut cyclic = b"%PDF-1.7\n".to_vec();
+    let c_o1 = cyclic.len();
+    cyclic.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let c_o2 = cyclic.len();
+    cyclic.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    let c_o3 = cyclic.len();
+    cyclic.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n");
+    let xref_pos = cyclic.len();
+    cyclic.extend_from_slice(
+        format!(
+            "xref\n0 4\n\
+             0000000000 65535 f \r\n\
+             {c_o1:010} 00000 n \r\n\
+             {c_o2:010} 00000 n \r\n\
+             {c_o3:010} 00000 n \r\n\
+             trailer\n<< /Size 4 /Root 1 0 R /Prev {xref_pos} >>\n\
+             startxref\n{xref_pos}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    let err = Document::open(cyclic, Limits::attachment()).unwrap_err();
+    assert!(
+        matches!(err, Error::BudgetExceeded(_)),
+        "cyclic /Prev chain must be rejected with BudgetExceeded, got {err:?}"
+    );
+
+    // 2. Non-cyclic /Prev chain deeper than `max_xref_prev_depth` must also be rejected.
+    let mut deep = b"%PDF-1.7\n".to_vec();
+    let d_o1 = deep.len();
+    deep.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let d_o2 = deep.len();
+    deep.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    let d_o3 = deep.len();
+    deep.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n");
+    let mut prev_off: Option<usize> = None;
+    for _ in 0..4 {
+        let cur = deep.len();
+        let prev_entry = prev_off
+            .map(|o| format!(" /Prev {o}"))
+            .unwrap_or_default();
+        deep.extend_from_slice(
+            format!(
+                "xref\n0 4\n\
+                 0000000000 65535 f \r\n\
+                 {d_o1:010} 00000 n \r\n\
+                 {d_o2:010} 00000 n \r\n\
+                 {d_o3:010} 00000 n \r\n\
+                 trailer\n<< /Size 4 /Root 1 0 R{prev_entry} >>\n"
+            )
+            .as_bytes(),
+        );
+        prev_off = Some(cur);
+    }
+    let last_off = prev_off.unwrap();
+    deep.extend_from_slice(format!("startxref\n{last_off}\n%%EOF\n").as_bytes());
+    let mut tight_prev = Limits::attachment();
+    tight_prev.max_xref_prev_depth = 2;
+    let err_deep = Document::open(deep, tight_prev).unwrap_err();
+    assert!(matches!(err_deep, Error::BudgetExceeded(_)));
+
+    // 3. Valid full-document /ByteRange whose hex gap matches /Contents -> covers_whole_document == true.
+    let mut sig_pdf = b"%PDF-1.7\n".to_vec();
+    let s_o1 = sig_pdf.len();
+    sig_pdf.extend_from_slice(
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>\nendobj\n",
+    );
+    let s_o2 = sig_pdf.len();
+    sig_pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    let s_o3 = sig_pdf.len();
+    sig_pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n",
+    );
+    let s_o4 = sig_pdf.len();
+    sig_pdf.extend_from_slice(b"4 0 obj\n<< /FT /Sig /T (FullSig) /V 5 0 R >>\nendobj\n");
+    let s_o5 = sig_pdf.len();
+    sig_pdf.extend_from_slice(
+        b"5 0 obj\n<< /Type /Sig /SubFilter /adbe.pkcs7.detached /ByteRange [0 ",
+    );
+    // Placeholder fixed-width numbers for ByteRange: `[0 L000 A111 L111]`
+    let br_placeholder_pos = sig_pdf.len();
+    sig_pdf.extend_from_slice(b"0000 0000 0000] /Contents ");
+    let gap_start = sig_pdf.len();
+    sig_pdf.extend_from_slice(b"<DEADBEEF>");
+    let gap_end = sig_pdf.len();
+    sig_pdf.extend_from_slice(b" >>\nendobj\n");
+    let xref_start = sig_pdf.len();
+    sig_pdf.extend_from_slice(
+        format!(
+            "xref\n0 6\n\
+             0000000000 65535 f \r\n\
+             {s_o1:010} 00000 n \r\n\
+             {s_o2:010} 00000 n \r\n\
+             {s_o3:010} 00000 n \r\n\
+             {s_o4:010} 00000 n \r\n\
+             {s_o5:010} 00000 n \r\n\
+             trailer\n<< /Size 6 /Root 1 0 R >>\n\
+             startxref\n{xref_start}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    let tail_len = sig_pdf.len() - gap_end;
+    let br_patch = format!("{gap_start:04} {gap_end:04} {tail_len:04}");
+    assert_eq!(br_patch.len(), 14);
+    sig_pdf[br_placeholder_pos..br_placeholder_pos + 14].copy_from_slice(br_patch.as_bytes());
+
+    let sig_doc = Document::open(sig_pdf.clone(), Limits::attachment()).expect("signed doc opens");
+    assert_eq!(sig_doc.security_report().signatures.len(), 1);
+    assert!(
+        sig_doc.security_report().signatures[0].covers_whole_document,
+        "valid full-document ByteRange matching /Contents hex gap must report covers_whole_document=true"
+    );
+    assert!(!sig_doc.security_report().signatures[0].verified);
+
+    // Non-integer entry inside /ByteRange must be rejected (covers_whole_document == false).
+    let mut bad_br = Pdf::new();
+    bad_br
+        .catalog(Ref::new(1))
+        .pages(Ref::new(2))
+        .pair(Name(b"AcroForm"), Ref::new(5));
+    bad_br.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    {
+        let mut p = bad_br.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 200.0, 200.0));
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(4));
+    }
+    bad_br.stream(Ref::new(4), b"");
+    {
+        let mut a = bad_br.indirect(Ref::new(5)).dict();
+        a.insert(Name(b"Fields")).array().item(Ref::new(6));
+    }
+    {
+        let mut f = bad_br.indirect(Ref::new(6)).dict();
+        f.pair(Name(b"FT"), Name(b"Sig"));
+        f.pair(Name(b"T"), Str(b"BadBr"));
+        f.pair(Name(b"V"), Ref::new(7));
+    }
+    {
+        let mut s = bad_br.indirect(Ref::new(7)).dict();
+        s.pair(Name(b"Type"), Name(b"Sig"));
+        s.pair(Name(b"Contents"), Str(b"abcd"));
+        s.insert(Name(b"ByteRange"))
+            .array()
+            .item(0i32)
+            .item(Name(b"NotAnInt"))
+            .item(20i32)
+            .item(10i32);
+    }
+    let bad_br_doc = Document::open(bad_br.finish(), Limits::attachment()).unwrap();
+    assert!(!bad_br_doc.security_report().signatures[0].covers_whole_document);
+
+    // 4. Rotated page (/Rotate 90, 180, 270) caret hit testing uses rotated line axis accurately.
+    for rot in [90i32, 180, 270] {
+        let mut rpdf = Pdf::new();
+        rpdf.catalog(Ref::new(1)).pages(Ref::new(2));
+        rpdf.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+        rpdf.type1_font(Ref::new(5)).base_font(Name(b"Helvetica"));
+        {
+            let mut p = rpdf.page(Ref::new(3));
+            p.media_box(WriterRect::new(0.0, 0.0, 400.0, 300.0));
+            p.rotate(rot);
+            p.parent(Ref::new(2));
+            p.contents(Ref::new(4));
+            p.resources().fonts().pair(Name(b"F1"), Ref::new(5));
+        }
+        let mut rc = Content::new();
+        rc.begin_text();
+        rc.set_font(Name(b"F1"), 16.0);
+        rc.next_line(60.0, 200.0);
+        rc.show(Str(b"ABCD"));
+        rc.end_text();
+        rpdf.stream(Ref::new(4), &rc.finish());
+
+        let rdoc = Document::open(rpdf.finish(), Limits::attachment()).unwrap();
+        let pt = rdoc.page_text(0).unwrap();
+        assert_eq!(pt.rotation, rot as u16);
+        assert_eq!(pt.text, "ABCD");
+        let first = &pt.glyphs[0];
+        let last = pt.glyphs.last().unwrap();
+
+        // Hit the leading half of the first glyph and trailing half of the last glyph.
+        let (lead_pt, trail_pt) = match rot {
+            90 => (
+                (first.rect.x + first.rect.w * 0.5, first.rect.y + first.rect.h * 0.2),
+                (last.rect.x + last.rect.w * 0.5, last.rect.y + last.rect.h * 0.8),
+            ),
+            180 => (
+                (first.rect.x + first.rect.w * 0.8, first.rect.y + first.rect.h * 0.5),
+                (last.rect.x + last.rect.w * 0.2, last.rect.y + last.rect.h * 0.5),
+            ),
+            270 => (
+                (first.rect.x + first.rect.w * 0.5, first.rect.y + first.rect.h * 0.8),
+                (last.rect.x + last.rect.w * 0.5, last.rect.y + last.rect.h * 0.2),
+            ),
+            _ => unreachable!(),
+        };
+        let c_start = pt.hit(lead_pt.0, lead_pt.1).expect("leading hit");
+        let c_end = pt.hit(trail_pt.0, trail_pt.1).expect("trailing hit");
+        assert_eq!(c_start.byte, 0, "rot {rot}: expected caret at byte 0");
+        assert_eq!(c_end.byte, pt.text.len(), "rot {rot}: expected caret at end");
+        assert_eq!(
+            pt.selection_rects(0..pt.text.len()).len(),
+            1,
+            "rot {rot}: single line must merge into 1 highlight rect"
+        );
+    }
+
+    // 5. Bounded search enforces per-page budget and respects cancellation.
+    let active = AtomicBool::new(false);
+    let (hits, capped) = find_matches_bounded(0, "a a a a a a a a", "a", 3, Some(&active)).unwrap();
+    assert_eq!(hits.len(), 3);
+    assert!(capped);
+
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(
+        find_matches_bounded(0, "hello world", "hello", 10, Some(&cancelled)).unwrap_err(),
+        Error::Cancelled
+    );
+}

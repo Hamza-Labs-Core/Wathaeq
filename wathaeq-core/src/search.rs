@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Arabic-aware and case-folded search preserving exact UTF-8 byte offsets into original page text.
 
+use crate::error::{Error, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
@@ -26,12 +28,24 @@ pub struct SearchMatch {
 /// - Common alef/hamza/taa-marbuta/alef-maksura variants (`أ إ آ ٱ` -> `ا`, `ى` -> `ي`, `ة` -> `ه`, `ؤ` -> `و`, `ئ` -> `ي`)
 /// - Eastern Arabic-Indic (`٠-٩`) and Persian (`۰-۹`) digits -> ASCII (`0-9`)
 pub fn normalize_for_search(input: &str) -> (String, Vec<(usize, usize)>) {
+    normalize_for_search_cancellable(input, None).unwrap_or_default()
+}
+
+fn normalize_for_search_cancellable(
+    input: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(String, Vec<(usize, usize)>)> {
     let mut normalized = String::with_capacity(input.len());
     let mut map: Vec<(usize, usize)> = Vec::with_capacity(input.len());
 
     let chars: Vec<(usize, char)> = input.char_indices().collect();
     let mut i = 0usize;
+    let mut steps = 0usize;
     while i < chars.len() {
+        steps += 1;
+        if steps.is_multiple_of(1024) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(Error::Cancelled);
+        }
         let (byte_idx, ch) = chars[i];
         let mut group_end = byte_idx + ch.len_utf8();
         let mut next = i + 1;
@@ -58,7 +72,7 @@ pub fn normalize_for_search(input: &str) -> (String, Vec<(usize, usize)>) {
         i = next;
     }
 
-    (normalized, map)
+    Ok((normalized, map))
 }
 
 fn is_combining_mark(ch: char) -> bool {
@@ -97,21 +111,46 @@ fn fold_arabic_char(ch: char) -> char {
 /// in `haystack` (even when Arabic diacritics, tatweel, Eastern digits, or expanding case folds
 /// like `ß` -> `ss` appear inside the match).
 pub fn find_matches(page: usize, haystack: &str, query: &str) -> Vec<SearchMatch> {
-    let (needle, _) = normalize_for_search(query.trim());
+    find_matches_bounded(page, haystack, query, usize::MAX, None)
+        .map(|(m, _)| m)
+        .unwrap_or_default()
+}
+
+/// Bounded, cancellable variant of [`find_matches`].
+///
+/// Allocates at most `max_matches` results (never materializing unbounded per-page match lists),
+/// cooperatively checks `cancel`, and returns `(matches, capped)` where `capped` is `true` if
+/// another valid match existed beyond `max_matches`.
+pub fn find_matches_bounded(
+    page: usize,
+    haystack: &str,
+    query: &str,
+    max_matches: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<SearchMatch>, bool)> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(Error::Cancelled);
+    }
+    let (needle, _) = normalize_for_search_cancellable(query.trim(), cancel)?;
     if needle.is_empty() {
-        return Vec::new();
+        return Ok((Vec::new(), false));
     }
 
-    let (norm_haystack, offset_map) = normalize_for_search(haystack);
+    let (norm_haystack, offset_map) = normalize_for_search_cancellable(haystack, cancel)?;
     if norm_haystack.len() < needle.len() {
-        return Vec::new();
+        return Ok((Vec::new(), false));
     }
 
     let mut matches = Vec::new();
     let mut cursor = 0usize;
     let mut last_orig_end = 0usize;
+    let mut iters = 0usize;
 
     while cursor <= norm_haystack.len().saturating_sub(needle.len()) {
+        iters += 1;
+        if iters.is_multiple_of(256) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(Error::Cancelled);
+        }
         let Some(rel) = norm_haystack[cursor..].find(&needle) else {
             break;
         };
@@ -121,6 +160,9 @@ pub fn find_matches(page: usize, haystack: &str, query: &str) -> Vec<SearchMatch
             (offset_map.get(norm_start), offset_map.get(norm_end - 1))
         {
             if orig_start >= last_orig_end && orig_end > orig_start {
+                if matches.len() >= max_matches {
+                    return Ok((matches, true));
+                }
                 matches.push(SearchMatch {
                     page,
                     start: orig_start,
@@ -141,5 +183,5 @@ pub fn find_matches(page: usize, haystack: &str, query: &str) -> Vec<SearchMatch
         cursor = norm_start.saturating_add(step);
     }
 
-    matches
+    Ok((matches, false))
 }

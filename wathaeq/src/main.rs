@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::AtomicBool;
 use wathaeq_core::logging::{default_log_dir, init_file_logging};
-use wathaeq_core::{classify_link, Document, Error, Limits, LinkClass};
+use wathaeq_core::{classify_link, sanitize_external_url, Document, Error, Limits, LinkClass};
 use wathaeq_render::{render_checked, RenderOptions};
 use wathaeq_slint::{window, window_locked, Session};
 
@@ -266,23 +266,33 @@ fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Launch a user-confirmed, strictly validated `http`/`https`/`mailto` link in the OS default handler
-/// without invoking a shell interpreter.
+/// Launch a user-confirmed, strictly validated and normalized `http`/`https`/`mailto` link
+/// in the OS default handler without invoking a shell interpreter or passing raw unnormalized strings.
 fn open_external_link_safely(raw_url: &str) {
     let LinkClass::Allowed { scheme, host, .. } = classify_link(raw_url) else {
         tracing::warn!("refused unvalidated external link");
         return;
     };
+    let Some(normalized) = sanitize_external_url(raw_url) else {
+        tracing::warn!("refused external link containing unsafe characters");
+        return;
+    };
     tracing::info!(scheme = %scheme, has_host = !host.is_empty(), "opening user-confirmed external link");
 
     #[cfg(windows)]
-    let status = Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", raw_url])
-        .spawn();
+    let status = {
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let rundll = sys_root.join("System32").join("rundll32.exe");
+        Command::new(rundll)
+            .args(["url.dll,FileProtocolHandler", &normalized])
+            .spawn()
+    };
     #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg(raw_url).spawn();
+    let status = Command::new("open").arg(&normalized).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let status = Command::new("xdg-open").arg(raw_url).spawn();
+    let status = Command::new("xdg-open").arg(&normalized).spawn();
 
     if let Err(err) = status {
         tracing::warn!(kind = ?err.kind(), "failed to launch OS URL handler");
@@ -476,5 +486,26 @@ mod cli_tests {
         assert!(same_file_target(p1, p1));
         assert!(same_file_target(p1, p2));
         assert!(!same_file_target(p1, Path::new("sample.png")));
+    }
+
+    #[test]
+    fn write_atomic_writes_and_replaces_cleanly_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!("wathaeq-atomic-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let target = dir.join("out.png");
+
+        write_atomic(&target, b"first-payload").expect("initial atomic write");
+        assert_eq!(std::fs::read(&target).unwrap(), b"first-payload");
+
+        write_atomic(&target, b"second-payload").expect("overwrite atomic write");
+        assert_eq!(std::fs::read(&target).unwrap(), b"second-payload");
+
+        let leftover_tmps = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".wathaeq-tmp-"))
+            .count();
+        assert_eq!(leftover_tmps, 0, "write_atomic must leave zero temp files");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

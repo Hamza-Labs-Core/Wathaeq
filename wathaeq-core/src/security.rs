@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Security inspection, active-content neutralization reporting, and untrusted link classification.
 
+use crate::error::{Error, Result};
 use crate::limits::Limits;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, String as PdfString};
-use hayro_syntax::reader::ReaderExt;
+use hayro_syntax::reader::{Reader, ReaderContext, ReaderExt};
 use hayro_syntax::xref::XRef;
 use hayro_syntax::Pdf;
 use std::collections::HashSet;
@@ -238,6 +239,29 @@ pub fn classify_link(raw: &str) -> LinkClass {
     }
 }
 
+/// Validate and normalize an external URL before handing it to an OS URL launcher.
+///
+/// Returns `Some(normalized_url)` only when `classify_link` allows the URL (`http`, `https`,
+/// or `mailto`) AND the normalized string contains no quotes, whitespace, backslashes, ASCII
+/// control characters, or shell/command-line metacharacters.
+pub fn sanitize_external_url(raw: &str) -> Option<String> {
+    let LinkClass::Allowed { .. } = classify_link(raw) else {
+        return None;
+    };
+    let parsed = Url::parse(raw.trim()).ok()?;
+    let normalized = parsed.as_str();
+    if normalized.is_empty()
+        || normalized.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7F
+                || matches!(b, b'"' | b'\'' | b'\\' | b'`' | b'|' | b';' | b'<' | b'>')
+        })
+    {
+        return None;
+    }
+    Some(normalized.to_string())
+}
+
 /// Decode a PDF text string (UTF-16BE with BOM, UTF-8 with BOM, or ISO 32000 PDFDocEncoding),
 /// capping the input slice at `max_bytes` so a shared giant indirect string cannot blow up memory.
 pub fn decode_pdf_string_bounded(bytes: &[u8], max_bytes: usize) -> String {
@@ -256,7 +280,8 @@ pub fn decode_pdf_string_bounded(bytes: &[u8], max_bytes: usize) -> String {
         return String::from_utf16_lossy(&units);
     }
     if bounded.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return decode_utf8_prefix(&bounded[3..]);
+        let rest = trim_incomplete_utf8_tail(&bounded[3..], was_truncated);
+        return String::from_utf8_lossy(rest).into_owned();
     }
     // PDFDocEncoding uses 0x18..=0x1F for diacritics (breve, caron, etc.), so only accept
     // BOM-less UTF-8 when no bytes fall in the PDFDocEncoding 0x18..=0x1F range and there is
@@ -275,24 +300,13 @@ fn trim_incomplete_utf8_tail(bytes: &[u8], was_truncated: bool) -> &[u8] {
     if !was_truncated || bytes.is_empty() {
         return bytes;
     }
-    // Walk back up to 3 trailing continuation bytes if truncation split a multi-byte scalar.
-    let mut end = bytes.len();
-    for back in 1..=3.min(bytes.len()) {
-        if std::str::from_utf8(&bytes[..end]).is_ok() {
-            return &bytes[..end];
-        }
-        end = bytes.len() - back;
-    }
-    bytes
-}
-
-fn decode_utf8_prefix(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(e) => {
-            let valid = &bytes[..e.valid_up_to()];
-            String::from_utf8_lossy(valid).into_owned()
-        }
+        Ok(_) => bytes,
+        // `error_len().is_none()` distinguishes an incomplete trailing 1..=3 byte multi-byte
+        // UTF-8 scalar (including 4-byte scalars cut after 1, 2, or 3 bytes) from an invalid
+        // byte sequence elsewhere in the slice.
+        Err(err) if err.error_len().is_none() => &bytes[..err.valid_up_to()],
+        Err(_) => bytes,
     }
 }
 
@@ -357,8 +371,14 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
     let xref = pdf.xref();
     let mut seen_sig_ids: HashSet<ObjectIdentifier> = HashSet::new();
 
-    // Parse encryption metadata strictly from the active trailer's `/Encrypt` entry.
-    report.encryption = inspect_trailer_encryption(xref, raw_bytes);
+    // Parse encryption metadata strictly from the active trailer's `/Encrypt` entry (falling
+    // back to repaired-PDF detection and flagging `truncated = true` if the trailer could not
+    // be resolved cleanly so the UI never displays a green "clean" shield on incomplete scans).
+    let (enc_info, enc_complete) = inspect_trailer_encryption(pdf, xref, raw_bytes, limits);
+    report.encryption = enc_info;
+    if !enc_complete {
+        report.truncated = true;
+    }
 
     // Check catalog-level structures: /Names (/JavaScript) and /AcroForm (/XFA, /Fields).
     if let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) {
@@ -394,7 +414,7 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
     // Bounded scan of indirect objects (and nested inline dicts/arrays) for hidden scripts,
     // launch/submit actions, external streams, active media, oversized images, and signatures.
     let mut scanned = 0usize;
-    let mut total_stream_bytes = 0usize;
+    let mut total_raw_stream_bytes = 0usize;
     for obj in pdf.objects() {
         scanned += 1;
         if scanned > limits.max_objects {
@@ -424,10 +444,12 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
             }
             Object::Stream(stream) => {
                 let dict = stream.dict();
+                // Check declared raw stream `/Length` against raw input/stream ceilings
+                // (actual decoded-stream budgets are enforced during streaming preflight).
                 if let Some(len) = dict.get::<i64>(b"Length").and_then(|n| usize::try_from(n).ok()) {
-                    total_stream_bytes = total_stream_bytes.saturating_add(len);
+                    total_raw_stream_bytes = total_raw_stream_bytes.saturating_add(len);
                     if len > limits.max_stream_bytes
-                        || total_stream_bytes > limits.max_total_decompressed_bytes
+                        || total_raw_stream_bytes > limits.max_total_decompressed_bytes
                     {
                         report.truncated = true;
                     }
@@ -479,183 +501,281 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
     report
 }
 
-/// Locate the active trailer dictionary (from `startxref`) and inspect its `/Encrypt` entry
-/// (either an indirect object reference or an inline dictionary).
-fn inspect_trailer_encryption(xref: &XRef, raw_bytes: &[u8]) -> EncryptionInfo {
-    let Some(trailer_slice) = find_active_trailer_dict_slice(raw_bytes) else {
-        return EncryptionInfo::default();
-    };
-    let Some(enc_pos) = find_token(trailer_slice, b"/Encrypt") else {
-        return EncryptionInfo::default();
-    };
-    let after = skip_pdf_ws(&trailer_slice[enc_pos + b"/Encrypt".len()..]);
-
-    // Case 1: Indirect reference `N G R` -> resolve via `xref`.
-    if let Some((obj_num, gen_num)) = parse_indirect_ref(after) {
-        let id = ObjectIdentifier::new(obj_num, gen_num);
-        if let Some(dict) = xref.get::<Dict<'_>>(id) {
-            return parse_encrypt_dict(&dict);
-        }
-        return EncryptionInfo {
-            encrypted: true,
-            ..Default::default()
-        };
-    }
-
-    // Case 2: Direct inline dictionary `<< ... >>`.
-    if after.starts_with(b"<<") {
-        let mut r = hayro_syntax::reader::Reader::new(after);
-        let ctx = hayro_syntax::reader::ReaderContext::dummy();
-        if let Some(dict) = r.read_with_context::<Dict<'_>>(&ctx) {
-            return parse_encrypt_dict(&dict);
-        }
-        return EncryptionInfo {
-            encrypted: true,
-            ..Default::default()
-        };
-    }
-
-    EncryptionInfo::default()
+/// Outcome of walking the PDF xref `/Prev` (and `/XRefStm`) chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum XrefChainOutcome {
+    /// Full xref chain walked cleanly with `depth` `/Prev` hops (no cycles, within budget).
+    Complete(usize),
+    /// Xref tail or a trailer section could not be resolved structurally (repaired/malformed PDF);
+    /// callers should mark `SecurityReport::truncated = true` so inspection never claims clean.
+    Incomplete,
 }
 
-/// Find the byte slice of the active trailer dictionary (traditional `trailer <<...>>` or xref stream dict).
-pub(crate) fn find_active_trailer_dict_slice(raw_bytes: &[u8]) -> Option<&[u8]> {
-    let tail_start = raw_bytes.len().saturating_sub(2048);
-    let tail = &raw_bytes[tail_start..];
-    let sx_rel = rfind_token(tail, b"startxref")?;
-    let sx_offset = parse_first_usize(skip_pdf_ws(&tail[sx_rel + b"startxref".len()..]))?;
-    if sx_offset >= raw_bytes.len() {
-        return None;
-    }
-    let at_xref = &raw_bytes[sx_offset..];
-    // Traditional xref table: look for `trailer` after `sx_offset` (within 1 MiB or EOF).
-    let scan_end = at_xref.len().min(1024 * 1024);
-    let window = &at_xref[..scan_end];
-    if let Some(tr_pos) = find_token(window, b"trailer") {
-        let after = skip_pdf_ws(&window[tr_pos + b"trailer".len()..]);
-        if after.starts_with(b"<<") {
-            return extract_balanced_dict(after);
-        }
-    }
-    // Cross-reference stream object (`N G obj << ... >> stream`): find first `<<`.
-    let head = &at_xref[..at_xref.len().min(4096)];
-    if let Some(dict_pos) = find_token(head, b"<<") {
-        return extract_balanced_dict(&head[dict_pos..]);
-    }
-    None
-}
-
-/// Walk the actual xref `/Prev` chain starting from `startxref`, bounded by `max_depth`.
-/// Returns `Ok(depth)` or `Err(depth)` if the chain exceeds `max_depth`.
-pub(crate) fn verify_xref_prev_chain(raw_bytes: &[u8], max_depth: usize) -> std::result::Result<usize, usize> {
-    let tail_start = raw_bytes.len().saturating_sub(2048);
-    let tail = &raw_bytes[tail_start..];
-    let Some(sx_rel) = rfind_token(tail, b"startxref") else {
-        return Ok(0);
-    };
-    let Some(mut offset) = parse_first_usize(skip_pdf_ws(&tail[sx_rel + b"startxref".len()..])) else {
-        return Ok(0);
-    };
-    let mut visited = HashSet::new();
-    let mut depth = 0usize;
-
-    while offset < raw_bytes.len() && visited.insert(offset) {
-        let at = &raw_bytes[offset..];
-        let dict_slice = if let Some(tr_pos) = find_token(&at[..at.len().min(256 * 1024)], b"trailer") {
-            let after = skip_pdf_ws(&at[tr_pos + b"trailer".len()..]);
-            extract_balanced_dict(after)
-        } else if let Some(d_pos) = find_token(&at[..at.len().min(4096)], b"<<") {
-            extract_balanced_dict(&at[d_pos..])
-        } else {
-            None
-        };
-        let Some(dict) = dict_slice else {
-            break;
-        };
-        let Some(prev_pos) = find_token(dict, b"/Prev") else {
-            break;
-        };
-        let Some(next_off) = parse_first_usize(skip_pdf_ws(&dict[prev_pos + b"/Prev".len()..])) else {
-            break;
-        };
-        depth += 1;
-        if depth > max_depth {
-            return Err(depth);
-        }
-        offset = next_off;
-    }
-    Ok(depth)
-}
-
-fn extract_balanced_dict(slice: &[u8]) -> Option<&[u8]> {
-    if !slice.starts_with(b"<<") {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    let limit = slice.len().min(64 * 1024);
-    while i + 1 < limit {
-        if slice[i] == b'<' && slice[i + 1] == b'<' {
-            depth += 1;
-            i += 2;
-        } else if slice[i] == b'>' && slice[i + 1] == b'>' {
-            depth = depth.saturating_sub(1);
-            i += 2;
-            if depth == 0 {
-                return Some(&slice[..i]);
+/// Locate the active trailer dictionary using structured PDF parsing (no arbitrary tail/window
+/// caps or raw substring hacks) and inspect its `/Encrypt` entry. Returns `(info, complete)`.
+fn inspect_trailer_encryption(
+    pdf: &Pdf,
+    xref: &XRef,
+    raw_bytes: &[u8],
+    limits: Limits,
+) -> (EncryptionInfo, bool) {
+    let ctx = ReaderContext::dummy();
+    if let Some(sx_offset) = find_last_startxref_offset(raw_bytes) {
+        if let Some(trailer) = read_trailer_dict_at(raw_bytes, sx_offset, &ctx) {
+            if !trailer.contains_key(b"Encrypt") {
+                return (EncryptionInfo::default(), true);
             }
-        } else {
-            i += 1;
+            if let Some(enc_ref) = trailer.get_ref(b"Encrypt") {
+                let id: ObjectIdentifier = enc_ref.into();
+                if let Some(dict) = xref.get::<Dict<'_>>(id) {
+                    return (parse_encrypt_dict(&dict), true);
+                }
+                return (
+                    EncryptionInfo {
+                        encrypted: true,
+                        weak_cipher: true,
+                        cipher: Some("Unknown".to_string()),
+                        ..Default::default()
+                    },
+                    false,
+                );
+            }
+            if let Some(dict) = trailer.get::<Dict<'_>>(b"Encrypt") {
+                return (parse_encrypt_dict(&dict), true);
+            }
+            return (
+                EncryptionInfo {
+                    encrypted: true,
+                    weak_cipher: true,
+                    cipher: Some("Unknown".to_string()),
+                    ..Default::default()
+                },
+                false,
+            );
         }
     }
-    None
-}
 
-fn find_token(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn rfind_token(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).rposition(|w| w == needle)
-}
-
-fn skip_pdf_ws(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.first() {
-        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0x00) {
-            s = &s[1..];
-        } else {
+    // Active trailer could not be resolved structurally (e.g. hayro opened a repaired PDF via
+    // fallback scan). Scan indirect objects bounded by `max_objects` for a Standard `/Encrypt`
+    // dictionary so a repaired weak-cipher PDF is never reported as unencrypted, and always mark
+    // inspection incomplete (`false`).
+    let mut scanned = 0usize;
+    for obj in pdf.objects() {
+        scanned += 1;
+        if scanned > limits.max_objects {
             break;
         }
+        if let Object::Dict(dict) = obj {
+            let is_std_encrypt = dict
+                .get::<Name<'_>>(b"Filter")
+                .is_some_and(|n| n.as_str() == "Standard")
+                && dict.contains_key(b"V")
+                && dict.contains_key(b"R")
+                && dict.contains_key(b"O")
+                && dict.contains_key(b"U");
+            if is_std_encrypt {
+                return (parse_encrypt_dict(&dict), false);
+            }
+        }
     }
-    s
+    (EncryptionInfo::default(), false)
 }
 
-fn parse_first_usize(s: &[u8]) -> Option<usize> {
-    let end = s.iter().take_while(|b| b.is_ascii_digit()).count();
-    if end == 0 {
-        return None;
-    }
-    std::str::from_utf8(&s[..end]).ok()?.parse::<usize>().ok()
+/// Find the byte offset declared by the last `startxref` marker in `raw_bytes` (scanning backwards
+/// from EOF without an arbitrary 2048-byte tail cutoff).
+pub(crate) fn find_last_startxref_offset(raw_bytes: &[u8]) -> Option<usize> {
+    let needle = b"startxref";
+    let pos = raw_bytes.windows(needle.len()).rposition(|w| w == needle)?;
+    let mut r = Reader::new(raw_bytes);
+    r.jump(pos + needle.len());
+    r.skip_white_spaces_and_comments();
+    let off = r.read_without_context::<i64>()?;
+    usize::try_from(off).ok()
 }
 
-fn parse_indirect_ref(s: &[u8]) -> Option<(u32, i32)> {
-    let n_len = s.iter().take_while(|b| b.is_ascii_digit()).count();
-    if n_len == 0 {
+/// Parse the trailer dictionary at xref section `offset` using `hayro-syntax`'s structured `Reader`
+/// (supports both traditional `xref ... trailer <<...>>` tables of arbitrary size AND xref
+/// streams `N G obj <<...>>`, properly handling literal strings containing `>>` and comments).
+pub(crate) fn read_trailer_dict_at<'a>(
+    raw_bytes: &'a [u8],
+    offset: usize,
+    ctx: &ReaderContext<'a>,
+) -> Option<Dict<'a>> {
+    if offset >= raw_bytes.len() {
         return None;
     }
-    let obj_num = std::str::from_utf8(&s[..n_len]).ok()?.parse::<u32>().ok()?;
-    let rest = skip_pdf_ws(&s[n_len..]);
-    let g_len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-    if g_len == 0 {
-        return None;
+    let mut r = Reader::new(raw_bytes);
+    r.jump(offset);
+    r.skip_white_spaces_and_comments();
+
+    // Case 1: Cross-reference stream object (`N G obj << ... >>`).
+    let mut probe = r.clone();
+    if probe.read_without_context::<u32>().is_some() {
+        probe.skip_white_spaces_and_comments();
+        if probe.read_without_context::<i32>().is_some() {
+            probe.skip_white_spaces_and_comments();
+            if probe.forward_tag(b"obj").is_some() {
+                probe.skip_white_spaces_and_comments();
+                return probe.read_with_context::<Dict<'a>>(ctx);
+            }
+        }
     }
-    let gen_num = std::str::from_utf8(&rest[..g_len]).ok()?.parse::<i32>().ok()?;
-    let rest2 = skip_pdf_ws(&rest[g_len..]);
-    if rest2.first() == Some(&b'R') {
-        Some((obj_num, gen_num))
+
+    // Case 2: Traditional cross-reference table (`xref` subsections followed by `trailer <<...>>`).
+    r.forward_tag(b"xref")?;
+    r.skip_white_spaces_and_comments();
+
+    loop {
+        r.skip_white_spaces_and_comments();
+        if r.forward_tag(b"trailer").is_some() {
+            r.skip_white_spaces_and_comments();
+            return r.read_with_context::<Dict<'a>>(ctx);
+        }
+        // Parse subsection header: `<first_obj_num> <entry_count>`.
+        let _start_obj = r.read_without_context::<u32>()?;
+        r.skip_white_spaces();
+        let num_entries = r.read_without_context::<u32>()? as usize;
+        r.skip_white_spaces();
+
+        // Advance past `num_entries` xref rows (standard 20-byte rows, or line-delimited rows
+        // when writers emit 19-byte LF-terminated entries).
+        for _ in 0..num_entries {
+            if r.at_end() {
+                return None;
+            }
+            // Fast path: 20-byte standard xref entry (`nnnnnnnnnn ggggg n/f \r\n`).
+            if let Some(row) = r.peek_bytes(20) {
+                if matches!(row[17], b'n' | b'f')
+                    && matches!(row[18], b' ' | b'\r' | b'\n')
+                    && matches!(row[19], b'\r' | b'\n')
+                {
+                    r.skip_bytes(20)?;
+                    continue;
+                }
+            }
+            // Fallback: advance one text line (handles 19-byte `\n` entries).
+            r.forward_while(|b| b != b'\n' && b != b'\r');
+            if r.peek_byte() == Some(b'\r') {
+                r.forward();
+                if r.peek_byte() == Some(b'\n') {
+                    r.forward();
+                }
+            } else if r.peek_byte() == Some(b'\n') {
+                r.forward();
+            } else {
+                return None;
+            }
+        }
+    }
+}
+
+/// Walk the actual xref `/Prev` (and hybrid `/XRefStm`) trailer chain starting from `startxref`,
+/// strictly rejecting cycles and chains exceeding `max_depth`, and flagging incomplete tails.
+pub(crate) fn verify_xref_prev_chain(raw_bytes: &[u8], max_depth: usize) -> Result<XrefChainOutcome> {
+    let Some(start_offset) = find_last_startxref_offset(raw_bytes) else {
+        return Ok(XrefChainOutcome::Incomplete);
+    };
+    if start_offset >= raw_bytes.len() {
+        return Ok(XrefChainOutcome::Incomplete);
+    }
+
+    let ctx = ReaderContext::dummy();
+    let mut active = HashSet::new();
+    let mut visited_complete = HashSet::new();
+    let mut max_seen_depth = 0usize;
+    let mut incomplete = false;
+
+    walk_xref_chain(
+        raw_bytes,
+        start_offset,
+        0,
+        max_depth,
+        &ctx,
+        &mut active,
+        &mut visited_complete,
+        &mut max_seen_depth,
+        &mut incomplete,
+    )?;
+
+    if incomplete {
+        Ok(XrefChainOutcome::Incomplete)
     } else {
-        None
+        Ok(XrefChainOutcome::Complete(max_seen_depth))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_xref_chain(
+    raw_bytes: &[u8],
+    offset: usize,
+    depth: usize,
+    max_depth: usize,
+    ctx: &ReaderContext<'_>,
+    active: &mut HashSet<usize>,
+    visited_complete: &mut HashSet<usize>,
+    max_seen_depth: &mut usize,
+    incomplete: &mut bool,
+) -> Result<()> {
+    if !active.insert(offset) {
+        return Err(Error::BudgetExceeded(
+            "PDF xref /Prev chain contains a cycle".to_string(),
+        ));
+    }
+    if depth > max_depth {
+        active.remove(&offset);
+        return Err(Error::BudgetExceeded(format!(
+            "PDF xref /Prev chain depth ({depth}) exceeds limit ({max_depth})"
+        )));
+    }
+    *max_seen_depth = (*max_seen_depth).max(depth);
+
+    if visited_complete.contains(&offset) {
+        active.remove(&offset);
+        return Ok(());
+    }
+
+    let Some(trailer) = read_trailer_dict_at(raw_bytes, offset, ctx) else {
+        *incomplete = true;
+        active.remove(&offset);
+        return Ok(());
+    };
+
+    for key in [b"Prev".as_slice(), b"XRefStm".as_slice()] {
+        if let Some(val) = trailer.get::<i64>(key) {
+            let Ok(next_off) = usize::try_from(val) else {
+                *incomplete = true;
+                continue;
+            };
+            if next_off >= raw_bytes.len() {
+                *incomplete = true;
+            } else {
+                walk_xref_chain(
+                    raw_bytes,
+                    next_off,
+                    depth + 1,
+                    max_depth,
+                    ctx,
+                    active,
+                    visited_complete,
+                    max_seen_depth,
+                    incomplete,
+                )?;
+            }
+        }
+    }
+
+    active.remove(&offset);
+    visited_complete.insert(offset);
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfmKind {
+    Identity,
+    Rc4,
+    Aes128,
+    Aes256,
+    Unknown,
 }
 
 fn parse_encrypt_dict(dict: &Dict<'_>) -> EncryptionInfo {
@@ -664,22 +784,39 @@ fn parse_encrypt_dict(dict: &Dict<'_>) -> EncryptionInfo {
     let permissions = dict.get::<i64>(b"P").and_then(|p| i32::try_from(p).ok());
     let key_len = dict.get::<i64>(b"Length").unwrap_or(40);
 
-    let resolve_cfm = |key: &[u8]| -> Option<String> {
-        let name = dict
-            .get::<Name<'_>>(key)
-            .map(|n| n.as_str().to_string())
-            .unwrap_or_else(|| "Identity".to_string());
+    let resolve_cfm = |key: &[u8], optional: bool| -> Option<CfmKind> {
+        let name = match dict.get::<Name<'_>>(key) {
+            Some(n) => n.as_str().to_string(),
+            None if optional => return None,
+            // Per ISO 32000-1 Table 20, omitted /StmF or /StrF defaults to /Identity.
+            None => return Some(CfmKind::Identity),
+        };
         if name == "Identity" {
-            return Some("Identity".to_string());
+            return Some(CfmKind::Identity);
         }
-        dict.get::<Dict<'_>>(b"CF")
+        let cfm = dict
+            .get::<Dict<'_>>(b"CF")
             .and_then(|cf| cf.get::<Dict<'_>>(name.as_bytes()))
-            .and_then(|entry| entry.get::<Name<'_>>(b"CFM"))
-            .map(|n| n.as_str().to_string())
+            .and_then(|entry| entry.get::<Name<'_>>(b"CFM"));
+        Some(match cfm.as_ref().map(|n| n.as_str()) {
+            Some("None") => CfmKind::Identity,
+            Some("V2") => CfmKind::Rc4,
+            Some("AESV2") => CfmKind::Aes128,
+            Some("AESV3") => CfmKind::Aes256,
+            _ => CfmKind::Unknown,
+        })
     };
 
-    let stm_cfm = resolve_cfm(b"StmF");
-    let str_cfm = resolve_cfm(b"StrF");
+    let mut filters = Vec::with_capacity(3);
+    if let Some(f) = resolve_cfm(b"StmF", false) {
+        filters.push(f);
+    }
+    if let Some(f) = resolve_cfm(b"StrF", false) {
+        filters.push(f);
+    }
+    if let Some(f) = resolve_cfm(b"EFF", true) {
+        filters.push(f);
+    }
 
     let (cipher, weak_cipher) = match version {
         Some(1) => ("RC4-40".to_string(), true),
@@ -691,12 +828,13 @@ fn parse_encrypt_dict(dict: &Dict<'_>) -> EncryptionInfo {
             }
         }
         Some(4) => {
-            let filters = [stm_cfm.as_deref(), str_cfm.as_deref()];
-            let any_rc4 = filters.iter().any(|f| matches!(f, Some("V2")));
-            let any_aes = filters.iter().any(|f| matches!(f, Some("AESV2")));
-            if any_rc4 {
+            if filters.contains(&CfmKind::Unknown) {
+                ("Unknown".to_string(), true)
+            } else if filters.contains(&CfmKind::Rc4) {
                 ("RC4-128".to_string(), true)
-            } else if any_aes {
+            } else if filters.contains(&CfmKind::Aes256) {
+                ("AES-256".to_string(), false)
+            } else if filters.contains(&CfmKind::Aes128) {
                 ("AES-128".to_string(), false)
             } else {
                 ("Identity".to_string(), false)
@@ -705,7 +843,19 @@ fn parse_encrypt_dict(dict: &Dict<'_>) -> EncryptionInfo {
         Some(5) => {
             // PDF 1.7 ExtensionLevel 3 V5/R5 had a known password-hash flaw fixed in R6 (ISO 32000-2).
             let legacy_r5 = revision == Some(5);
-            ("AES-256".to_string(), legacy_r5)
+            if filters.contains(&CfmKind::Unknown) {
+                ("Unknown".to_string(), true)
+            } else if filters.contains(&CfmKind::Rc4) {
+                ("RC4-128".to_string(), true)
+            } else if filters.contains(&CfmKind::Aes256) {
+                ("AES-256".to_string(), legacy_r5)
+            } else if filters.contains(&CfmKind::Aes128) {
+                ("AES-128".to_string(), legacy_r5)
+            } else if filters.iter().all(|&f| f == CfmKind::Identity) {
+                ("Identity".to_string(), legacy_r5)
+            } else {
+                ("Unknown".to_string(), true)
+            }
         }
         _ => ("Unknown".to_string(), true),
     };
@@ -1029,4 +1179,135 @@ fn decode_pdf_hex_gap(gap: &[u8]) -> Option<Vec<u8>> {
         i += 2;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod security_unit_tests {
+    use super::*;
+
+    fn parse_dict_bytes(bytes: &[u8]) -> Dict<'_> {
+        let mut r = Reader::new(bytes);
+        let ctx = ReaderContext::dummy();
+        r.read_with_context::<Dict<'_>>(&ctx).expect("valid dict")
+    }
+
+    #[test]
+    fn parse_encrypt_dict_handles_v4_v5_unknown_and_eff_filters() {
+        // V4 with unknown CF filter must report Unknown + weak_cipher=true (never collapse to Identity).
+        let v4_unknown = parse_dict_bytes(
+            b"<< /Filter /Standard /V 4 /R 4 /StmF /MissingCF /StrF /MissingCF >>",
+        );
+        let info = parse_encrypt_dict(&v4_unknown);
+        assert!(info.encrypted);
+        assert!(info.weak_cipher);
+        assert_eq!(info.cipher.as_deref(), Some("Unknown"));
+
+        // V4 with AESV2 stream filter but V2 (RC4) string filter -> weak RC4-128.
+        let v4_mixed = parse_dict_bytes(
+            b"<< /Filter /Standard /V 4 /R 4 /StmF /AesCF /StrF /Rc4CF /CF << /AesCF << /CFM /AESV2 >> /Rc4CF << /CFM /V2 >> >> >>",
+        );
+        let info_mixed = parse_encrypt_dict(&v4_mixed);
+        assert!(info_mixed.weak_cipher);
+        assert_eq!(info_mixed.cipher.as_deref(), Some("RC4-128"));
+
+        // V4 with weak /EFF embedded file filter -> weak RC4-128.
+        let v4_eff = parse_dict_bytes(
+            b"<< /Filter /Standard /V 4 /R 4 /StmF /AesCF /StrF /AesCF /EFF /Rc4CF /CF << /AesCF << /CFM /AESV2 >> /Rc4CF << /CFM /V2 >> >> >>",
+        );
+        let info_eff = parse_encrypt_dict(&v4_eff);
+        assert!(info_eff.weak_cipher);
+        assert_eq!(info_eff.cipher.as_deref(), Some("RC4-128"));
+
+        // V5/R5 with AESV3 -> AES-256 + weak (legacy R5 flaw); V5/R6 -> strong; V5 unknown -> weak Unknown.
+        let v5_r5 = parse_dict_bytes(
+            b"<< /Filter /Standard /V 5 /R 5 /StmF /StdCF /StrF /StdCF /CF << /StdCF << /CFM /AESV3 >> >> >>",
+        );
+        let i55 = parse_encrypt_dict(&v5_r5);
+        assert_eq!(i55.cipher.as_deref(), Some("AES-256"));
+        assert!(i55.weak_cipher);
+
+        let v5_r6 = parse_dict_bytes(
+            b"<< /Filter /Standard /V 5 /R 6 /StmF /StdCF /StrF /StdCF /CF << /StdCF << /CFM /AESV3 >> >> >>",
+        );
+        let i56 = parse_encrypt_dict(&v5_r6);
+        assert_eq!(i56.cipher.as_deref(), Some("AES-256"));
+        assert!(!i56.weak_cipher);
+
+        let v5_unknown = parse_dict_bytes(
+            b"<< /Filter /Standard /V 5 /R 6 /StmF /Bogus /StrF /Bogus >>",
+        );
+        let i5u = parse_encrypt_dict(&v5_unknown);
+        assert_eq!(i5u.cipher.as_deref(), Some("Unknown"));
+        assert!(i5u.weak_cipher);
+    }
+
+    #[test]
+    fn utf8_truncation_handles_2_3_and_4_byte_scalars_and_bom_interior_invalid() {
+        // 2-byte scalar 'é' (C3 A9) cut after 1 byte:
+        let s2 = "abé";
+        assert_eq!(decode_pdf_string_bounded(s2.as_bytes(), 3), "ab");
+
+        // 3-byte scalar '€' (E2 82 AC) cut after 1 and 2 bytes:
+        let s3 = "ab€";
+        assert_eq!(decode_pdf_string_bounded(s3.as_bytes(), 3), "ab");
+        assert_eq!(decode_pdf_string_bounded(s3.as_bytes(), 4), "ab");
+
+        // 4-byte scalar '😀' (F0 9F 98 80) cut after 1, 2, AND 3 bytes:
+        let s4 = "ab😀";
+        assert_eq!(decode_pdf_string_bounded(s4.as_bytes(), 3), "ab");
+        assert_eq!(decode_pdf_string_bounded(s4.as_bytes(), 4), "ab");
+        assert_eq!(decode_pdf_string_bounded(s4.as_bytes(), 5), "ab");
+        assert_eq!(decode_pdf_string_bounded(s4.as_bytes(), 6), "ab😀");
+
+        // UTF-8 BOM with an interior invalid byte preserves subsequent valid text (lossy decode)
+        // AND trims an incomplete trailing 4-byte scalar at the cap boundary.
+        let mut bom_interior = vec![0xEF, 0xBB, 0xBF, b'H', b'i', 0xFF, b'O', b'K'];
+        assert_eq!(decode_pdf_string_bounded(&bom_interior, 64), "Hi\u{FFFD}OK");
+
+        bom_interior = vec![0xEF, 0xBB, 0xBF, b'A', 0xF0, 0x9F, 0x98, 0x80];
+        assert_eq!(decode_pdf_string_bounded(&bom_interior, 7), "A");
+    }
+
+    #[test]
+    fn sanitize_external_url_normalizes_and_blocks_injection_chars() {
+        assert_eq!(
+            sanitize_external_url("  https://EXAMPLE.COM/path with space  ").as_deref(),
+            Some("https://example.com/path%20with%20space")
+        );
+        assert_eq!(
+            sanitize_external_url("mailto:user@example.com").as_deref(),
+            Some("mailto:user@example.com")
+        );
+        // Reject unescaped quotes, spaces, backslashes in mailto, and blocked schemes.
+        assert!(sanitize_external_url("mailto:a@b.com \" --flag").is_none());
+        assert!(sanitize_external_url("mailto:a@b.com\\evil").is_none());
+        assert!(sanitize_external_url("javascript:alert(1)").is_none());
+        assert!(sanitize_external_url("file:///C:/Windows/win.ini").is_none());
+    }
+
+    #[test]
+    fn structured_trailer_reader_handles_literal_string_with_double_angle_brackets() {
+        let mut pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec();
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 2\n0000000000 65535 f \r\n0000000009 00000 n \r\n\
+                 trailer\n<< /Size 2 /Root 1 0 R /Info << /Title (a >> b) >> >>\n\
+                 startxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        // Append > 4 KiB trailing junk to prove there is no 2048-byte blind tail cutoff.
+        pdf.extend_from_slice(&vec![b' '; 4096]);
+
+        assert_eq!(find_last_startxref_offset(&pdf), Some(xref_off));
+        let ctx = ReaderContext::dummy();
+        let tr = read_trailer_dict_at(&pdf, xref_off, &ctx).expect("must parse trailer cleanly");
+        assert!(tr.contains_key(b"Root"));
+        assert!(tr.contains_key(b"Info"));
+        assert_eq!(
+            verify_xref_prev_chain(&pdf, 16).unwrap(),
+            XrefChainOutcome::Complete(0)
+        );
+    }
 }

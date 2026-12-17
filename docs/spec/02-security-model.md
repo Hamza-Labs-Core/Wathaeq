@@ -28,13 +28,13 @@ Every untrusted document passes through `wathaeq_core::Limits`. Two default prof
 | **Input PDF size** | `64 MiB` | `512 MiB` (streamed/mmap'd) | Typed `Error::InputTooLarge` |
 | **Total indirect objects** | `250,000` | `2,000,000` | Reject or stop scan with `truncated = true` |
 | **Max pages** | `1,000` | `20,000` | Truncate cleanly with bilingual notice |
-| **Xref / trailer chain depth** | `64` | `256` | Reject cycle/excessive chain |
+| **Xref / trailer chain depth** | `16` | `64` | Reject cycle/excessive chain |
 | **Object / dictionary / array nesting depth** | `64` | `128` | Reject malformed deep nesting |
 | **XObject / Form recursion depth** | `16` | `32` | Stop recursion, mark `Rendered::partial = true` |
-| **Single stream decompressed size** | `32 MiB` | `128 MiB` | Reject stream, render placeholder, set `partial = true` |
-| **Stream expansion ratio** | `200×` (above `256 KiB` floor) | `400×` (above `1 MiB` floor) | Reject zip-bomb stream |
+| **Single stream decompressed size** | `32 MiB` | `128 MiB` | Reject stream, set `partial = true` |
+| **Stream expansion ratio** | `100×` (above `64 KiB` floor) | `200×` (above `64 KiB` floor) | Reject zip-bomb stream |
 | **Total decompressed stream budget (open)** | `128 MiB` | `512 MiB` | Evict/bound memory |
-| **Single decoded image dimensions** | `4,096 × 4,096` px (`48 MiB` RGBA) | `8,192 × 8,192` px (`128 MiB` RGBA) | Placeholder box + `Rendered::partial = true` |
+| **Single decoded image dimensions** | `40,000,000` px (covers 600-DPI A4/Letter scans) | `67,108,864` px (`8,192 × 8,192`) | Reject oversized reachable image + `Rendered::partial = true` |
 | **Rendered page/tile pixel cap** | `16,000,000` px | `32,000,000` px | Cap/tile scale |
 | **Drawing ops per page** | `250,000` ops / `64,000` glyphs | `1,000,000` ops / `250,000` glyphs | Stop drawing page, set `Rendered::partial = true` |
 | **Text extraction per page** | `256 KiB` UTF-8 | `2 MiB` UTF-8 | Truncate page text cleanly, flag `truncated` |

@@ -5049,6 +5049,7 @@ version = "0.1.0"
 dependencies = [
  "hayro-interpret",
  "hayro-syntax",
+ "miniz_oxide 0.8.9",
  "pdf-writer",
  "tracing",
  "tracing-appender",

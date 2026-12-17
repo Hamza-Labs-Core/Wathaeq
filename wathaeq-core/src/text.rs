@@ -53,6 +53,9 @@ pub struct PageText {
     pub text: String,
     /// Per-glyph boxes aligned monotonically to byte ranges in `text`.
     pub glyphs: Vec<GlyphBox>,
+    /// Inherent PDF `/Rotate` value in degrees (`0`, `90`, `180`, `270`) used for rotation-aware
+    /// caret hit testing and selection rectangle merging.
+    pub rotation: u16,
     /// True if extraction hit `Limits::max_page_text_bytes`, `max_page_glyphs`,
     /// `max_ops_per_page`, or was cancelled.
     pub truncated: bool,
@@ -63,51 +66,152 @@ impl fmt::Debug for PageText {
         f.debug_struct("PageText")
             .field("text_bytes", &self.text.len())
             .field("glyphs", &self.glyphs.len())
+            .field("rotation", &self.rotation)
             .field("truncated", &self.truncated)
             .finish()
     }
 }
 
 impl PageText {
-    /// Hit-test a page-space point `(x, y)` and return the nearest text caret.
+    /// Hit-test a rendered page-space point `(x, y)` and return the nearest text caret,
+    /// respecting inherent page rotation (`0`, `90`, `180`, `270`).
     pub fn hit(&self, x: f32, y: f32) -> Option<Caret> {
+        let rot = self.rotation % 360;
+        let vertical_lines = matches!(rot, 90 | 270);
+
         let mut best: Option<(f32, &GlyphBox)> = None;
         for g in &self.glyphs {
             let cx = g.rect.x + g.rect.w * 0.5;
             let cy = g.rect.y + g.rect.h * 0.5;
             let dy = (y - cy).abs();
             let dx = (x - cx).abs();
-            let dist = dy * 4.0 + dx;
+            // Weight cross-line distance 4× heavier than along-line distance.
+            let dist = if vertical_lines {
+                dx * 4.0 + dy
+            } else {
+                dy * 4.0 + dx
+            };
             if best.is_none_or(|(d, _)| dist < d) {
                 best = Some((dist, g));
             }
         }
         let (_, g) = best?;
-        let mid = g.rect.x + g.rect.w * 0.5;
         let is_rtl_glyph = self
             .slice(g.byte_start..g.byte_end)
             .chars()
             .any(|c| matches!(bidi_class(c), BidiClass::R | BidiClass::AL));
-        let (byte, cx) = if is_rtl_glyph {
-            if x >= mid {
-                (g.byte_start, g.rect.x + g.rect.w)
-            } else {
-                (g.byte_end, g.rect.x)
+
+        let (byte, cx, cy, height) = match rot {
+            90 => {
+                // Unrotated +X maps to +Y; cross-line is X.
+                let mid_y = g.rect.y + g.rect.h * 0.5;
+                let at_start = if is_rtl_glyph { y >= mid_y } else { y <= mid_y };
+                let (b, edge_y) = if at_start {
+                    (
+                        g.byte_start,
+                        if is_rtl_glyph {
+                            g.rect.y + g.rect.h
+                        } else {
+                            g.rect.y
+                        },
+                    )
+                } else {
+                    (
+                        g.byte_end,
+                        if is_rtl_glyph {
+                            g.rect.y
+                        } else {
+                            g.rect.y + g.rect.h
+                        },
+                    )
+                };
+                (b, g.rect.x, edge_y, g.rect.w.max(8.0))
             }
-        } else if x <= mid {
-            (g.byte_start, g.rect.x)
-        } else {
-            (g.byte_end, g.rect.x + g.rect.w)
+            180 => {
+                // Unrotated +X maps to -X; cross-line is Y.
+                let mid_x = g.rect.x + g.rect.w * 0.5;
+                let at_start = if is_rtl_glyph { x <= mid_x } else { x >= mid_x };
+                let (b, edge_x) = if at_start {
+                    (
+                        g.byte_start,
+                        if is_rtl_glyph {
+                            g.rect.x
+                        } else {
+                            g.rect.x + g.rect.w
+                        },
+                    )
+                } else {
+                    (
+                        g.byte_end,
+                        if is_rtl_glyph {
+                            g.rect.x + g.rect.w
+                        } else {
+                            g.rect.x
+                        },
+                    )
+                };
+                (b, edge_x, g.rect.y, g.rect.h.max(8.0))
+            }
+            270 => {
+                // Unrotated +X maps to -Y; cross-line is X.
+                let mid_y = g.rect.y + g.rect.h * 0.5;
+                let at_start = if is_rtl_glyph { y <= mid_y } else { y >= mid_y };
+                let (b, edge_y) = if at_start {
+                    (
+                        g.byte_start,
+                        if is_rtl_glyph {
+                            g.rect.y
+                        } else {
+                            g.rect.y + g.rect.h
+                        },
+                    )
+                } else {
+                    (
+                        g.byte_end,
+                        if is_rtl_glyph {
+                            g.rect.y + g.rect.h
+                        } else {
+                            g.rect.y
+                        },
+                    )
+                };
+                (b, g.rect.x, edge_y, g.rect.w.max(8.0))
+            }
+            _ => {
+                let mid_x = g.rect.x + g.rect.w * 0.5;
+                let at_start = if is_rtl_glyph { x >= mid_x } else { x <= mid_x };
+                let (b, edge_x) = if at_start {
+                    (
+                        g.byte_start,
+                        if is_rtl_glyph {
+                            g.rect.x + g.rect.w
+                        } else {
+                            g.rect.x
+                        },
+                    )
+                } else {
+                    (
+                        g.byte_end,
+                        if is_rtl_glyph {
+                            g.rect.x
+                        } else {
+                            g.rect.x + g.rect.w
+                        },
+                    )
+                };
+                (b, edge_x, g.rect.y, g.rect.h.max(8.0))
+            }
         };
         Some(Caret {
             byte,
             x: cx,
-            y: g.rect.y,
-            height: g.rect.h.max(8.0),
+            y: cy,
+            height,
         })
     }
 
-    /// Compute merged visual highlight rectangles for a UTF-8 byte range in `self.text` in O(log N + K).
+    /// Compute merged visual highlight rectangles for a UTF-8 byte range in `self.text` in
+    /// `O(log N + K log K)` time (binary lookup plus sort/merge over the `K` selected glyphs).
     pub fn selection_rects(&self, range: Range<usize>) -> Vec<Rect> {
         if range.start >= range.end || self.glyphs.is_empty() {
             return Vec::new();
@@ -126,13 +230,25 @@ impl PageText {
         if raw.is_empty() {
             return raw;
         }
-        raw.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+        let vertical_lines = matches!(self.rotation % 360, 90 | 270);
+        if vertical_lines {
+            raw.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+        } else {
+            raw.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+        }
         let mut merged: Vec<Rect> = Vec::new();
         for r in raw {
             if let Some(last) = merged.last_mut() {
-                let same_line = (r.y - last.y).abs() <= last.h.max(r.h) * 0.45;
-                let near_x = r.x <= last.x + last.w + last.h.max(10.0) * 1.25;
-                if same_line && near_x {
+                let mergeable = if vertical_lines {
+                    let same_col = (r.x - last.x).abs() <= last.w.max(r.w) * 0.45;
+                    let near_y = r.y <= last.y + last.h + last.w.max(10.0) * 1.25;
+                    same_col && near_y
+                } else {
+                    let same_line = (r.y - last.y).abs() <= last.h.max(r.h) * 0.45;
+                    let near_x = r.x <= last.x + last.w + last.h.max(10.0) * 1.25;
+                    same_line && near_x
+                };
+                if mergeable {
                     let min_x = last.x.min(r.x);
                     let min_y = last.y.min(r.y);
                     let max_x = (last.x + last.w).max(r.x + r.w);
@@ -209,8 +325,18 @@ fn apply_page_rotation(base_w: f32, base_h: f32, rot: Rotation, r: Rect) -> Rect
     }
 }
 
+fn rotation_degrees(rot: Rotation) -> u16 {
+    match rot {
+        Rotation::None => 0,
+        Rotation::Horizontal => 90,
+        Rotation::Flipped => 180,
+        Rotation::FlippedHorizontal => 270,
+    }
+}
+
 /// Extract text and glyph geometry from a single `hayro_syntax::page::Page` under `Limits`,
-/// checking an optional cooperative cancellation flag.
+/// checking an optional cooperative cancellation flag and running bounded streaming pre-flight
+/// before invoking `hayro-interpret`.
 ///
 /// Interprets glyphs in unrotated page space so pages with built-in `/Rotate 90/180/270`
 /// group lines and order reading direction accurately, then rotates final glyph boxes into
@@ -221,11 +347,34 @@ pub(crate) fn extract_page_text(
     limits: Limits,
     cancel: Option<&AtomicBool>,
 ) -> PageText {
+    let rot_deg = rotation_degrees(page.rotation());
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return PageText {
+            rotation: rot_deg,
             truncated: true,
             ..Default::default()
         };
+    }
+
+    // Run bounded streaming-decompression & op/depth pre-flight BEFORE `interpret_page` so
+    // decompression bombs, excessive Form XObject op amplification, or cancelled searches never
+    // freeze the caller or OOM inside `hayro`.
+    match crate::preflight::preflight_page(page, limits, cancel) {
+        Ok(report) if report.has_text_violation() => {
+            return PageText {
+                rotation: rot_deg,
+                truncated: true,
+                ..Default::default()
+            };
+        }
+        Err(_) => {
+            return PageText {
+                rotation: rot_deg,
+                truncated: true,
+                ..Default::default()
+            };
+        }
+        Ok(_) => {}
     }
 
     let (base_w, base_h) = page.base_dimensions();
@@ -473,11 +622,37 @@ fn assemble_logical_page_text(
             ClusterDir::Ltr
         };
         let mut dirs: Vec<ClusterDir> = line.items.iter().map(|c| classify_cluster(&c.text)).collect();
-        for idx in 0..dirs.len() {
-            if dirs[idx] == ClusterDir::Neutral {
-                let prev_strong = dirs[..idx].iter().rev().find(|&&d| d != ClusterDir::Neutral).copied();
-                let next_strong = dirs[idx + 1..].iter().find(|&&d| d != ClusterDir::Neutral).copied();
-                dirs[idx] = match (prev_strong, next_strong) {
+        // O(N) linear neutral-direction resolution via precomputed prev/next strong passes
+        // (prevents quadratic O(N^2) slowdown on long runs of neutral glyphs/punctuation).
+        let len = dirs.len();
+        let mut prev_strong = vec![None; len];
+        let mut last_strong = None;
+        for (idx, &d) in dirs.iter().enumerate() {
+            if idx.is_multiple_of(1024) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                assembly_truncated = true;
+                break;
+            }
+            if d != ClusterDir::Neutral {
+                last_strong = Some(d);
+            } else {
+                prev_strong[idx] = last_strong;
+            }
+        }
+        if assembly_truncated {
+            break;
+        }
+        let mut next_strong = vec![None; len];
+        let mut upcoming_strong = None;
+        for (&d, slot) in dirs.iter().zip(next_strong.iter_mut()).rev() {
+            if d != ClusterDir::Neutral {
+                upcoming_strong = Some(d);
+            } else {
+                *slot = upcoming_strong;
+            }
+        }
+        for ((d, &ps), &ns) in dirs.iter_mut().zip(&prev_strong).zip(&next_strong) {
+            if *d == ClusterDir::Neutral {
+                *d = match (ps, ns) {
                     (Some(a), Some(b)) if a == b => a,
                     _ => base_dir,
                 };
@@ -599,6 +774,7 @@ fn assemble_logical_page_text(
         }
     }
 
+    out.rotation = rotation_degrees(page_rot);
     out.truncated = collection_truncated || assembly_truncated;
     out
 }

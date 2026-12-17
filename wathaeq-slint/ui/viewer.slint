@@ -212,7 +212,11 @@ export component WathaeqViewer inherits Rectangle {
     changed view-top => { root.report(); }
     changed view-height => { root.report(); }
     changed scale => { root.report(); }
-    changed current-page => { root.report(); }
+    changed current-page => {
+        if root.single-page-mode {
+            root.report();
+        }
+    }
     changed single-page-mode => { root.report(); }
     changed rtl => {
         pan.value = root.rtl ? 1 : 0;

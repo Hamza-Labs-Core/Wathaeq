@@ -238,4 +238,66 @@ fn truncation_notice_and_unverified_signature_labels_are_honest_in_en_and_ar() {
     assert_eq!(s2.selection_page(), Some(1));
     assert!(s2.highlights_for_page(0).is_empty(), "old page highlights must clear");
     assert!(!s2.highlights_for_page(1).is_empty());
+
+    // Clicking on a textless page MUST clear prior selection and clipboard text!
+    let mut pdf3 = Pdf::new();
+    pdf3.catalog(Ref::new(1)).pages(Ref::new(2));
+    pdf3.pages(Ref::new(2))
+        .kids([Ref::new(3), Ref::new(4)])
+        .count(2);
+    pdf3.type1_font(Ref::new(6)).base_font(Name(b"Helvetica"));
+    {
+        let mut p = pdf3.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 400.0, 300.0));
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(5));
+        p.resources().fonts().pair(Name(b"F1"), Ref::new(6));
+    }
+    let mut c = Content::new();
+    c.begin_text();
+    c.set_font(Name(b"F1"), 14.0);
+    c.next_line(30.0, 250.0);
+    c.show(Str(b"Selectable Text"));
+    c.end_text();
+    pdf3.stream(Ref::new(5), &c.finish());
+    {
+        // Page 2 has NO text at all!
+        let mut p = pdf3.page(Ref::new(4));
+        p.media_box(WriterRect::new(0.0, 0.0, 400.0, 300.0));
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(7));
+    }
+    pdf3.stream(Ref::new(7), b"");
+
+    let mut s3 = Session::open(pdf3.finish()).unwrap();
+    s3.select_all(0);
+    assert_eq!(s3.selected_text().as_deref(), Some("Selectable Text"));
+    s3.select(1, 50.0, 50.0, false);
+    assert!(s3.selected_text().is_none(), "clicking textless page must clear stale selection");
+    assert!(s3.selection_page().is_none());
+    assert!(s3.highlights_for_page(0).is_empty());
+
+    // Truncated unsigned document must NEVER display green state 0 ("Protected · No scripts");
+    // it must display amber state 1 ("Scan incomplete" / "فحص غير مكتمل").
+    let mut pdf_trunc = Pdf::new();
+    pdf_trunc.catalog(Ref::new(1)).pages(Ref::new(2));
+    pdf_trunc
+        .pages(Ref::new(2))
+        .kids([Ref::new(3), Ref::new(4)])
+        .count(2);
+    for p_ref in [Ref::new(3), Ref::new(4)] {
+        let mut p = pdf_trunc.page(p_ref);
+        p.media_box(WriterRect::new(0.0, 0.0, 200.0, 200.0));
+        p.parent(Ref::new(2));
+    }
+    let mut lim_trunc = Limits::attachment();
+    lim_trunc.max_pages = 1;
+    let s_trunc =
+        Session::open_with_limits(pdf_trunc.finish(), lim_trunc, "trunc.pdf".to_string()).unwrap();
+    assert_eq!(s_trunc.security_state(), 1, "truncated scan must be amber state 1, never green 0");
+    let (alert_t, label_en_t, _) = s_trunc.security_display(false);
+    let (_, label_ar_t, _) = s_trunc.security_display(true);
+    assert!(!alert_t);
+    assert_eq!(label_en_t, "Scan incomplete");
+    assert_eq!(label_ar_t, "فحص غير مكتمل");
 }

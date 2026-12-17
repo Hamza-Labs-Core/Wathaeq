@@ -159,7 +159,21 @@ fn headless_viewer_lazy_raster_rtl_mirroring_dark_truncation_and_password_overla
         "expected warm charcoal dark toolbar pixel, got {dark_px:?}"
     );
 
-    // 4. Password unlock overlay renders cleanly and fires callback
+    // 4. Single-page mode transition & match-Y jump + amber security state 1
+    viewer.set_single_page_mode(true);
+    viewer.invoke_jump(2, 180.0);
+    assert_eq!(viewer.get_current_page(), 3);
+    viewer.set_security_state(1);
+    viewer.set_security_alert(false);
+    viewer.set_security_label("Scan incomplete".into());
+    platform::update_timers_and_animations();
+    viewer.window().request_redraw();
+    let mut single_buf = SharedPixelBuffer::<Rgb8Pixel>::new(1120, 820);
+    assert!(surface.draw_if_needed(|renderer| {
+        renderer.render(single_buf.make_mut_slice(), 1120);
+    }));
+
+    // 5. Password unlock overlay renders cleanly and fires callback
     let unlocked_pw: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let pw_seen = Rc::clone(&unlocked_pw);
     viewer.on_unlock_password(move |pw| {

@@ -227,12 +227,19 @@ impl LruCache {
                 self.used = self.used.saturating_sub(old.bytes);
             }
         }
-        // Evict non-visible entries first (and stale scales of visible pages before current ones).
+        // Evict non-visible entries first, then stale scales of visible pages, then oldest entry.
         while !self.entries.is_empty() && self.used + bytes > self.budget {
             let victim = self
                 .entries
                 .iter()
                 .position(|e| !pinned.contains(&e.key.page))
+                .or_else(|| {
+                    self.entries.iter().position(|e| {
+                        e.key.scale_q != key.scale_q
+                            || e.key.rotation != key.rotation
+                            || e.key.invert_paper != key.invert_paper
+                    })
+                })
                 .unwrap_or(0);
             if let Some(evicted) = self.entries.remove(victim) {
                 self.used = self.used.saturating_sub(evicted.bytes);
@@ -281,6 +288,20 @@ impl Requests {
 
     fn is_desired(&self, key: RenderKey) -> bool {
         self.last_requested.get(&(key.page, key.thumbnail)) == Some(&key)
+    }
+
+    /// Record that `key` is the currently desired raster for its slot (already satisfied from
+    /// cache), retiring any superseded in-flight or queued render for the same page/thumb slot.
+    fn mark_satisfied(&mut self, key: RenderKey) {
+        let slot = (key.page, key.thumbnail);
+        self.last_requested.insert(slot, key);
+        if let Some((_, job, stop)) = &self.in_flight {
+            if (job.page, job.thumbnail) == slot && *job != key {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+        self.pending
+            .retain(|&(_, j)| (j.page, j.thumbnail) != slot || j == key);
     }
 
     fn request(&mut self, key: RenderKey) -> bool {
@@ -372,6 +393,7 @@ struct SearchOutcome {
     gen: u64,
     query: String,
     matches: Vec<SearchMatch>,
+    capped: bool,
     backward: bool,
 }
 
@@ -385,6 +407,7 @@ pub struct Session {
     selection: Option<(usize, usize, usize)>,
     selection_anchor: Option<(usize, usize)>,
     matches: Vec<SearchMatch>,
+    matches_capped: bool,
     active_match: Option<usize>,
     last_query: String,
     visible_pages: Vec<usize>,
@@ -426,6 +449,7 @@ impl Session {
             selection: None,
             selection_anchor: None,
             matches: Vec::new(),
+            matches_capped: false,
             active_match: None,
             last_query: String::new(),
             visible_pages: vec![0],
@@ -575,6 +599,12 @@ impl Session {
 
     /// Update pointer selection on `page` at `(vx, vy)` in *rotated view* page points.
     pub fn select(&mut self, page: usize, vx: f32, vy: f32, extend: bool) {
+        if !extend {
+            // Always clear prior selection/anchor immediately so clicking a textless page
+            // never leaves stale highlights or clipboard text from another page active.
+            self.selection = None;
+            self.selection_anchor = None;
+        }
         let Ok(info) = self.doc.page_info(page) else {
             return;
         };
@@ -607,11 +637,16 @@ impl Session {
     /// Select all text on `page` (for `Ctrl+A`).
     pub fn select_all(&mut self, page: usize) {
         let Ok(pt) = self.doc.page_text(page) else {
+            self.selection = None;
+            self.selection_anchor = None;
             return;
         };
         if !pt.text.is_empty() {
             self.selection_anchor = Some((page, 0));
             self.selection = Some((page, 0, pt.text.len()));
+        } else {
+            self.selection = None;
+            self.selection_anchor = None;
         }
     }
 
@@ -631,7 +666,14 @@ impl Session {
     pub fn find(&mut self, query: &str, backward: bool, rtl: bool) -> (i32, f32, String) {
         if query != self.last_query {
             self.last_query = query.to_string();
-            self.matches = self.doc.search(query);
+            let cancel = AtomicBool::new(false);
+            let order: Vec<usize> = (0..self.doc.page_count()).collect();
+            let (matches, capped) = self
+                .doc
+                .search_cancellable_with_cap(query, &order, &cancel)
+                .unwrap_or_default();
+            self.matches = matches;
+            self.matches_capped = capped;
             self.active_match = None;
         }
         self.step_match(query, backward, rtl)
@@ -642,11 +684,13 @@ impl Session {
         &mut self,
         query: String,
         matches: Vec<SearchMatch>,
+        capped: bool,
         backward: bool,
         rtl: bool,
     ) -> (i32, f32, String) {
         self.last_query = query.clone();
         self.matches = matches;
+        self.matches_capped = capped;
         self.active_match = None;
         self.step_match(&query, backward, rtl)
     }
@@ -714,10 +758,11 @@ impl Session {
         }
         let idx = self.active_match.unwrap_or(0) + 1;
         let len = self.matches.len();
+        let suffix = if self.matches_capped { "+" } else { "" };
         if rtl {
-            format!("النتيجة {idx} من {len}")
+            format!("النتيجة {idx} من {len}{suffix}")
         } else {
-            format!("Match {idx} of {len}")
+            format!("Match {idx} of {len}{suffix}")
         }
     }
 
@@ -868,8 +913,8 @@ impl Session {
     }
 
     /// Security visual state for the toolbar shield:
-    /// - `0`: Clean / no scripts / no unverified signatures (green ✓)
-    /// - `1`: Unverified signatures present (neutral amber ○ — NEVER green ✓)
+    /// - `0`: Clean / complete inspection / no scripts / no unverified signatures (green ✓)
+    /// - `1`: Unverified signatures present OR incomplete/truncated inspection (amber ○ — NEVER green ✓)
     /// - `2`: Alert (neutralized active content, weak cipher, or partial signature range — coral ⚠)
     pub fn security_state(&self) -> i32 {
         let r = self.doc.security_report();
@@ -877,7 +922,7 @@ impl Session {
         let any_unverified_sig = r.signatures.iter().any(|s| !s.verified);
         if r.has_neutralized_active_content() || r.encryption.weak_cipher || any_partial_sig {
             2
-        } else if any_unverified_sig {
+        } else if any_unverified_sig || r.truncated {
             1
         } else {
             0
@@ -886,7 +931,7 @@ impl Session {
 
     /// Build localized security badge label and detailed summary from `Document::security_report`.
     ///
-    /// Never displays unverified signatures as verified.
+    /// Never displays unverified signatures or incomplete/truncated inspections as verified/clean.
     pub fn security_display(&self, rtl: bool) -> (bool, String, String) {
         let r = self.doc.security_report();
         let state = self.security_state();
@@ -909,6 +954,12 @@ impl Session {
                 format!("توقيعات غير متحققة ({})", r.signatures.len())
             } else {
                 format!("Unverified signatures ({})", r.signatures.len())
+            }
+        } else if r.truncated {
+            if rtl {
+                "فحص غير مكتمل".to_string()
+            } else {
+                "Scan incomplete".to_string()
             }
         } else if rtl {
             "محمي · بدون نصوص برمجية".to_string()
@@ -1379,6 +1430,7 @@ fn bind_session(
                 let (page_idx, y, status) = state.borrow_mut().apply_search_results(
                     outcome.query,
                     outcome.matches,
+                    outcome.capped,
                     outcome.backward,
                     rtl_now,
                 );
@@ -1413,7 +1465,16 @@ fn bind_session(
             } else {
                 s.page_cache.get(key)
             };
-            if let Some((pixels, _partial)) = cached {
+            if let Some((pixels, partial)) = cached {
+                // Keep desired-key state synchronized and retire any superseded in-flight render
+                // for this slot (e.g., zoom A -> B -> A where A is still cached) so B cannot
+                // later overwrite A's partial status or waste worker/cache resources.
+                if let Ok(mut q) = reqs.lock() {
+                    q.mark_satisfied(key);
+                }
+                if !thumb {
+                    s.partial_pages.insert(page, partial);
+                }
                 return Image::from_rgba8(pixels);
             }
             if let Ok(mut q) = reqs.lock() {
@@ -1622,11 +1683,14 @@ fn bind_session(
             if std::thread::Builder::new()
                 .name("wathaeq-search".to_string())
                 .spawn(move || {
-                    if let Ok(matches) = doc.search_cancellable(&q_str, &page_order, &cancel) {
+                    if let Ok((matches, capped)) =
+                        doc.search_cancellable_with_cap(&q_str, &page_order, &cancel)
+                    {
                         let _ = tx.send(SearchOutcome {
                             gen,
                             query: q_str,
                             matches,
+                            capped,
                             backward: back,
                         });
                         let _ = slint::invoke_from_event_loop(move || {
@@ -1865,5 +1929,38 @@ mod queue_and_cache_tests {
         assert!(popped.contains(&k5));
         assert!(popped.contains(&k6));
         assert!(popped.contains(&kt0));
+    }
+
+    #[test]
+    fn cached_raster_hit_updates_desired_key_cancels_stale_job_and_evicts_stale_scale_first() {
+        let mut reqs = Requests::default();
+        let k_a = RenderKey::new(0, 1.0, false, RenderOptions::default());
+        let k_b = RenderKey::new(0, 2.0, false, RenderOptions::default());
+
+        // Zoom A -> B (B starts in-flight) -> return to cached A.
+        assert!(reqs.request(k_b));
+        let (_g, started_b, stop_b) = reqs.start().expect("B starts");
+        assert_eq!(started_b, k_b);
+        assert!(reqs.is_desired(k_b));
+
+        reqs.mark_satisfied(k_a);
+        assert!(stop_b.load(Ordering::Relaxed), "returning to cached A must cancel stale in-flight B");
+        assert!(reqs.is_desired(k_a), "desired key must update to A on cache hit");
+        assert!(!reqs.is_desired(k_b), "stale B must fail desired check if it finishes");
+
+        // Stale scale of pinned visible page 0 must be evicted before current scale of visible page 1.
+        let mut cache = LruCache::new(400);
+        let make_px = |w: u32, h: u32| SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+        let p0_old = RenderKey::new(0, 1.0, false, RenderOptions::default());
+        let p1_cur = RenderKey::new(1, 2.0, false, RenderOptions::default());
+        let p0_cur = RenderKey::new(0, 2.0, false, RenderOptions::default());
+        assert!(cache.insert(p1_cur, make_px(10, 5), false, &[0, 1]));
+        assert!(cache.insert(p0_old, make_px(10, 5), false, &[0, 1]));
+        // Now insert p0_cur (scale 2.0) when budget is full: p0_old (stale scale 1.0) must be evicted,
+        // NOT p1_cur (current scale 2.0)!
+        assert!(cache.insert(p0_cur, make_px(10, 5), false, &[0, 1]));
+        assert!(cache.get(p0_old).is_none(), "stale scale must evict first");
+        assert!(cache.get(p1_cur).is_some(), "current scale of visible page must remain");
+        assert!(cache.get(p0_cur).is_some());
     }
 }

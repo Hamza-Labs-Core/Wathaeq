@@ -7,9 +7,10 @@ use crate::outline::{
     extract_embedded_files, extract_named_dests, extract_outline, extract_page_links, page_id_map,
     EmbeddedFile, OutlineItem,
 };
-use crate::search::{find_matches, SearchMatch};
+use crate::search::{find_matches_bounded, SearchMatch};
 use crate::security::{
     decode_pdf_string_bounded, scan_security, verify_xref_prev_chain, LinkTarget, SecurityReport,
+    XrefChainOutcome,
 };
 use crate::text::{extract_page_text, PageText};
 use hayro_syntax::object::ObjectIdentifier;
@@ -136,13 +137,9 @@ impl Document {
             });
         }
 
-        // Walk the real `startxref` -> `/Prev` trailer chain (never confused by bookmark `/Prev` keys).
-        if let Err(depth) = verify_xref_prev_chain(&bytes, limits.max_xref_prev_depth) {
-            return Err(Error::BudgetExceeded(format!(
-                "PDF xref /Prev chain depth ({depth}) exceeds limit ({})",
-                limits.max_xref_prev_depth
-            )));
-        }
+        // Walk the real `startxref` -> `/Prev` (and `/XRefStm`) trailer chain (never confused by
+        // bookmark `/Prev` keys), strictly rejecting cycles and excessive depth.
+        let xref_outcome = verify_xref_prev_chain(&bytes, limits.max_xref_prev_depth)?;
 
         let pdf = Pdf::new_with_password(bytes, password).map_err(|err| match err {
             LoadPdfError::Decryption(DecryptionError::PasswordProtected) => Error::PasswordRequired,
@@ -216,7 +213,12 @@ impl Document {
             extract_outline(&pdf, &page_ids, &named_dests, exposed_count, limits);
         let mut security = scan_security(&pdf, pdf.data().as_ref(), limits);
         security.embedded_files = embedded_files.len();
-        if truncated_pages || dests_truncated || ef_truncated || outline_truncated {
+        if truncated_pages
+            || dests_truncated
+            || ef_truncated
+            || outline_truncated
+            || xref_outcome == XrefChainOutcome::Incomplete
+        {
             security.truncated = true;
         }
         let truncated = security.truncated;
@@ -405,24 +407,11 @@ impl Document {
     /// Search across all exposed pages using Arabic-aware and case-folded matching (capped at `MAX_SEARCH_MATCHES`).
     #[tracing::instrument(level = "debug", skip(self, query))]
     pub fn search(&self, query: &str) -> Vec<SearchMatch> {
-        if query.trim().is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for page_idx in 0..self.pages.len() {
-            if out.len() >= MAX_SEARCH_MATCHES {
-                break;
-            }
-            if let Ok(pt) = self.page_text(page_idx) {
-                for m in find_matches(page_idx, &pt.text, query) {
-                    out.push(m);
-                    if out.len() >= MAX_SEARCH_MATCHES {
-                        break;
-                    }
-                }
-            }
-        }
-        out
+        let cancel = AtomicBool::new(false);
+        let order: Vec<usize> = (0..self.pages.len()).collect();
+        self.search_cancellable_with_cap(query, &order, &cancel)
+            .map(|(m, _)| m)
+            .unwrap_or_default()
     }
 
     /// Search across all exposed pages in `page_order` while cooperatively checking `cancel`.
@@ -432,30 +421,46 @@ impl Document {
         page_order: &[usize],
         cancel: &AtomicBool,
     ) -> Result<Vec<SearchMatch>> {
+        self.search_cancellable_with_cap(query, page_order, cancel)
+            .map(|(m, _)| m)
+    }
+
+    /// Search across all exposed pages in `page_order` with per-page match-budget enforcement
+    /// and cooperative cancellation, returning `(matches, capped)`.
+    pub fn search_cancellable_with_cap(
+        &self,
+        query: &str,
+        page_order: &[usize],
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<SearchMatch>, bool)> {
         if query.trim().is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let mut out = Vec::new();
+        let mut capped = false;
         for &page_idx in page_order {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            if out.len() >= MAX_SEARCH_MATCHES {
+            let remaining = MAX_SEARCH_MATCHES.saturating_sub(out.len());
+            if remaining == 0 {
+                capped = true;
                 break;
             }
             if page_idx >= self.pages.len() {
                 continue;
             }
             let pt = self.page_text_cancellable(page_idx, cancel)?;
-            for m in find_matches(page_idx, &pt.text, query) {
-                out.push(m);
-                if out.len() >= MAX_SEARCH_MATCHES {
-                    break;
-                }
+            let (page_matches, page_capped) =
+                find_matches_bounded(page_idx, &pt.text, query, remaining, Some(cancel))?;
+            out.extend(page_matches);
+            if page_capped {
+                capped = true;
+                break;
             }
         }
         out.sort_by_key(|m| (m.page, m.start));
-        Ok(out)
+        Ok((out, capped))
     }
 }
 

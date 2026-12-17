@@ -180,10 +180,13 @@ fn render_checked_enforces_op_budget_and_image_pixel_budget() {
     assert!(r_ops.partial);
     assert!(r_ops.reasons.contains(&PartialReason::OpBudget));
 
-    // 2. Page referencing an Image XObject declaring 10,000x10,000 pixels triggers ImageTooLarge.
+    // 2. Page DRAWING an Image XObject declaring 10,000x10,000 pixels triggers ImageTooLarge,
+    //    while an UNUSED oversized image in shared /Resources must NOT blank a page that never draws it.
     let mut pdf = Pdf::new();
     pdf.catalog(Ref::new(1)).pages(Ref::new(2));
-    pdf.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    pdf.pages(Ref::new(2))
+        .kids([Ref::new(3), Ref::new(6)])
+        .count(2);
     {
         let mut p = pdf.page(Ref::new(3));
         p.media_box(WriterRect::new(0.0, 0.0, 200.0, 200.0));
@@ -191,7 +194,16 @@ fn render_checked_enforces_op_budget_and_image_pixel_budget() {
         p.contents(Ref::new(4));
         p.resources().x_objects().pair(Name(b"Im1"), Ref::new(5));
     }
-    pdf.stream(Ref::new(4), b"");
+    pdf.stream(Ref::new(4), b"/Im1 Do");
+    {
+        // Page 2 shares the same oversized image in /Resources, but never draws it!
+        let mut p2 = pdf.page(Ref::new(6));
+        p2.media_box(WriterRect::new(0.0, 0.0, 200.0, 200.0));
+        p2.parent(Ref::new(2));
+        p2.contents(Ref::new(7));
+        p2.resources().x_objects().pair(Name(b"Im1"), Ref::new(5));
+    }
+    pdf.stream(Ref::new(7), b"0 0 0 rg 10 10 40 40 re f");
     {
         let mut img = pdf.stream(Ref::new(5), &[0u8; 4]);
         img.pair(Name(b"Type"), Name(b"XObject"));
@@ -205,4 +217,225 @@ fn render_checked_enforces_op_budget_and_image_pixel_budget() {
     let r_img = render_checked(&doc_img, 0, 1.0, RenderOptions::default(), &active).unwrap();
     assert!(r_img.partial);
     assert!(r_img.reasons.contains(&PartialReason::ImageTooLarge));
+
+    let r_unused = render_checked(&doc_img, 1, 1.0, RenderOptions::default(), &active).unwrap();
+    assert!(
+        !r_unused.partial,
+        "unused oversized image in shared /Resources must NOT blank page 2"
+    );
+}
+
+#[test]
+fn render_preflight_catches_inherited_resources_form_amplification_depth_revisit_inline_image_and_rot90_alignment() {
+    let active = AtomicBool::new(false);
+
+    // 1. Inherited /Resources from parent /Pages node: leaf page has NO /Resources of its own,
+    //    yet drawing /ImBig Do must still catch ImageTooLarge!
+    let mut inh = Pdf::new();
+    inh.catalog(Ref::new(1)).pages(Ref::new(2));
+    {
+        let mut pages = inh.pages(Ref::new(2));
+        pages.kids([Ref::new(3)]).count(1);
+        pages
+            .insert(Name(b"Resources"))
+            .dict()
+            .insert(Name(b"XObject"))
+            .dict()
+            .pair(Name(b"ImBig"), Ref::new(5));
+    }
+    {
+        let mut p = inh.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 200.0, 200.0));
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(4));
+    }
+    inh.stream(Ref::new(4), b"/ImBig Do");
+    {
+        let mut img = inh.stream(Ref::new(5), &[0u8; 4]);
+        img.pair(Name(b"Type"), Name(b"XObject"));
+        img.pair(Name(b"Subtype"), Name(b"Image"));
+        img.pair(Name(b"Width"), 10_000i32);
+        img.pair(Name(b"Height"), 10_000i32);
+        img.pair(Name(b"ColorSpace"), Name(b"DeviceGray"));
+        img.pair(Name(b"BitsPerComponent"), 8i32);
+    }
+    let doc_inh = Document::open(inh.finish(), Limits::attachment()).unwrap();
+    let r_inh = render_checked(&doc_inh, 0, 1.0, RenderOptions::default(), &active).unwrap();
+    assert!(r_inh.partial);
+    assert!(
+        r_inh.reasons.contains(&PartialReason::ImageTooLarge),
+        "inherited /Resources oversized image must be caught: {:?}",
+        r_inh.reasons
+    );
+
+    // 2. Form XObject op multiplication: Form F1 has 10 ops, invoked 25 times -> 250+ ops > limit 100.
+    let mut amp = Pdf::new();
+    amp.catalog(Ref::new(1)).pages(Ref::new(2));
+    amp.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    {
+        let mut p = amp.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 200.0, 200.0));
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(4));
+        p.resources().x_objects().pair(Name(b"F1"), Ref::new(5));
+    }
+    let mut calls = String::new();
+    for _ in 0..25 {
+        calls.push_str("/F1 Do\n");
+    }
+    amp.stream(Ref::new(4), calls.as_bytes());
+    {
+        let mut f1 = amp.stream(
+            Ref::new(5),
+            b"0 0 m 1 1 l 2 2 l 3 3 l 4 4 l 5 5 l 6 6 l 7 7 l 8 8 l S",
+        );
+        f1.pair(Name(b"Type"), Name(b"XObject"));
+        f1.pair(Name(b"Subtype"), Name(b"Form"));
+        f1.insert(Name(b"BBox")).array().items([0i32, 0, 10, 10]);
+        f1.insert(Name(b"Resources")).dict();
+    }
+    let mut amp_lim = Limits::attachment();
+    amp_lim.max_ops_per_page = 100;
+    let doc_amp = Document::open(amp.finish(), amp_lim).unwrap();
+    let r_amp = render_checked(&doc_amp, 0, 1.0, RenderOptions::default(), &active).unwrap();
+    assert!(r_amp.partial);
+    assert!(
+        r_amp.reasons.contains(&PartialReason::OpBudget),
+        "Form XObject Do amplification must trigger OpBudget: {:?}",
+        r_amp.reasons
+    );
+
+    // 3. Form XObject deeper-revisit depth check:
+    //    `max_xobject_depth = 3`.
+    //    Page calls `/Sub Do` (depth 1 -> `/Leaf` depth 2 -> ok), THEN calls `/D1 Do` (1) ->
+    //    `/D2 Do` (2) -> `/Sub Do` (3) -> `/Leaf` (4 > 3 -> MUST flag XObjectDepth!).
+    let mut rev = Pdf::new();
+    rev.catalog(Ref::new(1)).pages(Ref::new(2));
+    rev.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    {
+        let mut p = rev.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 200.0, 200.0));
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(4));
+        let mut x = p.resources().x_objects();
+        x.pair(Name(b"Sub"), Ref::new(5));
+        x.pair(Name(b"D1"), Ref::new(7));
+    }
+    rev.stream(Ref::new(4), b"/Sub Do /D1 Do");
+    {
+        let mut sub = rev.stream(Ref::new(5), b"/Leaf Do");
+        sub.pair(Name(b"Type"), Name(b"XObject"));
+        sub.pair(Name(b"Subtype"), Name(b"Form"));
+        sub.insert(Name(b"BBox")).array().items([0i32, 0, 10, 10]);
+        sub.insert(Name(b"Resources"))
+            .dict()
+            .insert(Name(b"XObject"))
+            .dict()
+            .pair(Name(b"Leaf"), Ref::new(6));
+    }
+    {
+        let mut leaf = rev.stream(Ref::new(6), b"q Q");
+        leaf.pair(Name(b"Type"), Name(b"XObject"));
+        leaf.pair(Name(b"Subtype"), Name(b"Form"));
+        leaf.insert(Name(b"BBox")).array().items([0i32, 0, 10, 10]);
+        leaf.insert(Name(b"Resources")).dict();
+    }
+    {
+        let mut d1 = rev.stream(Ref::new(7), b"/D2 Do");
+        d1.pair(Name(b"Type"), Name(b"XObject"));
+        d1.pair(Name(b"Subtype"), Name(b"Form"));
+        d1.insert(Name(b"BBox")).array().items([0i32, 0, 10, 10]);
+        d1.insert(Name(b"Resources"))
+            .dict()
+            .insert(Name(b"XObject"))
+            .dict()
+            .pair(Name(b"D2"), Ref::new(8));
+    }
+    {
+        let mut d2 = rev.stream(Ref::new(8), b"/Sub Do");
+        d2.pair(Name(b"Type"), Name(b"XObject"));
+        d2.pair(Name(b"Subtype"), Name(b"Form"));
+        d2.insert(Name(b"BBox")).array().items([0i32, 0, 10, 10]);
+        d2.insert(Name(b"Resources"))
+            .dict()
+            .insert(Name(b"XObject"))
+            .dict()
+            .pair(Name(b"Sub"), Ref::new(5));
+    }
+    let mut depth_lim = Limits::attachment();
+    depth_lim.max_xobject_depth = 3;
+    let doc_rev = Document::open(rev.finish(), depth_lim).unwrap();
+    let r_rev = render_checked(&doc_rev, 0, 1.0, RenderOptions::default(), &active).unwrap();
+    assert!(r_rev.partial);
+    assert!(
+        r_rev.reasons.contains(&PartialReason::XObjectDepth),
+        "deeper revisit of memoized Form XObject must trigger XObjectDepth: {:?}",
+        r_rev.reasons
+    );
+
+    // 4. Inline image (BI/ID) exceeding max_image_pixels triggers ImageTooLarge.
+    let mut inl = Pdf::new();
+    inl.catalog(Ref::new(1)).pages(Ref::new(2));
+    inl.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    {
+        let mut p = inl.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 200.0, 200.0));
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(4));
+    }
+    inl.stream(
+        Ref::new(4),
+        b"BI /W 10000 /H 10000 /CS /G /BPC 8 ID \x00\x00\x00\x00 EI",
+    );
+    let doc_inl = Document::open(inl.finish(), Limits::attachment()).unwrap();
+    let r_inl = render_checked(&doc_inl, 0, 1.0, RenderOptions::default(), &active).unwrap();
+    assert!(r_inl.partial);
+    assert!(r_inl.reasons.contains(&PartialReason::ImageTooLarge));
+
+    // 5. Built-in /Rotate 90 glyph boxes align directly with rendered dark pixels!
+    let mut rot_pdf = Pdf::new();
+    rot_pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+    rot_pdf.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    rot_pdf.type1_font(Ref::new(5)).base_font(Name(b"Helvetica"));
+    {
+        let mut p = rot_pdf.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 400.0, 300.0));
+        p.rotate(90);
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(4));
+        p.resources().fonts().pair(Name(b"F1"), Ref::new(5));
+    }
+    let mut rc = Content::new();
+    rc.begin_text();
+    rc.set_font(Name(b"F1"), 24.0);
+    rc.next_line(60.0, 200.0);
+    rc.show(Str(b"MMMM"));
+    rc.end_text();
+    rot_pdf.stream(Ref::new(4), &rc.finish());
+
+    let doc_rot = Document::open(rot_pdf.finish(), Limits::attachment()).unwrap();
+    let pt = doc_rot.page_text(0).unwrap();
+    let rendered = render_checked(&doc_rot, 0, 1.0, RenderOptions::default(), &active).unwrap();
+    assert_eq!(rendered.width, 300);
+    assert_eq!(rendered.height, 400);
+    let rects = pt.selection_rects(0..pt.text.len());
+    assert_eq!(rects.len(), 1);
+    let r = rects[0];
+    let x0 = (r.x.floor().max(0.0) as usize).min(rendered.width as usize - 1);
+    let y0 = (r.y.floor().max(0.0) as usize).min(rendered.height as usize - 1);
+    let x1 = ((r.x + r.w).ceil() as usize).min(rendered.width as usize);
+    let y1 = ((r.y + r.h).ceil() as usize).min(rendered.height as usize);
+    let mut dark_pixels = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = (y * rendered.width as usize + x) * 4;
+            if rendered.rgba[idx] < 200 {
+                dark_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        dark_pixels > 50,
+        "rotated glyph selection rect {r:?} must align with rendered ink pixels (got {dark_pixels})"
+    );
 }

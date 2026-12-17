@@ -8,18 +8,17 @@
 
 #![forbid(unsafe_code)]
 
-use hayro::hayro_interpret::hayro_syntax::object::{Dict, Name, ObjectIdentifier, Stream};
-use hayro::hayro_interpret::hayro_syntax::page::Page;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{render_into, RenderSettings};
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use wathaeq_core::{Document, Error, Limits, Result};
+use wathaeq_core::{
+    preflight_page, Document, Error, PreflightViolation, Result,
+};
 
 pub use hayro::RenderCache;
 
@@ -182,138 +181,6 @@ fn compute_bounded_dimensions(
     Ok((width as u16, height as u16, final_scale, clamped))
 }
 
-/// Pre-flight page resource budget scan: enforces `max_ops_per_page`, `max_xobject_depth`,
-/// `max_image_pixels`, `max_stream_bytes`, and `max_stream_expansion_ratio` with cooperative
-/// cancellation before handing the page to `hayro::render_into`.
-fn preflight_page_budgets(
-    raw_page: &Page<'_>,
-    limits: Limits,
-    cancel: &AtomicBool,
-    reasons: &mut Vec<PartialReason>,
-) -> Result<()> {
-    // 1. Inspect XObject resources recursively (with visited set) for oversized images,
-    //    excessive Form XObject nesting depth, and oversized streams.
-    if let Some(res) = raw_page.raw().get::<Dict<'_>>(b"Resources") {
-        let mut active_forms = HashSet::new();
-        let mut visited_xobjs = HashSet::new();
-        let mut total_bytes = 0usize;
-        inspect_resources_xobjects(
-            &res,
-            0,
-            limits,
-            cancel,
-            &mut active_forms,
-            &mut visited_xobjs,
-            &mut total_bytes,
-            reasons,
-        )?;
-    }
-
-    // 2. Check page content-stream decoded size & operator count with periodic cancellation checks.
-    if let Some(stream_bytes) = raw_page.page_stream() {
-        if stream_bytes.len() > limits.max_stream_bytes {
-            push_unique(reasons, PartialReason::DecodeBudget);
-            return Ok(());
-        }
-        // Check raw compressed vs decoded expansion ratio when `/Contents` is a single stream.
-        if let Some(raw_stream) = raw_page.raw().get::<Stream<'_>>(b"Contents") {
-            let raw_len = raw_stream.raw_data().len().max(1);
-            if stream_bytes.len() > raw_len.saturating_mul(limits.max_stream_expansion_ratio)
-                && stream_bytes.len() > 64 * 1024
-            {
-                push_unique(reasons, PartialReason::DecodeBudget);
-                return Ok(());
-            }
-        }
-    }
-
-    let mut ops = 0usize;
-    let mut iter = raw_page.operations();
-    while iter.next().is_some() {
-        ops += 1;
-        if ops.is_multiple_of(1024) && cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
-        if ops > limits.max_ops_per_page {
-            push_unique(reasons, PartialReason::OpBudget);
-            return Ok(());
-        }
-    }
-
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn inspect_resources_xobjects(
-    resources: &Dict<'_>,
-    depth: usize,
-    limits: Limits,
-    cancel: &AtomicBool,
-    active_forms: &mut HashSet<ObjectIdentifier>,
-    visited_xobjs: &mut HashSet<ObjectIdentifier>,
-    total_bytes: &mut usize,
-    reasons: &mut Vec<PartialReason>,
-) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
-    let Some(xobjects) = resources.get::<Dict<'_>>(b"XObject") else {
-        return Ok(());
-    };
-    for (name, _) in xobjects.entries() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
-        let Some(stream) = xobjects.get::<Stream<'_>>(name.as_ref()) else {
-            continue;
-        };
-        let id = stream.obj_id();
-        let dict = stream.dict();
-        let subtype = dict.get::<Name<'_>>(b"Subtype");
-
-        if let Some(len) = dict.get::<i64>(b"Length").and_then(|n| usize::try_from(n).ok()) {
-            *total_bytes = total_bytes.saturating_add(len);
-            if len > limits.max_stream_bytes || *total_bytes > limits.max_total_decompressed_bytes {
-                push_unique(reasons, PartialReason::DecodeBudget);
-                return Ok(());
-            }
-        }
-
-        match subtype.as_ref().map(|n| n.as_str()) {
-            Some("Image") => {
-                let iw = dict.get::<i64>(b"Width").unwrap_or(0).max(0) as u64;
-                let ih = dict.get::<i64>(b"Height").unwrap_or(0).max(0) as u64;
-                if iw.saturating_mul(ih) > limits.max_image_pixels as u64 {
-                    push_unique(reasons, PartialReason::ImageTooLarge);
-                }
-            }
-            Some("Form") => {
-                if depth >= limits.max_xobject_depth || !active_forms.insert(id) {
-                    push_unique(reasons, PartialReason::XObjectDepth);
-                    return Ok(());
-                }
-                if visited_xobjs.insert(id) {
-                    if let Some(sub_res) = dict.get::<Dict<'_>>(b"Resources") {
-                        inspect_resources_xobjects(
-                            &sub_res,
-                            depth + 1,
-                            limits,
-                            cancel,
-                            active_forms,
-                            visited_xobjs,
-                            total_bytes,
-                            reasons,
-                        )?;
-                    }
-                }
-                active_forms.remove(&id);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 fn push_unique(vec: &mut Vec<PartialReason>, reason: PartialReason) {
     if !vec.contains(&reason) {
         vec.push(reason);
@@ -374,22 +241,27 @@ pub fn render_checked_with_cache<'a>(
         );
     }
 
-    // Enforce pre-flight op/XObject-depth/image-pixel/stream budgets with cooperative cancellation.
-    preflight_page_budgets(raw_page, doc.limits(), cancel, &mut reasons)?;
+    // Enforce bounded streaming-decompression, inherited-resource, reachable-image,
+    // recursive Form/Pattern/SMask/Type3/Annot op-count, and depth budgets BEFORE `hayro`
+    // ever decodes or interprets the page. Because `hayro::Renderer` is crate-private and
+    // cannot abort mid-stream or skip individual oversized images inside `render_into`, any
+    // reachable violation skips `render_into` and raises `Rendered::partial = true`.
+    let preflight = preflight_page(raw_page, doc.limits(), Some(cancel))?;
+    for v in &preflight.violations {
+        let reason = match v {
+            PreflightViolation::DecodeBudget => PartialReason::DecodeBudget,
+            PreflightViolation::ImageTooLarge => PartialReason::ImageTooLarge,
+            PreflightViolation::OpBudget => PartialReason::OpBudget,
+            PreflightViolation::XObjectDepth => PartialReason::XObjectDepth,
+        };
+        push_unique(&mut reasons, reason);
+    }
 
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
 
-    let skip_interpret = reasons.iter().any(|r| {
-        matches!(
-            r,
-            PartialReason::OpBudget
-                | PartialReason::XObjectDepth
-                | PartialReason::ImageTooLarge
-                | PartialReason::DecodeBudget
-        )
-    });
+    let skip_interpret = preflight.has_render_violation();
 
     let mut ctx = RenderContext::new(width, height);
     let warning_reasons: Arc<Mutex<Vec<PartialReason>>> = Arc::new(Mutex::new(Vec::new()));
