@@ -1717,6 +1717,213 @@ fn scan_container_span(
     Ok(None)
 }
 
+struct Pass3DictCache {
+    spans: HashMap<usize, Option<(usize, bool)>>,
+    unclosed_parens: HashSet<usize>,
+    max_entries: usize,
+}
+
+impl Pass3DictCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            spans: HashMap::new(),
+            unclosed_parens: HashSet::new(),
+            max_entries,
+        }
+    }
+
+    fn insert_span(&mut self, open_pos: usize, val: Option<(usize, bool)>) {
+        if self.spans.len() < self.max_entries {
+            self.spans.insert(open_pos, val);
+        }
+    }
+
+    fn insert_unclosed_paren(&mut self, pos: usize) {
+        if self.unclosed_parens.len() < self.max_entries {
+            self.unclosed_parens.insert(pos);
+        }
+    }
+}
+
+/// Strictly O(N) stack-cached Pass 3 dictionary pre-lexer.
+///
+/// Mirrors Hayro's `dict.rs:318-325` (tolerates non-name entries and caps nesting at Hayro's 512)
+/// while memoizing every matched `<< ... >>`, every unclosed `<<` reaching EOF, and every unclosed
+/// `(` reaching EOF so repeated incomplete `<<` / `(` tokens inside valid uncompressed binary
+/// raster streams never trigger redundant overlapping scans or exhaust `parse_budget`.
+fn scan_dict_span_pass3(
+    raw_bytes: &[u8],
+    start: usize,
+    max_depth: usize,
+    parse_budget: &mut usize,
+    cache: &mut Pass3DictCache,
+) -> Result<Option<(usize, bool)>> {
+    const HAYRO_MAX_NESTING: usize = 512;
+    if let Some(&cached) = cache.spans.get(&start) {
+        return Ok(cached);
+    }
+    if raw_bytes.get(start..start + 2) != Some(b"<<") {
+        return Ok(None);
+    }
+
+    let mut pos = start;
+    let len = raw_bytes.len();
+    let mut dict_depth = 0usize;
+    let mut array_depth = 0usize;
+    // Stack entries: `(open_pos, base_combined_depth, max_combined_depth)`.
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+
+    while pos < len {
+        let b = raw_bytes[pos];
+        if b == b'<' && raw_bytes.get(pos + 1) == Some(&b'<') {
+            charge_preopen_budget(parse_budget, 2)?;
+            let open_pos = pos;
+            pos += 2;
+            dict_depth = dict_depth.saturating_add(1);
+            let combined = dict_depth.saturating_add(array_depth);
+            if let Some(top) = stack.last_mut() {
+                top.2 = top.2.max(combined);
+            }
+            stack.push((open_pos, combined, combined));
+            continue;
+        }
+        if b == b'>' && raw_bytes.get(pos + 1) == Some(&b'>') {
+            charge_preopen_budget(parse_budget, 2)?;
+            pos += 2;
+            dict_depth = dict_depth.saturating_sub(1);
+            if let Some((open_pos, base_combined, max_combined)) = stack.pop() {
+                let standalone_depth = max_combined
+                    .saturating_sub(base_combined)
+                    .saturating_add(1);
+                let res = if standalone_depth > HAYRO_MAX_NESTING {
+                    None
+                } else {
+                    Some((pos, standalone_depth > max_depth))
+                };
+                cache.insert_span(open_pos, res);
+                if let Some(parent) = stack.last_mut() {
+                    parent.2 = parent.2.max(max_combined);
+                }
+                if stack.is_empty() {
+                    return Ok(res);
+                }
+            }
+            continue;
+        }
+        if b == b'[' {
+            charge_preopen_budget(parse_budget, 1)?;
+            pos += 1;
+            array_depth = array_depth.saturating_add(1);
+            let combined = dict_depth.saturating_add(array_depth);
+            if let Some(top) = stack.last_mut() {
+                top.2 = top.2.max(combined);
+            }
+            continue;
+        }
+        if b == b']' {
+            charge_preopen_budget(parse_budget, 1)?;
+            pos += 1;
+            array_depth = array_depth.saturating_sub(1);
+            continue;
+        }
+        if b == b'<' {
+            charge_preopen_budget(parse_budget, 1)?;
+            pos += 1;
+            while pos < len {
+                charge_preopen_budget(parse_budget, 1)?;
+                let hb = raw_bytes[pos];
+                pos += 1;
+                if hb == b'>' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'(' {
+            if cache.unclosed_parens.contains(&pos) {
+                for (open_pos, _, _) in stack {
+                    cache.insert_span(open_pos, None);
+                }
+                return Ok(None);
+            }
+            let mut paren_stack: Vec<usize> = Vec::new();
+            while pos < len {
+                charge_preopen_budget(parse_budget, 1)?;
+                match raw_bytes[pos] {
+                    b'\\' => {
+                        pos += 1;
+                        if pos < len {
+                            charge_preopen_budget(parse_budget, 1)?;
+                            pos += 1;
+                        }
+                    }
+                    b'(' => {
+                        paren_stack.push(pos);
+                        pos += 1;
+                    }
+                    b')' => {
+                        paren_stack.pop();
+                        pos += 1;
+                        if paren_stack.is_empty() {
+                            break;
+                        }
+                    }
+                    _ => {
+                        pos += 1;
+                    }
+                }
+            }
+            if !paren_stack.is_empty() {
+                for p in paren_stack {
+                    cache.insert_unclosed_paren(p);
+                }
+                for (open_pos, _, _) in stack {
+                    cache.insert_span(open_pos, None);
+                }
+                return Ok(None);
+            }
+            continue;
+        }
+        if b == b'%' {
+            while pos < len {
+                charge_preopen_budget(parse_budget, 1)?;
+                let cb = raw_bytes[pos];
+                pos += 1;
+                if cb == b'\n' || cb == b'\r' {
+                    break;
+                }
+            }
+            continue;
+        }
+        charge_preopen_budget(parse_budget, 1)?;
+        pos += 1;
+    }
+
+    for (open_pos, _, _) in stack {
+        cache.insert_span(open_pos, None);
+    }
+    Ok(None)
+}
+
+fn read_dict_pass3<'a>(
+    raw_bytes: &'a [u8],
+    pos: usize,
+    ctx: &ReaderContext<'a>,
+    max_depth: usize,
+    parse_budget: &mut usize,
+    cache: &mut Pass3DictCache,
+) -> Result<Option<(Dict<'a>, usize, bool)>> {
+    let Some((dict_end, exceeded_max_depth)) =
+        scan_dict_span_pass3(raw_bytes, pos, max_depth, parse_budget, cache)?
+    else {
+        return Ok(None);
+    };
+    let slice = &raw_bytes[pos..dict_end];
+    let mut r = Reader::new(slice);
+    let dict = r.read_with_context::<Dict<'a>>(ctx);
+    Ok(dict.map(|d| (d, pos + r.offset(), exceeded_max_depth)))
+}
+
 fn scan_dict_span(
     raw_bytes: &[u8],
     start: usize,
@@ -1839,56 +2046,141 @@ fn verify_lexical_nesting_slice(slice: &[u8], max_depth: usize) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a direct or indirect integer dictionary entry (`/N` or `/First` on an Object Stream)
+/// using exact `(obj_num, gen_num)` pre-open lookup across `xref_map` and `scanned_obj_offsets`.
+/// Fails closed with `Error::BudgetExceeded` if an indirect reference points into an Object Stream,
+/// has > 8 conflicting definitions, or cannot be resolved cleanly.
+fn resolve_direct_or_indirect_usize(
+    dict: &Dict<'_>,
+    key: &[u8],
+    raw_bytes: &[u8],
+    xref_map: &HashMap<ObjectIdentifier, PreopenXrefEntry>,
+    scanned_obj_offsets: &HashMap<ObjectIdentifier, Vec<usize>>,
+    parse_budget: &mut usize,
+) -> Result<Option<Vec<usize>>> {
+    if let Some(val_ref) = dict.get_ref(key) {
+        let target_id: ObjectIdentifier = val_ref.into();
+        let mut out = Vec::new();
+        if let Some(entry) = xref_map.get(&target_id) {
+            match *entry {
+                PreopenXrefEntry::ObjStream(_) => {
+                    return Err(Error::BudgetExceeded(
+                        "PDF Object Stream has indirect metadata stored inside an Object Stream"
+                            .to_string(),
+                    ));
+                }
+                PreopenXrefEntry::Normal(off) => {
+                    if let Some(v) =
+                        read_indirect_u32_exact(raw_bytes, off, target_id, parse_budget)?
+                    {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        if let Some(offsets) = scanned_obj_offsets.get(&target_id) {
+            if offsets.len() > 8 {
+                return Err(Error::BudgetExceeded(
+                    "PDF Object Stream has ambiguous indirect metadata definitions".to_string(),
+                ));
+            }
+            for &off in offsets {
+                if let Some(v) = read_indirect_u32_exact(raw_bytes, off, target_id, parse_budget)? {
+                    if !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err(Error::BudgetExceeded(
+                "PDF Object Stream has unverifiable indirect /N or /First metadata".to_string(),
+            ));
+        }
+        return Ok(Some(out));
+    }
+    Ok(dict.get::<usize>(key).map(|v| vec![v]))
+}
+
 /// Validate nesting depth independently across every bounded member range of a decoded Object
 /// Stream (`/Type /ObjStm`), matching `hayro-syntax/src/xref.rs:991-1026`'s exact offset-table
-/// slicing so an unclosed string or comment in one member can never mask a deeply nested object in
-/// a subsequent member. Falls back to scanning the decoded suffix if `/N` or `/First` is indirect.
+/// slicing (including bounded pre-open resolution of indirect `/N` and `/First`, failing closed on
+/// unverifiable indirect metadata) so an unclosed string or comment in one member can never mask
+/// a deeply nested object in a subsequent member.
+#[allow(clippy::too_many_arguments)]
 fn verify_objstm_members_nesting(
     dict: &Dict<'_>,
     decoded: &[u8],
     max_depth: usize,
     max_entries: usize,
+    raw_bytes: &[u8],
+    xref_map: &HashMap<ObjectIdentifier, PreopenXrefEntry>,
+    scanned_obj_offsets: &HashMap<ObjectIdentifier, Vec<usize>>,
+    parse_budget: &mut usize,
 ) -> Result<()> {
-    if let (Some(num_objects), Some(first_offset)) =
-        (dict.get::<usize>(b"N"), dict.get::<usize>(b"First"))
-    {
-        if num_objects > max_entries {
-            return Err(Error::BudgetExceeded(
-                "PDF Object Stream declares excessive member count".to_string(),
-            ));
+    let n_cands = resolve_direct_or_indirect_usize(
+        dict,
+        b"N",
+        raw_bytes,
+        xref_map,
+        scanned_obj_offsets,
+        parse_budget,
+    )?;
+    let first_cands = resolve_direct_or_indirect_usize(
+        dict,
+        b"First",
+        raw_bytes,
+        xref_map,
+        scanned_obj_offsets,
+        parse_budget,
+    )?;
+
+    if let (Some(ns), Some(firsts)) = (n_cands, first_cands) {
+        let mut any_header_ok = false;
+        for &num_objects in &ns {
+            if num_objects > max_entries {
+                return Err(Error::BudgetExceeded(
+                    "PDF Object Stream declares excessive member count".to_string(),
+                ));
+            }
+            for &first_offset in &firsts {
+                if let Some(header) = decoded.get(..first_offset) {
+                    let mut r = Reader::new(header);
+                    let mut starts: Vec<Option<usize>> = Vec::with_capacity(num_objects);
+                    let mut last_start: Option<usize> = None;
+                    let mut header_ok = true;
+
+                    for _ in 0..num_objects {
+                        r.skip_white_spaces_and_comments();
+                        if r.read_without_context::<u32>().is_none() {
+                            header_ok = false;
+                            break;
+                        }
+                        r.skip_white_spaces_and_comments();
+                        let Some(rel_off) = r.read_without_context::<usize>() else {
+                            header_ok = false;
+                            break;
+                        };
+                        let start = first_offset.checked_add(rel_off).filter(|&s| {
+                            s < decoded.len() && last_start.is_none_or(|last| s > last)
+                        });
+                        last_start = start.or(last_start);
+                        starts.push(start);
+                    }
+
+                    if header_ok {
+                        any_header_ok = true;
+                        let mut end = decoded.len();
+                        for start in starts.into_iter().rev().flatten() {
+                            verify_lexical_nesting_slice(&decoded[start..end], max_depth)?;
+                            end = start;
+                        }
+                    }
+                }
+            }
         }
-        if let Some(header) = decoded.get(..first_offset) {
-            let mut r = Reader::new(header);
-            let mut starts: Vec<Option<usize>> = Vec::with_capacity(num_objects);
-            let mut last_start: Option<usize> = None;
-            let mut header_ok = true;
-
-            for _ in 0..num_objects {
-                r.skip_white_spaces_and_comments();
-                if r.read_without_context::<u32>().is_none() {
-                    header_ok = false;
-                    break;
-                }
-                r.skip_white_spaces_and_comments();
-                let Some(rel_off) = r.read_without_context::<usize>() else {
-                    header_ok = false;
-                    break;
-                };
-                let start = first_offset
-                    .checked_add(rel_off)
-                    .filter(|&s| s < decoded.len() && last_start.is_none_or(|last| s > last));
-                last_start = start.or(last_start);
-                starts.push(start);
-            }
-
-            if header_ok {
-                let mut end = decoded.len();
-                for start in starts.into_iter().rev().flatten() {
-                    verify_lexical_nesting_slice(&decoded[start..end], max_depth)?;
-                    end = start;
-                }
-                return Ok(());
-            }
+        if any_header_ok {
+            return Ok(());
         }
     }
 
@@ -2204,9 +2496,11 @@ fn preflight_raw_object_streams<'a>(
     }
 
     // Pass 3: Exact budgeted mirror of Hayro's `fallback_xref_map_inner` (`xref.rs:84-158`),
-    // skipping already-parsed dicts in O(1) via `known_dict_ends`.
+    // skipping already-parsed dicts in O(1) via `known_dict_ends` and memoizing matched/unclosed
+    // spans across repeated incomplete binary raster tokens via `Pass3DictCache`.
     let mut r = Reader::new(raw_bytes);
     let mut last_obj_num: Option<u32> = None;
+    let mut pass3_cache = Pass3DictCache::new(max_known_dicts);
     while !r.at_end() {
         let cur_pos = r.offset();
         if r.peek_byte().is_some_and(|b| b.is_ascii_digit()) {
@@ -2236,13 +2530,13 @@ fn preflight_raw_object_streams<'a>(
                 r.jump(already_end.max(cur_pos + 2));
                 continue;
             }
-            if let Some((dict, after_dict, exceeded_max_depth)) = read_dict_budgeted_with_mode(
+            if let Some((dict, after_dict, exceeded_max_depth)) = read_dict_pass3(
                 raw_bytes,
                 cur_pos,
                 &ctx,
-                false,
                 limits.max_depth,
                 parse_budget,
+                &mut pass3_cache,
             )? {
                 let is_enc = dict_indicates_encryption(&dict);
                 if is_enc {
@@ -2293,6 +2587,9 @@ fn preflight_raw_object_streams<'a>(
 
     // Pass 4: Slice and enforce bounded decompression on every discovered candidate now that
     // `scanned_obj_offsets` and `has_encrypt` are complete across the entire file.
+    // Track completed ObjStm member-nesting validation separately from `checked_bodies` so
+    // non-XRef streams already decoded during `walk_xref_chain` can never skip member checks.
+    let mut verified_objstm_members: HashSet<(usize, usize)> = HashSet::new();
     for cand in discovered {
         let mut sr = Reader::new(raw_bytes);
         sr.jump(cand.after_dict_offset);
@@ -2344,52 +2641,65 @@ fn preflight_raw_object_streams<'a>(
                 continue;
             }
 
-            if (cand.is_objstm_cand || cand.is_xref_cand)
-                && checked_bodies.insert((body_off, body.len()))
-            {
-                let remaining = limits
-                    .max_total_decompressed_bytes
-                    .saturating_sub(*total_decoded);
-                match decode_raw_bytes_bounded(
-                    body,
-                    &cand.dict,
-                    limits,
-                    remaining,
-                    None,
-                    cand.is_objstm_cand,
-                    None,
-                ) {
-                    Ok((decoded_opt, decoded_len)) => {
-                        *total_decoded = total_decoded.saturating_add(decoded_len);
-                        if *total_decoded > limits.max_total_decompressed_bytes {
+            if cand.is_objstm_cand || cand.is_xref_cand {
+                let first_decode = checked_bodies.insert((body_off, body.len()));
+                let needs_member_check =
+                    cand.is_objstm_cand && verified_objstm_members.insert((body_off, body.len()));
+                if first_decode || needs_member_check {
+                    let remaining = if first_decode {
+                        limits
+                            .max_total_decompressed_bytes
+                            .saturating_sub(*total_decoded)
+                    } else {
+                        limits.max_stream_bytes
+                    };
+                    match decode_raw_bytes_bounded(
+                        body,
+                        &cand.dict,
+                        limits,
+                        remaining,
+                        None,
+                        needs_member_check,
+                        None,
+                    ) {
+                        Ok((decoded_opt, decoded_len)) => {
+                            if first_decode {
+                                *total_decoded = total_decoded.saturating_add(decoded_len);
+                                if *total_decoded > limits.max_total_decompressed_bytes {
+                                    return Err(Error::BudgetExceeded(
+                                        "PDF Object/XRef Streams exceed total decompression budget"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                            if needs_member_check {
+                                if let Some(decoded) = decoded_opt {
+                                    verify_objstm_members_nesting(
+                                        &cand.dict,
+                                        &decoded,
+                                        limits.max_depth,
+                                        max_candidates,
+                                        raw_bytes,
+                                        xref_map,
+                                        &scanned_obj_offsets,
+                                        parse_budget,
+                                    )?;
+                                }
+                            }
+                        }
+                        Err(StreamDecodeErr::BudgetExceeded | StreamDecodeErr::Malformed) => {
                             return Err(Error::BudgetExceeded(
-                                "PDF Object/XRef Streams exceed total decompression budget"
+                                "PDF Object/XRef Stream exceeds decompression budget or failed bounded decode"
                                     .to_string(),
                             ));
                         }
-                        if cand.is_objstm_cand {
-                            if let Some(decoded) = decoded_opt {
-                                verify_objstm_members_nesting(
-                                    &cand.dict,
-                                    &decoded,
-                                    limits.max_depth,
-                                    max_candidates,
-                                )?;
-                            }
+                        Err(StreamDecodeErr::ImageTooLarge) => {
+                            return Err(Error::BudgetExceeded(
+                                "PDF Object/XRef Stream uses disallowed image codec".to_string(),
+                            ));
                         }
+                        Err(StreamDecodeErr::Cancelled) => return Err(Error::Cancelled),
                     }
-                    Err(StreamDecodeErr::BudgetExceeded | StreamDecodeErr::Malformed) => {
-                        return Err(Error::BudgetExceeded(
-                            "PDF Object/XRef Stream exceeds decompression budget or failed bounded decode"
-                                .to_string(),
-                        ));
-                    }
-                    Err(StreamDecodeErr::ImageTooLarge) => {
-                        return Err(Error::BudgetExceeded(
-                            "PDF Object/XRef Stream uses disallowed image codec".to_string(),
-                        ));
-                    }
-                    Err(StreamDecodeErr::Cancelled) => return Err(Error::Cancelled),
                 }
             }
         }
@@ -3758,5 +4068,119 @@ mod security_unit_tests {
             verify_xref_prev_chain(&mask_pdf, depth_lim),
             Err(Error::BudgetExceeded(_))
         ));
+    }
+
+    #[test]
+    fn round13_indirect_objstm_meta_xref_dedup_and_repeated_raster_tokens() {
+        use crate::Document;
+        use pdf_writer::{Name as WName, Pdf as WPdf, Rect as WRect, Ref as WRef};
+
+        let mut depth_lim = Limits::attachment();
+        depth_lim.max_depth = 16;
+
+        // 1. Indirect `/N` and `/First` on `/ObjStm` still preserve per-member isolation
+        //    (Member 1 = unclosed `(`, Member 2 = 17-deep `[[...]]`) AND fail closed when
+        //    indirect `/N` cannot be resolved.
+        let mut two_members = b"10 0 11 2 ".to_vec();
+        let first_two = two_members.len();
+        two_members.extend_from_slice(b"( ");
+        two_members.extend(std::iter::repeat_n(b'[', 17));
+        two_members.extend(std::iter::repeat_n(b']', 17));
+        let comp_two = miniz_oxide::deflate::compress_to_vec_zlib(&two_members, 6);
+
+        let mut ind_meta = b"%PDF-1.7\n".to_vec();
+        ind_meta.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /ObjStm /N 20 0 R /First 21 0 R /Filter /FlateDecode /Length {} >>\nstream\n",
+                comp_two.len()
+            )
+            .as_bytes(),
+        );
+        ind_meta.extend_from_slice(&comp_two);
+        ind_meta.extend_from_slice(
+            format!("\nendstream\nendobj\n20 0 obj\n2\nendobj\n21 0 obj\n{first_two}\nendobj\n")
+                .as_bytes(),
+        );
+        assert!(matches!(
+            verify_xref_prev_chain(&ind_meta, depth_lim),
+            Err(Error::BudgetExceeded(_))
+        ));
+
+        let mut unres_meta = b"%PDF-1.7\n".to_vec();
+        unres_meta.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /ObjStm /N 99 0 R /First 5 /Filter /FlateDecode /Length {} >>\nstream\n",
+                comp_two.len()
+            )
+            .as_bytes(),
+        );
+        unres_meta.extend_from_slice(&comp_two);
+        unres_meta.extend_from_slice(b"\nendstream\nendobj\n");
+        assert!(matches!(
+            verify_xref_prev_chain(&unres_meta, depth_lim),
+            Err(Error::BudgetExceeded(_))
+        ));
+
+        // 2. XRef `/Prev` pointing directly at an `/ObjStm` (decoded during `walk_xref_chain`
+        //    and recorded in `checked_bodies`) must NOT suppress Pass 4 member-nesting validation.
+        let mut prev_objstm = b"%PDF-1.7\n".to_vec();
+        let ostm_off = prev_objstm.len();
+        prev_objstm.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /ObjStm /N 2 /First {first_two} /Filter /FlateDecode /Length {} >>\nstream\n",
+                comp_two.len()
+            )
+            .as_bytes(),
+        );
+        prev_objstm.extend_from_slice(&comp_two);
+        prev_objstm.extend_from_slice(b"\nendstream\nendobj\n");
+        let xoff = prev_objstm.len();
+        prev_objstm.extend_from_slice(
+            format!(
+                "xref\n5 1\n{ostm_off:010} 00000 n \n\
+                 trailer\n<< /Size 6 /Prev {ostm_off} >>\nstartxref\n{xoff}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert!(matches!(
+            verify_xref_prev_chain(&prev_objstm, depth_lim),
+            Err(Error::BudgetExceeded(_))
+        ));
+
+        // 3. Valid uncompressed binary raster image containing 500 repeated incomplete `" << "`
+        //    AND 500 repeated incomplete `" << ( "` tokens (plus 64 KiB raster payload) must open
+        //    cleanly in O(N) without exhausting `parse_budget`.
+        let mut raster = Vec::with_capacity(72 * 1024);
+        for _ in 0..500 {
+            raster.extend_from_slice(b" << ");
+        }
+        for _ in 0..500 {
+            raster.extend_from_slice(b" << ( ");
+        }
+        raster.resize(68 * 1024, 0x7F);
+        let mut rpdf = WPdf::new();
+        rpdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        rpdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = rpdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources().x_objects().pair(WName(b"Im"), WRef::new(5));
+        }
+        rpdf.stream(WRef::new(4), b"/Im Do");
+        {
+            let mut im = rpdf.stream(WRef::new(5), &raster);
+            im.pair(WName(b"Type"), WName(b"XObject"));
+            im.pair(WName(b"Subtype"), WName(b"Image"));
+            im.pair(WName(b"Width"), 256i32);
+            im.pair(WName(b"Height"), (raster.len() / 256) as i32);
+            im.pair(WName(b"ColorSpace"), WName(b"DeviceGray"));
+            im.pair(WName(b"BitsPerComponent"), 8i32);
+        }
+        assert!(
+            Document::open(rpdf.finish(), depth_lim).is_ok(),
+            "valid uncompressed raster with 1000 repeated incomplete `<<` / `<< (` tokens must open cleanly"
+        );
     }
 }

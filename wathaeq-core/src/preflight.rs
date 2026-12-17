@@ -172,6 +172,9 @@ struct FunctionSummary {
     /// Saturating expanded construction count mirroring `hayro-interpret/src/function/type3.rs`,
     /// which recursively constructs every subfunction without memoization.
     expanded_visits: usize,
+    /// Saturating expanded decoded-stream byte cost mirroring `hayro-interpret/src/function/type0.rs`,
+    /// which decodes and materializes Type 0 sample streams on every construction.
+    expanded_decoded_bytes: usize,
     violations: Vec<PreflightViolation>,
 }
 
@@ -179,6 +182,7 @@ struct FunctionSummary {
 struct FormSummary {
     ops: usize,
     decoded_bytes: usize,
+    function_visits: usize,
     subtree_height: usize,
     max_stack_delta: usize,
     violations: Vec<PreflightViolation>,
@@ -195,6 +199,7 @@ struct ImageSummary {
 struct Type3Summary {
     max_charproc_ops: usize,
     max_charproc_bytes: usize,
+    max_charproc_function_visits: usize,
     max_subtree_height: usize,
     violations: Vec<PreflightViolation>,
 }
@@ -830,10 +835,15 @@ fn charge_type3_glyphs(
     }
     let op_cost = glyph_count.saturating_mul(t3.max_charproc_ops);
     let byte_cost = glyph_count.saturating_mul(t3.max_charproc_bytes);
+    let fn_cost = glyph_count.saturating_mul(t3.max_charproc_function_visits);
     *ops_here = ops_here.saturating_add(op_cost);
     *bytes_here = bytes_here.saturating_add(byte_cost);
     ctx.report.total_ops = ctx.report.total_ops.saturating_add(op_cost);
     if ctx.report.total_ops > ctx.limits.max_ops_per_page {
+        ctx.report.record(PreflightViolation::OpBudget);
+    }
+    ctx.function_visits = ctx.function_visits.saturating_add(fn_cost);
+    if ctx.function_visits > ctx.limits.max_ops_per_page.min(16_384) {
         ctx.report.record(PreflightViolation::OpBudget);
     }
     ctx.charge_decoded_bytes(byte_cost);
@@ -913,6 +923,8 @@ fn inspect_shading_object(obj: &Object<'_>, ctx: &mut PreflightCtx<'_>) -> Resul
 /// - a cumulative expanded-construction visit budget (`max_ops_per_page.min(16_384)` -> `OpBudget`)
 ///   mirroring `hayro-interpret/src/function/type3.rs:15-20`, which constructs subfunctions
 ///   recursively without memoization,
+/// - cumulative expanded decoded-byte accounting mirroring `hayro-interpret/src/function/type0.rs`,
+///   which decodes sample streams on every construction,
 /// - active-set cycle detection on `Dict`, `Stream`, and `Array` nodes, and
 /// - depth-aware + cost-aware memoization (`function_memo`) so exponential DAGs are rejected in
 ///   O(V) preflight time BEFORE rendering ever expands them.
@@ -920,47 +932,58 @@ fn inspect_function_or_array(
     obj: &Object<'_>,
     depth: usize,
     ctx: &mut PreflightCtx<'_>,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, usize)> {
     ctx.check_cancel()?;
     let visit_cap = ctx.limits.max_ops_per_page.min(16_384);
     if depth >= ctx.limits.max_depth {
         ctx.function_visits = ctx.function_visits.saturating_add(1);
         ctx.report.record(PreflightViolation::XObjectDepth);
-        return Ok((0, 1));
+        return Ok((0, 1, 0));
     }
 
     let inspect_fn_dict = |dict: &Dict<'_>,
                            stream_opt: Option<&Stream<'_>>,
                            ctx: &mut PreflightCtx<'_>|
-     -> Result<(usize, usize)> {
+     -> Result<(usize, usize, usize)> {
         let key = (dict_identity(dict), false);
         if let Some(summary) = ctx.function_memo.get(&key).cloned() {
             ctx.function_visits = ctx.function_visits.saturating_add(summary.expanded_visits);
             if ctx.function_visits > visit_cap {
                 ctx.report.record(PreflightViolation::OpBudget);
             }
+            ctx.charge_decoded_bytes(summary.expanded_decoded_bytes);
             for v in summary.violations {
                 ctx.report.record(v);
             }
             if depth.saturating_add(summary.subtree_height) >= ctx.limits.max_depth {
                 ctx.report.record(PreflightViolation::XObjectDepth);
             }
-            return Ok((summary.subtree_height, summary.expanded_visits));
+            return Ok((
+                summary.subtree_height,
+                summary.expanded_visits,
+                summary.expanded_decoded_bytes,
+            ));
         }
 
         ctx.function_visits = ctx.function_visits.saturating_add(1);
         if ctx.function_visits > visit_cap {
             ctx.report.record(PreflightViolation::OpBudget);
-            return Ok((0, 1));
+            return Ok((0, 1, 0));
         }
         if !ctx.active_functions.insert(key) {
             ctx.report.record(PreflightViolation::XObjectDepth);
-            return Ok((0, 1));
+            return Ok((0, 1, 0));
         }
         let violations_before = ctx.report.violations.len();
+        let mut expanded_decoded_bytes = 0usize;
         if let Some(stream) = stream_opt {
             // Type 0 (sampled) or Type 4 (PostScript calculator) stream, or stream-backed Type 3.
+            let bytes_before = ctx.report.total_decoded_bytes;
             ctx.verify_aux_stream(stream)?;
+            expanded_decoded_bytes = ctx
+                .report
+                .total_decoded_bytes
+                .saturating_sub(bytes_before);
         }
         let mut max_child_height = 0usize;
         let mut expanded_visits = 1usize;
@@ -972,9 +995,11 @@ fn inspect_function_or_array(
                     ctx.report.record(PreflightViolation::OpBudget);
                     break;
                 }
-                let (child_h, child_cost) = inspect_function_or_array(&sub, depth + 1, ctx)?;
+                let (child_h, child_cost, child_bytes) =
+                    inspect_function_or_array(&sub, depth + 1, ctx)?;
                 max_child_height = max_child_height.max(child_h.saturating_add(1));
                 expanded_visits = expanded_visits.saturating_add(child_cost);
+                expanded_decoded_bytes = expanded_decoded_bytes.saturating_add(child_bytes);
             }
         }
         let new_violations = ctx.report.violations[violations_before..].to_vec();
@@ -984,10 +1009,11 @@ fn inspect_function_or_array(
             FunctionSummary {
                 subtree_height: max_child_height,
                 expanded_visits,
+                expanded_decoded_bytes,
                 violations: new_violations,
             },
         );
-        Ok((max_child_height, expanded_visits))
+        Ok((max_child_height, expanded_visits, expanded_decoded_bytes))
     };
 
     match obj {
@@ -1000,34 +1026,42 @@ fn inspect_function_or_array(
                 if ctx.function_visits > visit_cap {
                     ctx.report.record(PreflightViolation::OpBudget);
                 }
+                ctx.charge_decoded_bytes(summary.expanded_decoded_bytes);
                 for v in summary.violations {
                     ctx.report.record(v);
                 }
                 if depth.saturating_add(summary.subtree_height) >= ctx.limits.max_depth {
                     ctx.report.record(PreflightViolation::XObjectDepth);
                 }
-                return Ok((summary.subtree_height, summary.expanded_visits));
+                return Ok((
+                    summary.subtree_height,
+                    summary.expanded_visits,
+                    summary.expanded_decoded_bytes,
+                ));
             }
             ctx.function_visits = ctx.function_visits.saturating_add(1);
             if ctx.function_visits > visit_cap {
                 ctx.report.record(PreflightViolation::OpBudget);
-                return Ok((0, 1));
+                return Ok((0, 1, 0));
             }
             if !ctx.active_functions.insert(key) {
                 ctx.report.record(PreflightViolation::XObjectDepth);
-                return Ok((0, 1));
+                return Ok((0, 1, 0));
             }
             let violations_before = ctx.report.violations.len();
             let mut max_child_height = 0usize;
             let mut expanded_visits = 1usize;
+            let mut expanded_decoded_bytes = 0usize;
             for item in arr.iter::<Object<'_>>() {
                 if ctx.function_visits > visit_cap {
                     ctx.report.record(PreflightViolation::OpBudget);
                     break;
                 }
-                let (child_h, child_cost) = inspect_function_or_array(&item, depth + 1, ctx)?;
+                let (child_h, child_cost, child_bytes) =
+                    inspect_function_or_array(&item, depth + 1, ctx)?;
                 max_child_height = max_child_height.max(child_h.saturating_add(1));
                 expanded_visits = expanded_visits.saturating_add(child_cost);
+                expanded_decoded_bytes = expanded_decoded_bytes.saturating_add(child_bytes);
             }
             let new_violations = ctx.report.violations[violations_before..].to_vec();
             ctx.active_functions.remove(&key);
@@ -1036,17 +1070,18 @@ fn inspect_function_or_array(
                 FunctionSummary {
                     subtree_height: max_child_height,
                     expanded_visits,
+                    expanded_decoded_bytes,
                     violations: new_violations,
                 },
             );
-            Ok((max_child_height, expanded_visits))
+            Ok((max_child_height, expanded_visits, expanded_decoded_bytes))
         }
         _ => {
             ctx.function_visits = ctx.function_visits.saturating_add(1);
             if ctx.function_visits > visit_cap {
                 ctx.report.record(PreflightViolation::OpBudget);
             }
-            Ok((0, 1))
+            Ok((0, 1, 0))
         }
     }
 }
@@ -1246,6 +1281,7 @@ fn inspect_type3_font<'a>(
     let mut summary = Type3Summary {
         max_charproc_ops: 0,
         max_charproc_bytes: 0,
+        max_charproc_function_visits: 0,
         max_subtree_height: 0,
         violations: Vec::new(),
     };
@@ -1262,6 +1298,7 @@ fn inspect_type3_font<'a>(
         if let Some(glyph_stream) = char_procs.get::<Stream<'a>>(name.as_ref()) {
             // Per `hayro-interpret/src/font/type3.rs:34`, glyph procedures reset text state
             // and execute in a fresh `Context`.
+            let fn_before = ctx.function_visits;
             let (ops, bytes, h, _) = inspect_form_stream(
                 &glyph_stream,
                 effective_res,
@@ -1270,8 +1307,11 @@ fn inspect_type3_font<'a>(
                 FormInvocationMode::Type3CharProc,
                 ctx,
             )?;
+            let fn_delta = ctx.function_visits.saturating_sub(fn_before);
             summary.max_charproc_ops = summary.max_charproc_ops.max(ops);
             summary.max_charproc_bytes = summary.max_charproc_bytes.max(bytes);
+            summary.max_charproc_function_visits =
+                summary.max_charproc_function_visits.max(fn_delta);
             summary.max_subtree_height = summary.max_subtree_height.max(h);
         }
     }
@@ -1340,6 +1380,10 @@ fn inspect_form_stream<'a>(
             if ctx.report.total_ops > ctx.limits.max_ops_per_page {
                 ctx.report.record(PreflightViolation::OpBudget);
             }
+            ctx.function_visits = ctx.function_visits.saturating_add(summary.function_visits);
+            if ctx.function_visits > ctx.limits.max_ops_per_page.min(16_384) {
+                ctx.report.record(PreflightViolation::OpBudget);
+            }
             ctx.charge_decoded_bytes(summary.decoded_bytes);
             return Ok((
                 summary.ops,
@@ -1353,6 +1397,7 @@ fn inspect_form_stream<'a>(
     let violations_before = ctx.report.violations.len();
     let bytes_before = ctx.report.total_decoded_bytes;
     let font_bytes_before = ctx.one_time_font_bytes;
+    let fn_visits_before = ctx.function_visits;
     let decoded = match decode_stream_bounded(
         stream,
         ctx.limits,
@@ -1424,6 +1469,8 @@ fn inspect_form_stream<'a>(
         .saturating_sub(bytes_before)
         .saturating_sub(one_time_fonts_here);
 
+    let fn_visits_here = ctx.function_visits.saturating_sub(fn_visits_before);
+
     if is_indirect {
         ctx.active_forms.remove(&id);
     }
@@ -1431,6 +1478,7 @@ fn inspect_form_stream<'a>(
     if let Some(key) = memo_key {
         if ctx.report.total_ops <= ctx.limits.max_ops_per_page
             && ctx.report.total_decoded_bytes <= ctx.limits.max_total_decompressed_bytes
+            && ctx.function_visits <= ctx.limits.max_ops_per_page.min(16_384)
         {
             let new_violations = ctx.report.violations[violations_before..].to_vec();
             ctx.form_memo.insert(
@@ -1438,6 +1486,7 @@ fn inspect_form_stream<'a>(
                 FormSummary {
                     ops,
                     decoded_bytes: total_bytes,
+                    function_visits: fn_visits_here,
                     subtree_height,
                     max_stack_delta,
                     violations: new_violations,
@@ -4593,6 +4642,163 @@ mod preflight_unit_tests {
         assert!(
             rep_wide.violations.contains(&PreflightViolation::OpBudget),
             "excessive function visits must trigger OpBudget: {rep_wide:?}"
+        );
+    }
+
+    #[test]
+    fn round13_function_decoded_bytes_and_memoized_form_type3_visits() {
+        // 1. Shared Type 0 function stream (40 KiB) expanded 4x across a 2-level stitching DAG
+        //    (F0 -> [F1, F1], F1 -> [S0, S0] => 160 KiB total) must charge expanded decoded bytes
+        //    on memoized cache hits and trigger `DecodeBudget` under a 120 KiB total budget.
+        let mut fn_bytes_lim = Limits::attachment();
+        fn_bytes_lim.max_total_decompressed_bytes = 120 * 1024;
+        let mut fdag = WPdf::new();
+        fdag.catalog(WRef::new(1)).pages(WRef::new(2));
+        fdag.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = fdag.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources()
+                .insert(WName(b"Shading"))
+                .dict()
+                .pair(WName(b"Sh"), WRef::new(5));
+        }
+        fdag.stream(WRef::new(4), b"/Sh sh");
+        {
+            let mut sh = fdag.indirect(WRef::new(5)).dict();
+            sh.pair(WName(b"ShadingType"), 2i32);
+            sh.pair(WName(b"ColorSpace"), WName(b"DeviceRGB"));
+            sh.insert(WName(b"Coords"))
+                .array()
+                .items([0.0f32, 0.0, 100.0, 100.0]);
+            sh.pair(WName(b"Function"), WRef::new(6));
+        }
+        for (id, child) in [(6, 7), (7, 8)] {
+            let mut st = fdag.indirect(WRef::new(id)).dict();
+            st.pair(WName(b"FunctionType"), 3i32);
+            st.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+            st.insert(WName(b"Bounds")).array().item(0.5f32);
+            st.insert(WName(b"Encode"))
+                .array()
+                .items([0.0f32, 1.0, 0.0, 1.0]);
+            let mut fns = st.insert(WName(b"Functions")).array();
+            fns.item(WRef::new(child));
+            fns.item(WRef::new(child));
+        }
+        {
+            let mut s0 = fdag.stream(WRef::new(8), &vec![0u8; 40 * 1024]);
+            s0.pair(WName(b"FunctionType"), 0i32);
+            s0.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+            s0.insert(WName(b"Range")).array().items([0.0f32, 1.0]);
+            s0.insert(WName(b"Size")).array().item(40_960i32);
+            s0.pair(WName(b"BitsPerSample"), 8i32);
+        }
+        let doc_fdag = Document::open(fdag.finish(), fn_bytes_lim).unwrap();
+        let rep_fdag =
+            preflight_page(&doc_fdag.raw_pdf().pages()[0], doc_fdag.limits(), None).unwrap();
+        assert!(
+            rep_fdag.violations.contains(&PreflightViolation::DecodeBudget),
+            "cached function reuse must charge expanded decoded bytes: {rep_fdag:?}"
+        );
+
+        // 2a. Memoized Form invoking `/GS1 gs` (whose `/TR` stitching function costs 5 visits)
+        //     4 times (`4 * 5 = 20 > max_ops_per_page = 16`) must replay `function_visits` and
+        //     trigger `OpBudget`!
+        let mut fn_op_lim = Limits::attachment();
+        fn_op_lim.max_ops_per_page = 16;
+        let mut form_fn = WPdf::new();
+        form_fn.catalog(WRef::new(1)).pages(WRef::new(2));
+        form_fn.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = form_fn.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            let mut res = p.resources();
+            res.x_objects().pair(WName(b"Fm"), WRef::new(5));
+            res.ext_g_states().pair(WName(b"GS1"), WRef::new(6));
+        }
+        form_fn.stream(WRef::new(4), b"/Fm Do /Fm Do /Fm Do /Fm Do");
+        {
+            let mut fm = form_fn.stream(WRef::new(5), b"/GS1 gs");
+            fm.pair(WName(b"Type"), WName(b"XObject"));
+            fm.pair(WName(b"Subtype"), WName(b"Form"));
+            fm.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+        }
+        {
+            let mut gs = form_fn.indirect(WRef::new(6)).dict();
+            gs.pair(WName(b"Type"), WName(b"ExtGState"));
+            gs.pair(WName(b"TR"), WRef::new(7));
+        }
+        {
+            let mut tr = form_fn.indirect(WRef::new(7)).dict();
+            tr.pair(WName(b"FunctionType"), 3i32);
+            let mut fns = tr.insert(WName(b"Functions")).array();
+            for id in 8..12 {
+                fns.item(WRef::new(id));
+            }
+        }
+        for id in 8..12 {
+            let mut leaf = form_fn.indirect(WRef::new(id)).dict();
+            leaf.pair(WName(b"FunctionType"), 2i32);
+        }
+        let doc_ffn = Document::open(form_fn.finish(), fn_op_lim).unwrap();
+        let rep_ffn =
+            preflight_page(&doc_ffn.raw_pdf().pages()[0], doc_ffn.limits(), None).unwrap();
+        assert!(
+            rep_ffn.violations.contains(&PreflightViolation::OpBudget),
+            "repeated memoized Form must replay function_visits and trigger OpBudget: {rep_ffn:?}"
+        );
+
+        // 2b. Repeated Type3 glyph `(aaaa) Tj` whose CharProc invokes `/GS1 gs` (5 visits per
+        //     glyph -> 4 * 5 = 20 > 16) must also replay `function_visits` and trigger `OpBudget`!
+        let mut t3_fn = WPdf::new();
+        t3_fn.catalog(WRef::new(1)).pages(WRef::new(2));
+        t3_fn.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = t3_fn.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            let mut res = p.resources();
+            res.fonts().pair(WName(b"T3"), WRef::new(5));
+            res.ext_g_states().pair(WName(b"GS1"), WRef::new(7));
+        }
+        t3_fn.stream(WRef::new(4), b"BT /T3 12 Tf (aaaa) Tj ET");
+        {
+            let mut f = t3_fn.indirect(WRef::new(5)).dict();
+            f.pair(WName(b"Type"), WName(b"Font"));
+            f.pair(WName(b"Subtype"), WName(b"Type3"));
+            f.insert(WName(b"CharProcs"))
+                .dict()
+                .pair(WName(b"a"), WRef::new(6));
+        }
+        t3_fn.stream(WRef::new(6), b"/GS1 gs");
+        {
+            let mut gs = t3_fn.indirect(WRef::new(7)).dict();
+            gs.pair(WName(b"Type"), WName(b"ExtGState"));
+            gs.pair(WName(b"TR"), WRef::new(8));
+        }
+        {
+            let mut tr = t3_fn.indirect(WRef::new(8)).dict();
+            tr.pair(WName(b"FunctionType"), 3i32);
+            let mut fns = tr.insert(WName(b"Functions")).array();
+            for id in 9..13 {
+                fns.item(WRef::new(id));
+            }
+        }
+        for id in 9..13 {
+            let mut leaf = t3_fn.indirect(WRef::new(id)).dict();
+            leaf.pair(WName(b"FunctionType"), 2i32);
+        }
+        let doc_t3fn = Document::open(t3_fn.finish(), fn_op_lim).unwrap();
+        let rep_t3fn =
+            preflight_page(&doc_t3fn.raw_pdf().pages()[0], doc_t3fn.limits(), None).unwrap();
+        assert!(
+            rep_t3fn.violations.contains(&PreflightViolation::OpBudget),
+            "repeated Type3 glyphs must charge CharProc function_visits and trigger OpBudget: {rep_t3fn:?}"
         );
     }
 }
