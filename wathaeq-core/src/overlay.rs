@@ -75,7 +75,6 @@ impl OverlayKind {
 pub(crate) struct CreatedOcg {
     pub id: u32,
     pub show_on_screen: bool,
-    pub show_on_print: bool,
 }
 
 /// Configuration for non-destructive Headers & Footers.
@@ -1718,7 +1717,6 @@ fn create_ocg(
     Ok(CreatedOcg {
         id,
         show_on_screen,
-        show_on_print,
     })
 }
 

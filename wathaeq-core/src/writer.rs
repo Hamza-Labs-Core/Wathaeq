@@ -1364,6 +1364,18 @@ fn build_xref_subsections(offsets: &BTreeMap<u32, (usize, u16)>) -> Vec<(u32, Ve
 /// and reconcile with `pdf.xref().root_id()` and parsed page IDs for safe incremental saving.
 pub(crate) fn inspect_pdf_base_xref(pdf: &Pdf, limits: Limits) -> Result<BaseXrefInfo> {
     let mut info = inspect_base_xref(pdf.data().as_ref(), limits)?;
+    if !info.complete {
+        return Err(Error::InvalidPdf(
+            "cannot apply incremental update onto a PDF with an incomplete or malformed xref chain"
+                .to_string(),
+        ));
+    }
+    if let Some(t_root) = info.root_ref {
+        info.max_obj_id = info.max_obj_id.max(t_root.obj_number);
+        info.obj_gens
+            .entry(t_root.obj_number)
+            .or_insert(u16::try_from(t_root.gen_number).unwrap_or(0));
+    }
     let root = pdf.xref().root_id();
     info.max_obj_id = info.max_obj_id.max(root.obj_number);
     info.obj_gens

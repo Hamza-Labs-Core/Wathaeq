@@ -1748,65 +1748,72 @@ fn bind_session_inner(
     if let Err(err) = std::thread::Builder::new()
         .name("wathaeq-render".to_string())
         .spawn(move || {
-            let mut cached_epoch = 0u64;
-            let mut render_cache = RenderCache::new();
-            while wake_rx.recv().is_ok() {
+            'worker: loop {
+                let (cached_epoch, doc_arc) = {
+                    let Ok(guard) = worker_doc.lock() else {
+                        return;
+                    };
+                    (guard.0, Arc::clone(&guard.1))
+                };
+                let render_cache = RenderCache::new();
                 loop {
-                    let next = {
-                        let Ok(mut guard) = worker_reqs.lock() else {
-                            return;
-                        };
-                        guard.start()
-                    };
-                    let Some((gen, job, stop)) = next else {
-                        break;
-                    };
-                    let (epoch, doc_arc) = {
-                        let Ok(guard) = worker_doc.lock() else {
-                            return;
-                        };
-                        (guard.0, Arc::clone(&guard.1))
-                    };
-                    if epoch != cached_epoch {
-                        render_cache = RenderCache::new();
-                        cached_epoch = epoch;
-                    }
-                    let opts = RenderOptions {
-                        rotation: job.rotation,
-                        invert_paper: job.invert_paper,
-                        ..Default::default()
-                    };
-                    let res = render_checked_with_cache(
-                        &doc_arc,
-                        job.page,
-                        job.scale(),
-                        opts,
-                        &stop,
-                        &render_cache,
-                    );
-                    if let Ok(mut guard) = worker_reqs.lock() {
-                        guard.finish(gen, job);
-                    }
-                    let outcome = match res {
-                        Ok(rendered) => RenderOutcome::Ready {
-                            gen,
-                            key: job,
-                            pixels: rendered_to_pixels(&rendered),
-                            partial: rendered.partial,
-                        },
-                        Err(Error::Cancelled) => RenderOutcome::Cancelled { gen, key: job },
-                        Err(err) => {
-                            tracing::warn!(page = job.page, %err, "page render failed");
-                            RenderOutcome::Failed { gen }
+                    loop {
+                        let latest_epoch = worker_doc
+                            .lock()
+                            .map(|g| g.0)
+                            .unwrap_or(cached_epoch);
+                        if latest_epoch != cached_epoch {
+                            continue 'worker;
                         }
-                    };
-                    let _ = done_tx.send(outcome);
-                    let weak_clone = weak_for_worker.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = weak_clone.upgrade() {
-                            w.invoke_drain();
+                        let next = {
+                            let Ok(mut guard) = worker_reqs.lock() else {
+                                return;
+                            };
+                            guard.start()
+                        };
+                        let Some((gen, job, stop)) = next else {
+                            break;
+                        };
+                        let opts = RenderOptions {
+                            rotation: job.rotation,
+                            invert_paper: job.invert_paper,
+                            ..Default::default()
+                        };
+                        let res = render_checked_with_cache(
+                            &doc_arc,
+                            job.page,
+                            job.scale(),
+                            opts,
+                            &stop,
+                            &render_cache,
+                        );
+                        if let Ok(mut guard) = worker_reqs.lock() {
+                            guard.finish(gen, job);
                         }
-                    });
+                        let outcome = match res {
+                            Ok(rendered) => RenderOutcome::Ready {
+                                gen,
+                                key: job,
+                                pixels: rendered_to_pixels(&rendered),
+                                partial: rendered.partial,
+                            },
+                            Err(Error::Cancelled) => RenderOutcome::Cancelled { gen, key: job },
+                            Err(err) => {
+                                tracing::warn!(page = job.page, %err, "page render failed");
+                                RenderOutcome::Failed { gen }
+                            }
+                        };
+                        let _ = done_tx.send(outcome);
+                        let weak_clone = weak_for_worker.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_clone.upgrade() {
+                                w.invoke_drain();
+                            }
+                        });
+                    }
+                    if wake_rx.recv().is_err() {
+                        break 'worker;
+                    }
                 }
             }
         })
