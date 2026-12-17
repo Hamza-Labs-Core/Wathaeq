@@ -1523,10 +1523,11 @@ fn read_dict_budgeted<'a>(
 }
 
 /// Given an index `obj_pos` pointing at `b"obj"` in `raw_bytes`, check whether it is preceded by
-/// `<obj_num> <gen_num>` (matching Hayro's `ObjectIdentifier`, including `5 0obj` with no space
-/// before `obj` and `%comment\n` between tokens) within 128 bytes. Returns `(ObjectIdentifier, start)`.
+/// a valid `hayro-syntax` [`ObjectIdentifier`] (`<obj_num> <gen_num> obj`, including comments or
+/// delimiters between/after tokens such as `5%c\n0%c\nobj<<`) within 128 bytes. Returns
+/// `(ObjectIdentifier, start)`.
 fn parse_obj_header_before(raw_bytes: &[u8], obj_pos: usize) -> Option<(ObjectIdentifier, usize)> {
-    // Must be followed by EOF, whitespace, or a PDF delimiter.
+    // Must be followed by EOF, whitespace, or a PDF delimiter (rejects `object`, etc.).
     if raw_bytes
         .get(obj_pos + 3)
         .is_some_and(|&b| !is_pdf_whitespace(b) && !is_pdf_delimiter(b))
@@ -1534,70 +1535,26 @@ fn parse_obj_header_before(raw_bytes: &[u8], obj_pos: usize) -> Option<(ObjectId
         return None;
     }
     let lo = obj_pos.saturating_sub(128);
-
-    // Helper: skip backwards over whitespace and `%...\n` / `%...\r` comments.
-    let skip_ws_and_comments_back = |mut idx: usize| -> usize {
-        loop {
-            while idx > lo && is_pdf_whitespace(raw_bytes[idx - 1]) {
-                idx -= 1;
-            }
-            // If `idx` sits right after a line break (or inside whitespace that followed a line
-            // break), check whether the preceding line contained a `%` comment.
-            if idx < obj_pos && matches!(raw_bytes[idx], b'\n' | b'\r') {
-                let mut line_start = idx;
-                while line_start > lo
-                    && raw_bytes[line_start - 1] != b'\n'
-                    && raw_bytes[line_start - 1] != b'\r'
-                {
-                    line_start -= 1;
-                }
-                if let Some(pct_rel) = raw_bytes[line_start..idx].iter().position(|&b| b == b'%') {
-                    idx = line_start + pct_rel;
-                    continue;
-                }
-            }
-            break idx;
+    let mut p = obj_pos;
+    while p > lo {
+        p -= 1;
+        if !raw_bytes[p].is_ascii_digit() {
+            continue;
         }
-    };
-
-    let i_gen_end = skip_ws_and_comments_back(obj_pos);
-    let mut i = i_gen_end;
-    while i > lo && raw_bytes[i - 1].is_ascii_digit() {
-        i -= 1;
+        if p > 0 && raw_bytes[p - 1].is_ascii_digit() {
+            continue;
+        }
+        if p > 0 && !is_pdf_whitespace(raw_bytes[p - 1]) && !is_pdf_delimiter(raw_bytes[p - 1]) {
+            continue;
+        }
+        let mut verify = Reader::new(&raw_bytes[p..obj_pos + 3]);
+        if let Some(id) = verify.read_without_context::<ObjectIdentifier>() {
+            if verify.at_end() {
+                return Some((id, p));
+            }
+        }
     }
-    if i == i_gen_end || i_gen_end - i > 10 {
-        return None;
-    }
-    let i_num_end = skip_ws_and_comments_back(i);
-    if i_num_end == i {
-        // Must have whitespace or a comment separating obj_num and gen_num.
-        return None;
-    }
-    let mut start = i_num_end;
-    while start > lo && raw_bytes[start - 1].is_ascii_digit() {
-        start -= 1;
-    }
-    if start == i_num_end || i_num_end - start > 10 {
-        return None;
-    }
-    if start > 0
-        && !is_pdf_whitespace(raw_bytes[start - 1])
-        && !is_pdf_delimiter(raw_bytes[start - 1])
-    {
-        return None;
-    }
-
-    // Confirm forward with `hayro-syntax`'s exact `Reader` tokenization.
-    let mut verify = Reader::new(&raw_bytes[start..obj_pos + 3]);
-    let obj_num = verify.read_without_context::<u32>()?;
-    verify.skip_white_spaces_and_comments();
-    let gen_num = verify.read_without_context::<i32>()?;
-    verify.skip_white_spaces_and_comments();
-    verify.forward_tag(b"obj")?;
-    if !verify.at_end() {
-        return None;
-    }
-    Some((ObjectIdentifier::new(obj_num, gen_num), start))
+    None
 }
 
 struct DiscoveredStreamDict<'a> {
@@ -2980,12 +2937,19 @@ mod security_unit_tests {
             Err(Error::BudgetExceeded(_))
         ));
 
-        // 5. `5 0obj` (no space before `obj`) and `5 0%comment\nobj` hidden inside `<< /X ( ... ) >>`.
-        for hdr in ["5 0obj", "5 0%comment\nobj"] {
+        // 5. Comment-separated and delimiter-adjacent Hayro-valid object headers hidden inside
+        //    `<< /X ( ... ) >>` (`5 0%comment\nobj`, `5%c1\n0%c2\nobj`, `(%not) 5 0%c\nobj`, `5 0 obj`
+        //    immediately followed by `<<` with no space).
+        for (hdr, sep) in [
+            ("5 0%comment\nobj", "\n"),
+            ("5%c1\n0%c2\nobj", "\n"),
+            ("(%not-a-comment) 5 0%c\nobj", "\n"),
+            ("5 0 obj", ""),
+        ] {
             let mut hidden = b"%PDF-1.7\n<< /X (\n".to_vec();
             hidden.extend_from_slice(
                 format!(
-                    "{hdr}\n<< /Type /ObjStm /N 1 /First 0 /Filter /FlateDecode /Length {} >>\nstream\n",
+                    "{hdr}{sep}<< /Type /ObjStm /N 1 /First 0 /Filter /FlateDecode /Length {} >>\nstream\n",
                     bomb.len()
                 )
                 .as_bytes(),
