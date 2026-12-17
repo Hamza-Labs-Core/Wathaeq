@@ -46,6 +46,7 @@ slint::slint! {
 
     export component ViewerWindow inherits Window {
         title: "وثائق  ·  Wathaeq";
+        icon: @image-url("../assets/logo.png");
         preferred-width: 1120px;
         preferred-height: 820px;
 

@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="Wathaeq logo" width="64" height="64">
+
 # Wathaeq · وثائق
 
 [![Made with Slint](https://slint.dev/logo/MadeWithSlint-logo-light.svg)](https://slint.dev/)

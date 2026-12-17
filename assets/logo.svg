@@ -1,0 +1,23 @@
+<svg width="128" height="128" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2=".4" y2="1">
+      <stop stop-color="#ffb2ac"/>
+      <stop offset=".53" stop-color="#f47c84"/>
+      <stop offset="1" stop-color="#d74b63"/>
+    </linearGradient>
+    <linearGradient id="ink" x2="0" y2="1">
+      <stop stop-color="#702039"/>
+      <stop offset="1" stop-color="#370f22"/>
+    </linearGradient>
+    <linearGradient id="paper" x2=".2" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#ffe8ed"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#tile)" d="M64 2C90 2 103 2 114 13S126 38 126 64 125 104 114 115 90 126 64 126 25 126 14 115 2 90 2 64 3 24 14 13 38 2 64 2Z"/>
+  <path fill="url(#paper)" d="M29 36Q29 21 44 21H72L99 48V85Q99 100 84 100H44Q29 100 29 85Z"/>
+  <path fill="url(#ink)" d="M72 21L99 48H81Q72 48 72 39Z"/>
+  <path fill="url(#ink)" d="M42 42H61Q64 42 63 45L61 50Q60 52 58 52H41Q38 52 39 49Z"/>
+  <path fill="url(#ink)" d="M42 59H87Q90 59 89 62L87 67Q86 69 84 69H41Q38 69 39 66Z"/>
+  <path fill="url(#ink)" d="M62 77H85V111Q85 114 82 112L73.5 105L65 112Q62 114 62 111Z"/>
+</svg>
