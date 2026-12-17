@@ -913,21 +913,15 @@ mod tests {
         pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
         {
             let mut im1 = pdf.image_xobject(WRef::new(4), &jpg);
-            im1.width(8)
-                .height(8)
-                .bits_per_component(8)
-                .filter(WFilter::DctDecode)
-                .color_space()
-                .device_rgb();
+            im1.width(8).height(8).bits_per_component(8);
+            im1.color_space().device_rgb();
+            im1.filter(WFilter::DctDecode);
         }
         {
             let mut im2 = pdf.image_xobject(WRef::new(5), &rgb_flate);
-            im2.width(4)
-                .height(4)
-                .bits_per_component(8)
-                .filter(WFilter::FlateDecode)
-                .color_space()
-                .device_rgb();
+            im2.width(4).height(4).bits_per_component(8);
+            im2.color_space().device_rgb();
+            im2.filter(WFilter::FlateDecode);
         }
         let mut c = Content::new();
         c.x_object(Name(b"ImJpg"));

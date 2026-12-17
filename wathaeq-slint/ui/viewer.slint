@@ -2,7 +2,7 @@
 // Wathaeq (وثائق) embeddable read-only PDF viewer component.
 // Built from the Wathaeq warm paper-and-ink design system (light & dark, EN LTR & AR RTL).
 
-import { LineEdit, ListView, Slider } from "std-widgets.slint";
+import { LineEdit, ListView, ScrollView, Slider } from "std-widgets.slint";
 
 export struct PageMetrics {
     w: float,
@@ -38,6 +38,14 @@ export struct SignatureEntry {
     detail: string,
     whole-doc: bool,
     verified: bool,
+}
+
+export struct OrganizerCard {
+    page-index: int,
+    base-page: int,
+    label: string,
+    rotation: int,
+    selected: bool,
 }
 
 component ToolBtn inherits Rectangle {
@@ -106,6 +114,27 @@ export component WathaeqViewer inherits Rectangle {
     in property <[OutlineEntry]> outline;
     in property <[AttachmentEntry]> attachments;
     in property <[SignatureEntry]> signatures;
+    in property <[OrganizerCard]> organizer-cards;
+
+    // Phase 2 Organizer, Overlays & Export state
+    in-out property <bool> organize-mode: false;
+    in-out property <bool> inspector-open: true;
+    in property <int> selected-count: 0;
+    in property <bool> dirty: false;
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    in-out property <bool> save-compact: false;
+    in-out property <string> watermark-text: "CONFIDENTIAL";
+    in-out property <float> watermark-opacity: 0.25;
+    in-out property <int> watermark-angle: 45;
+    in-out property <bool> watermark-behind: false;
+    in-out property <bool> watermark-tile: false;
+    in-out property <string> bates-prefix: "DOC-";
+    in-out property <int> bates-start: 1;
+    in-out property <int> export-format: 0; // 0=PNG, 1=JPEG, 2=WebP
+    in-out property <int> export-dpi: 150;
+    in-out property <bool> export-transparent: false;
+    in-out property <bool> export-grayscale: false;
 
     // Interactive view state
     in-out property <bool> dark: false;
@@ -167,6 +196,23 @@ export component WathaeqViewer inherits Rectangle {
     callback confirm-link(string);
     callback about();
 
+    // Phase 2 Organizer, Overlays, Save & Export callbacks
+    callback toggle-page-select(int, bool);
+    callback select-range(string);
+    callback organize-rotate(int);
+    callback organize-rotate-page(int, int);
+    callback organize-move(int);
+    callback organize-delete();
+    callback organize-delete-page(int);
+    callback organize-insert-blank();
+    callback organize-undo();
+    callback organize-redo();
+    callback organize-apply-watermark(string, float, int, bool, bool);
+    callback organize-apply-bates(string, int);
+    callback organize-strip-overlays();
+    callback organize-save(bool);
+    callback organize-export-images(int, int, bool, bool);
+
     // Design tokens (from Wathaeq design direction)
     private property <color> bg-paper: root.dark ? #1c1e1d : #f5f4f0;
     private property <color> bg-toolbar: root.dark ? #232624 : #faf9f7;
@@ -185,10 +231,17 @@ export component WathaeqViewer inherits Rectangle {
     private property <color> accent-green: #16a38d;
     private property <color> accent-amber: #b98900;
     private property <color> accent-coral: #d97758;
+    private property <color> accent-charcoal: root.dark ? #f1f0ec : #171e1c;
+    private property <color> accent-charcoal-ink: root.dark ? #171e1c : #f5f4f0;
+    private property <color> accent-blue-soft: root.dark ? #1676b638 : #1676b61a;
 
     private property <bool> compact: root.width < 760px;
     private property <length> gap: 18px;
     private property <length> sidebar-w: root.sidebar-open ? (root.compact ? 184px : 224px) : 0px;
+    private property <length> inspector-w: (root.organize-mode && root.inspector-open) ? (root.compact ? 236px : 288px) : 0px;
+    private property <int> grid-cols: root.compact ? 2 : 4;
+    private property <length> card-w: 176px;
+    private property <length> card-h: 248px;
     private property <float> dpr: 1px / 1phx;
 
     pure function page-width(i: int) -> float {
@@ -299,7 +352,23 @@ export component WathaeqViewer inherits Rectangle {
                 root.zoom = max(0.25, root.scale / 1.2);
                 return accept;
             }
-            if e.modifiers.control && e.text == "0" {
+            if e.modifiers.control && (e.text == "z" || e.text == "Z") {
+                if e.modifiers.shift {
+                    root.organize-redo();
+                } else {
+                    root.organize-undo();
+                }
+                return accept;
+            }
+            if e.modifiers.control && (e.text == "y" || e.text == "Y") {
+                root.organize-redo();
+                return accept;
+            }
+            if e.modifiers.control && (e.text == "s" || e.text == "S") {
+                root.organize-save(root.save-compact);
+                return accept;
+            }
+            if e.modifiers.control && (e.text == "0") {
                 root.zoom = 0;
                 return accept;
             }
@@ -381,7 +450,70 @@ export component WathaeqViewer inherits Rectangle {
                         color: root.ink-secondary;
                         vertical-alignment: center;
                         overflow: elide;
-                        max-width: 160px;
+                        max-width: 140px;
+                    }
+
+                    // Coral dirty indicator when unsaved edits exist
+                    if root.dirty: Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 3.5px;
+                        background: root.accent-coral;
+                    }
+
+                    // Segmented View Switcher (Reader / Organize)
+                    Rectangle {
+                        height: 30px;
+                        border-radius: 6px;
+                        background: root.bg-chip;
+                        border-width: 1px;
+                        border-color: root.border-hairline;
+
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+                            Rectangle {
+                                height: 24px;
+                                border-radius: 4px;
+                                background: !root.organize-mode ? root.bg-surface : transparent;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: root.rtl ? "قراءة" : "Reader";
+                                        font-size: 11px;
+                                        font-weight: !root.organize-mode ? 600 : 500;
+                                        color: !root.organize-mode ? root.ink-primary : root.ink-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.organize-mode = false; }
+                                }
+                            }
+                            Rectangle {
+                                height: 24px;
+                                border-radius: 4px;
+                                background: root.organize-mode ? root.bg-surface : transparent;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: root.rtl ? "تنظيم" : "Organize";
+                                        font-size: 11px;
+                                        font-weight: root.organize-mode ? 600 : 500;
+                                        color: root.organize-mode ? root.ink-primary : root.ink-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.organize-mode = true; }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -610,6 +742,153 @@ export component WathaeqViewer inherits Rectangle {
             background: root.border-hairline;
         }
 
+        // Phase 2 Secondary Organize Action Bar (44px, visible in Organize mode)
+        if root.organize-mode: Rectangle {
+            height: 44px;
+            background: root.bg-toolbar;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                alignment: space-between;
+
+                // Selection range picker + quick pills
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: start;
+
+                    range-input := LineEdit {
+                        width: root.compact ? 84px : 112px;
+                        height: 28px;
+                        placeholder-text: root.rtl ? "١-٣، ٥" : "1-3, 5";
+                        accepted => { root.select-range(self.text); }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "الكل" : "All";
+                        dark: root.dark;
+                        clicked => { root.select-range("all"); }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "زوجي" : "Even";
+                        dark: root.dark;
+                        clicked => { root.select-range("even"); }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "فردي" : "Odd";
+                        dark: root.dark;
+                        clicked => { root.select-range("odd"); }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "بلا" : "None";
+                        dark: root.dark;
+                        clicked => { root.select-range(""); }
+                    }
+                }
+
+                // Page actions: Undo/Redo, Rotate, Move, Insert Blank, Delete
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: center;
+
+                    ToolBtn {
+                        label: "↶";
+                        dark: root.dark;
+                        active: root.can-undo;
+                        tip: root.rtl ? "تراجع" : "Undo (Ctrl+Z)";
+                        clicked => { root.organize-undo(); }
+                    }
+                    ToolBtn {
+                        label: "↷";
+                        dark: root.dark;
+                        active: root.can-redo;
+                        tip: root.rtl ? "إعادة" : "Redo (Ctrl+Y)";
+                        clicked => { root.organize-redo(); }
+                    }
+                    ToolBtn {
+                        label: "↺";
+                        dark: root.dark;
+                        tip: root.rtl ? "تدوير يسار 90°" : "Rotate 90° CCW";
+                        clicked => { root.organize-rotate(-90); }
+                    }
+                    ToolBtn {
+                        label: "↻";
+                        dark: root.dark;
+                        tip: root.rtl ? "تدوير يمين 90°" : "Rotate 90° CW";
+                        clicked => { root.organize-rotate(90); }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "→" : "←";
+                        dark: root.dark;
+                        tip: root.rtl ? "تحريك للخلف" : "Move earlier";
+                        clicked => { root.organize-move(-1); }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "←" : "→";
+                        dark: root.dark;
+                        tip: root.rtl ? "تحريك للأمام" : "Move later";
+                        clicked => { root.organize-move(1); }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "+ فارغة" : "+ Blank";
+                        dark: root.dark;
+                        clicked => { root.organize-insert-blank(); }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "حذف" : "Delete";
+                        dark: root.dark;
+                        clicked => { root.organize-delete(); }
+                    }
+                }
+
+                // Inspector toggle + Save mode toggle + Primary Save CTA
+                HorizontalLayout {
+                    spacing: 5px;
+                    alignment: end;
+
+                    ToolBtn {
+                        label: root.rtl ? "خصائص" : "Inspector";
+                        dark: root.dark;
+                        active: root.inspector-open;
+                        clicked => { root.inspector-open = !root.inspector-open; }
+                    }
+                    ToolBtn {
+                        label: root.save-compact
+                            ? (root.rtl ? "مضغوط" : "Compact")
+                            : (root.rtl ? "تراكمي" : "Incremental");
+                        dark: root.dark;
+                        tip: root.rtl ? "تبديل وضع الحفظ (تراكمي / مضغوط)" : "Toggle Incremental vs Compact GC save";
+                        clicked => { root.save-compact = !root.save-compact; }
+                    }
+                    Rectangle {
+                        height: 30px;
+                        border-radius: 5px;
+                        background: root.accent-charcoal;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            alignment: center;
+                            Text {
+                                text: root.rtl ? "حفظ" : "Save";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: root.accent-charcoal-ink;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.organize-save(root.save-compact); }
+                        }
+                    }
+                }
+            }
+        }
+        if root.organize-mode: Rectangle {
+            height: 1px;
+            background: root.border-hairline;
+        }
+
         // Persistent truncation notice banner (non-dismissible when document hit max_pages/budget)
         if root.truncation-notice != "": Rectangle {
             background: root.dark ? #3a3118 : #fff6d6;
@@ -697,8 +976,9 @@ export component WathaeqViewer inherits Rectangle {
             vertical-stretch: 1;
             clip: true;
 
-            // Main scrollable PDF canvas (Continuous or Single-Page)
+            // Main scrollable PDF canvas (Continuous or Single-Page — visible in Reader mode)
             book := ListView {
+                visible: !root.organize-mode;
                 x: root.rtl ? 0px : root.sidebar-w;
                 width: max(0px, parent.width - root.sidebar-w);
                 height: max(0px, parent.height - (pan-bar.visible ? pan-bar.height : 0px));
@@ -781,7 +1061,7 @@ export component WathaeqViewer inherits Rectangle {
 
             // Horizontal pan slider when widest page exceeds viewport width (starts from right in RTL)
             pan-bar := Rectangle {
-                visible: root.fit-width-ref * root.scale * 1px > book.width;
+                visible: !root.organize-mode && (root.fit-width-ref * root.scale * 1px > book.width);
                 x: book.x;
                 y: parent.height - 22px;
                 width: book.width;
@@ -797,8 +1077,8 @@ export component WathaeqViewer inherits Rectangle {
                 }
             }
 
-            // Collapsible Sidebar: Thumbnails | Outline | Attachments | Signatures
-            if root.sidebar-open: Rectangle {
+            // Collapsible Sidebar: Thumbnails | Outline | Attachments | Signatures (Reader mode)
+            if !root.organize-mode && root.sidebar-open: Rectangle {
                 x: root.rtl ? parent.width - root.sidebar-w : 0px;
                 width: root.sidebar-w;
                 height: parent.height;
@@ -1033,6 +1313,441 @@ export component WathaeqViewer inherits Rectangle {
                                     font-size: 10px;
                                     color: root.ink-muted;
                                     overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Phase 2 Spacious Page Organizer Grid Viewport (visible in Organize mode)
+            if root.organize-mode: ScrollView {
+                x: root.rtl ? root.inspector-w : 0px;
+                y: 0px;
+                width: max(0px, parent.width - root.inspector-w);
+                height: parent.height;
+                viewport-width: max(0px, parent.width - root.inspector-w);
+                viewport-height: max(
+                    parent.height,
+                    64px + (root.organizer-cards.length == 0
+                        ? 0
+                        : ceil(root.organizer-cards.length / root.grid-cols)) * (root.card-h + 24px)
+                );
+
+                // Selection summary pill at top of grid
+                Rectangle {
+                    x: 24px;
+                    y: 12px;
+                    width: max(0px, parent.width - 48px);
+                    height: 26px;
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Rectangle {
+                            height: 24px;
+                            border-radius: 12px;
+                            background: root.accent-blue-soft;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                Text {
+                                    text: root.rtl
+                                        ? (root.selected-count + " محددة من " + root.organizer-cards.length + " صفحة")
+                                        : (root.selected-count + " selected of " + root.organizer-cards.length + " pages");
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: root.accent-blue;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.dirty
+                                ? (root.rtl ? "● تعديلات غير محفوظة" : "● Unsaved changes")
+                                : (root.rtl ? "محفوظ" : "All changes saved");
+                            font-size: 11px;
+                            color: root.dirty ? root.accent-coral : root.ink-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Multi-column elevated PDF page thumbnail cards
+                for card[i] in root.organizer-cards: Rectangle {
+                    private property <float> col-idx: mod(i, root.grid-cols);
+                    private property <float> row-idx: floor(i / root.grid-cols);
+                    x: root.rtl
+                        ? max(12px, parent.width - 24px - (self.col-idx + 1) * root.card-w - self.col-idx * 20px)
+                        : (24px + self.col-idx * (root.card-w + 20px));
+                    y: 48px + self.row-idx * (root.card-h + 24px);
+                    width: root.card-w;
+                    height: root.card-h;
+
+                    // Elevated card sheet frame with blue selection ring
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: root.card-w;
+                        height: 214px;
+                        border-radius: 4px;
+                        background: root.bg-surface;
+                        border-width: card.selected ? 2px : 1px;
+                        border-color: card.selected ? root.accent-blue : root.border-thumb;
+                        drop-shadow-blur: 14px;
+                        drop-shadow-offset-y: 5px;
+                        drop-shadow-color: root.dark ? #00000055 : #00000014;
+                        clip: true;
+
+                        if card.base-page >= 0: Image {
+                            width: parent.width;
+                            height: parent.height;
+                            source: root.raster(
+                                card.base-page,
+                                0.30 * root.dpr,
+                                true,
+                                2 * card.base-page + 1 < root.versions.length ? root.versions[2 * card.base-page + 1] : 0
+                            );
+                            image-fit: contain;
+                        }
+
+                        if card.base-page < 0: Text {
+                            text: root.rtl ? "صفحة جديدة" : "New Page";
+                            font-size: 11px;
+                            color: root.ink-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        // Card click toggles selection
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.toggle-page-select(card.page-index, true); }
+                        }
+
+                        // Top-start checkbox badge
+                        Rectangle {
+                            x: root.rtl ? parent.width - 28px : 8px;
+                            y: 8px;
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 5px;
+                            background: card.selected ? root.accent-blue : (root.dark ? #232624e8 : #ffffffe8);
+                            border-width: 1.5px;
+                            border-color: card.selected ? root.accent-blue : root.border-hairline;
+                            Text {
+                                text: card.selected ? "✓" : "";
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: #ffffff;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-page-select(card.page-index, true); }
+                            }
+                        }
+
+                        // Quick bottom action strip (Rotate CCW / Rotate CW / Delete)
+                        Rectangle {
+                            x: (parent.width - 90px) / 2;
+                            y: parent.height - 32px;
+                            width: 90px;
+                            height: 26px;
+                            border-radius: 6px;
+                            background: root.dark ? #232624f0 : #faf9f7f0;
+                            border-width: 1px;
+                            border-color: root.border-hairline;
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+                                alignment: center;
+                                ToolBtn {
+                                    label: "↺";
+                                    dark: root.dark;
+                                    clicked => { root.organize-rotate-page(card.page-index, -90); }
+                                }
+                                ToolBtn {
+                                    label: "↻";
+                                    dark: root.dark;
+                                    clicked => { root.organize-rotate-page(card.page-index, 90); }
+                                }
+                                ToolBtn {
+                                    label: "×";
+                                    dark: root.dark;
+                                    clicked => { root.organize-delete-page(card.page-index); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Page label chip + physical page index + rotation badge
+                    HorizontalLayout {
+                        x: 0px;
+                        y: 220px;
+                        width: parent.width;
+                        height: 24px;
+                        spacing: 6px;
+                        alignment: center;
+
+                        Rectangle {
+                            height: 20px;
+                            border-radius: 4px;
+                            background: card.selected ? root.accent-blue : root.bg-chip;
+                            border-width: 1px;
+                            border-color: card.selected ? root.accent-blue : root.border-hairline;
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                Text {
+                                    text: card.label;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: card.selected ? #ffffff : root.ink-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "#" + (card.page-index + 1) + (card.rotation != 0 ? (" · " + card.rotation + "°") : "");
+                            font-size: 11px;
+                            color: root.ink-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // Phase 2 Collapsible Right Inspector Drawer (Watermark, Bates & Export — mirrors to left in RTL)
+            if root.organize-mode && root.inspector-open: Rectangle {
+                x: root.rtl ? 0px : parent.width - root.inspector-w;
+                y: 0px;
+                width: root.inspector-w;
+                height: parent.height;
+                background: root.bg-sidebar;
+                border-width: 1px;
+                border-color: root.border-hairline;
+
+                ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+                    viewport-width: parent.width;
+                    viewport-height: 620px;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+
+                        Text {
+                            text: root.rtl ? "العلامة المائية والترقيم والتصدير" : "Overlays & Export";
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: root.ink-primary;
+                        }
+
+                        // Watermark section
+                        Text {
+                            text: root.rtl ? "علامة مائية" : "Watermark";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: root.ink-secondary;
+                        }
+                        LineEdit {
+                            height: 30px;
+                            text <=> root.watermark-text;
+                            placeholder-text: root.rtl ? "نص العلامة المائية" : "Watermark text";
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: root.rtl ? "الشفافية" : "Opacity";
+                                font-size: 11px;
+                                color: root.ink-secondary;
+                            }
+                            Text {
+                                text: Math.round(root.watermark-opacity * 100) + "%";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: root.ink-primary;
+                            }
+                        }
+                        Slider {
+                            minimum: 0.05;
+                            maximum: 1.0;
+                            value <=> root.watermark-opacity;
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            ToolBtn {
+                                label: "-45°";
+                                dark: root.dark;
+                                active: root.watermark-angle == -45;
+                                clicked => { root.watermark-angle = -45; }
+                            }
+                            ToolBtn {
+                                label: "0°";
+                                dark: root.dark;
+                                active: root.watermark-angle == 0;
+                                clicked => { root.watermark-angle = 0; }
+                            }
+                            ToolBtn {
+                                label: "45°";
+                                dark: root.dark;
+                                active: root.watermark-angle == 45;
+                                clicked => { root.watermark-angle = 45; }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "خلف" : "Behind";
+                                dark: root.dark;
+                                active: root.watermark-behind;
+                                clicked => { root.watermark-behind = !root.watermark-behind; }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "تكرار" : "Tile";
+                                dark: root.dark;
+                                active: root.watermark-tile;
+                                clicked => { root.watermark-tile = !root.watermark-tile; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ToolBtn {
+                                label: root.rtl ? "تطبيق العلامة" : "Apply Watermark";
+                                dark: root.dark;
+                                active: true;
+                                clicked => {
+                                    root.organize-apply-watermark(
+                                        root.watermark-text,
+                                        root.watermark-opacity,
+                                        root.watermark-angle,
+                                        root.watermark-behind,
+                                        root.watermark-tile
+                                    );
+                                }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "إزالة الكل" : "Clear";
+                                dark: root.dark;
+                                clicked => { root.organize-strip-overlays(); }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: root.border-hairline; }
+
+                        // Bates numbering section
+                        Text {
+                            text: root.rtl ? "ترقيم بيتس (Bates)" : "Bates Numbering";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: root.ink-secondary;
+                        }
+                        LineEdit {
+                            height: 30px;
+                            text <=> root.bates-prefix;
+                            placeholder-text: "DOC-";
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "تطبيق ترقيم بيتس" : "Apply Bates Stamp";
+                            dark: root.dark;
+                            active: true;
+                            clicked => { root.organize-apply-bates(root.bates-prefix, root.bates-start); }
+                        }
+
+                        Rectangle { height: 1px; background: root.border-hairline; }
+
+                        // Export Images section
+                        Text {
+                            text: root.rtl ? "تصدير الصفحات كصور" : "Export Pages as Images";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: root.ink-secondary;
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            ToolBtn {
+                                label: "PNG";
+                                dark: root.dark;
+                                active: root.export-format == 0;
+                                clicked => { root.export-format = 0; }
+                            }
+                            ToolBtn {
+                                label: "JPEG";
+                                dark: root.dark;
+                                active: root.export-format == 1;
+                                clicked => { root.export-format = 1; }
+                            }
+                            ToolBtn {
+                                label: "WebP";
+                                dark: root.dark;
+                                active: root.export-format == 2;
+                                clicked => { root.export-format = 2; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            ToolBtn {
+                                label: "72";
+                                dark: root.dark;
+                                active: root.export-dpi == 72;
+                                clicked => { root.export-dpi = 72; }
+                            }
+                            ToolBtn {
+                                label: "150";
+                                dark: root.dark;
+                                active: root.export-dpi == 150;
+                                clicked => { root.export-dpi = 150; }
+                            }
+                            ToolBtn {
+                                label: "300";
+                                dark: root.dark;
+                                active: root.export-dpi == 300;
+                                clicked => { root.export-dpi = 300; }
+                            }
+                            ToolBtn {
+                                label: "600";
+                                dark: root.dark;
+                                active: root.export-dpi == 600;
+                                clicked => { root.export-dpi = 600; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ToolBtn {
+                                label: root.rtl ? "خلفية شفافة" : "Transparent";
+                                dark: root.dark;
+                                active: root.export-transparent;
+                                clicked => { root.export-transparent = !root.export-transparent; }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "رمادي" : "Grayscale";
+                                dark: root.dark;
+                                active: root.export-grayscale;
+                                clicked => { root.export-grayscale = !root.export-grayscale; }
+                            }
+                        }
+                        Rectangle {
+                            height: 34px;
+                            border-radius: 5px;
+                            background: root.accent-blue;
+                            HorizontalLayout {
+                                alignment: center;
+                                Text {
+                                    text: root.rtl ? "تصدير الصور" : "Export Images";
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: #ffffff;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.organize-export-images(
+                                        root.export-format,
+                                        root.export-dpi,
+                                        root.export-transparent,
+                                        root.export-grayscale
+                                    );
                                 }
                             }
                         }

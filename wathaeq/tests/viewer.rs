@@ -183,5 +183,55 @@ fn headless_viewer_lazy_raster_rtl_mirroring_dark_truncation_and_password_overla
     viewer.invoke_unlock_password("secret".into());
     assert_eq!(unlocked_pw.borrow().as_deref(), Some("secret"));
 
+    // 6. Phase 2 Page Organizer Grid & Inspector Drawer renders cleanly in both EN LTR and AR RTL!
+    viewer.set_password_required(false);
+    viewer.set_organize_mode(true);
+    viewer.set_inspector_open(true);
+    viewer.set_dirty(true);
+    viewer.set_can_undo(true);
+    let cards = std::rc::Rc::new(slint::VecModel::from(vec![
+        wathaeq_slint::OrganizerCard {
+            page_index: 0,
+            base_page: 0,
+            label: "i".into(),
+            rotation: 0,
+            selected: true,
+        },
+        wathaeq_slint::OrganizerCard {
+            page_index: 1,
+            base_page: 1,
+            label: "ii".into(),
+            rotation: 90,
+            selected: false,
+        },
+        wathaeq_slint::OrganizerCard {
+            page_index: 2,
+            base_page: 2,
+            label: "1".into(),
+            rotation: 0,
+            selected: true,
+        },
+    ]));
+    viewer.set_organizer_cards(cards.into());
+    viewer.set_selected_count(2);
+    viewer.set_rtl(false);
+    viewer.set_dark(false);
+    platform::update_timers_and_animations();
+    viewer.window().request_redraw();
+    let mut org_ltr_buf = SharedPixelBuffer::<Rgb8Pixel>::new(1120, 820);
+    assert!(surface.draw_if_needed(|renderer| {
+        renderer.render(org_ltr_buf.make_mut_slice(), 1120);
+    }));
+
+    // Mirror to Arabic RTL + dark theme in Organize mode
+    viewer.set_rtl(true);
+    viewer.set_dark(true);
+    platform::update_timers_and_animations();
+    viewer.window().request_redraw();
+    let mut org_rtl_buf = SharedPixelBuffer::<Rgb8Pixel>::new(1120, 820);
+    assert!(surface.draw_if_needed(|renderer| {
+        renderer.render(org_rtl_buf.make_mut_slice(), 1120);
+    }));
+
     viewer.hide().unwrap();
 }

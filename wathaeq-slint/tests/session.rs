@@ -301,3 +301,59 @@ fn truncation_notice_and_unverified_signature_labels_are_honest_in_en_and_ar() {
     assert_eq!(label_en_t, "Scan incomplete");
     assert_eq!(label_ar_t, "فحص غير مكتمل");
 }
+
+#[test]
+fn session_phase2_organizer_selection_rotate_insert_delete_overlays_undo_and_save() {
+    use wathaeq_core::{Document, ImageFormat, SaveMode};
+
+    let mut pdf = Pdf::new();
+    pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+    pdf.pages(Ref::new(2))
+        .kids([Ref::new(3), Ref::new(4), Ref::new(5)])
+        .count(3);
+    for p_ref in [Ref::new(3), Ref::new(4), Ref::new(5)] {
+        let mut p = pdf.page(p_ref);
+        p.media_box(WriterRect::new(0.0, 0.0, 300.0, 400.0));
+        p.parent(Ref::new(2));
+    }
+    let raw = pdf.finish();
+
+    let mut session = Session::open_with_limits(raw.clone(), Limits::standalone(), "org.pdf".to_string())
+        .expect("open organizer session");
+    assert_eq!(session.organizer_cards().len(), 3);
+    assert!(!session.edit_session().is_dirty());
+
+    // Select range using Arabic-Indic numerals ("١، ٣") -> pages 0 and 2
+    assert_eq!(session.select_organizer_range("١، ٣").unwrap(), 2);
+    assert_eq!(session.selected_organizer_pages(), vec![0, 2]);
+
+    // Rotate selected pages 90 CW, insert blank page, apply watermark & Bates
+    session.organize_rotate(90).unwrap();
+    assert!(session.edit_session().is_dirty());
+    assert_eq!(session.organizer_cards()[0].rotation, 90);
+    assert_eq!(session.organizer_cards()[1].rotation, 0);
+    assert_eq!(session.organizer_cards()[2].rotation, 90);
+
+    session.organize_insert_blank().unwrap();
+    assert_eq!(session.organizer_cards().len(), 4);
+
+    session.organize_apply_watermark("CONFIDENTIAL".to_string(), 0.25, 45, false, false);
+    session.organize_apply_bates("WTH-".to_string(), 1);
+
+    // Compact save produces a 4-page PDF with rotated pages & overlays
+    let saved = session.save_edited_bytes(SaveMode::Compact).unwrap();
+    assert!(!session.edit_session().is_dirty());
+    let reopened = Document::open(saved, Limits::standalone()).unwrap();
+    assert_eq!(reopened.page_count(), 4);
+    assert_eq!(reopened.page_info(0).unwrap().rotation, 90);
+    assert!(reopened.page_text(0).unwrap().text.contains("WTH-000001"));
+
+    // Export images from Session works for PNG
+    let exported = session.export_images(ImageFormat::Png, 72, false, false).unwrap();
+    assert!(!exported.is_empty());
+    assert!(exported[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Undo restores clean prior states
+    assert!(session.organize_undo());
+    assert!(session.organize_redo());
+}
