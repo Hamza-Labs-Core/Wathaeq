@@ -3132,13 +3132,15 @@ fn copy_base_annots_incremental(
     Ok(preserved)
 }
 
+type ResolvedPdfObj = (Option<(u32, u16)>, PdfVal);
+
 /// Resolve a `PdfVal` that may be an indirect reference from either `builder` or `base_xref`.
 fn resolve_pdf_val(
     builder: &PdfBuilder,
     base_xref: Option<&XRef>,
     val: &PdfVal,
     max_depth: usize,
-) -> Result<Option<(Option<(u32, u16)>, PdfVal)>> {
+) -> Result<Option<ResolvedPdfObj>> {
     match val {
         PdfVal::Ref(id, gen) => {
             if let Some(obj) = builder.get_object(*id) {

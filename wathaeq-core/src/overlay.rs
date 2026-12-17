@@ -1210,7 +1210,7 @@ fn parse_ttf_gsub(
                                 let (Some(lig_gid), Some(comp_cnt)) = (u16_at(lig_off), u16_at(lig_off + 2).map(usize::from)) else {
                                     continue;
                                 };
-                                if comp_cnt >= 2 && comp_cnt <= 8 {
+                                if (2..=8).contains(&comp_cnt) {
                                     let mut rest = Vec::with_capacity(comp_cnt - 1);
                                     for c in 0..comp_cnt - 1 {
                                         if let Some(cg) = u16_at(lig_off + 4 + c * 2) {
