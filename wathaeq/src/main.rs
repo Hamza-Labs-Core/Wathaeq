@@ -468,7 +468,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 return Err("merge requires at least one input PDF or image".to_string());
             }
             enum Loaded {
-                Pdf(Document, String),
+                Pdf(Box<Document>, String),
                 Img(Vec<u8>, String),
             }
             let mut loaded = Vec::with_capacity(inputs.len());
@@ -484,14 +484,14 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 } else {
                     let doc = Document::open_with_password(raw, &password, limits)
                         .map_err(|e| e.to_string())?;
-                    loaded.push(Loaded::Pdf(doc, title));
+                    loaded.push(Loaded::Pdf(Box::new(doc), title));
                 }
             }
             let merge_inputs: Vec<MergeInput<'_>> = loaded
                 .iter()
                 .map(|item| match item {
                     Loaded::Pdf(doc, title) => MergeInput::Pdf {
-                        doc,
+                        doc: doc.as_ref(),
                         pages: None,
                         bookmark_title: title.clone(),
                     },
