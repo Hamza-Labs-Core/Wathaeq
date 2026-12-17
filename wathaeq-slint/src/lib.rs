@@ -926,9 +926,24 @@ impl Session {
     }
 
     /// Enqueue a PDF or raster image buffer for ordered cross-document merging, enforcing an
-    /// aggregate memory cap (`4 × max_input_bytes`) across all queued buffers.
+    /// aggregate memory cap (`4 × max_input_bytes`) across all queued buffers and rejecting empty
+    /// or over-budget page selections.
     pub fn merge_queue_add(&mut self, item: MergeQueueItem) -> Result<()> {
-        let max_queue_bytes = self.edit.limits().max_input_bytes.saturating_mul(4);
+        let limits = self.edit.limits();
+        if let Some(ref sel) = item.pages {
+            if sel.is_empty() {
+                return Err(Error::InvalidPdf(
+                    "page selection cannot be empty".to_string(),
+                ));
+            }
+            if sel.len() > limits.max_pages {
+                return Err(Error::BudgetExceeded(format!(
+                    "queued page selection exceeds max_pages ({})",
+                    limits.max_pages
+                )));
+            }
+        }
+        let max_queue_bytes = limits.max_input_bytes.saturating_mul(4);
         let next_total = self.merge_queue_bytes().saturating_add(item.bytes.len());
         if next_total > max_queue_bytes {
             return Err(Error::BudgetExceeded(format!(
@@ -977,9 +992,30 @@ impl Session {
             return Ok(0);
         }
         let limits = self.edit.limits();
+        let min_queued_pages: usize = items
+            .iter()
+            .fold(0usize, |acc, item| {
+                acc.saturating_add(item.pages.as_ref().map_or(1, Vec::len))
+            });
+        if self.edit.page_count().saturating_add(min_queued_pages) > limits.max_pages {
+            self.merge_queue = items;
+            return Err(Error::BudgetExceeded(format!(
+                "merged page count exceeds max_pages ({})",
+                limits.max_pages
+            )));
+        }
         let mut staged: Vec<AtomicInsertSource> = Vec::with_capacity(items.len());
+        let mut running_pages = self.edit.page_count();
         for item in &items {
             if item.bytes.starts_with(b"%PDF-") {
+                if let Some(ref sel) = item.pages {
+                    if sel.is_empty() {
+                        self.merge_queue = items;
+                        return Err(Error::InvalidPdf(
+                            "page selection cannot be empty".to_string(),
+                        ));
+                    }
+                }
                 let doc = match Document::open_with_password(
                     item.bytes.to_vec(),
                     &item.password,
@@ -991,6 +1027,15 @@ impl Session {
                         return Err(err);
                     }
                 };
+                let add_n = item.pages.as_ref().map_or_else(|| doc.page_count(), Vec::len);
+                running_pages = running_pages.saturating_add(add_n);
+                if running_pages > limits.max_pages {
+                    self.merge_queue = items;
+                    return Err(Error::BudgetExceeded(format!(
+                        "merged page count exceeds max_pages ({})",
+                        limits.max_pages
+                    )));
+                }
                 staged.push(AtomicInsertSource::Pdf {
                     label: item.label.clone(),
                     doc,
@@ -1002,6 +1047,14 @@ impl Session {
                     return Err(Error::InvalidPdf(
                         "page range selection is only supported for PDF files".to_string(),
                     ));
+                }
+                running_pages = running_pages.saturating_add(1);
+                if running_pages > limits.max_pages {
+                    self.merge_queue = items;
+                    return Err(Error::BudgetExceeded(format!(
+                        "merged page count exceeds max_pages ({})",
+                        limits.max_pages
+                    )));
                 }
                 staged.push(AtomicInsertSource::Image {
                     label: item.label.clone(),
@@ -1874,7 +1927,8 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
 }
 
 type SaveSink = Box<dyn Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String>>;
-type ExportPageSink = Arc<dyn Fn(ExportedPageImage) -> std::result::Result<(), String> + Send + Sync>;
+type ExportPageSink =
+    Arc<dyn Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String> + Send + Sync>;
 type RefreshReader = Rc<dyn Fn(&ViewerWindow, &mut Session)>;
 
 /// Build and wire a standalone editable `ViewerWindow` with disk save and streaming per-page image
@@ -1883,7 +1937,10 @@ pub fn window_editable(
     session: Session,
     rtl: bool,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage) -> std::result::Result<(), String> + Send + Sync + 'static,
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
     let win = ViewerWindow::new()?;
     bind_session_inner(
@@ -1914,7 +1971,10 @@ pub fn window_locked_editable(
     filename: String,
     rtl: bool,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage) -> std::result::Result<(), String> + Send + Sync + 'static,
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
     window_locked_inner(
         bytes,
@@ -3367,6 +3427,7 @@ fn bind_session_inner(
                     return;
                 }
                 let doc_arc = Arc::clone(s.document());
+                let extra_paths: Arc<[PathBuf]> = Arc::from(s.contributing_paths());
                 let pages: Option<Vec<usize>> = if s.selected_pages.is_empty() {
                     None
                 } else {
@@ -3428,7 +3489,7 @@ fn bind_session_inner(
                                 if cancel.load(Ordering::Relaxed) {
                                     return Err(Error::Cancelled);
                                 }
-                                sink(img).map_err(Error::InvalidPdf)
+                                sink(img, &extra_paths).map_err(Error::InvalidPdf)
                             },
                         )
                         .map_err(|e| format!("{e}"));

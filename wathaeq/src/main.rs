@@ -111,7 +111,43 @@ fn resolve_safe_edited_output_path(
     }
     for n in 2usize..=10_000 {
         let candidate = parent.join(format!("{stem}-edited-{n}.pdf"));
-        if !collides(&candidate) {
+        if !collides(&candidate) && !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("Refusing to overwrite any contributing input file".to_string())
+}
+
+/// Resolve a non-colliding page-image export path next to `base_path`, verifying the chosen path
+/// never aliases `base_path` or any contributing imported/merged source file (e.g., an imported
+/// `report-page-0001.png`), and never clobbers unrelated pre-existing files on collision fallback.
+fn resolve_safe_export_page_path(
+    base_path: &Path,
+    page: usize,
+    ext: &str,
+    extra_inputs: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document");
+    let parent = base_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let collides = |candidate: &Path| -> bool {
+        same_file_target(base_path, candidate)
+            || extra_inputs.iter().any(|p| same_file_target(p, candidate))
+    };
+
+    let first = parent.join(format!("{stem}-page-{:04}.{ext}", page + 1));
+    if !collides(&first) {
+        return Ok(first);
+    }
+    for n in 2usize..=10_000 {
+        let candidate = parent.join(format!("{stem}-page-{:04}-{n}.{ext}", page + 1));
+        if !collides(&candidate) && !candidate.exists() {
             return Ok(candidate);
         }
     }
@@ -1643,7 +1679,7 @@ fn run() -> ExitCode {
             Ok(r) => r,
             Err(err) => {
                 tracing::error!(page = page_idx, %err, "failed to render PDF page");
-                eprintln!("Failed to render page {}: {err}", cli.page);
+                eprintln!("Failed to render requested page: {err}");
                 return ExitCode::from(1);
             }
         };
@@ -1713,23 +1749,15 @@ fn run() -> ExitCode {
         }
     };
     let make_export_sink = |base_path: PathBuf| {
-        move |img: wathaeq_render::ExportedPageImage| -> std::result::Result<(), String> {
-            let stem = base_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("document");
-            let parent = base_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let out = parent.join(format!(
-                "{stem}-page-{:04}.{}",
-                img.page + 1,
-                img.format.extension()
-            ));
-            if same_file_target(&base_path, &out) {
-                return Err("Refusing to overwrite input PDF".to_string());
-            }
+        move |img: wathaeq_render::ExportedPageImage,
+              extra_inputs: &[PathBuf]|
+              -> std::result::Result<(), String> {
+            let out = resolve_safe_export_page_path(
+                &base_path,
+                img.page,
+                img.format.extension(),
+                extra_inputs,
+            )?;
             write_atomic(&out, &img.bytes)
                 .map_err(|e| format!("Export failed ({:?})", e.kind()))?;
             tracing::debug!(page = img.page, "exported page image atomically");
@@ -2238,6 +2266,35 @@ mod cli_tests {
             "save output must never collide with a contributing merged source"
         );
         assert_eq!(chosen, dir.join("report-edited-2.pdf"));
+
+        // 12b. Round 5: fallback numbering MUST NOT overwrite unrelated pre-existing files,
+        //      and page-image export protects contributing imported images & existing fallbacks!
+        let existing_fallback = dir.join("report-edited-2.pdf");
+        std::fs::write(&existing_fallback, b"unrelated-pdf").unwrap();
+        let chosen2 =
+            resolve_safe_edited_output_path(&report_base, std::slice::from_ref(&report_merged))
+                .unwrap();
+        assert_eq!(
+            chosen2,
+            dir.join("report-edited-3.pdf"),
+            "fallback must skip unrelated existing report-edited-2.pdf"
+        );
+        let imported_png = dir.join("report-page-0001.png");
+        let existing_exp_fallback = dir.join("report-page-0001-2.png");
+        std::fs::write(&imported_png, b"imported-img").unwrap();
+        std::fs::write(&existing_exp_fallback, b"unrelated-img").unwrap();
+        let exp_out = resolve_safe_export_page_path(
+            &report_base,
+            0,
+            "png",
+            std::slice::from_ref(&imported_png),
+        )
+        .unwrap();
+        assert_eq!(
+            exp_out,
+            dir.join("report-page-0001-3.png"),
+            "image export must protect imported source and skip unrelated existing fallback"
+        );
 
         // 13. Round 4: CLI diagnostics must NEVER echo raw invalid option values!
         let sentinel = "RAW_SENTINEL_VAL_99";

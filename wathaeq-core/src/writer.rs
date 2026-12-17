@@ -1291,7 +1291,15 @@ pub fn write_incremental_update(
         max_id = max_id.max(info_num);
     }
     for (&id, val) in updates {
-        let gen = obj_gens.get(&id).copied().unwrap_or(0);
+        let gen = match obj_gens.get(&id).copied() {
+            Some(g) => g,
+            None if id > prev_max_id => 0,
+            None => {
+                return Err(Error::InvalidPdf(format!(
+                    "incremental update is missing generation number for existing object {id}"
+                )));
+            }
+        };
         max_id = max_id.max(id);
         offsets.insert(id, (out.len(), gen));
         write_indirect_object(&mut out, id, gen, val);
@@ -1999,5 +2007,78 @@ mod tests {
             PdfBuilder::try_with_start_after(u32::MAX),
             Err(Error::BudgetExceeded(_))
         ));
+    }
+
+    #[test]
+    fn round5_incremental_rejects_missing_existing_gen() {
+        let mut b = PdfBuilder::new();
+        let cat = b.alloc_id();
+        let pages = b.alloc_id();
+        let page = b.alloc_id();
+        b.set_object(
+            page,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+            ]),
+        );
+        b.set_object(
+            pages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(page)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        b.set_object(
+            cat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+            ]),
+        );
+        b.set_catalog_id(cat);
+        let raw = b.finish_compact(Limits::standalone()).unwrap();
+        let doc = Document::open(raw.clone(), Limits::standalone()).unwrap();
+        let info = inspect_pdf_base_xref(doc.raw_pdf(), Limits::standalone()).unwrap();
+
+        // Missing generation for an existing object (`id <= prev_max_id`) must fail closed.
+        let mut bad_gens = info.obj_gens.clone();
+        bad_gens.remove(&page);
+        let mut updates = BTreeMap::new();
+        updates.insert(page, PdfVal::Dict(vec![(b"Type".to_vec(), PdfVal::name(b"Page"))]));
+        let err = write_incremental_update(
+            &raw,
+            false,
+            &updates,
+            &bad_gens,
+            (cat, 0),
+            None,
+            info.max_obj_id,
+            info.startxref_offset,
+            info.uses_xref_stream,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidPdf(_)), "expected InvalidPdf, got {err:?}");
+
+        // Newly allocated object (`id > prev_max_id`) may omit `obj_gens` and defaults to gen 0.
+        let new_id = info.max_obj_id + 1;
+        let mut new_updates = BTreeMap::new();
+        new_updates.insert(new_id, PdfVal::Int(42));
+        let ok = write_incremental_update(
+            &raw,
+            false,
+            &new_updates,
+            &info.obj_gens,
+            (cat, 0),
+            None,
+            info.max_obj_id,
+            info.startxref_offset,
+            info.uses_xref_stream,
+        )
+        .expect("new object id > prev_max_id must succeed with gen 0");
+        assert!(String::from_utf8_lossy(&ok[raw.len()..]).contains(&format!("{new_id} 0 obj")));
     }
 }

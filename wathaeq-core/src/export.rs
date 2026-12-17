@@ -742,6 +742,7 @@ fn decode_pdf_image_stream(
                 width,
                 height,
                 channels,
+                bpc,
             )?),
             _ => {
                 return Err(Error::InvalidPdf(format!(
@@ -1020,6 +1021,15 @@ fn decode_explicit_mask_alpha(
             "embedded image /Mask stream exceeds max_image_pixels".to_string(),
         ));
     }
+    let is_image_mask = dict
+        .get::<bool>(b"ImageMask")
+        .or_else(|| dict.get::<bool>(b"IM"))
+        .unwrap_or(false);
+    if !is_image_mask {
+        return Err(Error::InvalidPdf(
+            "embedded image explicit /Mask stream must declare /ImageMask true".to_string(),
+        ));
+    }
     let m_bpc = dict
         .get::<i32>(b"BitsPerComponent")
         .or_else(|| dict.get::<i32>(b"BPC"))
@@ -1099,9 +1109,19 @@ fn decode_explicit_mask_alpha(
         Error::InvalidPdf("embedded image /Mask sample buffer is truncated or invalid".to_string())
     })?;
     // ISO 32000-1 §8.9.6.2 & §8.9.6.3: default /Decode is [0 1]; mapped value 0 paints (opaque 255),
-    // mapped value 1 masks out (transparent 0).
-    let m_decode = read_decode_array(dict, 2);
-    let (dmin, dmax) = m_decode.as_ref().map(|d| (d[0], d[1])).unwrap_or((0.0, 1.0));
+    // mapped value 1 masks out (transparent 0). Reject malformed /Decode explicitly instead of
+    // silently falling back to [0 1].
+    let (dmin, dmax) = if dict.contains_key(b"Decode") || dict.contains_key(b"D") {
+        let d = read_decode_array(dict, 2).ok_or_else(|| {
+            Error::InvalidPdf(
+                "embedded image /Mask stream has malformed /Decode array (expected 2 finite numbers)"
+                    .to_string(),
+            )
+        })?;
+        (d[0], d[1])
+    } else {
+        (0.0, 1.0)
+    };
     let src_alpha: Vec<u8> = samples
         .into_iter()
         .map(|s| {
@@ -1137,16 +1157,18 @@ fn decode_color_key_mask_alpha(
     width: u32,
     height: u32,
     channels: usize,
+    bpc: u8,
 ) -> Result<Vec<u8>> {
+    let max_sample = ((1u32 << bpc) - 1) as i32;
     let mut bounds: Vec<i32> = Vec::new();
     for item in arr.iter::<HObject<'_>>() {
         match item {
             HObject::Number(n) => {
                 let v = n.as_f64();
-                if !v.is_finite() || v.fract() != 0.0 || v < 0.0 || v > f64::from(u16::MAX) {
-                    return Err(Error::InvalidPdf(
-                        "embedded image color-key /Mask contains invalid integer bound".to_string(),
-                    ));
+                if !v.is_finite() || v.fract() != 0.0 || v < 0.0 || v > f64::from(max_sample) {
+                    return Err(Error::InvalidPdf(format!(
+                        "embedded image color-key /Mask bound out of range for {bpc}-bit component (0..={max_sample})"
+                    )));
                 }
                 bounds.push(v as i32);
             }
@@ -1163,6 +1185,14 @@ fn decode_color_key_mask_alpha(
             bounds.len(),
             channels
         )));
+    }
+    for c in 0..channels {
+        if bounds[c * 2] > bounds[c * 2 + 1] {
+            return Err(Error::InvalidPdf(
+                "embedded image color-key /Mask has reversed [min max] range (min > max)"
+                    .to_string(),
+            ));
+        }
     }
     let px_count = (width as usize).saturating_mul(height as usize);
     let mut alpha = Vec::with_capacity(px_count);
@@ -2027,7 +2057,7 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
             let mut img_bpc: Option<u64> = None;
             let mut img_channels: Option<u64> = None;
             let mut img_is_mask = false;
-            let mut img_filtered = false;
+            let mut img_filters: Vec<Vec<u8>> = Vec::new();
             let mut img_explicit_len: Option<usize> = None;
             let mut last_key: Vec<u8> = Vec::new();
             let mut found_id = false;
@@ -2056,11 +2086,23 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                     b'[' => {
                         let arr_start = i;
                         i = skip_array(src, i);
+                        let slice = &src[arr_start..i];
                         if matches!(last_key.as_slice(), b"F" | b"Filter") {
-                            img_filtered = true;
+                            // Extract filter names in order from the filter array.
+                            let mut j = 1usize;
+                            while j < slice.len() {
+                                if slice[j] == b'/' {
+                                    let ns = j + 1;
+                                    j = skip_name(slice, j);
+                                    img_filters.push(slice[ns..j].to_vec());
+                                } else {
+                                    j += 1;
+                                }
+                            }
+                            if img_filters.is_empty() {
+                                img_filters.push(Vec::new());
+                            }
                         } else if matches!(last_key.as_slice(), b"CS" | b"ColorSpace") {
-                            // e.g. [/Indexed /DeviceRGB ...] -> 1 channel index
-                            let slice = &src[arr_start..i];
                             if slice.windows(b"/I".len()).any(|w| w == b"/I") {
                                 img_channels = Some(1);
                             }
@@ -2075,7 +2117,7 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                             last_key = name_bytes.to_vec();
                         } else {
                             if matches!(last_key.as_slice(), b"F" | b"Filter") {
-                                img_filtered = true;
+                                img_filters.push(name_bytes.to_vec());
                             } else if matches!(last_key.as_slice(), b"CS" | b"ColorSpace") {
                                 img_channels = match name_bytes {
                                     b"G" | b"DeviceGray" | b"I" | b"Indexed" => Some(1),
@@ -2091,6 +2133,13 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                         let ks = i;
                         while i < n && !is_ws(src[i]) && !is_delim(src[i]) {
                             i += 1;
+                        }
+                        if i == ks {
+                            // Unexpected stray delimiter (e.g. `]`, `)`, `}`, `>`): always advance
+                            // so malformed inline-image headers can NEVER loop forever!
+                            i += 1;
+                            last_key.clear();
+                            continue;
                         }
                         let val = &src[ks..i];
                         if val == b"ID" && last_key.is_empty() {
@@ -2122,6 +2171,117 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                     }
                 }
                 let data_start = i;
+                let img_filtered = !img_filters.is_empty();
+                let exact_filter_len = |payload: &[u8], outer_filter: &[u8]| -> Option<usize> {
+                    match outer_filter {
+                        b"AHx" | b"ASCIIHexDecode" => payload.iter().position(|&b| b == b'>').map(|p| p + 1),
+                        b"A85" | b"ASCII85Decode" => payload.windows(2).position(|w| w == b"~>").map(|p| p + 2),
+                        b"RL" | b"RunLengthDecode" => {
+                            let mut pos = 0usize;
+                            while pos < payload.len() {
+                                let b = payload[pos];
+                                pos += 1;
+                                if b == 128 {
+                                    return Some(pos);
+                                } else if b < 128 {
+                                    pos = pos.saturating_add(usize::from(b) + 1);
+                                } else {
+                                    pos = pos.saturating_add(1);
+                                }
+                            }
+                            None
+                        }
+                        b"DCT" | b"DCTDecode" => {
+                            if payload.len() < 4 || payload[0] != 0xFF || payload[1] != 0xD8 {
+                                return None;
+                            }
+                            let mut pos = 2usize;
+                            while pos + 1 < payload.len() {
+                                if payload[pos] != 0xFF {
+                                    pos += 1;
+                                    continue;
+                                }
+                                while pos < payload.len() && payload[pos] == 0xFF {
+                                    pos += 1;
+                                }
+                                if pos >= payload.len() {
+                                    break;
+                                }
+                                let marker = payload[pos];
+                                pos += 1;
+                                if marker == 0xD9 {
+                                    return Some(pos);
+                                }
+                                if marker == 0x00 || (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+                                    continue;
+                                }
+                                if pos + 2 > payload.len() {
+                                    break;
+                                }
+                                let seg_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
+                                if seg_len < 2 || pos + seg_len > payload.len() {
+                                    break;
+                                }
+                                pos += seg_len;
+                                if marker == 0xDA {
+                                    // Entropy-coded scan: skip stuffed `FF 00` and restart markers `FF D0..D7`.
+                                    while pos + 1 < payload.len() {
+                                        if payload[pos] == 0xFF {
+                                            let next = payload[pos + 1];
+                                            if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                                                pos += 2;
+                                                continue;
+                                            }
+                                            if next == 0xFF {
+                                                pos += 1;
+                                                continue;
+                                            }
+                                            break;
+                                        }
+                                        pos += 1;
+                                    }
+                                }
+                            }
+                            None
+                        }
+                        b"Fl" | b"FlateDecode" => {
+                            use miniz_oxide::inflate::core::{
+                                decompress, inflate_flags, DecompressorOxide,
+                            };
+                            use miniz_oxide::inflate::TINFLStatus;
+                            const WINDOW_SIZE: usize = 32 * 1024;
+                            let mut state = DecompressorOxide::new();
+                            let mut ring = vec![0u8; WINDOW_SIZE];
+                            let mut out_pos = 0usize;
+                            let mut consumed = 0usize;
+                            let mut total_out = 0usize;
+                            let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER;
+                            while consumed < payload.len() && total_out < 8 * 1024 * 1024 {
+                                let (status, c, p) = decompress(
+                                    &mut state,
+                                    &payload[consumed..],
+                                    &mut ring,
+                                    out_pos,
+                                    flags,
+                                );
+                                consumed += c;
+                                total_out += p;
+                                out_pos = (out_pos + p) & (WINDOW_SIZE - 1);
+                                match status {
+                                    TINFLStatus::Done => return Some(consumed),
+                                    TINFLStatus::HasMoreOutput => {
+                                        if c == 0 && p == 0 {
+                                            break;
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            None
+                        }
+                        _ => None,
+                    }
+                };
                 let min_payload: usize = if let Some(el) = img_explicit_len {
                     el
                 } else if !img_filtered {
@@ -2137,7 +2297,10 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                         0
                     }
                 } else {
-                    0
+                    img_filters
+                        .first()
+                        .and_then(|f| exact_filter_len(&src[data_start..], f))
+                        .unwrap_or(0)
                 };
                 i = data_start.saturating_add(min_payload).min(n);
 
@@ -2153,7 +2316,7 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                             .iter()
                             .take(16)
                             .all(|&c| is_ws(c) || (0x20..=0x7E).contains(&c));
-                        if !img_filtered || lookahead_ok {
+                        if !img_filtered || min_payload > 0 || lookahead_ok {
                             i += 2;
                             break;
                         }
@@ -2926,5 +3089,172 @@ mod tests {
             out_inline_str.ends_with("0.2126 g"),
             "graphics operator after inline image must still convert to grayscale: {out_inline_str}"
         );
+    }
+
+    #[test]
+    fn round5_masks_and_inline_image_rewriter_hardening() {
+        // 1. Stray delimiters inside `BI ... ID ... EI` must never infinite-loop!
+        let stray = b"BI ] } > ) /W 1 /H 1 /CS /G /BPC 8 ID \xFF EI 1 0 0 rg";
+        let out_stray = rewrite_content_stream_to_grayscale(stray);
+        let out_stray_s = String::from_utf8_lossy(&out_stray);
+        assert!(
+            out_stray_s.ends_with("0.2126 g"),
+            "rewriter must advance past stray delimiters in BI dict and convert following color op: {out_stray_s}"
+        );
+
+        // 2. ASCIIHex-filtered inline image with ` EI ` inside whitespace/data terminates at `>` + `EI`.
+        let ahx = b"BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID FF> EI 0 1 0 rg";
+        let out_ahx = String::from_utf8(rewrite_content_stream_to_grayscale(ahx)).unwrap();
+        assert!(out_ahx.starts_with("BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID FF> EI"));
+        assert!(out_ahx.ends_with("0.7152 g"), "expected green luminance after AHx inline image: {out_ahx}");
+
+        // 3. Flate-filtered inline image whose zlib stream contains literal ` EI ` bytes (crafted
+        //    with an uncompressed stored deflate block containing ` EI `!).
+        let mut fl_stream = Vec::new();
+        fl_stream.extend_from_slice(b"BI /W 4 /H 1 /CS /G /BPC 8 /F /Fl ID ");
+        // Stored zlib stream for 4 bytes `b" EI "` (final stored block, len=4, ~len=0xFFFB, adler32):
+        let raw_payload = b" EI ";
+        let mut z = vec![0x78, 0x01, 0x01, 0x04, 0x00, 0xFB, 0xFF];
+        z.extend_from_slice(raw_payload);
+        // Compute Adler-32 of `b" EI "`:
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &byte in raw_payload {
+            s1 = (s1 + u32::from(byte)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        z.extend_from_slice(&adler.to_be_bytes());
+        fl_stream.extend_from_slice(&z);
+        fl_stream.extend_from_slice(b" EI 0 0 1 rg");
+        let out_fl = rewrite_content_stream_to_grayscale(&fl_stream);
+        assert!(
+            out_fl.ends_with(b"0.0722 g"),
+            "Flate inline image containing literal ` EI ` bytes must skip exact zlib payload"
+        );
+        assert!(
+            out_fl.starts_with(&fl_stream[..fl_stream.len() - b"0 0 1 rg".len()]),
+            "Flate inline image bytes must remain verbatim"
+        );
+
+        // 4. Invalid explicit /Mask (missing `/ImageMask true`) and invalid color-key /Mask (`lo > hi`
+        //    or out of `bpc` bounds) must NOT produce bogus alpha or panic.
+        let mut b = PdfBuilder::new();
+        let cat = b.alloc_id();
+        let pages = b.alloc_id();
+        let page_id = b.alloc_id();
+        let content_id = b.alloc_id();
+        let bad_mask_id = b.alloc_id();
+        let img_bad_exp = b.alloc_id();
+        let img_bad_ck = b.alloc_id();
+
+        b.set_object(
+            bad_mask_id,
+            PdfVal::Stream {
+                dict: vec![
+                    (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                    (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                    (b"Width".to_vec(), PdfVal::Int(2)),
+                    (b"Height".to_vec(), PdfVal::Int(1)),
+                    (b"BitsPerComponent".to_vec(), PdfVal::Int(1)),
+                    // Intentionally OMIT `/ImageMask true`!
+                ],
+                data: vec![0x80],
+            },
+        );
+        b.set_object(
+            img_bad_exp,
+            PdfVal::Stream {
+                dict: vec![
+                    (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                    (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                    (b"Width".to_vec(), PdfVal::Int(2)),
+                    (b"Height".to_vec(), PdfVal::Int(1)),
+                    (b"ColorSpace".to_vec(), PdfVal::name(b"DeviceRGB")),
+                    (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
+                    (b"Mask".to_vec(), PdfVal::obj_ref(bad_mask_id)),
+                ],
+                data: vec![255, 0, 0, 0, 255, 0],
+            },
+        );
+        b.set_object(
+            img_bad_ck,
+            PdfVal::Stream {
+                dict: vec![
+                    (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                    (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                    (b"Width".to_vec(), PdfVal::Int(2)),
+                    (b"Height".to_vec(), PdfVal::Int(1)),
+                    (b"ColorSpace".to_vec(), PdfVal::name(b"DeviceRGB")),
+                    (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
+                    // Inverted bounds `200 > 100` AND out-of-range `300 > 255`!
+                    (
+                        b"Mask".to_vec(),
+                        PdfVal::Array(vec![
+                            PdfVal::Int(200),
+                            PdfVal::Int(100),
+                            PdfVal::Int(0),
+                            PdfVal::Int(300),
+                            PdfVal::Int(0),
+                            PdfVal::Int(0),
+                        ]),
+                    ),
+                ],
+                data: vec![150, 0, 0, 0, 255, 0],
+            },
+        );
+        b.set_object(
+            content_id,
+            PdfVal::Stream {
+                dict: Vec::new(),
+                data: b"q 2 0 0 1 0 0 cm /ImBadExp Do /ImBadCK Do Q".to_vec(),
+            },
+        );
+        b.set_object(
+            page_id,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 100.0, 100.0)),
+                (
+                    b"Resources".to_vec(),
+                    PdfVal::Dict(vec![(
+                        b"XObject".to_vec(),
+                        PdfVal::Dict(vec![
+                            (b"ImBadExp".to_vec(), PdfVal::obj_ref(img_bad_exp)),
+                            (b"ImBadCK".to_vec(), PdfVal::obj_ref(img_bad_ck)),
+                        ]),
+                    )]),
+                ),
+                (b"Contents".to_vec(), PdfVal::obj_ref(content_id)),
+            ]),
+        );
+        b.set_object(
+            pages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(page_id)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        b.set_object(
+            cat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+            ]),
+        );
+        b.set_catalog_id(cat);
+        let doc = Document::open(b.finish_compact(Limits::standalone()).unwrap(), Limits::standalone()).unwrap();
+        let imgs = extract_embedded_images(&doc, None).unwrap();
+        assert_eq!(imgs.len(), 2);
+        for img in &imgs {
+            let dec = decode_image(&img.bytes, Limits::standalone()).unwrap();
+            assert!(
+                dec.alpha.is_none(),
+                "malformed /Mask on {} must not produce corrupt alpha",
+                img.name
+            );
+        }
     }
 }
