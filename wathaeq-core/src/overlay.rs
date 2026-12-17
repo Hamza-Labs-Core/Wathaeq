@@ -4102,8 +4102,10 @@ mod tests {
             many.push(d);
         }
         let mut b = PdfBuilder::new();
-        let mut shared = SharedCustomFontCache::new();
-        let prep = prepare_overlay_text(&mut b, &many, "T", 12.0, None, &mut shared)
+        let helv = b.alloc_id();
+        let mut shared = SharedCustomFontCache::default();
+        let mut font_seq = 0usize;
+        let prep = prepare_overlay_text(&mut b, helv, &many, 12.0, false, None, &mut shared, &mut font_seq)
             .expect("prepare >255 unique glyphs");
         assert!(
             prep.fonts.len() >= 2,

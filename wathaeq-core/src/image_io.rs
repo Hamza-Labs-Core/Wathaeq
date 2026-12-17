@@ -2436,9 +2436,9 @@ mod tests {
 
     #[test]
     fn vp8l_rejects_invalid_huffman_trees_and_oversized_simple_symbols() {
-        // Over-subscribed Huffman lengths [1, 1, 1] -> Kraft sum > 2^15 -> must reject!
-        assert!(Vp8lPrefixCode::from_lengths(&[1, 1, 1]).is_err());
         let mut budget = 64 * 1024usize;
+        // Over-subscribed Huffman lengths [1, 1, 1] -> Kraft sum > 2^15 -> must reject!
+        assert!(Vp8lPrefixCode::from_lengths(&[1, 1, 1], &mut budget).is_err());
         // Incomplete Huffman lengths [2, 2] -> Kraft sum < 2^15 -> must reject!
         assert!(Vp8lPrefixCode::from_lengths(&[2, 2], &mut budget).is_err());
         // Empty lengths -> must reject!
