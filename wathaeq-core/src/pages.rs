@@ -1038,7 +1038,7 @@ impl EditSession {
     /// Permanently rotate `selected` pages by `delta_degrees` (must be a multiple of 90, e.g. `90`, `-90`, `180`, `270`).
     #[tracing::instrument(level = "debug", skip(self, selected), fields(count = selected.len(), delta_degrees))]
     pub fn rotate_pages(&mut self, selected: &[usize], delta_degrees: i32) -> Result<()> {
-        if !delta_degrees.is_multiple_of(90) {
+        if delta_degrees % 90 != 0 {
             return Err(Error::InvalidPdf(format!(
                 "rotation must be a multiple of 90 degrees, got {delta_degrees}"
             )));
@@ -1650,7 +1650,7 @@ impl EditSession {
 
     fn build_incremental(&self) -> Result<Vec<u8>> {
         let base_doc = &self.sources[0];
-        let is_encrypted = base_doc.security_report().encryption.is_some();
+        let is_encrypted = base_doc.security_report().encryption.encrypted;
         if is_encrypted {
             return Err(Error::EncryptionUnsupported(
                 "incremental save is not supported on encrypted PDFs; use compact save".to_string(),

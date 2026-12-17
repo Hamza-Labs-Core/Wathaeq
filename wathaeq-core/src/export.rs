@@ -9,7 +9,6 @@ use crate::limits::Limits;
 use crate::pages::PageSize;
 use crate::preflight::preflight_page;
 use crate::writer::{find_inherited_entry, PdfBuilder, PdfCopier, PdfVal};
-use hayro_syntax::filter::Filter;
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
     Stream as HStream,
@@ -322,9 +321,8 @@ fn decode_pdf_image_stream(
     }
 
     // Lossless JPEG passthrough when the stream's sole filter is `/DCTDecode` (and no `/SMask`).
-    let filters = stream.filters();
     let has_smask = dict.contains_key(b"SMask");
-    if filters.len() == 1 && filters[0] == Filter::DctDecode && !has_smask {
+    if is_sole_dct_decode(dict) && !has_smask {
         let raw = stream.raw_data();
         if raw.len() <= limits.max_stream_bytes && raw.starts_with(&[0xFF, 0xD8]) {
             return Ok(Some(ExtractedImage {
@@ -402,6 +400,25 @@ fn decode_pdf_image_stream(
         format: ImageFormat::Png,
         bytes: png,
     }))
+}
+
+fn is_sole_dct_decode(dict: &HDict<'_>) -> bool {
+    if let Some(name) = dict
+        .get::<HName<'_>>(b"Filter")
+        .or_else(|| dict.get::<HName<'_>>(b"F"))
+    {
+        return matches!(name.as_ref(), b"DCTDecode" | b"DCT");
+    }
+    if let Some(arr) = dict
+        .get::<HArray<'_>>(b"Filter")
+        .or_else(|| dict.get::<HArray<'_>>(b"F"))
+    {
+        let mut iter = arr.iter::<HName<'_>>();
+        if let Some(first) = iter.next() {
+            return iter.next().is_none() && matches!(first.as_ref(), b"DCTDecode" | b"DCT");
+        }
+    }
+    false
 }
 
 fn detect_image_channels(dict: &HDict<'_>) -> usize {
