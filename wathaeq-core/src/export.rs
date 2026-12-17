@@ -2131,18 +2131,28 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                         i = skip_array(src, i);
                         let slice = &src[arr_start..i];
                         if matches!(last_key.as_slice(), b"F" | b"Filter") {
-                            // Extract decoded filter names in order from the filter array.
+                            // Extract decoded filter names in order, skipping PDF comments/strings/dicts!
                             let mut j = 1usize;
                             while j < slice.len() {
-                                if slice[j] == b'/' {
-                                    let ns = j + 1;
-                                    j = skip_name(slice, j);
-                                    let Some(decoded) = decode_pdf_name(&slice[ns..j]) else {
-                                        return src.to_vec();
-                                    };
-                                    img_filters.push(decoded);
-                                } else {
-                                    j += 1;
+                                match slice[j] {
+                                    b'%' => j = skip_comment(slice, j),
+                                    b'(' => j = skip_literal_string(slice, j),
+                                    b'<' => {
+                                        j = if j + 1 < slice.len() && slice[j + 1] == b'<' {
+                                            skip_dict(slice, j)
+                                        } else {
+                                            skip_hex_string(slice, j)
+                                        };
+                                    }
+                                    b'/' => {
+                                        let ns = j + 1;
+                                        j = skip_name(slice, j);
+                                        let Some(decoded) = decode_pdf_name(&slice[ns..j]) else {
+                                            return src.to_vec();
+                                        };
+                                        img_filters.push(decoded);
+                                    }
+                                    _ => j += 1,
                                 }
                             }
                             if img_filters.is_empty() {
@@ -2151,18 +2161,28 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                         } else if matches!(last_key.as_slice(), b"CS" | b"ColorSpace") {
                             let mut j = 1usize;
                             while j < slice.len() {
-                                if slice[j] == b'/' {
-                                    let ns = j + 1;
-                                    j = skip_name(slice, j);
-                                    let Some(decoded) = decode_pdf_name(&slice[ns..j]) else {
-                                        return src.to_vec();
-                                    };
-                                    if matches!(decoded.as_slice(), b"I" | b"Indexed") {
-                                        img_channels = Some(1);
-                                        break;
+                                match slice[j] {
+                                    b'%' => j = skip_comment(slice, j),
+                                    b'(' => j = skip_literal_string(slice, j),
+                                    b'<' => {
+                                        j = if j + 1 < slice.len() && slice[j + 1] == b'<' {
+                                            skip_dict(slice, j)
+                                        } else {
+                                            skip_hex_string(slice, j)
+                                        };
                                     }
-                                } else {
-                                    j += 1;
+                                    b'/' => {
+                                        let ns = j + 1;
+                                        j = skip_name(slice, j);
+                                        let Some(decoded) = decode_pdf_name(&slice[ns..j]) else {
+                                            return src.to_vec();
+                                        };
+                                        if matches!(decoded.as_slice(), b"I" | b"Indexed") {
+                                            img_channels = Some(1);
+                                            break;
+                                        }
+                                    }
+                                    _ => j += 1,
                                 }
                             }
                         }
@@ -3445,6 +3465,17 @@ mod tests {
         assert!(
             out_escaped_ahx.ends_with("0.7152 g"),
             "hex-escaped AHx inline image must be decoded & followed cleanly: {out_escaped_ahx}"
+        );
+
+        // 9. Round 8 (P2): commented-out escaped filter name inside `/F [% /#41Hx\n /RL]` MUST be
+        //    ignored so the real `/RL` filter governs payload scanning and embedded `EI 1 0 0 rg`
+        //    stays completely untouched!
+        let commented_rl =
+            b"BI /W 15 /H 1 /CS /G /BPC 8 /F [% /#41Hx\n /RL] ID \x0e> EI 1 0 0 rg Q\x80 EI";
+        assert_eq!(
+            rewrite_content_stream_to_grayscale(commented_rl),
+            commented_rl,
+            "commented-out escaped filter name inside /F array must not corrupt RunLength inline image"
         );
     }
 }

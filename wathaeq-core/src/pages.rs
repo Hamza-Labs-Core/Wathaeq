@@ -3824,7 +3824,7 @@ fn dest_target_is_dangling(
     base_xref: Option<&XRef>,
     val: &PdfVal,
     surviving_pages: &HashSet<u32>,
-    surviving_named_dests: Option<&HashSet<Vec<u8>>>,
+    surviving_named_dests: Option<&HashSet<(bool, Vec<u8>)>>,
     max_depth: usize,
 ) -> Result<bool> {
     let Some((_, resolved)) = resolve_pdf_val(builder, base_xref, val, max_depth)? else {
@@ -3841,9 +3841,10 @@ fn dest_target_is_dangling(
             };
             Ok(dest_array_is_dangling(&d_res, surviving_pages))
         }
-        PdfVal::Name(n) | PdfVal::Str(n) => {
-            Ok(surviving_named_dests.is_some_and(|valid| !valid.contains(n)))
-        }
+        PdfVal::Name(n) => Ok(surviving_named_dests
+            .is_some_and(|valid| !valid.contains(&(true, n.clone())))),
+        PdfVal::Str(n) => Ok(surviving_named_dests
+            .is_some_and(|valid| !valid.contains(&(false, n.clone())))),
         _ => Ok(false),
     }
 }
@@ -3871,7 +3872,7 @@ fn action_is_dangling_goto(
     base_xref: Option<&XRef>,
     action_val: &PdfVal,
     surviving_pages: &HashSet<u32>,
-    surviving_named_dests: Option<&HashSet<Vec<u8>>>,
+    surviving_named_dests: Option<&HashSet<(bool, Vec<u8>)>>,
     max_depth: usize,
 ) -> Result<bool> {
     let Some((_, resolved)) = resolve_pdf_val(builder, base_xref, action_val, max_depth)? else {
@@ -4171,7 +4172,7 @@ fn clean_dests_tree(
     base_gens: Option<&HashMap<u32, u16>>,
     val: &mut PdfVal,
     surviving_pages: &HashSet<u32>,
-    surviving_named_dests: &mut HashSet<Vec<u8>>,
+    surviving_named_dests: &mut HashSet<(bool, Vec<u8>)>,
     depth: usize,
     max_depth: usize,
     visited: &mut HashSet<u32>,
@@ -4216,7 +4217,7 @@ fn clean_dests_tree(
                         if let Some((_, PdfVal::Str(name_bytes) | PdfVal::Name(name_bytes))) =
                             resolve_pdf_val(builder, base_xref, k, max_depth)?
                         {
-                            surviving_named_dests.insert(name_bytes.clone());
+                            surviving_named_dests.insert((false, name_bytes.clone()));
                             observe_key(&name_bytes);
                         }
                         filtered.push(k.clone());
@@ -4353,9 +4354,9 @@ fn clean_deleted_page_refs_and_acroform(
     base_gens: Option<&HashMap<u32, u16>>,
     max_depth: usize,
 ) -> Result<()> {
-    // 1. Clean `/Catalog /Dests` dict and `/Catalog /Names /Dests` name tree FIRST so we know the
-    //    exact set of surviving named destinations before pruning annotation `/Dest` & `/GoTo /D`!
-    let mut surviving_named_dests: HashSet<Vec<u8>> = HashSet::new();
+    // 1. Clean `/Catalog /Dests` dict (`is_name = true`) and `/Catalog /Names /Dests` name tree
+    //    (`is_name = false`) FIRST so we know the exact per-registry set of surviving destinations.
+    let mut surviving_named_dests: HashSet<(bool, Vec<u8>)> = HashSet::new();
     if let Some(dests_v) = catalog.dict_get(b"Dests").cloned() {
         if let Some((ref_info, mut d_obj)) =
             resolve_pdf_val(builder, base_xref, &dests_v, max_depth)?
@@ -4374,7 +4375,7 @@ fn clean_deleted_page_refs_and_acroform(
                     )? {
                         changed = true;
                     } else {
-                        surviving_named_dests.insert(k.clone());
+                        surviving_named_dests.insert((true, k.clone()));
                         kept.push((k, v));
                     }
                 }
@@ -7455,5 +7456,114 @@ mod tests {
             rep_cat.get::<HDict<'_>>(b"AcroForm").is_none(),
             "visual-only replacement source must NOT adopt orphan /AcroForm widgets"
         );
+
+        // 4. Round 8 (P2): Base-document cleanup tracks `/Dests` (Name) and `/Names /Dests` (Str)
+        //    separately so a surviving legacy `/Dests /foo` never masks a deleted `(foo)` target!
+        let mut bb = PdfBuilder::new();
+        let bcat = bb.alloc_id();
+        let bpages = bb.alloc_id();
+        let bp0 = bb.alloc_id();
+        let bp1 = bb.alloc_id();
+        let blink_name = bb.alloc_id();
+        let blink_str = bb.alloc_id();
+        bb.set_object(
+            blink_name,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Annot")),
+                (b"Subtype".to_vec(), PdfVal::name(b"Link")),
+                (b"Rect".to_vec(), PdfVal::rect(0.0, 0.0, 40.0, 20.0)),
+                (b"Dest".to_vec(), PdfVal::name(b"foo")),
+            ]),
+        );
+        bb.set_object(
+            blink_str,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Annot")),
+                (b"Subtype".to_vec(), PdfVal::name(b"Link")),
+                (b"Rect".to_vec(), PdfVal::rect(0.0, 30.0, 40.0, 50.0)),
+                (b"Dest".to_vec(), PdfVal::Str(b"foo".to_vec())),
+            ]),
+        );
+        bb.set_object(
+            bp0,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(bpages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+                (
+                    b"Annots".to_vec(),
+                    PdfVal::Array(vec![PdfVal::obj_ref(blink_name), PdfVal::obj_ref(blink_str)]),
+                ),
+            ]),
+        );
+        bb.set_object(
+            bp1,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(bpages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+            ]),
+        );
+        bb.set_object(
+            bpages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (
+                    b"Kids".to_vec(),
+                    PdfVal::Array(vec![PdfVal::obj_ref(bp0), PdfVal::obj_ref(bp1)]),
+                ),
+                (b"Count".to_vec(), PdfVal::Int(2)),
+            ]),
+        );
+        bb.set_object(
+            bcat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(bpages)),
+                (
+                    b"Dests".to_vec(),
+                    PdfVal::Dict(vec![(
+                        b"foo".to_vec(),
+                        PdfVal::Array(vec![PdfVal::obj_ref(bp0), PdfVal::name(b"Fit")]),
+                    )]),
+                ),
+                (
+                    b"Names".to_vec(),
+                    PdfVal::Dict(vec![(
+                        b"Dests".to_vec(),
+                        PdfVal::Dict(vec![(
+                            b"Names".to_vec(),
+                            PdfVal::Array(vec![
+                                PdfVal::Str(b"foo".to_vec()),
+                                PdfVal::Array(vec![PdfVal::obj_ref(bp1), PdfVal::name(b"Fit")]),
+                            ]),
+                        )]),
+                    )]),
+                ),
+            ]),
+        );
+        bb.set_catalog_id(bcat);
+        let base_reg_bytes = bb.finish_compact(Limits::standalone()).unwrap();
+        for mode in [SaveMode::Compact, SaveMode::Incremental] {
+            let mut s_reg = EditSession::open(base_reg_bytes.clone(), Limits::standalone()).unwrap();
+            s_reg.delete_pages(&[1]).unwrap();
+            let out = Document::open(s_reg.save_bytes(mode).unwrap(), Limits::standalone()).unwrap();
+            let annots: Vec<HDict<'_>> = out.raw_pdf().pages()[0]
+                .raw()
+                .get::<HArray<'_>>(b"Annots")
+                .unwrap()
+                .iter::<HDict<'_>>()
+                .collect();
+            assert!(
+                matches!(annots[0].get::<HObject<'_>>(b"Dest"), Some(HObject::Name(n)) if n.as_ref() == b"foo"),
+                "surviving legacy /Dests /foo must remain intact in {mode:?}"
+            );
+            assert!(
+                annots[1].get::<HObject<'_>>(b"Dest").is_none(),
+                "deleted /Names /Dests (foo) must be stripped even when legacy /Dests /foo survives in {mode:?}"
+            );
+        }
     }
 }
