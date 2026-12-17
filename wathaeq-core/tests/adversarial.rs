@@ -4,7 +4,10 @@
 
 use pdf_writer::{Content, Finish, Name, Pdf, Rect as WriterRect, Ref, Str};
 use std::sync::atomic::AtomicBool;
-use wathaeq_core::{decode_pdf_string, find_matches, BlockedActionKind, Document, Limits};
+use wathaeq_core::{
+    decode_pdf_string, find_matches, find_matches_bounded, BlockedActionKind, Document, Error,
+    Limits,
+};
 
 #[test]
 fn cyclic_and_diamond_kids_in_name_tree_and_acroform_terminate_fast() {
@@ -435,9 +438,6 @@ fn truncated_text_preserves_prefix_rotated_page_extracts_line_and_search_s_eszet
 
 #[test]
 fn xref_cycle_and_excessive_prev_chain_are_rejected_while_full_sig_coverage_and_rotated_hit_work() {
-    use std::sync::atomic::AtomicBool;
-    use wathaeq_core::find_matches_bounded;
-
     // 1. Cyclic xref /Prev chain must be rejected with BudgetExceeded.
     let mut cyclic = b"%PDF-1.7\n".to_vec();
     let c_o1 = cyclic.len();
