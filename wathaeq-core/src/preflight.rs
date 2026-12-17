@@ -186,6 +186,12 @@ struct Type3Summary {
     violations: Vec<PreflightViolation>,
 }
 
+#[derive(Debug, Clone)]
+struct FontSummary {
+    subtree_height: usize,
+    violations: Vec<PreflightViolation>,
+}
+
 struct PreflightCtx<'c> {
     limits: Limits,
     cancel: Option<&'c AtomicBool>,
@@ -199,7 +205,7 @@ struct PreflightCtx<'c> {
     active_type3_fonts: HashSet<Type3Key>,
     type3_memo: HashMap<Type3Key, Type3Summary>,
     active_fonts: HashSet<DictId>,
-    font_memo: HashMap<DictId, Vec<PreflightViolation>>,
+    font_memo: HashMap<DictId, FontSummary>,
     checked_streams: HashMap<ObjectIdentifier, (usize, Option<PreflightViolation>)>,
     active_functions: HashSet<DictId>,
     active_cmaps: HashSet<DictId>,
@@ -620,7 +626,7 @@ fn inspect_content_bytes<'a>(
                         let has_valid_size =
                             font_iter.next().and_then(|o| o.into_number()).is_some();
                         if let (Some(font_dict), true) = (font_dict, has_valid_size) {
-                            active_type3 = inspect_font_dict(&font_dict, 0, ctx)?;
+                            active_type3 = inspect_font_dict(&font_dict, 0, ctx)?.0;
                         }
                     }
                 }
@@ -671,7 +677,7 @@ fn inspect_content_bytes<'a>(
             }
             TypedInstruction::TextFont(tf) => {
                 if let Some(font_dict) = resources.get_font(tf.0) {
-                    active_type3 = inspect_font_dict(&font_dict, 0, ctx)?;
+                    active_type3 = inspect_font_dict(&font_dict, 0, ctx)?.0;
                 } else {
                     active_type3 = None;
                 }
@@ -962,27 +968,32 @@ fn inspect_cmap_stream(stream: &Stream<'_>, depth: usize, ctx: &mut PreflightCtx
 /// Inspect a font dictionary's auxiliary streams (font files, `/ToUnicode`, `/Encoding` CMap +
 /// nested `/UseCMap`, `/CIDToGIDMap`, `/DescendantFonts`) once per page matching Hayro's page-level
 /// font cache, recording one-time font bytes separately so `FormSummary::decoded_bytes` stays
-/// order-independent, and replaying any cached font violations consistently on every call.
-/// Returns `Some(font_dict.clone())` when `/Subtype == /Type3` so glyph evaluation happens lazily
-/// at text-showing operators in the active stream's `resources`.
+/// order-independent, tracking `subtree_height` so cached revisits enforce `max_depth`
+/// independent of traversal order, and replaying cached violations consistently on every call.
+/// Returns `(Some(font_dict.clone()), subtree_height)` when `/Subtype == /Type3`.
 fn inspect_font_dict<'a>(
     font_dict: &Dict<'a>,
     depth: usize,
     ctx: &mut PreflightCtx<'_>,
-) -> Result<Option<Dict<'a>>> {
+) -> Result<(Option<Dict<'a>>, usize)> {
     ctx.check_cancel()?;
     if depth >= ctx.limits.max_depth {
         ctx.report.record(PreflightViolation::XObjectDepth);
-        return Ok(None);
+        return Ok((None, 0));
     }
     let key = dict_identity(font_dict);
 
-    if let Some(cached_violations) = ctx.font_memo.get(&key).cloned() {
-        for v in cached_violations {
+    let subtree_height = if let Some(summary) = ctx.font_memo.get(&key).cloned() {
+        for v in summary.violations {
             ctx.report.record(v);
         }
+        if depth.saturating_add(summary.subtree_height) >= ctx.limits.max_depth {
+            ctx.report.record(PreflightViolation::XObjectDepth);
+        }
+        summary.subtree_height
     } else if !ctx.active_fonts.insert(key) {
         ctx.report.record(PreflightViolation::XObjectDepth);
+        0
     } else {
         // Only the outermost `inspect_font_dict` call attributes its total delta (including any
         // newly-loaded `/DescendantFonts` streams) to `one_time_font_bytes`, preventing nested
@@ -1011,9 +1022,11 @@ fn inspect_font_dict<'a>(
                 }
             }
         }
+        let mut max_child_height = 0usize;
         if let Some(descendants) = font_dict.get::<Array<'_>>(b"DescendantFonts") {
             for d in descendants.filter_iter::<Dict<'_>>() {
-                let _ = inspect_font_dict(&d, depth + 1, ctx)?;
+                let (_, child_h) = inspect_font_dict(&d, depth + 1, ctx)?;
+                max_child_height = max_child_height.max(child_h.saturating_add(1));
             }
         }
         if is_root_font {
@@ -1022,17 +1035,24 @@ fn inspect_font_dict<'a>(
         }
         let new_violations = ctx.report.violations[violations_before..].to_vec();
         ctx.active_fonts.remove(&key);
-        ctx.font_memo.insert(key, new_violations);
-    }
+        ctx.font_memo.insert(
+            key,
+            FontSummary {
+                subtree_height: max_child_height,
+                violations: new_violations,
+            },
+        );
+        max_child_height
+    };
 
     if font_dict
         .get::<Name<'_>>(b"Subtype")
         .is_some_and(|s| s.as_str() == "Type3")
     {
-        return Ok(Some(font_dict.clone()));
+        return Ok((Some(font_dict.clone()), subtree_height));
     }
 
-    Ok(None)
+    Ok((None, subtree_height))
 }
 
 /// Resolve and memoize a Type3 font's `Type3Summary` in the caller's **current** `resources`
@@ -4079,9 +4099,10 @@ mod preflight_unit_tests {
         assert_eq!(extract_filters_and_params(&d2).len(), 1);
         assert!(has_non_crypt_or_unresolved_filter(&d2));
 
-        // 3. Temporary `save_state()` around Image XObject (`image.rs:144`) and Shading
-        //    (`mod.rs:635`): 1 interpret frame + 65_534 `q` + 1 temp save = 65_536 > 65_535
-        //    overflows, while 65_533 `q` + 1 temp save = 65_535 fits cleanly.
+        // 3. Temporary `save_state()` around Image XObject (`image.rs:144`), InlineImage
+        //    (`image.rs:144`), and complete axial Shading (`mod.rs:635`):
+        //    1 interpret frame + 65_534 `q` + 1 temp save = 65_536 > 65_535 overflows, while
+        //    65_533 `q` + 1 temp save = 65_535 fits cleanly.
         let mut stack_lim = Limits::attachment();
         stack_lim.max_ops_per_page = 100_000;
         stack_lim.max_stream_bytes = 512 * 1024;
@@ -4092,6 +4113,8 @@ mod preflight_unit_tests {
             ("/Im Do", 65_533usize, false),
             ("/Sh sh", 65_534usize, true),
             ("/Sh sh", 65_533usize, false),
+            ("BI /W 1 /H 1 /CS /G /BPC 8 ID \x7f EI ", 65_534usize, true),
+            ("BI /W 1 /H 1 /CS /G /BPC 8 ID \x7f EI ", 65_533usize, false),
         ] {
             let mut tp = WPdf::new();
             tp.catalog(WRef::new(1)).pages(WRef::new(2));
@@ -4123,6 +4146,13 @@ mod preflight_unit_tests {
                 let mut sh = tp.indirect(WRef::new(6)).dict();
                 sh.pair(WName(b"ShadingType"), 2i32);
                 sh.pair(WName(b"ColorSpace"), WName(b"DeviceRGB"));
+                sh.insert(WName(b"Coords")).array().items([0.0f32, 0.0, 100.0, 100.0]);
+                let mut func = sh.insert(WName(b"Function")).dict();
+                func.pair(WName(b"FunctionType"), 2i32);
+                func.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+                func.insert(WName(b"C0")).array().items([0.0f32, 0.0, 0.0]);
+                func.insert(WName(b"C1")).array().items([1.0f32, 1.0, 1.0]);
+                func.pair(WName(b"N"), 1.0f32);
             }
             let doc_tp = Document::open(tp.finish(), stack_lim).unwrap();
             let rep_tp =
@@ -4133,5 +4163,51 @@ mod preflight_unit_tests {
                 "temp save around `{op_tail}` with {q_count} q ops mismatch: {rep_tp:?}"
             );
         }
+
+        // 4. Traversal-order-independent `/DescendantFonts` depth check: visiting a shared
+        //    5-deep subtree first at depth 0 (safe under `max_depth = 8`) and then reusing it
+        //    at depth 4 (`4 + 5 = 9 >= 8`) must still trigger `XObjectDepth` on cache hit!
+        let mut reuse_pdf = WPdf::new();
+        reuse_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        reuse_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = reuse_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            let mut res = p.resources();
+            let mut fonts = res.fonts();
+            fonts.pair(WName(b"Shared"), WRef::new(10));
+            fonts.pair(WName(b"Deep"), WRef::new(5));
+        }
+        // Touch `/Shared` first at depth 0 (height 5 < 8 -> clean), then `/Deep` (4 hops -> `/Shared`).
+        reuse_pdf.stream(WRef::new(4), b"BT /Shared 12 Tf /Deep 12 Tf ET");
+        // Prefix chain 5 -> 6 -> 7 -> 8 -> 10 (depth 4 at obj 10)
+        for (id, next) in [(5, 6), (6, 7), (7, 8), (8, 10)] {
+            let mut f = reuse_pdf.indirect(WRef::new(id)).dict();
+            f.pair(WName(b"Type"), WName(b"Font"));
+            f.pair(WName(b"Subtype"), WName(b"Type0"));
+            f.insert(WName(b"DescendantFonts"))
+                .array()
+                .item(WRef::new(next));
+        }
+        // Shared subtree 10 -> 11 -> 12 -> 13 -> 14 -> 15 (height 5)
+        for id in 10..=15 {
+            let mut f = reuse_pdf.indirect(WRef::new(id)).dict();
+            f.pair(WName(b"Type"), WName(b"Font"));
+            f.pair(WName(b"Subtype"), WName(b"Type0"));
+            if id < 15 {
+                f.insert(WName(b"DescendantFonts"))
+                    .array()
+                    .item(WRef::new(id + 1));
+            }
+        }
+        let doc_reuse = Document::open(reuse_pdf.finish(), depth_lim).unwrap();
+        let rep_reuse =
+            preflight_page(&doc_reuse.raw_pdf().pages()[0], doc_reuse.limits(), None).unwrap();
+        assert!(
+            rep_reuse.violations.contains(&PreflightViolation::XObjectDepth),
+            "cached font subtree reused deeper than max_depth must trigger XObjectDepth: {rep_reuse:?}"
+        );
     }
 }
