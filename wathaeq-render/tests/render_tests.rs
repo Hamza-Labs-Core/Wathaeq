@@ -317,7 +317,8 @@ fn render_preflight_catches_inherited_resources_form_amplification_depth_revisit
         p.media_box(WriterRect::new(0.0, 0.0, 200.0, 200.0));
         p.parent(Ref::new(2));
         p.contents(Ref::new(4));
-        let mut x = p.resources().x_objects();
+        let mut res = p.resources();
+        let mut x = res.x_objects();
         x.pair(Name(b"Sub"), Ref::new(5));
         x.pair(Name(b"D1"), Ref::new(7));
     }
