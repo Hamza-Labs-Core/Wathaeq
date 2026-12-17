@@ -1648,9 +1648,31 @@ mod tests {
         )
         .unwrap();
         let d_with = Document::open(with_annots, Limits::standalone()).unwrap();
-        let t_with = d_with.page_text(0).unwrap().text.clone();
-        assert!(t_with.contains("BODY_ROTATED"));
-        assert!(t_with.contains("ANNOT_APPEARANCE"), "include_annotations: true must render /AP /N");
+        let pt_with = d_with.page_text(0).unwrap();
+        let compact_with: String = pt_with
+            .text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            compact_with.contains("BODY_ROTATED"),
+            "rotated body text must be present: {compact_with}"
+        );
+        assert!(
+            compact_with.contains("ANNOT_APPEARANCE"),
+            "include_annotations: true must render /AP /N: {compact_with}"
+        );
+        // Verify 90-degree rotation actually transformed horizontal source text into vertical glyphs.
+        let xs: Vec<f32> = pt_with.glyphs.iter().map(|g| g.rect.x).collect();
+        let ys: Vec<f32> = pt_with.glyphs.iter().map(|g| g.rect.y).collect();
+        let span_x = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            - xs.iter().copied().fold(f32::INFINITY, f32::min);
+        let span_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            - ys.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(
+            span_y > span_x,
+            "90° CW rotated page text should span vertically (span_y={span_y}, span_x={span_x})"
+        );
 
         let without_annots = impose_for_print(
             &doc,
@@ -1662,9 +1684,28 @@ mod tests {
         )
         .unwrap();
         let d_without = Document::open(without_annots, Limits::standalone()).unwrap();
-        let t_without = d_without.page_text(0).unwrap().text.clone();
-        assert!(t_without.contains("BODY_ROTATED"));
-        assert!(!t_without.contains("ANNOT_APPEARANCE"), "include_annotations: false must omit /AP /N");
+        let compact_without: String = d_without
+            .page_text(0)
+            .unwrap()
+            .text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(compact_without.contains("BODY_ROTATED"));
+        assert!(
+            !compact_without.contains("ANNOT_APPEARANCE"),
+            "include_annotations: false must omit /AP /N: {compact_without}"
+        );
+
+        // Preflight budget violations must propagate explicitly as Err instead of emitting blank pages.
+        let mut tight = Limits::standalone();
+        tight.max_page_ops = 1;
+        let doc_tight = Document::open(doc.raw_pdf().data().as_ref().to_vec(), tight).unwrap();
+        let err = impose_for_print(&doc_tight, None, PrintOptions::default()).unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "preflight violation must propagate as BudgetExceeded, got: {err:?}"
+        );
     }
 
     #[test]

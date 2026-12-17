@@ -3152,11 +3152,22 @@ mod tests {
         raw.extend_from_slice(b"trailer\n<< /Size 10 /Root 1 0 R >>\n");
         raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
 
-        // First incremental stamp (view-hidden print-only watermark)
+        // First incremental stamp: one screen-visible watermark + one print-only (view-hidden) watermark
         let mut s1_sess = EditSession::open(raw.clone(), Limits::standalone()).unwrap();
         s1_sess.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
             content: WatermarkContent::Text {
                 text: "STAMP-1".to_string(),
+                font_size: 24.0,
+                color: [0.3, 0.3, 0.3],
+            },
+            angle_deg: 0.0,
+            show_on_screen: true,
+            show_on_print: true,
+            ..Default::default()
+        }));
+        s1_sess.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+            content: WatermarkContent::Text {
+                text: "PRINT-ONLY".to_string(),
                 font_size: 24.0,
                 color: [0.3, 0.3, 0.3],
             },
@@ -3183,16 +3194,17 @@ mod tests {
         let text = reopened.page_text(0).unwrap().text.clone();
         assert!(text.contains("Part One Body"), "indirect /Resources & /Contents array stream 1 must survive");
         assert!(text.contains("Part Two Body"), "indirect /Contents array stream 2 must survive");
-        assert!(text.contains("STAMP-1"), "first overlay must survive second save without collision");
+        assert!(text.contains("STAMP-1"), "first visible overlay must survive second save without collision");
+        assert!(!text.contains("PRINT-ONLY"), "show_on_screen=false overlay must be hidden in view state (/D /OFF)");
         assert!(text.contains("B-001"), "second overlay must be present");
-        assert_eq!(count_wathaeq_overlays(&reopened, 0).unwrap(), 2);
+        assert_eq!(count_wathaeq_overlays(&reopened, 0).unwrap(), 3);
 
         // Verify existing OCG was preserved, print-only OCG is in /OFF, and /AS rules exist!
         let xref = reopened.raw_pdf().xref();
         let cat = xref.get::<HDict<'_>>(xref.root_id()).unwrap();
         let ocp = cat.get::<HDict<'_>>(b"OCProperties").unwrap();
         let ocgs = ocp.get::<HArray<'_>>(b"OCGs").unwrap();
-        assert_eq!(ocgs.raw_iter().count(), 3, "existing OCG + 2 new overlay OCGs must all be present");
+        assert_eq!(ocgs.raw_iter().count(), 4, "existing OCG + 3 new overlay OCGs must all be present");
         let d_dict = ocp.get::<HDict<'_>>(b"D").unwrap();
         assert!(d_dict.get::<HArray<'_>>(b"OFF").is_some(), "view-hidden OCG must be listed in /OFF");
         assert!(d_dict.get::<HArray<'_>>(b"AS").is_some(), "View/Print /AS usage rules must be emitted");
