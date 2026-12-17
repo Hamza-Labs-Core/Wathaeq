@@ -674,4 +674,39 @@ fn round4_cropbox_view_rotation_atomic_merge_bookmarks_queue_cap_and_truncated_o
     ));
     assert_eq!(trunc_sess.edit_session().revision(), rev0);
     assert!(!trunc_sess.edit_session().is_dirty());
+
+    // 5. Round 6 (P2-13): Queue admission enforces cumulative page-count cap AND counts retained
+    //    selection vectors in `merge_queue_bytes()`.
+    let mut page_lim = Limits::standalone();
+    page_lim.max_pages = 4;
+    let mut p_sess =
+        Session::open_with_limits(make_multi(&[200.0]), page_lim, "p.pdf".to_string()).unwrap();
+    // Base has 1 page. Adding 2 pages brings total to 3 <= 4 (accepted).
+    p_sess
+        .merge_queue_add(MergeQueueItem {
+            label: "a.pdf".to_string(),
+            bytes: Arc::from(vec![1u8; 16]),
+            password: String::new(),
+            pages: Some(vec![0, 1]),
+            source_path: None,
+        })
+        .unwrap();
+    assert_eq!(
+        p_sess.merge_queue_bytes(),
+        16 + 2 * std::mem::size_of::<usize>(),
+        "merge_queue_bytes must include retained selection-vector memory"
+    );
+    // Adding another 2 pages brings cumulative total to 1 + 2 + 2 = 5 > 4 -> rejected AT ADMISSION!
+    let over_pages = p_sess.merge_queue_add(MergeQueueItem {
+        label: "b.pdf".to_string(),
+        bytes: Arc::from(vec![2u8; 16]),
+        password: String::new(),
+        pages: Some(vec![0, 1]),
+        source_path: None,
+    });
+    assert!(
+        matches!(over_pages, Err(Error::BudgetExceeded(_))),
+        "cumulative queued pages > max_pages must reject at admission, got {over_pages:?}"
+    );
+    assert_eq!(p_sess.merge_queue().len(), 1);
 }

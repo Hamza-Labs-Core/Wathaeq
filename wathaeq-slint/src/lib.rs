@@ -920,14 +920,20 @@ impl Session {
         &self.merge_queue
     }
 
-    /// Total bytes currently retained by all queued merge items.
+    /// Total bytes currently retained by all queued merge items (buffers + page selection vectors).
     pub fn merge_queue_bytes(&self) -> usize {
-        self.merge_queue.iter().map(|i| i.bytes.len()).sum()
+        self.merge_queue.iter().fold(0usize, |acc, i| {
+            let sel_bytes = i
+                .pages
+                .as_ref()
+                .map_or(0, |p| p.len().saturating_mul(std::mem::size_of::<usize>()));
+            acc.saturating_add(i.bytes.len()).saturating_add(sel_bytes)
+        })
     }
 
-    /// Enqueue a PDF or raster image buffer for ordered cross-document merging, enforcing an
-    /// aggregate memory cap (`4 × max_input_bytes`) across all queued buffers and rejecting empty
-    /// or over-budget page selections.
+    /// Enqueue a PDF or raster image buffer for ordered cross-document merging, enforcing both
+    /// the aggregate memory cap (`4 × max_input_bytes`, including selection vectors) and the
+    /// cumulative minimum page-count cap (`limits.max_pages`) at admission time.
     pub fn merge_queue_add(&mut self, item: MergeQueueItem) -> Result<()> {
         let limits = self.edit.limits();
         if let Some(ref sel) = item.pages {
@@ -943,8 +949,31 @@ impl Session {
                 )));
             }
         }
+        let queued_min_pages: usize = self.merge_queue.iter().fold(0usize, |acc, it| {
+            acc.saturating_add(it.pages.as_ref().map_or(1, Vec::len))
+        });
+        let item_min_pages = item.pages.as_ref().map_or(1, Vec::len);
+        if self
+            .edit
+            .page_count()
+            .saturating_add(queued_min_pages)
+            .saturating_add(item_min_pages)
+            > limits.max_pages
+        {
+            return Err(Error::BudgetExceeded(format!(
+                "cumulative queued page count exceeds max_pages ({})",
+                limits.max_pages
+            )));
+        }
         let max_queue_bytes = limits.max_input_bytes.saturating_mul(4);
-        let next_total = self.merge_queue_bytes().saturating_add(item.bytes.len());
+        let item_sel_bytes = item
+            .pages
+            .as_ref()
+            .map_or(0, |p| p.len().saturating_mul(std::mem::size_of::<usize>()));
+        let next_total = self
+            .merge_queue_bytes()
+            .saturating_add(item.bytes.len())
+            .saturating_add(item_sel_bytes);
         if next_total > max_queue_bytes {
             return Err(Error::BudgetExceeded(format!(
                 "merge queue aggregate size ({next_total} bytes) exceeds limit ({max_queue_bytes} bytes)"

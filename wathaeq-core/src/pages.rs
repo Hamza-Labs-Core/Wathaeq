@@ -2683,6 +2683,7 @@ impl EditSession {
             vec![HashMap::new(); self.sources.len()];
         let mut surviving_page_ids_per_src: Vec<HashSet<ObjectIdentifier>> =
             vec![HashSet::new(); self.sources.len()];
+        let mut annot_contributing_srcs: Vec<bool> = vec![false; self.sources.len()];
         let mut base_src_id_to_dst_ref: HashMap<ObjectIdentifier, (u32, u16)> = HashMap::new();
         let mut base_idx_to_dst_ref: HashMap<usize, (u32, u16)> = HashMap::new();
 
@@ -2739,6 +2740,7 @@ impl EditSession {
                 _ => None,
             };
             if let Some((asrc, apage)) = annot_src_page {
+                annot_contributing_srcs[asrc] = true;
                 if let Some(raw_page) = self.sources[asrc].raw_pdf().pages().get(apage) {
                     if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
                         for elem in annots_arr.raw_iter() {
@@ -2758,20 +2760,21 @@ impl EditSession {
             }
         }
 
-        // Prune excluded pages and their unshared indirect annotations across EVERY contributing source.
+        // Prune excluded pages and ALL unallocated indirect annotations (including annotations on
+        // visual-only replacement pages whose `/Annots` were deliberately excluded!) across EVERY source.
         for (src_idx, doc) in self.sources.iter().enumerate() {
             for raw_page in doc.raw_pdf().pages().iter() {
                 if let Some(src_oid) = raw_page.raw().obj_id() {
                     if !surviving_page_ids_per_src[src_idx].contains(&src_oid) {
                         copiers[src_idx].mark_pruned(src_oid);
-                        if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
-                            for elem in annots_arr.raw_iter() {
-                                if let MaybeRef::Ref(r) = elem {
-                                    let aid: ObjectIdentifier = r.into();
-                                    if !preallocated_annots_per_src[src_idx].contains_key(&aid) {
-                                        copiers[src_idx].mark_pruned(aid);
-                                    }
-                                }
+                    }
+                }
+                if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
+                    for elem in annots_arr.raw_iter() {
+                        if let MaybeRef::Ref(r) = elem {
+                            let aid: ObjectIdentifier = r.into();
+                            if !preallocated_annots_per_src[src_idx].contains_key(&aid) {
+                                copiers[src_idx].mark_pruned(aid);
                             }
                         }
                     }
@@ -2935,11 +2938,11 @@ impl EditSession {
         catalog.dict_set(b"Type", PdfVal::name(b"Catalog"));
         catalog.dict_set(b"Pages", PdfVal::obj_ref(pages_id));
 
-        // Merge `/AcroForm` fields from any contributing secondary sources so merged interactive
-        // forms remain registered in `/Catalog /AcroForm /Fields` even when the base lacks one.
+        // Merge `/AcroForm` fields ONLY from secondary sources that actually contributed annotations
+        // (never from visual-only replacement sources whose widgets were deliberately excluded).
         merge_secondary_acroforms(
             &self.sources,
-            &surviving_page_ids_per_src,
+            &annot_contributing_srcs,
             &mut copiers,
             &mut catalog,
             &mut builder,
@@ -3982,16 +3985,22 @@ fn resolve_secondary_named_dests_on_page(
     for item in annots_items.drain(..) {
         if let Some((ref_info, mut adict)) = resolve_pdf_val(builder, None, &item, max_depth)? {
             let mut modified = false;
-            if let Some(PdfVal::Str(name) | PdfVal::Name(name)) = adict.dict_get(b"Dest").cloned() {
-                match lookup_and_convert_source_named_dest(src_pdf, copier, &name, builder, max_depth)? {
-                    Some(PdfVal::Array(arr)) if matches!(arr.first(), Some(PdfVal::Ref(..))) => {
-                        adict.dict_set(b"Dest", PdfVal::Array(arr));
+            if let Some(dest_raw) = adict.dict_get(b"Dest").cloned() {
+                if let Some((_, PdfVal::Str(name) | PdfVal::Name(name))) =
+                    resolve_pdf_val(builder, None, &dest_raw, max_depth)?
+                {
+                    match lookup_and_convert_source_named_dest(
+                        src_pdf, copier, &name, builder, max_depth,
+                    )? {
+                        Some(PdfVal::Array(arr)) if matches!(arr.first(), Some(PdfVal::Ref(..))) => {
+                            adict.dict_set(b"Dest", PdfVal::Array(arr));
+                        }
+                        _ => {
+                            adict.dict_remove(b"Dest");
+                        }
                     }
-                    _ => {
-                        adict.dict_remove(b"Dest");
-                    }
+                    modified = true;
                 }
-                modified = true;
             }
             if let Some(a_val) = adict.dict_get(b"A").cloned() {
                 if let Some((a_ref, mut a_dict)) =
@@ -3999,26 +4008,28 @@ fn resolve_secondary_named_dests_on_page(
                 {
                     if matches!(a_dict.dict_get(b"S"), Some(PdfVal::Name(s)) if s.as_slice() == b"GoTo")
                     {
-                        if let Some(PdfVal::Str(name) | PdfVal::Name(name)) =
-                            a_dict.dict_get(b"D").cloned()
-                        {
-                            match lookup_and_convert_source_named_dest(
-                                src_pdf, copier, &name, builder, max_depth,
-                            )? {
-                                Some(PdfVal::Array(arr))
-                                    if matches!(arr.first(), Some(PdfVal::Ref(..))) =>
-                                {
-                                    a_dict.dict_set(b"D", PdfVal::Array(arr));
-                                    if let Some((aid, agen)) = a_ref {
-                                        builder.set_object_with_gen(aid, agen, a_dict);
-                                    } else {
-                                        adict.dict_set(b"A", a_dict);
+                        if let Some(d_raw) = a_dict.dict_get(b"D").cloned() {
+                            if let Some((_, PdfVal::Str(name) | PdfVal::Name(name))) =
+                                resolve_pdf_val(builder, None, &d_raw, max_depth)?
+                            {
+                                match lookup_and_convert_source_named_dest(
+                                    src_pdf, copier, &name, builder, max_depth,
+                                )? {
+                                    Some(PdfVal::Array(arr))
+                                        if matches!(arr.first(), Some(PdfVal::Ref(..))) =>
+                                    {
+                                        a_dict.dict_set(b"D", PdfVal::Array(arr));
+                                        if let Some((aid, agen)) = a_ref {
+                                            builder.set_object_with_gen(aid, agen, a_dict);
+                                        } else {
+                                            adict.dict_set(b"A", a_dict);
+                                            modified = true;
+                                        }
+                                    }
+                                    _ => {
+                                        adict.dict_remove(b"A");
                                         modified = true;
                                     }
-                                }
-                                _ => {
-                                    adict.dict_remove(b"A");
-                                    modified = true;
                                 }
                             }
                         }
@@ -4055,14 +4066,14 @@ fn resolve_secondary_named_dests_on_page(
 /// the base document had no `/AcroForm`.
 fn merge_secondary_acroforms(
     sources: &[Arc<Document>],
-    surviving_per_src: &[HashSet<ObjectIdentifier>],
+    annot_contributing_srcs: &[bool],
     copiers: &mut [PdfCopier<'_>],
     catalog: &mut PdfVal,
     builder: &mut PdfBuilder,
     max_depth: usize,
 ) -> Result<()> {
     for src_idx in 1..sources.len() {
-        if surviving_per_src[src_idx].is_empty() {
+        if !annot_contributing_srcs[src_idx] {
             continue;
         }
         let src_xref = sources[src_idx].raw_pdf().xref();
@@ -4177,9 +4188,11 @@ fn clean_dests_tree(
                     if dangling {
                         changed = true;
                     } else {
-                        if let PdfVal::Str(name_bytes) | PdfVal::Name(name_bytes) = k {
+                        if let Some((_, PdfVal::Str(name_bytes) | PdfVal::Name(name_bytes))) =
+                            resolve_pdf_val(builder, base_xref, k, max_depth)?
+                        {
                             surviving_named_dests.insert(name_bytes.clone());
-                            observe_key(name_bytes);
+                            observe_key(&name_bytes);
                         }
                         filtered.push(k.clone());
                         filtered.push(v.clone());
@@ -7115,5 +7128,287 @@ mod tests {
                 "excluded secondary named dest must be stripped in {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn round6_indirect_keys_indirect_secondary_dests_and_visual_only_replacement_acroform() {
+        // 1. P1-02: `/Names /Dests /Kids` leaf whose ONLY surviving key is an INDIRECT string ref
+        //    must survive extraction with recomputed `/Limits`.
+        let mut b = PdfBuilder::new();
+        let cat = b.alloc_id();
+        let pages = b.alloc_id();
+        let p0 = b.alloc_id();
+        let p1 = b.alloc_id();
+        let ind_key = b.alloc_id();
+        let kid_id = b.alloc_id();
+        b.set_object(ind_key, PdfVal::Str(b"k_indirect".to_vec()));
+        for &pid in &[p0, p1] {
+            b.set_object(
+                pid,
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Page")),
+                    (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+                    (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                    (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+                ]),
+            );
+        }
+        b.set_object(
+            kid_id,
+            PdfVal::Dict(vec![
+                (
+                    b"Limits".to_vec(),
+                    PdfVal::Array(vec![
+                        PdfVal::Str(b"a_drop".to_vec()),
+                        PdfVal::Str(b"k_indirect".to_vec()),
+                    ]),
+                ),
+                (
+                    b"Names".to_vec(),
+                    PdfVal::Array(vec![
+                        PdfVal::Str(b"a_drop".to_vec()),
+                        PdfVal::Array(vec![PdfVal::obj_ref(p0), PdfVal::name(b"Fit")]),
+                        PdfVal::obj_ref(ind_key),
+                        PdfVal::Array(vec![PdfVal::obj_ref(p1), PdfVal::name(b"Fit")]),
+                    ]),
+                ),
+            ]),
+        );
+        b.set_object(
+            pages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (
+                    b"Kids".to_vec(),
+                    PdfVal::Array(vec![PdfVal::obj_ref(p0), PdfVal::obj_ref(p1)]),
+                ),
+                (b"Count".to_vec(), PdfVal::Int(2)),
+            ]),
+        );
+        b.set_object(
+            cat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+                (
+                    b"Names".to_vec(),
+                    PdfVal::Dict(vec![(
+                        b"Dests".to_vec(),
+                        PdfVal::Dict(vec![(
+                            b"Kids".to_vec(),
+                            PdfVal::Array(vec![PdfVal::obj_ref(kid_id)]),
+                        )]),
+                    )]),
+                ),
+            ]),
+        );
+        b.set_catalog_id(cat);
+        let src = Document::open(b.finish_compact(Limits::standalone()).unwrap(), Limits::standalone()).unwrap();
+        let ex = Document::open(extract_pages(&src, &[1]).unwrap(), Limits::standalone()).unwrap();
+        let ex_cat = ex.raw_pdf().xref().get::<HDict<'_>>(ex.raw_pdf().xref().root_id()).unwrap();
+        let ex_kids: Vec<HDict<'_>> = ex_cat
+            .get::<HDict<'_>>(b"Names")
+            .unwrap()
+            .get::<HDict<'_>>(b"Dests")
+            .unwrap()
+            .get::<HArray<'_>>(b"Kids")
+            .expect("branch with indirect surviving key must NOT be dropped")
+            .iter::<HDict<'_>>()
+            .collect();
+        assert_eq!(ex_kids.len(), 1);
+        let lims: Vec<String> = ex_kids[0]
+            .get::<HArray<'_>>(b"Limits")
+            .unwrap()
+            .iter::<HObject<'_>>()
+            .filter_map(|o| match o {
+                HObject::String(s) => Some(String::from_utf8_lossy(s.as_bytes()).into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lims, vec!["k_indirect", "k_indirect"]);
+
+        // 2. P1-06: Indirect secondary `/Dest` AND indirect secondary `/A /GoTo /D` must resolve
+        //    against their own secondary source (not bypass resolution or alias base).
+        let base_bytes = make_labeled_multi_page_pdf(&["Base0"], false);
+        let mut sb = PdfBuilder::new();
+        let scat = sb.alloc_id();
+        let spages = sb.alloc_id();
+        let sp0 = sb.alloc_id();
+        let sp1 = sb.alloc_id();
+        let s_dest_keep = sb.alloc_id();
+        let s_dest_drop = sb.alloc_id();
+        let slink_ind_dest = sb.alloc_id();
+        let slink_ind_goto = sb.alloc_id();
+        sb.set_object(s_dest_keep, PdfVal::Str(b"ind_keep".to_vec()));
+        sb.set_object(s_dest_drop, PdfVal::Str(b"ind_drop".to_vec()));
+        sb.set_object(
+            slink_ind_dest,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Annot")),
+                (b"Subtype".to_vec(), PdfVal::name(b"Link")),
+                (b"Rect".to_vec(), PdfVal::rect(0.0, 0.0, 40.0, 20.0)),
+                (b"Dest".to_vec(), PdfVal::obj_ref(s_dest_keep)),
+            ]),
+        );
+        sb.set_object(
+            slink_ind_goto,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Annot")),
+                (b"Subtype".to_vec(), PdfVal::name(b"Link")),
+                (b"Rect".to_vec(), PdfVal::rect(0.0, 30.0, 40.0, 50.0)),
+                (
+                    b"A".to_vec(),
+                    PdfVal::Dict(vec![
+                        (b"S".to_vec(), PdfVal::name(b"GoTo")),
+                        (b"D".to_vec(), PdfVal::obj_ref(s_dest_drop)),
+                    ]),
+                ),
+            ]),
+        );
+        sb.set_object(
+            sp0,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(spages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+                (
+                    b"Annots".to_vec(),
+                    PdfVal::Array(vec![
+                        PdfVal::obj_ref(slink_ind_dest),
+                        PdfVal::obj_ref(slink_ind_goto),
+                    ]),
+                ),
+            ]),
+        );
+        sb.set_object(
+            sp1,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(spages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+            ]),
+        );
+        sb.set_object(
+            spages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (
+                    b"Kids".to_vec(),
+                    PdfVal::Array(vec![PdfVal::obj_ref(sp0), PdfVal::obj_ref(sp1)]),
+                ),
+                (b"Count".to_vec(), PdfVal::Int(2)),
+            ]),
+        );
+        sb.set_object(
+            scat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(spages)),
+                (
+                    b"Dests".to_vec(),
+                    PdfVal::Dict(vec![
+                        (
+                            b"ind_keep".to_vec(),
+                            PdfVal::Array(vec![PdfVal::obj_ref(sp0), PdfVal::name(b"Fit")]),
+                        ),
+                        (
+                            b"ind_drop".to_vec(),
+                            PdfVal::Array(vec![PdfVal::obj_ref(sp1), PdfVal::name(b"Fit")]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        sb.set_catalog_id(scat);
+        let sec_ind =
+            Arc::new(Document::open(sb.finish_compact(Limits::standalone()).unwrap(), Limits::standalone()).unwrap());
+        for mode in [SaveMode::Compact, SaveMode::Incremental] {
+            let mut sess = EditSession::open(base_bytes.clone(), Limits::standalone()).unwrap();
+            sess.insert_from_document(1, Arc::clone(&sec_ind), Some(&[0])).unwrap();
+            let out_doc = Document::open(sess.save_bytes(mode).unwrap(), Limits::standalone()).unwrap();
+            let annots: Vec<HDict<'_>> = out_doc.raw_pdf().pages()[1]
+                .raw()
+                .get::<HArray<'_>>(b"Annots")
+                .unwrap()
+                .iter::<HDict<'_>>()
+                .collect();
+            assert!(
+                annots[0].get::<HArray<'_>>(b"Dest").is_some(),
+                "indirect secondary /Dest must resolve to explicit array in {mode:?}"
+            );
+            assert!(
+                annots[1].get::<HDict<'_>>(b"A").is_none(),
+                "indirect secondary /A /GoTo targeting excluded page must be stripped in {mode:?}"
+            );
+        }
+
+        // 3. P2-05: Visual-only replacement source with `/AcroForm` MUST NOT introduce orphan widgets!
+        let mut vb = PdfBuilder::new();
+        let vcat = vb.alloc_id();
+        let vpages = vb.alloc_id();
+        let vp0 = vb.alloc_id();
+        let vw = vb.alloc_id();
+        vb.set_object(
+            vw,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Annot")),
+                (b"Subtype".to_vec(), PdfVal::name(b"Widget")),
+                (b"FT".to_vec(), PdfVal::name(b"Tx")),
+                (b"T".to_vec(), PdfVal::Str(b"OrphanWidget".to_vec())),
+                (b"Rect".to_vec(), PdfVal::rect(0.0, 0.0, 80.0, 20.0)),
+                (b"P".to_vec(), PdfVal::obj_ref(vp0)),
+            ]),
+        );
+        vb.set_object(
+            vp0,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(vpages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+                (b"Annots".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(vw)])),
+            ]),
+        );
+        vb.set_object(
+            vpages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(vp0)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        vb.set_object(
+            vcat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(vpages)),
+                (
+                    b"AcroForm".to_vec(),
+                    PdfVal::Dict(vec![(
+                        b"Fields".to_vec(),
+                        PdfVal::Array(vec![PdfVal::obj_ref(vw)]),
+                    )]),
+                ),
+            ]),
+        );
+        vb.set_catalog_id(vcat);
+        let visual_src =
+            Arc::new(Document::open(vb.finish_compact(Limits::standalone()).unwrap(), Limits::standalone()).unwrap());
+        let mut s_rep = EditSession::open(base_bytes, Limits::standalone()).unwrap();
+        s_rep
+            .replace_pages(&[0], visual_src, &[0])
+            .unwrap();
+        let rep_doc = Document::open(s_rep.save_bytes(SaveMode::Compact).unwrap(), Limits::standalone()).unwrap();
+        let rep_cat = rep_doc
+            .raw_pdf()
+            .xref()
+            .get::<HDict<'_>>(rep_doc.raw_pdf().xref().root_id())
+            .unwrap();
+        assert!(
+            rep_cat.get::<HDict<'_>>(b"AcroForm").is_none(),
+            "visual-only replacement source must NOT adopt orphan /AcroForm widgets"
+        );
     }
 }

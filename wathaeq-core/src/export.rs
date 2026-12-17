@@ -1108,17 +1108,36 @@ fn decode_explicit_mask_alpha(
     let samples = unpack_pdf_samples(&decoded, m_w as usize, m_h as usize, 1, 1).ok_or_else(|| {
         Error::InvalidPdf("embedded image /Mask sample buffer is truncated or invalid".to_string())
     })?;
-    // ISO 32000-1 §8.9.6.2 & §8.9.6.3: default /Decode is [0 1]; mapped value 0 paints (opaque 255),
-    // mapped value 1 masks out (transparent 0). Reject malformed /Decode explicitly instead of
-    // silently falling back to [0 1].
+    // ISO 32000-1 §8.9.6.2, §8.9.6.3 & Table 90: default /Decode for an image mask is [0 1];
+    // valid explicit /Decode MUST be an array of EXACTLY 2 finite numbers equal to [0 1] or [1 0].
     let (dmin, dmax) = if dict.contains_key(b"Decode") || dict.contains_key(b"D") {
-        let d = read_decode_array(dict, 2).ok_or_else(|| {
-            Error::InvalidPdf(
-                "embedded image /Mask stream has malformed /Decode array (expected 2 finite numbers)"
-                    .to_string(),
-            )
-        })?;
-        (d[0], d[1])
+        let raw_arr = dict
+            .get::<HArray<'_>>(b"Decode")
+            .or_else(|| dict.get::<HArray<'_>>(b"D"))
+            .ok_or_else(|| {
+                Error::InvalidPdf(
+                    "embedded image /Mask stream has non-array /Decode entry".to_string(),
+                )
+            })?;
+        let mut nums = Vec::new();
+        for elem in raw_arr.iter::<HObject<'_>>() {
+            match elem {
+                HObject::Number(n) if n.as_f64().is_finite() => nums.push(n.as_f64()),
+                _ => {
+                    return Err(Error::InvalidPdf(
+                        "embedded image /Mask /Decode array contains non-numeric entry".to_string(),
+                    ));
+                }
+            }
+        }
+        if nums.len() != 2
+            || !((nums[0] == 0.0 && nums[1] == 1.0) || (nums[0] == 1.0 && nums[1] == 0.0))
+        {
+            return Err(Error::InvalidPdf(
+                "embedded image /Mask /Decode array must be [0 1] or [1 0]".to_string(),
+            ));
+        }
+        (nums[0], nums[1])
     } else {
         (0.0, 1.0)
     };
@@ -2297,10 +2316,16 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                         0
                     }
                 } else {
-                    img_filters
+                    match img_filters
                         .first()
                         .and_then(|f| exact_filter_len(&src[data_start..], f))
-                        .unwrap_or(0)
+                    {
+                        Some(exact_len) => exact_len,
+                        // Fail safe: when a compressed inline image's exact byte boundary cannot
+                        // be proven (e.g. >8 MiB Flate payload or unrecognized filter without /L),
+                        // preserve the entire stream unchanged rather than risking premature `EI` split.
+                        None => return src.to_vec(),
+                    }
                 };
                 i = data_start.saturating_add(min_payload).min(n);
 
@@ -3261,6 +3286,63 @@ mod tests {
         assert!(
             matches!(extract_embedded_images(&bad_ck_doc, None), Err(Error::InvalidPdf(_))),
             "color-key /Mask with inverted or out-of-bpc bounds must fail closed"
+        );
+
+        // 5. Round 6 (P2-06): explicit /Mask with `/ImageMask true` MUST reject `[0 1 2]`,
+        //    `[0 /Bad 1]`, and `[0 0]` `/Decode` arrays.
+        for bad_decode in [
+            vec![PdfVal::Int(0), PdfVal::Int(1), PdfVal::Int(2)],
+            vec![PdfVal::Int(0), PdfVal::name(b"Bad"), PdfVal::Int(1)],
+            vec![PdfVal::Int(0), PdfVal::Int(0)],
+        ] {
+            let doc = make_single_img_doc(&|b| {
+                let mask_id = b.alloc_id();
+                let img_id = b.alloc_id();
+                b.set_object(
+                    mask_id,
+                    PdfVal::Stream {
+                        dict: vec![
+                            (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                            (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                            (b"ImageMask".to_vec(), PdfVal::Bool(true)),
+                            (b"Width".to_vec(), PdfVal::Int(2)),
+                            (b"Height".to_vec(), PdfVal::Int(1)),
+                            (b"BitsPerComponent".to_vec(), PdfVal::Int(1)),
+                            (b"Decode".to_vec(), PdfVal::Array(bad_decode.clone())),
+                        ],
+                        data: vec![0x80],
+                    },
+                );
+                b.set_object(
+                    img_id,
+                    PdfVal::Stream {
+                        dict: vec![
+                            (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                            (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                            (b"Width".to_vec(), PdfVal::Int(2)),
+                            (b"Height".to_vec(), PdfVal::Int(1)),
+                            (b"ColorSpace".to_vec(), PdfVal::name(b"DeviceRGB")),
+                            (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
+                            (b"Mask".to_vec(), PdfVal::obj_ref(mask_id)),
+                        ],
+                        data: vec![255, 0, 0, 0, 255, 0],
+                    },
+                );
+                img_id
+            });
+            assert!(
+                matches!(extract_embedded_images(&doc, None), Err(Error::InvalidPdf(_))),
+                "explicit /Mask with invalid /Decode must fail closed"
+            );
+        }
+
+        // 6. Round 6 (P2-12): compressed inline image whose boundary cannot be proven (e.g. LZW
+        //    without /L, or Flate exceeding probe cap) MUST preserve the entire stream unchanged.
+        let unprovable = b"BI /W 2 /H 2 /CS /G /BPC 8 /F /LZW ID abc EI def EI 1 0 0 rg";
+        assert_eq!(
+            rewrite_content_stream_to_grayscale(unprovable),
+            unprovable,
+            "unprovable compressed inline image must preserve stream verbatim"
         );
     }
 }
