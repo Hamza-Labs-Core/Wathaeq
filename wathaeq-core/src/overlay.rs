@@ -1237,24 +1237,22 @@ mod tests {
 
     #[test]
     fn hijri_date_and_dynamic_token_expansion_are_deterministic() {
-        // 2024-07-07 Gregorian = 1 Muharram 1446 AH (within ±1 day tabular)
-        let (hy, hm, hd) = gregorian_to_hijri(2024, 7, 7);
-        assert_eq!(hy, 1446);
-        assert_eq!(hm, 1);
-        assert!((1..=2).contains(&hd));
+        // 2024-07-08 Gregorian = 1 Muharram 1446 AH in the Tabular Islamic (Kuwayti) calendar.
+        let (hy, hm, hd) = gregorian_to_hijri(2024, 7, 8);
+        assert_eq!((hy, hm, hd), (1446, 1, 1));
 
         let expanded = expand_overlay_tokens(
             "<<Filename>> · Page <<Page>> of <<TotalPages>> · <<Date>> · <<HijriDate>>",
             2,
             10,
             "Contract.pdf",
-            Some((2024, 7, 7)),
+            Some((2024, 7, 8)),
             false,
         );
         assert!(expanded.contains("Contract.pdf"));
         assert!(expanded.contains("Page 2 of 10"));
-        assert!(expanded.contains("2024-07-07"));
-        assert!(expanded.contains("1446-01-"));
+        assert!(expanded.contains("2024-07-08"));
+        assert!(expanded.contains("1446-01-01 H"));
     }
 
     #[test]
@@ -1275,7 +1273,7 @@ mod tests {
                 font_size: 48.0,
                 color: [0.6, 0.2, 0.2],
             },
-            angle_deg: 45.0,
+            angle_deg: 0.0,
             opacity: 0.3,
             tile: true,
             placement: OverlayPlacement::Behind,
@@ -1284,10 +1282,11 @@ mod tests {
             ..Default::default()
         }));
 
-        // Also test image watermark (PNG)
+        // Also test rotated 45 deg watermark + image watermark (PNG)
         let png = encode_png(4, 4, &[120u8; 4 * 4 * 4]).unwrap();
         session.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
             content: WatermarkContent::Image { bytes: png },
+            angle_deg: 45.0,
             opacity: 0.4,
             placement: OverlayPlacement::Above,
             ..Default::default()
