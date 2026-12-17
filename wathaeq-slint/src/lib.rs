@@ -1556,6 +1556,7 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
 
 type SaveSink = Box<dyn Fn(Vec<u8>, bool) -> std::result::Result<String, String>>;
 type ExportSink = Box<dyn Fn(Vec<ExportedPageImage>) -> std::result::Result<String, String>>;
+type RefreshReader = Rc<dyn Fn(&ViewerWindow, &mut Session)>;
 
 /// Build and wire a standalone editable `ViewerWindow` with disk save and image export sinks.
 pub fn window_editable(
@@ -2374,7 +2375,7 @@ fn bind_session_inner(
     }
 
     // Shared helper synchronizing the live reader & thumbnail models after any organizer edit.
-    let refresh_reader: Rc<dyn Fn(&ViewerWindow, &mut Session)> = {
+    let refresh_reader: RefreshReader = {
         let shared_doc = Arc::clone(&shared_doc);
         let reqs = Arc::clone(&reqs);
         let versions = Rc::clone(&versions);
