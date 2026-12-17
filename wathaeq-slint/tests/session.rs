@@ -340,6 +340,20 @@ fn session_phase2_organizer_selection_rotate_insert_delete_overlays_undo_and_sav
     session.organize_apply_watermark("CONFIDENTIAL".to_string(), 0.25, 45, false, false);
     session.organize_apply_bates("WTH-".to_string(), 1);
 
+    let display_bottom_text = |doc: &Document, page: usize| -> String {
+        let pt = doc.page_text(page).unwrap();
+        let mut bottom: Vec<_> = pt
+            .glyphs
+            .iter()
+            .filter(|g| g.rect.y > 230.0)
+            .collect();
+        bottom.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
+        bottom
+            .into_iter()
+            .map(|g| pt.slice(g.byte_start..g.byte_end))
+            .collect()
+    };
+
     // Compact save produces a 4-page PDF with rotated pages & overlays,
     // and keeps `is_dirty() == true` until durable persistence calls `mark_saved()`.
     let saved = session.save_edited_bytes(SaveMode::Compact).unwrap();
@@ -352,7 +366,11 @@ fn session_phase2_organizer_selection_rotate_insert_delete_overlays_undo_and_sav
     let reopened = Document::open(saved, Limits::standalone()).unwrap();
     assert_eq!(reopened.page_count(), 4);
     assert_eq!(reopened.page_info(0).unwrap().rotation, 90);
-    assert!(reopened.page_text(0).unwrap().text.contains("WTH-000001"));
+    assert!(
+        display_bottom_text(&reopened, 0).contains("WTH-000001"),
+        "Bates stamp must render upright in display bottom margin on 90°-rotated page: {}",
+        display_bottom_text(&reopened, 0)
+    );
 
     // Export images from Session synchronizes live edits before exporting!
     let exported = session.export_images(ImageFormat::Png, 72, false, false).unwrap();
@@ -360,15 +378,15 @@ fn session_phase2_organizer_selection_rotate_insert_delete_overlays_undo_and_sav
     assert!(exported[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_eq!(session.document().page_count(), 4, "live document synced to 4 pages");
     assert_eq!(session.document().page_info(0).unwrap().rotation, 90);
-    assert!(session.document().page_text(0).unwrap().text.contains("WTH-000001"));
+    assert!(display_bottom_text(session.document(), 0).contains("WTH-000001"));
 
     // Undo + sync_live_document restores previous live snapshot cleanly
     assert!(session.organize_undo());
     assert!(session.sync_live_document().unwrap());
-    assert!(!session.document().page_text(0).unwrap().text.contains("WTH-000001"));
+    assert!(!display_bottom_text(session.document(), 0).contains("WTH-000001"));
     assert!(session.organize_redo());
     assert!(session.sync_live_document().unwrap());
-    assert!(session.document().page_text(0).unwrap().text.contains("WTH-000001"));
+    assert!(display_bottom_text(session.document(), 0).contains("WTH-000001"));
 }
 
 #[test]
