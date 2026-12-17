@@ -400,7 +400,7 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.modifiers.control && (e.text == "s" || e.text == "S") {
-                root.organize-save(root.save-compact);
+                root.organize-save(root.save-compact, root.allow-decrypt-save);
                 return accept;
             }
             if e.modifiers.control && (e.text == "0") {

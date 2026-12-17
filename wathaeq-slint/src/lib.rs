@@ -883,7 +883,8 @@ impl Session {
         };
         let inserted = page_list.len();
         let insert_at = at.min(self.edit.page_count());
-        self.edit.insert_from_document(insert_at, src, &page_list)?;
+        self.edit
+            .insert_from_document(insert_at, src, Some(&page_list))?;
         Ok(inserted)
     }
 
@@ -891,7 +892,7 @@ impl Session {
     pub fn organize_insert_image_bytes(&mut self, bytes: &[u8], at: usize) -> Result<()> {
         let insert_at = at.min(self.edit.page_count());
         self.edit
-            .insert_image_page(insert_at, bytes, PageSize::A4)
+            .insert_image_page(insert_at, bytes, PageSize::A4, 0.0)
     }
 
     /// Inspect queued cross-document merge items.
