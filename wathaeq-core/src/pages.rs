@@ -6869,7 +6869,7 @@ mod tests {
         );
         b.set_catalog_id(cat);
         let src_doc = Document::open(b.finish_compact(Limits::standalone()).unwrap(), Limits::standalone()).unwrap();
-        let extracted = extract_pages(&src_doc, &[1], Limits::standalone()).unwrap();
+        let extracted = extract_pages(&src_doc, &[1]).unwrap();
         let ex_doc = Document::open(extracted.clone(), Limits::standalone()).unwrap();
         let ex_cat = ex_doc
             .raw_pdf()
