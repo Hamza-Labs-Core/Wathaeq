@@ -199,13 +199,13 @@ pub fn render_checked(
 }
 
 /// Render `page` of `doc` reusing a shared `RenderCache` across pages in the same worker thread.
-pub fn render_checked_with_cache(
-    doc: &Document,
+pub fn render_checked_with_cache<'a>(
+    doc: &'a Document,
     page: usize,
     scale: f32,
     options: RenderOptions,
     cancel: &AtomicBool,
-    cache: &RenderCache<'_>,
+    cache: &RenderCache<'a>,
 ) -> Result<Rendered> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);

@@ -39,6 +39,7 @@ exceptions = [
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = []
 
 [sources]
