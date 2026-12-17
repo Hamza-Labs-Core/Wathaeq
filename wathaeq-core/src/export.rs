@@ -1607,7 +1607,7 @@ mod tests {
         raw.extend_from_slice(
             b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] /Rotate 90 /Contents 4 0 R /Annots [6 0 R] /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
         );
-        let s1 = b"BT /F1 12 Tf 20 100 Td (BODY_ROTATED) Tj ET";
+        let s1 = b"BT /F1 12 Tf 10 100 Td (BODY_ROTATED) Tj ET";
         let off4 = raw.len();
         raw.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", s1.len()).as_bytes());
         raw.extend_from_slice(s1);
@@ -1616,7 +1616,7 @@ mod tests {
         raw.extend_from_slice(b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
         let off6 = raw.len();
         raw.extend_from_slice(
-            b"6 0 obj\n<< /Type /Annot /Subtype /Stamp /Rect [10 10 100 50] /AP << /N 7 0 R >> >>\nendobj\n",
+            b"6 0 obj\n<< /Type /Annot /Subtype /Stamp /Rect [120 10 195 50] /AP << /N 7 0 R >> >>\nendobj\n",
         );
         let ap_ops = b"BT /F1 10 Tf 5 10 Td (ANNOT_APPEARANCE) Tj ET";
         let off7 = raw.len();
