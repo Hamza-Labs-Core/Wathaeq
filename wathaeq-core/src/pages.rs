@@ -7,14 +7,20 @@ use crate::error::{Error, Result};
 use crate::image_io::decode_image;
 use crate::limits::Limits;
 use crate::outline::OutlineItem;
+use crate::overlay::{apply_overlays_to_builder, merge_oc_properties, CreatedOcg};
 use crate::security::decode_pdf_string_bounded;
 use crate::writer::{
-    convert_dict_preserving_refs, estimate_prev_xref_size, find_trailer_info_id,
-    write_incremental_update, PdfBuilder, PdfCopier, PdfVal, SaveMode,
+    convert_dict_preserving_refs, convert_maybe_ref_preserving, find_inherited_entry,
+    inspect_pdf_base_xref, write_incremental_update, PdfBuilder, PdfCopier, PdfVal, SaveMode,
+    SaveOptions,
 };
-use hayro_syntax::object::{Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier};
+use hayro_syntax::object::{
+    Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
+};
 use hayro_syntax::page::Rotation;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use hayro_syntax::xref::XRef;
+use hayro_syntax::Pdf;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Maximum Undo/Redo history depth retained per `EditSession`.
@@ -394,8 +400,18 @@ impl PageLabelRange {
     }
 }
 
-/// Format an integer `>= 1` as Roman numerals.
+/// Maximum character length emitted for any single formatted page label (prevents memory blowup
+/// on adversarial `/PageLabels` `/St` values such as `u32::MAX` under `/A` or `/R`).
+const MAX_PAGE_LABEL_LEN: usize = 128;
+
+/// Format an integer `>= 1` as Roman numerals (bounded against adversarial huge `/St`).
 fn to_roman(mut n: u32, upper: bool) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    if n > 39_999 {
+        return n.to_string();
+    }
     const TABLE: &[(u32, &str)] = &[
         (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
         (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
@@ -403,7 +419,7 @@ fn to_roman(mut n: u32, upper: bool) -> String {
     ];
     let mut s = String::new();
     for &(val, sym) in TABLE {
-        while n >= val {
+        while n >= val && s.len() + sym.len() <= MAX_PAGE_LABEL_LEN {
             s.push_str(sym);
             n -= val;
         }
@@ -411,13 +427,16 @@ fn to_roman(mut n: u32, upper: bool) -> String {
     if upper { s } else { s.to_ascii_lowercase() }
 }
 
-/// Format an integer `>= 1` using ISO 32000-1 Table 159 alphabetic labeling (`A..Z, AA..ZZ`).
+/// Format an integer `>= 1` using ISO 32000-1 Table 159 alphabetic labeling (`A..Z, AA..ZZ`),
+/// capped to `MAX_PAGE_LABEL_LEN` characters to prevent resource exhaustion on huge `/St`.
 fn to_pdf_alpha(n: u32, upper: bool) -> String {
     if n == 0 {
         return String::new();
     }
     let idx = (n - 1) % 26;
-    let repeat = ((n - 1) / 26) as usize + 1;
+    let repeat = (((n - 1) / 26) as usize)
+        .saturating_add(1)
+        .min(MAX_PAGE_LABEL_LEN);
     let ch = char::from((if upper { b'A' } else { b'a' }) + idx as u8);
     std::iter::repeat_n(ch, repeat).collect()
 }
@@ -445,9 +464,8 @@ pub fn format_page_label(ranges: &[PageLabelRange], page_idx: usize) -> String {
     let Some(range) = active else {
         return (page_idx + 1).to_string();
     };
-    let num = range
-        .start_num
-        .saturating_add((page_idx - range.start_page) as u32);
+    let delta = u32::try_from(page_idx.saturating_sub(range.start_page)).unwrap_or(u32::MAX);
+    let num = range.start_num.saturating_add(delta);
     let suffix = match range.style {
         PageLabelStyle::Decimal => num.to_string(),
         PageLabelStyle::UpperRoman => to_roman(num, true),
@@ -457,10 +475,20 @@ pub fn format_page_label(ranges: &[PageLabelRange], page_idx: usize) -> String {
         PageLabelStyle::ArabicIndic => to_arabic_indic(num),
         PageLabelStyle::None => String::new(),
     };
-    format!("{}{}", range.prefix, suffix)
+    let mut combined = String::with_capacity((range.prefix.len() + suffix.len()).min(MAX_PAGE_LABEL_LEN * 4));
+    let mut chars = 0usize;
+    for ch in range.prefix.chars().chain(suffix.chars()) {
+        if chars >= MAX_PAGE_LABEL_LEN {
+            break;
+        }
+        combined.push(ch);
+        chars += 1;
+    }
+    combined
 }
 
-/// Read `/PageLabels` from `doc`'s catalog number tree (if present).
+/// Read `/PageLabels` from `doc`'s catalog number tree (if present), with cycle detection and
+/// strict node/entry/string budgets independent of successfully parsed labels.
 pub fn read_page_labels(doc: &Document) -> Vec<PageLabelRange> {
     let pdf = doc.raw_pdf();
     let xref = pdf.xref();
@@ -471,27 +499,55 @@ pub fn read_page_labels(doc: &Document) -> Vec<PageLabelRange> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    collect_page_label_tree(&labels_tree, 0, doc.limits(), &mut out);
+    let mut visited = HashSet::new();
+    if let Some(id) = labels_tree.obj_id() {
+        visited.insert(id);
+    }
+    let mut nodes_visited = 0usize;
+    let mut entries_scanned = 0usize;
+    collect_page_label_tree(
+        xref,
+        &labels_tree,
+        0,
+        doc.limits(),
+        &mut visited,
+        &mut nodes_visited,
+        &mut entries_scanned,
+        &mut out,
+    );
     out.sort_by_key(|r| r.start_page);
     out.dedup_by_key(|r| r.start_page);
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_page_label_tree(
+    xref: &XRef,
     node: &HDict<'_>,
     depth: usize,
     limits: Limits,
+    visited: &mut HashSet<ObjectIdentifier>,
+    nodes_visited: &mut usize,
+    entries_scanned: &mut usize,
     out: &mut Vec<PageLabelRange>,
 ) {
-    if depth >= limits.max_depth || out.len() >= limits.max_pages {
+    if depth >= limits.max_depth
+        || *nodes_visited >= limits.max_objects
+        || *entries_scanned >= limits.max_objects
+        || out.len() >= limits.max_pages
+    {
         return;
     }
+    *nodes_visited = nodes_visited.saturating_add(1);
+
+    let max_prefix_bytes = limits.max_string_bytes.min(MAX_PAGE_LABEL_LEN * 4);
     if let Some(nums) = node.get::<HArray<'_>>(b"Nums") {
         let mut iter = nums.iter::<HObject<'_>>();
         while let (Some(k_obj), Some(v_obj)) = (iter.next(), iter.next()) {
-            if out.len() >= limits.max_pages {
+            if *entries_scanned >= limits.max_objects || out.len() >= limits.max_pages {
                 break;
             }
+            *entries_scanned = entries_scanned.saturating_add(1);
             let Some(page_num) = k_obj.into_i32().filter(|&n| n >= 0) else {
                 continue;
             };
@@ -508,7 +564,7 @@ fn collect_page_label_tree(
             };
             let prefix = dict
                 .get::<hayro_syntax::object::String<'_>>(b"P")
-                .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes))
+                .map(|s| decode_pdf_string_bounded(s.as_bytes(), max_prefix_bytes))
                 .unwrap_or_default();
             let start_num = dict
                 .get::<i32>(b"St")
@@ -524,8 +580,37 @@ fn collect_page_label_tree(
         }
     }
     if let Some(kids) = node.get::<HArray<'_>>(b"Kids") {
-        for kid in kids.filter_iter::<HDict<'_>>() {
-            collect_page_label_tree(&kid, depth + 1, limits, out);
+        for item in kids.raw_iter() {
+            if *nodes_visited >= limits.max_objects
+                || *entries_scanned >= limits.max_objects
+                || out.len() >= limits.max_pages
+            {
+                break;
+            }
+            let kid = match item {
+                MaybeRef::Ref(r) => {
+                    let id: ObjectIdentifier = r.into();
+                    if !visited.insert(id) {
+                        continue;
+                    }
+                    let Some(d) = xref.get::<HDict<'_>>(id) else {
+                        continue;
+                    };
+                    d
+                }
+                MaybeRef::NotRef(HObject::Dict(d)) => d,
+                _ => continue,
+            };
+            collect_page_label_tree(
+                xref,
+                &kid,
+                depth + 1,
+                limits,
+                visited,
+                nodes_visited,
+                entries_scanned,
+                out,
+            );
         }
     }
 }
@@ -601,6 +686,7 @@ pub struct BookmarkSpec {
 
 /// Build an `/Outlines` object graph inside `builder` from flattened `bookmarks` pointing to
 /// `page_ids`, returning the root `/Outlines` object ID if at least one bookmark is valid.
+#[allow(dead_code)]
 pub(crate) fn build_outlines(
     builder: &mut PdfBuilder,
     bookmarks: &[BookmarkSpec],
@@ -714,8 +800,433 @@ pub(crate) fn build_outlines(
     Some(root_id)
 }
 
-/// Filter and remap `outline` items through `old_to_new_page`, pruning dangling bookmarks whose
-/// target page was deleted or omitted.
+/// Hierarchical outline node preserving destination details (`/XYZ`, `/FitH`, `/FitV`, `/FitR`,
+/// etc.), external `/A` actions, destinationless containers, colors (`/C`), style flags (`/F`),
+/// and collapsed state (`/Count < 0`).
+struct OutlineTreeNode {
+    title: PdfVal,
+    dest: Option<PdfVal>,
+    action: Option<PdfVal>,
+    color: Option<PdfVal>,
+    flags: Option<PdfVal>,
+    closed: bool,
+    children: Vec<OutlineTreeNode>,
+}
+
+/// Write a forest of `OutlineTreeNode`s as a valid PDF `/Outlines` tree inside `builder`.
+fn write_outline_forest(
+    builder: &mut PdfBuilder,
+    roots: &[OutlineTreeNode],
+) -> Result<Option<u32>> {
+    if roots.is_empty() {
+        return Ok(None);
+    }
+
+    fn alloc_ids(
+        builder: &mut PdfBuilder,
+        nodes: &[OutlineTreeNode],
+        ids: &mut Vec<u32>,
+    ) -> Result<()> {
+        for node in nodes {
+            ids.push(builder.try_alloc_id()?);
+            alloc_ids(builder, &node.children, ids)?;
+        }
+        Ok(())
+    }
+
+    let mut all_ids = Vec::new();
+    alloc_ids(builder, roots, &mut all_ids)?;
+    let root_id = builder.try_alloc_id()?;
+
+    fn write_level(
+        builder: &mut PdfBuilder,
+        nodes: &[OutlineTreeNode],
+        parent_obj_id: u32,
+        all_ids: &[u32],
+        cursor: &mut usize,
+    ) -> (Vec<u32>, i64) {
+        // Reserve this level's object IDs in pre-order first.
+        let mut level_ids = Vec::with_capacity(nodes.len());
+        let mut child_spans = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let my_id = all_ids[*cursor];
+            *cursor += 1;
+            let child_start = *cursor;
+            let (child_ids, visible_children) =
+                write_level(builder, &node.children, my_id, all_ids, cursor);
+            let _ = child_start;
+            level_ids.push(my_id);
+            child_spans.push((child_ids, visible_children));
+        }
+
+        let mut total_visible = 0i64;
+        for (pos, node) in nodes.iter().enumerate() {
+            let my_id = level_ids[pos];
+            let (child_ids, visible_children) = &child_spans[pos];
+            let mut dict = vec![
+                (b"Title".to_vec(), node.title.clone()),
+                (b"Parent".to_vec(), PdfVal::obj_ref(parent_obj_id)),
+            ];
+            if let Some(dest) = &node.dest {
+                dict.push((b"Dest".to_vec(), dest.clone()));
+            }
+            if let Some(action) = &node.action {
+                dict.push((b"A".to_vec(), action.clone()));
+            }
+            if let Some(color) = &node.color {
+                dict.push((b"C".to_vec(), color.clone()));
+            }
+            if let Some(flags) = &node.flags {
+                dict.push((b"F".to_vec(), flags.clone()));
+            }
+            if pos > 0 {
+                dict.push((b"Prev".to_vec(), PdfVal::obj_ref(level_ids[pos - 1])));
+            }
+            if pos + 1 < level_ids.len() {
+                dict.push((b"Next".to_vec(), PdfVal::obj_ref(level_ids[pos + 1])));
+            }
+            if !child_ids.is_empty() {
+                dict.push((b"First".to_vec(), PdfVal::obj_ref(*child_ids.first().unwrap())));
+                dict.push((b"Last".to_vec(), PdfVal::obj_ref(*child_ids.last().unwrap())));
+                let signed_count = if node.closed {
+                    -*visible_children
+                } else {
+                    *visible_children
+                };
+                dict.push((b"Count".to_vec(), PdfVal::Int(signed_count)));
+                if !node.closed {
+                    total_visible += *visible_children;
+                }
+            }
+            total_visible += 1;
+            builder.set_object(my_id, PdfVal::Dict(dict));
+        }
+        (level_ids, total_visible)
+    }
+
+    let mut cursor = 0usize;
+    let (top_ids, total_visible) = write_level(builder, roots, root_id, &all_ids, &mut cursor);
+    let root_dict = vec![
+        (b"Type".to_vec(), PdfVal::name(b"Outlines")),
+        (b"First".to_vec(), PdfVal::obj_ref(*top_ids.first().unwrap())),
+        (b"Last".to_vec(), PdfVal::obj_ref(*top_ids.last().unwrap())),
+        (b"Count".to_vec(), PdfVal::Int(total_visible)),
+    ];
+    builder.set_object(root_id, PdfVal::Dict(root_dict));
+    Ok(Some(root_id))
+}
+
+/// Remap a single PDF explicit destination array `[page_ref /XYZ ...]` against `src_page_to_dst`.
+/// Returns `Some(remapped_array)` if the target page survived, or `None` if it was deleted.
+fn remap_explicit_dest_array(
+    arr: &HArray<'_>,
+    src_page_to_dst: &HashMap<ObjectIdentifier, (u32, u16)>,
+    old_idx_to_dst: &HashMap<usize, (u32, u16)>,
+    max_depth: usize,
+) -> Result<Option<PdfVal>> {
+    let mut raw = arr.raw_iter();
+    let Some(first) = raw.next() else {
+        return Ok(None);
+    };
+    let target_ref = match first {
+        MaybeRef::Ref(r) => {
+            let id: ObjectIdentifier = r.into();
+            match src_page_to_dst.get(&id) {
+                Some(&(num, gen)) => PdfVal::Ref(num, gen),
+                None => return Ok(None),
+            }
+        }
+        MaybeRef::NotRef(HObject::Number(n)) => {
+            let idx = n.as_i64();
+            if idx < 0 {
+                return Ok(None);
+            }
+            match old_idx_to_dst.get(&(idx as usize)) {
+                Some(&(num, gen)) => PdfVal::Ref(num, gen),
+                None => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    let mut out = vec![target_ref];
+    for elem in raw {
+        out.push(convert_maybe_ref_preserving(elem, 1, max_depth)?);
+    }
+    Ok(Some(PdfVal::Array(out)))
+}
+
+/// Extract and remap the actual `/Outlines` object tree from `src_pdf`, preserving hierarchy,
+/// destinationless container headers, external/URI actions, and exact destination view parameters
+/// (`/XYZ`, `/FitH`, `/FitV`, `/FitR`, etc.) while pruning bookmarks pointing to deleted pages
+/// without ever re-parenting surviving children under unrelated siblings.
+fn extract_remapped_outline_forest(
+    src_doc: &Document,
+    src_page_to_dst: &HashMap<ObjectIdentifier, (u32, u16)>,
+    old_idx_to_dst: &HashMap<usize, (u32, u16)>,
+    keep_named_dests: bool,
+    limits: Limits,
+) -> Result<Vec<OutlineTreeNode>> {
+    let pdf = src_doc.raw_pdf();
+    let xref = pdf.xref();
+    let Some(catalog) = xref.get::<HDict<'_>>(xref.root_id()) else {
+        return Ok(Vec::new());
+    };
+    let Some(outlines) = catalog.get::<HDict<'_>>(b"Outlines") else {
+        return Ok(Vec::new());
+    };
+    let Some(first_ref) = outlines.get_ref(b"First") else {
+        return Ok(Vec::new());
+    };
+
+    // Build source named-dest -> source page index lookup so named destinations pointing to
+    // deleted pages are pruned cleanly (and rewritten cleanly in cross-document merges).
+    let src_page_ids = crate::outline::page_id_map(pdf, src_doc.page_count());
+    let (named_dests, _) =
+        crate::outline::extract_named_dests(pdf, &src_page_ids, src_doc.page_count(), limits);
+
+    let mut visited = HashSet::new();
+    let mut total_seen = 0usize;
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_siblings(
+        xref: &XRef,
+        mut cur: ObjectIdentifier,
+        depth: usize,
+        src_page_to_dst: &HashMap<ObjectIdentifier, (u32, u16)>,
+        old_idx_to_dst: &HashMap<usize, (u32, u16)>,
+        named_dests: &HashMap<String, usize>,
+        keep_named_dests: bool,
+        limits: Limits,
+        visited: &mut HashSet<ObjectIdentifier>,
+        total_seen: &mut usize,
+    ) -> Result<Vec<OutlineTreeNode>> {
+        if depth >= limits.max_depth {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        loop {
+            if *total_seen >= limits.max_outline_items {
+                break;
+            }
+            if !visited.insert(cur) {
+                break;
+            }
+            *total_seen += 1;
+            let Some(dict) = xref.get::<HDict<'_>>(cur) else {
+                break;
+            };
+
+            let children = if let Some(child_ref) = dict.get_ref(b"First") {
+                walk_siblings(
+                    xref,
+                    child_ref.into(),
+                    depth + 1,
+                    src_page_to_dst,
+                    old_idx_to_dst,
+                    named_dests,
+                    keep_named_dests,
+                    limits,
+                    visited,
+                    total_seen,
+                )?
+            } else {
+                Vec::new()
+            };
+
+            // Determine destination / action validity.
+            enum LinkOutcome {
+                /// No `/Dest` and no `/A` (destinationless section header).
+                Container,
+                /// Valid remapped `/Dest`.
+                Dest(PdfVal),
+                /// Valid remapped or external `/A`.
+                Action(PdfVal),
+                /// Dangling internal target whose page was deleted.
+                Dangling,
+            }
+
+            let resolve_named = |name_bytes: &[u8], raw_val: PdfVal| -> LinkOutcome {
+                let key = decode_pdf_string_bounded(name_bytes, limits.max_string_bytes);
+                if let Some(&old_p) = named_dests.get(&key) {
+                    if let Some(&(dst_num, dst_gen)) = old_idx_to_dst.get(&old_p) {
+                        if keep_named_dests {
+                            LinkOutcome::Dest(raw_val)
+                        } else {
+                            LinkOutcome::Dest(PdfVal::Array(vec![
+                                PdfVal::Ref(dst_num, dst_gen),
+                                PdfVal::name(b"Fit"),
+                            ]))
+                        }
+                    } else {
+                        LinkOutcome::Dangling
+                    }
+                } else {
+                    LinkOutcome::Dangling
+                }
+            };
+
+            let outcome = if let Some(dest_obj) = dict.get::<HObject<'_>>(b"Dest") {
+                match dest_obj {
+                    HObject::Array(arr) => {
+                        match remap_explicit_dest_array(
+                            &arr,
+                            src_page_to_dst,
+                            old_idx_to_dst,
+                            limits.max_depth,
+                        )? {
+                            Some(v) => LinkOutcome::Dest(v),
+                            None => LinkOutcome::Dangling,
+                        }
+                    }
+                    HObject::String(s) => {
+                        resolve_named(s.as_bytes(), PdfVal::Str(s.as_bytes().to_vec()))
+                    }
+                    HObject::Name(n) => {
+                        resolve_named(n.as_ref(), PdfVal::Name(n.as_ref().to_vec()))
+                    }
+                    _ => LinkOutcome::Dangling,
+                }
+            } else if let Some(action_dict) = dict.get::<HDict<'_>>(b"A") {
+                let is_goto = action_dict
+                    .get::<HName<'_>>(b"S")
+                    .as_deref()
+                    == Some(b"GoTo");
+                if is_goto {
+                    match action_dict.get::<HObject<'_>>(b"D") {
+                        Some(HObject::Array(arr)) => {
+                            match remap_explicit_dest_array(
+                                &arr,
+                                src_page_to_dst,
+                                old_idx_to_dst,
+                                limits.max_depth,
+                            )? {
+                                Some(new_d) => {
+                                    let mut act = convert_dict_preserving_refs(
+                                        &action_dict,
+                                        limits.max_depth,
+                                        &[b"D"],
+                                    )?;
+                                    act.dict_set(b"D", new_d);
+                                    LinkOutcome::Action(act)
+                                }
+                                None => LinkOutcome::Dangling,
+                            }
+                        }
+                        Some(HObject::String(s)) => {
+                            match resolve_named(s.as_bytes(), PdfVal::Str(s.as_bytes().to_vec())) {
+                                LinkOutcome::Dest(new_d) => {
+                                    let mut act = convert_dict_preserving_refs(
+                                        &action_dict,
+                                        limits.max_depth,
+                                        &[b"D"],
+                                    )?;
+                                    act.dict_set(b"D", new_d);
+                                    LinkOutcome::Action(act)
+                                }
+                                _ => LinkOutcome::Dangling,
+                            }
+                        }
+                        Some(HObject::Name(n)) => {
+                            match resolve_named(n.as_ref(), PdfVal::Name(n.as_ref().to_vec())) {
+                                LinkOutcome::Dest(new_d) => {
+                                    let mut act = convert_dict_preserving_refs(
+                                        &action_dict,
+                                        limits.max_depth,
+                                        &[b"D"],
+                                    )?;
+                                    act.dict_set(b"D", new_d);
+                                    LinkOutcome::Action(act)
+                                }
+                                _ => LinkOutcome::Dangling,
+                            }
+                        }
+                        _ => LinkOutcome::Dangling,
+                    }
+                } else {
+                    // External action (e.g., `/URI`, `/GoToR`): preserve intact!
+                    let act = convert_dict_preserving_refs(&action_dict, limits.max_depth, &[])?;
+                    LinkOutcome::Action(act)
+                }
+            } else {
+                LinkOutcome::Container
+            };
+
+            let title = dict
+                .get::<hayro_syntax::object::String<'_>>(b"Title")
+                .map(|s| PdfVal::Str(s.as_bytes().to_vec()))
+                .unwrap_or_else(|| PdfVal::text_str("Untitled"));
+            let color = dict
+                .get_raw::<HObject<'_>>(b"C")
+                .map(|v| convert_maybe_ref_preserving(v, 1, limits.max_depth))
+                .transpose()?;
+            let flags = dict.get::<i64>(b"F").map(PdfVal::Int);
+            let closed = dict.get::<i64>(b"Count").is_some_and(|c| c < 0);
+
+            match outcome {
+                LinkOutcome::Container => {
+                    out.push(OutlineTreeNode {
+                        title,
+                        dest: None,
+                        action: None,
+                        color,
+                        flags,
+                        closed,
+                        children,
+                    });
+                }
+                LinkOutcome::Dest(dest) => {
+                    out.push(OutlineTreeNode {
+                        title,
+                        dest: Some(dest),
+                        action: None,
+                        color,
+                        flags,
+                        closed,
+                        children,
+                    });
+                }
+                LinkOutcome::Action(action) => {
+                    out.push(OutlineTreeNode {
+                        title,
+                        dest: None,
+                        action: Some(action),
+                        color,
+                        flags,
+                        closed,
+                        children,
+                    });
+                }
+                LinkOutcome::Dangling => {
+                    // Target page was deleted. If this node has surviving children, promote them
+                    // directly to this sibling level (never attach them under an unrelated sibling!).
+                    out.extend(children);
+                }
+            }
+
+            let Some(next_ref) = dict.get_ref(b"Next") else {
+                break;
+            };
+            cur = next_ref.into();
+        }
+        Ok(out)
+    }
+
+    walk_siblings(
+        xref,
+        first_ref.into(),
+        0,
+        src_page_to_dst,
+        old_idx_to_dst,
+        &named_dests,
+        keep_named_dests,
+        limits,
+        &mut visited,
+        &mut total_seen,
+    )
+}
+
+/// Filter and remap `outline` items through `old_to_new_page` (legacy helper kept for compatibility).
+#[allow(dead_code)]
 pub(crate) fn remap_outline(
     outline: &[OutlineItem],
     old_to_new: &HashMap<usize, usize>,
@@ -767,14 +1278,14 @@ pub(crate) enum PageOrigin {
         /// Margin in points around the fitted image.
         margin: f32,
     },
-    /// Replaced page: visuals from `visual_source` while preserving `/Annots` from `base_page`.
+    /// Replaced page: visuals from `visual_source` while preserving `/Annots` from `annot_source`
+    /// (`None` when the original slot was a Blank or Image page that had no annotations).
     Replaced {
         /// Visual content/resources source.
         visual_source_idx: usize,
         visual_page_idx: usize,
-        /// Original base page whose `/Annots` (links/comments) are preserved.
-        annot_source_idx: usize,
-        annot_page_idx: usize,
+        /// Original page `(source_idx, page_idx)` whose `/Annots` are preserved, if any.
+        annot_source: Option<(usize, usize)>,
     },
 }
 
@@ -801,11 +1312,31 @@ pub enum OverlayLayer {
     Bates(crate::overlay::BatesConfig),
 }
 
+/// Tri-state `/PageLabels` patch distinguishing untouched labels from explicit replacement or removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PageLabelsPatch {
+    /// Leave `/PageLabels` untouched in incremental saves (retains parsed ranges for UI display).
+    Unchanged(Vec<PageLabelRange>),
+    /// Explicitly replace `/PageLabels` with these ranges.
+    Replace(Vec<PageLabelRange>),
+    /// Explicitly remove `/PageLabels` from `/Catalog`.
+    Remove,
+}
+
+impl PageLabelsPatch {
+    fn as_slice(&self) -> &[PageLabelRange] {
+        match self {
+            Self::Unchanged(v) | Self::Replace(v) => v,
+            Self::Remove => &[],
+        }
+    }
+}
+
 /// Complete undoable snapshot of document mutations (cheap to clone: only page slots & metadata).
 #[derive(Debug, Clone)]
 struct DocumentPatch {
     pages: Vec<PageSlot>,
-    page_labels: Option<Vec<PageLabelRange>>,
+    page_labels: PageLabelsPatch,
     overlays: Vec<OverlayLayer>,
     /// True if any structural change occurred beyond in-place base-page rotation/crop/labels/overlays.
     structural_edit: bool,
@@ -838,12 +1369,15 @@ pub struct EditSession {
     current: DocumentPatch,
     undo_stack: Vec<DocumentPatch>,
     redo_stack: Vec<DocumentPatch>,
-    /// Monotonic edit generation counter; `saved_gen` tracks the last saved state for `is_dirty()`.
-    generation: u64,
-    saved_gen: u64,
-    /// Stack of generations matching `undo_stack` and `redo_stack` so undoing back to saved state clears `dirty`.
-    undo_gens: Vec<u64>,
-    redo_gens: Vec<u64>,
+    /// Unique monotonic revision ID of the current state (never reused after undo + branch).
+    revision: u64,
+    /// Next unique revision ID to allocate on any new edit.
+    next_revision: u64,
+    /// Revision ID of the last persisted state (`is_dirty()` compares `revision != saved_revision`).
+    saved_revision: u64,
+    /// Stack of revision IDs matching `undo_stack` and `redo_stack`.
+    undo_revs: Vec<u64>,
+    redo_revs: Vec<u64>,
 }
 
 impl EditSession {
@@ -853,8 +1387,16 @@ impl EditSession {
     }
 
     /// Start a new non-destructive editing session from raw PDF bytes with `password`.
+    /// Rejects documents truncated by `limits.max_pages` so pages can never be silently dropped.
     pub fn open_with_password(bytes: Vec<u8>, password: &str, limits: Limits) -> Result<Self> {
         let doc = Arc::new(Document::open_with_password(bytes.clone(), password, limits)?);
+        if doc.has_unexposed_pages() {
+            return Err(Error::BudgetExceeded(format!(
+                "cannot open truncated PDF for editing ({} of {} pages exposed); increase max_pages limit",
+                doc.page_count(),
+                doc.total_pages()
+            )));
+        }
         Ok(Self::from_document(doc, bytes))
     }
 
@@ -873,11 +1415,6 @@ impl EditSession {
             })
             .collect();
         let existing_labels = read_page_labels(&doc);
-        let page_labels = if existing_labels.is_empty() {
-            None
-        } else {
-            Some(existing_labels)
-        };
         Self {
             sources: vec![doc],
             base_bytes,
@@ -885,16 +1422,17 @@ impl EditSession {
             limits,
             current: DocumentPatch {
                 pages,
-                page_labels,
+                page_labels: PageLabelsPatch::Unchanged(existing_labels),
                 overlays: Vec::new(),
                 structural_edit: false,
             },
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            generation: 0,
-            saved_gen: 0,
-            undo_gens: Vec::new(),
-            redo_gens: Vec::new(),
+            revision: 0,
+            next_revision: 1,
+            saved_revision: 0,
+            undo_revs: Vec::new(),
+            redo_revs: Vec::new(),
         }
     }
 
@@ -913,14 +1451,19 @@ impl EditSession {
         self.current.pages.len()
     }
 
-    /// True if there are unsaved changes relative to the last `mark_saved()` / initial open.
-    pub fn is_dirty(&self) -> bool {
-        self.generation != self.saved_gen
+    /// Monotonic edit revision ID (changes on every edit, undo, or redo).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
-    /// Mark the current edit generation as saved to disk.
+    /// True if there are unsaved changes relative to the last `mark_saved()` / initial open.
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    /// Mark the current edit revision as saved to disk (call ONLY after persistence succeeds).
     pub fn mark_saved(&mut self) {
-        self.saved_gen = self.generation;
+        self.saved_revision = self.revision;
     }
 
     /// True if `undo()` can revert an operation.
@@ -938,11 +1481,11 @@ impl EditSession {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
-        let prev_gen = self.undo_gens.pop().unwrap_or(0);
+        let prev_rev = self.undo_revs.pop().unwrap_or(0);
         let cur = std::mem::replace(&mut self.current, prev);
         self.redo_stack.push(cur);
-        self.redo_gens.push(self.generation);
-        self.generation = prev_gen;
+        self.redo_revs.push(self.revision);
+        self.revision = prev_rev;
         true
     }
 
@@ -951,29 +1494,30 @@ impl EditSession {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        let next_gen = self.redo_gens.pop().unwrap_or(self.generation + 1);
+        let next_rev = self.redo_revs.pop().unwrap_or(self.next_revision);
         let cur = std::mem::replace(&mut self.current, next);
         self.undo_stack.push(cur);
-        self.undo_gens.push(self.generation);
-        self.generation = next_gen;
+        self.undo_revs.push(self.revision);
+        self.revision = next_rev;
         true
     }
 
     fn push_undo_checkpoint(&mut self) {
         if self.undo_stack.len() >= MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
-            self.undo_gens.remove(0);
+            self.undo_revs.remove(0);
         }
         self.undo_stack.push(self.current.clone());
-        self.undo_gens.push(self.generation);
+        self.undo_revs.push(self.revision);
         self.redo_stack.clear();
-        self.redo_gens.clear();
-        self.generation = self.generation.saturating_add(1);
+        self.redo_revs.clear();
+        self.revision = self.next_revision;
+        self.next_revision = self.next_revision.saturating_add(1);
     }
 
     /// Return current page summaries (for Organizer Grid UI & tests).
     pub fn page_summaries(&self) -> Vec<EditablePageSummary> {
-        let labels = self.current.page_labels.as_deref().unwrap_or(&[]);
+        let labels = self.current.page_labels.as_slice();
         self.current
             .pages
             .iter()
@@ -1196,7 +1740,16 @@ impl EditSession {
                 }
                 list.to_vec()
             }
-            None => (0..other.page_count()).collect(),
+            None => {
+                if other.has_unexposed_pages() {
+                    return Err(Error::BudgetExceeded(format!(
+                        "cannot insert all pages from truncated PDF ({} of {} pages exposed); specify explicit pages or increase max_pages",
+                        other.page_count(),
+                        other.total_pages()
+                    )));
+                }
+                (0..other.page_count()).collect()
+            }
         };
         if indices.is_empty() {
             return Ok(());
@@ -1355,19 +1908,16 @@ impl EditSession {
 
         for (&target_idx, &rep_idx) in target_pages.iter().zip(replacement_pages.iter()) {
             let prev = self.current.pages[target_idx].clone();
-            let (annot_src, annot_page) = match prev.origin {
-                PageOrigin::SourcePage { source_idx, page_idx } => (source_idx, page_idx),
-                PageOrigin::Replaced { annot_source_idx, annot_page_idx, .. } => {
-                    (annot_source_idx, annot_page_idx)
-                }
-                _ => (visual_source_idx, rep_idx),
+            let annot_source = match prev.origin {
+                PageOrigin::SourcePage { source_idx, page_idx } => Some((source_idx, page_idx)),
+                PageOrigin::Replaced { annot_source, .. } => annot_source,
+                PageOrigin::Blank { .. } | PageOrigin::Image { .. } => None,
             };
             self.current.pages[target_idx] = PageSlot {
                 origin: PageOrigin::Replaced {
                     visual_source_idx,
                     visual_page_idx: rep_idx,
-                    annot_source_idx: annot_src,
-                    annot_page_idx: annot_page,
+                    annot_source,
                 },
                 rotation_delta: 0,
                 crop_override: None,
@@ -1379,6 +1929,7 @@ impl EditSession {
     }
 
     /// Set custom `/PageLabels` ranges (e.g., `i, ii, iii` followed by `1, 2, 3` or Arabic-Indic).
+    /// Passing an empty `Vec` explicitly removes `/PageLabels` from the saved catalog.
     pub fn set_page_labels(&mut self, ranges: Vec<PageLabelRange>) -> Result<()> {
         for r in &ranges {
             if r.start_page >= self.current.pages.len() {
@@ -1390,16 +1941,16 @@ impl EditSession {
         }
         self.push_undo_checkpoint();
         self.current.page_labels = if ranges.is_empty() {
-            None
+            PageLabelsPatch::Remove
         } else {
-            Some(ranges)
+            PageLabelsPatch::Replace(ranges)
         };
         Ok(())
     }
 
     /// Current page labels configuration.
     pub fn page_labels(&self) -> &[PageLabelRange] {
-        self.current.page_labels.as_deref().unwrap_or(&[])
+        self.current.page_labels.as_slice()
     }
 
     /// Attach a non-destructive overlay layer (Header/Footer, Watermark/Background, or Bates).
@@ -1437,42 +1988,148 @@ impl EditSession {
     }
 
     /// Materialize the current edited document to PDF bytes using `SaveMode::Incremental` or
-    /// `SaveMode::Compact` (full rewrite + GC).
+    /// `SaveMode::Compact` (full rewrite + GC). Refuses to silently write decrypted output for
+    /// encrypted source documents (use [`Self::save_bytes_with_options`] with `allow_decrypt: true`).
     #[tracing::instrument(level = "info", skip(self), fields(mode = ?mode, pages = self.current.pages.len()))]
     pub fn save_bytes(&self, mode: SaveMode) -> Result<Vec<u8>> {
-        match mode {
-            SaveMode::Compact => self.build_compact(),
+        self.save_bytes_with_options(SaveOptions {
+            mode,
+            allow_decrypt: false,
+        })
+    }
+
+    /// Materialize the current edited document to PDF bytes using explicit [`SaveOptions`].
+    #[tracing::instrument(level = "info", skip(self), fields(mode = ?options.mode, allow_decrypt = options.allow_decrypt, pages = self.current.pages.len()))]
+    pub fn save_bytes_with_options(&self, options: SaveOptions) -> Result<Vec<u8>> {
+        if self.sources[0].has_unexposed_pages() {
+            return Err(Error::BudgetExceeded(format!(
+                "cannot save truncated PDF ({} of {} pages exposed); increase max_pages limit",
+                self.sources[0].page_count(),
+                self.sources[0].total_pages()
+            )));
+        }
+        match options.mode {
+            SaveMode::Compact => self.build_compact(options.allow_decrypt),
             SaveMode::Incremental => self.build_incremental(),
         }
     }
 
-    fn build_compact(&self) -> Result<Vec<u8>> {
+    fn build_compact(&self, allow_decrypt: bool) -> Result<Vec<u8>> {
+        if !allow_decrypt
+            && self
+                .sources
+                .iter()
+                .any(|s| s.security_report().encryption.encrypted)
+        {
+            return Err(Error::EncryptionUnsupported(
+                "source PDF is encrypted; compact save would write decrypted output — confirm explicitly with allow_decrypt / --allow-decrypt"
+                    .to_string(),
+            ));
+        }
+
         let mut builder = PdfBuilder::new();
-        let catalog_id = builder.alloc_id();
-        let pages_id = builder.alloc_id();
+        let catalog_id = builder.try_alloc_id()?;
+        let pages_id = builder.try_alloc_id()?;
 
         let mut copiers: Vec<PdfCopier<'_>> = self
             .sources
             .iter()
             .map(|doc| PdfCopier::new(doc.raw_pdf(), self.limits))
             .collect();
+        for copier in &mut copiers {
+            copier.mark_source_pages_tree_pruned();
+        }
+
+        let base_pdf = self.sources[0].raw_pdf();
+        let base_xref = base_pdf.xref();
+
+        // Phase 1 (P1 #6): Preallocate target page IDs and seed surviving base pages + annotations
+        // BEFORE copying any pages or `/Catalog` so links, `/AcroForm /Fields`, and named dests
+        // stay connected and deleted pages can NEVER be dragged back into the compacted graph.
+        let mut slot_page_ids: Vec<u32> = Vec::with_capacity(self.current.pages.len());
+        let mut base_preallocated_annots: HashMap<ObjectIdentifier, u32> = HashMap::new();
+        let mut surviving_base_page_ids: HashSet<ObjectIdentifier> = HashSet::new();
+        let mut base_src_id_to_dst_ref: HashMap<ObjectIdentifier, (u32, u16)> = HashMap::new();
+        let mut base_idx_to_dst_ref: HashMap<usize, (u32, u16)> = HashMap::new();
+
+        for slot in &self.current.pages {
+            let pid = builder.try_alloc_id()?;
+            slot_page_ids.push(pid);
+
+            if let Some(base_i) = slot.base_page_index {
+                base_idx_to_dst_ref.entry(base_i).or_insert((pid, 0));
+                if let Some(base_raw_page) = base_pdf.pages().get(base_i) {
+                    if let Some(src_oid) = base_raw_page.raw().obj_id() {
+                        surviving_base_page_ids.insert(src_oid);
+                        base_src_id_to_dst_ref.entry(src_oid).or_insert((pid, 0));
+                        if copiers[0].mapped_id(src_oid).is_none() {
+                            copiers[0].seed_mapping(src_oid, pid);
+                        }
+                    }
+                }
+            }
+
+            // Preallocate indirect annotations belonging to surviving base pages (or Replaced base pages).
+            let base_annot_page = match slot.origin {
+                PageOrigin::SourcePage { source_idx: 0, page_idx } => Some(page_idx),
+                PageOrigin::Replaced { annot_source: Some((0, page_idx)), .. } => Some(page_idx),
+                _ => None,
+            };
+            if let Some(bp_idx) = base_annot_page {
+                if let Some(raw_page) = base_pdf.pages().get(bp_idx) {
+                    if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
+                        for elem in annots_arr.raw_iter() {
+                            if let MaybeRef::Ref(r) = elem {
+                                let aid: ObjectIdentifier = r.into();
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    base_preallocated_annots.entry(aid)
+                                {
+                                    let new_aid = builder.try_alloc_id()?;
+                                    e.insert(new_aid);
+                                    copiers[0].seed_mapping(aid, new_aid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prune every deleted base page and any indirect annotations belonging solely to deleted pages.
+        for raw_page in base_pdf.pages().iter() {
+            if let Some(src_oid) = raw_page.raw().obj_id() {
+                if !surviving_base_page_ids.contains(&src_oid) {
+                    copiers[0].mark_pruned(src_oid);
+                    if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
+                        for elem in annots_arr.raw_iter() {
+                            if let MaybeRef::Ref(r) = elem {
+                                let aid: ObjectIdentifier = r.into();
+                                if !base_preallocated_annots.contains_key(&aid) {
+                                    copiers[0].mark_pruned(aid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Pre-embed any inserted images once (deduplicated if referenced multiple times).
         let mut embedded_image_ids: HashMap<usize, u32> = HashMap::new();
 
-        let mut page_ids = Vec::with_capacity(self.current.pages.len());
-        let mut base_to_new_page_idx: HashMap<usize, usize> = HashMap::new();
+        for (slot_idx, slot) in self.current.pages.iter().enumerate() {
+            let pid = slot_page_ids[slot_idx];
 
-        for (new_idx, slot) in self.current.pages.iter().enumerate() {
-            if let Some(base_i) = slot.base_page_index {
-                base_to_new_page_idx.entry(base_i).or_insert(new_idx);
-            }
-
-            let pid = match slot.origin {
+            match slot.origin {
                 PageOrigin::SourcePage { source_idx, page_idx } => {
-                    let pid = copiers[source_idx].import_page(page_idx, pages_id, &mut builder)?;
+                    let pre = if source_idx == 0 {
+                        Some(&base_preallocated_annots)
+                    } else {
+                        None
+                    };
+                    copiers[source_idx]
+                        .import_page_into(page_idx, pid, pages_id, pre, true, &mut builder)?;
                     apply_slot_overrides(&mut builder, pid, slot);
-                    pid
                 }
                 PageOrigin::Blank { width, height } => {
                     let mut dict = vec![
@@ -1490,7 +2147,7 @@ impl EditSession {
                     if let Some(crop) = slot.crop_override {
                         dict.push((b"CropBox".to_vec(), crop.to_pdf_val()));
                     }
-                    builder.add_object(PdfVal::Dict(dict))
+                    builder.set_object(pid, PdfVal::Dict(dict));
                 }
                 PageOrigin::Image {
                     image_idx,
@@ -1499,11 +2156,17 @@ impl EditSession {
                     margin,
                 } => {
                     let img = &self.images[image_idx];
-                    let img_xobj_id = *embedded_image_ids
-                        .entry(image_idx)
-                        .or_insert_with(|| builder.embed_image_xobject(img));
-                    build_image_page(
+                    let img_xobj_id = match embedded_image_ids.get(&image_idx) {
+                        Some(&id) => id,
+                        None => {
+                            let id = builder.try_embed_image_xobject(img)?;
+                            embedded_image_ids.insert(image_idx, id);
+                            id
+                        }
+                    };
+                    build_image_page_into(
                         &mut builder,
+                        pid,
                         pages_id,
                         img_xobj_id,
                         img.width,
@@ -1513,42 +2176,35 @@ impl EditSession {
                         margin,
                         slot.rotation_delta,
                         slot.crop_override,
-                    )
+                    )?;
                 }
                 PageOrigin::Replaced {
                     visual_source_idx,
                     visual_page_idx,
-                    annot_source_idx,
-                    annot_page_idx,
+                    annot_source,
                 } => {
-                    let pid = copiers[visual_source_idx].import_page(
+                    copiers[visual_source_idx].import_page_into(
                         visual_page_idx,
+                        pid,
                         pages_id,
+                        None,
+                        false,
                         &mut builder,
                     )?;
-                    // Replace `/Annots` with those preserved from the original target page!
-                    if let Some(p_obj) = builder.get_object_mut(pid) {
-                        p_obj.dict_remove(b"Annots");
-                    }
-                    let orig_raw = self.sources[annot_source_idx].raw_pdf().pages()[annot_page_idx].raw();
-                    if let Some(annots_arr) = orig_raw.get::<HArray<'_>>(b"Annots") {
-                        let mut preserved = Vec::new();
-                        for elem in annots_arr.raw_iter() {
-                            let maybe_d = match elem {
-                                MaybeRef::Ref(r) => {
-                                    self.sources[annot_source_idx].raw_pdf().xref().get::<HDict<'_>>(r.into())
-                                }
-                                MaybeRef::NotRef(HObject::Dict(d)) => Some(d),
-                                _ => None,
-                            };
-                            if let Some(ad) = maybe_d {
-                                let mut converted = copiers[annot_source_idx]
-                                    .convert_dict(&ad, &mut builder, 1, &[b"P"])?;
-                                converted.dict_set(b"P", PdfVal::obj_ref(pid));
-                                let aid = builder.add_object(converted);
-                                preserved.push(PdfVal::obj_ref(aid));
-                            }
-                        }
+                    if let Some((annot_src_idx, annot_page_idx)) = annot_source {
+                        let pre = if annot_src_idx == 0 {
+                            Some(&base_preallocated_annots)
+                        } else {
+                            None
+                        };
+                        let preserved = copy_page_annots_compact(
+                            self.sources[annot_src_idx].raw_pdf(),
+                            annot_page_idx,
+                            &mut copiers[annot_src_idx],
+                            pid,
+                            pre,
+                            &mut builder,
+                        )?;
                         if !preserved.is_empty() {
                             if let Some(p_obj) = builder.get_object_mut(pid) {
                                 p_obj.dict_set(b"Annots", PdfVal::Array(preserved));
@@ -1556,44 +2212,42 @@ impl EditSession {
                         }
                     }
                     apply_slot_overrides(&mut builder, pid, slot);
-                    pid
                 }
-            };
-            page_ids.push(pid);
+            }
         }
 
         // Apply any non-destructive overlay layers (Headers/Footers, Watermarks, Bates) as Form XObjects + OCGs.
-        let mut ocg_ids = Vec::new();
+        let mut created_ocgs: Vec<CreatedOcg> = Vec::new();
         if !self.current.overlays.is_empty() {
-            crate::overlay::apply_overlays_to_builder(
+            apply_overlays_to_builder(
                 &mut builder,
-                &page_ids,
+                &slot_page_ids,
                 &self.current.overlays,
-                &mut ocg_ids,
+                &mut created_ocgs,
+                None,
                 self.limits,
             )?;
         }
 
         // Write `/Pages` root node.
-        let kids: Vec<PdfVal> = page_ids.iter().map(|&id| PdfVal::obj_ref(id)).collect();
+        let kids: Vec<PdfVal> = slot_page_ids.iter().map(|&id| PdfVal::obj_ref(id)).collect();
         builder.set_object(
             pages_id,
             PdfVal::Dict(vec![
                 (b"Type".to_vec(), PdfVal::name(b"Pages")),
                 (b"Kids".to_vec(), PdfVal::Array(kids)),
-                (b"Count".to_vec(), PdfVal::Int(page_ids.len() as i64)),
+                (b"Count".to_vec(), PdfVal::Int(slot_page_ids.len() as i64)),
             ]),
         );
 
-        // Preserve catalog entries from base document (`/AcroForm`, `/Metadata`, `/ViewerPreferences`, `/Lang`, etc.).
-        let base_pdf = self.sources[0].raw_pdf();
-        let base_xref = base_pdf.xref();
+        // Preserve catalog entries from base document (`/AcroForm`, `/Metadata`, `/ViewerPreferences`,
+        // `/Lang`, `/OCProperties`, etc.) without dropping existing OCGs!
         let mut catalog = if let Some(base_cat) = base_xref.get::<HDict<'_>>(base_xref.root_id()) {
             copiers[0].convert_dict(
                 &base_cat,
                 &mut builder,
                 0,
-                &[b"Pages", b"Outlines", b"PageLabels", b"OCProperties"],
+                &[b"Pages", b"Outlines", b"PageLabels"],
             )?
         } else {
             PdfVal::Dict(Vec::new())
@@ -1601,47 +2255,58 @@ impl EditSession {
         catalog.dict_set(b"Type", PdfVal::name(b"Catalog"));
         catalog.dict_set(b"Pages", PdfVal::obj_ref(pages_id));
 
-        // Rebuild `/Outlines` remapped to surviving pages (pruning dangling destinations).
-        let remapped_bookmarks = remap_outline(self.sources[0].outline(), &base_to_new_page_idx);
-        if let Some(outlines_id) = build_outlines(&mut builder, &remapped_bookmarks, &page_ids) {
+        // Clean any `null` widget entries in `/AcroForm /Fields` left behind by pruned deleted pages.
+        prune_null_acroform_fields(&mut builder, &mut catalog, self.limits.max_depth);
+
+        // Rebuild `/Outlines` preserving hierarchy, destinationless headers, external actions,
+        // and explicit view parameters (`/XYZ`, `/FitH`, etc.).
+        let outline_forest = extract_remapped_outline_forest(
+            &self.sources[0],
+            &base_src_id_to_dst_ref,
+            &base_idx_to_dst_ref,
+            true,
+            self.limits,
+        )?;
+        if let Some(outlines_id) = write_outline_forest(&mut builder, &outline_forest)? {
             catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
         }
 
-        // Write `/PageLabels` if configured.
-        if let Some(labels) = &self.current.page_labels {
-            if !labels.is_empty() {
-                let labels_id =
-                    builder.add_object(build_page_labels_dict(labels, page_ids.len()));
-                catalog.dict_set(b"PageLabels", PdfVal::obj_ref(labels_id));
+        // Write `/PageLabels` according to tri-state patch.
+        match &self.current.page_labels {
+            PageLabelsPatch::Unchanged(labels) | PageLabelsPatch::Replace(labels) => {
+                if !labels.is_empty() {
+                    let labels_id =
+                        builder.try_add_object(build_page_labels_dict(labels, slot_page_ids.len()))?;
+                    catalog.dict_set(b"PageLabels", PdfVal::obj_ref(labels_id));
+                }
             }
+            PageLabelsPatch::Remove => {}
         }
 
-        // Register `/OCProperties` if overlays created Optional Content Groups.
-        if !ocg_ids.is_empty() {
-            let ocg_refs: Vec<PdfVal> = ocg_ids.iter().map(|&id| PdfVal::obj_ref(id)).collect();
-            let d_dict = PdfVal::Dict(vec![
-                (b"Order".to_vec(), PdfVal::Array(ocg_refs.clone())),
-                (b"ON".to_vec(), PdfVal::Array(ocg_refs.clone())),
-            ]);
-            catalog.dict_set(
-                b"OCProperties",
-                PdfVal::Dict(vec![
-                    (b"OCGs".to_vec(), PdfVal::Array(ocg_refs)),
-                    (b"D".to_vec(), d_dict),
-                ]),
-            );
+        // Merge newly created overlay OCGs into any existing `/OCProperties` (preserving existing OCGs!).
+        if !created_ocgs.is_empty() {
+            let existing_ocp = catalog.dict_remove(b"OCProperties");
+            let merged_ocp = merge_oc_properties(
+                existing_ocp,
+                &created_ocgs,
+                &mut builder,
+                None,
+                self.limits.max_depth,
+            )?;
+            catalog.dict_set(b"OCProperties", merged_ocp);
         }
 
         builder.set_object(catalog_id, catalog);
         builder.set_catalog_id(catalog_id);
 
-        // Preserve `/Info` dictionary if present in the base trailer.
-        if let Some(info_num) = find_trailer_info_id(&self.base_bytes) {
-            let info_id = ObjectIdentifier::new(info_num, 0);
-            if let Some(info_dict) = base_xref.get::<HDict<'_>>(info_id) {
-                let copied_info = copiers[0].convert_dict(&info_dict, &mut builder, 0, &[])?;
-                let new_info_id = builder.add_object(copied_info);
-                builder.set_info_id(Some(new_info_id));
+        // Preserve `/Info` dictionary using structured trailer inspection (preserving nonzero gen).
+        if let Ok(base_info) = inspect_pdf_base_xref(base_pdf, self.limits) {
+            if let Some(info_oid) = base_info.info_ref {
+                if let Some(info_dict) = base_xref.get::<HDict<'_>>(info_oid) {
+                    let copied_info = copiers[0].convert_dict(&info_dict, &mut builder, 0, &[])?;
+                    let new_info_id = builder.try_add_object(copied_info)?;
+                    builder.set_info_id(Some(new_info_id));
+                }
             }
         }
 
@@ -1653,45 +2318,60 @@ impl EditSession {
         let is_encrypted = base_doc.security_report().encryption.encrypted;
         if is_encrypted {
             return Err(Error::EncryptionUnsupported(
-                "incremental save is not supported on encrypted PDFs; use compact save".to_string(),
+                "incremental save is not supported on encrypted PDFs; use compact save with allow_decrypt"
+                    .to_string(),
             ));
         }
 
         let base_pdf = base_doc.raw_pdf();
         let base_xref = base_pdf.xref();
-        let root_id = base_xref.root_id().obj_number;
-        let info_id = find_trailer_info_id(&self.base_bytes);
-        let prev_size = estimate_prev_xref_size(base_pdf);
+        let base_info = inspect_pdf_base_xref(base_pdf, self.limits)?;
+        let root_oid = base_xref.root_id();
+        let root_gen = base_info
+            .obj_gens
+            .get(&root_oid.obj_number)
+            .copied()
+            .unwrap_or_else(|| u16::try_from(root_oid.gen_number).unwrap_or(0));
+        let root_ref = (root_oid.obj_number, root_gen);
+        let info_ref = base_info
+            .info_ref
+            .map(|r| (r.obj_number, u16::try_from(r.gen_number).unwrap_or(0)));
 
-        let mut builder = PdfBuilder::with_start_id(prev_size);
+        let mut builder = PdfBuilder::try_with_start_after(base_info.max_obj_id)?;
         let mut updates: BTreeMap<u32, PdfVal> = BTreeMap::new();
         let mut extra_copiers: HashMap<usize, PdfCopier<'_>> = HashMap::new();
         let mut embedded_image_ids: HashMap<usize, u32> = HashMap::new();
 
         let needs_new_pages_tree = self.current.structural_edit;
         let new_pages_id = if needs_new_pages_tree {
-            builder.alloc_id()
+            builder.try_alloc_id()?
         } else {
             0
         };
 
-        let mut page_ids = Vec::with_capacity(self.current.pages.len());
-        let mut base_to_new_page_idx: HashMap<usize, usize> = HashMap::new();
-        let mut catalog_dirty = needs_new_pages_tree || self.current.page_labels.is_some() || !self.current.overlays.is_empty();
+        let mut page_refs: Vec<(u32, u16)> = Vec::with_capacity(self.current.pages.len());
+        let mut page_ids: Vec<u32> = Vec::with_capacity(self.current.pages.len());
+        let mut base_src_id_to_dst_ref: HashMap<ObjectIdentifier, (u32, u16)> = HashMap::new();
+        let mut base_idx_to_dst_ref: HashMap<usize, (u32, u16)> = HashMap::new();
+        let labels_dirty = !matches!(self.current.page_labels, PageLabelsPatch::Unchanged(_));
+        let mut catalog_dirty =
+            needs_new_pages_tree || labels_dirty || !self.current.overlays.is_empty();
 
-        for (new_idx, slot) in self.current.pages.iter().enumerate() {
-            if let Some(base_i) = slot.base_page_index {
-                base_to_new_page_idx.entry(base_i).or_insert(new_idx);
-            }
-
-            match slot.origin {
+        for slot in &self.current.pages {
+            let (pid, pgen) = match slot.origin {
                 PageOrigin::SourcePage { source_idx: 0, page_idx } => {
                     let raw_page = &base_pdf.pages()[page_idx];
-                    let orig_id = raw_page
-                        .raw()
-                        .obj_id()
-                        .map(|o| o.obj_number)
-                        .unwrap_or_else(|| builder.alloc_id());
+                    let (orig_id, orig_gen) = match raw_page.raw().obj_id() {
+                        Some(o) => {
+                            let g = base_info
+                                .obj_gens
+                                .get(&o.obj_number)
+                                .copied()
+                                .unwrap_or_else(|| u16::try_from(o.gen_number).unwrap_or(0));
+                            (o.obj_number, g)
+                        }
+                        None => (builder.try_alloc_id()?, 0),
+                    };
 
                     let modified = slot.rotation_delta != 0
                         || slot.crop_override.is_some()
@@ -1704,15 +2384,19 @@ impl EditSession {
                             self.limits.max_depth,
                             &[],
                         )?;
+                        // Materialize ALL inheritable attributes (`/MediaBox`, `/CropBox`, `/Rotate`,
+                        // `/Resources`) when reparenting or applying overlays so nothing disappears!
+                        if needs_new_pages_tree || !self.current.overlays.is_empty() {
+                            materialize_inherited_page_attrs_preserving(
+                                base_xref,
+                                raw_page,
+                                &mut dict,
+                                self.limits.max_depth,
+                            )?;
+                        }
                         if needs_new_pages_tree {
                             dict.dict_set(b"Parent", PdfVal::obj_ref(new_pages_id));
-                            // Ensure inherited MediaBox/Resources are materialized when re-parented.
-                            if dict.dict_get(b"MediaBox").is_none() {
-                                let mb = raw_page.media_box();
-                                dict.dict_set(b"MediaBox", PdfVal::rect(mb.x0, mb.y0, mb.x1, mb.y1));
-                            }
                         }
-                        // Compute new rotation
                         if slot.rotation_delta != 0 {
                             let base_rot = match raw_page.rotation() {
                                 Rotation::None => 0i64,
@@ -1726,17 +2410,19 @@ impl EditSession {
                         if let Some(crop) = slot.crop_override {
                             dict.dict_set(b"CropBox", crop.to_pdf_val());
                         }
-                        builder.set_object(orig_id, dict);
+                        builder.set_object_with_gen(orig_id, orig_gen, dict);
                     }
-                    page_ids.push(orig_id);
+                    (orig_id, orig_gen)
                 }
                 PageOrigin::SourcePage { source_idx, page_idx } => {
-                    let copier = extra_copiers
-                        .entry(source_idx)
-                        .or_insert_with(|| PdfCopier::new(self.sources[source_idx].raw_pdf(), self.limits));
+                    let copier = extra_copiers.entry(source_idx).or_insert_with(|| {
+                        let mut c = PdfCopier::new(self.sources[source_idx].raw_pdf(), self.limits);
+                        c.mark_source_pages_tree_pruned();
+                        c
+                    });
                     let pid = copier.import_page(page_idx, new_pages_id, &mut builder)?;
                     apply_slot_overrides(&mut builder, pid, slot);
-                    page_ids.push(pid);
+                    (pid, 0)
                 }
                 PageOrigin::Blank { width, height } => {
                     let mut dict = vec![
@@ -1754,8 +2440,8 @@ impl EditSession {
                     if let Some(crop) = slot.crop_override {
                         dict.push((b"CropBox".to_vec(), crop.to_pdf_val()));
                     }
-                    let pid = builder.add_object(PdfVal::Dict(dict));
-                    page_ids.push(pid);
+                    let pid = builder.try_add_object(PdfVal::Dict(dict))?;
+                    (pid, 0)
                 }
                 PageOrigin::Image {
                     image_idx,
@@ -1764,11 +2450,18 @@ impl EditSession {
                     margin,
                 } => {
                     let img = &self.images[image_idx];
-                    let img_xobj_id = *embedded_image_ids
-                        .entry(image_idx)
-                        .or_insert_with(|| builder.embed_image_xobject(img));
-                    let pid = build_image_page(
+                    let img_xobj_id = match embedded_image_ids.get(&image_idx) {
+                        Some(&id) => id,
+                        None => {
+                            let id = builder.try_embed_image_xobject(img)?;
+                            embedded_image_ids.insert(image_idx, id);
+                            id
+                        }
+                    };
+                    let pid = builder.try_alloc_id()?;
+                    build_image_page_into(
                         &mut builder,
+                        pid,
                         new_pages_id,
                         img_xobj_id,
                         img.width,
@@ -1778,113 +2471,152 @@ impl EditSession {
                         margin,
                         slot.rotation_delta,
                         slot.crop_override,
-                    );
-                    page_ids.push(pid);
+                    )?;
+                    (pid, 0)
                 }
                 PageOrigin::Replaced {
                     visual_source_idx,
                     visual_page_idx,
-                    annot_source_idx,
-                    annot_page_idx,
+                    annot_source,
                 } => {
-                    let copier = extra_copiers
-                        .entry(visual_source_idx)
-                        .or_insert_with(|| PdfCopier::new(self.sources[visual_source_idx].raw_pdf(), self.limits));
-                    let pid = copier.import_page(visual_page_idx, new_pages_id, &mut builder)?;
-                    if let Some(p_obj) = builder.get_object_mut(pid) {
-                        p_obj.dict_remove(b"Annots");
-                    }
-                    let orig_raw = self.sources[annot_source_idx].raw_pdf().pages()[annot_page_idx].raw();
-                    if let Some(annots_raw) = orig_raw.get_raw::<HObject<'_>>(b"Annots") {
-                        if annot_source_idx == 0 {
-                            let val = match annots_raw {
-                                MaybeRef::Ref(r) => PdfVal::Ref(r.obj_number, r.gen_number as u16),
-                                MaybeRef::NotRef(HObject::Array(arr)) => {
-                                    let mut items = Vec::new();
-                                    for it in arr.raw_iter() {
-                                        if let MaybeRef::Ref(r) = it {
-                                            items.push(PdfVal::Ref(r.obj_number, r.gen_number as u16));
-                                        }
-                                    }
-                                    PdfVal::Array(items)
-                                }
-                                _ => PdfVal::Null,
-                            };
-                            if !matches!(val, PdfVal::Null) {
-                                if let Some(p_obj) = builder.get_object_mut(pid) {
-                                    p_obj.dict_set(b"Annots", val);
-                                }
+                    let copier = extra_copiers.entry(visual_source_idx).or_insert_with(|| {
+                        let mut c =
+                            PdfCopier::new(self.sources[visual_source_idx].raw_pdf(), self.limits);
+                        c.mark_source_pages_tree_pruned();
+                        c
+                    });
+                    let pid = builder.try_alloc_id()?;
+                    copier.import_page_into(
+                        visual_page_idx,
+                        pid,
+                        new_pages_id,
+                        None,
+                        false,
+                        &mut builder,
+                    )?;
+                    if let Some((annot_src_idx, annot_page_idx)) = annot_source {
+                        let preserved = if annot_src_idx == 0 {
+                            copy_base_annots_incremental(
+                                base_pdf,
+                                annot_page_idx,
+                                (pid, 0),
+                                &base_info.obj_gens,
+                                self.limits.max_depth,
+                                &mut builder,
+                            )?
+                        } else {
+                            let acopier = extra_copiers.entry(annot_src_idx).or_insert_with(|| {
+                                let mut c = PdfCopier::new(
+                                    self.sources[annot_src_idx].raw_pdf(),
+                                    self.limits,
+                                );
+                                c.mark_source_pages_tree_pruned();
+                                c
+                            });
+                            copy_page_annots_compact(
+                                self.sources[annot_src_idx].raw_pdf(),
+                                annot_page_idx,
+                                acopier,
+                                pid,
+                                None,
+                                &mut builder,
+                            )?
+                        };
+                        if !preserved.is_empty() {
+                            if let Some(p_obj) = builder.get_object_mut(pid) {
+                                p_obj.dict_set(b"Annots", PdfVal::Array(preserved));
                             }
                         }
                     }
                     apply_slot_overrides(&mut builder, pid, slot);
-                    page_ids.push(pid);
+                    (pid, 0)
+                }
+            };
+
+            if let Some(base_i) = slot.base_page_index {
+                base_idx_to_dst_ref.entry(base_i).or_insert((pid, pgen));
+                if let Some(base_raw_page) = base_pdf.pages().get(base_i) {
+                    if let Some(src_oid) = base_raw_page.raw().obj_id() {
+                        base_src_id_to_dst_ref.entry(src_oid).or_insert((pid, pgen));
+                    }
                 }
             }
+            page_refs.push((pid, pgen));
+            page_ids.push(pid);
         }
 
-        let mut ocg_ids = Vec::new();
+        let mut created_ocgs: Vec<CreatedOcg> = Vec::new();
         if !self.current.overlays.is_empty() {
-            crate::overlay::apply_overlays_to_builder(
+            apply_overlays_to_builder(
                 &mut builder,
                 &page_ids,
                 &self.current.overlays,
-                &mut ocg_ids,
+                &mut created_ocgs,
+                Some(base_xref),
                 self.limits,
             )?;
         }
 
         if needs_new_pages_tree {
-            let kids: Vec<PdfVal> = page_ids.iter().map(|&id| PdfVal::obj_ref(id)).collect();
+            let kids: Vec<PdfVal> = page_refs
+                .iter()
+                .map(|&(id, gen)| PdfVal::Ref(id, gen))
+                .collect();
             builder.set_object(
                 new_pages_id,
                 PdfVal::Dict(vec![
                     (b"Type".to_vec(), PdfVal::name(b"Pages")),
                     (b"Kids".to_vec(), PdfVal::Array(kids)),
-                    (b"Count".to_vec(), PdfVal::Int(page_ids.len() as i64)),
+                    (b"Count".to_vec(), PdfVal::Int(page_refs.len() as i64)),
                 ]),
             );
             catalog_dirty = true;
         }
 
         if catalog_dirty {
-            let mut catalog = if let Some(base_cat) = base_xref.get::<HDict<'_>>(base_xref.root_id()) {
+            let mut catalog = if let Some(base_cat) = base_xref.get::<HDict<'_>>(root_oid) {
                 convert_dict_preserving_refs(&base_cat, self.limits.max_depth, &[])?
             } else {
                 PdfVal::Dict(vec![(b"Type".to_vec(), PdfVal::name(b"Catalog"))])
             };
             if needs_new_pages_tree {
                 catalog.dict_set(b"Pages", PdfVal::obj_ref(new_pages_id));
-                let remapped_bookmarks = remap_outline(base_doc.outline(), &base_to_new_page_idx);
-                if let Some(outlines_id) = build_outlines(&mut builder, &remapped_bookmarks, &page_ids) {
+                let outline_forest = extract_remapped_outline_forest(
+                    base_doc,
+                    &base_src_id_to_dst_ref,
+                    &base_idx_to_dst_ref,
+                    true,
+                    self.limits,
+                )?;
+                if let Some(outlines_id) = write_outline_forest(&mut builder, &outline_forest)? {
                     catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
                 } else {
                     catalog.dict_remove(b"Outlines");
                 }
             }
-            if let Some(labels) = &self.current.page_labels {
-                if !labels.is_empty() {
-                    let lid = builder.add_object(build_page_labels_dict(labels, page_ids.len()));
+            match &self.current.page_labels {
+                PageLabelsPatch::Unchanged(_) => {}
+                PageLabelsPatch::Replace(labels) => {
+                    let lid =
+                        builder.try_add_object(build_page_labels_dict(labels, page_ids.len()))?;
                     catalog.dict_set(b"PageLabels", PdfVal::obj_ref(lid));
-                } else {
+                }
+                PageLabelsPatch::Remove => {
                     catalog.dict_remove(b"PageLabels");
                 }
             }
-            if !ocg_ids.is_empty() {
-                let ocg_refs: Vec<PdfVal> = ocg_ids.iter().map(|&id| PdfVal::obj_ref(id)).collect();
-                let d_dict = PdfVal::Dict(vec![
-                    (b"Order".to_vec(), PdfVal::Array(ocg_refs.clone())),
-                    (b"ON".to_vec(), PdfVal::Array(ocg_refs.clone())),
-                ]);
-                catalog.dict_set(
-                    b"OCProperties",
-                    PdfVal::Dict(vec![
-                        (b"OCGs".to_vec(), PdfVal::Array(ocg_refs)),
-                        (b"D".to_vec(), d_dict),
-                    ]),
-                );
+            if !created_ocgs.is_empty() {
+                let existing_ocp = catalog.dict_remove(b"OCProperties");
+                let merged_ocp = merge_oc_properties(
+                    existing_ocp,
+                    &created_ocgs,
+                    &mut builder,
+                    Some(base_xref),
+                    self.limits.max_depth,
+                )?;
+                catalog.dict_set(b"OCProperties", merged_ocp);
             }
-            builder.set_object(root_id, catalog);
+            builder.set_object_with_gen(root_ref.0, root_ref.1, catalog);
         }
 
         for (&id, val) in builder.objects() {
@@ -1896,7 +2628,203 @@ impl EditSession {
             return Ok(self.base_bytes.clone());
         }
 
-        write_incremental_update(&self.base_bytes, false, &updates, root_id, info_id, prev_size)
+        let mut obj_gens = base_info.obj_gens;
+        for (&id, &gen) in builder.generations() {
+            obj_gens.insert(id, gen);
+        }
+
+        write_incremental_update(
+            &self.base_bytes,
+            false,
+            &updates,
+            &obj_gens,
+            root_ref,
+            info_ref,
+            base_info.max_obj_id,
+            base_info.startxref_offset,
+            base_info.uses_xref_stream,
+        )
+    }
+}
+
+/// Materialize all four ISO 32000-1 Table 30 inheritable page attributes (`/MediaBox`, `/CropBox`,
+/// `/Rotate`, `/Resources`) onto `dict` preserving indirect base references.
+fn materialize_inherited_page_attrs_preserving(
+    xref: &XRef,
+    raw_page: &hayro_syntax::page::Page<'_>,
+    dict: &mut PdfVal,
+    max_depth: usize,
+) -> Result<()> {
+    let raw_dict = raw_page.raw();
+    if dict.dict_get(b"MediaBox").is_none() {
+        if let Some(inherited) = find_inherited_entry(xref, raw_dict, b"MediaBox", max_depth) {
+            dict.dict_set(b"MediaBox", convert_maybe_ref_preserving(inherited, 1, max_depth)?);
+        } else {
+            let mb = raw_page.media_box();
+            dict.dict_set(b"MediaBox", PdfVal::rect(mb.x0, mb.y0, mb.x1, mb.y1));
+        }
+    }
+    if dict.dict_get(b"CropBox").is_none() {
+        if let Some(inherited) = find_inherited_entry(xref, raw_dict, b"CropBox", max_depth) {
+            dict.dict_set(b"CropBox", convert_maybe_ref_preserving(inherited, 1, max_depth)?);
+        }
+    }
+    if dict.dict_get(b"Rotate").is_none() {
+        if let Some(inherited) = find_inherited_entry(xref, raw_dict, b"Rotate", max_depth) {
+            dict.dict_set(b"Rotate", convert_maybe_ref_preserving(inherited, 1, max_depth)?);
+        }
+    }
+    if dict.dict_get(b"Resources").is_none() {
+        if let Some(inherited) = find_inherited_entry(xref, raw_dict, b"Resources", max_depth) {
+            dict.dict_set(b"Resources", convert_maybe_ref_preserving(inherited, 1, max_depth)?);
+        } else {
+            dict.dict_set(b"Resources", PdfVal::Dict(Vec::new()));
+        }
+    }
+    Ok(())
+}
+
+/// Shared compact-mode annotation copy helper for `PageOrigin::Replaced` (preserves both indirect
+/// and direct annotation dicts, rewrites `/P`, and reuses preallocated IDs when provided).
+fn copy_page_annots_compact(
+    src_pdf: &Pdf,
+    annot_page_idx: usize,
+    copier: &mut PdfCopier<'_>,
+    target_page_id: u32,
+    preallocated: Option<&HashMap<ObjectIdentifier, u32>>,
+    builder: &mut PdfBuilder,
+) -> Result<Vec<PdfVal>> {
+    let orig_raw = src_pdf.pages()[annot_page_idx].raw();
+    let Some(annots_arr) = orig_raw.get::<HArray<'_>>(b"Annots") else {
+        return Ok(Vec::new());
+    };
+    let mut preserved = Vec::new();
+    for elem in annots_arr.raw_iter() {
+        let (src_id, maybe_d) = match elem {
+            MaybeRef::Ref(r) => {
+                let id: ObjectIdentifier = r.into();
+                (Some(id), src_pdf.xref().get::<HDict<'_>>(id))
+            }
+            MaybeRef::NotRef(HObject::Dict(d)) => (None, Some(d)),
+            _ => (None, None),
+        };
+        if let Some(ad) = maybe_d {
+            let aid = if let Some(sid) = src_id {
+                if let Some(&pre) = preallocated.and_then(|m| m.get(&sid)) {
+                    copier.seed_mapping(sid, pre);
+                    pre
+                } else {
+                    let fresh = builder.try_alloc_id()?;
+                    if copier.mapped_id(sid).is_none() {
+                        copier.seed_mapping(sid, fresh);
+                    }
+                    fresh
+                }
+            } else {
+                builder.try_alloc_id()?
+            };
+            let mut converted = copier.convert_dict(&ad, builder, 1, &[b"P"])?;
+            converted.dict_set(b"P", PdfVal::obj_ref(target_page_id));
+            builder.set_object(aid, converted);
+            preserved.push(PdfVal::obj_ref(aid));
+        }
+    }
+    Ok(preserved)
+}
+
+/// Incremental-mode annotation preservation for base pages: preserves BOTH indirect and direct
+/// annotation dicts, updates indirect base annotations in-place (preserving their generation and
+/// keeping `/AcroForm /Fields` connected), and rewrites `/P` to `target_page_ref`.
+fn copy_base_annots_incremental(
+    base_pdf: &Pdf,
+    annot_page_idx: usize,
+    target_page_ref: (u32, u16),
+    obj_gens: &HashMap<u32, u16>,
+    max_depth: usize,
+    builder: &mut PdfBuilder,
+) -> Result<Vec<PdfVal>> {
+    let orig_raw = base_pdf.pages()[annot_page_idx].raw();
+    let Some(annots_arr) = orig_raw.get::<HArray<'_>>(b"Annots") else {
+        return Ok(Vec::new());
+    };
+    let mut preserved = Vec::new();
+    for elem in annots_arr.raw_iter() {
+        match elem {
+            MaybeRef::Ref(r) => {
+                let oid: ObjectIdentifier = r.into();
+                if let Some(ad) = base_pdf.xref().get::<HDict<'_>>(oid) {
+                    let mut converted = convert_dict_preserving_refs(&ad, max_depth, &[b"P"])?;
+                    converted.dict_set(b"P", PdfVal::Ref(target_page_ref.0, target_page_ref.1));
+                    let gen = obj_gens
+                        .get(&oid.obj_number)
+                        .copied()
+                        .unwrap_or_else(|| u16::try_from(oid.gen_number).unwrap_or(0));
+                    builder.set_object_with_gen(oid.obj_number, gen, converted);
+                    preserved.push(PdfVal::Ref(oid.obj_number, gen));
+                }
+            }
+            MaybeRef::NotRef(HObject::Dict(ad)) => {
+                let mut converted = convert_dict_preserving_refs(&ad, max_depth, &[b"P"])?;
+                converted.dict_set(b"P", PdfVal::Ref(target_page_ref.0, target_page_ref.1));
+                let aid = builder.try_add_object(converted)?;
+                preserved.push(PdfVal::obj_ref(aid));
+            }
+            _ => {}
+        }
+    }
+    Ok(preserved)
+}
+
+/// Remove `PdfVal::Null` references (pruned widgets from deleted pages) from `/AcroForm /Fields`
+/// and any descendant field `/Kids` arrays.
+fn prune_null_acroform_fields(builder: &mut PdfBuilder, catalog: &mut PdfVal, max_depth: usize) {
+    let acro_ref_id = catalog.dict_get(b"AcroForm").and_then(PdfVal::as_ref_num);
+    let mut visited = HashSet::new();
+
+    fn clean_array_in_val(
+        builder: &mut PdfBuilder,
+        val: &mut PdfVal,
+        key: &[u8],
+        depth: usize,
+        max_depth: usize,
+        visited: &mut HashSet<u32>,
+    ) {
+        if depth >= max_depth {
+            return;
+        }
+        let child_ids: Vec<u32> = {
+            let Some(entries) = val.dict_entries_mut() else {
+                return;
+            };
+            let Some((_, arr_val)) = entries.iter_mut().find(|(k, _)| k.as_slice() == key) else {
+                return;
+            };
+            let PdfVal::Array(items) = arr_val else {
+                return;
+            };
+            items.retain(|it| !matches!(it, PdfVal::Null));
+            items.iter().filter_map(PdfVal::as_ref_num).collect()
+        };
+        for cid in child_ids {
+            if !visited.insert(cid) {
+                continue;
+            }
+            let Some(mut obj) = builder.get_object(cid).cloned() else {
+                continue;
+            };
+            clean_array_in_val(builder, &mut obj, b"Kids", depth + 1, max_depth, visited);
+            builder.set_object(cid, obj);
+        }
+    }
+
+    if let Some(af_id) = acro_ref_id {
+        if let Some(mut af) = builder.get_object(af_id).cloned() {
+            clean_array_in_val(builder, &mut af, b"Fields", 0, max_depth, &mut visited);
+            builder.set_object(af_id, af);
+        }
+    } else if let Some(mut af) = catalog.dict_remove(b"AcroForm") {
+        clean_array_in_val(builder, &mut af, b"Fields", 0, max_depth, &mut visited);
+        catalog.dict_set(b"AcroForm", af);
     }
 }
 
@@ -1918,8 +2846,9 @@ fn apply_slot_overrides(builder: &mut PdfBuilder, pid: u32, slot: &PageSlot) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_image_page(
+fn build_image_page_into(
     builder: &mut PdfBuilder,
+    target_page_id: u32,
     pages_id: u32,
     img_xobj_id: u32,
     img_w: u32,
@@ -1929,7 +2858,7 @@ fn build_image_page(
     margin: f32,
     rotation: u16,
     crop_override: Option<PdfBox>,
-) -> u32 {
+) -> Result<()> {
     let avail_w = (f64::from(page_w) - 2.0 * f64::from(margin)).max(1.0);
     let avail_h = (f64::from(page_h) - 2.0 * f64::from(margin)).max(1.0);
     let scale = (avail_w / f64::from(img_w)).min(avail_h / f64::from(img_h));
@@ -1940,10 +2869,10 @@ fn build_image_page(
 
     let stream_ops = format!("q\n{draw_w:.4} 0 0 {draw_h:.4} {dx:.4} {dy:.4} cm\n/Im0 Do\nQ\n");
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(stream_ops.as_bytes(), 6);
-    let content_id = builder.add_object(PdfVal::Stream {
+    let content_id = builder.try_add_object(PdfVal::Stream {
         dict: vec![(b"Filter".to_vec(), PdfVal::name(b"FlateDecode"))],
         data: compressed,
-    });
+    })?;
 
     let mut page_dict = vec![
         (b"Type".to_vec(), PdfVal::name(b"Page")),
@@ -1967,15 +2896,139 @@ fn build_image_page(
     if let Some(crop) = crop_override {
         page_dict.push((b"CropBox".to_vec(), crop.to_pdf_val()));
     }
-    builder.add_object(PdfVal::Dict(page_dict))
+    builder.set_object(target_page_id, PdfVal::Dict(page_dict));
+    Ok(())
 }
 
 // ============================================================================
 // Standalone Extract, Merge (PDFs + Images + Auto Bookmarks), and Split APIs
 // ============================================================================
 
+/// Materialize `doc` with `overlays` applied into a compact PDF while preserving all bookmarks
+/// (`/Outlines`), `/AcroForm`, `/Metadata`, `/PageLabels`, `/Info`, and existing `/OCProperties`.
+pub(crate) fn apply_overlays_compact_preserving(
+    doc: &Document,
+    overlays: &[OverlayLayer],
+    limits: Limits,
+) -> Result<Vec<u8>> {
+    if doc.has_unexposed_pages() {
+        return Err(Error::BudgetExceeded(format!(
+            "cannot stamp truncated PDF ({} of {} pages exposed); increase max_pages limit",
+            doc.page_count(),
+            doc.total_pages()
+        )));
+    }
+    if doc.security_report().encryption.encrypted {
+        return Err(Error::EncryptionUnsupported(
+            "cannot stamp encrypted PDF into unencrypted batch output without explicit decryption consent"
+                .to_string(),
+        ));
+    }
+
+    let limits = limits.clamped();
+    let pdf = doc.raw_pdf();
+    let xref = pdf.xref();
+    let mut builder = PdfBuilder::new();
+    let catalog_id = builder.try_alloc_id()?;
+    let pages_id = builder.try_alloc_id()?;
+    let mut copier = PdfCopier::new(pdf, limits);
+    copier.mark_source_pages_tree_pruned();
+
+    let count = doc.page_count();
+    let mut page_ids = Vec::with_capacity(count);
+    let mut preallocated_annots: HashMap<ObjectIdentifier, u32> = HashMap::new();
+    let mut src_id_to_dst: HashMap<ObjectIdentifier, (u32, u16)> = HashMap::new();
+    let mut old_idx_to_dst: HashMap<usize, (u32, u16)> = HashMap::new();
+
+    for p in 0..count {
+        let pid = builder.try_alloc_id()?;
+        page_ids.push(pid);
+        old_idx_to_dst.insert(p, (pid, 0));
+        let raw_page = &pdf.pages()[p];
+        if let Some(oid) = raw_page.raw().obj_id() {
+            src_id_to_dst.insert(oid, (pid, 0));
+            copier.seed_mapping(oid, pid);
+        }
+        if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
+            for elem in annots_arr.raw_iter() {
+                if let MaybeRef::Ref(r) = elem {
+                    let aid: ObjectIdentifier = r.into();
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        preallocated_annots.entry(aid)
+                    {
+                        let new_aid = builder.try_alloc_id()?;
+                        e.insert(new_aid);
+                        copier.seed_mapping(aid, new_aid);
+                    }
+                }
+            }
+        }
+    }
+
+    for (pos, &pid) in page_ids.iter().enumerate() {
+        copier.import_page_into(pos, pid, pages_id, Some(&preallocated_annots), true, &mut builder)?;
+    }
+
+    let mut created_ocgs = Vec::new();
+    if !overlays.is_empty() {
+        apply_overlays_to_builder(&mut builder, &page_ids, overlays, &mut created_ocgs, None, limits)?;
+    }
+
+    let kids: Vec<PdfVal> = page_ids.iter().map(|&id| PdfVal::obj_ref(id)).collect();
+    builder.set_object(
+        pages_id,
+        PdfVal::Dict(vec![
+            (b"Type".to_vec(), PdfVal::name(b"Pages")),
+            (b"Kids".to_vec(), PdfVal::Array(kids)),
+            (b"Count".to_vec(), PdfVal::Int(page_ids.len() as i64)),
+        ]),
+    );
+
+    let mut catalog = if let Some(base_cat) = xref.get::<HDict<'_>>(xref.root_id()) {
+        copier.convert_dict(&base_cat, &mut builder, 0, &[b"Pages", b"Outlines"])?
+    } else {
+        PdfVal::Dict(Vec::new())
+    };
+    catalog.dict_set(b"Type", PdfVal::name(b"Catalog"));
+    catalog.dict_set(b"Pages", PdfVal::obj_ref(pages_id));
+
+    let outline_forest =
+        extract_remapped_outline_forest(doc, &src_id_to_dst, &old_idx_to_dst, true, limits)?;
+    if let Some(outlines_id) = write_outline_forest(&mut builder, &outline_forest)? {
+        catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
+    }
+
+    if !created_ocgs.is_empty() {
+        let existing_ocp = catalog.dict_remove(b"OCProperties");
+        let merged_ocp = merge_oc_properties(
+            existing_ocp,
+            &created_ocgs,
+            &mut builder,
+            None,
+            limits.max_depth,
+        )?;
+        catalog.dict_set(b"OCProperties", merged_ocp);
+    }
+
+    builder.set_object(catalog_id, catalog);
+    builder.set_catalog_id(catalog_id);
+
+    if let Ok(base_info) = inspect_pdf_base_xref(pdf, limits) {
+        if let Some(info_oid) = base_info.info_ref {
+            if let Some(info_dict) = xref.get::<HDict<'_>>(info_oid) {
+                let copied_info = copier.convert_dict(&info_dict, &mut builder, 0, &[])?;
+                let new_info_id = builder.try_add_object(copied_info)?;
+                builder.set_info_id(Some(new_info_id));
+            }
+        }
+    }
+
+    builder.finish_compact(limits)
+}
+
 /// Extract `selected` (0-based) pages from `doc` into a brand-new, compact standalone PDF,
-/// preserving bookmarks pointing to extracted pages and pruning dangling destinations.
+/// preserving bookmarks pointing to extracted pages (with full hierarchy & destinations) and
+/// pruning deleted pages and dangling destinations cleanly.
 #[tracing::instrument(level = "info", skip(doc, selected), fields(count = selected.len()))]
 pub fn extract_pages(doc: &Document, selected: &[usize]) -> Result<Vec<u8>> {
     if selected.is_empty() {
@@ -1990,16 +3043,72 @@ pub fn extract_pages(doc: &Document, selected: &[usize]) -> Result<Vec<u8>> {
     }
 
     let mut builder = PdfBuilder::new();
-    let catalog_id = builder.alloc_id();
-    let pages_id = builder.alloc_id();
-    let mut copier = PdfCopier::new(doc.raw_pdf(), limits);
+    let catalog_id = builder.try_alloc_id()?;
+    let pages_id = builder.try_alloc_id()?;
+    let src_pdf = doc.raw_pdf();
+    let mut copier = PdfCopier::new(src_pdf, limits);
+    copier.mark_source_pages_tree_pruned();
 
     let mut page_ids = Vec::with_capacity(selected.len());
-    let mut old_to_new: HashMap<usize, usize> = HashMap::new();
-    for (new_idx, &old_idx) in selected.iter().enumerate() {
-        old_to_new.entry(old_idx).or_insert(new_idx);
-        let pid = copier.import_page(old_idx, pages_id, &mut builder)?;
+    let mut surviving_ids: HashSet<ObjectIdentifier> = HashSet::new();
+    let mut preallocated_annots: HashMap<ObjectIdentifier, u32> = HashMap::new();
+    let mut src_id_to_dst: HashMap<ObjectIdentifier, (u32, u16)> = HashMap::new();
+    let mut old_idx_to_dst: HashMap<usize, (u32, u16)> = HashMap::new();
+
+    for &old_idx in selected {
+        let pid = builder.try_alloc_id()?;
         page_ids.push(pid);
+        old_idx_to_dst.entry(old_idx).or_insert((pid, 0));
+        let raw_page = &src_pdf.pages()[old_idx];
+        if let Some(oid) = raw_page.raw().obj_id() {
+            surviving_ids.insert(oid);
+            src_id_to_dst.entry(oid).or_insert((pid, 0));
+            if copier.mapped_id(oid).is_none() {
+                copier.seed_mapping(oid, pid);
+            }
+        }
+        if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
+            for elem in annots_arr.raw_iter() {
+                if let MaybeRef::Ref(r) = elem {
+                    let aid: ObjectIdentifier = r.into();
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        preallocated_annots.entry(aid)
+                    {
+                        let new_aid = builder.try_alloc_id()?;
+                        e.insert(new_aid);
+                        copier.seed_mapping(aid, new_aid);
+                    }
+                }
+            }
+        }
+    }
+    for raw_page in src_pdf.pages().iter() {
+        if let Some(oid) = raw_page.raw().obj_id() {
+            if !surviving_ids.contains(&oid) {
+                copier.mark_pruned(oid);
+                if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
+                    for elem in annots_arr.raw_iter() {
+                        if let MaybeRef::Ref(r) = elem {
+                            let aid: ObjectIdentifier = r.into();
+                            if !preallocated_annots.contains_key(&aid) {
+                                copier.mark_pruned(aid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (pos, &old_idx) in selected.iter().enumerate() {
+        copier.import_page_into(
+            old_idx,
+            page_ids[pos],
+            pages_id,
+            Some(&preallocated_annots),
+            true,
+            &mut builder,
+        )?;
     }
 
     let kids: Vec<PdfVal> = page_ids.iter().map(|&id| PdfVal::obj_ref(id)).collect();
@@ -2017,8 +3126,9 @@ pub fn extract_pages(doc: &Document, selected: &[usize]) -> Result<Vec<u8>> {
         (b"Pages".to_vec(), PdfVal::obj_ref(pages_id)),
     ]);
 
-    let remapped = remap_outline(doc.outline(), &old_to_new);
-    if let Some(outlines_id) = build_outlines(&mut builder, &remapped, &page_ids) {
+    let outline_forest =
+        extract_remapped_outline_forest(doc, &src_id_to_dst, &old_idx_to_dst, false, limits)?;
+    if let Some(outlines_id) = write_outline_forest(&mut builder, &outline_forest)? {
         catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
     }
 
@@ -2062,13 +3172,13 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
     }
 
     let mut builder = PdfBuilder::new();
-    let catalog_id = builder.alloc_id();
-    let pages_id = builder.alloc_id();
+    let catalog_id = builder.try_alloc_id()?;
+    let pages_id = builder.try_alloc_id()?;
     let mut page_ids: Vec<u32> = Vec::new();
-    let mut bookmarks: Vec<BookmarkSpec> = Vec::new();
+    let mut outline_roots: Vec<OutlineTreeNode> = Vec::new();
 
     for input in inputs {
-        let start_page = page_ids.len();
+        let start_page_pos = page_ids.len();
         match input {
             MergeInput::Pdf {
                 doc,
@@ -2087,7 +3197,16 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
                         }
                         list.to_vec()
                     }
-                    None => (0..doc.page_count()).collect(),
+                    None => {
+                        if doc.has_unexposed_pages() {
+                            return Err(Error::BudgetExceeded(format!(
+                                "cannot merge all pages of truncated PDF ({} of {} pages exposed); specify explicit pages or increase max_pages",
+                                doc.page_count(),
+                                doc.total_pages()
+                            )));
+                        }
+                        (0..doc.page_count()).collect()
+                    }
                 };
                 if selected.is_empty() {
                     continue;
@@ -2098,32 +3217,61 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
                         limits.max_pages
                     )));
                 }
-                let mut copier = PdfCopier::new(doc.raw_pdf(), limits);
-                let mut local_map: HashMap<usize, usize> = HashMap::new();
+                let src_pdf = doc.raw_pdf();
+                let mut copier = PdfCopier::new(src_pdf, limits);
+                copier.mark_source_pages_tree_pruned();
+
+                let mut local_pids = Vec::with_capacity(selected.len());
+                let mut surviving_ids: HashSet<ObjectIdentifier> = HashSet::new();
+                let mut src_id_to_dst: HashMap<ObjectIdentifier, (u32, u16)> = HashMap::new();
+                let mut old_idx_to_dst: HashMap<usize, (u32, u16)> = HashMap::new();
                 for &p in &selected {
-                    let dst_idx = page_ids.len();
-                    local_map.entry(p).or_insert(dst_idx);
-                    let pid = copier.import_page(p, pages_id, &mut builder)?;
-                    page_ids.push(pid);
-                }
-                let has_parent_bm = !bookmark_title.trim().is_empty();
-                if has_parent_bm {
-                    bookmarks.push(BookmarkSpec {
-                        title: bookmark_title.clone(),
-                        page: start_page,
-                        depth: 0,
-                    });
-                }
-                for item in doc.outline() {
-                    if let Some(old_p) = item.page {
-                        if let Some(&new_p) = local_map.get(&old_p) {
-                            bookmarks.push(BookmarkSpec {
-                                title: item.title.clone(),
-                                page: new_p,
-                                depth: item.depth + usize::from(has_parent_bm),
-                            });
+                    let pid = builder.try_alloc_id()?;
+                    local_pids.push(pid);
+                    old_idx_to_dst.entry(p).or_insert((pid, 0));
+                    if let Some(oid) = src_pdf.pages()[p].raw().obj_id() {
+                        surviving_ids.insert(oid);
+                        src_id_to_dst.entry(oid).or_insert((pid, 0));
+                        if copier.mapped_id(oid).is_none() {
+                            copier.seed_mapping(oid, pid);
                         }
                     }
+                }
+                for rp in src_pdf.pages().iter() {
+                    if let Some(oid) = rp.raw().obj_id() {
+                        if !surviving_ids.contains(&oid) {
+                            copier.mark_pruned(oid);
+                        }
+                    }
+                }
+                for (pos, &p) in selected.iter().enumerate() {
+                    copier.import_page_into(p, local_pids[pos], pages_id, None, true, &mut builder)?;
+                    page_ids.push(local_pids[pos]);
+                }
+
+                let child_forest = extract_remapped_outline_forest(
+                    doc,
+                    &src_id_to_dst,
+                    &old_idx_to_dst,
+                    false,
+                    limits,
+                )?;
+                if !bookmark_title.trim().is_empty() {
+                    let first_pid = page_ids[start_page_pos];
+                    outline_roots.push(OutlineTreeNode {
+                        title: PdfVal::text_str(bookmark_title),
+                        dest: Some(PdfVal::Array(vec![
+                            PdfVal::obj_ref(first_pid),
+                            PdfVal::name(b"Fit"),
+                        ])),
+                        action: None,
+                        color: None,
+                        flags: None,
+                        closed: false,
+                        children: child_forest,
+                    });
+                } else {
+                    outline_roots.extend(child_forest);
                 }
             }
             MergeInput::Image {
@@ -2140,9 +3288,11 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
                 }
                 let (pw, ph) = page_size.dimensions(limits)?;
                 let decoded = decode_image(bytes, limits)?;
-                let img_xobj_id = builder.embed_image_xobject(&decoded);
-                let pid = build_image_page(
+                let img_xobj_id = builder.try_embed_image_xobject(&decoded)?;
+                let pid = builder.try_alloc_id()?;
+                build_image_page_into(
                     &mut builder,
+                    pid,
                     pages_id,
                     img_xobj_id,
                     decoded.width,
@@ -2152,13 +3302,20 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
                     *margin_pt,
                     0,
                     None,
-                );
+                )?;
                 page_ids.push(pid);
                 if !bookmark_title.trim().is_empty() {
-                    bookmarks.push(BookmarkSpec {
-                        title: bookmark_title.clone(),
-                        page: start_page,
-                        depth: 0,
+                    outline_roots.push(OutlineTreeNode {
+                        title: PdfVal::text_str(bookmark_title),
+                        dest: Some(PdfVal::Array(vec![
+                            PdfVal::obj_ref(pid),
+                            PdfVal::name(b"Fit"),
+                        ])),
+                        action: None,
+                        color: None,
+                        flags: None,
+                        closed: false,
+                        children: Vec::new(),
                     });
                 }
             }
@@ -2183,7 +3340,7 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
         (b"Type".to_vec(), PdfVal::name(b"Catalog")),
         (b"Pages".to_vec(), PdfVal::obj_ref(pages_id)),
     ]);
-    if let Some(outlines_id) = build_outlines(&mut builder, &bookmarks, &page_ids) {
+    if let Some(outlines_id) = write_outline_forest(&mut builder, &outline_roots)? {
         catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
     }
 
@@ -2194,6 +3351,13 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
 
 /// Split `doc` into chunks of at most `pages_per_part` consecutive pages.
 pub fn split_every_n(doc: &Document, pages_per_part: usize) -> Result<Vec<Vec<u8>>> {
+    if doc.has_unexposed_pages() {
+        return Err(Error::BudgetExceeded(format!(
+            "cannot split truncated PDF ({} of {} pages exposed); increase max_pages limit",
+            doc.page_count(),
+            doc.total_pages()
+        )));
+    }
     if pages_per_part == 0 {
         return Err(Error::InvalidPdf("split chunk size must be >= 1".to_string()));
     }
@@ -2212,6 +3376,13 @@ pub fn split_every_n(doc: &Document, pages_per_part: usize) -> Result<Vec<Vec<u8
 /// Split `doc` into parts whose serialized byte sizes stay within `max_bytes_per_part` whenever
 /// possible (a single page larger than `max_bytes_per_part` is emitted as its own 1-page part).
 pub fn split_by_size(doc: &Document, max_bytes_per_part: usize) -> Result<Vec<Vec<u8>>> {
+    if doc.has_unexposed_pages() {
+        return Err(Error::BudgetExceeded(format!(
+            "cannot split truncated PDF ({} of {} pages exposed); increase max_pages limit",
+            doc.page_count(),
+            doc.total_pages()
+        )));
+    }
     if max_bytes_per_part < 512 {
         return Err(Error::InvalidPdf(
             "split_by_size budget must be at least 512 bytes".to_string(),
@@ -2247,6 +3418,13 @@ pub fn split_by_size(doc: &Document, max_bytes_per_part: usize) -> Result<Vec<Ve
 /// `(section_title, pdf_bytes)` pairs. Falls back to returning the entire document as a single
 /// part if no top-level bookmarks resolve to distinct pages.
 pub fn split_by_bookmarks(doc: &Document) -> Result<Vec<(String, Vec<u8>)>> {
+    if doc.has_unexposed_pages() {
+        return Err(Error::BudgetExceeded(format!(
+            "cannot split truncated PDF ({} of {} pages exposed); increase max_pages limit",
+            doc.page_count(),
+            doc.total_pages()
+        )));
+    }
     let total = doc.page_count();
     let mut starts: Vec<(usize, String)> = Vec::new();
     for item in doc.outline() {
@@ -2623,5 +3801,442 @@ mod tests {
         let read = read_page_labels(&reopened);
         assert_eq!(format_page_label(&read, 0), "ص-١");
         assert_eq!(format_page_label(&read, 2), "ص-٣");
+    }
+
+    #[test]
+    fn incremental_structural_edit_materializes_all_inherited_page_attributes() {
+        // Build a PDF where `/MediaBox`, `/CropBox`, `/Rotate`, and `/Resources` are ALL inherited
+        // from `/Pages` rather than declared directly on the individual page dictionaries!
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = raw.len();
+        raw.extend_from_slice(
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 612 792] /CropBox [36 36 576 756] /Rotate 90 /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n",
+        );
+        let off3 = raw.len();
+        raw.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n");
+        let s1 = b"BT /F1 14 Tf 72 700 Td (Inherited One) Tj ET";
+        let off4 = raw.len();
+        raw.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", s1.len()).as_bytes(),
+        );
+        raw.extend_from_slice(s1);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off5 = raw.len();
+        raw.extend_from_slice(b"5 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n");
+        let s2 = b"BT /F1 14 Tf 72 700 Td (Inherited Two) Tj ET";
+        let off6 = raw.len();
+        raw.extend_from_slice(
+            format!("6 0 obj\n<< /Length {} >>\nstream\n", s2.len()).as_bytes(),
+        );
+        raw.extend_from_slice(s2);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off7 = raw.len();
+        raw.extend_from_slice(
+            b"7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        );
+        let xref_off = raw.len();
+        raw.extend_from_slice(b"xref\n0 8\n");
+        raw.extend_from_slice(b"0000000000 65535 f \n");
+        for off in [off1, off2, off3, off4, off5, off6, off7] {
+            raw.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        raw.extend_from_slice(b"trailer\n<< /Size 8 /Root 1 0 R >>\n");
+        raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        let mut session = EditSession::open(raw.clone(), Limits::standalone()).unwrap();
+        // Reorder forces new `/Pages` parent tree in incremental save!
+        session.reorder_pages(&[1, 0]).unwrap();
+        let inc = session.save_bytes(SaveMode::Incremental).unwrap();
+        assert!(inc.starts_with(&raw));
+
+        let reopened = Document::open(inc, Limits::standalone()).unwrap();
+        assert_eq!(reopened.page_count(), 2);
+        assert!(reopened.page_text(0).unwrap().text.contains("Inherited Two"));
+        assert!(reopened.page_text(1).unwrap().text.contains("Inherited One"));
+        // Inherited rotation (90) and crop box (540x720 -> rotated 720x540) must survive!
+        assert_eq!(reopened.page_info(0).unwrap().rotation, 90);
+        assert!((reopened.page_info(0).unwrap().width - 720.0).abs() < 1.0);
+        assert!((reopened.page_info(0).unwrap().height - 540.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn compact_gc_prunes_deleted_page_and_keeps_acroform_widgets_connected() {
+        // Two-page PDF with AcroForm widgets on both pages (obj 8 on p0, obj 9 on p1).
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [8 0 R 9 0 R] >> >>\nendobj\n",
+        );
+        let off2 = raw.len();
+        raw.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n");
+        let off3 = raw.len();
+        raw.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [8 0 R] /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n",
+        );
+        let s1 = b"BT /F1 12 Tf 72 700 Td (SECRET_DELETED_PAGE) Tj ET";
+        let off4 = raw.len();
+        raw.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", s1.len()).as_bytes());
+        raw.extend_from_slice(s1);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off5 = raw.len();
+        raw.extend_from_slice(
+            b"5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Annots [9 0 R] /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n",
+        );
+        let s2 = b"BT /F1 12 Tf 72 700 Td (KEPT_PAGE_TWO) Tj ET";
+        let off6 = raw.len();
+        raw.extend_from_slice(format!("6 0 obj\n<< /Length {} >>\nstream\n", s2.len()).as_bytes());
+        raw.extend_from_slice(s2);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off7 = raw.len();
+        raw.extend_from_slice(
+            b"7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        );
+        let off8 = raw.len();
+        raw.extend_from_slice(
+            b"8 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (DeletedField) /Rect [10 10 100 30] /P 3 0 R >>\nendobj\n",
+        );
+        let off9 = raw.len();
+        raw.extend_from_slice(
+            b"9 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (KeptField) /Rect [10 10 100 30] /P 5 0 R >>\nendobj\n",
+        );
+        let xref_off = raw.len();
+        raw.extend_from_slice(b"xref\n0 10\n");
+        raw.extend_from_slice(b"0000000000 65535 f \n");
+        for off in [off1, off2, off3, off4, off5, off6, off7, off8, off9] {
+            raw.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        raw.extend_from_slice(b"trailer\n<< /Size 10 /Root 1 0 R >>\n");
+        raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
+        session.delete_pages(&[0]).unwrap();
+        let compact = session.save_bytes(SaveMode::Compact).unwrap();
+        assert!(
+            !compact
+                .windows(b"SECRET_DELETED_PAGE".len())
+                .any(|w| w == b"SECRET_DELETED_PAGE"),
+            "deleted page content must NOT be retained via /AcroForm or /Parent refs"
+        );
+
+        let reopened = Document::open(compact, Limits::standalone()).unwrap();
+        assert_eq!(reopened.page_count(), 1);
+        assert!(reopened.page_text(0).unwrap().text.contains("KEPT_PAGE_TWO"));
+
+        // Verify /AcroForm /Fields contains ONLY the surviving widget and points to the EXACT same
+        // object as Page 0's /Annots[0], with /P pointing to Page 0!
+        let xref = reopened.raw_pdf().xref();
+        let cat = xref.get::<HDict<'_>>(xref.root_id()).unwrap();
+        let acro = cat.get::<HDict<'_>>(b"AcroForm").unwrap();
+        let fields = acro.get::<HArray<'_>>(b"Fields").unwrap();
+        let field_refs: Vec<ObjectIdentifier> = fields
+            .raw_iter()
+            .filter_map(|e| match e {
+                MaybeRef::Ref(r) => Some(r.into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(field_refs.len(), 1, "deleted widget must be pruned from /Fields");
+        let page0 = &reopened.raw_pdf().pages()[0];
+        let page0_id = page0.raw().obj_id().unwrap();
+        let annots = page0.raw().get::<HArray<'_>>(b"Annots").unwrap();
+        let annot_refs: Vec<ObjectIdentifier> = annots
+            .raw_iter()
+            .filter_map(|e| match e {
+                MaybeRef::Ref(r) => Some(r.into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            field_refs, annot_refs,
+            "surviving AcroForm widget must not be duplicated/disconnected from page /Annots"
+        );
+        let widget_dict = xref.get::<HDict<'_>>(field_refs[0]).unwrap();
+        let widget_p: ObjectIdentifier = widget_dict.get_ref(b"P").unwrap().into();
+        assert_eq!(widget_p, page0_id, "widget /P must target surviving page");
+    }
+
+    #[test]
+    fn replace_pages_incremental_preserves_direct_and_indirect_annots_and_blank_gets_none() {
+        // Base page with ONE indirect link annotation and ONE direct inline link annotation.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = raw.len();
+        raw.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let off3 = raw.len();
+        raw.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R << /Type /Annot /Subtype /Link /Rect [220 700 320 740] /A << /S /URI /URI (https://example.org/direct) >> >>] >>\nendobj\n",
+        );
+        let s1 = b"BT /F1 12 Tf 72 700 Td (Old Base) Tj ET";
+        let off4 = raw.len();
+        raw.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", s1.len()).as_bytes());
+        raw.extend_from_slice(s1);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off5 = raw.len();
+        raw.extend_from_slice(
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        );
+        let off6 = raw.len();
+        raw.extend_from_slice(
+            b"6 0 obj\n<< /Type /Annot /Subtype /Link /Rect [50 700 180 740] /P 3 0 R /A << /S /URI /URI (https://example.org/indirect) >> >>\nendobj\n",
+        );
+        let xref_off = raw.len();
+        raw.extend_from_slice(b"xref\n0 7\n");
+        raw.extend_from_slice(b"0000000000 65535 f \n");
+        for off in [off1, off2, off3, off4, off5, off6] {
+            raw.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        raw.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R >>\n");
+        raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        // Replacement PDF that itself has an annotation (which MUST NOT leak onto a replaced Blank page!).
+        let mut rep = WPdf::new();
+        rep.catalog(WRef::new(1)).pages(WRef::new(2));
+        rep.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        rep.type1_font(WRef::new(4)).base_font(Name(b"Helvetica"));
+        let mut rc = Content::new();
+        rc.begin_text();
+        rc.set_font(Name(b"F1"), 12.0);
+        rc.next_line(72.0, 720.0);
+        rc.show(Str(b"Replacement Visual"));
+        rc.end_text();
+        rep.stream(WRef::new(5), &rc.finish());
+        {
+            let mut a = rep.annotation(WRef::new(6));
+            a.subtype(pdf_writer::types::AnnotationType::Link);
+            a.rect(WRect::new(10.0, 10.0, 90.0, 30.0));
+            a.action()
+                .action_type(pdf_writer::types::ActionType::Uri)
+                .uri(Str(b"https://example.org/rep-only"));
+        }
+        rep.page(WRef::new(3))
+            .parent(WRef::new(2))
+            .media_box(WRect::new(0.0, 0.0, 612.0, 792.0))
+            .contents(WRef::new(5))
+            .annotations([WRef::new(6)])
+            .resources()
+            .fonts()
+            .pair(Name(b"F1"), WRef::new(4));
+        let rep_doc = Arc::new(Document::open(rep.finish(), Limits::standalone()).unwrap());
+
+        let mut session = EditSession::open(raw.clone(), Limits::standalone()).unwrap();
+        // Insert a blank page at index 1, then replace BOTH page 0 and blank page 1!
+        session.insert_blank_pages(1, 1, PageSize::Letter).unwrap();
+        session.replace_pages(&[0, 1], rep_doc, &[0, 0]).unwrap();
+
+        let inc = session.save_bytes(SaveMode::Incremental).unwrap();
+        assert!(inc.starts_with(&raw));
+        let reopened = Document::open(inc, Limits::standalone()).unwrap();
+        assert!(reopened.page_text(0).unwrap().text.contains("Replacement Visual"));
+        assert_eq!(
+            reopened.page_links(0).unwrap().len(),
+            2,
+            "both indirect and direct annotations must survive incremental replace"
+        );
+        assert_eq!(
+            reopened.page_links(1).unwrap().len(),
+            0,
+            "replacing a Blank page must NOT inherit replacement page's annotations"
+        );
+    }
+
+    #[test]
+    fn truncated_document_blocks_whole_document_saves_and_splits() {
+        let raw = make_labeled_multi_page_pdf(&["P1", "P2", "P3"], false);
+        let mut limits = Limits::standalone();
+        limits.max_pages = 2;
+        let doc = Arc::new(Document::open(raw.clone(), limits).unwrap());
+        assert!(doc.has_unexposed_pages());
+        assert_eq!(doc.page_count(), 2);
+        assert_eq!(doc.total_pages(), 3);
+
+        // Opening directly for editing fails closed.
+        assert!(matches!(
+            EditSession::open(raw.clone(), limits),
+            Err(Error::BudgetExceeded(_))
+        ));
+        // Even if constructed from an open read-only Document, saving fails closed.
+        let session = EditSession::from_document(doc.clone(), raw);
+        assert!(matches!(
+            session.save_bytes(SaveMode::Incremental),
+            Err(Error::BudgetExceeded(_))
+        ));
+        assert!(matches!(
+            session.save_bytes(SaveMode::Compact),
+            Err(Error::BudgetExceeded(_))
+        ));
+        assert!(matches!(split_every_n(&doc, 1), Err(Error::BudgetExceeded(_))));
+        assert!(matches!(split_by_size(&doc, 4096), Err(Error::BudgetExceeded(_))));
+        assert!(matches!(split_by_bookmarks(&doc), Err(Error::BudgetExceeded(_))));
+        assert!(matches!(
+            merge_sources(
+                &[MergeInput::Pdf {
+                    doc: &doc,
+                    pages: None,
+                    bookmark_title: "All".to_string(),
+                }],
+                limits,
+            ),
+            Err(Error::BudgetExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn page_labels_bounds_huge_st_cyclic_kids_and_supports_incremental_removal() {
+        // Huge /St under /A and /R must stay bounded to <= MAX_PAGE_LABEL_LEN chars.
+        let huge_alpha = format_page_label(
+            &[PageLabelRange::new(0, PageLabelStyle::UpperAlpha, "", u32::MAX - 10)],
+            0,
+        );
+        assert!(huge_alpha.len() <= MAX_PAGE_LABEL_LEN);
+        let huge_roman = format_page_label(
+            &[PageLabelRange::new(0, PageLabelStyle::UpperRoman, "", u32::MAX - 10)],
+            0,
+        );
+        assert!(huge_roman.len() <= MAX_PAGE_LABEL_LEN);
+
+        // Cyclic `/PageLabels /Kids` tree must terminate safely without infinite recursion.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /PageLabels 4 0 R >>\nendobj\n");
+        let off2 = raw.len();
+        raw.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let off3 = raw.len();
+        raw.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n");
+        let off4 = raw.len();
+        raw.extend_from_slice(
+            b"4 0 obj\n<< /Nums [0 << /S /r >>] /Kids [4 0 R] >>\nendobj\n",
+        );
+        let xref_off = raw.len();
+        raw.extend_from_slice(b"xref\n0 5\n");
+        raw.extend_from_slice(b"0000000000 65535 f \n");
+        for off in [off1, off2, off3, off4] {
+            raw.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        raw.extend_from_slice(b"trailer\n<< /Size 5 /Root 1 0 R >>\n");
+        raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        let doc = Document::open(raw.clone(), Limits::standalone()).unwrap();
+        let labels = read_page_labels(&doc);
+        assert_eq!(labels.len(), 1);
+        assert_eq!(format_page_label(&labels, 0), "i");
+
+        // Untouched labels must NOT trigger an incremental write on no-op save.
+        let mut session = EditSession::open(raw.clone(), Limits::standalone()).unwrap();
+        let noop_inc = session.save_bytes(SaveMode::Incremental).unwrap();
+        assert_eq!(noop_inc, raw, "untouched existing page labels must not dirty catalog");
+
+        // Explicit removal (`set_page_labels(vec![])`) MUST remove `/PageLabels` incrementally!
+        session.set_page_labels(Vec::new()).unwrap();
+        let removed_inc = session.save_bytes(SaveMode::Incremental).unwrap();
+        assert!(removed_inc.starts_with(&raw));
+        let reopened = Document::open(removed_inc, Limits::standalone()).unwrap();
+        assert!(read_page_labels(&reopened).is_empty());
+    }
+
+    #[test]
+    fn dirty_state_stays_dirty_after_save_undo_and_branch_edit() {
+        let raw = make_labeled_multi_page_pdf(&["One", "Two"], false);
+        let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
+        assert!(!session.is_dirty());
+        session.rotate_pages(&[0], 90).unwrap();
+        assert!(session.is_dirty());
+        session.mark_saved();
+        assert!(!session.is_dirty());
+
+        // Undo back to original, then make a DIFFERENT edit (rotate 180): must be dirty!
+        assert!(session.undo());
+        assert!(session.is_dirty());
+        session.rotate_pages(&[0], 180).unwrap();
+        assert!(
+            session.is_dirty(),
+            "branching after undo must NEVER collide with saved_revision"
+        );
+    }
+
+    #[test]
+    fn outline_remapping_preserves_destinationless_parents_uri_actions_xyz_and_hierarchy() {
+        // Outlines:
+        // - "Part I" (destinationless parent)
+        //   - "Sec 1" -> page 0 with /XYZ 0 700 1.5
+        // - "Deleted Parent" -> page 1 (deleted!)
+        //   - "Surviving Child" -> page 2
+        // - "External" -> /URI https://example.org
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 10 0 R >>\nendobj\n");
+        let off2 = raw.len();
+        raw.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>\nendobj\n");
+        let off3 = raw.len();
+        raw.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n");
+        let off4 = raw.len();
+        raw.extend_from_slice(b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n");
+        let off5 = raw.len();
+        raw.extend_from_slice(b"5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n");
+        let off10 = raw.len();
+        raw.extend_from_slice(b"10 0 obj\n<< /Type /Outlines /First 11 0 R /Last 15 0 R /Count 5 >>\nendobj\n");
+        let off11 = raw.len();
+        raw.extend_from_slice(b"11 0 obj\n<< /Title (Part I) /Parent 10 0 R /Next 13 0 R /First 12 0 R /Last 12 0 R /Count 1 >>\nendobj\n");
+        let off12 = raw.len();
+        raw.extend_from_slice(b"12 0 obj\n<< /Title (Sec 1) /Parent 11 0 R /Dest [3 0 R /XYZ 0 700 1.5] >>\nendobj\n");
+        let off13 = raw.len();
+        raw.extend_from_slice(b"13 0 obj\n<< /Title (Deleted Parent) /Parent 10 0 R /Prev 11 0 R /Next 15 0 R /Dest [4 0 R /Fit] /First 14 0 R /Last 14 0 R /Count 1 >>\nendobj\n");
+        let off14 = raw.len();
+        raw.extend_from_slice(b"14 0 obj\n<< /Title (Surviving Child) /Parent 13 0 R /Dest [5 0 R /FitH 500] >>\nendobj\n");
+        let off15 = raw.len();
+        raw.extend_from_slice(b"15 0 obj\n<< /Title (External) /Parent 10 0 R /Prev 13 0 R /A << /S /URI /URI (https://example.org) >> >>\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(b"xref\n0 16\n");
+        raw.extend_from_slice(b"0000000000 65535 f \n");
+        let offs = [
+            (1, off1), (2, off2), (3, off3), (4, off4), (5, off5),
+            (10, off10), (11, off11), (12, off12), (13, off13), (14, off14), (15, off15),
+        ];
+        for id in 1..16 {
+            if let Some((_, o)) = offs.iter().find(|&&(k, _)| k == id) {
+                raw.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+            } else {
+                raw.extend_from_slice(b"0000000000 65535 f \n");
+            }
+        }
+        raw.extend_from_slice(b"trailer\n<< /Size 16 /Root 1 0 R >>\n");
+        raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
+        session.delete_pages(&[1]).unwrap();
+        let saved = session.save_bytes(SaveMode::Compact).unwrap();
+        let reopened = Document::open(saved, Limits::standalone()).unwrap();
+        let titles: Vec<(&str, usize, Option<usize>)> = reopened
+            .outline()
+            .iter()
+            .map(|o| (o.title.as_str(), o.depth, o.page))
+            .collect();
+        // Part I (depth 0, None), Sec 1 (depth 1, Some(0)), Surviving Child promoted to depth 0 (Some(1)), External (depth 0, None)
+        assert_eq!(
+            titles,
+            vec![
+                ("Part I", 0, None),
+                ("Sec 1", 1, Some(0)),
+                ("Surviving Child", 0, Some(1)),
+                ("External", 0, None),
+            ]
+        );
+        // Verify /XYZ was preserved (not flattened to /Fit)!
+        let xref = reopened.raw_pdf().xref();
+        let cat = xref.get::<HDict<'_>>(xref.root_id()).unwrap();
+        let ol = cat.get::<HDict<'_>>(b"Outlines").unwrap();
+        let part1 = ol.get::<HDict<'_>>(b"First").unwrap();
+        let sec1 = part1.get::<HDict<'_>>(b"First").unwrap();
+        let dest = sec1.get::<HArray<'_>>(b"Dest").unwrap();
+        let dest_items: Vec<HObject<'_>> = dest.iter::<HObject<'_>>().collect();
+        assert_eq!(dest_items.len(), 5, "/XYZ [page /XYZ 0 700 1.5] must stay intact");
+        assert!(matches!(dest_items[1], HObject::Name(ref n) if n.as_ref() == b"XYZ"));
     }
 }

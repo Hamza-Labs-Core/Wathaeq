@@ -660,6 +660,7 @@ pub(crate) fn read_trailer_dict_at<'a>(
         usize::MAX,
         Limits::standalone().max_depth,
         &mut parse_budget,
+        None,
     )
     .ok()
     .flatten()
@@ -738,6 +739,51 @@ struct TrailerStreamBody<'a> {
     body: &'a [u8],
     body_offset: usize,
     is_genuine_xref: bool,
+    stream_obj_num: u32,
+}
+
+/// Structured cross-reference & trailer metadata extracted by walking the real `startxref` ->
+/// `/XRefStm` / `/Prev` chain without raw substring heuristics.
+#[derive(Debug, Clone)]
+pub(crate) struct BaseXrefInfo {
+    /// Byte offset of the newest xref table or XRef stream (`startxref`).
+    pub startxref_offset: usize,
+    /// True if the newest xref section is an XRef stream (`/Type /XRef`) rather than classic `xref`.
+    pub uses_xref_stream: bool,
+    /// Highest object number declared by any trailer `/Size`, xref subsection (used or free),
+    /// XRef stream object itself, or live xref entry across the entire chain.
+    pub max_obj_id: u32,
+    /// Active `/Root` indirect reference (including generation number) from the newest trailer.
+    pub root_ref: Option<ObjectIdentifier>,
+    /// Active `/Info` indirect reference (including generation number) from the newest trailer.
+    pub info_ref: Option<ObjectIdentifier>,
+    /// Active generation number for each live object number (newest revision wins).
+    pub obj_gens: HashMap<u32, u16>,
+    /// True if the entire xref chain parsed cleanly without malformed sections.
+    pub complete: bool,
+}
+
+#[derive(Default)]
+struct BaseXrefAccum {
+    uses_xref_stream: bool,
+    max_obj_id: u32,
+    root_ref: Option<ObjectIdentifier>,
+    info_ref: Option<ObjectIdentifier>,
+    obj_gens: HashMap<u32, u16>,
+}
+
+impl BaseXrefAccum {
+    fn note_obj_id(&mut self, obj_num: u32) {
+        if obj_num > self.max_obj_id {
+            self.max_obj_id = obj_num;
+        }
+    }
+
+    fn note_live_obj(&mut self, obj_num: u32, gen_num: i32) {
+        self.note_obj_id(obj_num);
+        let gen_u16 = u16::try_from(gen_num).unwrap_or(0);
+        self.obj_gens.entry(obj_num).or_insert(gen_u16);
+    }
 }
 
 fn charge_preopen_budget(parse_budget: &mut usize, bytes: usize) -> Result<()> {
@@ -824,6 +870,7 @@ fn read_trailer_section_at<'a>(
     max_entries: usize,
     max_depth: usize,
     parse_budget: &mut usize,
+    mut accum: Option<&mut BaseXrefAccum>,
 ) -> Result<Option<(Dict<'a>, Option<TrailerStreamBody<'a>>)>> {
     if offset >= raw_bytes.len() {
         return Ok(None);
@@ -837,9 +884,9 @@ fn read_trailer_section_at<'a>(
     // runs BEFORE Hayro's `populate_from_xref_stream` can inflate it; mark `!is_genuine_xref`
     // so callers still flag `XrefChainOutcome::Incomplete` when `/Type /XRef` is absent.
     let mut probe = r.clone();
-    if read_u32_budgeted(&mut probe, parse_budget)?.is_some() {
+    if let Some(stream_obj_num) = read_u32_budgeted(&mut probe, parse_budget)? {
         skip_ws_and_comments_budgeted(&mut probe, parse_budget)?;
-        if read_i32_budgeted(&mut probe, parse_budget)?.is_some() {
+        if let Some(stream_gen_num) = read_i32_budgeted(&mut probe, parse_budget)? {
             skip_ws_and_comments_budgeted(&mut probe, parse_budget)?;
             if probe.forward_tag(b"obj").is_some() {
                 skip_ws_and_comments_budgeted(&mut probe, parse_budget)?;
@@ -869,12 +916,16 @@ fn read_trailer_section_at<'a>(
                     .is_some_and(|n| n.as_str() == "XRef");
                 if let StreamSlices::Slices(mut list) = slices {
                     if let Some((body, body_offset)) = list.pop() {
+                        if let Some(acc) = accum.as_deref_mut() {
+                            acc.note_live_obj(stream_obj_num, stream_gen_num);
+                        }
                         return Ok(Some((
                             dict,
                             Some(TrailerStreamBody {
                                 body,
                                 body_offset,
                                 is_genuine_xref,
+                                stream_obj_num,
                             }),
                         )));
                     }
@@ -928,16 +979,22 @@ fn read_trailer_section_at<'a>(
             r.forward_while(|b| b != b'\n' && b != b'\r');
             let row = &raw_bytes[row_start..r.offset()];
             charge_preopen_budget(parse_budget, row.len().saturating_add(1))?;
-            if row.len() >= 18 && row[17] == b'n' {
-                if let (Some(obj_off), Some(gen_num)) = (
-                    std::str::from_utf8(&row[0..10])
-                        .ok()
-                        .and_then(|s| s.trim().parse::<usize>().ok()),
-                    std::str::from_utf8(&row[11..16])
-                        .ok()
-                        .and_then(|s| s.trim().parse::<i32>().ok()),
-                ) {
-                    if let Some(obj_num) = start_obj.checked_add(idx as u32) {
+            if let Some(obj_num) = start_obj.checked_add(idx as u32) {
+                if let Some(acc) = accum.as_deref_mut() {
+                    acc.note_obj_id(obj_num);
+                }
+                if row.len() >= 18 && row[17] == b'n' {
+                    if let (Some(obj_off), Some(gen_num)) = (
+                        std::str::from_utf8(&row[0..10])
+                            .ok()
+                            .and_then(|s| s.trim().parse::<usize>().ok()),
+                        std::str::from_utf8(&row[11..16])
+                            .ok()
+                            .and_then(|s| s.trim().parse::<i32>().ok()),
+                    ) {
+                        if let Some(acc) = accum.as_deref_mut() {
+                            acc.note_live_obj(obj_num, gen_num);
+                        }
                         let id = ObjectIdentifier::new(obj_num, gen_num);
                         if !xref_map.contains_key(&id) {
                             if xref_map.len() >= max_entries {
@@ -1167,6 +1224,7 @@ fn xref_stream_num_hayro(data: &[u8]) -> Option<u32> {
 /// (blocking before Hayro opens an unbounded object table). Returns `Ok(true)` only if the entire
 /// XRef stream parsed cleanly with Hayro-supported widths, valid `f2`/`f3` values, and no unknown
 /// entry types; otherwise returns `Ok(false)` to mark `XrefChainOutcome::Incomplete`.
+#[allow(clippy::too_many_arguments)]
 fn parse_xref_stream_entries(
     dict: &Dict<'_>,
     decoded: &[u8],
@@ -1174,10 +1232,16 @@ fn parse_xref_stream_entries(
     max_entries: usize,
     xref_map: &mut HashMap<ObjectIdentifier, PreopenXrefEntry>,
     type2_targets: &mut HashSet<u32>,
+    mut accum: Option<&mut BaseXrefAccum>,
 ) -> Result<bool> {
     let Some(size) = dict.get::<u32>(b"Size") else {
         return Ok(false);
     };
+    if size > 0 {
+        if let Some(acc) = accum.as_deref_mut() {
+            acc.note_obj_id(size - 1);
+        }
+    }
     let Some([f1_len, f2_len, f3_len]) = dict.get::<[u8; 3]>(b"W") else {
         return Ok(false);
     };
@@ -1218,6 +1282,9 @@ fn parse_xref_stream_entries(
             let Some(obj_num) = start.checked_add(i) else {
                 return Ok(None);
             };
+            if let Some(acc) = accum.as_deref_mut() {
+                acc.note_obj_id(obj_num);
+            }
             match f_type {
                 0 => {}
                 1 => {
@@ -1229,6 +1296,9 @@ fn parse_xref_stream_entries(
                     };
                     if let (Some(off), Some(gen_u32)) = (f2_val, f3_val) {
                         if let Ok(gen_num) = i32::try_from(gen_u32) {
+                            if let Some(acc) = accum.as_deref_mut() {
+                                acc.note_live_obj(obj_num, gen_num);
+                            }
                             let id = ObjectIdentifier::new(obj_num, gen_num);
                             if !xref_map.contains_key(&id) {
                                 if xref_map.len() >= max_entries {
@@ -1254,6 +1324,10 @@ fn parse_xref_stream_entries(
                         true
                     };
                     if let Some(stm_num) = f2_val {
+                        if let Some(acc) = accum.as_deref_mut() {
+                            acc.note_live_obj(obj_num, 0);
+                            acc.note_obj_id(stm_num);
+                        }
                         let id = ObjectIdentifier::new(obj_num, 0);
                         if !xref_map.contains_key(&id) {
                             if xref_map.len() >= max_entries {
@@ -1356,6 +1430,7 @@ pub(crate) fn verify_xref_prev_chain(raw_bytes: &[u8], limits: Limits) -> Result
                 &empty_scanned,
                 &mut type2_targets,
                 &mut checked_bodies,
+                None,
             )?
         }
         _ => (0, true),
@@ -1383,6 +1458,65 @@ pub(crate) fn verify_xref_prev_chain(raw_bytes: &[u8], limits: Limits) -> Result
     }
 }
 
+/// Structurally inspect the base PDF's `startxref` -> `/XRefStm` / `/Prev` chain to determine
+/// exact trailer `/Root` and `/Info` references, XRef format, active object generations, and the
+/// highest allocated/declared object number across all revisions (for safe incremental saving).
+pub(crate) fn inspect_base_xref(raw_bytes: &[u8], limits: Limits) -> Result<BaseXrefInfo> {
+    let limits = limits.clamped();
+    let startxref_offset = find_last_startxref_offset(raw_bytes)
+        .filter(|&off| off < raw_bytes.len())
+        .ok_or_else(|| {
+            Error::InvalidPdf("base PDF missing valid startxref for incremental save".to_string())
+        })?;
+
+    let max_depth = limits.max_xref_prev_depth;
+    let mut total_decoded = 0usize;
+    let mut total_xref_entries = 0usize;
+    let mut parse_budget = raw_bytes.len().saturating_mul(8).max(1024 * 1024);
+    let mut has_encrypt = false;
+    let mut xref_map: HashMap<ObjectIdentifier, PreopenXrefEntry> = HashMap::new();
+    let mut type2_targets: HashSet<u32> = HashSet::new();
+    let mut checked_bodies: HashSet<(usize, usize)> = HashSet::new();
+    let max_endstreams = limits.max_objects.saturating_mul(2).max(65_536);
+    let mut endstreams = EndstreamIndex::new(max_endstreams);
+    let empty_scanned = HashMap::new();
+    let ctx = ReaderContext::dummy();
+    let mut active = HashSet::new();
+    let mut memo: HashMap<usize, (usize, bool)> = HashMap::new();
+    let mut accum = BaseXrefAccum::default();
+
+    let (_root_height, incomplete) = walk_xref_chain(
+        raw_bytes,
+        startxref_offset,
+        0,
+        max_depth,
+        limits,
+        &ctx,
+        &mut active,
+        &mut memo,
+        &mut total_decoded,
+        &mut total_xref_entries,
+        &mut parse_budget,
+        &mut has_encrypt,
+        &mut endstreams,
+        &mut xref_map,
+        &empty_scanned,
+        &mut type2_targets,
+        &mut checked_bodies,
+        Some(&mut accum),
+    )?;
+
+    Ok(BaseXrefInfo {
+        startxref_offset,
+        uses_xref_stream: accum.uses_xref_stream,
+        max_obj_id: accum.max_obj_id,
+        root_ref: accum.root_ref,
+        info_ref: accum.info_ref,
+        obj_gens: accum.obj_gens,
+        complete: !incomplete,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_xref_chain(
     raw_bytes: &[u8],
@@ -1402,6 +1536,7 @@ fn walk_xref_chain(
     scanned_obj_offsets: &HashMap<ObjectIdentifier, Vec<usize>>,
     type2_targets: &mut HashSet<u32>,
     checked_bodies: &mut HashSet<(usize, usize)>,
+    mut accum: Option<&mut BaseXrefAccum>,
 ) -> Result<(usize, bool)> {
     if !active.insert(offset) {
         return Err(Error::BudgetExceeded(
@@ -1438,12 +1573,32 @@ fn walk_xref_chain(
         max_entries,
         limits.max_depth,
         parse_budget,
+        accum.as_deref_mut(),
     )?
     else {
         active.remove(&offset);
         memo.insert(offset, (0, true));
         return Ok((0, true));
     };
+
+    if let Some(acc) = accum.as_deref_mut() {
+        if let Some(sz) = trailer.get::<u32>(b"Size") {
+            if sz > 0 {
+                acc.note_obj_id(sz - 1);
+            }
+        }
+        if depth == 0 {
+            acc.uses_xref_stream = xref_stream_info.is_some();
+            acc.root_ref = trailer.get_ref(b"Root").map(ObjectIdentifier::from);
+            acc.info_ref = trailer.get_ref(b"Info").map(ObjectIdentifier::from);
+            if let Some(r) = acc.root_ref {
+                acc.note_obj_id(r.obj_number);
+            }
+            if let Some(i) = acc.info_ref {
+                acc.note_obj_id(i.obj_number);
+            }
+        }
+    }
 
     if dict_indicates_encryption(&trailer) {
         *has_encrypt = true;
@@ -1458,8 +1613,12 @@ fn walk_xref_chain(
         body,
         body_offset,
         is_genuine_xref,
+        stream_obj_num,
     }) = xref_stream_info
     {
+        if let Some(acc) = accum.as_deref_mut() {
+            acc.note_obj_id(stream_obj_num);
+        }
         if !is_genuine_xref {
             incomplete = true;
         }
@@ -1484,6 +1643,7 @@ fn walk_xref_chain(
                             max_entries,
                             xref_map,
                             type2_targets,
+                            accum.as_deref_mut(),
                         )? {
                             incomplete = true;
                         }
@@ -1547,6 +1707,7 @@ fn walk_xref_chain(
             scanned_obj_offsets,
             type2_targets,
             checked_bodies,
+            accum.as_deref_mut(),
         )?;
         max_child_height = max_child_height.max(child_h.saturating_add(1));
         incomplete |= child_inc;

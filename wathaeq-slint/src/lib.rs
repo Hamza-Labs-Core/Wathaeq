@@ -17,9 +17,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use wathaeq_core::{
-    classify_link, parse_page_selection, BatesConfig, Document, EditSession, Error, ImageFormat,
-    Limits, LinkClass, LinkTarget, OverlayLayer, OverlayPlacement, PageInfo, PageSize, Rect,
-    Result, SaveMode, SearchMatch, WatermarkConfig, WatermarkContent,
+    classify_link, parse_page_selection, BatesConfig, CropSpec, Document, EditSession, Error,
+    ImageFormat, Limits, LinkClass, LinkTarget, OverlayLayer, OverlayPlacement, PageInfo,
+    PageLabelRange, PageLabelStyle, PageSize, Rect, Result, SaveMode, SaveOptions, SearchMatch,
+    WatermarkConfig, WatermarkContent,
 };
 use wathaeq_render::{
     export_pages_to_images, render_checked_with_cache, ExportedPageImage, ImageExportOptions,
@@ -76,6 +77,9 @@ slint::slint! {
         in-out property <int> export-dpi <=> view.export-dpi;
         in-out property <bool> export-transparent <=> view.export-transparent;
         in-out property <bool> export-grayscale <=> view.export-grayscale;
+        in-out property <float> crop-margin-pt <=> view.crop-margin-pt;
+        in-out property <int> label-style <=> view.label-style;
+        in-out property <string> label-prefix <=> view.label-prefix;
         in-out property <bool> dark <=> view.dark;
         in-out property <bool> invert-paper <=> view.invert-paper;
         in-out property <bool> rtl <=> view.rtl;
@@ -133,9 +137,12 @@ slint::slint! {
         callback organize-rotate <=> view.organize-rotate;
         callback organize-rotate-page <=> view.organize-rotate-page;
         callback organize-move <=> view.organize-move;
+        callback organize-drag-move <=> view.organize-drag-move;
         callback organize-delete <=> view.organize-delete;
         callback organize-delete-page <=> view.organize-delete-page;
         callback organize-insert-blank <=> view.organize-insert-blank;
+        callback organize-crop-margins <=> view.organize-crop-margins;
+        callback organize-set-labels <=> view.organize-set-labels;
         callback organize-undo <=> view.organize-undo;
         callback organize-redo <=> view.organize-redo;
         callback organize-apply-watermark <=> view.organize-apply-watermark;
@@ -444,7 +451,9 @@ struct SearchOutcome {
 pub struct Session {
     doc: Arc<Document>,
     edit: EditSession,
+    doc_revision: u64,
     selected_pages: BTreeSet<usize>,
+    organizer_anchor: Option<usize>,
     title: String,
     options: RenderOptions,
     page_cache: LruCache,
@@ -480,6 +489,7 @@ impl Session {
     ) -> Result<Self> {
         let doc = Arc::new(Document::open_with_password(bytes.clone(), password, limits)?);
         let edit = EditSession::from_document(Arc::clone(&doc), bytes);
+        let doc_revision = edit.revision();
         let title = doc
             .metadata()
             .title
@@ -489,7 +499,9 @@ impl Session {
         Ok(Self {
             doc,
             edit,
+            doc_revision,
             selected_pages: BTreeSet::new(),
+            organizer_anchor: None,
             title,
             options: RenderOptions::default(),
             page_cache: LruCache::new(PAGE_CACHE_BYTES),
@@ -504,6 +516,40 @@ impl Session {
             partial_pages: HashMap::new(),
             collapsed_outline: HashSet::new(),
         })
+    }
+
+    /// Synchronize the live reader/export `Document` snapshot with `EditSession` whenever edits
+    /// (reorder, delete, rotate, insert, crop, labels, overlays, undo/redo) changed the revision.
+    ///
+    /// Returns `Ok(true)` if `self.doc` was refreshed and caches were invalidated.
+    pub fn sync_live_document(&mut self) -> Result<bool> {
+        let rev = self.edit.revision();
+        if rev == self.doc_revision {
+            return Ok(false);
+        }
+        let bytes = self.edit.save_bytes_with_options(SaveOptions {
+            mode: SaveMode::Compact,
+            allow_decrypt: true,
+        })?;
+        let new_doc = Arc::new(Document::open(bytes, self.edit.limits())?);
+        let new_count = new_doc.page_count();
+        self.doc = new_doc;
+        self.doc_revision = rev;
+        self.page_cache.clear();
+        self.thumb_cache.clear();
+        self.partial_pages.clear();
+        self.selection = None;
+        self.selection_anchor = None;
+        self.matches.clear();
+        self.matches_capped = false;
+        self.active_match = None;
+        self.last_query.clear();
+        self.collapsed_outline.clear();
+        self.visible_pages.retain(|&p| p < new_count);
+        if self.visible_pages.is_empty() && new_count > 0 {
+            self.visible_pages.push(0);
+        }
+        Ok(true)
     }
 
     /// Access the non-destructive Phase 2 `EditSession` for page organization & overlays.
@@ -536,18 +582,38 @@ impl Session {
         self.selected_pages.iter().copied().collect()
     }
 
-    /// Toggle or exclusively select a page in the Organizer Grid.
-    pub fn toggle_organizer_page(&mut self, page_idx: usize, additive: bool) {
-        if page_idx >= self.edit.page_count() {
+    /// Select, toggle (Ctrl/Cmd), or range-extend (Shift) a page in the Organizer Grid.
+    pub fn toggle_organizer_page(&mut self, page_idx: usize, additive: bool, range_shift: bool) {
+        let count = self.edit.page_count();
+        if page_idx >= count {
             return;
         }
-        if additive {
+        if range_shift {
+            let anchor = self
+                .organizer_anchor
+                .unwrap_or(page_idx)
+                .min(count.saturating_sub(1));
+            let (lo, hi) = if anchor <= page_idx {
+                (anchor, page_idx)
+            } else {
+                (page_idx, anchor)
+            };
+            if !additive {
+                self.selected_pages.clear();
+            }
+            for i in lo..=hi {
+                self.selected_pages.insert(i);
+            }
+            self.organizer_anchor = Some(anchor);
+        } else if additive {
             if !self.selected_pages.remove(&page_idx) {
                 self.selected_pages.insert(page_idx);
             }
+            self.organizer_anchor = Some(page_idx);
         } else {
             self.selected_pages.clear();
             self.selected_pages.insert(page_idx);
+            self.organizer_anchor = Some(page_idx);
         }
     }
 
@@ -557,9 +623,11 @@ impl Session {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
             self.selected_pages.clear();
+            self.organizer_anchor = None;
             return Ok(0);
         }
         let parsed = parse_page_selection(trimmed, count)?;
+        self.organizer_anchor = parsed.first().copied();
         self.selected_pages = parsed.into_iter().collect();
         Ok(self.selected_pages.len())
     }
@@ -588,6 +656,28 @@ impl Session {
         };
         self.edit.move_pages(&sel, target)?;
         self.selected_pages = (target..target + sel.len()).collect();
+        self.organizer_anchor = Some(target);
+        Ok(())
+    }
+
+    /// Drag-reorder a card (or the whole multi-selection containing `from`) to index `to`.
+    pub fn organize_drag_move(&mut self, from: usize, to: usize) -> Result<()> {
+        let count = self.edit.page_count();
+        if from >= count || to >= count || from == to {
+            return Ok(());
+        }
+        if self.selected_pages.contains(&from) && self.selected_pages.len() > 1 {
+            let sel: Vec<usize> = self.selected_pages.iter().copied().collect();
+            let target = to.min(count.saturating_sub(sel.len()));
+            self.edit.move_pages(&sel, target)?;
+            self.selected_pages = (target..target + sel.len()).collect();
+            self.organizer_anchor = Some(target);
+        } else {
+            self.edit.move_pages(&[from], to)?;
+            self.selected_pages.clear();
+            self.selected_pages.insert(to);
+            self.organizer_anchor = Some(to);
+        }
         Ok(())
     }
 
@@ -599,6 +689,31 @@ impl Session {
         }
         self.edit.delete_pages(&sel)?;
         self.selected_pages.clear();
+        self.organizer_anchor = None;
+        Ok(())
+    }
+
+    /// Delete a single organizer page and shift surviving selected indices above `page_idx` down by 1.
+    pub fn organize_delete_single(&mut self, page_idx: usize) -> Result<()> {
+        self.edit.delete_pages(&[page_idx])?;
+        let mut remapped = BTreeSet::new();
+        for &idx in &self.selected_pages {
+            if idx < page_idx {
+                remapped.insert(idx);
+            } else if idx > page_idx {
+                remapped.insert(idx - 1);
+            }
+        }
+        self.selected_pages = remapped;
+        self.organizer_anchor = self.organizer_anchor.and_then(|a| {
+            if a == page_idx {
+                None
+            } else if a > page_idx {
+                Some(a - 1)
+            } else {
+                Some(a)
+            }
+        });
         Ok(())
     }
 
@@ -611,6 +726,45 @@ impl Session {
             .map(|&p| p + 1)
             .unwrap_or_else(|| self.edit.page_count());
         self.edit.insert_blank_pages(insert_at, 1, PageSize::A4)
+    }
+
+    /// Crop currently selected pages (or all pages if none selected) by uniform margins in points.
+    pub fn organize_crop_margins(&mut self, margin_pt: f32) -> Result<()> {
+        if !margin_pt.is_finite() || margin_pt < 0.0 {
+            return Err(Error::InvalidPdf(
+                "crop margin must be a finite non-negative number of points".to_string(),
+            ));
+        }
+        let targets: Vec<usize> = if self.selected_pages.is_empty() {
+            (0..self.edit.page_count()).collect()
+        } else {
+            self.selected_pages.iter().copied().collect()
+        };
+        let m = margin_pt as f64;
+        self.edit.crop_pages(
+            &targets,
+            CropSpec::Margins {
+                left: m,
+                top: m,
+                right: m,
+                bottom: m,
+            },
+        )
+    }
+
+    /// Set or clear PDF `/PageLabels` starting at the first selected page (or page 0).
+    pub fn organize_set_labels(&mut self, style_idx: i32, prefix: String) -> Result<()> {
+        if style_idx == 3 {
+            return self.edit.set_page_labels(Vec::new());
+        }
+        let style = match style_idx {
+            1 => PageLabelStyle::LowerRoman,
+            2 => PageLabelStyle::ArabicIndic,
+            _ => PageLabelStyle::Decimal,
+        };
+        let start_page = self.selected_pages.iter().next().copied().unwrap_or(0);
+        self.edit
+            .set_page_labels(vec![PageLabelRange::new(start_page, style, prefix, 1)])
     }
 
     /// Apply a text watermark overlay non-destructively via `EditSession`.
@@ -648,6 +802,7 @@ impl Session {
             pages,
             show_on_screen: true,
             show_on_print: true,
+            font_bytes: None,
         }));
     }
 
@@ -677,6 +832,11 @@ impl Session {
         if changed {
             let max = self.edit.page_count();
             self.selected_pages.retain(|&p| p < max);
+            if let Some(a) = self.organizer_anchor {
+                if a >= max {
+                    self.organizer_anchor = None;
+                }
+            }
         }
         changed
     }
@@ -687,25 +847,44 @@ impl Session {
         if changed {
             let max = self.edit.page_count();
             self.selected_pages.retain(|&p| p < max);
+            if let Some(a) = self.organizer_anchor {
+                if a >= max {
+                    self.organizer_anchor = None;
+                }
+            }
         }
         changed
     }
 
     /// Materialize current edited document bytes (`SaveMode::Incremental` or `SaveMode::Compact`).
-    pub fn save_edited_bytes(&mut self, mode: SaveMode) -> Result<Vec<u8>> {
-        let bytes = self.edit.save_bytes(mode)?;
-        self.edit.mark_saved();
-        Ok(bytes)
+    ///
+    /// Does NOT clear `is_dirty()`; call `Session::mark_saved()` only after durable persistence succeeds.
+    pub fn save_edited_bytes(&self, mode: SaveMode) -> Result<Vec<u8>> {
+        self.edit.save_bytes(mode)
     }
 
-    /// Export currently selected pages (or all pages if none selected) as PNG/JPEG/WebP images.
+    /// Materialize current edited document bytes with explicit `SaveOptions`.
+    ///
+    /// Does NOT clear `is_dirty()`; call `Session::mark_saved()` only after durable persistence succeeds.
+    pub fn save_edited_bytes_with_options(&self, options: SaveOptions) -> Result<Vec<u8>> {
+        self.edit.save_bytes_with_options(options)
+    }
+
+    /// Mark the current edit revision as durably saved to disk.
+    pub fn mark_saved(&mut self) {
+        self.edit.mark_saved();
+    }
+
+    /// Export currently selected pages (or all pages if none selected) as PNG/JPEG/WebP images,
+    /// always synchronizing the live edited document snapshot first.
     pub fn export_images(
-        &self,
+        &mut self,
         format: ImageFormat,
         dpi: u16,
         transparent_bg: bool,
         grayscale: bool,
     ) -> Result<Vec<ExportedPageImage>> {
+        self.sync_live_document()?;
         let pages: Option<Vec<usize>> = if self.selected_pages.is_empty() {
             None
         } else {
@@ -1397,6 +1576,37 @@ pub fn window_locked(
     filename: String,
     rtl: bool,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    window_locked_inner(bytes, limits, filename, rtl, None, None)
+}
+
+/// Build an editable `ViewerWindow` prompting for a password before unlocking `bytes`,
+/// attaching `on_save` and `on_export` sinks upon successful unlock.
+pub fn window_locked_editable(
+    bytes: Vec<u8>,
+    limits: Limits,
+    filename: String,
+    rtl: bool,
+    on_save: impl Fn(Vec<u8>, bool) -> std::result::Result<String, String> + 'static,
+    on_export: impl Fn(Vec<ExportedPageImage>) -> std::result::Result<String, String> + 'static,
+) -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    window_locked_inner(
+        bytes,
+        limits,
+        filename,
+        rtl,
+        Some(Box::new(on_save)),
+        Some(Box::new(on_export)),
+    )
+}
+
+fn window_locked_inner(
+    bytes: Vec<u8>,
+    limits: Limits,
+    filename: String,
+    rtl: bool,
+    save_sink: Option<SaveSink>,
+    export_sink: Option<ExportSink>,
+) -> std::result::Result<ViewerWindow, slint::PlatformError> {
     let win = ViewerWindow::new()?;
     win.set_rtl(rtl);
     win.set_doc_title(filename.clone().into());
@@ -1404,6 +1614,8 @@ pub fn window_locked(
 
     let weak = win.as_weak();
     let bytes = Rc::new(RefCell::new(Some(bytes)));
+    let save_sink = Rc::new(RefCell::new(save_sink));
+    let export_sink = Rc::new(RefCell::new(export_sink));
     win.on_unlock_password(move |pw| {
         let Some(w) = weak.upgrade() else {
             return;
@@ -1418,7 +1630,9 @@ pub fn window_locked(
                 *bytes.borrow_mut() = None;
                 w.set_password_error("".into());
                 w.set_password_required(false);
-                if let Err(err) = bind_session_inner(&w, session, rtl_now, None, None) {
+                let s_sink = save_sink.borrow_mut().take();
+                let e_sink = export_sink.borrow_mut().take();
+                if let Err(err) = bind_session_inner(&w, session, rtl_now, s_sink, e_sink) {
                     w.set_error_text(format!("Viewer setup error: {err}").into());
                 }
             }
@@ -1521,8 +1735,10 @@ fn bind_session_inner(
     win.set_footer_meta(session.footer_meta(rtl).into());
     sync_organizer_ui(win, &session);
 
-    // Background render worker with LIFO coalescing queue, generation tagging, and reusable RenderCache.
-    let doc_arc = Arc::clone(session.document());
+    // Background render worker with LIFO coalescing queue, generation tagging, live epoch-tracked
+    // document handle (recreates RenderCache when organizer edits materialize a new Document).
+    let shared_doc = Arc::new(Mutex::new((0u64, Arc::clone(session.document()))));
+    let worker_doc = Arc::clone(&shared_doc);
     let reqs = Arc::new(Mutex::new(Requests::default()));
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel::<RenderOutcome>();
@@ -1532,7 +1748,8 @@ fn bind_session_inner(
     if let Err(err) = std::thread::Builder::new()
         .name("wathaeq-render".to_string())
         .spawn(move || {
-            let render_cache = RenderCache::new();
+            let mut cached_epoch = 0u64;
+            let mut render_cache = RenderCache::new();
             while wake_rx.recv().is_ok() {
                 loop {
                     let next = {
@@ -1544,6 +1761,16 @@ fn bind_session_inner(
                     let Some((gen, job, stop)) = next else {
                         break;
                     };
+                    let (epoch, doc_arc) = {
+                        let Ok(guard) = worker_doc.lock() else {
+                            return;
+                        };
+                        (guard.0, Arc::clone(&guard.1))
+                    };
+                    if epoch != cached_epoch {
+                        render_cache = RenderCache::new();
+                        cached_epoch = epoch;
+                    }
                     let opts = RenderOptions {
                         rotation: job.rotation,
                         invert_paper: job.invert_paper,
@@ -2139,13 +2366,75 @@ fn bind_session_inner(
         });
     }
 
+    // Shared helper synchronizing the live reader & thumbnail models after any organizer edit.
+    let refresh_reader: Rc<dyn Fn(&ViewerWindow, &mut Session)> = {
+        let shared_doc = Arc::clone(&shared_doc);
+        let reqs = Arc::clone(&reqs);
+        let versions = Rc::clone(&versions);
+        let marks = Rc::clone(&marks);
+        let search_gen = Rc::clone(&search_gen);
+        let search_cancel = Rc::clone(&search_cancel);
+        Rc::new(move |w: &ViewerWindow, s: &mut Session| {
+            match s.sync_live_document() {
+                Ok(true) => {
+                    if let Some(prev) = search_cancel.borrow_mut().take() {
+                        prev.store(true, Ordering::Relaxed);
+                    }
+                    {
+                        let mut g = search_gen.borrow_mut();
+                        *g = g.wrapping_add(1);
+                    }
+                    if let Ok(mut q) = reqs.lock() {
+                        q.clear_all();
+                    }
+                    let ver_base = if let Ok(mut guard) = shared_doc.lock() {
+                        guard.0 = guard.0.wrapping_add(1);
+                        guard.1 = Arc::clone(s.document());
+                        (guard.0 as i32).wrapping_mul(1024)
+                    } else {
+                        1
+                    };
+                    let new_count = s.document().page_count();
+                    let metrics = s.page_metrics();
+                    let max_w = s.max_page_width();
+                    let (paper_w, paper_h) = metrics
+                        .first()
+                        .map(|m| (m.w, m.h))
+                        .unwrap_or((612.0, 792.0));
+                    let rtl_now = w.get_rtl();
+                    versions.set_vec(vec![ver_base; new_count * 2]);
+                    marks.set_vec(vec![ver_base; new_count]);
+                    w.set_pages(new_count as i32);
+                    w.set_paper_width(paper_w);
+                    w.set_paper_height(paper_h);
+                    w.set_max_paper_width(max_w);
+                    w.set_sizes(Rc::new(VecModel::from(metrics)).into());
+                    w.set_outline(Rc::new(VecModel::from(s.visible_outline())).into());
+                    w.set_footer_meta(s.footer_meta(rtl_now).into());
+                    w.set_partial_notice(false);
+                    let max_page = (new_count.max(1)) as i32;
+                    if w.get_current_page() > max_page {
+                        w.set_current_page(max_page);
+                    } else if w.get_current_page() < 1 {
+                        w.set_current_page(1);
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    w.set_error_text(format!("{err}").into());
+                }
+            }
+            sync_organizer_ui(w, s);
+        })
+    };
+
     // Wire Phase 2 Page Organizer, Overlays, Undo/Redo, Save & Export callbacks
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
-        win.on_toggle_page_select(move |idx, additive| {
+        win.on_toggle_page_select(move |idx, additive, range_shift| {
             let mut s = state.borrow_mut();
-            s.toggle_organizer_page(idx.max(0) as usize, additive);
+            s.toggle_organizer_page(idx.max(0) as usize, additive, range_shift);
             if let Some(w) = weak.upgrade() {
                 sync_organizer_ui(&w, &s);
             }
@@ -2179,132 +2468,202 @@ fn bind_session_inner(
     }
     {
         let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         win.on_organize_rotate(move |deg| {
             let mut s = state.borrow_mut();
             let res = s.organize_rotate(deg);
             if let Some(w) = weak.upgrade() {
-                sync_organizer_ui(&w, &s);
                 if let Err(err) = res {
+                    sync_organizer_ui(&w, &s);
                     w.set_error_text(format!("{err}").into());
                 } else {
                     w.set_error_text("".into());
+                    refresh(&w, &mut s);
                 }
             }
         });
     }
     {
         let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         win.on_organize_rotate_page(move |idx, deg| {
             let mut s = state.borrow_mut();
             let res = s.edit.rotate_pages(&[idx.max(0) as usize], deg);
             if let Some(w) = weak.upgrade() {
-                sync_organizer_ui(&w, &s);
                 if let Err(err) = res {
+                    sync_organizer_ui(&w, &s);
                     w.set_error_text(format!("{err}").into());
+                } else {
+                    w.set_error_text("".into());
+                    refresh(&w, &mut s);
                 }
             }
         });
     }
     {
         let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         win.on_organize_move(move |delta| {
             let mut s = state.borrow_mut();
             let res = s.organize_move(delta);
             if let Some(w) = weak.upgrade() {
-                sync_organizer_ui(&w, &s);
                 if let Err(err) = res {
+                    sync_organizer_ui(&w, &s);
                     w.set_error_text(format!("{err}").into());
+                } else {
+                    w.set_error_text("".into());
+                    refresh(&w, &mut s);
                 }
             }
         });
     }
     {
         let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
+        let weak = win.as_weak();
+        win.on_organize_drag_move(move |from, to| {
+            let mut s = state.borrow_mut();
+            let res = s.organize_drag_move(from.max(0) as usize, to.max(0) as usize);
+            if let Some(w) = weak.upgrade() {
+                if let Err(err) = res {
+                    sync_organizer_ui(&w, &s);
+                    w.set_error_text(format!("{err}").into());
+                } else {
+                    w.set_error_text("".into());
+                    refresh(&w, &mut s);
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         win.on_organize_delete(move || {
             let mut s = state.borrow_mut();
             let res = s.organize_delete();
             if let Some(w) = weak.upgrade() {
-                sync_organizer_ui(&w, &s);
                 if let Err(err) = res {
+                    sync_organizer_ui(&w, &s);
                     w.set_error_text(format!("{err}").into());
                 } else {
                     w.set_error_text("".into());
+                    refresh(&w, &mut s);
                 }
             }
         });
     }
     {
         let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         win.on_organize_delete_page(move |idx| {
             let mut s = state.borrow_mut();
             let p = idx.max(0) as usize;
-            let res = s.edit.delete_pages(&[p]);
-            if res.is_ok() {
-                s.selected_pages.remove(&p);
-                let max = s.edit.page_count();
-                s.selected_pages.retain(|&i| i < max);
-            }
+            let res = s.organize_delete_single(p);
             if let Some(w) = weak.upgrade() {
-                sync_organizer_ui(&w, &s);
                 if let Err(err) = res {
+                    sync_organizer_ui(&w, &s);
                     w.set_error_text(format!("{err}").into());
                 } else {
                     w.set_error_text("".into());
+                    refresh(&w, &mut s);
                 }
             }
         });
     }
     {
         let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         win.on_organize_insert_blank(move || {
             let mut s = state.borrow_mut();
             let res = s.organize_insert_blank();
             if let Some(w) = weak.upgrade() {
-                sync_organizer_ui(&w, &s);
                 if let Err(err) = res {
+                    sync_organizer_ui(&w, &s);
                     w.set_error_text(format!("{err}").into());
+                } else {
+                    w.set_error_text("".into());
+                    refresh(&w, &mut s);
                 }
             }
         });
     }
     {
         let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
+        let weak = win.as_weak();
+        win.on_organize_crop_margins(move |margin_pt| {
+            let mut s = state.borrow_mut();
+            let res = s.organize_crop_margins(margin_pt);
+            if let Some(w) = weak.upgrade() {
+                if let Err(err) = res {
+                    sync_organizer_ui(&w, &s);
+                    w.set_error_text(format!("{err}").into());
+                } else {
+                    w.set_error_text("".into());
+                    refresh(&w, &mut s);
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
+        let weak = win.as_weak();
+        win.on_organize_set_labels(move |style_idx, prefix| {
+            let mut s = state.borrow_mut();
+            let res = s.organize_set_labels(style_idx, prefix.to_string());
+            if let Some(w) = weak.upgrade() {
+                if let Err(err) = res {
+                    sync_organizer_ui(&w, &s);
+                    w.set_error_text(format!("{err}").into());
+                } else {
+                    w.set_error_text("".into());
+                    refresh(&w, &mut s);
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         win.on_organize_undo(move || {
             let mut s = state.borrow_mut();
             if s.organize_undo() {
                 if let Some(w) = weak.upgrade() {
-                    sync_organizer_ui(&w, &s);
+                    refresh(&w, &mut s);
                 }
             }
         });
     }
     {
         let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         win.on_organize_redo(move || {
             let mut s = state.borrow_mut();
             if s.organize_redo() {
                 if let Some(w) = weak.upgrade() {
-                    sync_organizer_ui(&w, &s);
+                    refresh(&w, &mut s);
                 }
             }
         });
     }
     {
         let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         win.on_organize_apply_watermark(move |text, opacity, angle, behind, tile| {
             let mut s = state.borrow_mut();
             s.organize_apply_watermark(text.to_string(), opacity, angle, behind, tile);
             if let Some(w) = weak.upgrade() {
-                sync_organizer_ui(&w, &s);
+                refresh(&w, &mut s);
                 let rtl_now = w.get_rtl();
                 w.set_status(
                     if rtl_now {
@@ -2319,12 +2678,13 @@ fn bind_session_inner(
     }
     {
         let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         win.on_organize_apply_bates(move |prefix, start| {
             let mut s = state.borrow_mut();
             s.organize_apply_bates(prefix.to_string(), start.max(1) as u64);
             if let Some(w) = weak.upgrade() {
-                sync_organizer_ui(&w, &s);
+                refresh(&w, &mut s);
                 let rtl_now = w.get_rtl();
                 w.set_status(
                     if rtl_now {
@@ -2339,12 +2699,13 @@ fn bind_session_inner(
     }
     {
         let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         win.on_organize_strip_overlays(move || {
             let mut s = state.borrow_mut();
             s.organize_strip_overlays();
             if let Some(w) = weak.upgrade() {
-                sync_organizer_ui(&w, &s);
+                refresh(&w, &mut s);
                 let rtl_now = w.get_rtl();
                 w.set_status(
                     if rtl_now {
@@ -2371,6 +2732,8 @@ fn bind_session_inner(
                 match s.save_edited_bytes(mode) {
                     Ok(bytes) => match sink(bytes, compact) {
                         Ok(msg) => {
+                            // Clear dirty ONLY after durable persistence succeeds!
+                            s.mark_saved();
                             if let Some(w) = weak.upgrade() {
                                 sync_organizer_ui(&w, &s);
                                 w.set_error_text("".into());
@@ -2405,21 +2768,34 @@ fn bind_session_inner(
                 _ => ImageFormat::Png,
             };
             if let Some(sink) = &export_sink {
-                let s = state.borrow();
+                let mut s = state.borrow_mut();
                 match s.export_images(format, dpi.clamp(72, 600) as u16, transparent, grayscale) {
-                    Ok(imgs) => match sink(imgs) {
-                        Ok(msg) => {
-                            if let Some(w) = weak.upgrade() {
-                                w.set_error_text("".into());
-                                w.set_status(msg.into());
+                    Ok(imgs) => {
+                        let any_partial = imgs.iter().any(|i| i.partial);
+                        let any_clamped = imgs.iter().any(|i| i.resolution_clamped);
+                        match sink(imgs) {
+                            Ok(mut msg) => {
+                                if let Some(w) = weak.upgrade() {
+                                    if any_partial || any_clamped {
+                                        let rtl_now = w.get_rtl();
+                                        let note = if rtl_now {
+                                            " (تحذير: بعض الصفحات غير مكتملة أو مقيدة الدقة)"
+                                        } else {
+                                            " (warning: some pages were partial or resolution-clamped)"
+                                        };
+                                        msg.push_str(note);
+                                    }
+                                    w.set_error_text("".into());
+                                    w.set_status(msg.into());
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(w) = weak.upgrade() {
+                                    w.set_error_text(err.into());
+                                }
                             }
                         }
-                        Err(err) => {
-                            if let Some(w) = weak.upgrade() {
-                                w.set_error_text(err.into());
-                            }
-                        }
-                    },
+                    }
                     Err(err) => {
                         if let Some(w) = weak.upgrade() {
                             w.set_error_text(format!("{err}").into());

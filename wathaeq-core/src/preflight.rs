@@ -1877,7 +1877,7 @@ pub(crate) fn has_non_crypt_or_unresolved_filter(dict: &Dict<'_>) -> bool {
     has_unknown || filters.iter().any(|(f, _)| *f != Filter::Crypt)
 }
 
-fn decode_stream_bounded(
+pub(crate) fn decode_stream_bounded(
     stream: &Stream<'_>,
     limits: Limits,
     remaining_total: usize,

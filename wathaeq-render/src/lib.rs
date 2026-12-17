@@ -17,7 +17,7 @@ use hayro::{render_into, RenderSettings};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wathaeq_core::{
-    encode_jpeg, encode_webp_lossless, preflight_page, Document, Error, ImageFormat,
+    encode_jpeg, encode_png, encode_webp_lossless, preflight_page, Document, Error, ImageFormat,
     PreflightViolation, Result,
 };
 
@@ -91,29 +91,9 @@ pub struct Rendered {
 }
 
 impl Rendered {
-    /// Encode the rendered bitmap as a PNG byte buffer (for CLI `--render-png` and golden tests).
+    /// Encode the straight-RGBA8 rendered bitmap as a PNG byte buffer.
     pub fn to_png(&self) -> Result<Vec<u8>> {
-        let w = u16::try_from(self.width)
-            .map_err(|_| Error::BudgetExceeded("width exceeds u16".to_string()))?;
-        let h = u16::try_from(self.height)
-            .map_err(|_| Error::BudgetExceeded("height exceeds u16".to_string()))?;
-        let expected_len = (self.width as usize)
-            .checked_mul(self.height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| Error::BudgetExceeded("bitmap byte length overflow".to_string()))?;
-        if self.rgba.len() != expected_len {
-            return Err(Error::InvalidPdf(format!(
-                "RGBA buffer length mismatch: expected {expected_len}, got {}",
-                self.rgba.len()
-            )));
-        }
-        let mut pixmap = Pixmap::new(w, h);
-        pixmap
-            .data_as_u8_slice_mut()
-            .copy_from_slice(&self.rgba);
-        pixmap
-            .into_png()
-            .map_err(|e| Error::InvalidPdf(format!("PNG encode failed: {e}")))
+        encode_png(self.width, self.height, &self.rgba)
     }
 
     /// Encode the rendered bitmap as a Baseline JFIF JPEG (`quality` clamped to `1..=100`).
@@ -121,7 +101,7 @@ impl Rendered {
         encode_jpeg(self.width, self.height, &self.rgba, quality)
     }
 
-    /// Encode the rendered bitmap as a lossless WebP (`VP8L`) file.
+    /// Encode the straight-RGBA8 rendered bitmap as a lossless WebP (`VP8L`) file.
     pub fn to_webp(&self) -> Result<Vec<u8>> {
         encode_webp_lossless(self.width, self.height, &self.rgba)
     }
@@ -176,14 +156,32 @@ pub struct ExportedPageImage {
     pub resolution_clamped: bool,
 }
 
-/// Render and encode `pages` (or all pages if `None`) into PNG, JPEG, or WebP images at `72..=600` DPI.
-#[tracing::instrument(level = "info", skip(doc, pages, cancel), fields(format = ?opts.format, dpi = opts.dpi))]
-pub fn export_pages_to_images(
+/// Summary returned by streaming [`export_pages_to_images_with`] reporting any degraded or
+/// resolution-clamped pages so CLI/UI callers can warn the user explicitly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageExportSummary {
+    /// Total pages exported.
+    pub exported_pages: usize,
+    /// Zero-based indices of pages where content was partially omitted.
+    pub partial_pages: Vec<usize>,
+    /// Zero-based indices of pages whose DPI was clamped to `Limits::max_render_pixels`.
+    pub clamped_pages: Vec<usize>,
+}
+
+/// Stream-render and encode `pages` (or all pages if `None`) into PNG, JPEG, or WebP images at
+/// full `72..=600` DPI, delivering each page immediately to `on_page` so large documents never
+/// accumulate all encoded images in memory.
+#[tracing::instrument(level = "info", skip(doc, pages, cancel, on_page), fields(format = ?opts.format, dpi = opts.dpi))]
+pub fn export_pages_to_images_with<F>(
     doc: &Document,
     pages: Option<&[usize]>,
     opts: ImageExportOptions,
     cancel: &AtomicBool,
-) -> Result<Vec<ExportedPageImage>> {
+    mut on_page: F,
+) -> Result<ImageExportSummary>
+where
+    F: FnMut(ExportedPageImage) -> Result<()>,
+{
     if opts.format == ImageFormat::Tiff {
         return Err(Error::InvalidPdf(
             "image export supports PNG, JPEG, and WebP (TIFF is import-only)".to_string(),
@@ -203,6 +201,7 @@ pub fn export_pages_to_images(
     };
     let dpi = opts.dpi.clamp(72, 600);
     let scale = f32::from(dpi) / 72.0;
+    let max_export_scale = 600.0 / 72.0;
     let render_opts = RenderOptions {
         rotation: opts.rotation % 360,
         invert_paper: false,
@@ -211,19 +210,34 @@ pub fn export_pages_to_images(
     };
 
     let cache = RenderCache::new();
-    let mut out = Vec::with_capacity(indices.len());
+    let mut summary = ImageExportSummary::default();
     for p in indices {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
-        let rendered = render_checked_with_cache(doc, p, scale, render_opts, cancel, &cache)?;
+        let rendered = render_checked_with_cache_max_scale(
+            doc,
+            p,
+            scale,
+            max_export_scale,
+            render_opts,
+            cancel,
+            &cache,
+        )?;
         let bytes = match opts.format {
             ImageFormat::Png => rendered.to_png()?,
             ImageFormat::Jpeg => rendered.to_jpeg(opts.jpeg_quality)?,
             ImageFormat::WebP => rendered.to_webp()?,
             ImageFormat::Tiff => unreachable!(),
         };
-        out.push(ExportedPageImage {
+        if rendered.partial {
+            summary.partial_pages.push(p);
+        }
+        if rendered.resolution_clamped {
+            summary.clamped_pages.push(p);
+        }
+        summary.exported_pages += 1;
+        on_page(ExportedPageImage {
             page: p,
             width: rendered.width,
             height: rendered.height,
@@ -231,8 +245,24 @@ pub fn export_pages_to_images(
             bytes,
             partial: rendered.partial,
             resolution_clamped: rendered.resolution_clamped,
-        });
+        })?;
     }
+    Ok(summary)
+}
+
+/// Render and encode `pages` (or all pages if `None`) into PNG, JPEG, or WebP images at `72..=600` DPI.
+#[tracing::instrument(level = "info", skip(doc, pages, cancel), fields(format = ?opts.format, dpi = opts.dpi))]
+pub fn export_pages_to_images(
+    doc: &Document,
+    pages: Option<&[usize]>,
+    opts: ImageExportOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<ExportedPageImage>> {
+    let mut out = Vec::new();
+    export_pages_to_images_with(doc, pages, opts, cancel, |img| {
+        out.push(img);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -242,6 +272,7 @@ fn compute_bounded_dimensions(
     base_w: f64,
     base_h: f64,
     requested_scale: f64,
+    max_scale: f64,
     max_pixels: usize,
 ) -> Result<(u16, u16, f64, bool)> {
     if !base_w.is_finite() || !base_h.is_finite() || base_w <= 0.0 || base_h <= 0.0 {
@@ -256,8 +287,8 @@ fn compute_bounded_dimensions(
     }
 
     let max_px = (max_pixels.max(1) as u64).min((u16::MAX as u64) * (u16::MAX as u64));
-    let mut eff_scale = requested_scale.min(8.0);
-    let mut clamped = requested_scale > 8.0;
+    let mut eff_scale = requested_scale.min(max_scale);
+    let mut clamped = requested_scale > max_scale + 1e-6;
 
     let max_axis_scale = ((u16::MAX as f64) / base_w).min((u16::MAX as f64) / base_h);
     if eff_scale > max_axis_scale {
@@ -337,6 +368,18 @@ pub fn render_checked_with_cache<'a>(
     cancel: &AtomicBool,
     cache: &RenderCache<'a>,
 ) -> Result<Rendered> {
+    render_checked_with_cache_max_scale(doc, page, scale, 8.0, options, cancel, cache)
+}
+
+fn render_checked_with_cache_max_scale<'a>(
+    doc: &'a Document,
+    page: usize,
+    scale: f32,
+    max_scale: f64,
+    options: RenderOptions,
+    cancel: &AtomicBool,
+    cache: &RenderCache<'a>,
+) -> Result<Rendered> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
@@ -349,8 +392,13 @@ pub fn render_checked_with_cache<'a>(
     let base_w = if swap_axes { info.height } else { info.width } as f64;
     let base_h = if swap_axes { info.width } else { info.height } as f64;
 
-    let (width, height, eff_scale, resolution_clamped) =
-        compute_bounded_dimensions(base_w, base_h, scale as f64, doc.limits().max_render_pixels)?;
+    let (width, height, eff_scale, resolution_clamped) = compute_bounded_dimensions(
+        base_w,
+        base_h,
+        scale as f64,
+        max_scale,
+        doc.limits().max_render_pixels,
+    )?;
 
     let mut reasons = Vec::new();
     if resolution_clamped {
@@ -468,6 +516,11 @@ pub fn render_checked_with_cache<'a>(
     }
 
     let mut rgba = pixmap.data_as_u8_slice().to_vec();
+    if options.transparent_bg {
+        // `vello_cpu::Pixmap` stores premultiplied RGBA8; unpremultiply to straight RGBA8 so
+        // PNG/WebP/JPEG encoders and `Rendered::rgba` consumers never see darkened translucent edges.
+        unpremultiply_rgba(&mut rgba);
+    }
     if options.invert_paper && !options.transparent_bg {
         apply_smart_invert(&mut rgba);
     }
@@ -538,6 +591,23 @@ fn apply_smart_invert(rgba: &mut [u8]) {
     }
 }
 
+/// Convert premultiplied RGBA8 (from `vello_cpu::Pixmap`) into straight RGBA8.
+fn unpremultiply_rgba(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let a_u32 = u32::from(a);
+            px[0] = ((u32::from(px[0]) * 255 + a_u32 / 2) / a_u32).min(255) as u8;
+            px[1] = ((u32::from(px[1]) * 255 + a_u32 / 2) / a_u32).min(255) as u8;
+            px[2] = ((u32::from(px[2]) * 255 + a_u32 / 2) / a_u32).min(255) as u8;
+        }
+    }
+}
+
 /// Rec.709 luminance desaturation preserving alpha channel.
 fn apply_grayscale(rgba: &mut [u8]) {
     for px in rgba.as_chunks_mut::<4>().0 {
@@ -547,5 +617,98 @@ fn apply_grayscale(rgba: &mut [u8]) {
         px[0] = luma;
         px[1] = luma;
         px[2] = luma;
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use wathaeq_core::{decode_image, Limits, PdfBuilder, PdfVal};
+
+    fn make_translucent_red_pdf() -> Vec<u8> {
+        let mut b = PdfBuilder::new();
+        let cat = b.alloc_id();
+        let pages = b.alloc_id();
+        let page = b.alloc_id();
+        let gs = b.add_object(PdfVal::Dict(vec![
+            (b"Type".to_vec(), PdfVal::name(b"ExtGState")),
+            (b"ca".to_vec(), PdfVal::Real(0.5)),
+            (b"CA".to_vec(), PdfVal::Real(0.5)),
+        ]));
+        let content = b.add_object(PdfVal::Stream {
+            dict: Vec::new(),
+            data: b"q /GS0 gs 1 0 0 rg 0 0 72 72 re f Q".to_vec(),
+        });
+        b.set_object(
+            page,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 72.0, 72.0)),
+                (b"Contents".to_vec(), PdfVal::obj_ref(content)),
+                (
+                    b"Resources".to_vec(),
+                    PdfVal::Dict(vec![(
+                        b"ExtGState".to_vec(),
+                        PdfVal::Dict(vec![(b"GS0".to_vec(), PdfVal::obj_ref(gs))]),
+                    )]),
+                ),
+            ]),
+        );
+        b.set_object(
+            pages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(page)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        b.set_object(
+            cat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+            ]),
+        );
+        b.set_catalog_id(cat);
+        b.finish_compact(Limits::standalone()).unwrap()
+    }
+
+    #[test]
+    fn export_600_dpi_is_not_clamped_to_576_and_transparent_webp_is_unpremultiplied() {
+        let raw = make_translucent_red_pdf();
+        let doc = Document::open(raw, Limits::standalone()).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 72x72 pt page at 600 DPI must render at exact 600x600 px (not 576x576)!
+        let imgs = export_pages_to_images(
+            &doc,
+            None,
+            ImageExportOptions {
+                format: ImageFormat::WebP,
+                dpi: 600,
+                transparent_bg: true,
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!((imgs[0].width, imgs[0].height), (600, 600));
+        assert!(!imgs[0].resolution_clamped);
+
+        // Decoded transparent WebP center pixel must be straight red (~255, 0, 0) with alpha ~128,
+        // NOT darkened premultiplied red (~128, 0, 0)!
+        let dec = decode_image(&imgs[0].bytes, Limits::standalone()).unwrap();
+        let mid = (300 * 600 + 300) as usize;
+        assert!(
+            dec.pixels[mid * 3] >= 245,
+            "straight red channel must be ~255, got {}",
+            dec.pixels[mid * 3]
+        );
+        assert!(dec.pixels[mid * 3 + 1] <= 10);
+        assert!(dec.pixels[mid * 3 + 2] <= 10);
+        let a = dec.alpha.as_ref().unwrap()[mid];
+        assert!((120..=136).contains(&a), "expected ~128 alpha, got {a}");
     }
 }

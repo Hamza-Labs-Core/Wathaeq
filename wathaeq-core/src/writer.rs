@@ -15,7 +15,7 @@
 use crate::error::{Error, Result};
 use crate::image_io::{DecodedImage, ImageColor};
 use crate::limits::Limits;
-use crate::security::find_last_startxref_offset;
+use crate::security::{inspect_base_xref, BaseXrefInfo};
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Object as HObject, ObjectIdentifier,
     Stream as HStream,
@@ -32,12 +32,22 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SaveMode {
     /// Append modified/new objects + incremental xref/trailer, keeping original bytes verbatim.
-    /// Safe for signed PDFs (original byte prefix is untouched).
-    Incremental,
-    /// Full rewrite with reachability garbage-collection from `/Catalog`, renumbering `1..=N`
-    /// and dropping deleted unreachable objects.
+    /// Safe for signed PDFs (original byte prefix is untouched) and the default for edits.
     #[default]
+    Incremental,
+    /// Full rewrite with reachability garbage-collection from `/Catalog`, compressed `/ObjStm`
+    /// object streams, and a compressed `/Type /XRef` stream, dropping deleted unreachable objects.
     Compact,
+}
+
+/// Options controlling how an edited PDF is materialized to bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SaveOptions {
+    /// Incremental (default) or Compact/GC rewrite.
+    pub mode: SaveMode,
+    /// Explicitly allow writing unencrypted PDF output when any source document was encrypted.
+    /// Defaults to `false` so password-opened PDFs are never silently saved decrypted.
+    pub allow_decrypt: bool,
 }
 
 /// Owned PDF object representation used by the lossless writer.
@@ -221,7 +231,9 @@ impl PdfVal {
 /// In-memory PDF object builder supporting lossless imports, GC compaction, and incremental updates.
 pub struct PdfBuilder {
     objects: BTreeMap<u32, PdfVal>,
+    generations: HashMap<u32, u16>,
     next_id: u32,
+    exhausted: bool,
     catalog_id: u32,
     info_id: Option<u32>,
     version: (u8, u8),
@@ -234,23 +246,56 @@ impl Default for PdfBuilder {
 }
 
 impl PdfBuilder {
+    /// Highest object ID that can be allocated while leaving room for a trailing XRef stream
+    /// object and `/Size <= u32::MAX`.
+    const MAX_ALLOCATABLE_ID: u32 = u32::MAX - 2;
+
     /// Create a fresh builder starting at object ID 1.
     pub fn new() -> Self {
         Self {
             objects: BTreeMap::new(),
+            generations: HashMap::new(),
             next_id: 1,
+            exhausted: false,
             catalog_id: 0,
             info_id: None,
             version: (1, 7),
         }
     }
 
-    /// Create a builder whose newly allocated IDs start strictly above `min_next_id`
-    /// (used for incremental updates on top of an existing PDF).
+    /// Create a builder whose newly allocated IDs start strictly above `max_existing_id`
+    /// (used for incremental updates on top of an existing PDF), returning `Err(Error::BudgetExceeded)`
+    /// if the 32-bit PDF object identifier space is exhausted.
+    pub fn try_with_start_after(max_existing_id: u32) -> Result<Self> {
+        let next = max_existing_id
+            .checked_add(1)
+            .filter(|&n| n <= Self::MAX_ALLOCATABLE_ID)
+            .ok_or_else(|| {
+                Error::BudgetExceeded(
+                    "PDF object identifier space exhausted; cannot allocate incremental object IDs"
+                        .to_string(),
+                )
+            })?;
+        Ok(Self {
+            objects: BTreeMap::new(),
+            generations: HashMap::new(),
+            next_id: next.max(1),
+            exhausted: false,
+            catalog_id: 0,
+            info_id: None,
+            version: (1, 7),
+        })
+    }
+
+    /// Create a builder whose newly allocated IDs start at `min_next_id` (marking the allocator
+    /// exhausted if `min_next_id` exceeds the safe allocation ceiling).
     pub fn with_start_id(min_next_id: u32) -> Self {
+        let exhausted = min_next_id > Self::MAX_ALLOCATABLE_ID;
         Self {
             objects: BTreeMap::new(),
+            generations: HashMap::new(),
             next_id: min_next_id.max(1),
+            exhausted,
             catalog_id: 0,
             info_id: None,
             version: (1, 7),
@@ -262,11 +307,28 @@ impl PdfBuilder {
         self.version = (major, minor);
     }
 
-    /// Allocate a fresh indirect object ID.
-    pub fn alloc_id(&mut self) -> u32 {
+    /// Allocate a fresh indirect object ID, failing closed if the 32-bit object ID space is exhausted.
+    pub fn try_alloc_id(&mut self) -> Result<u32> {
+        if self.exhausted || self.next_id == 0 || self.next_id > Self::MAX_ALLOCATABLE_ID {
+            self.exhausted = true;
+            return Err(Error::BudgetExceeded(
+                "PDF object identifier space exhausted".to_string(),
+            ));
+        }
         let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
-        id
+        if id == Self::MAX_ALLOCATABLE_ID {
+            self.exhausted = true;
+            self.next_id = u32::MAX;
+        } else {
+            self.next_id = id + 1;
+        }
+        Ok(id)
+    }
+
+    /// Allocate a fresh indirect object ID (for infallible fresh builders with small object counts).
+    pub fn alloc_id(&mut self) -> u32 {
+        self.try_alloc_id()
+            .expect("PdfBuilder object identifier space exhausted")
     }
 
     /// Highest allocated object ID + 1.
@@ -274,12 +336,46 @@ impl PdfBuilder {
         self.next_id
     }
 
-    /// Insert or replace an indirect object at `id`.
+    /// Insert or replace an indirect object at `id` (generation 0 unless previously set).
     pub fn set_object(&mut self, id: u32, val: PdfVal) {
         if id >= self.next_id {
-            self.next_id = id.saturating_add(1);
+            match id.checked_add(1) {
+                Some(n) if n <= Self::MAX_ALLOCATABLE_ID => self.next_id = n,
+                _ => {
+                    self.next_id = u32::MAX;
+                    self.exhausted = true;
+                }
+            }
         }
         self.objects.insert(id, val);
+    }
+
+    /// Insert or replace an indirect object at `(id, gen)`, preserving nonzero generations for
+    /// incremental updates.
+    pub fn set_object_with_gen(&mut self, id: u32, gen: u16, val: PdfVal) {
+        if gen != 0 {
+            self.generations.insert(id, gen);
+        } else {
+            self.generations.remove(&id);
+        }
+        self.set_object(id, val);
+    }
+
+    /// Recorded generation number for `id` (defaults to `0`).
+    pub fn object_gen(&self, id: u32) -> u16 {
+        self.generations.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Map of all nonzero generation numbers recorded in this builder.
+    pub fn generations(&self) -> &HashMap<u32, u16> {
+        &self.generations
+    }
+
+    /// Allocate a new ID and store `val`, returning its ID or `Err(Error::BudgetExceeded)` on overflow.
+    pub fn try_add_object(&mut self, val: PdfVal) -> Result<u32> {
+        let id = self.try_alloc_id()?;
+        self.objects.insert(id, val);
+        Ok(id)
     }
 
     /// Allocate a new ID and store `val`, returning its ID.
@@ -326,7 +422,7 @@ impl PdfBuilder {
 
     /// Embed a `DecodedImage` as a PDF Image XObject (lossless `/DCTDecode` passthrough for JPEG,
     /// Flate-compressed pixels + optional `/SMask` for PNG/WebP/TIFF). Returns the Image XObject ID.
-    pub fn embed_image_xobject(&mut self, img: &DecodedImage) -> u32 {
+    pub fn try_embed_image_xobject(&mut self, img: &DecodedImage) -> Result<u32> {
         let cs = match img.color {
             ImageColor::Gray => b"DeviceGray".as_slice(),
             ImageColor::Rgb => b"DeviceRGB".as_slice(),
@@ -359,15 +455,15 @@ impl PdfBuilder {
                     ]),
                 ));
             }
-            return self.add_object(PdfVal::Stream {
+            return self.try_add_object(PdfVal::Stream {
                 dict,
                 data: jpeg.clone(),
             });
         }
 
-        let smask_id = img.alpha.as_ref().map(|alpha| {
+        let smask_id = if let Some(alpha) = &img.alpha {
             let compressed = miniz_oxide::deflate::compress_to_vec_zlib(alpha, 6);
-            self.add_object(PdfVal::Stream {
+            Some(self.try_add_object(PdfVal::Stream {
                 dict: vec![
                     (b"Type".to_vec(), PdfVal::name(b"XObject")),
                     (b"Subtype".to_vec(), PdfVal::name(b"Image")),
@@ -378,8 +474,10 @@ impl PdfBuilder {
                     (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
                 ],
                 data: compressed,
-            })
-        });
+            })?)
+        } else {
+            None
+        };
 
         let compressed_pixels = miniz_oxide::deflate::compress_to_vec_zlib(&img.pixels, 6);
         let mut dict = vec![
@@ -394,14 +492,21 @@ impl PdfBuilder {
         if let Some(smask) = smask_id {
             dict.push((b"SMask".to_vec(), PdfVal::obj_ref(smask)));
         }
-        self.add_object(PdfVal::Stream {
+        self.try_add_object(PdfVal::Stream {
             dict,
             data: compressed_pixels,
         })
     }
 
+    /// Embed a `DecodedImage` as a PDF Image XObject (convenience wrapper over `try_embed_image_xobject`).
+    pub fn embed_image_xobject(&mut self, img: &DecodedImage) -> u32 {
+        self.try_embed_image_xobject(img)
+            .expect("PdfBuilder object identifier space exhausted")
+    }
+
     /// Garbage-collect unreachable objects via BFS from `/Catalog` (and `/Info`), renumber
-    /// surviving objects `1..=N`, and serialize a clean, compact PDF 1.7 file.
+    /// surviving objects `1..=N`, pack non-stream objects into compressed PDF 1.5+ `/ObjStm`
+    /// streams, and serialize with a Flate-compressed `/Type /XRef` stream.
     #[tracing::instrument(level = "debug", skip(self), fields(objects = self.objects.len()))]
     pub fn finish_compact(&self, limits: Limits) -> Result<Vec<u8>> {
         let limits = limits.clamped();
@@ -452,38 +557,172 @@ impl PdfBuilder {
         let new_info = self.info_id.and_then(|i| remap.get(&i).copied());
 
         let mut out = Vec::with_capacity(8192);
-        let (maj, min) = self.version;
+        let (maj, min) = if self.version < (1, 5) {
+            (1, 5)
+        } else {
+            self.version
+        };
         // Write 4 high-bit binary comment bytes per PDF 1.7 §7.5.2.
         out.extend_from_slice(format!("%PDF-{maj}.{min}\n%").as_bytes());
         out.extend_from_slice(&[0xE2, 0xE3, 0xCF, 0xD3, b'\n']);
 
-        let mut offsets: Vec<usize> = Vec::with_capacity(reachable.len());
+        // XRef entry table indexed by object number: `(type, field2, field3)`.
+        // - type 0: free `(0, 0, 65535)`
+        // - type 1: uncompressed in-use `(1, byte_offset, 0)`
+        // - type 2: compressed in `/ObjStm` `(2, objstm_obj_num, index_in_objstm)`
+        let mut xref_entries: BTreeMap<u32, (u8, u32, u16)> = BTreeMap::new();
+        xref_entries.insert(0, (0, 0, 65535));
+
+        let mut next_extra_id = (reachable.len() as u32)
+            .checked_add(1)
+            .ok_or_else(|| Error::BudgetExceeded("PDF object ID space exhausted".to_string()))?;
+
+        // Pack non-stream objects into bounded `/ObjStm` batches (<= 100 objects and <= 256 KiB
+        // uncompressed each) while emitting `PdfVal::Stream` objects directly.
+        const MAX_OBJSTM_OBJECTS: usize = 100;
+        const MAX_OBJSTM_BYTES: usize = 256 * 1024;
+
+        let mut objstm_header = Vec::<u8>::new();
+        let mut objstm_body = Vec::<u8>::new();
+        let mut objstm_members = Vec::<u32>::new();
+
+        let flush_objstm = |out: &mut Vec<u8>,
+                            xref_entries: &mut BTreeMap<u32, (u8, u32, u16)>,
+                            next_extra_id: &mut u32,
+                            header: &mut Vec<u8>,
+                            body: &mut Vec<u8>,
+                            members: &mut Vec<u32>|
+         -> Result<()> {
+            if members.is_empty() {
+                return Ok(());
+            }
+            let objstm_id = *next_extra_id;
+            *next_extra_id = objstm_id
+                .checked_add(1)
+                .ok_or_else(|| Error::BudgetExceeded("PDF object ID space exhausted".to_string()))?;
+
+            let first = header.len();
+            let mut raw = Vec::with_capacity(first + body.len());
+            raw.extend_from_slice(header);
+            raw.extend_from_slice(body);
+            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+
+            let offset = u32::try_from(out.len()).map_err(|_| {
+                Error::BudgetExceeded("compact PDF output exceeds 4 GiB".to_string())
+            })?;
+            let objstm_val = PdfVal::Stream {
+                dict: vec![
+                    (b"Type".to_vec(), PdfVal::name(b"ObjStm")),
+                    (b"N".to_vec(), PdfVal::Int(members.len() as i64)),
+                    (b"First".to_vec(), PdfVal::Int(first as i64)),
+                    (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
+                ],
+                data: compressed,
+            };
+            write_indirect_object(out, objstm_id, 0, &objstm_val);
+            xref_entries.insert(objstm_id, (1, offset, 0));
+            for (idx, &member_id) in members.iter().enumerate() {
+                xref_entries.insert(member_id, (2, objstm_id, idx as u16));
+            }
+            header.clear();
+            body.clear();
+            members.clear();
+            Ok(())
+        };
+
+        let mut serialized_scratch = Vec::<u8>::new();
         for &old_id in &reachable {
             let new_id = remap[&old_id];
             let mut val = self.objects[&old_id].clone();
             val.remap_refs(&remap);
-            offsets.push(out.len());
-            write_indirect_object(&mut out, new_id, 0, &val);
-        }
 
+            if matches!(val, PdfVal::Stream { .. }) {
+                let offset = u32::try_from(out.len()).map_err(|_| {
+                    Error::BudgetExceeded("compact PDF output exceeds 4 GiB".to_string())
+                })?;
+                write_indirect_object(&mut out, new_id, 0, &val);
+                xref_entries.insert(new_id, (1, offset, 0));
+            } else {
+                serialized_scratch.clear();
+                write_val(&mut serialized_scratch, &val);
+                if serialized_scratch.len() > MAX_OBJSTM_BYTES {
+                    // Very large non-stream object: emit directly as a normal indirect object.
+                    let offset = u32::try_from(out.len()).map_err(|_| {
+                        Error::BudgetExceeded("compact PDF output exceeds 4 GiB".to_string())
+                    })?;
+                    write_indirect_object(&mut out, new_id, 0, &val);
+                    xref_entries.insert(new_id, (1, offset, 0));
+                    continue;
+                }
+                if !objstm_members.is_empty()
+                    && (objstm_members.len() >= MAX_OBJSTM_OBJECTS
+                        || objstm_header.len() + objstm_body.len() + serialized_scratch.len() + 32
+                            > MAX_OBJSTM_BYTES)
+                {
+                    flush_objstm(
+                        &mut out,
+                        &mut xref_entries,
+                        &mut next_extra_id,
+                        &mut objstm_header,
+                        &mut objstm_body,
+                        &mut objstm_members,
+                    )?;
+                }
+                let rel_offset = objstm_body.len();
+                objstm_header.extend_from_slice(format!("{new_id} {rel_offset} ").as_bytes());
+                objstm_body.extend_from_slice(&serialized_scratch);
+                objstm_body.push(b'\n');
+                objstm_members.push(new_id);
+            }
+        }
+        flush_objstm(
+            &mut out,
+            &mut xref_entries,
+            &mut next_extra_id,
+            &mut objstm_header,
+            &mut objstm_body,
+            &mut objstm_members,
+        )?;
+
+        let xref_stream_id = next_extra_id;
+        let size = xref_stream_id
+            .checked_add(1)
+            .ok_or_else(|| Error::BudgetExceeded("PDF object ID space exhausted".to_string()))?;
         let xref_offset = out.len();
-        let size = reachable.len() + 1;
-        out.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
-        out.extend_from_slice(b"0000000000 65535 f \n");
-        for off in &offsets {
-            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-        }
+        let xref_offset_u32 = u32::try_from(xref_offset).map_err(|_| {
+            Error::BudgetExceeded("compact PDF output exceeds 4 GiB".to_string())
+        })?;
+        xref_entries.insert(xref_stream_id, (1, xref_offset_u32, 0));
 
-        out.extend_from_slice(b"trailer\n");
-        let mut trailer = vec![
-            (b"Size".to_vec(), PdfVal::Int(size as i64)),
+        // Build contiguous `[1, 4, 2]` binary XRef stream covering `0..size`.
+        let mut xref_raw = Vec::with_capacity((size as usize) * 7);
+        for id in 0..size {
+            let (ty, f2, f3) = xref_entries.get(&id).copied().unwrap_or((0, 0, 65535));
+            xref_raw.push(ty);
+            xref_raw.extend_from_slice(&f2.to_be_bytes());
+            xref_raw.extend_from_slice(&f3.to_be_bytes());
+        }
+        let xref_compressed = miniz_oxide::deflate::compress_to_vec_zlib(&xref_raw, 6);
+
+        let mut xref_dict = vec![
+            (b"Type".to_vec(), PdfVal::name(b"XRef")),
+            (b"Size".to_vec(), PdfVal::Int(i64::from(size))),
             (b"Root".to_vec(), PdfVal::obj_ref(new_catalog)),
+            (
+                b"W".to_vec(),
+                PdfVal::Array(vec![PdfVal::Int(1), PdfVal::Int(4), PdfVal::Int(2)]),
+            ),
+            (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
         ];
         if let Some(info) = new_info {
-            trailer.push((b"Info".to_vec(), PdfVal::obj_ref(info)));
+            xref_dict.push((b"Info".to_vec(), PdfVal::obj_ref(info)));
         }
-        write_val(&mut out, &PdfVal::Dict(trailer));
-        out.extend_from_slice(format!("\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes());
+        let xref_obj = PdfVal::Stream {
+            dict: xref_dict,
+            data: xref_compressed,
+        };
+        write_indirect_object(&mut out, xref_stream_id, 0, &xref_obj);
+        out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
         Ok(out)
     }
 }
@@ -494,6 +733,7 @@ pub struct PdfCopier<'a> {
     pdf: &'a Pdf,
     limits: Limits,
     map: HashMap<ObjectIdentifier, u32>,
+    pruned: HashSet<ObjectIdentifier>,
     copied_count: usize,
 }
 
@@ -504,14 +744,57 @@ impl<'a> PdfCopier<'a> {
             pdf,
             limits: limits.clamped(),
             map: HashMap::new(),
+            pruned: HashSet::new(),
             copied_count: 0,
         }
     }
 
     /// Pre-seed an explicit mapping (e.g., mapping source page IDs to target page IDs so
-    /// `/Outlines` and `/Annots` destinations point directly to the newly written pages).
+    /// `/Outlines`, `/AcroForm`, and `/Annots` point directly to the newly written pages/widgets).
     pub fn seed_mapping(&mut self, src_id: ObjectIdentifier, dst_id: u32) {
+        self.pruned.remove(&src_id);
         self.map.insert(src_id, dst_id);
+    }
+
+    /// Mark a source indirect object as pruned (e.g., deleted pages, old `/Pages` tree nodes,
+    /// or annotations belonging solely to deleted pages) so references to it become `null` instead
+    /// of dragging deleted subgraphs back into a compacted PDF.
+    pub fn mark_pruned(&mut self, src_id: ObjectIdentifier) {
+        if !self.map.contains_key(&src_id) {
+            self.pruned.insert(src_id);
+        }
+    }
+
+    /// True if `src_id` was marked pruned.
+    pub fn is_pruned(&self, src_id: ObjectIdentifier) -> bool {
+        self.pruned.contains(&src_id)
+    }
+
+    /// Mark every `/Pages` tree node reachable from the source catalog or page `/Parent` chains
+    /// as pruned so importing catalog entries (`/AcroForm`, `/Dests`, `/Names`) or links can never
+    /// drag the original page tree back into the compacted graph.
+    pub fn mark_source_pages_tree_pruned(&mut self) {
+        let xref = self.pdf.xref();
+        if let Some(cat) = xref.get::<HDict<'_>>(xref.root_id()) {
+            if let Some(pages_ref) = cat.get_ref(b"Pages") {
+                self.mark_pruned(pages_ref.into());
+            }
+        }
+        for page in self.pdf.pages().iter() {
+            let mut visited = HashSet::new();
+            let mut cur = page.raw().get_ref(b"Parent");
+            for _ in 0..self.limits.max_depth {
+                let Some(parent_ref) = cur else {
+                    break;
+                };
+                let pid: ObjectIdentifier = parent_ref.into();
+                if !visited.insert(pid) {
+                    break;
+                }
+                self.mark_pruned(pid);
+                cur = xref.get::<HDict<'_>>(pid).and_then(|d| d.get_ref(b"Parent"));
+            }
+        }
     }
 
     /// Look up whether `src_id` has already been mapped.
@@ -544,7 +827,7 @@ impl<'a> PdfCopier<'a> {
         self.copied_count += 1;
 
         // Pre-allocate and record BEFORE recursing so reference cycles terminate cleanly.
-        let new_id = dst.alloc_id();
+        let new_id = dst.try_alloc_id()?;
         self.map.insert(src_id, new_id);
 
         let xref = self.pdf.xref();
@@ -566,6 +849,9 @@ impl<'a> PdfCopier<'a> {
         match item {
             MaybeRef::Ref(r) => {
                 let id: ObjectIdentifier = r.into();
+                if self.pruned.contains(&id) {
+                    return Ok(PdfVal::Null);
+                }
                 let mapped = self.copy_indirect(id, dst, depth + 1)?;
                 Ok(PdfVal::obj_ref(mapped))
             }
@@ -679,17 +965,38 @@ impl<'a> PdfCopier<'a> {
         new_parent_id: u32,
         dst: &mut PdfBuilder,
     ) -> Result<u32> {
+        let page_id = dst.try_alloc_id()?;
+        self.import_page_into(page_idx, page_id, new_parent_id, None, true, dst)
+    }
+
+    /// Losslessly import a single page `page_idx` into a caller-preallocated `page_id`, optionally
+    /// reusing pre-seeded annotation IDs from `preallocated_annots` (so `/AcroForm /Fields` and
+    /// internal links stay connected without duplicating widgets or dragging deleted pages).
+    pub fn import_page_into(
+        &mut self,
+        page_idx: usize,
+        page_id: u32,
+        new_parent_id: u32,
+        preallocated_annots: Option<&HashMap<ObjectIdentifier, u32>>,
+        copy_annots: bool,
+        dst: &mut PdfBuilder,
+    ) -> Result<u32> {
         let pages = self.pdf.pages();
         let page = pages.get(page_idx).ok_or(Error::PageOutOfBounds {
             page: page_idx,
             count: pages.len(),
         })?;
-        let page_id = dst.alloc_id();
         let raw_dict = page.raw();
+        if let Some(src_page_id) = raw_dict.obj_id() {
+            // First target copy owns the canonical mapping for links/AcroForm `/P`.
+            if !self.map.contains_key(&src_page_id) {
+                self.seed_mapping(src_page_id, page_id);
+            }
+        }
 
-        // Copy all page dictionary keys except `/Parent` and `/StructParents` (or keep clean).
-        // We handle `/Annots` separately so `/P` back-pointers on annotations point to `page_id`
-        // rather than dragging the old page dictionary into the graph.
+        // Copy all page dictionary keys except `/Parent` and `/Annots`.
+        // `/Annots` is handled explicitly so `/P` back-pointers point to `page_id` and
+        // preallocated widget IDs stay shared with `/AcroForm /Fields`.
         let mut page_val = self.convert_dict(raw_dict, dst, 0, &[b"Parent", b"Annots"])?;
         page_val.dict_set(b"Type", PdfVal::name(b"Page"));
         page_val.dict_set(b"Parent", PdfVal::obj_ref(new_parent_id));
@@ -702,14 +1009,21 @@ impl<'a> PdfCopier<'a> {
 
         // Materialize inherited `/CropBox` if explicitly different from MediaBox and absent on page dict.
         if page_val.dict_get(b"CropBox").is_none() {
-            let mb = page.media_box();
-            let cb = page.crop_box();
-            if (cb.x0 - mb.x0).abs() > 1e-3
-                || (cb.y0 - mb.y0).abs() > 1e-3
-                || (cb.x1 - mb.x1).abs() > 1e-3
-                || (cb.y1 - mb.y1).abs() > 1e-3
+            if let Some(inherited_cb) =
+                find_inherited_entry(self.pdf.xref(), raw_dict, b"CropBox", self.limits.max_depth)
             {
-                page_val.dict_set(b"CropBox", PdfVal::rect(cb.x0, cb.y0, cb.x1, cb.y1));
+                let cb_val = self.convert_maybe_ref(inherited_cb, dst, 1)?;
+                page_val.dict_set(b"CropBox", cb_val);
+            } else {
+                let mb = page.media_box();
+                let cb = page.crop_box();
+                if (cb.x0 - mb.x0).abs() > 1e-3
+                    || (cb.y0 - mb.y0).abs() > 1e-3
+                    || (cb.x1 - mb.x1).abs() > 1e-3
+                    || (cb.y1 - mb.y1).abs() > 1e-3
+                {
+                    page_val.dict_set(b"CropBox", PdfVal::rect(cb.x0, cb.y0, cb.x1, cb.y1));
+                }
             }
         }
 
@@ -728,7 +1042,9 @@ impl<'a> PdfCopier<'a> {
 
         // Materialize inherited `/Resources` by walking `/Parent` if not present directly on page dict.
         if page_val.dict_get(b"Resources").is_none() {
-            if let Some(inherited_res) = find_inherited_entry(self.pdf.xref(), raw_dict, b"Resources", self.limits.max_depth) {
+            if let Some(inherited_res) =
+                find_inherited_entry(self.pdf.xref(), raw_dict, b"Resources", self.limits.max_depth)
+            {
                 let res_val = self.convert_maybe_ref(inherited_res, dst, 1)?;
                 page_val.dict_set(b"Resources", res_val);
             } else {
@@ -736,24 +1052,48 @@ impl<'a> PdfCopier<'a> {
             }
         }
 
-        // Copy `/Annots`, rewriting `/P` to `page_id` so annotations stay attached to this page.
-        if let Some(annots_arr) = raw_dict.get::<HArray<'_>>(b"Annots") {
-            let mut new_annots = Vec::new();
-            for elem in annots_arr.raw_iter() {
-                let maybe_dict = match elem {
-                    MaybeRef::Ref(r) => self.pdf.xref().get::<HDict<'_>>(r.into()),
-                    MaybeRef::NotRef(HObject::Dict(d)) => Some(d),
-                    _ => None,
-                };
-                if let Some(annot_dict) = maybe_dict {
-                    let mut converted = self.convert_dict(&annot_dict, dst, 1, &[b"P"])?;
-                    converted.dict_set(b"P", PdfVal::obj_ref(page_id));
-                    let annot_id = dst.add_object(converted);
-                    new_annots.push(PdfVal::obj_ref(annot_id));
+        // Copy `/Annots`, rewriting `/P` to `page_id` and reusing preallocated widget IDs.
+        if copy_annots {
+            if let Some(annots_arr) = raw_dict.get::<HArray<'_>>(b"Annots") {
+                let mut new_annots = Vec::new();
+                for elem in annots_arr.raw_iter() {
+                    let (src_annot_id, maybe_dict) = match elem {
+                        MaybeRef::Ref(r) => {
+                            let id: ObjectIdentifier = r.into();
+                            (Some(id), self.pdf.xref().get::<HDict<'_>>(id))
+                        }
+                        MaybeRef::NotRef(HObject::Dict(d)) => (None, Some(d)),
+                        _ => (None, None),
+                    };
+                    if let Some(annot_dict) = maybe_dict {
+                        let annot_id = if let Some(sid) = src_annot_id {
+                            if let Some(&pre) = preallocated_annots.and_then(|m| m.get(&sid)) {
+                                self.seed_mapping(sid, pre);
+                                pre
+                            } else if let Some(mapped) = self.mapped_id(sid) {
+                                // Already mapped to another page (duplicated page): allocate fresh copy.
+                                if dst.get_object(mapped).is_some() {
+                                    dst.try_alloc_id()?
+                                } else {
+                                    mapped
+                                }
+                            } else {
+                                let fresh = dst.try_alloc_id()?;
+                                self.seed_mapping(sid, fresh);
+                                fresh
+                            }
+                        } else {
+                            dst.try_alloc_id()?
+                        };
+                        let mut converted = self.convert_dict(&annot_dict, dst, 1, &[b"P"])?;
+                        converted.dict_set(b"P", PdfVal::obj_ref(page_id));
+                        dst.set_object(annot_id, converted);
+                        new_annots.push(PdfVal::obj_ref(annot_id));
+                    }
                 }
-            }
-            if !new_annots.is_empty() {
-                page_val.dict_set(b"Annots", PdfVal::Array(new_annots));
+                if !new_annots.is_empty() {
+                    page_val.dict_set(b"Annots", PdfVal::Array(new_annots));
+                }
             }
         }
 
@@ -793,7 +1133,7 @@ fn convert_dict_preserving_refs_inner(
     Ok(PdfVal::Dict(entries))
 }
 
-fn convert_maybe_ref_preserving(
+pub(crate) fn convert_maybe_ref_preserving(
     item: MaybeRef<HObject<'_>>,
     depth: usize,
     max_depth: usize,
@@ -881,24 +1221,33 @@ pub(crate) fn find_inherited_entry<'a>(
 /// Write a PDF incremental update on top of `base_bytes`, preserving every byte of `base_bytes`
 /// verbatim and appending only the modified/new indirect objects in `updates` plus an incremental
 /// cross-reference section (classic `xref` table or `/Type /XRef` stream matching the base PDF).
-#[tracing::instrument(level = "debug", skip(base_bytes, updates), fields(base_bytes = base_bytes.len(), updated = updates.len()))]
+///
+/// Preserves exact nonzero generation numbers for every updated object, `/Root`, and `/Info`, and
+/// fails closed with `Error::BudgetExceeded` if object IDs would overflow 32-bit PDF limits.
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(level = "debug", skip(base_bytes, updates, obj_gens), fields(base_bytes = base_bytes.len(), updated = updates.len()))]
 pub fn write_incremental_update(
     base_bytes: &[u8],
     is_encrypted: bool,
     updates: &BTreeMap<u32, PdfVal>,
-    root_id: u32,
-    info_id: Option<u32>,
-    prev_size: u32,
+    obj_gens: &HashMap<u32, u16>,
+    root_ref: (u32, u16),
+    info_ref: Option<(u32, u16)>,
+    prev_max_id: u32,
+    prev_xref_offset: usize,
+    base_uses_xref_stream: bool,
 ) -> Result<Vec<u8>> {
     if is_encrypted {
         return Err(Error::EncryptionUnsupported(
-            "incremental save is not supported on encrypted PDFs; use compact save".to_string(),
+            "incremental save is not supported on encrypted PDFs; use compact save with allow_decrypt"
+                .to_string(),
         ));
     }
-    let prev_xref_offset = find_last_startxref_offset(base_bytes)
-        .ok_or_else(|| Error::InvalidPdf("base PDF missing startxref for incremental save".to_string()))?;
-
-    let base_uses_xref_stream = is_xref_stream_at(base_bytes, prev_xref_offset);
+    if prev_xref_offset >= base_bytes.len() {
+        return Err(Error::InvalidPdf(
+            "base PDF startxref offset is out of bounds for incremental save".to_string(),
+        ));
+    }
 
     let mut out = Vec::with_capacity(base_bytes.len() + updates.len() * 128 + 256);
     // Preserve original file bytes byte-for-byte!
@@ -907,42 +1256,50 @@ pub fn write_incremental_update(
         out.push(b'\n');
     }
 
-    let mut offsets: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut max_id = prev_size.saturating_sub(1);
+    let mut offsets: BTreeMap<u32, (usize, u16)> = BTreeMap::new();
+    let mut max_id = prev_max_id.max(root_ref.0);
+    if let Some((info_num, _)) = info_ref {
+        max_id = max_id.max(info_num);
+    }
     for (&id, val) in updates {
+        let gen = obj_gens.get(&id).copied().unwrap_or(0);
         max_id = max_id.max(id);
-        offsets.insert(id, out.len());
-        write_indirect_object(&mut out, id, 0, val);
+        offsets.insert(id, (out.len(), gen));
+        write_indirect_object(&mut out, id, gen, val);
     }
 
     if base_uses_xref_stream {
         // ISO 32000-1 §7.5.8.1: incremental update to an XRef-stream PDF must also use an XRef stream.
-        let xref_stream_id = max_id.saturating_add(1);
-        let new_size = xref_stream_id.saturating_add(1);
+        let xref_stream_id = max_id.checked_add(1).ok_or_else(|| {
+            Error::BudgetExceeded("PDF object identifier space exhausted for XRef stream".to_string())
+        })?;
+        let new_size = xref_stream_id.checked_add(1).ok_or_else(|| {
+            Error::BudgetExceeded("PDF /Size exceeds u32::MAX for incremental XRef stream".to_string())
+        })?;
         let xref_offset = out.len();
-        offsets.insert(xref_stream_id, xref_offset);
+        offsets.insert(xref_stream_id, (xref_offset, 0));
 
-        // Build contiguous subsections for `/Index` and binary `[1, 4, 2]` entries.
+        // Build contiguous subsections for `/Index` and binary `[1, 4, 2]` entries preserving generations.
         let subsections = build_xref_subsections(&offsets);
         let mut index_arr = Vec::with_capacity(subsections.len() * 2);
         let mut stream_data = Vec::with_capacity(offsets.len() * 7);
         for (start, entries) in &subsections {
             index_arr.push(PdfVal::Int(i64::from(*start)));
             index_arr.push(PdfVal::Int(entries.len() as i64));
-            for &off in entries {
+            for &(off, gen) in entries {
                 let off_u32 = u32::try_from(off).map_err(|_| {
                     Error::BudgetExceeded("incremental update offset exceeds 4 GiB".to_string())
                 })?;
                 stream_data.push(1u8); // type 1 = uncompressed in-use object
                 stream_data.extend_from_slice(&off_u32.to_be_bytes());
-                stream_data.extend_from_slice(&0u16.to_be_bytes()); // gen 0
+                stream_data.extend_from_slice(&gen.to_be_bytes());
             }
         }
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&stream_data, 6);
         let mut dict = vec![
             (b"Type".to_vec(), PdfVal::name(b"XRef")),
             (b"Size".to_vec(), PdfVal::Int(i64::from(new_size))),
-            (b"Root".to_vec(), PdfVal::obj_ref(root_id)),
+            (b"Root".to_vec(), PdfVal::Ref(root_ref.0, root_ref.1)),
             (b"Prev".to_vec(), PdfVal::Int(prev_xref_offset as i64)),
             (b"Index".to_vec(), PdfVal::Array(index_arr)),
             (
@@ -951,8 +1308,8 @@ pub fn write_incremental_update(
             ),
             (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
         ];
-        if let Some(info) = info_id {
-            dict.push((b"Info".to_vec(), PdfVal::obj_ref(info)));
+        if let Some((info_num, info_gen)) = info_ref {
+            dict.push((b"Info".to_vec(), PdfVal::Ref(info_num, info_gen)));
         }
         let xref_obj = PdfVal::Stream {
             dict,
@@ -961,24 +1318,26 @@ pub fn write_incremental_update(
         write_indirect_object(&mut out, xref_stream_id, 0, &xref_obj);
         out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
     } else {
-        let new_size = max_id.saturating_add(1);
+        let new_size = max_id.checked_add(1).ok_or_else(|| {
+            Error::BudgetExceeded("PDF /Size exceeds u32::MAX for incremental xref table".to_string())
+        })?;
         let xref_offset = out.len();
         out.extend_from_slice(b"xref\n");
         let subsections = build_xref_subsections(&offsets);
         for (start, entries) in &subsections {
             out.extend_from_slice(format!("{start} {}\n", entries.len()).as_bytes());
-            for &off in entries {
-                out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            for &(off, gen) in entries {
+                out.extend_from_slice(format!("{off:010} {gen:05} n \n").as_bytes());
             }
         }
         out.extend_from_slice(b"trailer\n");
         let mut trailer = vec![
             (b"Size".to_vec(), PdfVal::Int(i64::from(new_size))),
-            (b"Root".to_vec(), PdfVal::obj_ref(root_id)),
+            (b"Root".to_vec(), PdfVal::Ref(root_ref.0, root_ref.1)),
             (b"Prev".to_vec(), PdfVal::Int(prev_xref_offset as i64)),
         ];
-        if let Some(info) = info_id {
-            trailer.push((b"Info".to_vec(), PdfVal::obj_ref(info)));
+        if let Some((info_num, info_gen)) = info_ref {
+            trailer.push((b"Info".to_vec(), PdfVal::Ref(info_num, info_gen)));
         }
         write_val(&mut out, &PdfVal::Dict(trailer));
         out.extend_from_slice(format!("\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes());
@@ -987,116 +1346,43 @@ pub fn write_incremental_update(
     Ok(out)
 }
 
-fn is_xref_stream_at(bytes: &[u8], offset: usize) -> bool {
-    let Some(slice) = bytes.get(offset..) else {
-        return false;
-    };
-    let trimmed = slice
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        .map(|i| &slice[i..])
-        .unwrap_or(&[]);
-    !trimmed.starts_with(b"xref")
-}
-
-fn build_xref_subsections(offsets: &BTreeMap<u32, usize>) -> Vec<(u32, Vec<usize>)> {
-    let mut subsections: Vec<(u32, Vec<usize>)> = Vec::new();
-    for (&id, &off) in offsets {
+fn build_xref_subsections(offsets: &BTreeMap<u32, (usize, u16)>) -> Vec<(u32, Vec<(usize, u16)>)> {
+    let mut subsections: Vec<(u32, Vec<(usize, u16)>)> = Vec::new();
+    for (&id, &entry) in offsets {
         if let Some((start, entries)) = subsections.last_mut() {
             if *start + entries.len() as u32 == id {
-                entries.push(off);
+                entries.push(entry);
                 continue;
             }
         }
-        subsections.push((id, vec![off]));
+        subsections.push((id, vec![entry]));
     }
     subsections
 }
 
-/// Find the highest object number + 1 declared or present in `pdf` (for safe incremental allocation).
-pub fn estimate_prev_xref_size(pdf: &Pdf) -> u32 {
-    let mut max_id = pdf.xref().root_id().obj_number;
-    // Scan pages and objects count so newly allocated IDs never collide with existing objects.
+/// Structurally inspect `pdf`'s cross-reference & trailer chain (walking `/XRefStm` and `/Prev`)
+/// and reconcile with `pdf.xref().root_id()` and parsed page IDs for safe incremental saving.
+pub(crate) fn inspect_pdf_base_xref(pdf: &Pdf, limits: Limits) -> Result<BaseXrefInfo> {
+    let mut info = inspect_base_xref(pdf.data().as_ref(), limits)?;
+    let root = pdf.xref().root_id();
+    info.max_obj_id = info.max_obj_id.max(root.obj_number);
+    info.obj_gens
+        .entry(root.obj_number)
+        .or_insert(u16::try_from(root.gen_number).unwrap_or(0));
     for page in pdf.pages().iter() {
         if let Some(id) = page.raw().obj_id() {
-            max_id = max_id.max(id.obj_number);
+            info.max_obj_id = info.max_obj_id.max(id.obj_number);
+            info.obj_gens
+                .entry(id.obj_number)
+                .or_insert(u16::try_from(id.gen_number).unwrap_or(0));
         }
     }
-    // Also scan trailer `/Size` from the raw file if available, and fall back to `pdf.len()`.
-    let raw = pdf.data().as_ref();
-    if let Some(trailer_size) = find_trailer_size(raw) {
-        max_id = max_id.max(trailer_size.saturating_sub(1));
+    if let Ok(cnt) = u32::try_from(pdf.len()) {
+        if cnt > 0 {
+            info.max_obj_id = info.max_obj_id.max(cnt - 1);
+        }
     }
-    max_id = max_id.max(u32::try_from(pdf.len()).unwrap_or(u32::MAX - 1));
-    max_id.saturating_add(1)
-}
-
-/// Extract trailer `/Info` indirect reference object number from raw PDF bytes, if present.
-pub fn find_trailer_info_id(raw: &[u8]) -> Option<u32> {
-    let xref_off = find_last_startxref_offset(raw)?;
-    let tail = raw.get(xref_off..)?;
-    let needle = b"/Info";
-    let pos = tail.windows(needle.len()).rposition(|w| w == needle)?;
-    parse_obj_ref_after(&tail[pos + needle.len()..])
-}
-
-fn find_trailer_size(raw: &[u8]) -> Option<u32> {
-    let xref_off = find_last_startxref_offset(raw)?;
-    let tail = raw.get(xref_off..)?;
-    let needle = b"/Size";
-    let pos = tail.windows(needle.len()).rposition(|w| w == needle)?;
-    parse_u32_after(&tail[pos + needle.len()..])
-}
-
-fn parse_u32_after(slice: &[u8]) -> Option<u32> {
-    let start = slice
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))?;
-    let rest = &slice[start..];
-    let end = rest
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(rest.len());
-    if end == 0 {
-        return None;
-    }
-    std::str::from_utf8(&rest[..end]).ok()?.parse::<u32>().ok()
-}
-
-fn parse_obj_ref_after(slice: &[u8]) -> Option<u32> {
-    let start = slice
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))?;
-    let rest = &slice[start..];
-    let end = rest
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(rest.len());
-    if end == 0 {
-        return None;
-    }
-    let obj_num = std::str::from_utf8(&rest[..end]).ok()?.parse::<u32>().ok()?;
-    let after_num = &rest[end..];
-    let g_start = after_num
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))?;
-    let after_ws = &after_num[g_start..];
-    let g_end = after_ws
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .unwrap_or(after_ws.len());
-    if g_end == 0 {
-        return None;
-    }
-    let after_gen = &after_ws[g_end..];
-    let r_start = after_gen
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))?;
-    if after_gen.get(r_start) == Some(&b'R') {
-        Some(obj_num)
-    } else {
-        None
-    }
+    Ok(info)
 }
 
 // ============================================================================
@@ -1224,10 +1510,13 @@ fn write_val(out: &mut Vec<u8>, val: &PdfVal) {
 // Atomic Disk Save (temp sibling + sync_all + rename)
 // ============================================================================
 
-/// Write `bytes` safely via an exclusively created (`create_new(true)`) sibling temporary file,
-/// `sync_all()`, and atomic `rename()`. Never touches the target file until the full payload is
-/// flushed to disk, and cleans up the temporary file on any error.
-pub fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Atomically stream bytes to `out_path` via an exclusively created (`create_new(true)`) sibling
+/// temporary file + `sync_all()` + `rename()`, cleaning up the temporary file on any error.
+pub fn write_atomic_stream<T, E, F>(out_path: &Path, write_fn: F) -> std::result::Result<T, E>
+where
+    E: From<std::io::Error>,
+    F: FnOnce(&mut std::io::BufWriter<File>) -> std::result::Result<T, E>,
+{
     let parent = out_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1255,28 +1544,51 @@ pub fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
                 break;
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         }
     }
-    let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+    let (tmp_path, tmp_file) = created.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "could not allocate unique temporary file",
         )
     })?;
 
-    if let Err(err) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
-        drop(tmp_file);
+    let mut writer = std::io::BufWriter::new(tmp_file);
+    let res = match write_fn(&mut writer) {
+        Ok(val) => val,
+        Err(err) => {
+            drop(writer);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    let file = match writer.into_inner() {
+        Ok(f) => f,
+        Err(into_err) => {
+            let err = into_err.into_error();
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    };
+    if let Err(err) = file.sync_all() {
+        drop(file);
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
+        return Err(err.into());
     }
-    drop(tmp_file);
+    drop(file);
 
     if let Err(err) = std::fs::rename(&tmp_path, out_path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
+        return Err(err.into());
     }
-    Ok(())
+    Ok(res)
+}
+
+/// Atomically write `bytes` to `out_path` via a unique sibling temporary file + `sync_all()` +
+/// `rename()`, so an existing file is never truncated or half-written if a write fails.
+pub fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_stream(out_path, |w| w.write_all(bytes))
 }
 
 #[cfg(test)]
@@ -1432,10 +1744,20 @@ mod tests {
         p0_val.dict_set(b"Rotate", PdfVal::Int(90));
         updates.insert(p0_id, p0_val);
 
-        let prev_size = estimate_prev_xref_size(doc.raw_pdf());
-        let root_id = doc.raw_pdf().xref().root_id().obj_number;
-        let inc = write_incremental_update(&raw, false, &updates, root_id, None, prev_size)
-            .expect("incremental save");
+        let info = inspect_pdf_base_xref(doc.raw_pdf(), Limits::standalone()).unwrap();
+        let root_id = doc.raw_pdf().xref().root_id();
+        let inc = write_incremental_update(
+            &raw,
+            false,
+            &updates,
+            &info.obj_gens,
+            (root_id.obj_number, root_id.gen_number as u16),
+            None,
+            info.max_obj_id,
+            info.startxref_offset,
+            info.uses_xref_stream,
+        )
+        .expect("incremental save");
 
         assert!(
             inc.starts_with(&raw),
@@ -1469,12 +1791,172 @@ mod tests {
                 (b"Rotate".to_vec(), PdfVal::Int(180)),
             ]),
         );
-        let prev_size = estimate_prev_xref_size(doc.raw_pdf());
-        let inc = write_incremental_update(&raw, false, &updates, 1, None, prev_size)
-            .expect("incremental xref-stream save");
+        let info = inspect_pdf_base_xref(doc.raw_pdf(), Limits::standalone()).unwrap();
+        let inc = write_incremental_update(
+            &raw,
+            false,
+            &updates,
+            &info.obj_gens,
+            (1, 0),
+            None,
+            info.max_obj_id,
+            info.startxref_offset,
+            info.uses_xref_stream,
+        )
+        .expect("incremental xref-stream save");
 
         assert!(inc.starts_with(&raw));
         let reopened = Document::open(inc, Limits::standalone()).expect("reopen");
         assert_eq!(reopened.page_info(0).unwrap().rotation, 180);
+    }
+
+    #[test]
+    fn compact_save_emits_objstm_and_compressed_xref_stream_and_supports_followup_incremental() {
+        let raw = make_two_page_compressed_pdf();
+        let doc = Document::open(raw, Limits::standalone()).expect("open");
+        let mut builder = PdfBuilder::new();
+        let cat = builder.try_alloc_id().unwrap();
+        let pages = builder.try_alloc_id().unwrap();
+        let mut copier = PdfCopier::new(doc.raw_pdf(), Limits::standalone());
+        let p0 = copier.import_page(0, pages, &mut builder).unwrap();
+        builder.set_object(
+            pages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(p0)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        builder.set_object(
+            cat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+            ]),
+        );
+        builder.set_catalog_id(cat);
+
+        let compact = builder.finish_compact(Limits::standalone()).unwrap();
+        assert!(
+            compact.windows(b"/ObjStm".len()).any(|w| w == b"/ObjStm"),
+            "compact output must pack non-stream objects into /ObjStm"
+        );
+        assert!(
+            compact.windows(b"/XRef".len()).any(|w| w == b"/XRef"),
+            "compact output must emit compressed /Type /XRef stream"
+        );
+        let reopened = Document::open(compact.clone(), Limits::standalone()).unwrap();
+        assert_eq!(reopened.page_count(), 1);
+        assert!(reopened.page_text(0).unwrap().text.contains("Page One Hello"));
+
+        // Follow-up incremental save on top of the compacted XRef-stream PDF must preserve prefix!
+        let info = inspect_pdf_base_xref(reopened.raw_pdf(), Limits::standalone()).unwrap();
+        assert!(info.uses_xref_stream);
+        let p0_id = reopened.raw_pdf().pages()[0].raw().obj_id().unwrap();
+        let mut p0_dict = convert_dict_preserving_refs(
+            reopened.raw_pdf().pages()[0].raw(),
+            Limits::standalone().max_depth,
+            &[],
+        )
+        .unwrap();
+        p0_dict.dict_set(b"Rotate", PdfVal::Int(270));
+        let mut updates = BTreeMap::new();
+        updates.insert(p0_id.obj_number, p0_dict);
+        let root_id = reopened.raw_pdf().xref().root_id();
+        let inc = write_incremental_update(
+            &compact,
+            false,
+            &updates,
+            &info.obj_gens,
+            (root_id.obj_number, root_id.gen_number as u16),
+            info.info_ref.map(|r| (r.obj_number, r.gen_number as u16)),
+            info.max_obj_id,
+            info.startxref_offset,
+            info.uses_xref_stream,
+        )
+        .unwrap();
+        assert!(inc.starts_with(&compact));
+        let reopened2 = Document::open(inc, Limits::standalone()).unwrap();
+        assert_eq!(reopened2.page_info(0).unwrap().rotation, 270);
+        assert!(reopened2.page_text(0).unwrap().text.contains("Page One Hello"));
+    }
+
+    #[test]
+    fn incremental_save_preserves_nonzero_generations_and_rejects_id_exhaustion() {
+        // Construct a minimal valid PDF where Catalog is 1 2 obj, Pages is 2 1 obj, Page is 3 3 obj,
+        // and Info is 4 5 obj, plus a decoy literal containing `/Size 999 /Info 99 0 R`.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 2 obj\n<< /Type /Catalog /Pages 2 1 R >>\nendobj\n");
+        let off2 = raw.len();
+        raw.extend_from_slice(b"2 1 obj\n<< /Type /Pages /Kids [3 3 R] /Count 1 >>\nendobj\n");
+        let off3 = raw.len();
+        raw.extend_from_slice(
+            b"3 3 obj\n<< /Type /Page /Parent 2 1 R /MediaBox [0 0 612 792] /Resources << >> >>\nendobj\n",
+        );
+        let off4 = raw.len();
+        raw.extend_from_slice(b"4 5 obj\n<< /Title (Decoy /Size 999 /Info 99 0 R) >>\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(b"xref\n0 5\n");
+        raw.extend_from_slice(b"0000000000 65535 f \n");
+        raw.extend_from_slice(format!("{off1:010} 00002 n \n").as_bytes());
+        raw.extend_from_slice(format!("{off2:010} 00001 n \n").as_bytes());
+        raw.extend_from_slice(format!("{off3:010} 00003 n \n").as_bytes());
+        raw.extend_from_slice(format!("{off4:010} 00005 n \n").as_bytes());
+        raw.extend_from_slice(b"trailer\n<< /Size 5 /Root 1 2 R /Info 4 5 R >>\n");
+        raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        let doc = Document::open(raw.clone(), Limits::standalone()).expect("open nonzero-gen PDF");
+        let info = inspect_pdf_base_xref(doc.raw_pdf(), Limits::standalone()).expect("inspect");
+        assert_eq!(info.max_obj_id, 4, "must ignore decoy /Size 999 in stream/string");
+        assert_eq!(info.info_ref, Some(ObjectIdentifier::new(4, 5)));
+        assert_eq!(info.obj_gens.get(&3), Some(&3));
+
+        let mut p_dict = convert_dict_preserving_refs(
+            doc.raw_pdf().pages()[0].raw(),
+            Limits::standalone().max_depth,
+            &[],
+        )
+        .unwrap();
+        p_dict.dict_set(b"Rotate", PdfVal::Int(90));
+        let mut updates = BTreeMap::new();
+        updates.insert(3, p_dict);
+        let inc = write_incremental_update(
+            &raw,
+            false,
+            &updates,
+            &info.obj_gens,
+            (1, 2),
+            Some((4, 5)),
+            info.max_obj_id,
+            info.startxref_offset,
+            info.uses_xref_stream,
+        )
+        .expect("incremental update with nonzero gens");
+
+        assert!(inc.starts_with(&raw));
+        let tail = std::str::from_utf8(&inc[raw.len()..]).unwrap();
+        assert!(tail.contains("3 3 obj"), "updated object must keep gen 3");
+        assert!(tail.contains("00003 n "), "xref entry must keep gen 3");
+        assert!(tail.contains("/Root 1 2 R"), "trailer must keep Root gen 2");
+        assert!(tail.contains("/Info 4 5 R"), "trailer must keep Info gen 5");
+
+        let reopened = Document::open(inc, Limits::standalone()).expect("reopen nonzero-gen inc");
+        assert_eq!(reopened.page_info(0).unwrap().rotation, 90);
+        assert_eq!(
+            reopened.metadata().title.as_deref(),
+            Some("Decoy /Size 999 /Info 99 0 R")
+        );
+
+        // Exhausted object ID space must return Err(BudgetExceeded), never silently reuse IDs.
+        let mut near_max = PdfBuilder::try_with_start_after(u32::MAX - 4).unwrap();
+        assert!(near_max.try_alloc_id().is_ok());
+        assert!(near_max.try_alloc_id().is_ok());
+        assert!(matches!(near_max.try_alloc_id(), Err(Error::BudgetExceeded(_))));
+        assert!(matches!(
+            PdfBuilder::try_with_start_after(u32::MAX),
+            Err(Error::BudgetExceeded(_))
+        ));
     }
 }

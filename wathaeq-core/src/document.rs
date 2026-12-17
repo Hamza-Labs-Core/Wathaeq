@@ -310,6 +310,11 @@ impl Document {
         self.total_pages
     }
 
+    /// True if `Limits::max_pages` truncated this document so not all pages are exposed.
+    pub fn has_unexposed_pages(&self) -> bool {
+        self.total_pages != self.pages.len()
+    }
+
     /// Metadata extracted from the document info dictionary and version header.
     pub fn metadata(&self) -> &Metadata {
         &self.metadata

@@ -340,20 +340,86 @@ fn session_phase2_organizer_selection_rotate_insert_delete_overlays_undo_and_sav
     session.organize_apply_watermark("CONFIDENTIAL".to_string(), 0.25, 45, false, false);
     session.organize_apply_bates("WTH-".to_string(), 1);
 
-    // Compact save produces a 4-page PDF with rotated pages & overlays
+    // Compact save produces a 4-page PDF with rotated pages & overlays,
+    // and keeps `is_dirty() == true` until durable persistence calls `mark_saved()`.
     let saved = session.save_edited_bytes(SaveMode::Compact).unwrap();
+    assert!(
+        session.edit_session().is_dirty(),
+        "save_edited_bytes must not clear dirty before host persistence confirms"
+    );
+    session.mark_saved();
     assert!(!session.edit_session().is_dirty());
     let reopened = Document::open(saved, Limits::standalone()).unwrap();
     assert_eq!(reopened.page_count(), 4);
     assert_eq!(reopened.page_info(0).unwrap().rotation, 90);
     assert!(reopened.page_text(0).unwrap().text.contains("WTH-000001"));
 
-    // Export images from Session works for PNG
+    // Export images from Session synchronizes live edits before exporting!
     let exported = session.export_images(ImageFormat::Png, 72, false, false).unwrap();
     assert!(!exported.is_empty());
     assert!(exported[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(session.document().page_count(), 4, "live document synced to 4 pages");
+    assert_eq!(session.document().page_info(0).unwrap().rotation, 90);
+    assert!(session.document().page_text(0).unwrap().text.contains("WTH-000001"));
 
-    // Undo restores clean prior states
+    // Undo + sync_live_document restores previous live snapshot cleanly
     assert!(session.organize_undo());
+    assert!(session.sync_live_document().unwrap());
+    assert!(!session.document().page_text(0).unwrap().text.contains("WTH-000001"));
     assert!(session.organize_redo());
+    assert!(session.sync_live_document().unwrap());
+    assert!(session.document().page_text(0).unwrap().text.contains("WTH-000001"));
+}
+
+#[test]
+fn session_organizer_shift_range_single_delete_index_shift_drag_crop_and_labels() {
+    let mut pdf = Pdf::new();
+    pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+    pdf.pages(Ref::new(2))
+        .kids([Ref::new(3), Ref::new(4), Ref::new(5), Ref::new(6)])
+        .count(4);
+    for (p_ref, w) in [
+        (Ref::new(3), 200.0),
+        (Ref::new(4), 300.0),
+        (Ref::new(5), 400.0),
+        (Ref::new(6), 500.0),
+    ] {
+        let mut p = pdf.page(p_ref);
+        p.media_box(WriterRect::new(0.0, 0.0, w, 400.0));
+        p.parent(Ref::new(2));
+    }
+
+    let mut session =
+        Session::open_with_limits(pdf.finish(), Limits::standalone(), "grid.pdf".to_string())
+            .expect("open 4-page pdf");
+
+    // Shift-click range selection: click page 0, Shift-click page 2 -> {0, 1, 2}
+    session.toggle_organizer_page(0, false, false);
+    session.toggle_organizer_page(2, false, true);
+    assert_eq!(session.selected_organizer_pages(), vec![0, 1, 2]);
+
+    // Ctrl-toggle off page 1 -> {0, 2}; then delete single page 0 -> remaining selected page 2 shifts to 1!
+    session.toggle_organizer_page(1, true, false);
+    assert_eq!(session.selected_organizer_pages(), vec![0, 2]);
+    session.organize_delete_single(0).unwrap();
+    assert_eq!(session.edit_session().page_count(), 3);
+    assert_eq!(
+        session.selected_organizer_pages(),
+        vec![1],
+        "deleting page 0 must shift selected page 2 down to index 1"
+    );
+
+    // Drag-reorder page 2 (width 500) to index 0
+    session.organize_drag_move(2, 0).unwrap();
+    assert!(session.sync_live_document().unwrap());
+    assert_eq!(session.document().page_count(), 3);
+    assert!((session.document().page_info(0).unwrap().width - 500.0).abs() < 1.0);
+
+    // Crop margins & set page labels directly from Session
+    session.toggle_organizer_page(0, false, false);
+    session.organize_crop_margins(20.0).unwrap();
+    session.organize_set_labels(1, "pre-".to_string()).unwrap(); // LowerRoman
+    assert!(session.sync_live_document().unwrap());
+    assert!((session.document().page_info(0).unwrap().width - 460.0).abs() < 1.0);
+    assert_eq!(session.organizer_cards()[0].label.as_str(), "pre-i");
 }

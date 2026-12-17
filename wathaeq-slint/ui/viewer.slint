@@ -135,6 +135,9 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <int> export-dpi: 150;
     in-out property <bool> export-transparent: false;
     in-out property <bool> export-grayscale: false;
+    in-out property <float> crop-margin-pt: 36.0;
+    in-out property <int> label-style: 0; // 0=Decimal, 1=LowerRoman, 2=ArabicIndic, 3=Clear
+    in-out property <string> label-prefix: "";
 
     // Interactive view state
     in-out property <bool> dark: false;
@@ -197,14 +200,17 @@ export component WathaeqViewer inherits Rectangle {
     callback about();
 
     // Phase 2 Organizer, Overlays, Save & Export callbacks
-    callback toggle-page-select(int, bool);
+    callback toggle-page-select(int, bool, bool);
     callback select-range(string);
     callback organize-rotate(int);
     callback organize-rotate-page(int, int);
     callback organize-move(int);
+    callback organize-drag-move(int, int);
     callback organize-delete();
     callback organize-delete-page(int);
     callback organize-insert-blank();
+    callback organize-crop-margins(float);
+    callback organize-set-labels(int, string);
     callback organize-undo();
     callback organize-redo();
     callback organize-apply-watermark(string, float, int, bool, bool);
@@ -243,6 +249,8 @@ export component WathaeqViewer inherits Rectangle {
     private property <length> card-w: 176px;
     private property <length> card-h: 248px;
     private property <float> dpr: 1px / 1phx;
+    private property <bool> shift-held: false;
+    private property <bool> ctrl-held: false;
 
     pure function page-width(i: int) -> float {
         return max(1, i < sizes.length ? sizes[i].w : paper-width);
@@ -323,7 +331,14 @@ export component WathaeqViewer inherits Rectangle {
     keys := FocusScope {
         width: 100%;
         height: 100%;
+        key-released(e) => {
+            root.shift-held = e.modifiers.shift;
+            root.ctrl-held = e.modifiers.control || e.modifiers.meta;
+            return reject;
+        }
         key-pressed(e) => {
+            root.shift-held = e.modifiers.shift;
+            root.ctrl-held = e.modifiers.control || e.modifiers.meta;
             if e.modifiers.control && (e.text == "f" || e.text == "F" || e.text == "ب") {
                 query.focus();
                 return accept;
@@ -333,7 +348,11 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.modifiers.control && (e.text == "a" || e.text == "A" || e.text == "ش") {
-                root.select-all(max(0, root.current-page - 1));
+                if root.organize-mode {
+                    root.select-range("all");
+                } else {
+                    root.select-all(max(0, root.current-page - 1));
+                }
                 return accept;
             }
             if e.modifiers.control && (e.text == "r" || e.text == "R" || e.text == "ق") {
@@ -1401,33 +1420,49 @@ export component WathaeqViewer inherits Rectangle {
                         drop-shadow-color: root.dark ? #00000055 : #00000014;
                         clip: true;
 
-                        if card.base-page >= 0: Image {
+                        Image {
                             width: parent.width;
                             height: parent.height;
                             source: root.raster(
-                                card.base-page,
+                                card.page-index,
                                 0.30 * root.dpr,
                                 true,
-                                2 * card.base-page + 1 < root.versions.length ? root.versions[2 * card.base-page + 1] : 0
+                                2 * card.page-index + 1 < root.versions.length ? root.versions[2 * card.page-index + 1] : 0
                             );
                             image-fit: contain;
                         }
 
-                        if card.base-page < 0: Text {
-                            text: root.rtl ? "صفحة جديدة" : "New Page";
-                            font-size: 11px;
-                            color: root.ink-muted;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                        // Card click (Shift-range / Ctrl-toggle / single) & drag-to-reorder
+                        card-touch := TouchArea {
+                            property <bool> dragging: false;
+                            mouse-cursor: self.dragging ? grabbing : pointer;
+                            moved => {
+                                if self.pressed && (abs(self.mouse-x - self.pressed-x) > 18px || abs(self.mouse-y - self.pressed-y) > 18px) {
+                                    self.dragging = true;
+                                }
+                            }
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.down {
+                                    self.dragging = false;
+                                } else if e.kind == PointerEventKind.up {
+                                    if self.dragging {
+                                        self.dragging = false;
+                                        let step-x = root.card-w + 20px;
+                                        let step-y = root.card-h + 24px;
+                                        let dcol = round((self.mouse-x - self.pressed-x) / step-x) * (root.rtl ? -1 : 1);
+                                        let drow = round((self.mouse-y - self.pressed-y) / step-y);
+                                        let target = max(0, min(root.organizer-cards.length - 1, card.page-index + drow * root.grid-cols + dcol));
+                                        if target != card.page-index {
+                                            root.organize-drag-move(card.page-index, target);
+                                        }
+                                    } else {
+                                        root.toggle-page-select(card.page-index, root.ctrl-held, root.shift-held);
+                                    }
+                                }
+                            }
                         }
 
-                        // Card click toggles selection
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.toggle-page-select(card.page-index, true); }
-                        }
-
-                        // Top-start checkbox badge
+                        // Top-start checkbox badge (always additive toggle)
                         Rectangle {
                             x: root.rtl ? parent.width - 28px : 8px;
                             y: 8px;
@@ -1447,7 +1482,7 @@ export component WathaeqViewer inherits Rectangle {
                             }
                             TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.toggle-page-select(card.page-index, true); }
+                                clicked => { root.toggle-page-select(card.page-index, true, false); }
                             }
                         }
 
@@ -1536,7 +1571,7 @@ export component WathaeqViewer inherits Rectangle {
                     width: parent.width;
                     height: parent.height;
                     content-width: parent.width;
-                    content-height: 620px;
+                    content-height: 860px;
 
                     VerticalLayout {
                         padding: 14px;
@@ -1655,6 +1690,87 @@ export component WathaeqViewer inherits Rectangle {
                             dark: root.dark;
                             active: true;
                             clicked => { root.organize-apply-bates(root.bates-prefix, root.bates-start); }
+                        }
+
+                        Rectangle { height: 1px; background: root.border-hairline; }
+
+                        // Interactive Crop Margins section
+                        Text {
+                            text: root.rtl ? "قص الهوامش (نقطة)" : "Crop Margins (pt)";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: root.ink-secondary;
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: root.rtl ? "الهامش" : "Inset";
+                                font-size: 11px;
+                                color: root.ink-secondary;
+                            }
+                            Text {
+                                text: Math.round(root.crop-margin-pt) + " pt";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: root.ink-primary;
+                            }
+                        }
+                        Slider {
+                            minimum: 0.0;
+                            maximum: 144.0;
+                            value <=> root.crop-margin-pt;
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "قص الصفحات المحددة" : "Apply Crop";
+                            dark: root.dark;
+                            clicked => { root.organize-crop-margins(root.crop-margin-pt); }
+                        }
+
+                        Rectangle { height: 1px; background: root.border-hairline; }
+
+                        // Interactive Page Labels section
+                        Text {
+                            text: root.rtl ? "تسميات الصفحات" : "Page Labels";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: root.ink-secondary;
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            ToolBtn {
+                                label: "1,2";
+                                dark: root.dark;
+                                active: root.label-style == 0;
+                                clicked => { root.label-style = 0; }
+                            }
+                            ToolBtn {
+                                label: "i,ii";
+                                dark: root.dark;
+                                active: root.label-style == 1;
+                                clicked => { root.label-style = 1; }
+                            }
+                            ToolBtn {
+                                label: "١،٢";
+                                dark: root.dark;
+                                active: root.label-style == 2;
+                                clicked => { root.label-style = 2; }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "مسح" : "Clear";
+                                dark: root.dark;
+                                active: root.label-style == 3;
+                                clicked => { root.label-style = 3; }
+                            }
+                        }
+                        LineEdit {
+                            height: 30px;
+                            text <=> root.label-prefix;
+                            placeholder-text: root.rtl ? "بادئة اختيارية (مثال: ص-)" : "Optional prefix (e.g. A-)";
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "تطبيق التسميات" : "Apply Page Labels";
+                            dark: root.dark;
+                            clicked => { root.organize-set-labels(root.label-style, root.label-prefix); }
                         }
 
                         Rectangle { height: 1px; background: root.border-hairline; }

@@ -29,8 +29,8 @@ pub mod writer;
 pub use document::{Document, Metadata, PageInfo, PageLink, Rect};
 pub use error::{Error, Result};
 pub use export::{
-    compute_booklet_spreads, export_text, extract_embedded_images, impose_for_print,
-    ExtractedImage, NUpLayout, PrintOptions, PrintScale, TextExportFormat,
+    compute_booklet_spreads, export_text, export_text_to_writer, extract_embedded_images,
+    impose_for_print, ExtractedImage, NUpLayout, PrintOptions, PrintScale, TextExportFormat,
 };
 pub use image_io::{
     decode_image, encode_jpeg, encode_png, encode_webp_lossless, DecodedImage, ImageColor,
@@ -57,4 +57,6 @@ pub use security::{
     BlockedActionKind, EncryptionInfo, LinkClass, LinkTarget, SecurityReport, SignatureSummary,
 };
 pub use text::{Caret, GlyphBox, PageText};
-pub use writer::{write_atomic, PdfBuilder, PdfCopier, PdfVal, SaveMode};
+pub use writer::{
+    write_atomic, write_atomic_stream, PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions,
+};

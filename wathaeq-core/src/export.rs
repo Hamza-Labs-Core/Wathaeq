@@ -1,29 +1,32 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Text export (UTF-8 logical BiDi, Markdown, HTML), lossless embedded-image extraction,
-//! and vector-preserving Print / N-up / Saddle-Stitch Booklet imposition for Wathaeq Phase 2.
+//! Text export (streaming UTF-8 logical BiDi, Markdown, HTML), bounded embedded-image extraction
+//! (lossless JPEG passthrough + 1/2/4/8/16-bit/Indexed/Decode/SMask PNG decoding), and
+//! vector-preserving Print / N-up / Saddle-Stitch Booklet imposition for Wathaeq Phase 2.
 
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::image_io::{encode_png, ImageFormat};
 use crate::limits::Limits;
 use crate::pages::PageSize;
-use crate::preflight::preflight_page;
+use crate::preflight::{decode_stream_bounded, preflight_page, StreamDecodeErr};
 use crate::writer::{find_inherited_entry, PdfBuilder, PdfCopier, PdfVal};
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
-    Stream as HStream,
+    Rect as HRect, Stream as HStream,
 };
+use hayro_syntax::page::Rotation;
 use std::collections::HashSet;
+use std::io::Write;
 use unicode_bidi::{bidi_class, BidiClass};
 
 // ============================================================================
-// Text Export (UTF-8 PlainText, Markdown, HTML with BiDi/RTL awareness)
+// Text Export (Streaming UTF-8 PlainText, Markdown, HTML with BiDi/RTL)
 // ============================================================================
 
-/// Output format for [`export_text`].
+/// Output format for [`export_text`] and [`export_text_to_writer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextExportFormat {
-    /// Logical UTF-8 plain text (one form-feed/blank separator between pages).
+    /// Logical UTF-8 plain text (blank separator between pages).
     #[default]
     PlainText,
     /// Structured Markdown with per-page headings and clean paragraph breaks.
@@ -32,13 +35,15 @@ pub enum TextExportFormat {
     Html,
 }
 
-/// Export logical UTF-8 text (respecting BiDi reconstruction) from `pages` (or all pages if `None`).
-#[tracing::instrument(level = "debug", skip(doc, pages), fields(format = ?format))]
-pub fn export_text(
+/// Stream logical UTF-8 text (respecting BiDi reconstruction) from `pages` (or all pages if `None`)
+/// directly into `writer` one page at a time so large documents never accumulate in RAM.
+#[tracing::instrument(level = "debug", skip(doc, pages, writer), fields(format = ?format))]
+pub fn export_text_to_writer<W: Write>(
     doc: &Document,
     pages: Option<&[usize]>,
     format: TextExportFormat,
-) -> Result<String> {
+    writer: &mut W,
+) -> Result<()> {
     let total = doc.page_count();
     let indices: Vec<usize> = match pages {
         Some(list) => {
@@ -52,47 +57,59 @@ pub fn export_text(
         None => (0..total).collect(),
     };
 
-    let mut page_texts: Vec<(usize, String)> = Vec::with_capacity(indices.len());
-    for p in indices {
-        let pt = doc.page_text(p)?;
-        page_texts.push((p, pt.text.clone()));
-    }
+    let map_io = |e: std::io::Error| Error::InvalidPdf(format!("text export write failed: {e}"));
 
     match format {
         TextExportFormat::PlainText => {
-            let mut out = String::new();
-            for (i, (_, text)) in page_texts.iter().enumerate() {
+            for (i, p) in indices.into_iter().enumerate() {
+                let pt = doc.page_text(p)?;
                 if i > 0 {
-                    out.push_str("\n\n");
+                    writer.write_all(b"\n\n").map_err(map_io)?;
                 }
-                out.push_str(text.trim_end());
+                writer
+                    .write_all(pt.text.trim_end().as_bytes())
+                    .map_err(map_io)?;
             }
-            Ok(out)
+            Ok(())
         }
         TextExportFormat::Markdown => {
-            let mut out = String::new();
             if let Some(title) = doc.metadata().title.as_deref().filter(|t| !t.trim().is_empty()) {
-                out.push_str("# ");
-                out.push_str(title.trim());
-                out.push_str("\n\n");
+                write!(writer, "# {}\n\n", title.trim()).map_err(map_io)?;
             }
-            for (i, (page_idx, text)) in page_texts.iter().enumerate() {
+            for (i, page_idx) in indices.into_iter().enumerate() {
+                let pt = doc.page_text(page_idx)?;
                 if i > 0 {
-                    out.push_str("\n---\n\n");
+                    writer.write_all(b"\n---\n\n").map_err(map_io)?;
                 }
-                out.push_str(&format!("## Page {}\n\n", page_idx + 1));
-                for line in text.lines() {
+                write!(writer, "## Page {}\n\n", page_idx + 1).map_err(map_io)?;
+                for line in pt.text.lines() {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        out.push_str(trimmed);
-                        out.push_str("\n\n");
+                        write!(writer, "{trimmed}\n\n").map_err(map_io)?;
                     }
                 }
             }
-            Ok(out)
+            Ok(())
         }
         TextExportFormat::Html => {
-            let rtl = is_rtl_dominant(&page_texts);
+            // Sample up to the first 3 pages (bounded) to determine document base direction without
+            // buffering the entire document in memory.
+            let mut rtl_chars = 0usize;
+            let mut ltr_chars = 0usize;
+            for &p in indices.iter().take(3) {
+                let pt = doc.page_text(p)?;
+                for ch in pt.text.chars().take(4096) {
+                    match bidi_class(ch) {
+                        BidiClass::R | BidiClass::AL => rtl_chars += 1,
+                        BidiClass::L => ltr_chars += 1,
+                        _ => {}
+                    }
+                }
+                if rtl_chars + ltr_chars >= 256 {
+                    break;
+                }
+            }
+            let rtl = rtl_chars > ltr_chars;
             let dir = if rtl { "rtl" } else { "ltr" };
             let lang = if rtl { "ar" } else { "en" };
             let title = doc
@@ -102,45 +119,41 @@ pub fn export_text(
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or("Wathaeq Export");
 
-            let mut out = String::with_capacity(1024);
-            out.push_str(&format!(
+            write!(
+                writer,
                 "<!DOCTYPE html>\n<html lang=\"{lang}\" dir=\"{dir}\">\n<head>\n<meta charset=\"UTF-8\">\n<title>{}</title>\n</head>\n<body>\n",
                 escape_html(title)
-            ));
-            for (page_idx, text) in &page_texts {
-                out.push_str(&format!(
-                    "<section data-page=\"{}\">\n",
-                    page_idx + 1
-                ));
-                for line in text.lines() {
+            )
+            .map_err(map_io)?;
+
+            for page_idx in indices {
+                let pt = doc.page_text(page_idx)?;
+                writeln!(writer, "<section data-page=\"{}\">", page_idx + 1).map_err(map_io)?;
+                for line in pt.text.lines() {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        out.push_str("<p>");
-                        out.push_str(&escape_html(trimmed));
-                        out.push_str("</p>\n");
+                        writeln!(writer, "<p>{}</p>", escape_html(trimmed)).map_err(map_io)?;
                     }
                 }
-                out.push_str("</section>\n");
+                writer.write_all(b"</section>\n").map_err(map_io)?;
             }
-            out.push_str("</body>\n</html>\n");
-            Ok(out)
+            writer.write_all(b"</body>\n</html>\n").map_err(map_io)?;
+            Ok(())
         }
     }
 }
 
-fn is_rtl_dominant(pages: &[(usize, String)]) -> bool {
-    let mut rtl_chars = 0usize;
-    let mut ltr_chars = 0usize;
-    for (_, text) in pages {
-        for ch in text.chars() {
-            match bidi_class(ch) {
-                BidiClass::R | BidiClass::AL => rtl_chars += 1,
-                BidiClass::L => ltr_chars += 1,
-                _ => {}
-            }
-        }
-    }
-    rtl_chars > ltr_chars
+/// Export logical UTF-8 text (respecting BiDi reconstruction) from `pages` (or all pages if `None`).
+#[tracing::instrument(level = "debug", skip(doc, pages), fields(format = ?format))]
+pub fn export_text(
+    doc: &Document,
+    pages: Option<&[usize]>,
+    format: TextExportFormat,
+) -> Result<String> {
+    let mut buf = Vec::with_capacity(1024);
+    export_text_to_writer(doc, pages, format, &mut buf)?;
+    String::from_utf8(buf)
+        .map_err(|e| Error::InvalidPdf(format!("exported text was not valid UTF-8: {e}")))
 }
 
 fn escape_html(s: &str) -> String {
@@ -159,7 +172,7 @@ fn escape_html(s: &str) -> String {
 }
 
 // ============================================================================
-// Lossless Embedded Image Extraction (JPEG passthrough or decoded PNG)
+// Bounded Embedded Image Extraction (JPEG passthrough or decoded PNG)
 // ============================================================================
 
 /// An embedded raster image extracted from a PDF page.
@@ -180,10 +193,13 @@ pub struct ExtractedImage {
 }
 
 /// Extract all embedded Image XObjects from `pages` (or all pages if `None`), enforcing Phase 1
-/// preflight security budgets (`max_image_pixels`, `max_stream_bytes`, `max_xobject_depth`).
+/// bounded streaming decompression budgets (`max_image_pixels`, `max_stream_bytes`,
+/// `max_total_decompressed_bytes`, `max_xobject_depth`) on EVERY image and `/SMask` stream —
+/// including unused resources that page content streams do not invoke.
 ///
-/// Images encoded with `/DCTDecode` are passed through losslessly as JPEG without re-encoding;
-/// all other supported 8-bit Gray/RGB/CMYK images (including `/SMask` alpha) are encoded as PNG.
+/// Supports inherited `/Resources`, lossless `/DCTDecode` JPEG passthrough, `1/2/4/8/16`-bit
+/// Gray/RGB/CMYK/ICCBased/`Indexed` images, `/Decode` arrays, and `/SMask` alpha (including
+/// dimension resampling and non-8-bit masks).
 #[tracing::instrument(level = "info", skip(doc, pages))]
 pub fn extract_embedded_images(
     doc: &Document,
@@ -204,24 +220,41 @@ pub fn extract_embedded_images(
     };
 
     let pdf = doc.raw_pdf();
+    let xref = pdf.xref();
     let mut extracted = Vec::new();
     let mut seen_ids: HashSet<ObjectIdentifier> = HashSet::new();
+    let mut total_decoded_bytes = 0usize;
 
     for page_idx in indices {
         let raw_page = &pdf.pages()[page_idx];
-        // Enforce full Phase 1 preflight budgets on the page before decoding any image stream!
         let pf = preflight_page(raw_page, limits, None)?;
         if pf.has_render_violation() {
-            tracing::warn!(page = page_idx, "skipping image extraction on page exceeding preflight budget");
+            tracing::warn!(
+                page = page_idx,
+                "skipping image extraction on page exceeding preflight budget"
+            );
             continue;
         }
-        if let Some(res) = raw_page.raw().get::<HDict<'_>>(b"Resources") {
+        // Walk inherited `/Resources` if absent directly on the page dictionary!
+        let res_dict: Option<HDict<'_>> = raw_page
+            .raw()
+            .get::<HDict<'_>>(b"Resources")
+            .or_else(|| {
+                let inh = find_inherited_entry(xref, raw_page.raw(), b"Resources", limits.max_depth)?;
+                match inh {
+                    MaybeRef::Ref(r) => xref.get::<HDict<'_>>(r.into()),
+                    MaybeRef::NotRef(HObject::Dict(d)) => Some(d),
+                    _ => None,
+                }
+            });
+        if let Some(res) = res_dict {
             collect_images_from_resources(
                 pdf,
                 &res,
                 page_idx,
                 0,
                 limits,
+                &mut total_decoded_bytes,
                 &mut seen_ids,
                 &mut extracted,
             )?;
@@ -238,6 +271,7 @@ fn collect_images_from_resources(
     page_idx: usize,
     depth: usize,
     limits: Limits,
+    total_decoded_bytes: &mut usize,
     seen_ids: &mut HashSet<ObjectIdentifier>,
     out: &mut Vec<ExtractedImage>,
 ) -> Result<()> {
@@ -272,6 +306,7 @@ fn collect_images_from_resources(
                     page_idx,
                     name.as_str(),
                     limits,
+                    total_decoded_bytes,
                 )? {
                     out.push(img);
                 }
@@ -284,6 +319,7 @@ fn collect_images_from_resources(
                         page_idx,
                         depth + 1,
                         limits,
+                        total_decoded_bytes,
                         seen_ids,
                         out,
                     )?;
@@ -295,11 +331,230 @@ fn collect_images_from_resources(
     Ok(())
 }
 
+enum ResolvedColorSpace {
+    Gray,
+    Rgb,
+    Cmyk,
+    Indexed {
+        base_channels: usize,
+        hival: usize,
+        palette: Vec<u8>,
+    },
+}
+
+impl ResolvedColorSpace {
+    const fn sample_channels(&self) -> usize {
+        match self {
+            Self::Gray | Self::Indexed { .. } => 1,
+            Self::Rgb => 3,
+            Self::Cmyk => 4,
+        }
+    }
+}
+
+fn resolve_base_cs_channels(obj: &HObject<'_>) -> usize {
+    match obj {
+        HObject::Name(n) => match n.as_ref() {
+            b"DeviceGray" | b"G" | b"CalGray" => 1,
+            b"DeviceCMYK" | b"CMYK" => 4,
+            _ => 3,
+        },
+        HObject::Array(arr) => {
+            let mut iter = arr.iter::<HObject<'_>>();
+            let Some(HObject::Name(first)) = iter.next() else {
+                return 3;
+            };
+            match first.as_ref() {
+                b"DeviceGray" | b"CalGray" => 1,
+                b"DeviceCMYK" => 4,
+                b"ICCBased" => {
+                    if let Some(HObject::Stream(s)) = iter.next() {
+                        match s.dict().get::<i32>(b"N") {
+                            Some(1) => 1,
+                            Some(4) => 4,
+                            _ => 3,
+                        }
+                    } else {
+                        3
+                    }
+                }
+                _ => 3,
+            }
+        }
+        _ => 3,
+    }
+}
+
+fn resolve_image_color_space(
+    dict: &HDict<'_>,
+    limits: Limits,
+    total_decoded_bytes: &mut usize,
+) -> Result<ResolvedColorSpace> {
+    if let Some(name) = dict
+        .get::<HName<'_>>(b"ColorSpace")
+        .or_else(|| dict.get::<HName<'_>>(b"CS"))
+    {
+        return Ok(match name.as_ref() {
+            b"DeviceGray" | b"G" => ResolvedColorSpace::Gray,
+            b"DeviceCMYK" | b"CMYK" => ResolvedColorSpace::Cmyk,
+            _ => ResolvedColorSpace::Rgb,
+        });
+    }
+    if let Some(arr) = dict
+        .get::<HArray<'_>>(b"ColorSpace")
+        .or_else(|| dict.get::<HArray<'_>>(b"CS"))
+    {
+        let items: Vec<HObject<'_>> = arr.iter::<HObject<'_>>().collect();
+        let Some(HObject::Name(first)) = items.first() else {
+            return Ok(ResolvedColorSpace::Rgb);
+        };
+        return match first.as_ref() {
+            b"CalGray" | b"DeviceGray" => Ok(ResolvedColorSpace::Gray),
+            b"DeviceCMYK" => Ok(ResolvedColorSpace::Cmyk),
+            b"ICCBased" => {
+                let n = items
+                    .get(1)
+                    .and_then(|o| match o {
+                        HObject::Stream(s) => s.dict().get::<i32>(b"N"),
+                        _ => None,
+                    })
+                    .unwrap_or(3);
+                Ok(match n {
+                    1 => ResolvedColorSpace::Gray,
+                    4 => ResolvedColorSpace::Cmyk,
+                    _ => ResolvedColorSpace::Rgb,
+                })
+            }
+            b"Indexed" | b"I" => {
+                if items.len() < 4 {
+                    return Ok(ResolvedColorSpace::Rgb);
+                }
+                let base_channels = resolve_base_cs_channels(&items[1]);
+                let hival = match &items[2] {
+                    HObject::Number(n) => n.as_i64().clamp(0, 255) as usize,
+                    _ => 255,
+                };
+                let palette = match &items[3] {
+                    HObject::String(s) => s.as_bytes().to_vec(),
+                    HObject::Stream(s) => {
+                        let remaining = limits
+                            .max_total_decompressed_bytes
+                            .saturating_sub(*total_decoded_bytes);
+                        let (bytes_opt, decoded_len) =
+                            decode_stream_bounded(s, limits, remaining, None, true, None).map_err(
+                                |e| match e {
+                                    StreamDecodeErr::Cancelled => Error::Cancelled,
+                                    _ => Error::BudgetExceeded(
+                                        "Indexed color space palette exceeded decode budget"
+                                            .to_string(),
+                                    ),
+                                },
+                            )?;
+                        *total_decoded_bytes = total_decoded_bytes.saturating_add(decoded_len);
+                        if *total_decoded_bytes > limits.max_total_decompressed_bytes {
+                            return Err(Error::BudgetExceeded(
+                                "image extraction exceeded total decompression budget".to_string(),
+                            ));
+                        }
+                        bytes_opt.unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                Ok(ResolvedColorSpace::Indexed {
+                    base_channels,
+                    hival,
+                    palette,
+                })
+            }
+            _ => Ok(ResolvedColorSpace::Rgb),
+        };
+    }
+    Ok(ResolvedColorSpace::Rgb)
+}
+
+fn read_decode_array(dict: &HDict<'_>, expected_len: usize) -> Option<Vec<f64>> {
+    let arr = dict
+        .get::<HArray<'_>>(b"Decode")
+        .or_else(|| dict.get::<HArray<'_>>(b"D"))?;
+    let vals: Vec<f64> = arr
+        .iter::<HObject<'_>>()
+        .filter_map(|o| match o {
+            HObject::Number(n) => {
+                let f = n.as_f64();
+                f.is_finite().then_some(f)
+            }
+            _ => None,
+        })
+        .collect();
+    if vals.len() >= expected_len {
+        Some(vals)
+    } else {
+        None
+    }
+}
+
+/// Unpack `width * height * channels` samples of `bpc` bits (`1, 2, 4, 8, 16`) with PDF row-end
+/// byte padding (ISO 32000-1 §8.9.3) into raw unsigned integer sample values `0..=(2^bpc - 1)`.
+fn unpack_pdf_samples(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    bpc: u8,
+) -> Option<Vec<u16>> {
+    let row_bits = width.checked_mul(channels)?.checked_mul(usize::from(bpc))?;
+    let row_bytes = row_bits.div_ceil(8);
+    let total_bytes = row_bytes.checked_mul(height)?;
+    if data.len() < total_bytes {
+        return None;
+    }
+    let total_samples = width.checked_mul(height)?.checked_mul(channels)?;
+    let mut out = Vec::with_capacity(total_samples);
+    let samples_per_row = width * channels;
+    let mask = ((1u32 << bpc) - 1) as u16;
+
+    for y in 0..height {
+        let row = &data[y * row_bytes..(y + 1) * row_bytes];
+        match bpc {
+            8 => {
+                for &b in &row[..samples_per_row] {
+                    out.push(u16::from(b));
+                }
+            }
+            16 => {
+                for pair in row[..samples_per_row * 2].as_chunks::<2>().0 {
+                    out.push(u16::from_be_bytes(*pair));
+                }
+            }
+            1 | 2 | 4 => {
+                let mut bit_pos = 0usize;
+                for _ in 0..samples_per_row {
+                    let byte_idx = bit_pos / 8;
+                    let shift = 8 - usize::from(bpc) - (bit_pos % 8);
+                    let val = (u16::from(row[byte_idx]) >> shift) & mask;
+                    out.push(val);
+                    bit_pos += usize::from(bpc);
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> (u8, u8, u8) {
+    let r = ((1.0 - c) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let g = ((1.0 - m) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let b = ((1.0 - y) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
+    (r, g, b)
+}
+
 fn decode_pdf_image_stream(
     stream: &HStream<'_>,
     page_idx: usize,
     name: &str,
     limits: Limits,
+    total_decoded_bytes: &mut usize,
 ) -> Result<Option<ExtractedImage>> {
     let dict = stream.dict();
     let width = dict
@@ -317,14 +572,28 @@ fn decode_pdf_image_stream(
     };
     let pixels = (width as u64).saturating_mul(height as u64);
     if pixels > limits.max_image_pixels as u64 {
-        return Ok(None);
+        return Err(Error::BudgetExceeded(format!(
+            "embedded image '{name}' ({width}x{height}) exceeds max_image_pixels ({})",
+            limits.max_image_pixels
+        )));
     }
 
     // Lossless JPEG passthrough when the stream's sole filter is `/DCTDecode` (and no `/SMask`).
     let has_smask = dict.contains_key(b"SMask");
     if is_sole_dct_decode(dict) && !has_smask {
         let raw = stream.raw_data();
-        if raw.len() <= limits.max_stream_bytes && raw.starts_with(&[0xFF, 0xD8]) {
+        if raw.len() > limits.max_stream_bytes {
+            return Err(Error::BudgetExceeded(
+                "embedded JPEG stream exceeds max_stream_bytes".to_string(),
+            ));
+        }
+        *total_decoded_bytes = total_decoded_bytes.saturating_add(raw.len());
+        if *total_decoded_bytes > limits.max_total_decompressed_bytes {
+            return Err(Error::BudgetExceeded(
+                "embedded image extraction exceeded total byte budget".to_string(),
+            ));
+        }
+        if raw.starts_with(&[0xFF, 0xD8]) {
             return Ok(Some(ExtractedImage {
                 page: page_idx,
                 name: name.to_string(),
@@ -336,53 +605,136 @@ fn decode_pdf_image_stream(
         }
     }
 
-    // Decode raster samples via hayro_syntax and encode as PNG.
-    let bpc = dict
+    let bpc_i32 = dict
         .get::<i32>(b"BitsPerComponent")
         .or_else(|| dict.get::<i32>(b"BPC"))
         .unwrap_or(8);
-    if bpc != 8 {
+    if !matches!(bpc_i32, 1 | 2 | 4 | 8 | 16) {
         return Ok(None);
     }
-    let channels = detect_image_channels(dict);
-    let expected = (pixels as usize).saturating_mul(channels);
+    let bpc = bpc_i32 as u8;
+
+    let color_space = resolve_image_color_space(dict, limits, total_decoded_bytes)?;
+    let channels = color_space.sample_channels();
+    let row_bytes = (width as usize)
+        .checked_mul(channels)
+        .and_then(|v| v.checked_mul(usize::from(bpc)))
+        .map(|bits| bits.div_ceil(8))
+        .ok_or_else(|| Error::BudgetExceeded("image row size overflow".to_string()))?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| Error::BudgetExceeded("image buffer size overflow".to_string()))?;
     if expected > limits.max_stream_bytes {
-        return Ok(None);
-    }
-    let Ok(decoded) = stream.decoded() else {
-        return Ok(None);
-    };
-    if decoded.len() < expected {
-        return Ok(None);
+        return Err(Error::BudgetExceeded(
+            "embedded image sample buffer exceeds max_stream_bytes".to_string(),
+        ));
     }
 
-    // Optional `/SMask` 8-bit alpha stream.
-    let smask_alpha: Option<Vec<u8>> = dict
-        .get::<HStream<'_>>(b"SMask")
-        .and_then(|sm| sm.decoded().ok().map(|c| c.into_owned()))
-        .filter(|a| a.len() >= pixels as usize);
+    // Strictly bounded streaming decompression charging `total_decoded_bytes` BEFORE allocation!
+    let remaining = limits
+        .max_total_decompressed_bytes
+        .saturating_sub(*total_decoded_bytes);
+    let (decoded_opt, decoded_len) = decode_stream_bounded(
+        stream,
+        limits,
+        remaining,
+        None,
+        true,
+        Some((u64::from(width), u64::from(height))),
+    )
+    .map_err(|e| match e {
+        StreamDecodeErr::Cancelled => Error::Cancelled,
+        StreamDecodeErr::ImageTooLarge => Error::BudgetExceeded(format!(
+            "embedded image '{name}' exceeds max_image_pixels"
+        )),
+        StreamDecodeErr::BudgetExceeded | StreamDecodeErr::Malformed => Error::BudgetExceeded(
+            format!("embedded image '{name}' exceeded decompression budget or failed decode"),
+        ),
+    })?;
+    *total_decoded_bytes = total_decoded_bytes.saturating_add(decoded_len);
+    if *total_decoded_bytes > limits.max_total_decompressed_bytes {
+        return Err(Error::BudgetExceeded(
+            "image extraction exceeded max_total_decompressed_bytes".to_string(),
+        ));
+    }
+    let Some(decoded) = decoded_opt else {
+        // Codec not natively decoded into raw raster (e.g., JPX/JBIG2): skip gracefully.
+        return Ok(None);
+    };
+    let Some(samples) = unpack_pdf_samples(&decoded, width as usize, height as usize, channels, bpc)
+    else {
+        return Ok(None);
+    };
+
+    // Optional `/SMask` alpha stream — ALSO strictly bounded, bit-unpacked, `/Decode`-aware,
+    // and nearest-neighbor resampled when SMask dimensions differ from the parent image!
+    let smask_alpha: Option<Vec<u8>> = if let Some(sm) = dict.get::<HStream<'_>>(b"SMask") {
+        decode_smask_alpha(&sm, width, height, limits, total_decoded_bytes)?
+    } else {
+        None
+    };
+
+    let decode_arr = read_decode_array(dict, channels * 2);
+    let max_sample = ((1u32 << bpc) - 1) as f64;
+    let map_channel = |raw_val: u16, ch_idx: usize, default_max: f64| -> f64 {
+        let (dmin, dmax) = decode_arr
+            .as_ref()
+            .map(|d| (d[ch_idx * 2], d[ch_idx * 2 + 1]))
+            .unwrap_or((0.0, default_max));
+        dmin + (f64::from(raw_val) / max_sample) * (dmax - dmin)
+    };
 
     let px_count = pixels as usize;
     let mut rgba = Vec::with_capacity(px_count * 4);
     for i in 0..px_count {
-        let (r, g, b) = match channels {
-            1 => {
-                let v = decoded[i];
+        let (r, g, b) = match &color_space {
+            ResolvedColorSpace::Gray => {
+                let v = (map_channel(samples[i], 0, 1.0).clamp(0.0, 1.0) * 255.0).round() as u8;
                 (v, v, v)
             }
-            3 => (decoded[i * 3], decoded[i * 3 + 1], decoded[i * 3 + 2]),
-            4 => {
-                // DeviceCMYK -> DeviceRGB approximation
-                let c = f32::from(decoded[i * 4]) / 255.0;
-                let m = f32::from(decoded[i * 4 + 1]) / 255.0;
-                let y = f32::from(decoded[i * 4 + 2]) / 255.0;
-                let k = f32::from(decoded[i * 4 + 3]) / 255.0;
-                let r = ((1.0 - c) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
-                let g = ((1.0 - m) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
-                let b = ((1.0 - y) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
+            ResolvedColorSpace::Rgb => {
+                let r = (map_channel(samples[i * 3], 0, 1.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g =
+                    (map_channel(samples[i * 3 + 1], 1, 1.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b =
+                    (map_channel(samples[i * 3 + 2], 2, 1.0).clamp(0.0, 1.0) * 255.0).round() as u8;
                 (r, g, b)
             }
-            _ => (0, 0, 0),
+            ResolvedColorSpace::Cmyk => {
+                let c = map_channel(samples[i * 4], 0, 1.0).clamp(0.0, 1.0);
+                let m = map_channel(samples[i * 4 + 1], 1, 1.0).clamp(0.0, 1.0);
+                let y = map_channel(samples[i * 4 + 2], 2, 1.0).clamp(0.0, 1.0);
+                let k = map_channel(samples[i * 4 + 3], 3, 1.0).clamp(0.0, 1.0);
+                cmyk_to_rgb(c, m, y, k)
+            }
+            ResolvedColorSpace::Indexed {
+                base_channels,
+                hival,
+                palette,
+            } => {
+                let idx_f = map_channel(samples[i], 0, max_sample);
+                let idx = (idx_f.round().clamp(0.0, *hival as f64)) as usize;
+                let off = idx.saturating_mul(*base_channels);
+                match *base_channels {
+                    1 => {
+                        let v = palette.get(off).copied().unwrap_or(0);
+                        (v, v, v)
+                    }
+                    3 => (
+                        palette.get(off).copied().unwrap_or(0),
+                        palette.get(off + 1).copied().unwrap_or(0),
+                        palette.get(off + 2).copied().unwrap_or(0),
+                    ),
+                    4 => {
+                        let c = f64::from(palette.get(off).copied().unwrap_or(0)) / 255.0;
+                        let m = f64::from(palette.get(off + 1).copied().unwrap_or(0)) / 255.0;
+                        let y = f64::from(palette.get(off + 2).copied().unwrap_or(0)) / 255.0;
+                        let k = f64::from(palette.get(off + 3).copied().unwrap_or(0)) / 255.0;
+                        cmyk_to_rgb(c, m, y, k)
+                    }
+                    _ => (0, 0, 0),
+                }
+            }
         };
         let a = smask_alpha.as_ref().map(|m| m[i]).unwrap_or(255);
         rgba.push(r);
@@ -402,6 +754,98 @@ fn decode_pdf_image_stream(
     }))
 }
 
+fn decode_smask_alpha(
+    sm: &HStream<'_>,
+    target_w: u32,
+    target_h: u32,
+    limits: Limits,
+    total_decoded_bytes: &mut usize,
+) -> Result<Option<Vec<u8>>> {
+    let dict = sm.dict();
+    let sm_w = dict
+        .get::<i32>(b"Width")
+        .or_else(|| dict.get::<i32>(b"W"))
+        .filter(|&v| v > 0)
+        .map(|v| v as u32)
+        .unwrap_or(target_w);
+    let sm_h = dict
+        .get::<i32>(b"Height")
+        .or_else(|| dict.get::<i32>(b"H"))
+        .filter(|&v| v > 0)
+        .map(|v| v as u32)
+        .unwrap_or(target_h);
+    let sm_pixels = (sm_w as u64).saturating_mul(sm_h as u64);
+    if sm_pixels > limits.max_image_pixels as u64 {
+        return Err(Error::BudgetExceeded(
+            "embedded image /SMask exceeds max_image_pixels".to_string(),
+        ));
+    }
+    let sm_bpc_i32 = dict
+        .get::<i32>(b"BitsPerComponent")
+        .or_else(|| dict.get::<i32>(b"BPC"))
+        .unwrap_or(8);
+    if !matches!(sm_bpc_i32, 1 | 2 | 4 | 8 | 16) {
+        return Ok(None);
+    }
+    let sm_bpc = sm_bpc_i32 as u8;
+    let remaining = limits
+        .max_total_decompressed_bytes
+        .saturating_sub(*total_decoded_bytes);
+    let (decoded_opt, decoded_len) = decode_stream_bounded(
+        sm,
+        limits,
+        remaining,
+        None,
+        true,
+        Some((u64::from(sm_w), u64::from(sm_h))),
+    )
+    .map_err(|e| match e {
+        StreamDecodeErr::Cancelled => Error::Cancelled,
+        _ => Error::BudgetExceeded("embedded image /SMask exceeded decode budget".to_string()),
+    })?;
+    *total_decoded_bytes = total_decoded_bytes.saturating_add(decoded_len);
+    if *total_decoded_bytes > limits.max_total_decompressed_bytes {
+        return Err(Error::BudgetExceeded(
+            "image extraction /SMask exceeded max_total_decompressed_bytes".to_string(),
+        ));
+    }
+    let Some(decoded) = decoded_opt else {
+        return Ok(None);
+    };
+    let Some(samples) = unpack_pdf_samples(&decoded, sm_w as usize, sm_h as usize, 1, sm_bpc)
+    else {
+        return Ok(None);
+    };
+    let sm_decode = read_decode_array(dict, 2);
+    let (dmin, dmax) = sm_decode.as_ref().map(|d| (d[0], d[1])).unwrap_or((0.0, 1.0));
+    let max_sample = ((1u32 << sm_bpc) - 1) as f64;
+    let src_alpha: Vec<u8> = samples
+        .into_iter()
+        .map(|s| {
+            let v = dmin + (f64::from(s) / max_sample) * (dmax - dmin);
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        })
+        .collect();
+
+    if sm_w == target_w && sm_h == target_h {
+        return Ok(Some(src_alpha));
+    }
+    // Nearest-neighbor resample SMask `(sm_w, sm_h)` -> `(target_w, target_h)`.
+    let tw = target_w as usize;
+    let th = target_h as usize;
+    let sw = sm_w as usize;
+    let sh = sm_h as usize;
+    let mut resampled = Vec::with_capacity(tw * th);
+    for y in 0..th {
+        let sy = (y * sh) / th;
+        for x in 0..tw {
+            let sx = (x * sw) / tw;
+            resampled.push(src_alpha[sy * sw + sx]);
+        }
+    }
+    Ok(Some(resampled))
+}
+
 fn is_sole_dct_decode(dict: &HDict<'_>) -> bool {
     if let Some(name) = dict
         .get::<HName<'_>>(b"Filter")
@@ -419,32 +863,6 @@ fn is_sole_dct_decode(dict: &HDict<'_>) -> bool {
         }
     }
     false
-}
-
-fn detect_image_channels(dict: &HDict<'_>) -> usize {
-    if let Some(name) = dict
-        .get::<HName<'_>>(b"ColorSpace")
-        .or_else(|| dict.get::<HName<'_>>(b"CS"))
-    {
-        return match name.as_ref() {
-            b"DeviceGray" | b"G" => 1,
-            b"DeviceCMYK" | b"CMYK" => 4,
-            _ => 3,
-        };
-    }
-    if let Some(arr) = dict
-        .get::<HArray<'_>>(b"ColorSpace")
-        .or_else(|| dict.get::<HArray<'_>>(b"CS"))
-    {
-        if let Some(first) = arr.iter::<HName<'_>>().next() {
-            return match first.as_ref() {
-                b"CalGray" | b"DeviceGray" => 1,
-                b"DeviceCMYK" => 4,
-                _ => 3,
-            };
-        }
-    }
-    3
 }
 
 // ============================================================================
@@ -514,7 +932,7 @@ pub struct PrintOptions {
     pub booklet: bool,
     /// Right-to-left binding / N-up reading order (for Arabic/Hebrew booklets and sheets).
     pub rtl_binding: bool,
-    /// Include annotations when copying single-page print output (`false` strips annotations).
+    /// Render printable annotation appearances (`/AP /N`) into imposed pages (`false` omits annotations).
     pub include_annotations: bool,
     /// Outer sheet margin in points (default `18.0`).
     pub margin_pt: f32,
@@ -559,13 +977,9 @@ pub fn compute_booklet_spreads(
         let back_inner = padded - 2 - 2 * s;
 
         if rtl_binding {
-            // Arabic/RTL saddle-stitch: front cover sits on the LEFT when laid flat;
-            // sheet front = (front_outer, back_outer), sheet back = (back_inner, front_inner).
             spreads.push((opt(front_outer), opt(back_outer)));
             spreads.push((opt(back_inner), opt(front_inner)));
         } else {
-            // Standard LTR saddle-stitch:
-            // sheet front = (back_outer, front_outer), sheet back = (front_inner, back_inner).
             spreads.push((opt(back_outer), opt(front_outer)));
             spreads.push((opt(front_inner), opt(back_inner)));
         }
@@ -592,10 +1006,21 @@ pub fn impose_for_print(
             }
             list.to_vec()
         }
-        None => (0..total).collect(),
+        None => {
+            if doc.has_unexposed_pages() {
+                return Err(Error::BudgetExceeded(format!(
+                    "cannot impose whole truncated PDF ({} of {} pages exposed); specify explicit pages or increase max_pages",
+                    doc.page_count(),
+                    doc.total_pages()
+                )));
+            }
+            (0..total).collect()
+        }
     };
     if selected.is_empty() {
-        return Err(Error::InvalidPdf("impose_for_print requires at least one page".to_string()));
+        return Err(Error::InvalidPdf(
+            "impose_for_print requires at least one page".to_string(),
+        ));
     }
 
     let (mut sw, mut sh) = opts.sheet_size.dimensions(limits)?;
@@ -606,20 +1031,25 @@ pub fn impose_for_print(
     let margin = opts.margin_pt.clamp(0.0, sw.min(sh) * 0.25);
 
     let mut builder = PdfBuilder::new();
-    let catalog_id = builder.alloc_id();
-    let pages_id = builder.alloc_id();
+    let catalog_id = builder.try_alloc_id()?;
+    let pages_id = builder.try_alloc_id()?;
     let mut copier = PdfCopier::new(doc.raw_pdf(), limits);
+    copier.mark_source_pages_tree_pruned();
 
-    // Fast path: 1-up, Fit/Actual/Shrink/Custom without booklet and keeping annotations if requested
-    // still uses Form XObjects so exact scaling/centering/margins work uniformly on any page size!
-    // Convert each selected source page into a lossless Form XObject once.
     let mut form_cache: std::collections::HashMap<usize, (u32, f64, f64)> =
         std::collections::HashMap::new();
     for &src_idx in &selected {
         if form_cache.contains_key(&src_idx) {
             continue;
         }
-        let (fid, pw, ph) = page_to_form_xobject(doc, src_idx, &mut copier, &mut builder)?;
+        let (fid, pw, ph) = page_to_form_xobject(
+            doc,
+            src_idx,
+            &mut copier,
+            &mut builder,
+            opts.include_annotations,
+            limits,
+        )?;
         form_cache.insert(src_idx, (fid, pw, ph));
     }
 
@@ -660,7 +1090,7 @@ pub fn impose_for_print(
                 );
             }
 
-            let pid = finish_imposed_sheet(&mut builder, pages_id, sw, sh, ops.as_bytes(), xobjs);
+            let pid = finish_imposed_sheet(&mut builder, pages_id, sw, sh, ops.as_bytes(), xobjs)?;
             sheet_page_ids.push(pid);
         }
     } else {
@@ -688,7 +1118,6 @@ pub fn impose_for_print(
                 xobjs.push((name.as_bytes().to_vec(), PdfVal::obj_ref(fid)));
 
                 let cell_x = f64::from(margin) + (col as f64) * cell_w;
-                // Row 0 sits at top of sheet in PDF bottom-left coordinates.
                 let cell_y = f64::from(sh) - f64::from(margin) - ((row + 1) as f64) * cell_h;
                 append_placed_form_ops(
                     &mut ops,
@@ -703,7 +1132,7 @@ pub fn impose_for_print(
                 );
             }
 
-            let pid = finish_imposed_sheet(&mut builder, pages_id, sw, sh, ops.as_bytes(), xobjs);
+            let pid = finish_imposed_sheet(&mut builder, pages_id, sw, sh, ops.as_bytes(), xobjs)?;
             sheet_page_ids.push(pid);
         }
     }
@@ -764,13 +1193,13 @@ fn finish_imposed_sheet(
     sh: f32,
     ops: &[u8],
     xobjs: Vec<(Vec<u8>, PdfVal)>,
-) -> u32 {
+) -> Result<u32> {
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(ops, 6);
-    let content_id = builder.add_object(PdfVal::Stream {
+    let content_id = builder.try_add_object(PdfVal::Stream {
         dict: vec![(b"Filter".to_vec(), PdfVal::name(b"FlateDecode"))],
         data: compressed,
-    });
-    builder.add_object(PdfVal::Dict(vec![
+    })?;
+    builder.try_add_object(PdfVal::Dict(vec![
         (b"Type".to_vec(), PdfVal::name(b"Page")),
         (b"Parent".to_vec(), PdfVal::obj_ref(pages_id)),
         (
@@ -785,41 +1214,50 @@ fn finish_imposed_sheet(
     ]))
 }
 
-/// Convert a source page into a self-contained Form XObject `(form_id, width, height)` in `builder`,
-/// preserving its decoded vector operators, fonts, and embedded images.
-fn page_to_form_xobject(
+/// Convert a source page into a self-contained, upright Form XObject `(form_id, vis_w, vis_h)` in
+/// `builder`, applying CropBox clipping + origin shift + `/Rotate` (`0/90/180/270`), propagating
+/// preflight violations or unreadable content streams explicitly as `Err(...)`, and optionally
+/// rendering printable annotation normal appearances (`/AP /N`).
+pub(crate) fn page_to_form_xobject(
     doc: &Document,
     page_idx: usize,
     copier: &mut PdfCopier<'_>,
     builder: &mut PdfBuilder,
+    include_annotations: bool,
+    limits: Limits,
 ) -> Result<(u32, f64, f64)> {
-    let limits = doc.limits();
-    let raw_page = &doc.raw_pdf().pages()[page_idx];
+    let pages = doc.raw_pdf().pages();
+    let raw_page = pages.get(page_idx).ok_or(Error::PageOutOfBounds {
+        page: page_idx,
+        count: pages.len(),
+    })?;
     let cb = raw_page.intersected_crop_box();
-    let pw = cb.width().max(1.0);
-    let ph = cb.height().max(1.0);
+    let cw = cb.width().max(1.0);
+    let ch = cb.height().max(1.0);
 
-    // Enforce preflight budget before decoding the page stream!
+    // Enforce preflight budget and propagate violations explicitly (never emit a silent blank page!).
     let pf = preflight_page(raw_page, limits, None)?;
-    let stream_bytes = if pf.has_render_violation() {
-        Vec::new()
-    } else {
-        raw_page.page_stream().map(|s| s.to_vec()).unwrap_or_default()
+    if pf.has_render_violation() {
+        return Err(Error::BudgetExceeded(format!(
+            "page {} exceeded preflight safety budget during imposition",
+            page_idx + 1
+        )));
+    }
+
+    let has_contents_entry = raw_page.raw().contains_key(b"Contents");
+    let stream_bytes = match raw_page.page_stream() {
+        Some(s) => s.to_vec(),
+        None if has_contents_entry => {
+            return Err(Error::InvalidPdf(format!(
+                "page {} content stream could not be decoded for imposition",
+                page_idx + 1
+            )));
+        }
+        None => Vec::new(),
     };
 
-    // Translate CropBox origin to (0, 0) if non-zero.
-    let mut combined = Vec::with_capacity(stream_bytes.len() + 64);
-    if cb.x0.abs() > 1e-3 || cb.y0.abs() > 1e-3 {
-        combined.extend_from_slice(format!("q 1 0 0 1 {:.3} {:.3} cm\n", -cb.x0, -cb.y0).as_bytes());
-        combined.extend_from_slice(&stream_bytes);
-        combined.extend_from_slice(b"\nQ\n");
-    } else {
-        combined.extend_from_slice(&stream_bytes);
-    }
-    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&combined, 6);
-
     // Copy page `/Resources` (including inherited resources from ancestor `/Pages` nodes).
-    let res_val = if let Some(raw_res) = raw_page.raw().get_raw::<HObject<'_>>(b"Resources") {
+    let mut res_val = if let Some(raw_res) = raw_page.raw().get_raw::<HObject<'_>>(b"Resources") {
         copier.convert_maybe_ref(raw_res, builder, 1)?
     } else if let Some(inh) =
         find_inherited_entry(doc.raw_pdf().xref(), raw_page.raw(), b"Resources", limits.max_depth)
@@ -828,25 +1266,144 @@ fn page_to_form_xobject(
     } else {
         PdfVal::Dict(Vec::new())
     };
+    // If `/Resources` was an indirect reference, resolve a direct mutable dict so annotation
+    // appearance XObjects can be registered without mutating a shared dict.
+    if let PdfVal::Ref(res_id, _) = res_val {
+        res_val = builder
+            .get_object(res_id)
+            .cloned()
+            .filter(|v| matches!(v, PdfVal::Dict(_)))
+            .unwrap_or_else(|| PdfVal::Dict(Vec::new()));
+    }
 
-    let form_id = builder.add_object(PdfVal::Stream {
+    // Optional printable annotation appearances (`/AP /N`) drawn after page content in user space.
+    let mut annot_ops = String::new();
+    if include_annotations {
+        if let Some(annots) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
+            let xref = doc.raw_pdf().xref();
+            let mut ap_xobjs: Vec<(Vec<u8>, PdfVal)> = Vec::new();
+            let mut ap_seq = 0usize;
+            for elem in annots.raw_iter() {
+                let Some(adict) = (match elem {
+                    MaybeRef::Ref(r) => xref.get::<HDict<'_>>(r.into()),
+                    MaybeRef::NotRef(HObject::Dict(d)) => Some(d),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let flags = adict.get::<i32>(b"F").unwrap_or(0);
+                // Bit 2 (0x02) = Hidden, Bit 6 (0x20) = NoView; skip hidden annotations.
+                if (flags & 0x02) != 0 {
+                    continue;
+                }
+                let Some(rect) = adict.get::<HRect>(b"Rect") else {
+                    continue;
+                };
+                let rw = (rect.x1 - rect.x0).abs();
+                let rh = (rect.y1 - rect.y0).abs();
+                if rw < 0.01 || rh < 0.01 {
+                    continue;
+                }
+                let Some(ap_dict) = adict.get::<HDict<'_>>(b"AP") else {
+                    continue;
+                };
+                let normal_stream: Option<HStream<'_>> =
+                    if let Some(s) = ap_dict.get::<HStream<'_>>(b"N") {
+                        Some(s)
+                    } else if let Some(sub) = ap_dict.get::<HDict<'_>>(b"N") {
+                        adict
+                            .get::<HName<'_>>(b"AS")
+                            .and_then(|as_name| sub.get::<HStream<'_>>(as_name.as_ref()))
+                    } else {
+                        None
+                    };
+                let Some(ap_stream) = normal_stream else {
+                    continue;
+                };
+                let ap_bbox = ap_stream
+                    .dict()
+                    .get::<HRect>(b"BBox")
+                    .unwrap_or(HRect::new(0.0, 0.0, rw, rh));
+                let bw = (ap_bbox.x1 - ap_bbox.x0).abs().max(1e-3);
+                let bh = (ap_bbox.y1 - ap_bbox.y0).abs().max(1e-3);
+                let sx = rw / bw;
+                let sy = rh / bh;
+                let tx = rect.x0.min(rect.x1) - ap_bbox.x0.min(ap_bbox.x1) * sx;
+                let ty = rect.y0.min(rect.y1) - ap_bbox.y0.min(ap_bbox.y1) * sy;
+
+                let ap_val = copier.convert_stream(&ap_stream, builder, 1)?;
+                let ap_id = builder.try_add_object(ap_val)?;
+                ap_seq += 1;
+                let ap_name = format!("WqAp{ap_seq}");
+                ap_xobjs.push((ap_name.as_bytes().to_vec(), PdfVal::obj_ref(ap_id)));
+                annot_ops.push_str(&format!(
+                    "q\n{sx:.5} 0 0 {sy:.5} {tx:.3} {ty:.3} cm\n/{ap_name} Do\nQ\n"
+                ));
+            }
+
+            if !ap_xobjs.is_empty() {
+                // Merge annotation appearance XObjects into `res_val`'s `/XObject` dict.
+                let mut xobj_dict = match res_val.dict_get(b"XObject").cloned() {
+                    Some(PdfVal::Ref(id, _)) => builder
+                        .get_object(id)
+                        .cloned()
+                        .filter(|v| matches!(v, PdfVal::Dict(_)))
+                        .unwrap_or_else(|| PdfVal::Dict(Vec::new())),
+                    Some(d @ PdfVal::Dict(_)) => d,
+                    _ => PdfVal::Dict(Vec::new()),
+                };
+                for (k, v) in ap_xobjs {
+                    xobj_dict.dict_set(&k, v);
+                }
+                res_val.dict_set(b"XObject", xobj_dict);
+            }
+        }
+    }
+
+    // Transform source page user space `[cb.x0..cb.x1] x [cb.y0..cb.y1]` into upright visual space
+    // `[0..vis_w] x [0..vis_h]` applying BOTH CropBox origin shift AND `/Rotate`!
+    let (vis_w, vis_h, [a, b, c, d, e, f]) = match raw_page.rotation() {
+        Rotation::None => (cw, ch, [1.0, 0.0, 0.0, 1.0, -cb.x0, -cb.y0]),
+        Rotation::Horizontal => (ch, cw, [0.0, -1.0, 1.0, 0.0, -cb.y0, cb.x1]),
+        Rotation::Flipped => (cw, ch, [-1.0, 0.0, 0.0, -1.0, cb.x1, cb.y1]),
+        Rotation::FlippedHorizontal => (ch, cw, [0.0, 1.0, -1.0, 0.0, cb.y1, -cb.x0]),
+    };
+
+    let mut combined = Vec::with_capacity(stream_bytes.len() + annot_ops.len() + 128);
+    combined.extend_from_slice(
+        format!(
+            "q\n{a:.6} {b:.6} {c:.6} {d:.6} {e:.4} {f:.4} cm\n{x0:.4} {y0:.4} {cw:.4} {ch:.4} re W n\nq\n",
+            x0 = cb.x0,
+            y0 = cb.y0,
+        )
+        .as_bytes(),
+    );
+    combined.extend_from_slice(&stream_bytes);
+    combined.extend_from_slice(b"\nQ\n");
+    if !annot_ops.is_empty() {
+        combined.extend_from_slice(annot_ops.as_bytes());
+    }
+    combined.extend_from_slice(b"Q\n");
+
+    let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&combined, 6);
+    let form_id = builder.try_add_object(PdfVal::Stream {
         dict: vec![
             (b"Type".to_vec(), PdfVal::name(b"XObject")),
             (b"Subtype".to_vec(), PdfVal::name(b"Form")),
             (b"FormType".to_vec(), PdfVal::Int(1)),
-            (b"BBox".to_vec(), PdfVal::rect(0.0, 0.0, pw, ph)),
+            (b"BBox".to_vec(), PdfVal::rect(0.0, 0.0, vis_w, vis_h)),
             (b"Resources".to_vec(), res_val),
             (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
         ],
         data: compressed,
-    });
-    Ok((form_id, pw, ph))
+    })?;
+    Ok((form_id, vis_w, vis_h))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image_io::encode_jpeg;
+    use crate::image_io::{decode_image, encode_jpeg};
     use pdf_writer::{Content, Filter as WFilter, Name, Pdf as WPdf, Rect as WRect, Ref as WRef, Str};
 
     fn make_text_pdf(pages: &[&str]) -> Vec<u8> {
@@ -953,9 +1510,165 @@ mod tests {
     }
 
     #[test]
+    fn extract_embedded_images_enforces_budget_on_unused_bomb_and_handles_indexed_1bit_and_resampled_smask() {
+        // 1. Unused Flate bomb in page /Resources (never invoked by /Contents): MUST fail closed!
+        let bomb_raw = vec![0u8; 200_000];
+        let bomb_z = miniz_oxide::deflate::compress_to_vec_zlib(&bomb_raw, 9);
+        let mut bomb_pdf = WPdf::new();
+        bomb_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        bomb_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut im = bomb_pdf.image_xobject(WRef::new(4), &bomb_z);
+            im.width(200).height(200).bits_per_component(8);
+            im.color_space().device_rgb();
+            im.filter(WFilter::FlateDecode);
+        }
+        bomb_pdf.stream(WRef::new(5), b"");
+        bomb_pdf
+            .page(WRef::new(3))
+            .parent(WRef::new(2))
+            .media_box(WRect::new(0.0, 0.0, 200.0, 200.0))
+            .contents(WRef::new(5))
+            .resources()
+            .x_objects()
+            .pair(Name(b"UnusedBomb"), WRef::new(4));
+        let mut tight = Limits::standalone();
+        tight.max_stream_bytes = 64 * 1024;
+        tight.max_total_decompressed_bytes = 64 * 1024;
+        let bomb_doc = Document::open(bomb_pdf.finish(), tight).unwrap();
+        assert!(
+            matches!(extract_embedded_images(&bomb_doc, None), Err(Error::BudgetExceeded(_))),
+            "unused Flate bomb image must hit bounded extraction budget"
+        );
+
+        // 2. 1-bit Indexed image with inherited `/Resources` and a 2x2 `/SMask` on a 4x4 image!
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = raw.len();
+        raw.extend_from_slice(
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] /Resources << /XObject << /ImIdx 4 0 R >> >> >>\nendobj\n",
+        );
+        let off3 = raw.len();
+        raw.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n");
+        // 4x4 1-bit image: 1 byte per row = 4 bytes total; bit 0 = palette[0] (red), bit 1 = palette[1] (blue).
+        let img_data = [0xA0u8, 0x50, 0xA0, 0x50];
+        let off4 = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /BitsPerComponent 1 /ColorSpace [/Indexed /DeviceRGB 1 <FF00000000FF>] /SMask 5 0 R /Length {} >>\nstream\n",
+                img_data.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&img_data);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        // 2x2 8-bit SMask (different size from 4x4 parent -> resampled!)
+        let sm_data = [64u8, 255, 128, 0];
+        let off5 = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length {} >>\nstream\n",
+                sm_data.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&sm_data);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for off in [off1, off2, off3, off4, off5] {
+            raw.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        raw.extend_from_slice(b"trailer\n<< /Size 6 /Root 1 0 R >>\n");
+        raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        let doc = Document::open(raw, Limits::standalone()).unwrap();
+        let imgs = extract_embedded_images(&doc, None).unwrap();
+        assert_eq!(imgs.len(), 1, "must find image inside inherited /Resources");
+        let dec = decode_image(&imgs[0].bytes, Limits::standalone()).unwrap();
+        assert_eq!((dec.width, dec.height), (4, 4));
+        // Pixel (0,0) has bit=1 -> palette[1] = blue (0, 0, 255), alpha from SMask(0,0) = 64!
+        assert_eq!(&dec.pixels[0..3], &[0, 0, 255]);
+        assert_eq!(dec.alpha.as_ref().unwrap()[0], 64);
+    }
+
+    #[test]
+    fn imposition_handles_source_rotation_annotations_toggle_and_propagates_preflight_errors() {
+        // Source page rotated 90 degrees with a printable annotation appearance stream!
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = raw.len();
+        raw.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let off3 = raw.len();
+        raw.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] /Rotate 90 /Contents 4 0 R /Annots [6 0 R] /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        );
+        let s1 = b"BT /F1 12 Tf 20 100 Td (BODY_ROTATED) Tj ET";
+        let off4 = raw.len();
+        raw.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", s1.len()).as_bytes());
+        raw.extend_from_slice(s1);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off5 = raw.len();
+        raw.extend_from_slice(b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+        let off6 = raw.len();
+        raw.extend_from_slice(
+            b"6 0 obj\n<< /Type /Annot /Subtype /Stamp /Rect [10 10 100 50] /AP << /N 7 0 R >> >>\nendobj\n",
+        );
+        let ap_ops = b"BT /F1 10 Tf 5 10 Td (ANNOT_APPEARANCE) Tj ET";
+        let off7 = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "7 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 90 40] /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n",
+                ap_ops.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(ap_ops);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
+        for off in [off1, off2, off3, off4, off5, off6, off7] {
+            raw.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        raw.extend_from_slice(b"trailer\n<< /Size 8 /Root 1 0 R >>\n");
+        raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        let doc = Document::open(raw, Limits::standalone()).unwrap();
+        let with_annots = impose_for_print(
+            &doc,
+            None,
+            PrintOptions {
+                include_annotations: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let d_with = Document::open(with_annots, Limits::standalone()).unwrap();
+        let t_with = d_with.page_text(0).unwrap().text.clone();
+        assert!(t_with.contains("BODY_ROTATED"));
+        assert!(t_with.contains("ANNOT_APPEARANCE"), "include_annotations: true must render /AP /N");
+
+        let without_annots = impose_for_print(
+            &doc,
+            None,
+            PrintOptions {
+                include_annotations: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let d_without = Document::open(without_annots, Limits::standalone()).unwrap();
+        let t_without = d_without.page_text(0).unwrap().text.clone();
+        assert!(t_without.contains("BODY_ROTATED"));
+        assert!(!t_without.contains("ANNOT_APPEARANCE"), "include_annotations: false must omit /AP /N");
+    }
+
+    #[test]
     fn booklet_spreads_and_n_up_imposition_produce_valid_vector_pdfs() {
-        // 6 pages -> padded to 8 -> 2 physical sheets (4 spreads):
-        // LTR: (None[7], Some(0)), (Some(1), None[6]), (Some(5), Some(2)), (Some(3), Some(4))
         let ltr = compute_booklet_spreads(6, false);
         assert_eq!(
             ltr,
@@ -966,7 +1679,6 @@ mod tests {
                 (Some(3), Some(4)),
             ]
         );
-        // RTL: mirrored binding!
         let rtl = compute_booklet_spreads(6, true);
         assert_eq!(
             rtl,

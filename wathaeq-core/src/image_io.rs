@@ -366,32 +366,84 @@ fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
 
     match color_type {
         0 => {
+            if !trns.is_empty() && trns.len() != 2 {
+                return Err(Error::InvalidPdf(
+                    "invalid grayscale PNG tRNS chunk length (expected 2 bytes)".to_string(),
+                ));
+            }
+            let trns_key = (trns.len() == 2).then(|| u16::from_be_bytes([trns[0], trns[1]]));
             let mut pixels = Vec::with_capacity(pixel_count);
+            let mut alpha = trns_key.map(|_| Vec::with_capacity(pixel_count));
+            let mut has_transparent = false;
             for chunk in unfiltered.chunks_exact(bytes_per_sample) {
+                let sample_u16 = if bytes_per_sample == 2 {
+                    u16::from_be_bytes([chunk[0], chunk[1]])
+                } else {
+                    u16::from(chunk[0])
+                };
                 pixels.push(chunk[0]);
+                if let (Some(key), Some(a_buf)) = (trns_key, alpha.as_mut()) {
+                    if sample_u16 == key {
+                        a_buf.push(0);
+                        has_transparent = true;
+                    } else {
+                        a_buf.push(255);
+                    }
+                }
             }
             Ok(DecodedImage {
                 width,
                 height,
                 color: ImageColor::Gray,
                 pixels,
-                alpha: None,
+                alpha: if has_transparent { alpha } else { None },
                 raw_jpeg: None,
             })
         }
         2 => {
+            if !trns.is_empty() && trns.len() != 6 {
+                return Err(Error::InvalidPdf(
+                    "invalid RGB PNG tRNS chunk length (expected 6 bytes)".to_string(),
+                ));
+            }
+            let trns_key = (trns.len() == 6).then(|| {
+                (
+                    u16::from_be_bytes([trns[0], trns[1]]),
+                    u16::from_be_bytes([trns[2], trns[3]]),
+                    u16::from_be_bytes([trns[4], trns[5]]),
+                )
+            });
             let mut pixels = Vec::with_capacity(pixel_count * 3);
+            let mut alpha = trns_key.map(|_| Vec::with_capacity(pixel_count));
+            let mut has_transparent = false;
             for chunk in unfiltered.chunks_exact(3 * bytes_per_sample) {
+                let (sr, sg, sb) = if bytes_per_sample == 2 {
+                    (
+                        u16::from_be_bytes([chunk[0], chunk[1]]),
+                        u16::from_be_bytes([chunk[2], chunk[3]]),
+                        u16::from_be_bytes([chunk[4], chunk[5]]),
+                    )
+                } else {
+                    (u16::from(chunk[0]), u16::from(chunk[1]), u16::from(chunk[2]))
+                };
                 pixels.push(chunk[0]);
                 pixels.push(chunk[bytes_per_sample]);
                 pixels.push(chunk[2 * bytes_per_sample]);
+                if let (Some((kr, kg, kb)), Some(a_buf)) = (trns_key, alpha.as_mut()) {
+                    if sr == kr && sg == kg && sb == kb {
+                        a_buf.push(0);
+                        has_transparent = true;
+                    } else {
+                        a_buf.push(255);
+                    }
+                }
             }
             Ok(DecodedImage {
                 width,
                 height,
                 color: ImageColor::Rgb,
                 pixels,
-                alpha: None,
+                alpha: if has_transparent { alpha } else { None },
                 raw_jpeg: None,
             })
         }
@@ -1126,6 +1178,7 @@ impl Vp8lPrefixCode {
         let mut max_bits = 0u32;
         let mut non_zero = 0usize;
         let mut last_sym = 0u16;
+        let mut bl_count = [0u32; 16];
         for (sym, &len) in lengths.iter().enumerate() {
             if len > 15 {
                 return Err(Error::InvalidPdf("VP8L Huffman code length > 15".to_string()));
@@ -1134,21 +1187,33 @@ impl Vp8lPrefixCode {
                 non_zero += 1;
                 last_sym = sym as u16;
                 max_bits = max_bits.max(u32::from(len));
-            }
-        }
-        if non_zero == 0 {
-            return Ok(Self::Single(0));
-        }
-        if non_zero == 1 {
-            return Ok(Self::Single(last_sym));
-        }
-
-        let mut bl_count = [0u32; 16];
-        for &len in lengths {
-            if len > 0 {
                 bl_count[usize::from(len)] += 1;
             }
         }
+        if non_zero == 0 {
+            return Err(Error::InvalidPdf("empty VP8L Huffman tree".to_string()));
+        }
+        if non_zero == 1 {
+            // Single-symbol canonical tree must have code length 1 (RFC 9649 §4.1).
+            if max_bits != 1 {
+                return Err(Error::InvalidPdf(
+                    "invalid single-symbol VP8L Huffman code length".to_string(),
+                ));
+            }
+            return Ok(Self::Single(last_sym));
+        }
+
+        // Verify exact canonical Kraft sum == 2^15 (rejects both over-subscribed and incomplete trees).
+        let mut kraft: u32 = 0;
+        for (bits, &cnt) in bl_count.iter().enumerate().skip(1) {
+            kraft = kraft.saturating_add(cnt.saturating_mul(1u32 << (15 - bits)));
+        }
+        if kraft != (1u32 << 15) {
+            return Err(Error::InvalidPdf(
+                "invalid VP8L Huffman tree (incomplete or over-subscribed)".to_string(),
+            ));
+        }
+
         let mut next_code = [0u32; 16];
         let mut code = 0u32;
         for bits in 1..=15 {
@@ -1164,7 +1229,6 @@ impl Vp8lPrefixCode {
             }
             let c = next_code[usize::from(len)];
             next_code[usize::from(len)] += 1;
-            // Reverse `len` bits to LSB-first order
             let rev = (c.reverse_bits() >> (32 - u32::from(len))) as usize;
             let step = 1usize << len;
             let mut idx = rev;
@@ -1201,11 +1265,21 @@ fn read_vp8l_prefix_code(br: &mut LsbBitReader<'_>, alphabet_size: usize) -> Res
         let num_symbols = br.read(1)? + 1;
         let is_first_8bits = br.read(1)?;
         let sym0 = br.read(if is_first_8bits == 1 { 8 } else { 1 })? as u16;
+        if usize::from(sym0) >= alphabet_size {
+            return Err(Error::InvalidPdf(
+                "VP8L simple prefix symbol exceeds alphabet size".to_string(),
+            ));
+        }
         if num_symbols == 1 {
             return Ok(Vp8lPrefixCode::Single(sym0));
         }
         let sym1 = br.read(8)? as u16;
-        let mut lengths = vec![0u8; alphabet_size.max(usize::from(sym0).max(usize::from(sym1)) + 1)];
+        if usize::from(sym1) >= alphabet_size || sym1 == sym0 {
+            return Err(Error::InvalidPdf(
+                "VP8L simple prefix second symbol invalid or duplicate".to_string(),
+            ));
+        }
+        let mut lengths = vec![0u8; alphabet_size];
         lengths[usize::from(sym0)] = 1;
         lengths[usize::from(sym1)] = 1;
         return Vp8lPrefixCode::from_lengths(&lengths);
@@ -1278,6 +1352,11 @@ fn read_vp8l_prefix_code(br: &mut LsbBitReader<'_>, alphabet_size: usize) -> Res
 }
 
 fn decode_vp8l_length_or_dist(br: &mut LsbBitReader<'_>, prefix_code: u16) -> Result<usize> {
+    if prefix_code >= 40 {
+        return Err(Error::InvalidPdf(
+            "VP8L LZ77 prefix code out of bounds (>= 40)".to_string(),
+        ));
+    }
     if prefix_code < 4 {
         return Ok(usize::from(prefix_code) + 1);
     }
@@ -1285,6 +1364,218 @@ fn decode_vp8l_length_or_dist(br: &mut LsbBitReader<'_>, prefix_code: u16) -> Re
     let offset = (2 + usize::from(prefix_code & 1)) << extra_bits;
     let extra = br.read(extra_bits)? as usize;
     Ok(offset + extra + 1)
+}
+
+struct Vp8lPrefixGroup {
+    green: Vp8lPrefixCode,
+    red: Vp8lPrefixCode,
+    blue: Vp8lPrefixCode,
+    alpha: Vp8lPrefixCode,
+    dist: Vp8lPrefixCode,
+}
+
+enum Vp8lTransform {
+    Predictor {
+        size_bits: u32,
+        blocks_w: usize,
+        data: Vec<u32>,
+    },
+    Color {
+        size_bits: u32,
+        blocks_w: usize,
+        data: Vec<u32>,
+    },
+    SubtractGreen,
+    ColorIndexing {
+        orig_width: usize,
+        bits_per_pixel: u32,
+        palette: Vec<u32>,
+    },
+}
+
+fn vp8l_sub_size(dim: usize, size_bits: u32) -> usize {
+    (dim + (1usize << size_bits) - 1) >> size_bits
+}
+
+fn decode_vp8l_image_stream(
+    br: &mut LsbBitReader<'_>,
+    width: usize,
+    height: usize,
+    is_top_level: bool,
+    limits: Limits,
+    work_budget: &mut usize,
+) -> Result<Vec<u32>> {
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| Error::BudgetExceeded("VP8L image dimensions overflow".to_string()))?;
+    let bytes_needed = pixel_count.saturating_mul(4);
+    if bytes_needed > *work_budget {
+        return Err(Error::BudgetExceeded(
+            "VP8L decoded image work exceeds stream budget".to_string(),
+        ));
+    }
+    *work_budget -= bytes_needed;
+
+    let color_cache_bits = if br.read(1)? == 1 {
+        let bits = br.read(4)?;
+        if !(1..=11).contains(&bits) {
+            return Err(Error::InvalidPdf("invalid VP8L color cache bits".to_string()));
+        }
+        bits
+    } else {
+        0
+    };
+    let mut color_cache = if color_cache_bits > 0 {
+        vec![0u32; 1usize << color_cache_bits]
+    } else {
+        Vec::new()
+    };
+
+    // Optional meta prefix codes (entropy image) on top-level image.
+    let (huffman_bits, meta_w, meta_img, num_groups) = if is_top_level && br.read(1)? == 1 {
+        let hbits = br.read(3)? + 2;
+        let mw = vp8l_sub_size(width, hbits);
+        let mh = vp8l_sub_size(height, hbits);
+        let mimg = decode_vp8l_image_stream(br, mw, mh, false, limits, work_budget)?;
+        let mut max_gid = 0usize;
+        for &px in &mimg {
+            let gid = ((px >> 8) & 0xFFFF) as usize;
+            max_gid = max_gid.max(gid);
+        }
+        let n_groups = max_gid + 1;
+        if n_groups > 4096 {
+            return Err(Error::BudgetExceeded(
+                "VP8L meta prefix group count exceeds budget".to_string(),
+            ));
+        }
+        (hbits, mw, Some(mimg), n_groups)
+    } else {
+        (0u32, 0usize, None, 1usize)
+    };
+
+    let green_alphabet =
+        256 + 24 + if color_cache_bits > 0 { 1usize << color_cache_bits } else { 0 };
+    let mut groups = Vec::with_capacity(num_groups);
+    for _ in 0..num_groups {
+        groups.push(Vp8lPrefixGroup {
+            green: read_vp8l_prefix_code(br, green_alphabet)?,
+            red: read_vp8l_prefix_code(br, 256)?,
+            blue: read_vp8l_prefix_code(br, 256)?,
+            alpha: read_vp8l_prefix_code(br, 256)?,
+            dist: read_vp8l_prefix_code(br, 40)?,
+        });
+    }
+
+    let mut argb = Vec::with_capacity(pixel_count);
+    while argb.len() < pixel_count {
+        let group = if let Some(ref mimg) = meta_img {
+            let pos = argb.len();
+            let x = pos % width;
+            let y = pos / width;
+            let mpx = mimg[(y >> huffman_bits) * meta_w + (x >> huffman_bits)];
+            let gid = ((mpx >> 8) & 0xFFFF) as usize;
+            &groups[gid]
+        } else {
+            &groups[0]
+        };
+
+        let sym = group.green.decode(br)?;
+        if sym < 256 {
+            let g = sym as u8;
+            let r = group.red.decode(br)? as u8;
+            let b = group.blue.decode(br)? as u8;
+            let a = group.alpha.decode(br)? as u8;
+            let px = (u32::from(a) << 24)
+                | (u32::from(r) << 16)
+                | (u32::from(g) << 8)
+                | u32::from(b);
+            argb.push(px);
+            if color_cache_bits > 0 {
+                let hash = (px.wrapping_mul(0x1E35_A7BD)) >> (32 - color_cache_bits);
+                color_cache[hash as usize] = px;
+            }
+        } else if sym < 256 + 24 {
+            let length = decode_vp8l_length_or_dist(br, sym - 256)?;
+            let dist_sym = group.dist.decode(br)?;
+            let dist_code_val = decode_vp8l_length_or_dist(br, dist_sym)?;
+            let dist = vp8l_plane_code_to_distance(width, dist_code_val);
+            if dist == 0 || dist > argb.len() {
+                return Err(Error::InvalidPdf("invalid VP8L backward distance".to_string()));
+            }
+            for _ in 0..length {
+                if argb.len() >= pixel_count {
+                    break;
+                }
+                let px = argb[argb.len() - dist];
+                argb.push(px);
+                if color_cache_bits > 0 {
+                    let hash = (px.wrapping_mul(0x1E35_A7BD)) >> (32 - color_cache_bits);
+                    color_cache[hash as usize] = px;
+                }
+            }
+        } else {
+            let idx = usize::from(sym - 280);
+            let px = *color_cache.get(idx).ok_or_else(|| {
+                Error::InvalidPdf("VP8L color cache index out of bounds".to_string())
+            })?;
+            argb.push(px);
+        }
+    }
+    Ok(argb)
+}
+
+fn vp8l_add_pixels(a: u32, b: u32) -> u32 {
+    let aa = ((a >> 24) as u8).wrapping_add((b >> 24) as u8);
+    let ar = ((a >> 16) as u8).wrapping_add((b >> 16) as u8);
+    let ag = ((a >> 8) as u8).wrapping_add((b >> 8) as u8);
+    let ab = (a as u8).wrapping_add(b as u8);
+    (u32::from(aa) << 24) | (u32::from(ar) << 16) | (u32::from(ag) << 8) | u32::from(ab)
+}
+
+fn vp8l_avg2(a: u32, b: u32) -> u32 {
+    let ch = |shift: u32| -> u32 {
+        let va = (a >> shift) & 0xFF;
+        let vb = (b >> shift) & 0xFF;
+        ((va + vb) >> 1) << shift
+    };
+    ch(24) | ch(16) | ch(8) | ch(0)
+}
+
+fn vp8l_clamp_add_sub_full(a: u32, b: u32, c: u32) -> u32 {
+    let ch = |shift: u32| -> u32 {
+        let va = ((a >> shift) & 0xFF) as i32;
+        let vb = ((b >> shift) & 0xFF) as i32;
+        let vc = ((c >> shift) & 0xFF) as i32;
+        ((va + vb - vc).clamp(0, 255) as u32) << shift
+    };
+    ch(24) | ch(16) | ch(8) | ch(0)
+}
+
+fn vp8l_clamp_add_sub_half(a: u32, b: u32) -> u32 {
+    let ch = |shift: u32| -> u32 {
+        let va = ((a >> shift) & 0xFF) as i32;
+        let vb = ((b >> shift) & 0xFF) as i32;
+        ((va + (va - vb) / 2).clamp(0, 255) as u32) << shift
+    };
+    ch(24) | ch(16) | ch(8) | ch(0)
+}
+
+fn vp8l_select(left: u32, top: u32, top_left: u32) -> u32 {
+    let mut pa = 0i32;
+    let mut pb = 0i32;
+    for shift in [0, 8, 16, 24] {
+        let l = ((left >> shift) & 0xFF) as i32;
+        let t = ((top >> shift) & 0xFF) as i32;
+        let tl = ((top_left >> shift) & 0xFF) as i32;
+        let p = l + t - tl;
+        pa += (p - l).abs();
+        pb += (p - t).abs();
+    }
+    if pa <= pb { left } else { top }
+}
+
+fn vp8l_color_transform_delta(t: i8, c: i8) -> u8 {
+    ((i32::from(t) * i32::from(c)) >> 5) as u8
 }
 
 fn decode_webp(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
@@ -1334,84 +1625,194 @@ fn decode_webp(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
     }
 
     let mut br = LsbBitReader::new(&vp8l[5..]);
-    let mut subtract_green = false;
+    let mut cur_width = width as usize;
+    let cur_height = height as usize;
+    let mut seen_transforms = [false; 4];
+    let mut transforms: Vec<Vp8lTransform> = Vec::new();
+    // Aggregate work budget across main image + sub-transform images (2x stream budget).
+    let mut work_budget = limits.max_stream_bytes.saturating_mul(2);
+
     while br.read(1)? == 1 {
-        let transform_type = br.read(2)?;
-        if transform_type == 2 {
-            subtract_green = true;
-        } else {
-            return Err(Error::InvalidPdf(format!(
-                "unsupported VP8L transform type {transform_type}"
-            )));
+        let t_type = br.read(2)? as usize;
+        if seen_transforms[t_type] {
+            return Err(Error::InvalidPdf("duplicate VP8L transform type".to_string()));
+        }
+        seen_transforms[t_type] = true;
+        match t_type {
+            0 => {
+                let size_bits = br.read(3)? + 2;
+                let bw = vp8l_sub_size(cur_width, size_bits);
+                let bh = vp8l_sub_size(cur_height, size_bits);
+                let data = decode_vp8l_image_stream(&mut br, bw, bh, false, limits, &mut work_budget)?;
+                transforms.push(Vp8lTransform::Predictor {
+                    size_bits,
+                    blocks_w: bw,
+                    data,
+                });
+            }
+            1 => {
+                let size_bits = br.read(3)? + 2;
+                let bw = vp8l_sub_size(cur_width, size_bits);
+                let bh = vp8l_sub_size(cur_height, size_bits);
+                let data = decode_vp8l_image_stream(&mut br, bw, bh, false, limits, &mut work_budget)?;
+                transforms.push(Vp8lTransform::Color {
+                    size_bits,
+                    blocks_w: bw,
+                    data,
+                });
+            }
+            2 => {
+                transforms.push(Vp8lTransform::SubtractGreen);
+            }
+            3 => {
+                let table_size = (br.read(8)? + 1) as usize;
+                let mut palette =
+                    decode_vp8l_image_stream(&mut br, table_size, 1, false, limits, &mut work_budget)?;
+                for i in 1..palette.len() {
+                    palette[i] = vp8l_add_pixels(palette[i], palette[i - 1]);
+                }
+                let bits_per_pixel = if table_size <= 2 {
+                    1
+                } else if table_size <= 4 {
+                    2
+                } else if table_size <= 16 {
+                    4
+                } else {
+                    8
+                };
+                let orig_width = cur_width;
+                let width_bits = match bits_per_pixel {
+                    1 => 3,
+                    2 => 2,
+                    4 => 1,
+                    _ => 0,
+                };
+                cur_width = vp8l_sub_size(cur_width, width_bits);
+                transforms.push(Vp8lTransform::ColorIndexing {
+                    orig_width,
+                    bits_per_pixel,
+                    palette,
+                });
+            }
+            _ => unreachable!(),
         }
     }
 
-    let color_cache_bits = if br.read(1)? == 1 {
-        let bits = br.read(4)?;
-        if !(1..=11).contains(&bits) {
-            return Err(Error::InvalidPdf("invalid VP8L color cache bits".to_string()));
-        }
-        bits
-    } else {
-        0
-    };
-    let mut color_cache = if color_cache_bits > 0 {
-        vec![0u32; 1usize << color_cache_bits]
-    } else {
-        Vec::new()
-    };
+    let mut argb = decode_vp8l_image_stream(
+        &mut br,
+        cur_width,
+        cur_height,
+        true,
+        limits,
+        &mut work_budget,
+    )?;
+    let mut img_w = cur_width;
 
-    if br.read(1)? == 1 {
-        return Err(Error::InvalidPdf("VP8L meta prefix codes not supported".to_string()));
-    }
-
-    let green_alphabet = 256 + 24 + if color_cache_bits > 0 { 1usize << color_cache_bits } else { 0 };
-    let green_code = read_vp8l_prefix_code(&mut br, green_alphabet)?;
-    let red_code = read_vp8l_prefix_code(&mut br, 256)?;
-    let blue_code = read_vp8l_prefix_code(&mut br, 256)?;
-    let alpha_code = read_vp8l_prefix_code(&mut br, 256)?;
-    let dist_code = read_vp8l_prefix_code(&mut br, 40)?;
-
-    let mut argb = Vec::with_capacity(pixel_count);
-    while argb.len() < pixel_count {
-        let sym = green_code.decode(&mut br)?;
-        if sym < 256 {
-            let g = sym as u8;
-            let r = red_code.decode(&mut br)? as u8;
-            let b = blue_code.decode(&mut br)? as u8;
-            let a = alpha_code.decode(&mut br)? as u8;
-            let px = (u32::from(a) << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-            argb.push(px);
-            if color_cache_bits > 0 {
-                let hash = (px.wrapping_mul(0x1E35_A7BD)) >> (32 - color_cache_bits);
-                color_cache[hash as usize] = px;
-            }
-        } else if sym < 256 + 24 {
-            let length = decode_vp8l_length_or_dist(&mut br, sym - 256)?;
-            let dist_sym = dist_code.decode(&mut br)?;
-            let dist_code_val = decode_vp8l_length_or_dist(&mut br, dist_sym)?;
-            // Simple linear distance for distance_code > 120; plane-code lookup for <= 120
-            let dist = vp8l_plane_code_to_distance(width as usize, dist_code_val);
-            if dist == 0 || dist > argb.len() {
-                return Err(Error::InvalidPdf("invalid VP8L backward distance".to_string()));
-            }
-            for _ in 0..length {
-                if argb.len() >= pixel_count {
-                    break;
-                }
-                let px = argb[argb.len() - dist];
-                argb.push(px);
-                if color_cache_bits > 0 {
-                    let hash = (px.wrapping_mul(0x1E35_A7BD)) >> (32 - color_cache_bits);
-                    color_cache[hash as usize] = px;
+    // Apply inverse transforms in reverse order (RFC 9649 §3).
+    for tr in transforms.into_iter().rev() {
+        match tr {
+            Vp8lTransform::SubtractGreen => {
+                for px in &mut argb {
+                    let a = *px & 0xFF00_0000;
+                    let g = ((*px >> 8) & 0xFF) as u8;
+                    let r = (((*px >> 16) & 0xFF) as u8).wrapping_add(g);
+                    let b = ((*px & 0xFF) as u8).wrapping_add(g);
+                    *px = a | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
                 }
             }
-        } else {
-            let idx = usize::from(sym - 280);
-            let px = *color_cache
-                .get(idx)
-                .ok_or_else(|| Error::InvalidPdf("VP8L color cache index out of bounds".to_string()))?;
-            argb.push(px);
+            Vp8lTransform::Color {
+                size_bits,
+                blocks_w,
+                data,
+            } => {
+                for y in 0..cur_height {
+                    for x in 0..img_w {
+                        let m = data[(y >> size_bits) * blocks_w + (x >> size_bits)];
+                        let g_to_r = (m & 0xFF) as i8;
+                        let g_to_b = ((m >> 8) & 0xFF) as i8;
+                        let r_to_b = ((m >> 16) & 0xFF) as i8;
+                        let px = argb[y * img_w + x];
+                        let a = px & 0xFF00_0000;
+                        let g = ((px >> 8) & 0xFF) as u8;
+                        let mut r = ((px >> 16) & 0xFF) as u8;
+                        let mut b = (px & 0xFF) as u8;
+                        r = r.wrapping_add(vp8l_color_transform_delta(g_to_r, g as i8));
+                        b = b.wrapping_add(vp8l_color_transform_delta(g_to_b, g as i8));
+                        b = b.wrapping_add(vp8l_color_transform_delta(r_to_b, r as i8));
+                        argb[y * img_w + x] =
+                            a | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                    }
+                }
+            }
+            Vp8lTransform::Predictor {
+                size_bits,
+                blocks_w,
+                data,
+            } => {
+                if !argb.is_empty() {
+                    argb[0] = vp8l_add_pixels(argb[0], 0xFF00_0000);
+                }
+                for x in 1..img_w {
+                    argb[x] = vp8l_add_pixels(argb[x], argb[x - 1]);
+                }
+                for y in 1..cur_height {
+                    argb[y * img_w] = vp8l_add_pixels(argb[y * img_w], argb[(y - 1) * img_w]);
+                    for x in 1..img_w {
+                        let mode = ((data[(y >> size_bits) * blocks_w + (x >> size_bits)] >> 8)
+                            & 0xFF) as u8;
+                        let left = argb[y * img_w + x - 1];
+                        let top = argb[(y - 1) * img_w + x];
+                        let tl = argb[(y - 1) * img_w + x - 1];
+                        let tr_px = if x + 1 < img_w {
+                            argb[(y - 1) * img_w + x + 1]
+                        } else {
+                            argb[y * img_w]
+                        };
+                        let pred = match mode {
+                            0 => 0xFF00_0000,
+                            1 => left,
+                            2 => top,
+                            3 => tr_px,
+                            4 => tl,
+                            5 => vp8l_avg2(vp8l_avg2(left, tr_px), top),
+                            6 => vp8l_avg2(left, tl),
+                            7 => vp8l_avg2(left, top),
+                            8 => vp8l_avg2(tl, top),
+                            9 => vp8l_avg2(top, tr_px),
+                            10 => vp8l_avg2(vp8l_avg2(left, tl), vp8l_avg2(top, tr_px)),
+                            11 => vp8l_select(left, top, tl),
+                            12 => vp8l_clamp_add_sub_full(left, top, tl),
+                            13 => vp8l_clamp_add_sub_half(vp8l_avg2(left, top), tl),
+                            _ => {
+                                return Err(Error::InvalidPdf(format!(
+                                    "invalid VP8L predictor mode {mode}"
+                                )));
+                            }
+                        };
+                        argb[y * img_w + x] = vp8l_add_pixels(argb[y * img_w + x], pred);
+                    }
+                }
+            }
+            Vp8lTransform::ColorIndexing {
+                orig_width,
+                bits_per_pixel,
+                palette,
+            } => {
+                let mut unpacked = vec![0u32; orig_width * cur_height];
+                let mask = (1u32 << bits_per_pixel) - 1;
+                let pixels_per_slot = (8 / bits_per_pixel) as usize;
+                for y in 0..cur_height {
+                    for x in 0..orig_width {
+                        let packed = argb[y * img_w + x / pixels_per_slot];
+                        let green_byte = (packed >> 8) & 0xFF;
+                        let shift = (x % pixels_per_slot) as u32 * bits_per_pixel;
+                        let idx = ((green_byte >> shift) & mask) as usize;
+                        unpacked[y * orig_width + x] = palette.get(idx).copied().unwrap_or(0);
+                    }
+                }
+                argb = unpacked;
+                img_w = orig_width;
+            }
         }
     }
 
@@ -1420,13 +1821,9 @@ fn decode_webp(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
     let mut has_alpha = false;
     for px in argb {
         let a = ((px >> 24) & 0xFF) as u8;
-        let mut r = ((px >> 16) & 0xFF) as u8;
+        let r = ((px >> 16) & 0xFF) as u8;
         let g = ((px >> 8) & 0xFF) as u8;
-        let mut b = (px & 0xFF) as u8;
-        if subtract_green {
-            r = r.wrapping_add(g);
-            b = b.wrapping_add(g);
-        }
+        let b = (px & 0xFF) as u8;
         pixels.push(r);
         pixels.push(g);
         pixels.push(b);
@@ -1595,6 +1992,9 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
     let mut strip_offsets: Vec<u32> = Vec::new();
     let mut strip_counts: Vec<u32> = Vec::new();
     let mut samples_per_pixel = 1u32;
+    let mut planar_config = 1u32;
+    let mut predictor = 1u32;
+    let mut extra_samples: Vec<u32> = Vec::new();
 
     for idx in 0..entry_count {
         let off = ifd_off + 2 + idx * 12;
@@ -1635,11 +2035,32 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
                 }
             }
             279 => strip_counts = read_tiff_u32_array(bytes, le, ftype, count, val_off)?,
+            284 => {
+                if let Some(&v) = read_tiff_u32_array(bytes, le, ftype, count, val_off)?.first() {
+                    planar_config = v;
+                }
+            }
+            317 => {
+                if let Some(&v) = read_tiff_u32_array(bytes, le, ftype, count, val_off)?.first() {
+                    predictor = v;
+                }
+            }
+            338 => extra_samples = read_tiff_u32_array(bytes, le, ftype, count, val_off)?,
             _ => {}
         }
     }
 
     let pixel_count = check_image_dims(width, height, limits)?;
+    if planar_config != 1 {
+        return Err(Error::InvalidPdf(format!(
+            "unsupported TIFF PlanarConfiguration {planar_config} (only chunky=1 is supported)"
+        )));
+    }
+    if !matches!(predictor, 1 | 2) {
+        return Err(Error::InvalidPdf(format!(
+            "unsupported TIFF Predictor {predictor} (only 1=none and 2=horizontal differencing are supported)"
+        )));
+    }
     if !bits_per_sample.iter().all(|&b| b == 8) {
         return Err(Error::InvalidPdf(
             "only 8-bit Baseline TIFF samples are supported".to_string(),
@@ -1654,6 +2075,20 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
             "unsupported TIFF photometric={photometric} samples_per_pixel={spp}"
         )));
     }
+    let associated_alpha = if matches!((photometric, spp), (0 | 1, 2) | (2, 4)) {
+        match extra_samples.first().copied() {
+            Some(1) => true,          // Associated (premultiplied) alpha -> unpremultiply!
+            Some(0 | 2) | None => false, // Unassociated / unspecified alpha
+            Some(other) => {
+                return Err(Error::InvalidPdf(format!(
+                    "unsupported TIFF ExtraSamples value {other}"
+                )));
+            }
+        }
+    } else {
+        false
+    };
+
     let expected_raw = pixel_count
         .checked_mul(spp)
         .ok_or_else(|| Error::BudgetExceeded("TIFF raw size overflow".to_string()))?;
@@ -1661,11 +2096,24 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
         return Err(Error::BudgetExceeded("TIFF decoded buffer exceeds stream budget".to_string()));
     }
 
+    // Enforce aggregate strip input + output work budget so repeated strips cannot bypass limits!
+    let mut cumulative_work = 0usize;
+    let work_cap = limits.max_stream_bytes.saturating_mul(2);
     let mut raw = Vec::with_capacity(expected_raw);
     for (&so, &sc) in strip_offsets.iter().zip(strip_counts.iter()) {
+        if raw.len() >= expected_raw {
+            break;
+        }
         let start = so as usize;
+        let count = sc as usize;
+        cumulative_work = cumulative_work.saturating_add(count.max(1));
+        if cumulative_work > work_cap {
+            return Err(Error::BudgetExceeded(
+                "TIFF cumulative strip processing exceeded stream budget".to_string(),
+            ));
+        }
         let end = start
-            .checked_add(sc as usize)
+            .checked_add(count)
             .ok_or_else(|| Error::InvalidPdf("TIFF strip offset overflow".to_string()))?;
         let strip = bytes
             .get(start..end)
@@ -1673,19 +2121,28 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
         let remaining = expected_raw.saturating_sub(raw.len());
         match compression {
             1 => {
-                if strip.len() > remaining {
-                    raw.extend_from_slice(&strip[..remaining]);
-                } else {
-                    raw.extend_from_slice(strip);
-                }
+                let take = strip.len().min(remaining);
+                raw.extend_from_slice(&strip[..take]);
             }
             32773 => {
                 let dec = decode_packbits(strip, remaining)?;
+                cumulative_work = cumulative_work.saturating_add(dec.len());
+                if cumulative_work > work_cap {
+                    return Err(Error::BudgetExceeded(
+                        "TIFF cumulative decoded strip bytes exceeded budget".to_string(),
+                    ));
+                }
                 raw.extend_from_slice(&dec);
             }
             8 | 32946 => {
                 let dec = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(strip, remaining)
                     .map_err(|_| Error::InvalidPdf("TIFF Deflate strip decode failed".to_string()))?;
+                cumulative_work = cumulative_work.saturating_add(dec.len());
+                if cumulative_work > work_cap {
+                    return Err(Error::BudgetExceeded(
+                        "TIFF cumulative decoded strip bytes exceeded budget".to_string(),
+                    ));
+                }
                 raw.extend_from_slice(&dec);
             }
             _ => {
@@ -1699,6 +2156,26 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
         return Err(Error::InvalidPdf("truncated TIFF image strips".to_string()));
     }
     raw.truncate(expected_raw);
+
+    // Undo TIFF Predictor 2 (horizontal differencing per row).
+    if predictor == 2 {
+        let row_bytes = (width as usize) * spp;
+        for row in raw.chunks_exact_mut(row_bytes) {
+            for i in spp..row_bytes {
+                row[i] = row[i].wrapping_add(row[i - spp]);
+            }
+        }
+    }
+
+    let unpremul = |c: u8, a: u8| -> u8 {
+        if !associated_alpha || a == 255 {
+            c
+        } else if a == 0 {
+            0
+        } else {
+            ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+        }
+    };
 
     match (photometric, spp) {
         (0, 1) => {
@@ -1728,11 +2205,13 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
             let mut alpha = Vec::with_capacity(pixel_count);
             let mut has_alpha = false;
             for pair in raw.as_chunks::<2>().0 {
-                pixels.push(if invert { 255 - pair[0] } else { pair[0] });
-                if pair[1] != 255 {
+                let a = pair[1];
+                let g = unpremul(if invert { 255 - pair[0] } else { pair[0] }, a);
+                pixels.push(g);
+                if a != 255 {
                     has_alpha = true;
                 }
-                alpha.push(pair[1]);
+                alpha.push(a);
             }
             Ok(DecodedImage {
                 width,
@@ -1756,11 +2235,14 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
             let mut alpha = Vec::with_capacity(pixel_count);
             let mut has_alpha = false;
             for quad in raw.as_chunks::<4>().0 {
-                pixels.extend_from_slice(&quad[0..3]);
-                if quad[3] != 255 {
+                let a = quad[3];
+                pixels.push(unpremul(quad[0], a));
+                pixels.push(unpremul(quad[1], a));
+                pixels.push(unpremul(quad[2], a));
+                if a != 255 {
                     has_alpha = true;
                 }
-                alpha.push(quad[3]);
+                alpha.push(a);
             }
             Ok(DecodedImage {
                 width,
@@ -1894,5 +2376,89 @@ mod tests {
         tiny.max_image_pixels = 3;
         let err = decode_image(&tiff, tiny).expect_err("must reject > max_image_pixels");
         assert!(matches!(err, Error::BudgetExceeded(_)));
+    }
+
+    #[test]
+    fn vp8l_rejects_invalid_huffman_trees_and_oversized_simple_symbols() {
+        // Over-subscribed Huffman lengths [1, 1, 1] -> Kraft sum > 2^15 -> must reject!
+        assert!(Vp8lPrefixCode::from_lengths(&[1, 1, 1]).is_err());
+        // Incomplete Huffman lengths [2, 2] -> Kraft sum < 2^15 -> must reject!
+        assert!(Vp8lPrefixCode::from_lengths(&[2, 2]).is_err());
+        // Empty lengths -> must reject!
+        assert!(Vp8lPrefixCode::from_lengths(&[0, 0, 0]).is_err());
+        // Invalid single-symbol code length 2 -> must reject!
+        assert!(Vp8lPrefixCode::from_lengths(&[0, 2]).is_err());
+        // Valid 2-symbol canonical tree [1, 1] -> succeeds!
+        assert!(Vp8lPrefixCode::from_lengths(&[1, 1]).is_ok());
+
+        // Simple prefix code with 8-bit symbol 200 on alphabet_size 40 (distance alphabet) -> must reject!
+        // Bits LSB-first: is_simple=1 (1), num_symbols=1 (0), is_first_8bits=1 (1), sym0=200 (0xC8)
+        let bad_bits: u16 = 0b1 | (0 << 1) | (1 << 2) | (200u16 << 3);
+        let bytes = bad_bits.to_le_bytes();
+        let mut br = LsbBitReader::new(&bytes);
+        assert!(read_vp8l_prefix_code(&mut br, 40).is_err());
+    }
+
+    #[test]
+    fn png_trns_applies_to_grayscale_and_rgb_and_tiff_handles_predictor_and_rejects_planar() {
+        // Build a 2x1 RGB PNG with tRNS marking (10, 20, 30) as transparent.
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        write_png_chunk(&mut png, b"IHDR", &ihdr);
+        let trns = [0u8, 10, 0, 20, 0, 30];
+        write_png_chunk(&mut png, b"tRNS", &trns);
+        let raw_scan = [0u8, 10, 20, 30, 40, 50, 60];
+        let idat = miniz_oxide::deflate::compress_to_vec_zlib(&raw_scan, 6);
+        write_png_chunk(&mut png, b"IDAT", &idat);
+        write_png_chunk(&mut png, b"IEND", &[]);
+
+        let dec = decode_image(&png, Limits::standalone()).unwrap();
+        let alpha = dec.alpha.as_ref().expect("RGB tRNS must produce alpha channel");
+        assert_eq!(alpha, &[0, 255]);
+
+        // TIFF with Predictor=2 (horizontal differencing) on 2x1 RGB:
+        // pixel 0 = (10, 20, 30), diff pixel 1 = (+5, +10, +15) -> decoded (15, 30, 45).
+        let diff_px = [10u8, 20, 30, 5, 10, 15];
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        let entries: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 2),
+            (257, 4, 1, 1),
+            (258, 3, 3, 8 + 2 + 9 * 12 + 4),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (273, 4, 1, 8 + 2 + 9 * 12 + 4 + 6),
+            (277, 3, 1, 3),
+            (279, 4, 1, 6),
+            (317, 3, 1, 2), // Predictor = 2 (horizontal differencing)
+        ];
+        tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for &(tag, ftype, count, val) in entries {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ftype.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&8u16.to_le_bytes());
+        tiff.extend_from_slice(&8u16.to_le_bytes());
+        tiff.extend_from_slice(&8u16.to_le_bytes());
+        tiff.extend_from_slice(&diff_px);
+
+        let dec_t = decode_image(&tiff, Limits::standalone()).unwrap();
+        assert_eq!(dec_t.pixels, vec![10, 20, 30, 15, 30, 45]);
+
+        // PlanarConfiguration=2 must be rejected cleanly.
+        let mut planar_tiff = tiff.clone();
+        // Change tag 317 (Predictor) in-place to tag 284 (PlanarConfiguration = 2)
+        let last_entry_off = 8 + 2 + 8 * 12;
+        planar_tiff[last_entry_off..last_entry_off + 2].copy_from_slice(&284u16.to_le_bytes());
+        assert!(decode_image(&planar_tiff, Limits::standalone()).is_err());
     }
 }
