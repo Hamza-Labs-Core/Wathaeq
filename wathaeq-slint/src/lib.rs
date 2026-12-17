@@ -143,9 +143,9 @@ slint::slint! {
         callback organize-strip-overlays <=> view.organize-strip-overlays;
         callback organize-save <=> view.organize-save;
         callback organize-export-images <=> view.organize-export-images;
-        /// Host hook invoked when the user clicks Save (passes `compact: bool` mode).
+        // Host hook invoked when the user clicks Save (passes `compact: bool` mode).
         callback save-requested(bool);
-        /// Host hook invoked when the user clicks Export Images `(format, dpi, transparent, grayscale)`.
+        // Host hook invoked when the user clicks Export Images `(format, dpi, transparent, grayscale)`.
         callback export-images-requested(int, int, bool, bool);
 
         forward-focus: view;
