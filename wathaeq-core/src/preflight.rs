@@ -101,12 +101,18 @@ impl PreflightReport {
     }
 }
 
+/// Identity of a `Dict` slice in the immutable PDF buffer.
+type DictId = (usize, usize);
+
 /// Safe identity key for all 7 dictionaries in a `Resources` bundle in the immutable PDF buffer
 /// (matches `hayro-syntax::page::Resources` and works for indirect, inline, and inherited dicts).
-type ResourcesKey = [(usize, usize); 7];
+type ResourcesKey = [DictId; 7];
 
 /// Identity key for a Type3 font paired with its effective resource context.
-type Type3Key = ((usize, usize), ResourcesKey);
+type Type3Key = (DictId, ResourcesKey);
+
+/// Identity key for a memoized Form XObject invocation.
+type FormMemoKey = (ObjectIdentifier, ResourcesKey, Option<DictId>);
 
 fn resources_key(res: &Resources<'_>) -> ResourcesKey {
     [
@@ -120,7 +126,7 @@ fn resources_key(res: &Resources<'_>) -> ResourcesKey {
     ]
 }
 
-fn dict_identity(d: &Dict<'_>) -> (usize, usize) {
+fn dict_identity(d: &Dict<'_>) -> DictId {
     (d.data().as_ptr() as usize, d.data().len())
 }
 
@@ -155,16 +161,16 @@ struct PreflightCtx<'c> {
     stack_depth: usize,
     one_time_font_bytes: usize,
     active_forms: HashSet<ObjectIdentifier>,
-    form_memo: HashMap<(ObjectIdentifier, ResourcesKey, Option<(usize, usize)>), FormSummary>,
+    form_memo: HashMap<FormMemoKey, FormSummary>,
     active_images: HashSet<ObjectIdentifier>,
     image_memo: HashMap<(ObjectIdentifier, ResourcesKey), ImageSummary>,
     active_type3_fonts: HashSet<Type3Key>,
     type3_memo: HashMap<Type3Key, Type3Summary>,
-    active_fonts: HashSet<(usize, usize)>,
-    font_memo: HashMap<(usize, usize), Vec<PreflightViolation>>,
+    active_fonts: HashSet<DictId>,
+    font_memo: HashMap<DictId, Vec<PreflightViolation>>,
     checked_streams: HashMap<ObjectIdentifier, (usize, Option<PreflightViolation>)>,
-    active_functions: HashSet<(usize, usize)>,
-    active_cmaps: HashSet<(usize, usize)>,
+    active_functions: HashSet<DictId>,
+    active_cmaps: HashSet<DictId>,
     active_cmap_ids: HashSet<ObjectIdentifier>,
 }
 
