@@ -706,9 +706,15 @@ fn is_pdf_delimiter(b: u8) -> bool {
     )
 }
 
-/// Like [`read_trailer_dict_at`], also returning `Some((raw_body, body_offset, is_genuine_xref_type))`
-/// whenever `offset` holds an indirect stream object (matching `hayro-syntax/src/xref.rs:719-728`,
-/// which decodes any stream at `startxref`/`/Prev`/`/XRefStm` without requiring `/Type /XRef`).
+struct TrailerStreamBody<'a> {
+    body: &'a [u8],
+    body_offset: usize,
+    is_genuine_xref: bool,
+}
+
+/// Like [`read_trailer_dict_at`], also returning [`TrailerStreamBody`] whenever `offset` holds an
+/// indirect stream object (matching `hayro-syntax/src/xref.rs:719-728`, which decodes any stream
+/// at `startxref`/`/Prev`/`/XRefStm` without requiring `/Type /XRef`).
 /// Also populates `normal_offsets` from traditional `xref` tables so type-2 targets can be resolved.
 fn read_trailer_section_at<'a>(
     raw_bytes: &'a [u8],
@@ -717,7 +723,7 @@ fn read_trailer_section_at<'a>(
     endstream_scanner: &mut EndstreamScanner,
     normal_offsets: &mut HashMap<u32, usize>,
     max_entries: usize,
-) -> Option<(Dict<'a>, Option<(&'a [u8], usize, bool)>)> {
+) -> Option<(Dict<'a>, Option<TrailerStreamBody<'a>>)> {
     if offset >= raw_bytes.len() {
         return None;
     }
@@ -742,7 +748,14 @@ fn read_trailer_section_at<'a>(
                 let is_genuine_xref = dict
                     .get::<Name<'_>>(b"Type")
                     .is_some_and(|n| n.as_str() == "XRef");
-                return Some((dict, Some((body, body_offset, is_genuine_xref))));
+                return Some((
+                    dict,
+                    Some(TrailerStreamBody {
+                        body,
+                        body_offset,
+                        is_genuine_xref,
+                    }),
+                ));
             }
         }
     }
@@ -1120,7 +1133,12 @@ fn walk_xref_chain(
     // Bounded decompression check on ANY stream at `startxref` / `/Prev` / `/XRefStm` before
     // Hayro decodes it (even if `/Type /XRef` is omitted, matching Hayro's `populate_from_xref_stream`).
     // Per ISO 32000-1 §7.5.8.2, cross-reference streams are never encrypted.
-    if let Some((body, body_offset, is_genuine_xref)) = xref_stream_info {
+    if let Some(TrailerStreamBody {
+        body,
+        body_offset,
+        is_genuine_xref,
+    }) = xref_stream_info
+    {
         if !is_genuine_xref {
             incomplete = true;
         }
