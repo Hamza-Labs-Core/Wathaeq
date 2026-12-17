@@ -1109,16 +1109,21 @@ fn decode_explicit_mask_alpha(
         Error::InvalidPdf("embedded image /Mask sample buffer is truncated or invalid".to_string())
     })?;
     // ISO 32000-1 §8.9.6.2, §8.9.6.3 & Table 90: default /Decode for an image mask is [0 1];
-    // valid explicit /Decode MUST be an array of EXACTLY 2 finite numbers equal to [0 1] or [1 0].
-    let (dmin, dmax) = if dict.contains_key(b"Decode") || dict.contains_key(b"D") {
-        let raw_arr = dict
-            .get::<HArray<'_>>(b"Decode")
-            .or_else(|| dict.get::<HArray<'_>>(b"D"))
-            .ok_or_else(|| {
-                Error::InvalidPdf(
-                    "embedded image /Mask stream has non-array /Decode entry".to_string(),
-                )
-            })?;
+    // select `/Decode` vs `/D` strictly by key presence (never falling through on malformed `/Decode`)
+    // and require an array of EXACTLY 2 finite numbers equal to `[0 1]` or `[1 0]`.
+    let decode_key: Option<&[u8]> = if dict.contains_key(b"Decode") {
+        Some(b"Decode")
+    } else if dict.contains_key(b"D") {
+        Some(b"D")
+    } else {
+        None
+    };
+    let (dmin, dmax) = if let Some(key) = decode_key {
+        let raw_arr = dict.get::<HArray<'_>>(key).ok_or_else(|| {
+            Error::InvalidPdf(
+                "embedded image /Mask stream has non-array /Decode entry".to_string(),
+            )
+        })?;
         let mut nums = Vec::new();
         for elem in raw_arr.iter::<HObject<'_>>() {
             match elem {
@@ -2071,6 +2076,25 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
         if tok == b"BI" {
             num_stack.clear();
             let bi_start = tok_start;
+            let decode_pdf_name = |raw: &[u8]| -> Option<Vec<u8>> {
+                let mut decoded = Vec::with_capacity(raw.len());
+                let mut k = 0usize;
+                while k < raw.len() {
+                    if raw[k] == b'#' {
+                        if k + 2 >= raw.len() {
+                            return None;
+                        }
+                        let hi = (raw[k + 1] as char).to_digit(16)?;
+                        let lo = (raw[k + 2] as char).to_digit(16)?;
+                        decoded.push(((hi << 4) | lo) as u8);
+                        k += 3;
+                    } else {
+                        decoded.push(raw[k]);
+                        k += 1;
+                    }
+                }
+                Some(decoded)
+            };
             let mut img_w: Option<u64> = None;
             let mut img_h: Option<u64> = None;
             let mut img_bpc: Option<u64> = None;
@@ -2107,13 +2131,16 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                         i = skip_array(src, i);
                         let slice = &src[arr_start..i];
                         if matches!(last_key.as_slice(), b"F" | b"Filter") {
-                            // Extract filter names in order from the filter array.
+                            // Extract decoded filter names in order from the filter array.
                             let mut j = 1usize;
                             while j < slice.len() {
                                 if slice[j] == b'/' {
                                     let ns = j + 1;
                                     j = skip_name(slice, j);
-                                    img_filters.push(slice[ns..j].to_vec());
+                                    let Some(decoded) = decode_pdf_name(&slice[ns..j]) else {
+                                        return src.to_vec();
+                                    };
+                                    img_filters.push(decoded);
                                 } else {
                                     j += 1;
                                 }
@@ -2121,24 +2148,39 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
                             if img_filters.is_empty() {
                                 img_filters.push(Vec::new());
                             }
-                        } else if matches!(last_key.as_slice(), b"CS" | b"ColorSpace")
-                            && slice.windows(b"/I".len()).any(|w| w == b"/I")
-                        {
-                            img_channels = Some(1);
+                        } else if matches!(last_key.as_slice(), b"CS" | b"ColorSpace") {
+                            let mut j = 1usize;
+                            while j < slice.len() {
+                                if slice[j] == b'/' {
+                                    let ns = j + 1;
+                                    j = skip_name(slice, j);
+                                    let Some(decoded) = decode_pdf_name(&slice[ns..j]) else {
+                                        return src.to_vec();
+                                    };
+                                    if matches!(decoded.as_slice(), b"I" | b"Indexed") {
+                                        img_channels = Some(1);
+                                        break;
+                                    }
+                                } else {
+                                    j += 1;
+                                }
+                            }
                         }
                         last_key.clear();
                     }
                     b'/' => {
                         let ns = i + 1;
                         i = skip_name(src, i);
-                        let name_bytes = &src[ns..i];
+                        let Some(name_bytes) = decode_pdf_name(&src[ns..i]) else {
+                            return src.to_vec();
+                        };
                         if last_key.is_empty() {
-                            last_key = name_bytes.to_vec();
+                            last_key = name_bytes;
                         } else {
                             if matches!(last_key.as_slice(), b"F" | b"Filter") {
-                                img_filters.push(name_bytes.to_vec());
+                                img_filters.push(name_bytes);
                             } else if matches!(last_key.as_slice(), b"CS" | b"ColorSpace") {
-                                img_channels = match name_bytes {
+                                img_channels = match name_bytes.as_slice() {
                                     b"G" | b"DeviceGray" | b"I" | b"Indexed" => Some(1),
                                     b"RGB" | b"DeviceRGB" => Some(3),
                                     b"CMYK" | b"DeviceCMYK" => Some(4),
@@ -3343,6 +3385,66 @@ mod tests {
             rewrite_content_stream_to_grayscale(unprovable),
             unprovable,
             "unprovable compressed inline image must preserve stream verbatim"
+        );
+
+        // 7. Round 7 (P2-06): malformed `/Decode /Bad` MUST NOT fall through to valid `/D [0 1]`!
+        let bad_decode_with_d = make_single_img_doc(&|b| {
+            let mask_id = b.alloc_id();
+            let img_id = b.alloc_id();
+            b.set_object(
+                mask_id,
+                PdfVal::Stream {
+                    dict: vec![
+                        (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                        (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                        (b"ImageMask".to_vec(), PdfVal::Bool(true)),
+                        (b"Width".to_vec(), PdfVal::Int(2)),
+                        (b"Height".to_vec(), PdfVal::Int(1)),
+                        (b"BitsPerComponent".to_vec(), PdfVal::Int(1)),
+                        (b"Decode".to_vec(), PdfVal::name(b"Bad")),
+                        (
+                            b"D".to_vec(),
+                            PdfVal::Array(vec![PdfVal::Int(0), PdfVal::Int(1)]),
+                        ),
+                    ],
+                    data: vec![0x80],
+                },
+            );
+            b.set_object(
+                img_id,
+                PdfVal::Stream {
+                    dict: vec![
+                        (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                        (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                        (b"Width".to_vec(), PdfVal::Int(2)),
+                        (b"Height".to_vec(), PdfVal::Int(1)),
+                        (b"ColorSpace".to_vec(), PdfVal::name(b"DeviceRGB")),
+                        (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
+                        (b"Mask".to_vec(), PdfVal::obj_ref(mask_id)),
+                    ],
+                    data: vec![255, 0, 0, 0, 255, 0],
+                },
+            );
+            img_id
+        });
+        assert!(
+            matches!(extract_embedded_images(&bad_decode_with_d, None), Err(Error::InvalidPdf(_))),
+            "malformed /Decode must not fall through to /D [0 1]"
+        );
+
+        // 8. Round 7 (P2-12): hex-escaped inline-image filter keys (`/#46` = `/F`, `/#4CZW` = `/LZW`)
+        //    must be decoded before classification so compressed payloads are never split on `EI`.
+        let escaped_lzw = b"BI /W 2 /H 2 /CS /G /BPC 8 /#46 /#4CZW ID abc EI def EI 1 0 0 rg";
+        assert_eq!(
+            rewrite_content_stream_to_grayscale(escaped_lzw),
+            escaped_lzw,
+            "hex-escaped filter key `/#46` must be classified as compressed and preserved verbatim"
+        );
+        let escaped_ahx = b"BI /W 1 /H 1 /#43#53 /#47 /BPC 8 /#46 /#41Hx ID FF> EI 0 1 0 rg";
+        let out_escaped_ahx = String::from_utf8(rewrite_content_stream_to_grayscale(escaped_ahx)).unwrap();
+        assert!(
+            out_escaped_ahx.ends_with("0.7152 g"),
+            "hex-escaped AHx inline image must be decoded & followed cleanly: {out_escaped_ahx}"
         );
     }
 }

@@ -3848,6 +3848,22 @@ fn dest_target_is_dangling(
     }
 }
 
+/// Resolve `/S` (direct or indirect) on an action dictionary and return `true` iff it is `/GoTo`.
+fn is_goto_action(
+    builder: &PdfBuilder,
+    base_xref: Option<&XRef>,
+    action_dict: &PdfVal,
+    max_depth: usize,
+) -> Result<bool> {
+    let Some(s_raw) = action_dict.dict_get(b"S") else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        resolve_pdf_val(builder, base_xref, s_raw, max_depth)?,
+        Some((_, PdfVal::Name(n))) if n.as_slice() == b"GoTo"
+    ))
+}
+
 /// True if an action dictionary (`/S /GoTo` with `/D [...]`, `/D << /D [...] >>`, or named `/D`)
 /// targets a deleted/null page or vanished named destination.
 fn action_is_dangling_goto(
@@ -3861,10 +3877,7 @@ fn action_is_dangling_goto(
     let Some((_, resolved)) = resolve_pdf_val(builder, base_xref, action_val, max_depth)? else {
         return Ok(false);
     };
-    let is_goto = resolved
-        .dict_get(b"S")
-        .is_some_and(|v| matches!(v, PdfVal::Name(n) if n.as_slice() == b"GoTo"));
-    if !is_goto {
+    if !is_goto_action(builder, base_xref, &resolved, max_depth)? {
         return Ok(false);
     }
     let Some(d_val) = resolved.dict_get(b"D") else {
@@ -3880,13 +3893,16 @@ fn action_is_dangling_goto(
     )
 }
 
-/// Look up a named destination `name` inside `src_pdf`'s `/Dests` dictionary or `/Names /Dests`
-/// name tree, converting the target destination array via `copier` (so surviving page refs map to
-/// destination page IDs and excluded page refs become `PdfVal::Null`).
+/// Look up a named destination `name` inside `src_pdf` following ISO 32000-1 §12.3.2.3:
+/// - PDF Name destinations (`is_name == true`) resolve ONLY in legacy `/Catalog /Dests`.
+/// - PDF String destinations (`is_name == false`) resolve ONLY in `/Catalog /Names /Dests`.
+/// Converts the target destination array via `copier` (so surviving page refs map to destination
+/// page IDs and excluded page refs become `PdfVal::Null`).
 fn lookup_and_convert_source_named_dest(
     src_pdf: &Pdf,
     copier: &mut PdfCopier<'_>,
     name: &[u8],
+    is_name: bool,
     builder: &mut PdfBuilder,
     max_depth: usize,
 ) -> Result<Option<PdfVal>> {
@@ -3934,15 +3950,17 @@ fn lookup_and_convert_source_named_dest(
     let Some(cat) = src_pdf.xref().get::<HDict<'_>>(src_pdf.xref().root_id()) else {
         return Ok(None);
     };
-    let found = cat
-        .get::<HDict<'_>>(b"Dests")
-        .and_then(|d| d.get::<HObject<'_>>(name))
-        .or_else(|| {
-            let names = cat.get::<HDict<'_>>(b"Names")?;
-            let dests_tree = names.get::<HDict<'_>>(b"Dests")?;
-            let mut visited = HashSet::new();
-            walk_name_tree(&dests_tree, name, 0, max_depth, &mut visited)
-        });
+    let found = if is_name {
+        cat.get::<HDict<'_>>(b"Dests")
+            .and_then(|d| d.get::<HObject<'_>>(name))
+    } else {
+        cat.get::<HDict<'_>>(b"Names")
+            .and_then(|names| names.get::<HDict<'_>>(b"Dests"))
+            .and_then(|dests_tree| {
+                let mut visited = HashSet::new();
+                walk_name_tree(&dests_tree, name, 0, max_depth, &mut visited)
+            })
+    };
     let Some(obj) = found else {
         return Ok(None);
     };
@@ -3986,11 +4004,14 @@ fn resolve_secondary_named_dests_on_page(
         if let Some((ref_info, mut adict)) = resolve_pdf_val(builder, None, &item, max_depth)? {
             let mut modified = false;
             if let Some(dest_raw) = adict.dict_get(b"Dest").cloned() {
-                if let Some((_, PdfVal::Str(name) | PdfVal::Name(name))) =
-                    resolve_pdf_val(builder, None, &dest_raw, max_depth)?
-                {
+                let resolved_named = match resolve_pdf_val(builder, None, &dest_raw, max_depth)? {
+                    Some((_, PdfVal::Name(name))) => Some((name, true)),
+                    Some((_, PdfVal::Str(name))) => Some((name, false)),
+                    _ => None,
+                };
+                if let Some((name, is_name)) = resolved_named {
                     match lookup_and_convert_source_named_dest(
-                        src_pdf, copier, &name, builder, max_depth,
+                        src_pdf, copier, &name, is_name, builder, max_depth,
                     )? {
                         Some(PdfVal::Array(arr)) if matches!(arr.first(), Some(PdfVal::Ref(..))) => {
                             adict.dict_set(b"Dest", PdfVal::Array(arr));
@@ -4006,14 +4027,17 @@ fn resolve_secondary_named_dests_on_page(
                 if let Some((a_ref, mut a_dict)) =
                     resolve_pdf_val(builder, None, &a_val, max_depth)?
                 {
-                    if matches!(a_dict.dict_get(b"S"), Some(PdfVal::Name(s)) if s.as_slice() == b"GoTo")
-                    {
+                    if is_goto_action(builder, None, &a_dict, max_depth)? {
                         if let Some(d_raw) = a_dict.dict_get(b"D").cloned() {
-                            if let Some((_, PdfVal::Str(name) | PdfVal::Name(name))) =
-                                resolve_pdf_val(builder, None, &d_raw, max_depth)?
-                            {
+                            let resolved_named =
+                                match resolve_pdf_val(builder, None, &d_raw, max_depth)? {
+                                    Some((_, PdfVal::Name(name))) => Some((name, true)),
+                                    Some((_, PdfVal::Str(name))) => Some((name, false)),
+                                    _ => None,
+                                };
+                            if let Some((name, is_name)) = resolved_named {
                                 match lookup_and_convert_source_named_dest(
-                                    src_pdf, copier, &name, builder, max_depth,
+                                    src_pdf, copier, &name, is_name, builder, max_depth,
                                 )? {
                                     Some(PdfVal::Array(arr))
                                         if matches!(arr.first(), Some(PdfVal::Ref(..))) =>
@@ -7037,7 +7061,7 @@ mod tests {
                 (b"Type".to_vec(), PdfVal::name(b"Annot")),
                 (b"Subtype".to_vec(), PdfVal::name(b"Link")),
                 (b"Rect".to_vec(), PdfVal::rect(0.0, 0.0, 50.0, 20.0)),
-                (b"Dest".to_vec(), PdfVal::Str(b"sec_target".to_vec())),
+                (b"Dest".to_vec(), PdfVal::name(b"sec_target")),
             ]),
         );
         sb.set_object(
@@ -7046,7 +7070,7 @@ mod tests {
                 (b"Type".to_vec(), PdfVal::name(b"Annot")),
                 (b"Subtype".to_vec(), PdfVal::name(b"Link")),
                 (b"Rect".to_vec(), PdfVal::rect(0.0, 30.0, 50.0, 50.0)),
-                (b"Dest".to_vec(), PdfVal::Str(b"sec_excluded".to_vec())),
+                (b"Dest".to_vec(), PdfVal::name(b"sec_excluded")),
             ]),
         );
         sb.set_object(
@@ -7227,8 +7251,10 @@ mod tests {
             .collect();
         assert_eq!(lims, vec!["k_indirect", "k_indirect"]);
 
-        // 2. P1-06: Indirect secondary `/Dest` AND indirect secondary `/A /GoTo /D` must resolve
-        //    against their own secondary source (not bypass resolution or alias base).
+        // 2. P1-06 + Round 7: Indirect secondary `/Dest` (String -> `/Names /Dests` ONLY),
+        //    indirect `/A /S` (`/GoTo` as indirect ref!) + indirect `/D` (String -> `/Names /Dests` ONLY),
+        //    with conflicting legacy `/Dests` entries pointing to opposite pages to verify strict
+        //    Name-vs-String registry separation!
         let base_bytes = make_labeled_multi_page_pdf(&["Base0"], false);
         let mut sb = PdfBuilder::new();
         let scat = sb.alloc_id();
@@ -7237,10 +7263,12 @@ mod tests {
         let sp1 = sb.alloc_id();
         let s_dest_keep = sb.alloc_id();
         let s_dest_drop = sb.alloc_id();
+        let s_goto_name = sb.alloc_id();
         let slink_ind_dest = sb.alloc_id();
         let slink_ind_goto = sb.alloc_id();
         sb.set_object(s_dest_keep, PdfVal::Str(b"ind_keep".to_vec()));
         sb.set_object(s_dest_drop, PdfVal::Str(b"ind_drop".to_vec()));
+        sb.set_object(s_goto_name, PdfVal::name(b"GoTo"));
         sb.set_object(
             slink_ind_dest,
             PdfVal::Dict(vec![
@@ -7259,7 +7287,7 @@ mod tests {
                 (
                     b"A".to_vec(),
                     PdfVal::Dict(vec![
-                        (b"S".to_vec(), PdfVal::name(b"GoTo")),
+                        (b"S".to_vec(), PdfVal::obj_ref(s_goto_name)),
                         (b"D".to_vec(), PdfVal::obj_ref(s_dest_drop)),
                     ]),
                 ),
@@ -7306,18 +7334,34 @@ mod tests {
             PdfVal::Dict(vec![
                 (b"Type".to_vec(), PdfVal::name(b"Catalog")),
                 (b"Pages".to_vec(), PdfVal::obj_ref(spages)),
+                // Conflicting legacy `/Dests` maps opposite pages so String lookup MUST hit `/Names /Dests`!
                 (
                     b"Dests".to_vec(),
                     PdfVal::Dict(vec![
                         (
                             b"ind_keep".to_vec(),
-                            PdfVal::Array(vec![PdfVal::obj_ref(sp0), PdfVal::name(b"Fit")]),
+                            PdfVal::Array(vec![PdfVal::obj_ref(sp1), PdfVal::name(b"Fit")]),
                         ),
                         (
                             b"ind_drop".to_vec(),
-                            PdfVal::Array(vec![PdfVal::obj_ref(sp1), PdfVal::name(b"Fit")]),
+                            PdfVal::Array(vec![PdfVal::obj_ref(sp0), PdfVal::name(b"Fit")]),
                         ),
                     ]),
+                ),
+                (
+                    b"Names".to_vec(),
+                    PdfVal::Dict(vec![(
+                        b"Dests".to_vec(),
+                        PdfVal::Dict(vec![(
+                            b"Names".to_vec(),
+                            PdfVal::Array(vec![
+                                PdfVal::Str(b"ind_drop".to_vec()),
+                                PdfVal::Array(vec![PdfVal::obj_ref(sp1), PdfVal::name(b"Fit")]),
+                                PdfVal::Str(b"ind_keep".to_vec()),
+                                PdfVal::Array(vec![PdfVal::obj_ref(sp0), PdfVal::name(b"Fit")]),
+                            ]),
+                        )]),
+                    )]),
                 ),
             ]),
         );
