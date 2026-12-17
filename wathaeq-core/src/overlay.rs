@@ -4059,6 +4059,7 @@ mod tests {
         let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
         session.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
             header_right: "سري".to_string(),
+            footer_center: String::new(),
             rtl: true,
             font_bytes: Some(ttf),
             ..Default::default()

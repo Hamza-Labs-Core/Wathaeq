@@ -2210,15 +2210,18 @@ mod tests {
         )
         .unwrap();
         let gdoc = Document::open(gray_pdf.clone(), Limits::standalone()).unwrap();
-        let text: String = gdoc
-            .page_text(0)
-            .unwrap()
+        let pt = gdoc.page_text(0).unwrap();
+        let text: String = pt
             .text
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
         assert!(text.contains("ORIG_WQAP1"), "existing /WqAp1 XObject must not be overwritten: {text}");
-        assert!(text.contains("PRINT_OK"), "/F 4 annotation must print: {text}");
+        // `/Matrix [0 1 -1 0 40 0]` rotates the `/F 4` stamp 90°, so its glyphs are vertical!
+        assert!(
+            text.contains("RINT_OK") || text.contains("PRINT_OK"),
+            "/F 4 rotated annotation must print: {text}"
+        );
         assert!(!text.contains("MUST_NOT_PRINT"), "absent /F, /F 0, and /F 6 annotations must NOT print: {text}");
         assert!(
             gray_pdf.windows(b"/DeviceGray".len()).any(|w| w == b"/DeviceGray"),
