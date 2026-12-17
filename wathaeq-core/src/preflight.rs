@@ -111,8 +111,38 @@ type ResourcesKey = [DictId; 7];
 /// Identity key for a Type3 font paired with its effective resource context.
 type Type3Key = (DictId, ResourcesKey);
 
+/// Invocation context for a Form/Appearance/Mask/Pattern/CharProc stream, matching
+/// `hayro-interpret`'s exact graphics-state reset and wrapper-frame push counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FormInvocationMode {
+    /// `/XObject /Form` via `Do`: inherits caller stack + 1 frame (`form.rs:82`).
+    FormXObject,
+    /// `/Annots` `/AP` `/N`: fresh state (page restored), +2 wrapper frames (`mod.rs:157` + `form.rs:82`).
+    Annotation,
+    /// `/ExtGState /SMask /G`: fresh context, +1 Form frame (`form.rs:82`).
+    SoftMask,
+    /// Tiling `/Pattern`: fresh context, 0 extra frames before `interpret()`.
+    TilingPattern,
+    /// Type3 `/CharProcs`: fresh context, 0 extra frames before `interpret()`.
+    Type3CharProc,
+}
+
+impl FormInvocationMode {
+    fn resets_graphics_state(self) -> bool {
+        !matches!(self, Self::FormXObject)
+    }
+
+    fn wrapper_frames(self) -> usize {
+        match self {
+            Self::FormXObject | Self::SoftMask => 1,
+            Self::Annotation => 2,
+            Self::TilingPattern | Self::Type3CharProc => 0,
+        }
+    }
+}
+
 /// Identity key for a memoized Form XObject invocation.
-type FormMemoKey = (ObjectIdentifier, ResourcesKey, Option<DictId>);
+type FormMemoKey = (ObjectIdentifier, ResourcesKey, Option<DictId>, FormInvocationMode);
 
 fn resources_key(res: &Resources<'_>) -> ResourcesKey {
     [
@@ -422,7 +452,14 @@ fn inspect_page_annotations<'a>(
             }
         });
         if let Some(stream) = ap_stream {
-            let _ = inspect_form_stream(&stream, resources, 1, None, true, ctx)?;
+            let _ = inspect_form_stream(
+                &stream,
+                resources,
+                1,
+                None,
+                FormInvocationMode::Annotation,
+                ctx,
+            )?;
         }
     }
     Ok(())
@@ -507,7 +544,7 @@ fn inspect_content_bytes<'a>(
                                     resources,
                                     depth + 1,
                                     active_type3.clone(),
-                                    false,
+                                    FormInvocationMode::FormXObject,
                                     ctx,
                                 )?;
                             ops_here = ops_here.saturating_add(child_ops);
@@ -533,7 +570,7 @@ fn inspect_content_bytes<'a>(
             TypedInstruction::SetGraphicsState(gs) => {
                 if let Some(gs_dict) = resources.get_ext_g_state(gs.0) {
                     // 1. Soft mask group (`/SMask /G`) and its optional `/TR` transfer function.
-                    //    Hayro evaluates soft-mask groups in a fresh context (no inherited font/stack).
+                    //    Hayro evaluates soft-mask groups in a fresh context (+1 Form frame).
                     if let Some(smask_dict) = gs_dict.get::<Dict<'_>>(b"SMask") {
                         if let Some(group_stream) = smask_dict.get::<Stream<'_>>(b"G") {
                             let (child_ops, child_bytes, child_height, _) = inspect_form_stream(
@@ -541,7 +578,7 @@ fn inspect_content_bytes<'a>(
                                 resources,
                                 depth + 1,
                                 None,
-                                true,
+                                FormInvocationMode::SoftMask,
                                 ctx,
                             )?;
                             ops_here = ops_here.saturating_add(child_ops);
@@ -919,6 +956,10 @@ fn inspect_font_dict<'a>(
     } else if !ctx.active_fonts.insert(key) {
         ctx.report.record(PreflightViolation::XObjectDepth);
     } else {
+        // Only the outermost `inspect_font_dict` call attributes its total delta (including any
+        // newly-loaded `/DescendantFonts` streams) to `one_time_font_bytes`, preventing nested
+        // composite fonts from double-subtracting descendant bytes from `FormSummary::decoded_bytes`.
+        let is_root_font = ctx.active_fonts.len() == 1;
         let bytes_before = ctx.report.total_decoded_bytes;
         let violations_before = ctx.report.violations.len();
         if let Some(to_uni) = font_dict.get::<Stream<'_>>(b"ToUnicode") {
@@ -947,8 +988,10 @@ fn inspect_font_dict<'a>(
                 let _ = inspect_font_dict(&d, ctx)?;
             }
         }
-        let font_bytes = ctx.report.total_decoded_bytes.saturating_sub(bytes_before);
-        ctx.one_time_font_bytes = ctx.one_time_font_bytes.saturating_add(font_bytes);
+        if is_root_font {
+            let font_bytes = ctx.report.total_decoded_bytes.saturating_sub(bytes_before);
+            ctx.one_time_font_bytes = ctx.one_time_font_bytes.saturating_add(font_bytes);
+        }
         let new_violations = ctx.report.violations[violations_before..].to_vec();
         ctx.active_fonts.remove(&key);
         ctx.font_memo.insert(key, new_violations);
@@ -1000,8 +1043,14 @@ fn inspect_pattern<'a>(
     match resources.get_pattern(pat_name) {
         Some(Object::Stream(pat_stream)) => {
             // Hayro creates a fresh context for tiling patterns (no inherited font/stack).
-            let (ops, bytes, h, _) =
-                inspect_form_stream(&pat_stream, resources, next_depth, None, true, ctx)?;
+            let (ops, bytes, h, _) = inspect_form_stream(
+                &pat_stream,
+                resources,
+                next_depth,
+                None,
+                FormInvocationMode::TilingPattern,
+                ctx,
+            )?;
             Ok((ops, bytes, h + 1))
         }
         Some(Object::Dict(pat_dict)) => {
@@ -1040,8 +1089,14 @@ fn inspect_type3_font<'a>(
         if let Some(glyph_stream) = char_procs.get::<Stream<'a>>(name.as_ref()) {
             // Per `hayro-interpret/src/font/type3.rs:34`, glyph procedures reset text state
             // and execute in a fresh `Context`.
-            let (ops, bytes, h, _) =
-                inspect_form_stream(&glyph_stream, effective_res, next_depth, None, true, ctx)?;
+            let (ops, bytes, h, _) = inspect_form_stream(
+                &glyph_stream,
+                effective_res,
+                next_depth,
+                None,
+                FormInvocationMode::Type3CharProc,
+                ctx,
+            )?;
             summary.max_charproc_ops = summary.max_charproc_ops.max(ops);
             summary.max_charproc_bytes = summary.max_charproc_bytes.max(bytes);
             summary.max_subtree_height = summary.max_subtree_height.max(h);
@@ -1065,7 +1120,7 @@ fn inspect_form_stream<'a>(
     parent_resources: &Resources<'a>,
     depth: usize,
     inherited_type3: Option<Dict<'a>>,
-    reset_graphics_state: bool,
+    mode: FormInvocationMode,
     ctx: &mut PreflightCtx<'_>,
 ) -> Result<(usize, usize, usize, usize)> {
     ctx.check_cancel()?;
@@ -1085,7 +1140,7 @@ fn inspect_form_stream<'a>(
     let own_res = dict.get::<Dict<'a>>(b"Resources").map(Resources::new);
     let effective_res = own_res.as_ref().unwrap_or(parent_resources);
     let inherited_t3_id = inherited_type3.as_ref().map(dict_identity);
-    let memo_key = is_indirect.then(|| (id, resources_key(effective_res), inherited_t3_id));
+    let memo_key = is_indirect.then(|| (id, resources_key(effective_res), inherited_t3_id, mode));
 
     if let Some(key) = memo_key {
         if let Some(summary) = ctx.form_memo.get(&key).cloned() {
@@ -1098,7 +1153,7 @@ fn inspect_form_stream<'a>(
             if depth.saturating_add(summary.subtree_height) > ctx.limits.max_xobject_depth {
                 ctx.report.record(PreflightViolation::XObjectDepth);
             }
-            let effective_base_stack = if reset_graphics_state {
+            let effective_base_stack = if mode.resets_graphics_state() {
                 0
             } else {
                 ctx.stack_depth
@@ -1169,13 +1224,11 @@ fn inspect_form_stream<'a>(
     };
 
     let saved_stack = ctx.stack_depth;
-    let form_frame_overhead = if reset_graphics_state {
-        ctx.stack_depth = 0;
-        0usize
+    let form_frame_overhead = mode.wrapper_frames();
+    ctx.stack_depth = if mode.resets_graphics_state() {
+        form_frame_overhead
     } else {
-        // `FormXObject::draw` pushes one `context.save_state()` frame before `interpret()`.
-        ctx.stack_depth = ctx.stack_depth.saturating_add(1);
-        1usize
+        ctx.stack_depth.saturating_add(form_frame_overhead)
     };
     let (ops, _child_bytes, subtree_height, inner_stack_delta) = if ctx.stack_depth
         > MAX_GRAPHICS_STATE_STACK
@@ -1447,22 +1500,29 @@ fn filter_from_name(name: &Name<'_>) -> Option<Filter> {
     }
 }
 
-/// Extract `(Filter, DecodeParms)` pairs using the exact positional zip logic of
-/// `hayro-syntax/src/object/stream.rs:59-107` (advancing `/DecodeParms` for every listed filter
-/// entry, even unknown ones, before filtering out unknown names).
-fn extract_filters_and_params<'a>(dict: &Dict<'a>) -> Vec<(Filter, Dict<'a>)> {
+/// Single shared filter-selection implementation matching `hayro-syntax/src/object/stream.rs:59-107`
+/// (`Name` `/F` -> `/Filter` first, then `Array` `/F` -> `/Filter`, advancing `/DP`/`/DecodeParms`
+/// positionally for every listed filter entry). Returns `(recognized_filters, has_unknown_or_invalid)`.
+fn inspect_stream_filters<'a>(dict: &Dict<'a>) -> (Vec<(Filter, Dict<'a>)>, bool) {
     let mut out = Vec::new();
-    if let Some(filter) = dict
+    let mut has_unknown = false;
+
+    if let Some(name) = dict
         .get::<Name<'_>>(b"F")
         .or_else(|| dict.get::<Name<'_>>(b"Filter"))
-        .and_then(|n| filter_from_name(&n))
     {
-        let params = dict
-            .get::<Dict<'a>>(b"DP")
-            .or_else(|| dict.get::<Dict<'a>>(b"DecodeParms"))
-            .unwrap_or_default();
-        out.push((filter, params));
-    } else if let Some(filters) = dict
+        if let Some(filter) = filter_from_name(&name) {
+            let params = dict
+                .get::<Dict<'a>>(b"DP")
+                .or_else(|| dict.get::<Dict<'a>>(b"DecodeParms"))
+                .unwrap_or_default();
+            out.push((filter, params));
+            return (out, false);
+        }
+        has_unknown = true;
+    }
+
+    if let Some(filters) = dict
         .get::<Array<'a>>(b"F")
         .or_else(|| dict.get::<Array<'a>>(b"Filter"))
     {
@@ -1471,18 +1531,44 @@ fn extract_filters_and_params<'a>(dict: &Dict<'a>) -> Vec<(Filter, Dict<'a>)> {
             .or_else(|| dict.get::<Array<'a>>(b"DecodeParms"))
             .map(|a| a.iter::<Object<'a>>());
 
-        for name in filters.iter::<Name<'_>>() {
+        for item in filters.iter::<Object<'a>>() {
             let params = params_iter
                 .as_mut()
                 .and_then(|p| p.next())
                 .and_then(|p| p.into_dict())
                 .unwrap_or_default();
-            if let Some(filter) = filter_from_name(&name) {
-                out.push((filter, params));
+            match item {
+                Object::Name(name) => {
+                    if let Some(filter) = filter_from_name(&name) {
+                        out.push((filter, params));
+                    } else {
+                        has_unknown = true;
+                    }
+                }
+                _ => {
+                    has_unknown = true;
+                }
+            }
+        }
+        return (out, has_unknown);
+    }
+
+    // Any other non-null, non-external-stream value under `/F` or `/Filter` is flagged unknown.
+    for key in [b"F".as_slice(), b"Filter"] {
+        if let Some(obj) = dict.get::<Object<'_>>(key) {
+            let is_external = key == b"F" && matches!(obj, Object::String(_) | Object::Dict(_));
+            if !is_external && !matches!(obj, Object::Null(_) | Object::Name(_) | Object::Array(_))
+            {
+                has_unknown = true;
             }
         }
     }
-    out
+
+    (out, has_unknown)
+}
+
+fn extract_filters_and_params<'a>(dict: &Dict<'a>) -> Vec<(Filter, Dict<'a>)> {
+    inspect_stream_filters(dict).0
 }
 
 fn has_unresolved_filter_or_params(dict: &Dict<'_>) -> bool {
@@ -1508,52 +1594,15 @@ fn has_unresolved_filter_or_params(dict: &Dict<'_>) -> bool {
     false
 }
 
-/// Unified filter classification for pre-open encrypted object-stream gating, using the exact
-/// `/F` -> `/Filter` precedence of `hayro-syntax` and [`extract_filters_and_params`] PLUS
-/// [`has_unresolved_filter_or_params`] validation (covering `/DP` and `/DecodeParms`).
+/// Unified filter classification for pre-open encrypted object-stream gating, built directly on
+/// [`inspect_stream_filters`] and [`has_unresolved_filter_or_params`] so encrypted classification
+/// and bounded decoding cannot diverge on mixed `/F` and `/Filter` representations.
 pub(crate) fn has_non_crypt_or_unresolved_filter(dict: &Dict<'_>) -> bool {
     if has_unresolved_filter_or_params(dict) {
         return true;
     }
-    // External stream file spec (`/F` as String or Dict) is blocked, not compressed.
-    let filter_key: Option<&[u8]> = if dict.contains_key(b"F") {
-        if matches!(
-            dict.get::<Object<'_>>(b"F"),
-            Some(Object::String(_) | Object::Dict(_))
-        ) {
-            None
-        } else {
-            Some(b"F")
-        }
-    } else if dict.contains_key(b"Filter") {
-        Some(b"Filter")
-    } else {
-        None
-    };
-
-    if let Some(key) = filter_key {
-        let Some(obj) = dict.get::<Object<'_>>(key) else {
-            return true;
-        };
-        match obj {
-            Object::Name(n) => {
-                if n.as_str() != "Crypt" {
-                    return true;
-                }
-            }
-            Object::Array(arr) => {
-                for item in arr.iter::<Object<'_>>() {
-                    match item {
-                        Object::Name(n) if n.as_str() == "Crypt" => {}
-                        _ => return true,
-                    }
-                }
-            }
-            Object::Null(_) => {}
-            _ => return true,
-        }
-    }
-    false
+    let (filters, has_unknown) = inspect_stream_filters(dict);
+    has_unknown || filters.iter().any(|(f, _)| *f != Filter::Crypt)
 }
 
 fn decode_stream_bounded(
@@ -3735,5 +3784,215 @@ mod preflight_unit_tests {
         assert!(rep_b.violations.is_empty(), "order B must pass: {rep_b:?}");
         // Difference is solely the extra 16-byte page stream prefix `BT /F1 12 Tf ET `.
         assert_eq!(rep_b.total_decoded_bytes - rep_a.total_decoded_bytes, 16);
+    }
+
+    #[test]
+    fn round8_composite_font_jbig2_globals_recursion_and_form_modes() {
+        // 1. Nested composite Type0 font -> CIDFont -> 60 KiB FontFile2 inside a 30 KiB Form
+        //    invoked 5 times must NOT double-subtract font bytes from FormSummary::decoded_bytes.
+        let build_type0_form_pdf = |page_ops: &[u8]| {
+            let mut pdoc = WPdf::new();
+            pdoc.catalog(WRef::new(1)).pages(WRef::new(2));
+            pdoc.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+            {
+                let mut p = pdoc.page(WRef::new(3));
+                p.media_box(WRect::new(0.0, 0.0, 200.0, 200.0));
+                p.parent(WRef::new(2));
+                p.contents(WRef::new(4));
+                let mut res = p.resources();
+                res.fonts().pair(WName(b"F0"), WRef::new(5));
+                res.x_objects().pair(WName(b"Fm"), WRef::new(9));
+            }
+            pdoc.stream(WRef::new(4), page_ops);
+            {
+                let mut f0 = pdoc.indirect(WRef::new(5)).dict();
+                f0.pair(WName(b"Type"), WName(b"Font"));
+                f0.pair(WName(b"Subtype"), WName(b"Type0"));
+                f0.insert(WName(b"DescendantFonts"))
+                    .array()
+                    .item(WRef::new(6));
+            }
+            {
+                let mut cid = pdoc.indirect(WRef::new(6)).dict();
+                cid.pair(WName(b"Type"), WName(b"Font"));
+                cid.pair(WName(b"Subtype"), WName(b"CIDFontType2"));
+                cid.pair(WName(b"FontDescriptor"), WRef::new(7));
+            }
+            {
+                let mut fd = pdoc.indirect(WRef::new(7)).dict();
+                fd.pair(WName(b"Type"), WName(b"FontDescriptor"));
+                fd.pair(WName(b"FontFile2"), WRef::new(8));
+            }
+            pdoc.stream(WRef::new(8), &vec![0u8; 60 * 1024]);
+            {
+                let mut form_body = b"BT /F0 12 Tf (hi) Tj ET\n".to_vec();
+                form_body.resize(30 * 1024, b' ');
+                let mut fm = pdoc.stream(WRef::new(9), &form_body);
+                fm.pair(WName(b"Type"), WName(b"XObject"));
+                fm.pair(WName(b"Subtype"), WName(b"Form"));
+                fm.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+            }
+            pdoc.finish()
+        };
+
+        // 60 KiB one-time font + 5 * 30 KiB Form = 210 KiB > 150 KiB budget -> DecodeBudget!
+        let mut tight_lim = Limits::attachment();
+        tight_lim.max_total_decompressed_bytes = 150 * 1024;
+        let doc_tight = Document::open(
+            build_type0_form_pdf(b"/Fm Do /Fm Do /Fm Do /Fm Do /Fm Do"),
+            tight_lim,
+        )
+        .unwrap();
+        let rep_tight = preflight_page(
+            &doc_tight.raw_pdf().pages()[0],
+            doc_tight.limits(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            rep_tight.violations.contains(&PreflightViolation::DecodeBudget),
+            "Type0 composite font must not double-subtract from FormSummary::decoded_bytes: {rep_tight:?}"
+        );
+
+        // Under a roomy budget, order A (Form first) and order B (page first) agree to the exact byte.
+        let mut roomy_lim = Limits::attachment();
+        roomy_lim.max_total_decompressed_bytes = 512 * 1024;
+        let doc_a = Document::open(
+            build_type0_form_pdf(b"/Fm Do /Fm Do /Fm Do /Fm Do /Fm Do"),
+            roomy_lim,
+        )
+        .unwrap();
+        let doc_b = Document::open(
+            build_type0_form_pdf(b"BT /F0 12 Tf ET /Fm Do /Fm Do /Fm Do /Fm Do /Fm Do"),
+            roomy_lim,
+        )
+        .unwrap();
+        let rep_a = preflight_page(&doc_a.raw_pdf().pages()[0], doc_a.limits(), None).unwrap();
+        let rep_b = preflight_page(&doc_b.raw_pdf().pages()[0], doc_b.limits(), None).unwrap();
+        assert!(rep_a.violations.is_empty(), "order A must pass: {rep_a:?}");
+        assert!(rep_b.violations.is_empty(), "order B must pass: {rep_b:?}");
+        assert_eq!(rep_b.total_decoded_bytes - rep_a.total_decoded_bytes, 16);
+
+        // 2. `/JBIG2Globals` stream declaring `/Filter /JBIG2Decode` must be rejected.
+        let mut jg_pdf = WPdf::new();
+        jg_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        jg_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = jg_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources().x_objects().pair(WName(b"Im"), WRef::new(5));
+        }
+        jg_pdf.stream(WRef::new(4), b"/Im Do");
+        {
+            let mut img = jg_pdf.stream(WRef::new(5), &[0u8; 8]);
+            img.pair(WName(b"Type"), WName(b"XObject"));
+            img.pair(WName(b"Subtype"), WName(b"Image"));
+            img.pair(WName(b"Width"), 10i32);
+            img.pair(WName(b"Height"), 10i32);
+            img.pair(WName(b"ColorSpace"), WName(b"DeviceGray"));
+            img.pair(WName(b"BitsPerComponent"), 1i32);
+            img.filter(pdf_writer::Filter::Jbig2Decode);
+            img.insert(WName(b"DecodeParms"))
+                .dict()
+                .pair(WName(b"JBIG2Globals"), WRef::new(6));
+        }
+        {
+            let mut glob = jg_pdf.stream(WRef::new(6), &[0u8; 8]);
+            glob.filter(pdf_writer::Filter::Jbig2Decode);
+        }
+        let doc_jg = Document::open(jg_pdf.finish(), Limits::attachment()).unwrap();
+        let rep_jg = preflight_page(&doc_jg.raw_pdf().pages()[0], doc_jg.limits(), None).unwrap();
+        assert!(
+            rep_jg.violations.contains(&PreflightViolation::DecodeBudget),
+            "nested JBIG2Decode inside /JBIG2Globals must be rejected: {rep_jg:?}"
+        );
+
+        // 3. Cumulative graphics-state stack overflow across nested Form XObjects AND exact
+        //    `FormInvocationMode::Annotation` (+2 wrapper frames) boundary check.
+        let mut stack_lim = Limits::attachment();
+        stack_lim.max_ops_per_page = 100_000;
+        stack_lim.max_stream_bytes = 512 * 1024;
+        stack_lim.max_total_decompressed_bytes = 1024 * 1024;
+
+        let mut chain_pdf = WPdf::new();
+        chain_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        chain_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = chain_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            let mut xobjs = p.resources().x_objects();
+            xobjs.pair(WName(b"F1"), WRef::new(5));
+            xobjs.pair(WName(b"F2"), WRef::new(6));
+            xobjs.pair(WName(b"F3"), WRef::new(7));
+            xobjs.pair(WName(b"F4"), WRef::new(8));
+        }
+        chain_pdf.stream(WRef::new(4), b"/F1 Do");
+        let qs_16400 = "q ".repeat(16_400);
+        for (id, next) in [
+            (5, Some("/F2 Do")),
+            (6, Some("/F3 Do")),
+            (7, Some("/F4 Do")),
+            (8, None),
+        ] {
+            let mut body = qs_16400.clone();
+            if let Some(n) = next {
+                body.push_str(n);
+            }
+            let mut fm = chain_pdf.stream(WRef::new(id), body.as_bytes());
+            fm.pair(WName(b"Type"), WName(b"XObject"));
+            fm.pair(WName(b"Subtype"), WName(b"Form"));
+            fm.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+        }
+        let doc_chain = Document::open(chain_pdf.finish(), stack_lim).unwrap();
+        let rep_chain =
+            preflight_page(&doc_chain.raw_pdf().pages()[0], doc_chain.limits(), None).unwrap();
+        assert!(
+            rep_chain.violations.contains(&PreflightViolation::XObjectDepth),
+            "cumulative nested Form q stack > 65536 must trigger XObjectDepth: {rep_chain:?}"
+        );
+
+        // Annotation appearance stream adds +2 wrapper frames plus `interpret()`'s +1 frame (= 3):
+        // 65_534 `q`s overflows (65_537 > 65_536), while 65_533 `q`s fits at exactly 65_536.
+        for (q_count, expect_overflow) in [(65_534usize, true), (65_533usize, false)] {
+            let mut ap_pdf = WPdf::new();
+            ap_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+            ap_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+            {
+                let mut p = ap_pdf.page(WRef::new(3));
+                p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+                p.parent(WRef::new(2));
+                p.contents(WRef::new(4));
+                p.insert(WName(b"Annots")).array().item(WRef::new(5));
+            }
+            ap_pdf.stream(WRef::new(4), b"");
+            {
+                let mut ann = ap_pdf.indirect(WRef::new(5)).dict();
+                ann.pair(WName(b"Type"), WName(b"Annot"));
+                ann.pair(WName(b"Subtype"), WName(b"Stamp"));
+                ann.insert(WName(b"Rect")).array().items([0i32, 0, 50, 50]);
+                ann.insert(WName(b"AP"))
+                    .dict()
+                    .pair(WName(b"N"), WRef::new(6));
+            }
+            let ap_body = "q ".repeat(q_count);
+            {
+                let mut ap = ap_pdf.stream(WRef::new(6), ap_body.as_bytes());
+                ap.pair(WName(b"Type"), WName(b"XObject"));
+                ap.pair(WName(b"Subtype"), WName(b"Form"));
+                ap.insert(WName(b"BBox")).array().items([0i32, 0, 50, 50]);
+            }
+            let doc_ap = Document::open(ap_pdf.finish(), stack_lim).unwrap();
+            let rep_ap =
+                preflight_page(&doc_ap.raw_pdf().pages()[0], doc_ap.limits(), None).unwrap();
+            assert_eq!(
+                rep_ap.violations.contains(&PreflightViolation::XObjectDepth),
+                expect_overflow,
+                "annotation AP with {q_count} q ops (+2 frames) overflow expectation mismatch: {rep_ap:?}"
+            );
+        }
     }
 }
