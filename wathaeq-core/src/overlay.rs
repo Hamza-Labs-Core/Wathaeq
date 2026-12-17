@@ -1198,7 +1198,7 @@ mod tests {
     use crate::image_io::encode_png;
     use crate::pages::EditSession;
     use crate::writer::SaveMode;
-    use pdf_writer::{Content, Finish, Name, Pdf as WPdf, Rect as WRect, Ref as WRef, Str};
+    use pdf_writer::{Content, Name, Pdf as WPdf, Rect as WRect, Ref as WRef, Str};
 
     fn make_pdf(pages: &[&str]) -> Vec<u8> {
         let mut pdf = WPdf::new();

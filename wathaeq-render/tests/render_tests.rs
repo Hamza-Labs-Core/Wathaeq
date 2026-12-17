@@ -517,7 +517,7 @@ fn export_pages_to_png_jpeg_webp_with_transparent_bg_and_grayscale() {
     assert_eq!(dec_webp.width, 400);
     assert_eq!(dec_webp.height, 200);
     // Every pixel must be grayscale (R == G == B)
-    for rgb in dec_webp.pixels.chunks_exact(3) {
+    for rgb in dec_webp.pixels.as_chunks::<3>().0 {
         assert_eq!(rgb[0], rgb[1]);
         assert_eq!(rgb[1], rgb[2]);
     }

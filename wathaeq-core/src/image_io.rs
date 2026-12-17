@@ -282,8 +282,8 @@ fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
                     return Err(Error::InvalidPdf("invalid PNG PLTE chunk".to_string()));
                 }
                 palette.clear();
-                for rgb in payload.chunks_exact(3) {
-                    palette.push([rgb[0], rgb[1], rgb[2]]);
+                for &rgb in payload.as_chunks::<3>().0 {
+                    palette.push(rgb);
                 }
             }
             b"tRNS" => {
@@ -1004,7 +1004,7 @@ pub fn encode_webp_lossless(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<
         )));
     }
 
-    let has_alpha = rgba.chunks_exact(4).any(|px| px[3] != 255);
+    let has_alpha = rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 255);
 
     let mut bw = LsbBitWriter::new(rgba.len() + 256);
     // VP8L signature + 32-bit header
@@ -1029,7 +1029,7 @@ pub fn encode_webp_lossless(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<
     write_vp8l_single_symbol_code(&mut bw, 0);
 
     // Pixel stream: Green, Red, Blue, [Alpha] — canonical 8-bit codes are bit-reversed
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         bw.write(u32::from(px[1].reverse_bits()), 8);
         bw.write(u32::from(px[0].reverse_bits()), 8);
         bw.write(u32::from(px[2].reverse_bits()), 8);
@@ -1727,7 +1727,7 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
             let mut pixels = Vec::with_capacity(pixel_count);
             let mut alpha = Vec::with_capacity(pixel_count);
             let mut has_alpha = false;
-            for pair in raw.chunks_exact(2) {
+            for pair in raw.as_chunks::<2>().0 {
                 pixels.push(if invert { 255 - pair[0] } else { pair[0] });
                 if pair[1] != 255 {
                     has_alpha = true;
@@ -1755,7 +1755,7 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
             let mut pixels = Vec::with_capacity(pixel_count * 3);
             let mut alpha = Vec::with_capacity(pixel_count);
             let mut has_alpha = false;
-            for quad in raw.chunks_exact(4) {
+            for quad in raw.as_chunks::<4>().0 {
                 pixels.extend_from_slice(&quad[0..3]);
                 if quad[3] != 255 {
                     has_alpha = true;

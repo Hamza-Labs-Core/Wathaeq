@@ -639,7 +639,7 @@ impl<'a> PdfCopier<'a> {
         let mut entries = Vec::new();
         for (key, val) in dict.entries() {
             let k = key.as_ref();
-            if skip_keys.iter().any(|&sk| sk == k) {
+            if skip_keys.contains(&k) {
                 continue;
             }
             let converted = self.convert_maybe_ref(val, dst, depth + 1)?;
@@ -784,7 +784,7 @@ fn convert_dict_preserving_refs_inner(
     let mut entries = Vec::new();
     for (key, val) in dict.entries() {
         let k = key.as_ref();
-        if skip_keys.iter().any(|&sk| sk == k) {
+        if skip_keys.contains(&k) {
             continue;
         }
         let converted = convert_maybe_ref_preserving(val, depth + 1, max_depth)?;
@@ -1112,8 +1112,7 @@ fn write_indirect_object(out: &mut Vec<u8>, id: u32, gen: u16, val: &PdfVal) {
 fn write_name(out: &mut Vec<u8>, name: &[u8]) {
     out.push(b'/');
     for &b in name {
-        let needs_escape = b < 0x21
-            || b > 0x7E
+        let needs_escape = !(0x21..=0x7E).contains(&b)
             || matches!(
                 b,
                 b'#' | b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'%'
@@ -1284,7 +1283,7 @@ pub fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::document::Document;
-    use pdf_writer::{Content, Filter, Finish, Name, Pdf as WPdf, Rect as WRect, Ref as WRef};
+    use pdf_writer::{Content, Filter, Name, Pdf as WPdf, Rect as WRect, Ref as WRef};
 
     fn make_two_page_compressed_pdf() -> Vec<u8> {
         let mut pdf = WPdf::new();

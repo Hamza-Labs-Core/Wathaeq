@@ -847,7 +847,7 @@ fn page_to_form_xobject(
 mod tests {
     use super::*;
     use crate::image_io::encode_jpeg;
-    use pdf_writer::{Content, Filter as WFilter, Finish, Name, Pdf as WPdf, Rect as WRect, Ref as WRef, Str};
+    use pdf_writer::{Content, Filter as WFilter, Name, Pdf as WPdf, Rect as WRect, Ref as WRef, Str};
 
     fn make_text_pdf(pages: &[&str]) -> Vec<u8> {
         let mut pdf = WPdf::new();

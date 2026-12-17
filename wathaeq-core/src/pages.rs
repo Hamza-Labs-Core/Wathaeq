@@ -2301,7 +2301,7 @@ pub fn split_by_ranges(doc: &Document, range_specs: &[&str]) -> Result<Vec<Vec<u
 mod tests {
     use super::*;
     use crate::image_io::encode_png;
-    use pdf_writer::{Content, Finish, Name, Pdf as WPdf, Rect as WRect, Ref as WRef, Str, TextStr};
+    use pdf_writer::{Content, Name, Pdf as WPdf, Rect as WRect, Ref as WRef, Str, TextStr};
 
     fn make_labeled_multi_page_pdf(page_texts: &[&str], with_bookmarks: bool) -> Vec<u8> {
         let mut pdf = WPdf::new();
