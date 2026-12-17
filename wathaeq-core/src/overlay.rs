@@ -707,7 +707,7 @@ fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
 
     let code = ch as u32;
     let (width, path): (u16, String) = if let Some((base, form)) = arabic_presentation_to_base_and_form(ch)
-        .or_else(|| matches!(code, 0x0621..=0x064A).then_some((ch, 0)))
+        .or_else(|| matches!(code, 0x0621..=0x063A | 0x0641..=0x064A).then_some((ch, 0)))
     {
         // Distinct calligraphic stroke geometry per Arabic letter + contextual joining connectors.
         let (w, body): (u16, &str) = match base {
@@ -747,7 +747,11 @@ fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
             '\u{0649}' => (560, "440 360 m 260 340 l 460 180 l 380 80 l 100 80 l 100 240 l S"), // ى
             '\u{064A}' => (560, "440 360 m 260 340 l 460 180 l 380 80 l 100 80 l 100 240 l S 210 -20 48 48 re f 300 -20 48 48 re f"), // ي (S-bowl + 2 dots below)
             '\u{0626}' => (560, "440 360 m 260 340 l 460 180 l 380 80 l 100 80 l 100 240 l 260 470 m 180 470 l 180 410 l 280 400 l S"), // ئ
-            _ => unreachable!(),
+            _ => {
+                return Err(Error::InvalidPdf(format!(
+                    "overlay character U+{code:04X} is not supported by the built-in vector font; provide a custom TrueType font (--font <file.ttf>)"
+                )));
+            }
         };
         let mut s = body.to_string();
         // Add contextual baseline joining strokes for initial/medial/final forms.
