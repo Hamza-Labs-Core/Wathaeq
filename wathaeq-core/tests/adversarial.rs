@@ -353,10 +353,11 @@ fn hundred_uncompressed_outline_items_with_prev_links_open_cleanly() {
 
 #[test]
 fn truncated_text_preserves_prefix_rotated_page_extracts_line_and_search_s_eszett_works() {
-    // 1. Search edge case: "sßss" searched for "ss" finds both ß and trailing "ss".
+    // 1. Search edge case: "sßss" -> "sssss"; match 0 is "sß" (0..3), overlapping match at norm 2..4
+    //    is rejected without skipping past the valid trailing "ss" (3..5).
     let hits = find_matches(0, "sßss", "ss");
-    assert_eq!(hits.len(), 2, "expected ß and trailing ss: {hits:?}");
-    assert_eq!(&"sßss"[hits[0].start..hits[0].end], "ß");
+    assert_eq!(hits.len(), 2, "expected sß and trailing ss: {hits:?}");
+    assert_eq!(&"sßss"[hits[0].start..hits[0].end], "sß");
     assert_eq!(&"sßss"[hits[1].start..hits[1].end], "ss");
 
     // 2. PDFDocEncoding 0x18 maps to BREVE (\u{02D8}), not ASCII control 0x18.
