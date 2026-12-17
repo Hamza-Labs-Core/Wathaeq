@@ -44,9 +44,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const EXPANSION_RATIO_FLOOR_BYTES: usize = 64 * 1024;
 /// Fixed 32 KiB window / ring buffer size for FlateDecode.
 const WINDOW_SIZE: usize = 32 * 1024;
-/// Maximum `q`/`Q` graphics-state stack depth (matches `hayro-interpret`'s ~65k limit; exceeding
-/// it fails closed with `XObjectDepth` rather than silently dropping saves and desynchronizing).
-const MAX_GRAPHICS_STATE_STACK: usize = 65_536;
+/// Maximum additional `save_state()` pushes above `StateStack::new`'s initial root frame
+/// (matches `hayro-interpret/src/interpret/stack.rs:75-85,121-129`, which initializes `frames`
+/// with 1 root frame and overflows when `frames.len() > u16::MAX as usize`, i.e., after 65,535
+/// saves; exceeding it fails closed with `XObjectDepth` rather than silently desynchronizing).
+const MAX_GRAPHICS_STATE_STACK: usize = u16::MAX as usize;
 
 /// Safety budget violation detected during page pre-flight inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -532,6 +534,13 @@ fn inspect_content_bytes<'a>(
                     let subtype = stream.dict().get::<Name<'_>>(b"Subtype");
                     match subtype.as_ref().map(|n| n.as_str()) {
                         Some("Image") => {
+                            // `hayro-interpret/src/x_object/image.rs:144` performs a temporary
+                            // `context.save_state()` around drawing the image.
+                            let peak = ctx.stack_depth.saturating_add(1);
+                            max_stack_seen = max_stack_seen.max(peak);
+                            if peak > MAX_GRAPHICS_STATE_STACK {
+                                ctx.report.record(PreflightViolation::XObjectDepth);
+                            }
                             let (img_bytes, img_height) =
                                 inspect_image_stream(&stream, resources, depth + 1, ctx)?;
                             bytes_here = bytes_here.saturating_add(img_bytes);
@@ -564,6 +573,13 @@ fn inspect_content_bytes<'a>(
                 }
             }
             TypedInstruction::InlineImage(inline) => {
+                // Inline images execute through `ImageXObject::draw` (`image.rs:144`), pushing
+                // one temporary graphics state frame.
+                let peak = ctx.stack_depth.saturating_add(1);
+                max_stack_seen = max_stack_seen.max(peak);
+                if peak > MAX_GRAPHICS_STATE_STACK {
+                    ctx.report.record(PreflightViolation::XObjectDepth);
+                }
                 let img_bytes = inspect_inline_image(inline.0, resources, depth + 1, ctx)?;
                 bytes_here = bytes_here.saturating_add(img_bytes);
             }
@@ -604,7 +620,7 @@ fn inspect_content_bytes<'a>(
                         let has_valid_size =
                             font_iter.next().and_then(|o| o.into_number()).is_some();
                         if let (Some(font_dict), true) = (font_dict, has_valid_size) {
-                            active_type3 = inspect_font_dict(&font_dict, ctx)?;
+                            active_type3 = inspect_font_dict(&font_dict, 0, ctx)?;
                         }
                     }
                 }
@@ -643,12 +659,19 @@ fn inspect_content_bytes<'a>(
             }
             TypedInstruction::Shading(s) => {
                 if let Some(sh_obj) = resources.get_shading(s.0) {
+                    // `hayro-interpret/src/interpret/mod.rs:635` pushes one temporary graphics
+                    // state frame around shading execution.
+                    let peak = ctx.stack_depth.saturating_add(1);
+                    max_stack_seen = max_stack_seen.max(peak);
+                    if peak > MAX_GRAPHICS_STATE_STACK {
+                        ctx.report.record(PreflightViolation::XObjectDepth);
+                    }
                     inspect_shading_object(&sh_obj, ctx)?;
                 }
             }
             TypedInstruction::TextFont(tf) => {
                 if let Some(font_dict) = resources.get_font(tf.0) {
-                    active_type3 = inspect_font_dict(&font_dict, ctx)?;
+                    active_type3 = inspect_font_dict(&font_dict, 0, ctx)?;
                 } else {
                     active_type3 = None;
                 }
@@ -944,9 +967,14 @@ fn inspect_cmap_stream(stream: &Stream<'_>, depth: usize, ctx: &mut PreflightCtx
 /// at text-showing operators in the active stream's `resources`.
 fn inspect_font_dict<'a>(
     font_dict: &Dict<'a>,
+    depth: usize,
     ctx: &mut PreflightCtx<'_>,
 ) -> Result<Option<Dict<'a>>> {
     ctx.check_cancel()?;
+    if depth >= ctx.limits.max_depth {
+        ctx.report.record(PreflightViolation::XObjectDepth);
+        return Ok(None);
+    }
     let key = dict_identity(font_dict);
 
     if let Some(cached_violations) = ctx.font_memo.get(&key).cloned() {
@@ -985,7 +1013,7 @@ fn inspect_font_dict<'a>(
         }
         if let Some(descendants) = font_dict.get::<Array<'_>>(b"DescendantFonts") {
             for d in descendants.filter_iter::<Dict<'_>>() {
-                let _ = inspect_font_dict(&d, ctx)?;
+                let _ = inspect_font_dict(&d, depth + 1, ctx)?;
             }
         }
         if is_root_font {
@@ -1546,7 +1574,11 @@ fn inspect_stream_filters<'a>(dict: &Dict<'a>) -> (Vec<(Filter, Dict<'a>)>, bool
                     }
                 }
                 _ => {
+                    // Match `hayro-syntax/src/object/stream.rs:82` (`filters.iter::<Name>()`),
+                    // which terminates at the first non-Name entry, while keeping `has_unknown`
+                    // set so encrypted ObjStm classification still fails closed.
                     has_unknown = true;
+                    break;
                 }
             }
         }
@@ -3956,9 +3988,10 @@ mod preflight_unit_tests {
             "cumulative nested Form q stack > 65536 must trigger XObjectDepth: {rep_chain:?}"
         );
 
-        // Annotation appearance stream adds +2 wrapper frames plus `interpret()`'s +1 frame (= 3):
-        // 65_534 `q`s overflows (65_537 > 65_536), while 65_533 `q`s fits at exactly 65_536.
-        for (q_count, expect_overflow) in [(65_534usize, true), (65_533usize, false)] {
+        // Annotation appearance stream adds +2 wrapper frames plus `interpret()`'s +1 frame (= 3);
+        // `StateStack::new` already holds 1 root frame so max additional saves is 65_535:
+        // 65_533 `q`s overflows (3 + 65_533 = 65_536 > 65_535), while 65_532 `q`s fits exactly.
+        for (q_count, expect_overflow) in [(65_533usize, true), (65_532usize, false)] {
             let mut ap_pdf = WPdf::new();
             ap_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
             ap_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
@@ -3993,6 +4026,111 @@ mod preflight_unit_tests {
                 rep_ap.violations.contains(&PreflightViolation::XObjectDepth),
                 expect_overflow,
                 "annotation AP with {q_count} q ops (+2 frames) overflow expectation mismatch: {rep_ap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn round9_descendant_font_depth_filter_array_and_temp_saves() {
+        // 1. Distinct non-cyclic `/DescendantFonts` chain exceeding `limits.max_depth` must
+        //    trigger `XObjectDepth` rather than recursing unboundedly.
+        let mut depth_lim = Limits::attachment();
+        depth_lim.max_depth = 8;
+        let mut fchain = WPdf::new();
+        fchain.catalog(WRef::new(1)).pages(WRef::new(2));
+        fchain.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = fchain.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources().fonts().pair(WName(b"F0"), WRef::new(5));
+        }
+        fchain.stream(WRef::new(4), b"BT /F0 12 Tf ET");
+        for id in 5..=15 {
+            let mut f = fchain.indirect(WRef::new(id)).dict();
+            f.pair(WName(b"Type"), WName(b"Font"));
+            f.pair(WName(b"Subtype"), WName(b"Type0"));
+            if id < 15 {
+                f.insert(WName(b"DescendantFonts"))
+                    .array()
+                    .item(WRef::new(id + 1));
+            }
+        }
+        let doc_fc = Document::open(fchain.finish(), depth_lim).unwrap();
+        let rep_fc =
+            preflight_page(&doc_fc.raw_pdf().pages()[0], doc_fc.limits(), None).unwrap();
+        assert!(
+            rep_fc.violations.contains(&PreflightViolation::XObjectDepth),
+            "deep /DescendantFonts chain > max_depth must trigger XObjectDepth: {rep_fc:?}"
+        );
+
+        // 2. Filter-array parity with Hayro's `iter::<Name>()`: stops decoding at the first
+        //    non-Name element while still flagging `has_non_crypt_or_unresolved_filter` = true.
+        use hayro_syntax::reader::ReaderExt;
+        let ctx = hayro_syntax::reader::ReaderContext::dummy();
+        let mut r1 = hayro_syntax::reader::Reader::new(b"<< /Filter [123 /FlateDecode] >>");
+        let d1 = r1.read_with_context::<Dict<'_>>(&ctx).unwrap();
+        assert!(extract_filters_and_params(&d1).is_empty());
+        assert!(has_non_crypt_or_unresolved_filter(&d1));
+
+        let mut r2 = hayro_syntax::reader::Reader::new(b"<< /Filter [/FlateDecode 123] >>");
+        let d2 = r2.read_with_context::<Dict<'_>>(&ctx).unwrap();
+        assert_eq!(extract_filters_and_params(&d2).len(), 1);
+        assert!(has_non_crypt_or_unresolved_filter(&d2));
+
+        // 3. Temporary `save_state()` around Image XObject (`image.rs:144`) and Shading
+        //    (`mod.rs:635`): 1 interpret frame + 65_534 `q` + 1 temp save = 65_536 > 65_535
+        //    overflows, while 65_533 `q` + 1 temp save = 65_535 fits cleanly.
+        let mut stack_lim = Limits::attachment();
+        stack_lim.max_ops_per_page = 100_000;
+        stack_lim.max_stream_bytes = 512 * 1024;
+        stack_lim.max_total_decompressed_bytes = 1024 * 1024;
+
+        for (op_tail, q_count, expect_overflow) in [
+            ("/Im Do", 65_534usize, true),
+            ("/Im Do", 65_533usize, false),
+            ("/Sh sh", 65_534usize, true),
+            ("/Sh sh", 65_533usize, false),
+        ] {
+            let mut tp = WPdf::new();
+            tp.catalog(WRef::new(1)).pages(WRef::new(2));
+            tp.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+            {
+                let mut p = tp.page(WRef::new(3));
+                p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+                p.parent(WRef::new(2));
+                p.contents(WRef::new(4));
+                let mut res = p.resources();
+                res.x_objects().pair(WName(b"Im"), WRef::new(5));
+                res.insert(WName(b"Shading"))
+                    .dict()
+                    .pair(WName(b"Sh"), WRef::new(6));
+            }
+            let mut body = "q ".repeat(q_count);
+            body.push_str(op_tail);
+            tp.stream(WRef::new(4), body.as_bytes());
+            {
+                let mut img = tp.stream(WRef::new(5), &[0u8; 4]);
+                img.pair(WName(b"Type"), WName(b"XObject"));
+                img.pair(WName(b"Subtype"), WName(b"Image"));
+                img.pair(WName(b"Width"), 2i32);
+                img.pair(WName(b"Height"), 2i32);
+                img.pair(WName(b"ColorSpace"), WName(b"DeviceGray"));
+                img.pair(WName(b"BitsPerComponent"), 8i32);
+            }
+            {
+                let mut sh = tp.indirect(WRef::new(6)).dict();
+                sh.pair(WName(b"ShadingType"), 2i32);
+                sh.pair(WName(b"ColorSpace"), WName(b"DeviceRGB"));
+            }
+            let doc_tp = Document::open(tp.finish(), stack_lim).unwrap();
+            let rep_tp =
+                preflight_page(&doc_tp.raw_pdf().pages()[0], doc_tp.limits(), None).unwrap();
+            assert_eq!(
+                rep_tp.violations.contains(&PreflightViolation::XObjectDepth),
+                expect_overflow,
+                "temp save around `{op_tail}` with {q_count} q ops mismatch: {rep_tp:?}"
             );
         }
     }
