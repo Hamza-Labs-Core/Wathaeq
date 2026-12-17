@@ -2117,10 +2117,11 @@ impl Pass3DictCache {
     fn lookup_balanced_cursor(
         &mut self,
         raw_bytes: &[u8],
+        start: usize,
         query_pos: usize,
         parse_budget: &mut usize,
     ) -> Result<Option<usize>> {
-        self.pop_finished_balanced_cursors(query_pos);
+        self.pop_finished_balanced_cursors(start);
         let Some(ref bitmap) = self.balanced_match_bitmap else {
             return Ok(None);
         };
@@ -2330,8 +2331,10 @@ fn scan_dict_span_pass3(
             {
                 charge_preopen_budget(parse_budget, 1)?;
                 Some(fe)
+            } else if stack.len() == 1 && evicted_depth == 0 {
+                cache.lookup_balanced_cursor(raw_bytes, start, pos, parse_budget)?
             } else {
-                cache.lookup_balanced_cursor(raw_bytes, pos, parse_budget)?
+                None
             };
             if let Some(after_paren) = cached_after {
                 pos = after_paren;
@@ -2430,8 +2433,10 @@ fn scan_dict_span_pass3(
                 if max_paren_depth == 1 {
                     cache.last_flat_paren_span = Some((paren_start, pos));
                 }
-                if (max_paren_depth > MAX_PASS3_TEMP_STACK
-                    || cache.paren_spans.len() >= cache.max_entries)
+                if stack.len() == 1
+                    && evicted_depth == 0
+                    && (max_paren_depth > MAX_PASS3_TEMP_STACK
+                        || cache.paren_spans.len() >= cache.max_entries)
                     && suffix_closes > 1
                 {
                     cache.install_balanced_paren_cursor(
