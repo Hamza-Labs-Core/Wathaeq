@@ -15,6 +15,7 @@ logging = ["dep:tracing-subscriber", "dep:tracing-appender"]
 hayro-interpret.workspace = true
 hayro-syntax.workspace = true
 miniz_oxide.workspace = true
+pdf-writer.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
 tracing-appender = { workspace = true, optional = true }
@@ -22,6 +23,3 @@ unicode-bidi.workspace = true
 unicode-casefold.workspace = true
 unicode-normalization.workspace = true
 url.workspace = true
-
-[dev-dependencies]
-pdf-writer.workspace = true

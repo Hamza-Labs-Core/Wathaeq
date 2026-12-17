@@ -11,13 +11,14 @@
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};
 use hayro::kurbo::Affine;
-use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{render_into, RenderSettings};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wathaeq_core::{
-    preflight_page, Document, Error, PreflightViolation, Result,
+    encode_jpeg, encode_webp_lossless, preflight_page, Document, Error, ImageFormat,
+    PreflightViolation, Result,
 };
 
 pub use hayro::RenderCache;
@@ -34,6 +35,10 @@ pub struct RenderOptions {
     pub rotation: u16,
     /// Apply smart luminance inversion (dark paper, light ink, preserved hues) for night reading.
     pub invert_paper: bool,
+    /// Render onto a transparent canvas (`RGBA 0,0,0,0`) instead of opaque white paper (for PNG/WebP export).
+    pub transparent_bg: bool,
+    /// Convert rendered output to Rec.709 grayscale (for monochrome export/printing).
+    pub grayscale: bool,
 }
 
 /// Reasons a rendered page may have degraded resolution or omitted content.
@@ -110,6 +115,125 @@ impl Rendered {
             .into_png()
             .map_err(|e| Error::InvalidPdf(format!("PNG encode failed: {e}")))
     }
+
+    /// Encode the rendered bitmap as a Baseline JFIF JPEG (`quality` clamped to `1..=100`).
+    pub fn to_jpeg(&self, quality: u8) -> Result<Vec<u8>> {
+        encode_jpeg(self.width, self.height, &self.rgba, quality)
+    }
+
+    /// Encode the rendered bitmap as a lossless WebP (`VP8L`) file.
+    pub fn to_webp(&self) -> Result<Vec<u8>> {
+        encode_webp_lossless(self.width, self.height, &self.rgba)
+    }
+}
+
+/// Options for exporting PDF pages to raster image files (`PNG`, `JPEG`, `WebP`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageExportOptions {
+    /// Output image format (`Png`, `Jpeg`, or `WebP`).
+    pub format: ImageFormat,
+    /// Target resolution in dots-per-inch (`72..=600`, default `150`).
+    pub dpi: u16,
+    /// JPEG quality `1..=100` (default `88`, ignored for PNG/WebP).
+    pub jpeg_quality: u8,
+    /// Preserve transparent background (supported for PNG and WebP; composited over white for JPEG).
+    pub transparent_bg: bool,
+    /// Convert output to grayscale.
+    pub grayscale: bool,
+    /// Additional view rotation (`0`, `90`, `180`, `270`).
+    pub rotation: u16,
+}
+
+impl Default for ImageExportOptions {
+    fn default() -> Self {
+        Self {
+            format: ImageFormat::Png,
+            dpi: 150,
+            jpeg_quality: 88,
+            transparent_bg: false,
+            grayscale: false,
+            rotation: 0,
+        }
+    }
+}
+
+/// One exported page image produced by [`export_pages_to_images`].
+#[derive(Debug, Clone)]
+pub struct ExportedPageImage {
+    /// Zero-based page index.
+    pub page: usize,
+    /// Output pixel width.
+    pub width: u32,
+    /// Output pixel height.
+    pub height: u32,
+    /// Encoded format.
+    pub format: ImageFormat,
+    /// Encoded image bytes.
+    pub bytes: Vec<u8>,
+    /// True if page content was partially omitted due to safety budgets or unsupported features.
+    pub partial: bool,
+    /// True if output resolution was clamped to `Limits::max_render_pixels`.
+    pub resolution_clamped: bool,
+}
+
+/// Render and encode `pages` (or all pages if `None`) into PNG, JPEG, or WebP images at `72..=600` DPI.
+#[tracing::instrument(level = "info", skip(doc, pages, cancel), fields(format = ?opts.format, dpi = opts.dpi))]
+pub fn export_pages_to_images(
+    doc: &Document,
+    pages: Option<&[usize]>,
+    opts: ImageExportOptions,
+    cancel: &AtomicBool,
+) -> Result<Vec<ExportedPageImage>> {
+    if opts.format == ImageFormat::Tiff {
+        return Err(Error::InvalidPdf(
+            "image export supports PNG, JPEG, and WebP (TIFF is import-only)".to_string(),
+        ));
+    }
+    let total = doc.page_count();
+    let indices: Vec<usize> = match pages {
+        Some(list) => {
+            for &p in list {
+                if p >= total {
+                    return Err(Error::PageOutOfBounds { page: p, count: total });
+                }
+            }
+            list.to_vec()
+        }
+        None => (0..total).collect(),
+    };
+    let dpi = opts.dpi.clamp(72, 600);
+    let scale = f32::from(dpi) / 72.0;
+    let render_opts = RenderOptions {
+        rotation: opts.rotation % 360,
+        invert_paper: false,
+        transparent_bg: opts.transparent_bg && opts.format != ImageFormat::Jpeg,
+        grayscale: opts.grayscale,
+    };
+
+    let cache = RenderCache::new();
+    let mut out = Vec::with_capacity(indices.len());
+    for p in indices {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let rendered = render_checked_with_cache(doc, p, scale, render_opts, cancel, &cache)?;
+        let bytes = match opts.format {
+            ImageFormat::Png => rendered.to_png()?,
+            ImageFormat::Jpeg => rendered.to_jpeg(opts.jpeg_quality)?,
+            ImageFormat::WebP => rendered.to_webp()?,
+            ImageFormat::Tiff => unreachable!(),
+        };
+        out.push(ExportedPageImage {
+            page: p,
+            width: rendered.width,
+            height: rendered.height,
+            format: opts.format,
+            bytes,
+            partial: rendered.partial,
+            resolution_clamped: rendered.resolution_clamped,
+        });
+    }
+    Ok(out)
 }
 
 /// Compute exact integer output dimensions `(width, height, effective_scale, clamped)` strictly
@@ -325,11 +449,16 @@ pub fn render_checked_with_cache<'a>(
     ctx.flush();
     let mut pixmap = Pixmap::new(width, height);
     let mut resources = Resources::default();
+    let target_bg = if options.transparent_bg {
+        TRANSPARENT
+    } else {
+        WHITE
+    };
     ctx.render_with(
         &mut pixmap,
         &mut resources,
         RasterizerSettings {
-            target_init: TargetInit::Clear(WHITE),
+            target_init: TargetInit::Clear(target_bg),
             ..Default::default()
         },
     );
@@ -339,8 +468,11 @@ pub fn render_checked_with_cache<'a>(
     }
 
     let mut rgba = pixmap.data_as_u8_slice().to_vec();
-    if options.invert_paper {
+    if options.invert_paper && !options.transparent_bg {
         apply_smart_invert(&mut rgba);
+    }
+    if options.grayscale {
+        apply_grayscale(&mut rgba);
     }
 
     if let Ok(guard) = warning_reasons.lock() {
@@ -403,5 +535,17 @@ fn apply_smart_invert(rgba: &mut [u8]) {
         px[1] = ((base_g + cg * s).clamp(0.0, 1.0) * 255.0).round() as u8;
         px[2] = ((base_b + cb * s).clamp(0.0, 1.0) * 255.0).round() as u8;
         px[3] = 255;
+    }
+}
+
+/// Rec.709 luminance desaturation preserving alpha channel.
+fn apply_grayscale(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let luma = (0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        px[0] = luma;
+        px[1] = luma;
+        px[2] = luma;
     }
 }

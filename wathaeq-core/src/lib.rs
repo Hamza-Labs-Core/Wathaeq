@@ -3,25 +3,53 @@
 //!
 //! Provides hardened PDF opening with strict resource budgets, active-content
 //! neutralization and reporting, link safety classification, outline and
-//! embedded-file inspection, logical text extraction, and Arabic-aware search.
+//! embedded-file inspection, logical text extraction, Arabic-aware search,
+//! lossless PDF writing (Incremental & Compact/GC), full page organization with
+//! Undo/Redo, non-destructive overlays (headers/footers, watermarks, Bates),
+//! image/text export, and vector-preserving print & booklet imposition.
 
 #![forbid(unsafe_code)]
 
 pub mod document;
 pub mod error;
+pub mod export;
+pub mod image_io;
 pub mod limits;
 #[cfg(feature = "logging")]
 pub mod logging;
 pub mod outline;
+pub mod overlay;
+pub mod pages;
 pub mod preflight;
 pub mod search;
 pub mod security;
 pub mod text;
+pub mod writer;
 
 pub use document::{Document, Metadata, PageInfo, PageLink, Rect};
 pub use error::{Error, Result};
+pub use export::{
+    compute_booklet_spreads, export_text, extract_embedded_images, impose_for_print,
+    ExtractedImage, NUpLayout, PrintOptions, PrintScale, TextExportFormat,
+};
+pub use image_io::{
+    decode_image, encode_jpeg, encode_png, encode_webp_lossless, DecodedImage, ImageColor,
+    ImageFormat,
+};
 pub use limits::Limits;
 pub use outline::{EmbeddedFile, OutlineItem};
+pub use overlay::{
+    apply_bates_batch, count_wathaeq_overlays, expand_overlay_tokens, gregorian_to_hijri,
+    strip_wathaeq_overlays, BatesConfig, BatesLog, BatesLogEntry, BatesPosition,
+    HeaderFooterConfig, OverlayKind, OverlayPlacement, WatermarkConfig, WatermarkContent,
+};
+pub use pages::{
+    extract_pages, format_page_label, invert_selection, merge_sources, page_boxes,
+    parse_page_list_ordered, parse_page_selection, read_page_labels, select_all, select_even,
+    select_odd, split_by_bookmarks, split_by_ranges, split_by_size, split_every_n,
+    to_arabic_indic, BookmarkSpec, CropSpec, EditSession, EditablePageSummary, MergeInput,
+    OverlayLayer, PageBoxes, PageLabelRange, PageLabelStyle, PageSize, PdfBox,
+};
 pub use preflight::{preflight_page, PreflightReport, PreflightViolation};
 pub use search::{find_matches, find_matches_bounded, normalize_for_search, SearchMatch};
 pub use security::{
@@ -29,3 +57,4 @@ pub use security::{
     BlockedActionKind, EncryptionInfo, LinkClass, LinkTarget, SecurityReport, SignatureSummary,
 };
 pub use text::{Caret, GlyphBox, PageText};
+pub use writer::{write_atomic, PdfBuilder, PdfCopier, PdfVal, SaveMode};

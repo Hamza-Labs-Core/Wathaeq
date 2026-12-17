@@ -1255,6 +1255,7 @@ fn bind_session(
                     let opts = RenderOptions {
                         rotation: job.rotation,
                         invert_paper: job.invert_paper,
+                        ..Default::default()
                     };
                     let res = render_checked_with_cache(
                         &doc_arc,

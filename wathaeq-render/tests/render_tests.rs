@@ -95,6 +95,7 @@ fn render_checked_supports_rotation_and_exact_night_paper_endpoints() {
         RenderOptions {
             rotation: 90,
             invert_paper: false,
+            ..Default::default()
         },
         &cancel,
     )
@@ -109,6 +110,7 @@ fn render_checked_supports_rotation_and_exact_night_paper_endpoints() {
         RenderOptions {
             rotation: 0,
             invert_paper: true,
+            ..Default::default()
         },
         &cancel,
     )
@@ -439,4 +441,84 @@ fn render_preflight_catches_inherited_resources_form_amplification_depth_revisit
         dark_pixels > 50,
         "rotated glyph selection rect {r:?} must align with rendered ink pixels (got {dark_pixels})"
     );
+}
+
+#[test]
+fn export_pages_to_png_jpeg_webp_with_transparent_bg_and_grayscale() {
+    use wathaeq_core::{decode_image, ImageFormat, MergeInput, PageSize};
+    use wathaeq_render::{export_pages_to_images, ImageExportOptions};
+
+    let doc = Document::open(sample_pdf(), Limits::standalone()).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    // 1. Transparent PNG at 72 DPI
+    let pngs = export_pages_to_images(
+        &doc,
+        Some(&[0]),
+        ImageExportOptions {
+            format: ImageFormat::Png,
+            dpi: 72,
+            transparent_bg: true,
+            ..Default::default()
+        },
+        &cancel,
+    )
+    .expect("export transparent PNG");
+    assert_eq!(pngs.len(), 1);
+    let dec_png = decode_image(&pngs[0].bytes, Limits::standalone()).expect("decode exported PNG");
+    assert_eq!(dec_png.width, 400);
+    assert_eq!(dec_png.height, 200);
+    let alpha = dec_png.alpha.as_ref().expect("transparent background must carry alpha channel");
+    assert_eq!(alpha[0], 0, "corner pixel must be fully transparent");
+
+    // 2. JPEG export -> re-embed into a PDF via merge_sources and render via hayro (verifies full JFIF / zune-jpeg compliance!)
+    let jpgs = export_pages_to_images(
+        &doc,
+        Some(&[0]),
+        ImageExportOptions {
+            format: ImageFormat::Jpeg,
+            dpi: 72,
+            jpeg_quality: 90,
+            ..Default::default()
+        },
+        &cancel,
+    )
+    .expect("export JPEG");
+    assert_eq!(jpgs[0].format, ImageFormat::Jpeg);
+    let merged_jpg_pdf = wathaeq_core::merge_sources(
+        &[MergeInput::Image {
+            bytes: &jpgs[0].bytes,
+            page_size: PageSize::Custom(400.0, 200.0),
+            margin_pt: 0.0,
+            bookmark_title: "JPEG Roundtrip".to_string(),
+        }],
+        Limits::standalone(),
+    )
+    .expect("embed exported JPEG in PDF");
+    let jpg_doc = Document::open(merged_jpg_pdf, Limits::standalone()).expect("open JPEG PDF");
+    let rendered_jpg = render_checked(&jpg_doc, 0, 1.0, RenderOptions::default(), &cancel)
+        .expect("hayro/zune-jpeg must decode our pure-Rust JPEG cleanly");
+    assert!(!rendered_jpg.partial, "pure-Rust JPEG must decode with zero warnings");
+
+    // 3. Lossless WebP + Grayscale export
+    let webps = export_pages_to_images(
+        &doc,
+        Some(&[0]),
+        ImageExportOptions {
+            format: ImageFormat::WebP,
+            dpi: 72,
+            grayscale: true,
+            ..Default::default()
+        },
+        &cancel,
+    )
+    .expect("export WebP");
+    let dec_webp = decode_image(&webps[0].bytes, Limits::standalone()).expect("decode exported WebP");
+    assert_eq!(dec_webp.width, 400);
+    assert_eq!(dec_webp.height, 200);
+    // Every pixel must be grayscale (R == G == B)
+    for rgb in dec_webp.pixels.chunks_exact(3) {
+        assert_eq!(rgb[0], rgb[1]);
+        assert_eq!(rgb[1], rgb[2]);
+    }
 }
