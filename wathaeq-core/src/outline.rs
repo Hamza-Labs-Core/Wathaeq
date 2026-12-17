@@ -74,14 +74,17 @@ pub(crate) fn page_id_map(pdf: &Pdf, max_pages: usize) -> HashMap<ObjectIdentifi
     map
 }
 
-/// Build a bounded lookup map of named destinations from catalog `/Dests` and `/Names -> /Dests`.
+/// Build a bounded lookup map of named destinations from catalog `/Dests` (Name keys,
+/// `is_name = true`) and `/Names -> /Dests` (String keys, `is_name = false`).
+/// Keeping the two registries separate per ISO 32000-1 §12.3.2.3 prevents a name-tree
+/// entry `(foo)` from overwriting a legacy `/Dests /foo` entry with the same spelling.
 /// Returns `(map, truncated)`.
 pub(crate) fn extract_named_dests(
     pdf: &Pdf,
     page_ids: &HashMap<ObjectIdentifier, usize>,
     page_count: usize,
     limits: Limits,
-) -> (HashMap<String, usize>, bool) {
+) -> (HashMap<(bool, Vec<u8>), usize>, bool) {
     let xref = pdf.xref();
     let Some(catalog) = xref.get::<Dict<'_>>(xref.root_id()) else {
         return (HashMap::new(), false);
@@ -90,16 +93,19 @@ pub(crate) fn extract_named_dests(
     let mut truncated = false;
     let cap = limits.max_outline_items.max(4_096);
 
-    // Legacy PDF 1.1 catalog `/Dests` dictionary.
+    // Legacy PDF 1.1 catalog `/Dests` dictionary (Name keys).
     if let Some(dests_dict) = catalog.get::<Dict<'_>>(b"Dests") {
         for (k, _) in dests_dict.entries() {
             if map.len() >= cap {
                 truncated = true;
                 break;
             }
-            let key = decode_pdf_string_bounded(k.as_ref(), limits.max_string_bytes);
+            if k.as_ref().len() > limits.max_string_bytes {
+                truncated = true;
+                continue;
+            }
             if let Some(page) = resolve_named_dest_value(&dests_dict, k.as_ref(), page_ids, page_count) {
-                map.insert(key, page);
+                map.insert((true, k.as_ref().to_vec()), page);
             }
         }
     }
@@ -160,7 +166,7 @@ fn walk_dest_name_tree(
     visited: &mut HashSet<ObjectIdentifier>,
     nodes: &mut usize,
     truncated: &mut bool,
-    out: &mut HashMap<String, usize>,
+    out: &mut HashMap<(bool, Vec<u8>), usize>,
 ) {
     if depth >= limits.max_depth || *nodes >= limits.max_objects {
         *truncated = true;
@@ -180,10 +186,14 @@ fn walk_dest_name_tree(
                 break;
             }
             let key = match key_obj {
-                Object::String(s) => decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes),
-                Object::Name(n) => decode_pdf_string_bounded(n.as_ref(), limits.max_string_bytes),
+                Object::String(s) => s.as_bytes().to_vec(),
+                Object::Name(n) => n.as_ref().to_vec(),
                 _ => continue,
             };
+            if key.len() > limits.max_string_bytes {
+                *truncated = true;
+                continue;
+            }
             let page = match val_obj {
                 Object::Array(arr) => dest_array_to_page(&arr, page_ids, page_count),
                 Object::Dict(d) => d
@@ -192,7 +202,7 @@ fn walk_dest_name_tree(
                 _ => None,
             };
             if let Some(p) = page {
-                out.insert(key, p);
+                out.insert((false, key), p);
             }
         }
     }
@@ -239,7 +249,7 @@ fn walk_dest_name_tree(
 pub(crate) fn extract_outline(
     pdf: &Pdf,
     page_ids: &HashMap<ObjectIdentifier, usize>,
-    named_dests: &HashMap<String, usize>,
+    named_dests: &HashMap<(bool, Vec<u8>), usize>,
     page_count: usize,
     limits: Limits,
 ) -> (Vec<OutlineItem>, bool) {
@@ -278,7 +288,7 @@ fn walk_outline_siblings(
     mut current: ObjectIdentifier,
     depth: usize,
     page_ids: &HashMap<ObjectIdentifier, usize>,
-    named_dests: &HashMap<String, usize>,
+    named_dests: &HashMap<(bool, Vec<u8>), usize>,
     page_count: usize,
     limits: Limits,
     visited: &mut HashSet<ObjectIdentifier>,
@@ -338,7 +348,7 @@ fn walk_outline_siblings(
 fn resolve_dest_page(
     dict: &Dict<'_>,
     page_ids: &HashMap<ObjectIdentifier, usize>,
-    named_dests: &HashMap<String, usize>,
+    named_dests: &HashMap<(bool, Vec<u8>), usize>,
     page_count: usize,
     max_string_bytes: usize,
 ) -> Option<usize> {
@@ -360,7 +370,7 @@ fn resolve_dest_entry(
     dict: &Dict<'_>,
     key: &[u8],
     page_ids: &HashMap<ObjectIdentifier, usize>,
-    named_dests: &HashMap<String, usize>,
+    named_dests: &HashMap<(bool, Vec<u8>), usize>,
     page_count: usize,
     max_string_bytes: usize,
 ) -> Option<usize> {
@@ -368,12 +378,22 @@ fn resolve_dest_entry(
         return dest_array_to_page(&arr, page_ids, page_count);
     }
     if let Some(s) = dict.get::<PdfString<'_>>(key) {
-        let name = decode_pdf_string_bounded(s.as_bytes(), max_string_bytes);
-        return named_dests.get(&name).copied().filter(|&p| p < page_count);
+        if s.as_bytes().len() <= max_string_bytes {
+            return named_dests
+                .get(&(false, s.as_bytes().to_vec()))
+                .copied()
+                .filter(|&p| p < page_count);
+        }
+        return None;
     }
     if let Some(n) = dict.get::<Name<'_>>(key) {
-        let name = decode_pdf_string_bounded(n.as_ref(), max_string_bytes);
-        return named_dests.get(&name).copied().filter(|&p| p < page_count);
+        if n.as_ref().len() <= max_string_bytes {
+            return named_dests
+                .get(&(true, n.as_ref().to_vec()))
+                .copied()
+                .filter(|&p| p < page_count);
+        }
+        return None;
     }
     None
 }
@@ -562,7 +582,7 @@ fn is_dangerous_extension(name: &str) -> bool {
 pub(crate) fn extract_page_links(
     page: &Page<'_>,
     page_ids: &HashMap<ObjectIdentifier, usize>,
-    named_dests: &HashMap<String, usize>,
+    named_dests: &HashMap<(bool, Vec<u8>), usize>,
     page_count: usize,
     limits: Limits,
 ) -> Vec<PageLink> {

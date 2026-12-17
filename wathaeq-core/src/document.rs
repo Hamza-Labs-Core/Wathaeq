@@ -106,7 +106,7 @@ pub struct Document {
     pages: Vec<PageInfo>,
     total_pages: usize,
     page_ids: HashMap<ObjectIdentifier, usize>,
-    named_dests: HashMap<String, usize>,
+    named_dests: HashMap<(bool, Vec<u8>), usize>,
     security: SecurityReport,
     outline: Vec<OutlineItem>,
     embedded_files: Vec<EmbeddedFile>,

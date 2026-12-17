@@ -1057,7 +1057,7 @@ fn extract_remapped_outline_forest(
         depth: usize,
         src_page_to_dst: &HashMap<ObjectIdentifier, (u32, u16)>,
         old_idx_to_dst: &HashMap<usize, (u32, u16)>,
-        named_dests: &HashMap<String, usize>,
+        named_dests: &HashMap<(bool, Vec<u8>), usize>,
         keep_named_dests: bool,
         copier_builder: &mut Option<(&mut PdfCopier<'_>, &mut PdfBuilder)>,
         limits: Limits,
@@ -1110,23 +1110,23 @@ fn extract_remapped_outline_forest(
                 Dangling,
             }
 
-            let resolve_named = |name_bytes: &[u8], raw_val: PdfVal| -> LinkOutcome {
-                let key = decode_pdf_string_bounded(name_bytes, limits.max_string_bytes);
-                if let Some(&old_p) = named_dests.get(&key) {
-                    if let Some(&(dst_num, dst_gen)) = old_idx_to_dst.get(&old_p) {
-                        if keep_named_dests {
-                            LinkOutcome::Dest(raw_val)
-                        } else {
-                            LinkOutcome::Dest(PdfVal::Array(vec![
-                                PdfVal::Ref(dst_num, dst_gen),
-                                PdfVal::name(b"Fit"),
-                            ]))
-                        }
-                    } else {
-                        LinkOutcome::Dangling
-                    }
+            let resolve_named = |is_name: bool, name_bytes: &[u8], raw_val: PdfVal| -> LinkOutcome {
+                if name_bytes.len() > limits.max_string_bytes {
+                    return LinkOutcome::Dangling;
+                }
+                let Some(&old_p) = named_dests.get(&(is_name, name_bytes.to_vec())) else {
+                    return LinkOutcome::Dangling;
+                };
+                let Some(&(dst_num, dst_gen)) = old_idx_to_dst.get(&old_p) else {
+                    return LinkOutcome::Dangling;
+                };
+                if keep_named_dests {
+                    LinkOutcome::Dest(raw_val)
                 } else {
-                    LinkOutcome::Dangling
+                    LinkOutcome::Dest(PdfVal::Array(vec![
+                        PdfVal::Ref(dst_num, dst_gen),
+                        PdfVal::name(b"Fit"),
+                    ]))
                 }
             };
 
@@ -1145,10 +1145,10 @@ fn extract_remapped_outline_forest(
                         }
                     }
                     HObject::String(s) => {
-                        resolve_named(s.as_bytes(), PdfVal::Str(s.as_bytes().to_vec()))
+                        resolve_named(false, s.as_bytes(), PdfVal::Str(s.as_bytes().to_vec()))
                     }
                     HObject::Name(n) => {
-                        resolve_named(n.as_ref(), PdfVal::Name(n.as_ref().to_vec()))
+                        resolve_named(true, n.as_ref(), PdfVal::Name(n.as_ref().to_vec()))
                     }
                     _ => LinkOutcome::Dangling,
                 }
@@ -1181,7 +1181,7 @@ fn extract_remapped_outline_forest(
                             }
                         }
                         Some(HObject::String(s)) => {
-                            match resolve_named(s.as_bytes(), PdfVal::Str(s.as_bytes().to_vec())) {
+                            match resolve_named(false, s.as_bytes(), PdfVal::Str(s.as_bytes().to_vec())) {
                                 LinkOutcome::Dest(new_d) => {
                                     let mut act = convert_outline_dict(
                                         &action_dict,
@@ -1196,7 +1196,7 @@ fn extract_remapped_outline_forest(
                             }
                         }
                         Some(HObject::Name(n)) => {
-                            match resolve_named(n.as_ref(), PdfVal::Name(n.as_ref().to_vec())) {
+                            match resolve_named(true, n.as_ref(), PdfVal::Name(n.as_ref().to_vec())) {
                                 LinkOutcome::Dest(new_d) => {
                                     let mut act = convert_outline_dict(
                                         &action_dict,
@@ -7563,6 +7563,209 @@ mod tests {
             assert!(
                 annots[1].get::<HObject<'_>>(b"Dest").is_none(),
                 "deleted /Names /Dests (foo) must be stripped even when legacy /Dests /foo survives in {mode:?}"
+            );
+        }
+
+        // 5. Round 9 (P2): Bookmark destination remapping & outline extraction track legacy
+        //    `/Dests` (Name) and `/Names /Dests` (String) separately in both save modes.
+        let mut ob = PdfBuilder::new();
+        let ocat = ob.alloc_id();
+        let opages = ob.alloc_id();
+        let op0 = ob.alloc_id();
+        let op1 = ob.alloc_id();
+        let outlines_root = ob.alloc_id();
+        let bm_foo_name = ob.alloc_id();
+        let bm_foo_str = ob.alloc_id();
+        let bm_foo_goto_name = ob.alloc_id();
+        let bm_foo_goto_str = ob.alloc_id();
+        let bm_bar_name = ob.alloc_id();
+        let bm_bar_str = ob.alloc_id();
+        ob.set_object(
+            op0,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(opages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+            ]),
+        );
+        ob.set_object(
+            op1,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(opages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 612.0, 792.0)),
+                (b"Resources".to_vec(), PdfVal::Dict(Vec::new())),
+            ]),
+        );
+        ob.set_object(
+            opages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (
+                    b"Kids".to_vec(),
+                    PdfVal::Array(vec![PdfVal::obj_ref(op0), PdfVal::obj_ref(op1)]),
+                ),
+                (b"Count".to_vec(), PdfVal::Int(2)),
+            ]),
+        );
+        // 6 sibling bookmarks covering /Dest and /A /GoTo /D for both collision directions:
+        // - legacy /foo -> op0 (survives), name-tree (foo) -> op1 (deleted)
+        // - legacy /bar -> op1 (deleted),  name-tree (bar) -> op0 (survives)
+        ob.set_object(
+            bm_foo_name,
+            PdfVal::Dict(vec![
+                (b"Title".to_vec(), PdfVal::text_str("FooNameKeep")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(outlines_root)),
+                (b"Next".to_vec(), PdfVal::obj_ref(bm_foo_str)),
+                (b"Dest".to_vec(), PdfVal::name(b"foo")),
+            ]),
+        );
+        ob.set_object(
+            bm_foo_str,
+            PdfVal::Dict(vec![
+                (b"Title".to_vec(), PdfVal::text_str("FooStrDrop")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(outlines_root)),
+                (b"Prev".to_vec(), PdfVal::obj_ref(bm_foo_name)),
+                (b"Next".to_vec(), PdfVal::obj_ref(bm_foo_goto_name)),
+                (b"Dest".to_vec(), PdfVal::Str(b"foo".to_vec())),
+            ]),
+        );
+        ob.set_object(
+            bm_foo_goto_name,
+            PdfVal::Dict(vec![
+                (b"Title".to_vec(), PdfVal::text_str("FooGotoNameKeep")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(outlines_root)),
+                (b"Prev".to_vec(), PdfVal::obj_ref(bm_foo_str)),
+                (b"Next".to_vec(), PdfVal::obj_ref(bm_foo_goto_str)),
+                (
+                    b"A".to_vec(),
+                    PdfVal::Dict(vec![
+                        (b"S".to_vec(), PdfVal::name(b"GoTo")),
+                        (b"D".to_vec(), PdfVal::name(b"foo")),
+                    ]),
+                ),
+            ]),
+        );
+        ob.set_object(
+            bm_foo_goto_str,
+            PdfVal::Dict(vec![
+                (b"Title".to_vec(), PdfVal::text_str("FooGotoStrDrop")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(outlines_root)),
+                (b"Prev".to_vec(), PdfVal::obj_ref(bm_foo_goto_name)),
+                (b"Next".to_vec(), PdfVal::obj_ref(bm_bar_name)),
+                (
+                    b"A".to_vec(),
+                    PdfVal::Dict(vec![
+                        (b"S".to_vec(), PdfVal::name(b"GoTo")),
+                        (b"D".to_vec(), PdfVal::Str(b"foo".to_vec())),
+                    ]),
+                ),
+            ]),
+        );
+        ob.set_object(
+            bm_bar_name,
+            PdfVal::Dict(vec![
+                (b"Title".to_vec(), PdfVal::text_str("BarNameDrop")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(outlines_root)),
+                (b"Prev".to_vec(), PdfVal::obj_ref(bm_foo_goto_str)),
+                (b"Next".to_vec(), PdfVal::obj_ref(bm_bar_str)),
+                (b"Dest".to_vec(), PdfVal::name(b"bar")),
+            ]),
+        );
+        ob.set_object(
+            bm_bar_str,
+            PdfVal::Dict(vec![
+                (b"Title".to_vec(), PdfVal::text_str("BarStrKeep")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(outlines_root)),
+                (b"Prev".to_vec(), PdfVal::obj_ref(bm_bar_name)),
+                (b"Dest".to_vec(), PdfVal::Str(b"bar".to_vec())),
+            ]),
+        );
+        ob.set_object(
+            outlines_root,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Outlines")),
+                (b"First".to_vec(), PdfVal::obj_ref(bm_foo_name)),
+                (b"Last".to_vec(), PdfVal::obj_ref(bm_bar_str)),
+                (b"Count".to_vec(), PdfVal::Int(6)),
+            ]),
+        );
+        ob.set_object(
+            ocat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(opages)),
+                (b"Outlines".to_vec(), PdfVal::obj_ref(outlines_root)),
+                (
+                    b"Dests".to_vec(),
+                    PdfVal::Dict(vec![
+                        (
+                            b"foo".to_vec(),
+                            PdfVal::Array(vec![PdfVal::obj_ref(op0), PdfVal::name(b"Fit")]),
+                        ),
+                        (
+                            b"bar".to_vec(),
+                            PdfVal::Array(vec![PdfVal::obj_ref(op1), PdfVal::name(b"Fit")]),
+                        ),
+                    ]),
+                ),
+                (
+                    b"Names".to_vec(),
+                    PdfVal::Dict(vec![(
+                        b"Dests".to_vec(),
+                        PdfVal::Dict(vec![(
+                            b"Names".to_vec(),
+                            PdfVal::Array(vec![
+                                PdfVal::Str(b"bar".to_vec()),
+                                PdfVal::Array(vec![PdfVal::obj_ref(op0), PdfVal::name(b"Fit")]),
+                                PdfVal::Str(b"foo".to_vec()),
+                                PdfVal::Array(vec![PdfVal::obj_ref(op1), PdfVal::name(b"Fit")]),
+                            ]),
+                        )]),
+                    )]),
+                ),
+            ]),
+        );
+        ob.set_catalog_id(ocat);
+        let bm_reg_bytes = ob.finish_compact(Limits::standalone()).unwrap();
+        // Read-only outline resolution must already separate Name vs String registries.
+        let bm_orig = Document::open(bm_reg_bytes.clone(), Limits::standalone()).unwrap();
+        let orig_pages: Vec<(&str, Option<usize>)> = bm_orig
+            .outline()
+            .iter()
+            .map(|o| (o.title.as_str(), o.page))
+            .collect();
+        assert_eq!(
+            orig_pages,
+            vec![
+                ("FooNameKeep", Some(0)),
+                ("FooStrDrop", Some(1)),
+                ("FooGotoNameKeep", Some(0)),
+                ("FooGotoStrDrop", Some(1)),
+                ("BarNameDrop", Some(1)),
+                ("BarStrKeep", Some(0)),
+            ]
+        );
+        // Deleting page 1 must preserve the 3 page-0 bookmarks and prune the 3 page-1 bookmarks
+        // in both Compact and Incremental save modes.
+        for mode in [SaveMode::Compact, SaveMode::Incremental] {
+            let mut s_bm = EditSession::open(bm_reg_bytes.clone(), Limits::standalone()).unwrap();
+            s_bm.delete_pages(&[1]).unwrap();
+            let out = Document::open(s_bm.save_bytes(mode).unwrap(), Limits::standalone()).unwrap();
+            let kept: Vec<(&str, Option<usize>)> = out
+                .outline()
+                .iter()
+                .map(|o| (o.title.as_str(), o.page))
+                .collect();
+            assert_eq!(
+                kept,
+                vec![
+                    ("FooNameKeep", Some(0)),
+                    ("FooGotoNameKeep", Some(0)),
+                    ("BarStrKeep", Some(0)),
+                ],
+                "bookmark registry collision remapping must separate /Dests (Name) and /Names /Dests (String) in {mode:?}"
             );
         }
     }
