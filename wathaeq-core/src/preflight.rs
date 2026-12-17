@@ -44,6 +44,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const EXPANSION_RATIO_FLOOR_BYTES: usize = 64 * 1024;
 /// Fixed 32 KiB window / ring buffer size for FlateDecode.
 const WINDOW_SIZE: usize = 32 * 1024;
+/// Maximum `q`/`Q` graphics-state stack depth (matches `hayro-interpret`'s ~65k limit; exceeding
+/// it fails closed with `XObjectDepth` rather than silently dropping saves and desynchronizing).
+const MAX_GRAPHICS_STATE_STACK: usize = 65_536;
 
 /// Safety budget violation detected during page pre-flight inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,13 +101,23 @@ impl PreflightReport {
     }
 }
 
-/// Safe identity key for a `Resources` bundle in the immutable PDF buffer (works for indirect,
-/// direct inline, and `/Pages`-inherited resource dictionaries).
-type ResourcesKey = ((usize, usize), (usize, usize), (usize, usize));
+/// Safe identity key for all 7 dictionaries in a `Resources` bundle in the immutable PDF buffer
+/// (matches `hayro-syntax::page::Resources` and works for indirect, inline, and inherited dicts).
+type ResourcesKey = [(usize, usize); 7];
+
+/// Identity key for a Type3 font paired with its effective resource context.
+type Type3Key = ((usize, usize), ResourcesKey);
 
 fn resources_key(res: &Resources<'_>) -> ResourcesKey {
-    let id = |d: &Dict<'_>| (d.data().as_ptr() as usize, d.data().len());
-    (id(&res.x_objects), id(&res.fonts), id(&res.patterns))
+    [
+        dict_identity(&res.x_objects),
+        dict_identity(&res.fonts),
+        dict_identity(&res.patterns),
+        dict_identity(&res.ext_g_states),
+        dict_identity(&res.color_spaces),
+        dict_identity(&res.shadings),
+        dict_identity(&res.properties),
+    ]
 }
 
 fn dict_identity(d: &Dict<'_>) -> (usize, usize) {
@@ -128,6 +141,7 @@ struct ImageSummary {
 
 #[derive(Debug, Clone)]
 struct Type3Summary {
+    font_key: Type3Key,
     max_charproc_ops: usize,
     max_charproc_bytes: usize,
     max_subtree_height: usize,
@@ -139,13 +153,16 @@ struct PreflightCtx<'c> {
     cancel: Option<&'c AtomicBool>,
     report: PreflightReport,
     active_forms: HashSet<ObjectIdentifier>,
-    form_memo: HashMap<(ObjectIdentifier, ResourcesKey), FormSummary>,
+    form_memo: HashMap<(ObjectIdentifier, ResourcesKey, Option<Type3Key>), FormSummary>,
     active_images: HashSet<ObjectIdentifier>,
-    image_memo: HashMap<ObjectIdentifier, ImageSummary>,
-    type3_memo: HashMap<(usize, usize), Type3Summary>,
+    image_memo: HashMap<(ObjectIdentifier, ResourcesKey), ImageSummary>,
+    active_type3_fonts: HashSet<Type3Key>,
+    type3_memo: HashMap<Type3Key, Type3Summary>,
     checked_fonts: HashSet<(usize, usize)>,
     checked_streams: HashMap<ObjectIdentifier, (usize, Option<PreflightViolation>)>,
     active_functions: HashSet<(usize, usize)>,
+    active_cmaps: HashSet<(usize, usize)>,
+    active_cmap_ids: HashSet<ObjectIdentifier>,
 }
 
 impl<'c> PreflightCtx<'c> {
@@ -194,6 +211,7 @@ impl<'c> PreflightCtx<'c> {
             self.remaining_total_bytes(),
             self.cancel,
             false,
+            None,
         );
         match res {
             Ok((_, decoded_len)) => {
@@ -241,10 +259,13 @@ pub fn preflight_page(
         form_memo: HashMap::new(),
         active_images: HashSet::new(),
         image_memo: HashMap::new(),
+        active_type3_fonts: HashSet::new(),
         type3_memo: HashMap::new(),
         checked_fonts: HashSet::new(),
         checked_streams: HashMap::new(),
         active_functions: HashSet::new(),
+        active_cmaps: HashSet::new(),
+        active_cmap_ids: HashSet::new(),
     };
     ctx.check_cancel()?;
 
@@ -254,12 +275,16 @@ pub fn preflight_page(
 
     // 2. Inspect page operators using `page.resources()` (resolves inherited `/Resources`).
     let resources = page.resources();
-    if !page_bytes.is_empty() {
-        let _ = inspect_content_bytes(&page_bytes, resources, 0, &mut ctx)?;
-    }
+    let end_type3 = if !page_bytes.is_empty() {
+        let (_, _, _, final_t3) = inspect_content_bytes(&page_bytes, resources, 0, None, &mut ctx)?;
+        final_t3
+    } else {
+        None
+    };
 
-    // 3. Inspect visible annotation appearance streams (`/Annots` -> `/AP` -> `/N`).
-    inspect_page_annotations(page, resources, &mut ctx)?;
+    // 3. Inspect visible annotation appearance streams (`/Annots` -> `/AP` -> `/N`), propagating
+    //    any active Type3 font left on the page's graphics/text state into annotation draws.
+    inspect_page_annotations(page, resources, end_type3, &mut ctx)?;
 
     Ok(ctx.report)
 }
@@ -273,6 +298,7 @@ fn decode_page_contents(page: &Page<'_>, ctx: &mut PreflightCtx<'_>) -> Result<V
             ctx.remaining_total_bytes(),
             ctx.cancel,
             true,
+            None,
         ) {
             Ok((Some(bytes), decoded_len)) => {
                 if !ctx.charge_decoded_bytes(decoded_len) {
@@ -308,7 +334,7 @@ fn decode_page_contents(page: &Page<'_>, ctx: &mut PreflightCtx<'_>) -> Result<V
         combined_raw_len = combined_raw_len.saturating_add(raw_len);
         let remaining_page = ctx.limits.max_stream_bytes.saturating_sub(combined.len());
         let cap = remaining_page.min(ctx.remaining_total_bytes());
-        match decode_stream_bounded(&stream, ctx.limits, cap, ctx.cancel, true) {
+        match decode_stream_bounded(&stream, ctx.limits, cap, ctx.cancel, true, None) {
             Ok((Some(bytes), decoded_len)) => {
                 if !ctx.charge_decoded_bytes(decoded_len) {
                     return Ok(Vec::new());
@@ -354,6 +380,7 @@ fn decode_page_contents(page: &Page<'_>, ctx: &mut PreflightCtx<'_>) -> Result<V
 fn inspect_page_annotations<'a>(
     page: &Page<'a>,
     resources: &Resources<'a>,
+    inherited_type3: Option<Type3Summary>,
     ctx: &mut PreflightCtx<'_>,
 ) -> Result<()> {
     const ANNOTATION_HIDDEN: u32 = 1 << 1;
@@ -386,23 +413,24 @@ fn inspect_page_annotations<'a>(
             }
         });
         if let Some(stream) = ap_stream {
-            let _ = inspect_form_stream(&stream, resources, 1, ctx)?;
+            let _ = inspect_form_stream(&stream, resources, 1, inherited_type3.clone(), ctx)?;
         }
     }
     Ok(())
 }
 
-/// Inspect a content stream's operators, returning `(ops_in_this_stream_and_children, decoded_bytes, max_subtree_height)`.
+/// Inspect a content stream's operators, returning `(ops_in_this_stream_and_children, decoded_bytes, max_subtree_height, ending_active_type3)`.
 fn inspect_content_bytes<'a>(
     bytes: &[u8],
     resources: &Resources<'a>,
     depth: usize,
+    initial_type3: Option<Type3Summary>,
     ctx: &mut PreflightCtx<'_>,
-) -> Result<(usize, usize, usize)> {
+) -> Result<(usize, usize, usize, Option<Type3Summary>)> {
     let mut ops_here = 0usize;
     let mut bytes_here = 0usize;
     let mut max_child_height = 0usize;
-    let mut active_type3: Option<Type3Summary> = None;
+    let mut active_type3: Option<Type3Summary> = initial_type3;
     let mut font_stack: Vec<Option<Type3Summary>> = Vec::new();
     let mut iter = TypedIter::new(bytes);
 
@@ -414,14 +442,16 @@ fn inspect_content_bytes<'a>(
         }
         if ctx.report.total_ops > ctx.limits.max_ops_per_page {
             ctx.report.record(PreflightViolation::OpBudget);
-            return Ok((ops_here, bytes_here, max_child_height));
+            return Ok((ops_here, bytes_here, max_child_height, active_type3));
         }
 
         match op {
             TypedInstruction::SaveState(_) => {
-                if font_stack.len() < ctx.limits.max_depth {
-                    font_stack.push(active_type3.clone());
+                if font_stack.len() >= MAX_GRAPHICS_STATE_STACK {
+                    ctx.report.record(PreflightViolation::XObjectDepth);
+                    return Ok((ops_here, bytes_here, max_child_height, active_type3));
                 }
+                font_stack.push(active_type3.clone());
             }
             TypedInstruction::RestoreState(_) => {
                 if let Some(prev) = font_stack.pop() {
@@ -441,13 +471,18 @@ fn inspect_content_bytes<'a>(
                     match subtype.as_ref().map(|n| n.as_str()) {
                         Some("Image") => {
                             let (img_bytes, img_height) =
-                                inspect_image_stream(&stream, depth + 1, ctx)?;
+                                inspect_image_stream(&stream, resources, depth + 1, ctx)?;
                             bytes_here = bytes_here.saturating_add(img_bytes);
                             max_child_height = max_child_height.max(img_height + 1);
                         }
                         Some("Form") => {
-                            let (child_ops, child_bytes, child_height) =
-                                inspect_form_stream(&stream, resources, depth + 1, ctx)?;
+                            let (child_ops, child_bytes, child_height) = inspect_form_stream(
+                                &stream,
+                                resources,
+                                depth + 1,
+                                active_type3.clone(),
+                                ctx,
+                            )?;
                             ops_here = ops_here.saturating_add(child_ops);
                             bytes_here = bytes_here.saturating_add(child_bytes);
                             max_child_height = max_child_height.max(child_height + 1);
@@ -455,7 +490,7 @@ fn inspect_content_bytes<'a>(
                                 || ctx.report.total_decoded_bytes
                                     > ctx.limits.max_total_decompressed_bytes
                             {
-                                return Ok((ops_here, bytes_here, max_child_height));
+                                return Ok((ops_here, bytes_here, max_child_height, active_type3));
                             }
                         }
                         _ => {}
@@ -471,8 +506,13 @@ fn inspect_content_bytes<'a>(
                     // 1. Soft mask group (`/SMask /G`) and its optional `/TR` transfer function.
                     if let Some(smask_dict) = gs_dict.get::<Dict<'_>>(b"SMask") {
                         if let Some(group_stream) = smask_dict.get::<Stream<'_>>(b"G") {
-                            let (child_ops, child_bytes, child_height) =
-                                inspect_form_stream(&group_stream, resources, depth + 1, ctx)?;
+                            let (child_ops, child_bytes, child_height) = inspect_form_stream(
+                                &group_stream,
+                                resources,
+                                depth + 1,
+                                active_type3.clone(),
+                                ctx,
+                            )?;
                             ops_here = ops_here.saturating_add(child_ops);
                             bytes_here = bytes_here.saturating_add(child_bytes);
                             max_child_height = max_child_height.max(child_height + 1);
@@ -487,9 +527,15 @@ fn inspect_content_bytes<'a>(
                             inspect_function_or_array(&fn_obj, 0, ctx)?;
                         }
                     }
-                    // 3. `/ExtGState /Font [font_dict size]` font selection (including Type3).
+                    // 3. `/ExtGState /Font [font_dict size]` font selection: match
+                    //    `hayro-interpret/src/interpret/state.rs:351-360` by requiring a valid
+                    //    numeric size before switching the active font.
                     if let Some(font_arr) = gs_dict.get::<Array<'_>>(b"Font") {
-                        if let Some(font_dict) = font_arr.iter::<Object<'_>>().next().and_then(|o| o.into_dict()) {
+                        let mut font_iter = font_arr.iter::<Object<'_>>();
+                        let font_dict = font_iter.next().and_then(|o| o.into_dict());
+                        let has_valid_size =
+                            font_iter.next().and_then(|o| o.into_number()).is_some();
+                        if let (Some(font_dict), true) = (font_dict, has_valid_size) {
                             active_type3 =
                                 inspect_font_dict(&font_dict, resources, depth + 1, ctx)?;
                         }
@@ -508,8 +554,13 @@ fn inspect_content_bytes<'a>(
             }
             TypedInstruction::NonStrokeColorNamed(n) => {
                 if let Some(pat_name) = n.1 {
-                    let (child_ops, child_bytes, child_height) =
-                        inspect_pattern(pat_name, resources, depth + 1, ctx)?;
+                    let (child_ops, child_bytes, child_height) = inspect_pattern(
+                        pat_name,
+                        resources,
+                        depth + 1,
+                        active_type3.clone(),
+                        ctx,
+                    )?;
                     ops_here = ops_here.saturating_add(child_ops);
                     bytes_here = bytes_here.saturating_add(child_bytes);
                     if child_height > 0 {
@@ -519,8 +570,13 @@ fn inspect_content_bytes<'a>(
             }
             TypedInstruction::StrokeColorNamed(n) => {
                 if let Some(pat_name) = n.1 {
-                    let (child_ops, child_bytes, child_height) =
-                        inspect_pattern(pat_name, resources, depth + 1, ctx)?;
+                    let (child_ops, child_bytes, child_height) = inspect_pattern(
+                        pat_name,
+                        resources,
+                        depth + 1,
+                        active_type3.clone(),
+                        ctx,
+                    )?;
                     ops_here = ops_here.saturating_add(child_ops);
                     bytes_here = bytes_here.saturating_add(child_bytes);
                     if child_height > 0 {
@@ -604,11 +660,11 @@ fn inspect_content_bytes<'a>(
         if ctx.report.total_ops > ctx.limits.max_ops_per_page
             || ctx.report.total_decoded_bytes > ctx.limits.max_total_decompressed_bytes
         {
-            return Ok((ops_here, bytes_here, max_child_height));
+            return Ok((ops_here, bytes_here, max_child_height, active_type3));
         }
     }
 
-    Ok((ops_here, bytes_here, max_child_height))
+    Ok((ops_here, bytes_here, max_child_height, active_type3))
 }
 
 fn charge_type3_glyphs(
@@ -746,6 +802,45 @@ fn inspect_function_or_array(obj: &Object<'_>, depth: usize, ctx: &mut Preflight
     Ok(())
 }
 
+fn inspect_cmap_stream(stream: &Stream<'_>, depth: usize, ctx: &mut PreflightCtx<'_>) -> Result<()> {
+    ctx.check_cancel()?;
+    if depth >= ctx.limits.max_depth {
+        ctx.report.record(PreflightViolation::XObjectDepth);
+        return Ok(());
+    }
+    let id = stream.obj_id();
+    let is_indirect = id.obj_number != 0;
+    let dict_id = dict_identity(stream.dict());
+    if (is_indirect && !ctx.active_cmap_ids.insert(id)) || !ctx.active_cmaps.insert(dict_id) {
+        ctx.report.record(PreflightViolation::XObjectDepth);
+        return Ok(());
+    }
+
+    ctx.verify_aux_stream(stream)?;
+
+    let dict = stream.dict();
+    if let Some(use_ref) = dict.get_ref(b"UseCMap") {
+        let use_id: ObjectIdentifier = use_ref.into();
+        if ctx.active_cmap_ids.contains(&use_id) {
+            ctx.report.record(PreflightViolation::XObjectDepth);
+            ctx.active_cmaps.remove(&dict_id);
+            if is_indirect {
+                ctx.active_cmap_ids.remove(&id);
+            }
+            return Ok(());
+        }
+    }
+    if let Some(use_cmap) = dict.get::<Stream<'_>>(b"UseCMap") {
+        inspect_cmap_stream(&use_cmap, depth + 1, ctx)?;
+    }
+
+    ctx.active_cmaps.remove(&dict_id);
+    if is_indirect {
+        ctx.active_cmap_ids.remove(&id);
+    }
+    Ok(())
+}
+
 fn inspect_font_dict<'a>(
     font_dict: &Dict<'a>,
     parent_resources: &Resources<'a>,
@@ -755,13 +850,17 @@ fn inspect_font_dict<'a>(
     ctx.check_cancel()?;
     let key = dict_identity(font_dict);
 
-    // 1. Inspect embedded font programs, `/ToUnicode`, `/Encoding` CMap, and `/DescendantFonts` once.
+    // 1. Inspect embedded font programs, `/ToUnicode`, `/Encoding` CMap (including nested
+    //    `/UseCMap`), `/CIDToGIDMap`, and `/DescendantFonts` once per font dictionary.
     if ctx.checked_fonts.insert(key) {
         if let Some(to_uni) = font_dict.get::<Stream<'_>>(b"ToUnicode") {
-            ctx.verify_aux_stream(&to_uni)?;
+            inspect_cmap_stream(&to_uni, 0, ctx)?;
         }
         if let Some(enc) = font_dict.get::<Stream<'_>>(b"Encoding") {
-            ctx.verify_aux_stream(&enc)?;
+            inspect_cmap_stream(&enc, 0, ctx)?;
+        }
+        if let Some(cid_map) = font_dict.get::<Stream<'_>>(b"CIDToGIDMap") {
+            ctx.verify_aux_stream(&cid_map)?;
         }
         if let Some(desc) = font_dict.get::<Dict<'_>>(b"FontDescriptor") {
             for prog_key in [
@@ -782,17 +881,27 @@ fn inspect_font_dict<'a>(
         }
     }
 
-    // 2. For Type3 fonts, build/return a `Type3Summary` so every glyph shown in `Tj`/`TJ`
-    //    is charged against `max_ops_per_page`, `max_total_decompressed_bytes`, and `max_xobject_depth`.
+    // 2. For Type3 fonts, build/return a `Type3Summary` keyed by `(font_dict, effective_resources)`
+    //    so every glyph shown in `Tj`/`TJ`/`'`/`"` is charged against `max_ops_per_page`,
+    //    `max_total_decompressed_bytes`, and `max_xobject_depth` in the caller's resource context.
     if font_dict
         .get::<Name<'_>>(b"Subtype")
         .is_some_and(|s| s.as_str() == "Type3")
     {
-        if let Some(summary) = ctx.type3_memo.get(&key).cloned() {
+        let own_res = font_dict.get::<Dict<'a>>(b"Resources").map(Resources::new);
+        let effective_res = own_res.as_ref().unwrap_or(parent_resources);
+        let t3_key: Type3Key = (key, resources_key(effective_res));
+
+        if let Some(summary) = ctx.type3_memo.get(&t3_key).cloned() {
             return Ok(Some(summary));
         }
-        let summary = inspect_type3_font(font_dict, parent_resources, next_depth, ctx)?;
-        ctx.type3_memo.insert(key, summary.clone());
+        if !ctx.active_type3_fonts.insert(t3_key) {
+            ctx.report.record(PreflightViolation::XObjectDepth);
+            return Ok(None);
+        }
+        let summary = inspect_type3_font(font_dict, effective_res, t3_key, next_depth, ctx)?;
+        ctx.active_type3_fonts.remove(&t3_key);
+        ctx.type3_memo.insert(t3_key, summary.clone());
         return Ok(Some(summary));
     }
 
@@ -803,11 +912,13 @@ fn inspect_pattern<'a>(
     pat_name: &Name<'_>,
     resources: &Resources<'a>,
     next_depth: usize,
+    inherited_type3: Option<Type3Summary>,
     ctx: &mut PreflightCtx<'_>,
 ) -> Result<(usize, usize, usize)> {
     match resources.get_pattern(pat_name) {
         Some(Object::Stream(pat_stream)) => {
-            let (ops, bytes, h) = inspect_form_stream(&pat_stream, resources, next_depth, ctx)?;
+            let (ops, bytes, h) =
+                inspect_form_stream(&pat_stream, resources, next_depth, inherited_type3, ctx)?;
             Ok((ops, bytes, h + 1))
         }
         Some(Object::Dict(pat_dict)) => {
@@ -823,11 +934,13 @@ fn inspect_pattern<'a>(
 
 fn inspect_type3_font<'a>(
     font_dict: &Dict<'a>,
-    parent_resources: &Resources<'a>,
+    effective_res: &Resources<'a>,
+    t3_key: Type3Key,
     next_depth: usize,
     ctx: &mut PreflightCtx<'_>,
 ) -> Result<Type3Summary> {
     let mut summary = Type3Summary {
+        font_key: t3_key,
         max_charproc_ops: 0,
         max_charproc_bytes: 0,
         max_subtree_height: 0,
@@ -836,8 +949,6 @@ fn inspect_type3_font<'a>(
     let Some(char_procs) = font_dict.get::<Dict<'a>>(b"CharProcs") else {
         return Ok(summary);
     };
-    let own_res = font_dict.get::<Dict<'a>>(b"Resources").map(Resources::new);
-    let effective_res = own_res.as_ref().unwrap_or(parent_resources);
     let violations_before = ctx.report.violations.len();
 
     for (name, _) in char_procs.entries() {
@@ -846,8 +957,9 @@ fn inspect_type3_font<'a>(
             break;
         }
         if let Some(glyph_stream) = char_procs.get::<Stream<'a>>(name.as_ref()) {
+            // Per `hayro-interpret/src/font/type3.rs:34`, glyph procedures reset text state.
             let (ops, bytes, h) =
-                inspect_form_stream(&glyph_stream, effective_res, next_depth, ctx)?;
+                inspect_form_stream(&glyph_stream, effective_res, next_depth, None, ctx)?;
             summary.max_charproc_ops = summary.max_charproc_ops.max(ops);
             summary.max_charproc_bytes = summary.max_charproc_bytes.max(bytes);
             summary.max_subtree_height = summary.max_subtree_height.max(h);
@@ -858,14 +970,17 @@ fn inspect_type3_font<'a>(
 }
 
 /// Inspect a Form XObject, Tiling Pattern, SMask group, or Type3 glyph stream at `depth` (>= 1).
-/// Uses an active-set cycle guard AND unconditional `(obj_id, resources_key)` memoization so:
+/// Uses an active-set cycle guard AND unconditional `(obj_id, resources_key, inherited_type3)`
+/// memoization so:
 /// - Cycles are flagged immediately as `XObjectDepth`.
 /// - Revisiting a memoized Form at a deeper call path checks `depth + summary.subtree_height > max_xobject_depth`.
-/// - Calling a Form N times charges BOTH `summary.ops` AND `summary.decoded_bytes` per invocation.
+/// - Calling a Form N times charges BOTH `summary.ops` AND `summary.decoded_bytes` (including all
+///   auxiliary streams decoded during the Form) per invocation.
 fn inspect_form_stream<'a>(
     stream: &Stream<'a>,
     parent_resources: &Resources<'a>,
     depth: usize,
+    inherited_type3: Option<Type3Summary>,
     ctx: &mut PreflightCtx<'_>,
 ) -> Result<(usize, usize, usize)> {
     ctx.check_cancel()?;
@@ -884,7 +999,8 @@ fn inspect_form_stream<'a>(
     let dict = stream.dict();
     let own_res = dict.get::<Dict<'a>>(b"Resources").map(Resources::new);
     let effective_res = own_res.as_ref().unwrap_or(parent_resources);
-    let memo_key = is_indirect.then(|| (id, resources_key(effective_res)));
+    let inherited_t3_key = inherited_type3.as_ref().map(|t| t.font_key);
+    let memo_key = is_indirect.then(|| (id, resources_key(effective_res), inherited_t3_key));
 
     if let Some(key) = memo_key {
         if let Some(summary) = ctx.form_memo.get(&key).cloned() {
@@ -907,12 +1023,14 @@ fn inspect_form_stream<'a>(
     }
 
     let violations_before = ctx.report.violations.len();
-    let (decoded, self_decoded_len) = match decode_stream_bounded(
+    let bytes_before = ctx.report.total_decoded_bytes;
+    let decoded = match decode_stream_bounded(
         stream,
         ctx.limits,
         ctx.remaining_total_bytes(),
         ctx.cancel,
         true,
+        None,
     ) {
         Ok((Some(bytes), decoded_len)) => {
             if !ctx.charge_decoded_bytes(decoded_len) {
@@ -921,11 +1039,11 @@ fn inspect_form_stream<'a>(
                 }
                 return Ok((0, decoded_len, 0));
             }
-            (bytes, decoded_len)
+            bytes
         }
         Ok((None, decoded_len)) => {
             ctx.charge_decoded_bytes(decoded_len);
-            (Vec::new(), decoded_len)
+            Vec::new()
         }
         Err(StreamDecodeErr::Cancelled) => {
             if is_indirect {
@@ -949,9 +1067,11 @@ fn inspect_form_stream<'a>(
         }
     };
 
-    let (ops, child_bytes, subtree_height) =
-        inspect_content_bytes(&decoded, effective_res, depth, ctx)?;
-    let total_bytes = self_decoded_len.saturating_add(child_bytes);
+    let (ops, _child_bytes, subtree_height, _) =
+        inspect_content_bytes(&decoded, effective_res, depth, inherited_type3, ctx)?;
+    // Capture ALL decoded bytes charged during this Form (own stream + child Forms + Images +
+    // ICC/Indexed/Shading/Function/Font/UseCMap/CIDToGIDMap/JBIG2Globals auxiliary streams).
+    let total_bytes = ctx.report.total_decoded_bytes.saturating_sub(bytes_before);
 
     if is_indirect {
         ctx.active_forms.remove(&id);
@@ -978,9 +1098,12 @@ fn inspect_form_stream<'a>(
 }
 
 /// Inspect an Image XObject and its `/SMask` / `/Mask` image chains with active-set cycle
-/// detection, depth enforcement, subtree-height memoization, `/ColorSpace`, and `/JBIG2Globals`.
+/// detection, depth enforcement, subtree-height memoization keyed by `(id, resources_key)`,
+/// `/W`/`/H` & `/Width`/`/Height`, `/CS`/`/ColorSpace` (including named resource lookup),
+/// CCITT columns/rows, JPX multi-codestream/channel caps, and `/JBIG2Globals` accounting.
 fn inspect_image_stream(
     stream: &Stream<'_>,
+    resources: &Resources<'_>,
     depth: usize,
     ctx: &mut PreflightCtx<'_>,
 ) -> Result<(usize, usize)> {
@@ -997,8 +1120,9 @@ fn inspect_image_stream(
         return Ok((0, 0));
     }
 
-    if is_indirect {
-        if let Some(summary) = ctx.image_memo.get(&id).cloned() {
+    let memo_key = is_indirect.then(|| (id, resources_key(resources)));
+    if let Some(key) = memo_key {
+        if let Some(summary) = ctx.image_memo.get(&key).cloned() {
             ctx.active_images.remove(&id);
             for v in summary.violations {
                 ctx.report.record(v);
@@ -1012,15 +1136,26 @@ fn inspect_image_stream(
     }
 
     let violations_before = ctx.report.violations.len();
+    let bytes_before = ctx.report.total_decoded_bytes;
     let dict = stream.dict();
-    let iw = dict.get::<i64>(b"Width").unwrap_or(0).max(0) as u64;
-    let ih = dict.get::<i64>(b"Height").unwrap_or(0).max(0) as u64;
+    // Match `hayro-interpret/src/x_object/image.rs:108-109` (checks `/W` & `/H` before `/Width` & `/Height`);
+    // take the maximum of short and long keys so neither can spoof a smaller dimension.
+    let iw = dict
+        .get::<i64>(b"W")
+        .unwrap_or(0)
+        .max(dict.get::<i64>(b"Width").unwrap_or(0))
+        .max(0) as u64;
+    let ih = dict
+        .get::<i64>(b"H")
+        .unwrap_or(0)
+        .max(dict.get::<i64>(b"Height").unwrap_or(0))
+        .max(0) as u64;
     if iw.saturating_mul(ih) > ctx.limits.max_image_pixels as u64 {
         ctx.report.record(PreflightViolation::ImageTooLarge);
-        if is_indirect {
+        if let Some(key) = memo_key {
             ctx.active_images.remove(&id);
             ctx.image_memo.insert(
-                id,
+                key,
                 ImageSummary {
                     decoded_bytes: 0,
                     subtree_height: 0,
@@ -1031,22 +1166,31 @@ fn inspect_image_stream(
         return Ok((0, 0));
     }
 
-    // Inspect image `/ColorSpace` (ICC profile, Indexed lookup stream, etc.).
-    if let Some(cs) = dict.get::<Object<'_>>(b"ColorSpace") {
-        inspect_color_space(&cs, 0, ctx)?;
+    // Inspect image `/CS` or `/ColorSpace` (including named resource lookup matching hayro #1311).
+    if let Some(cs_obj) = dict
+        .get::<Object<'_>>(b"CS")
+        .or_else(|| dict.get::<Object<'_>>(b"ColorSpace"))
+    {
+        if let Object::Name(ref n) = cs_obj {
+            if let Some(resolved) = resources.get_color_space(n) {
+                inspect_color_space(&resolved, 0, ctx)?;
+            }
+        } else {
+            inspect_color_space(&cs_obj, 0, ctx)?;
+        }
     }
 
-    // Verify stream decompression budgets + JPX/JBIG2 real header dimensions + JBIG2Globals.
-    let self_bytes = match decode_stream_bounded(
+    // Verify stream decompression budgets + CCITT columns*rows + JPX/JBIG2 real header dimensions + JBIG2Globals.
+    match decode_stream_bounded(
         stream,
         ctx.limits,
         ctx.remaining_total_bytes(),
         ctx.cancel,
         false,
+        Some((iw, ih)),
     ) {
         Ok((_, decoded_len)) => {
             ctx.charge_decoded_bytes(decoded_len);
-            decoded_len
         }
         Err(StreamDecodeErr::Cancelled) => {
             if is_indirect {
@@ -1056,18 +1200,15 @@ fn inspect_image_stream(
         }
         Err(StreamDecodeErr::ImageTooLarge) => {
             ctx.report.record(PreflightViolation::ImageTooLarge);
-            0
         }
         Err(StreamDecodeErr::BudgetExceeded | StreamDecodeErr::Malformed) => {
             ctx.report.record(PreflightViolation::DecodeBudget);
-            0
         }
-    };
+    }
 
     // Inspect optional soft mask (`/SMask`) and explicit image mask (`/Mask`) streams with depth+1.
     // Check `get_ref` against `active_images` BEFORE resolving via `dict.get::<Stream>` because
     // `hayro-syntax`'s `IndirectObject::read` silently returns `None` on indirect parent-chain cycles.
-    let mut child_bytes = 0usize;
     let mut max_child_height = 0usize;
     for mask_key in [b"SMask".as_slice(), b"Mask"] {
         if let Some(mask_ref) = dict.get_ref(mask_key) {
@@ -1078,18 +1219,17 @@ fn inspect_image_stream(
             }
         }
         if let Some(mask_stream) = dict.get::<Stream<'_>>(mask_key) {
-            let (mb, mh) = inspect_image_stream(&mask_stream, depth + 1, ctx)?;
-            child_bytes = child_bytes.saturating_add(mb);
+            let (_, mh) = inspect_image_stream(&mask_stream, resources, depth + 1, ctx)?;
             max_child_height = max_child_height.max(mh + 1);
         }
     }
 
-    let total_bytes = self_bytes.saturating_add(child_bytes);
-    if is_indirect {
+    let total_bytes = ctx.report.total_decoded_bytes.saturating_sub(bytes_before);
+    if let Some(key) = memo_key {
         ctx.active_images.remove(&id);
         let new_violations = ctx.report.violations[violations_before..].to_vec();
         ctx.image_memo.insert(
-            id,
+            key,
             ImageSummary {
                 decoded_bytes: total_bytes,
                 subtree_height: max_child_height,
@@ -1107,16 +1247,17 @@ fn inspect_inline_image(
     ctx: &mut PreflightCtx<'_>,
 ) -> Result<usize> {
     ctx.check_cancel()?;
+    let bytes_before = ctx.report.total_decoded_bytes;
     let dict = stream.dict();
     let iw = dict
         .get::<i64>(b"W")
-        .or_else(|| dict.get::<i64>(b"Width"))
         .unwrap_or(0)
+        .max(dict.get::<i64>(b"Width").unwrap_or(0))
         .max(0) as u64;
     let ih = dict
         .get::<i64>(b"H")
-        .or_else(|| dict.get::<i64>(b"Height"))
         .unwrap_or(0)
+        .max(dict.get::<i64>(b"Height").unwrap_or(0))
         .max(0) as u64;
     if iw.saturating_mul(ih) > ctx.limits.max_image_pixels as u64 {
         ctx.report.record(PreflightViolation::ImageTooLarge);
@@ -1140,21 +1281,20 @@ fn inspect_inline_image(
         ctx.remaining_total_bytes(),
         ctx.cancel,
         false,
+        Some((iw, ih)),
     ) {
         Ok((_, decoded_len)) => {
             ctx.charge_decoded_bytes(decoded_len);
-            Ok(decoded_len)
         }
-        Err(StreamDecodeErr::Cancelled) => Err(Error::Cancelled),
+        Err(StreamDecodeErr::Cancelled) => return Err(Error::Cancelled),
         Err(StreamDecodeErr::ImageTooLarge) => {
             ctx.report.record(PreflightViolation::ImageTooLarge);
-            Ok(0)
         }
         Err(StreamDecodeErr::BudgetExceeded | StreamDecodeErr::Malformed) => {
             ctx.report.record(PreflightViolation::DecodeBudget);
-            Ok(0)
         }
     }
+    Ok(ctx.report.total_decoded_bytes.saturating_sub(bytes_before))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1219,12 +1359,36 @@ fn extract_filters_and_params<'a>(dict: &Dict<'a>) -> Vec<(Filter, Dict<'a>)> {
     out
 }
 
+fn has_unresolved_filter_or_params(dict: &Dict<'_>) -> bool {
+    for key in [b"Filter".as_slice(), b"F", b"DecodeParms", b"DP"] {
+        if !dict.contains_key(key) {
+            continue;
+        }
+        let Some(obj) = dict.get::<Object<'_>>(key) else {
+            // Present key that failed to resolve (e.g. indirect reference in pre-open dummy context).
+            return true;
+        };
+        if key == b"F" && matches!(obj, Object::String(_) | Object::Dict(_)) {
+            continue;
+        }
+        if let Object::Array(arr) = obj {
+            let raw_count = arr.raw_iter().count();
+            let resolved_count = arr.iter::<Object<'_>>().count();
+            if raw_count != resolved_count {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn decode_stream_bounded(
     stream: &Stream<'_>,
     limits: Limits,
     remaining_total: usize,
     cancel: Option<&AtomicBool>,
     keep_output: bool,
+    image_dims: Option<(u64, u64)>,
 ) -> std::result::Result<(Option<Vec<u8>>, usize), StreamDecodeErr> {
     let raw = stream.raw_data();
     decode_raw_bytes_bounded(
@@ -1234,6 +1398,7 @@ fn decode_stream_bounded(
         remaining_total,
         cancel,
         keep_output,
+        image_dims,
     )
 }
 
@@ -1248,6 +1413,7 @@ pub(crate) fn decode_raw_bytes_bounded(
     remaining_total: usize,
     cancel: Option<&AtomicBool>,
     keep_output: bool,
+    image_dims: Option<(u64, u64)>,
 ) -> std::result::Result<(Option<Vec<u8>>, usize), StreamDecodeErr> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(StreamDecodeErr::Cancelled);
@@ -1258,6 +1424,9 @@ pub(crate) fn decode_raw_bytes_bounded(
         Some(Object::String(_) | Object::Dict(_))
     ) {
         return Ok((keep_output.then(Vec::new), 0));
+    }
+    if has_unresolved_filter_or_params(dict) {
+        return Err(StreamDecodeErr::Malformed);
     }
 
     let raw_len = raw.len();
@@ -1349,39 +1518,92 @@ pub(crate) fn decode_raw_bytes_bounded(
                 current = buf;
             }
             Filter::JpxDecode => {
+                if !is_last {
+                    return Err(StreamDecodeErr::Malformed);
+                }
                 if input.len() > hard_cap {
                     return Err(StreamDecodeErr::BudgetExceeded);
                 }
-                let (w, h) =
+                let (w, h, ch) =
                     parse_jpx_dimensions(input).ok_or(StreamDecodeErr::ImageTooLarge)?;
-                if (w as u64).saturating_mul(h as u64) > limits.max_image_pixels as u64 {
+                let pixels = (w as u64).saturating_mul(h as u64);
+                let max_px = limits.max_image_pixels as u64;
+                if pixels > max_px
+                    || pixels.saturating_mul(u64::from(ch)) > max_px.saturating_mul(4)
+                {
                     return Err(StreamDecodeErr::ImageTooLarge);
                 }
                 return Ok((None, input.len()));
             }
             Filter::Jbig2Decode => {
+                if !is_last {
+                    return Err(StreamDecodeErr::Malformed);
+                }
                 if input.len() > hard_cap {
                     return Err(StreamDecodeErr::BudgetExceeded);
                 }
+                let mut total_len = input.len();
                 if let Some(globals) = params.get::<Stream<'_>>(b"JBIG2Globals") {
                     let g_raw = globals.raw_data();
-                    let _ = decode_raw_bytes_bounded(
+                    let (_, globals_len) = decode_raw_bytes_bounded(
                         g_raw.as_ref(),
                         globals.dict(),
                         limits,
-                        remaining_total.saturating_sub(input.len()),
+                        remaining_total.saturating_sub(total_len),
                         cancel,
                         false,
+                        None,
                     )?;
+                    total_len = total_len.saturating_add(globals_len);
+                    if total_len > remaining_total {
+                        return Err(StreamDecodeErr::BudgetExceeded);
+                    }
                 }
                 let (w, h) =
                     parse_jbig2_dimensions(input).ok_or(StreamDecodeErr::ImageTooLarge)?;
                 if (w as u64).saturating_mul(h as u64) > limits.max_image_pixels as u64 {
                     return Err(StreamDecodeErr::ImageTooLarge);
                 }
+                return Ok((None, total_len));
+            }
+            Filter::CcittFaxDecode => {
+                if !is_last {
+                    return Err(StreamDecodeErr::Malformed);
+                }
+                if input.len() > hard_cap {
+                    return Err(StreamDecodeErr::BudgetExceeded);
+                }
+                // Match `hayro-syntax/src/filter/ccitt.rs:18-25`: allocates `Columns * rows` bytes
+                // up front where `Columns` defaults to 1728 and `rows` uses image height if > 0,
+                // else `/DecodeParms /Rows`. Fail closed if rows == 0 or allocation exceeds pixel cap.
+                let columns = if params.contains_key(b"Columns") {
+                    params
+                        .get::<i64>(b"Columns")
+                        .and_then(|v| u64::try_from(v).ok())
+                        .filter(|&v| v > 0)
+                        .ok_or(StreamDecodeErr::ImageTooLarge)?
+                } else {
+                    1728u64
+                };
+                let img_h = image_dims.map(|(_, h)| h).unwrap_or(0);
+                let param_rows = params
+                    .get::<i64>(b"Rows")
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(0);
+                let rows = if img_h > 0 { img_h } else { param_rows };
+                if rows == 0
+                    || columns
+                        .checked_mul(rows)
+                        .is_none_or(|px| px > limits.max_image_pixels as u64)
+                {
+                    return Err(StreamDecodeErr::ImageTooLarge);
+                }
                 return Ok((None, input.len()));
             }
-            Filter::DctDecode | Filter::CcittFaxDecode => {
+            Filter::DctDecode => {
+                if !is_last {
+                    return Err(StreamDecodeErr::Malformed);
+                }
                 if input.len() > hard_cap {
                     return Err(StreamDecodeErr::BudgetExceeded);
                 }
@@ -1648,18 +1870,28 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-/// Parse real `(width, height)` from a JPEG 2000 codestream (`FF 4F FF 51` SIZ marker) or JP2
-/// container (`ihdr` box / `jp2c` codestream box). Returns `None` if dimensions cannot be verified.
-fn parse_jpx_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+/// Parse real `(max_width, max_height, max_channels)` from a JPEG 2000 codestream
+/// (`FF 4F FF 51` SIZ marker) or JP2/JPX box container (scanning ALL `jp2h`/`ihdr` and `jp2c`
+/// codestream boxes because `hayro-jpeg2000` uses the final parsed codestream). Fails closed
+/// (`None`) if any `jp2c` box is unparseable, if the 256-box cap is hit before EOF, or if no
+/// codestream dimensions can be verified.
+fn parse_jpx_dimensions(data: &[u8]) -> Option<(u32, u32, u16)> {
     // Case 1: Raw JPEG 2000 codestream starting with SOC (0xFF4F) + SIZ (0xFF51).
     if data.starts_with(&[0xFF, 0x4F]) {
         return parse_j2k_codestream_siz(data);
     }
     // Case 2: JP2 / JPX ISO-BMFF box container (`00 00 00 0C 6A 50 20 20`).
     let mut pos = 0usize;
-    let mut ihdr_dims: Option<(u32, u32)> = None;
+    let mut max_w = 0u32;
+    let mut max_h = 0u32;
+    let mut max_ch = 0u16;
+    let mut saw_codestream = false;
     let mut boxes = 0usize;
-    while pos + 8 <= data.len() && boxes < 256 {
+    while pos + 8 <= data.len() {
+        if boxes >= 256 {
+            // Do not allow an uninspected trailing `jp2c` box past the box cap.
+            return None;
+        }
         boxes += 1;
         let lbox = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let tbox = &data[pos + 4..pos + 8];
@@ -1667,24 +1899,28 @@ fn parse_jpx_dimensions(data: &[u8]) -> Option<(u32, u32)> {
             (8usize, data.len())
         } else if lbox == 1 {
             if pos + 16 > data.len() {
-                break;
+                return None;
             }
             let xl = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().ok()?);
             let xl_usize = usize::try_from(xl).ok()?;
             if xl_usize < 16 {
-                break;
+                return None;
             }
             (16usize, pos.checked_add(xl_usize)?.min(data.len()))
         } else if lbox >= 8 {
             (8usize, pos.checked_add(lbox)?.min(data.len()))
         } else {
-            break;
+            return None;
         };
         let payload = data.get(pos + hdr_len..box_end)?;
         if tbox == b"jp2h" {
-            // Walk sub-boxes inside `jp2h` for `ihdr`.
             let mut sub = 0usize;
+            let mut sub_boxes = 0usize;
             while sub + 8 <= payload.len() {
+                if sub_boxes >= 256 {
+                    return None;
+                }
+                sub_boxes += 1;
                 let sl = u32::from_be_bytes([
                     payload[sub],
                     payload[sub + 1],
@@ -1697,60 +1933,81 @@ fn parse_jpx_dimensions(data: &[u8]) -> Option<(u32, u32)> {
                 } else if sl >= 8 {
                     sub.checked_add(sl)?.min(payload.len())
                 } else {
-                    break;
+                    return None;
                 };
                 if st == b"ihdr" && s_end >= sub + 16 {
                     let h = u32::from_be_bytes(payload[sub + 8..sub + 12].try_into().ok()?);
                     let w = u32::from_be_bytes(payload[sub + 12..sub + 16].try_into().ok()?);
-                    ihdr_dims = Some((w, h));
+                    let nc = if s_end >= sub + 18 {
+                        u16::from_be_bytes(payload[sub + 16..sub + 18].try_into().ok()?)
+                    } else {
+                        1
+                    };
+                    max_w = max_w.max(w);
+                    max_h = max_h.max(h);
+                    max_ch = max_ch.max(nc);
                 }
                 if s_end <= sub {
-                    break;
+                    return None;
                 }
                 sub = s_end;
             }
         } else if tbox == b"jp2c" {
-            if let Some((cw, ch)) = parse_j2k_codestream_siz(payload) {
-                return Some(match ihdr_dims {
-                    Some((iw, ih)) => (cw.max(iw), ch.max(ih)),
-                    None => (cw, ch),
-                });
-            }
+            let (cw, ch, cch) = parse_j2k_codestream_siz(payload)?;
+            max_w = max_w.max(cw);
+            max_h = max_h.max(ch);
+            max_ch = max_ch.max(cch);
+            saw_codestream = true;
         }
         if box_end <= pos {
-            break;
+            return None;
         }
         pos = box_end;
     }
-    ihdr_dims
+    (saw_codestream && max_w > 0 && max_h > 0 && max_ch > 0).then_some((max_w, max_h, max_ch))
 }
 
-fn parse_j2k_codestream_siz(data: &[u8]) -> Option<(u32, u32)> {
-    // SOC (FF 4F) followed by SIZ (FF 51), Lsiz (2 bytes), Rsiz (2 bytes),
-    // Xsiz (4), Ysiz (4), XOsiz (4), YOsiz (4).
-    if data.len() < 24 || data[0] != 0xFF || data[1] != 0x4F || data[2] != 0xFF || data[3] != 0x51 {
+fn parse_j2k_codestream_siz(data: &[u8]) -> Option<(u32, u32, u16)> {
+    // SOC (FF 4F) followed by SIZ (FF 51), Lsiz (2), Rsiz (2),
+    // Xsiz (4), Ysiz (4), XOsiz (4), YOsiz (4), XTsiz (4), YTsiz (4),
+    // XTOsiz (4), YTOsiz (4), Csiz (2).
+    if data.len() < 42
+        || data[0] != 0xFF
+        || data[1] != 0x4F
+        || data[2] != 0xFF
+        || data[3] != 0x51
+    {
         return None;
     }
     let xsiz = u32::from_be_bytes(data[8..12].try_into().ok()?);
     let ysiz = u32::from_be_bytes(data[12..16].try_into().ok()?);
     let xosiz = u32::from_be_bytes(data[16..20].try_into().ok()?);
     let yosiz = u32::from_be_bytes(data[20..24].try_into().ok()?);
+    let csiz = u16::from_be_bytes(data[40..42].try_into().ok()?);
     let w = xsiz.checked_sub(xosiz)?;
     let h = ysiz.checked_sub(yosiz)?;
-    (w > 0 && h > 0).then_some((w, h))
+    (w > 0 && h > 0 && csiz > 0).then_some((w, h, csiz))
 }
 
-/// Parse real `(width, height)` from embedded JBIG2 segment headers (ITU-T T.88 §7.2 / §7.4.8).
-/// Looks for Page Information segment (type 48); fails closed (`None`) if height is unbounded
-/// (`0xFFFF_FFFF` without a bounding End-of-Stripe) or if headers cannot be parsed.
+/// Parse real `(max_width, max_height)` across ALL Page Information segments (type 48) in
+/// embedded JBIG2 segment headers (ITU-T T.88 §7.2 / §7.4.8), independent of segment-number
+/// sorting order in `hayro-jbig2`. Fails closed (`None`) if the 1024-segment cap is reached
+/// before EOF/End-of-File segment 51, if height is unbounded (`0xFFFF_FFFF` without a bounding
+/// End-of-Stripe), or if headers cannot be parsed.
 fn parse_jbig2_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     let mut pos = 0usize;
     let mut segs = 0usize;
-    let mut page_w: Option<u32> = None;
-    let mut page_h: Option<u32> = None;
+    let mut max_w: u32 = 0;
+    let mut max_h: u32 = 0;
+    let mut saw_page_info = false;
+    let mut saw_unbounded_height = false;
     let mut max_stripe_y: u32 = 0;
 
-    while pos + 6 <= data.len() && segs < 1024 {
+    while pos + 6 <= data.len() {
+        if segs >= 1024 {
+            // Do not allow an uninspected Page Information segment past the segment cap.
+            return None;
+        }
         segs += 1;
         // 4-byte segment number + 1-byte flags.
         let flags = data[pos + 4];
@@ -1798,10 +2055,16 @@ fn parse_jbig2_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 
         if seg_type == 48 && seg_data.len() >= 8 {
             // Page Information segment (T.88 §7.4.8): width (u32 BE), height (u32 BE).
+            // Take the maximum across all Page Information segments regardless of segment ordering.
             let w = u32::from_be_bytes(seg_data[0..4].try_into().ok()?);
             let h = u32::from_be_bytes(seg_data[4..8].try_into().ok()?);
-            page_w = Some(w);
-            page_h = Some(h);
+            saw_page_info = true;
+            max_w = max_w.max(w);
+            if h == 0xFFFF_FFFF {
+                saw_unbounded_height = true;
+            } else {
+                max_h = max_h.max(h);
+            }
         } else if seg_type == 50 && seg_data.len() >= 4 {
             // End-of-Stripe segment: max Y coordinate.
             let y = u32::from_be_bytes(seg_data[0..4].try_into().ok()?);
@@ -1815,18 +2078,19 @@ fn parse_jbig2_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         }
     }
 
-    let w = page_w?;
-    let h = match page_h? {
-        0xFFFF_FFFF => {
-            if max_stripe_y > 0 {
-                max_stripe_y
-            } else {
-                return None;
-            }
+    if !saw_page_info {
+        return None;
+    }
+    let final_h = if saw_unbounded_height {
+        if max_stripe_y > 0 {
+            max_h.max(max_stripe_y)
+        } else {
+            return None;
         }
-        h => h,
+    } else {
+        max_h
     };
-    (w > 0 && h > 0).then_some((w, h))
+    (max_w > 0 && final_h > 0).then_some((max_w, final_h))
 }
 
 fn lzw_decode_bounded(
@@ -1938,6 +2202,7 @@ fn rle_decode_bounded(
     let mut total = 0usize;
     let mut i = 0usize;
     let mut steps = 0usize;
+    let mut saw_eod = false;
 
     while i < data.len() {
         steps += 1;
@@ -1947,10 +2212,14 @@ fn rle_decode_bounded(
         let len_byte = data[i];
         i += 1;
         if len_byte == 128 {
+            saw_eod = true;
             break;
         } else if len_byte < 128 {
             let count = (len_byte as usize) + 1;
-            let end = i.saturating_add(count).min(data.len());
+            let end = i.checked_add(count).ok_or(StreamDecodeErr::Malformed)?;
+            if end > data.len() {
+                return Err(StreamDecodeErr::Malformed);
+            }
             let slice = &data[i..end];
             total = total.saturating_add(slice.len());
             if total > cap {
@@ -1962,7 +2231,7 @@ fn rle_decode_bounded(
             i = end;
         } else {
             let Some(&val) = data.get(i) else {
-                break;
+                return Err(StreamDecodeErr::Malformed);
             };
             i += 1;
             let count = 257 - (len_byte as usize);
@@ -1974,6 +2243,10 @@ fn rle_decode_bounded(
                 out.resize(out.len() + count, val);
             }
         }
+    }
+
+    if !saw_eod {
+        return Err(StreamDecodeErr::Malformed);
     }
 
     Ok((if keep_output { Some(out) } else { None }, total))
@@ -2273,12 +2546,17 @@ mod preflight_unit_tests {
         );
 
         // 4. JPX image declaring /Width 1 /Height 1 whose real J2K SIZ header is 20000x20000 -> ImageTooLarge!
-        let mut j2k = vec![0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x29, 0x00, 0x00];
+        let mut j2k = vec![0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x2F, 0x00, 0x00];
         j2k.extend_from_slice(&20_000u32.to_be_bytes()); // Xsiz
         j2k.extend_from_slice(&20_000u32.to_be_bytes()); // Ysiz
         j2k.extend_from_slice(&0u32.to_be_bytes());      // XOsiz
         j2k.extend_from_slice(&0u32.to_be_bytes());      // YOsiz
-        assert_eq!(parse_jpx_dimensions(&j2k), Some((20_000, 20_000)));
+        j2k.extend_from_slice(&20_000u32.to_be_bytes()); // XTsiz
+        j2k.extend_from_slice(&20_000u32.to_be_bytes()); // YTsiz
+        j2k.extend_from_slice(&0u32.to_be_bytes());      // XTOsiz
+        j2k.extend_from_slice(&0u32.to_be_bytes());      // YTOsiz
+        j2k.extend_from_slice(&3u16.to_be_bytes());      // Csiz (3 channels)
+        assert_eq!(parse_jpx_dimensions(&j2k), Some((20_000, 20_000, 3)));
 
         let mut jpx_pdf = WPdf::new();
         jpx_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
@@ -2442,6 +2720,423 @@ mod preflight_unit_tests {
         assert!(
             rep_gs.violations.contains(&PreflightViolation::DecodeBudget),
             "/ExtGState /Font /ToUnicode Flate bomb must trigger DecodeBudget: {rep_gs:?}"
+        );
+    }
+
+    fn make_j2k_siz(w: u32, h: u32, channels: u16) -> Vec<u8> {
+        let mut j2k = vec![0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x2F, 0x00, 0x00];
+        j2k.extend_from_slice(&w.to_be_bytes());
+        j2k.extend_from_slice(&h.to_be_bytes());
+        j2k.extend_from_slice(&0u32.to_be_bytes());
+        j2k.extend_from_slice(&0u32.to_be_bytes());
+        j2k.extend_from_slice(&w.to_be_bytes());
+        j2k.extend_from_slice(&h.to_be_bytes());
+        j2k.extend_from_slice(&0u32.to_be_bytes());
+        j2k.extend_from_slice(&0u32.to_be_bytes());
+        j2k.extend_from_slice(&channels.to_be_bytes());
+        j2k
+    }
+
+    fn make_jbig2_page_info(seg_num: u32, w: u32, h: u32) -> Vec<u8> {
+        let mut seg = Vec::new();
+        seg.extend_from_slice(&seg_num.to_be_bytes());
+        seg.push(48); // type 48 = Page Information
+        seg.push(0); // 0 referred segments
+        seg.push(1); // page association = 1
+        seg.extend_from_slice(&19u32.to_be_bytes());
+        seg.extend_from_slice(&w.to_be_bytes());
+        seg.extend_from_slice(&h.to_be_bytes());
+        seg.extend_from_slice(&[0u8; 11]);
+        seg
+    }
+
+    #[test]
+    fn round6_image_wh_named_cs_ccitt_jpx_jbig2_and_strict_rle() {
+        // 1. Image XObject spoofing /W 60000 /H 60000 alongside /Width 1 /Height 1 -> ImageTooLarge.
+        let mut wh_pdf = WPdf::new();
+        wh_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        wh_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = wh_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 200.0, 200.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources().x_objects().pair(WName(b"Im"), WRef::new(5));
+        }
+        wh_pdf.stream(WRef::new(4), b"/Im Do");
+        {
+            let mut img = wh_pdf.stream(WRef::new(5), &[0u8; 4]);
+            img.pair(WName(b"Type"), WName(b"XObject"));
+            img.pair(WName(b"Subtype"), WName(b"Image"));
+            img.pair(WName(b"W"), 60_000i32);
+            img.pair(WName(b"H"), 60_000i32);
+            img.pair(WName(b"Width"), 1i32);
+            img.pair(WName(b"Height"), 1i32);
+            img.pair(WName(b"ColorSpace"), WName(b"DeviceGray"));
+            img.pair(WName(b"BitsPerComponent"), 8i32);
+        }
+        let doc_wh = Document::open(wh_pdf.finish(), Limits::attachment()).unwrap();
+        let rep_wh = preflight_page(&doc_wh.raw_pdf().pages()[0], doc_wh.limits(), None).unwrap();
+        assert!(rep_wh.violations.contains(&PreflightViolation::ImageTooLarge));
+
+        // 2. Image XObject with named `/CS /CSBomb` resolving through resources to an ICC Flate bomb.
+        let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b'A'; 200 * 1024], 6);
+        let mut ncs_pdf = WPdf::new();
+        ncs_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        ncs_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = ncs_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 200.0, 200.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            let mut res = p.resources();
+            res.x_objects().pair(WName(b"Im"), WRef::new(5));
+            res.color_spaces()
+                .insert(WName(b"CSBomb"))
+                .array()
+                .item(WName(b"ICCBased"))
+                .item(WRef::new(6));
+        }
+        ncs_pdf.stream(WRef::new(4), b"/Im Do");
+        {
+            let mut img = ncs_pdf.stream(WRef::new(5), &[0u8; 4]);
+            img.pair(WName(b"Type"), WName(b"XObject"));
+            img.pair(WName(b"Subtype"), WName(b"Image"));
+            img.pair(WName(b"Width"), 2i32);
+            img.pair(WName(b"Height"), 2i32);
+            img.pair(WName(b"CS"), WName(b"CSBomb"));
+            img.pair(WName(b"BitsPerComponent"), 8i32);
+        }
+        {
+            let mut icc = ncs_pdf.stream(WRef::new(6), &bomb);
+            icc.pair(WName(b"N"), 3i32);
+            icc.filter(pdf_writer::Filter::FlateDecode);
+        }
+        let doc_ncs = Document::open(ncs_pdf.finish(), Limits::attachment()).unwrap();
+        let rep_ncs =
+            preflight_page(&doc_ncs.raw_pdf().pages()[0], doc_ncs.limits(), None).unwrap();
+        assert!(rep_ncs.violations.contains(&PreflightViolation::DecodeBudget));
+
+        // 3. CCITT `/Columns 100000` with `/Width 1 /Height 1000000` -> ImageTooLarge.
+        let mut cc_pdf = WPdf::new();
+        cc_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        cc_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = cc_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 200.0, 200.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources().x_objects().pair(WName(b"Im"), WRef::new(5));
+        }
+        cc_pdf.stream(WRef::new(4), b"/Im Do");
+        {
+            let mut img = cc_pdf.stream(WRef::new(5), &[0u8; 8]);
+            img.pair(WName(b"Type"), WName(b"XObject"));
+            img.pair(WName(b"Subtype"), WName(b"Image"));
+            img.pair(WName(b"Width"), 1i32);
+            img.pair(WName(b"Height"), 1_000_000i32);
+            img.pair(WName(b"ColorSpace"), WName(b"DeviceGray"));
+            img.pair(WName(b"BitsPerComponent"), 1i32);
+            img.filter(pdf_writer::Filter::CcittFaxDecode);
+            img.insert(WName(b"DecodeParms"))
+                .dict()
+                .pair(WName(b"Columns"), 100_000i32);
+        }
+        let doc_cc = Document::open(cc_pdf.finish(), Limits::attachment()).unwrap();
+        let rep_cc = preflight_page(&doc_cc.raw_pdf().pages()[0], doc_cc.limits(), None).unwrap();
+        assert!(rep_cc.violations.contains(&PreflightViolation::ImageTooLarge));
+
+        // 4. JP2 container with small first `jp2c` (1x1) and giant final `jp2c` (20000x20000).
+        let small_cs = make_j2k_siz(1, 1, 3);
+        let big_cs = make_j2k_siz(20_000, 20_000, 3);
+        let mut jp2 = Vec::new();
+        for cs in [&small_cs, &big_cs] {
+            jp2.extend_from_slice(&((cs.len() + 8) as u32).to_be_bytes());
+            jp2.extend_from_slice(b"jp2c");
+            jp2.extend_from_slice(cs);
+        }
+        assert_eq!(parse_jpx_dimensions(&jp2), Some((20_000, 20_000, 3)));
+
+        // High-channel JPX (2000x2000 x 255 channels > max_image_pixels * 4).
+        let hi_ch = make_j2k_siz(2_000, 2_000, 255);
+        assert_eq!(parse_jpx_dimensions(&hi_ch), Some((2_000, 2_000, 255)));
+
+        // 5. JBIG2 multi Page Information segments: #0 giant followed by #1 tiny -> keeps max!
+        let mut jb2_multi = make_jbig2_page_info(0, 65_535, 65_535);
+        jb2_multi.extend_from_slice(&make_jbig2_page_info(1, 1, 1));
+        assert_eq!(parse_jbig2_dimensions(&jb2_multi), Some((65_535, 65_535)));
+
+        // JBIG2 exceeding 1024-segment cap fails closed (`None`).
+        let mut jb2_many = Vec::new();
+        for i in 0u32..1025 {
+            jb2_many.extend_from_slice(&make_jbig2_page_info(i, 10, 10));
+        }
+        assert_eq!(parse_jbig2_dimensions(&jb2_many), None);
+
+        // 6. Strict RunLengthDecode: truncated runs & missing EOD fail closed (`Malformed`).
+        assert_eq!(
+            rle_decode_bounded(&[5, 1, 2], 1024, None, true),
+            Err(StreamDecodeErr::Malformed)
+        );
+        assert_eq!(
+            rle_decode_bounded(&[250], 1024, None, true),
+            Err(StreamDecodeErr::Malformed)
+        );
+        assert_eq!(
+            rle_decode_bounded(&[0, 42], 1024, None, true),
+            Err(StreamDecodeErr::Malformed)
+        );
+        assert_eq!(
+            rle_decode_bounded(&[0, 42, 128], 1024, None, true),
+            Ok((Some(vec![42]), 1))
+        );
+
+        // 7. Trailing filter after DCTDecode fails closed (`DecodeBudget`).
+        let mut tr_pdf = WPdf::new();
+        tr_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        tr_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = tr_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 200.0, 200.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources().x_objects().pair(WName(b"Im"), WRef::new(5));
+        }
+        tr_pdf.stream(WRef::new(4), b"/Im Do");
+        {
+            let mut img = tr_pdf.stream(WRef::new(5), &[0xFF, 0xD8, 0xFF, 0xD9]);
+            img.pair(WName(b"Type"), WName(b"XObject"));
+            img.pair(WName(b"Subtype"), WName(b"Image"));
+            img.pair(WName(b"Width"), 1i32);
+            img.pair(WName(b"Height"), 1i32);
+            img.pair(WName(b"ColorSpace"), WName(b"DeviceGray"));
+            img.pair(WName(b"BitsPerComponent"), 8i32);
+            img.insert(WName(b"Filter"))
+                .array()
+                .item(WName(b"DCTDecode"))
+                .item(WName(b"FlateDecode"));
+        }
+        let doc_tr = Document::open(tr_pdf.finish(), Limits::attachment()).unwrap();
+        let rep_tr = preflight_page(&doc_tr.raw_pdf().pages()[0], doc_tr.limits(), None).unwrap();
+        assert!(rep_tr.violations.contains(&PreflightViolation::DecodeBudget));
+    }
+
+    #[test]
+    fn round6_fonts_type3_inheritance_q_stack_extgstate_and_7dict_memo() {
+        let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b' '; 200 * 1024], 6);
+
+        // 1. `/CIDToGIDMap` and nested `/UseCMap` Flate bombs are caught.
+        let mut cid_pdf = WPdf::new();
+        cid_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        cid_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = cid_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 200.0, 200.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            p.resources().fonts().pair(WName(b"F0"), WRef::new(5));
+        }
+        cid_pdf.stream(WRef::new(4), b"BT /F0 12 Tf (A) Tj ET");
+        {
+            let mut f = cid_pdf.indirect(WRef::new(5)).dict();
+            f.pair(WName(b"Type"), WName(b"Font"));
+            f.pair(WName(b"Subtype"), WName(b"Type0"));
+            f.pair(WName(b"ToUnicode"), WRef::new(6));
+            f.insert(WName(b"DescendantFonts"))
+                .array()
+                .item(WRef::new(8));
+        }
+        {
+            let mut tu = cid_pdf.stream(WRef::new(6), b"begincmap endcmap");
+            tu.pair(WName(b"UseCMap"), WRef::new(7));
+        }
+        {
+            let mut uc = cid_pdf.stream(WRef::new(7), &bomb);
+            uc.filter(pdf_writer::Filter::FlateDecode);
+        }
+        {
+            let mut d = cid_pdf.indirect(WRef::new(8)).dict();
+            d.pair(WName(b"Type"), WName(b"Font"));
+            d.pair(WName(b"Subtype"), WName(b"CIDFontType2"));
+            d.pair(WName(b"CIDToGIDMap"), WRef::new(9));
+        }
+        cid_pdf.stream(WRef::new(9), b"\x00\x00");
+        let doc_cid = Document::open(cid_pdf.finish(), Limits::attachment()).unwrap();
+        let rep_cid =
+            preflight_page(&doc_cid.raw_pdf().pages()[0], doc_cid.limits(), None).unwrap();
+        assert!(rep_cid.violations.contains(&PreflightViolation::DecodeBudget));
+
+        // 2. Type3 font inherited into a Form XObject + deep q/Q (>64) + invalid `/ExtGState /Font` size.
+        let mut inh_pdf = WPdf::new();
+        inh_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        inh_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = inh_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 200.0, 200.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            let mut res = p.resources();
+            res.fonts().pair(WName(b"T3"), WRef::new(5));
+            res.fonts().pair(WName(b"F1"), WRef::new(7));
+            res.x_objects().pair(WName(b"Fm"), WRef::new(8));
+            res.ext_g_states().pair(WName(b"GSBad"), WRef::new(9));
+        }
+        // Push 70 q frames, select T3, push 6 more q, switch to F1, pop 1 Q (back to T3),
+        // invoke GSBad (invalid size -> must keep T3), then invoke Form Fm which draws 25 glyphs!
+        let mut stream_ops = String::new();
+        for _ in 0..70 {
+            stream_ops.push_str("q ");
+        }
+        stream_ops.push_str("BT /T3 12 Tf ");
+        for _ in 0..6 {
+            stream_ops.push_str("q ");
+        }
+        stream_ops.push_str("/F1 12 Tf Q /GSBad gs /Fm Do ET");
+        inh_pdf.stream(WRef::new(4), stream_ops.as_bytes());
+        {
+            let mut f = inh_pdf.indirect(WRef::new(5)).dict();
+            f.pair(WName(b"Type"), WName(b"Font"));
+            f.pair(WName(b"Subtype"), WName(b"Type3"));
+            f.insert(WName(b"CharProcs"))
+                .dict()
+                .pair(WName(b"a"), WRef::new(6));
+        }
+        inh_pdf.stream(
+            WRef::new(6),
+            b"0 0 m 1 1 l 2 2 l 3 3 l 4 4 l 5 5 l 6 6 l 7 7 l 8 8 l S",
+        );
+        {
+            let mut f1 = inh_pdf.indirect(WRef::new(7)).dict();
+            f1.pair(WName(b"Type"), WName(b"Font"));
+            f1.pair(WName(b"Subtype"), WName(b"Type1"));
+            f1.pair(WName(b"BaseFont"), WName(b"Helvetica"));
+        }
+        {
+            let mut fm = inh_pdf.stream(WRef::new(8), b"(aaaaaaaaaaaaaaaaaaaaaaaaa) Tj");
+            fm.pair(WName(b"Type"), WName(b"XObject"));
+            fm.pair(WName(b"Subtype"), WName(b"Form"));
+            fm.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+        }
+        {
+            let mut gs = inh_pdf.indirect(WRef::new(9)).dict();
+            gs.insert(WName(b"Font"))
+                .array()
+                .item(WRef::new(7))
+                .item(WName(b"NotANumber"));
+        }
+        let mut lim_inh = Limits::attachment();
+        lim_inh.max_ops_per_page = 200;
+        let doc_inh = Document::open(inh_pdf.finish(), lim_inh).unwrap();
+        let rep_inh =
+            preflight_page(&doc_inh.raw_pdf().pages()[0], doc_inh.limits(), None).unwrap();
+        assert!(
+            rep_inh.violations.contains(&PreflightViolation::OpBudget),
+            "inherited Type3 across deep q/Q, invalid ExtGState /Font size, and Form Do must trigger OpBudget: {rep_inh:?}"
+        );
+
+        // 3. 7-dict ResourcesKey: Form without own /Resources called from Parent A (clean CS)
+        //    then Parent B (ICC bomb CS) must NOT reuse Parent A's memoized result.
+        let mut r7_pdf = WPdf::new();
+        r7_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        r7_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = r7_pdf.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 200.0, 200.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            let mut res = p.resources();
+            res.x_objects().pair(WName(b"PA"), WRef::new(5));
+            res.x_objects().pair(WName(b"PB"), WRef::new(6));
+        }
+        r7_pdf.stream(WRef::new(4), b"/PA Do /PB Do");
+        {
+            let mut pa = r7_pdf.stream(WRef::new(5), b"/Child Do");
+            pa.pair(WName(b"Type"), WName(b"XObject"));
+            pa.pair(WName(b"Subtype"), WName(b"Form"));
+            pa.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+            let mut res = pa.insert(WName(b"Resources")).dict();
+            res.insert(WName(b"XObject"))
+                .dict()
+                .pair(WName(b"Child"), WRef::new(7));
+            res.insert(WName(b"ColorSpace"))
+                .dict()
+                .pair(WName(b"CS1"), WName(b"DeviceRGB"));
+        }
+        {
+            let mut pb = r7_pdf.stream(WRef::new(6), b"/Child Do");
+            pb.pair(WName(b"Type"), WName(b"XObject"));
+            pb.pair(WName(b"Subtype"), WName(b"Form"));
+            pb.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+            let mut res = pb.insert(WName(b"Resources")).dict();
+            res.insert(WName(b"XObject"))
+                .dict()
+                .pair(WName(b"Child"), WRef::new(7));
+            res.insert(WName(b"ColorSpace"))
+                .dict()
+                .insert(WName(b"CS1"))
+                .array()
+                .item(WName(b"ICCBased"))
+                .item(WRef::new(8));
+        }
+        {
+            let mut child = r7_pdf.stream(WRef::new(7), b"/CS1 cs");
+            child.pair(WName(b"Type"), WName(b"XObject"));
+            child.pair(WName(b"Subtype"), WName(b"Form"));
+            child.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+        }
+        {
+            let mut icc = r7_pdf.stream(WRef::new(8), &bomb);
+            icc.pair(WName(b"N"), 3i32);
+            icc.filter(pdf_writer::Filter::FlateDecode);
+        }
+        let doc_r7 = Document::open(r7_pdf.finish(), Limits::attachment()).unwrap();
+        let rep_r7 = preflight_page(&doc_r7.raw_pdf().pages()[0], doc_r7.limits(), None).unwrap();
+        assert!(
+            rep_r7.violations.contains(&PreflightViolation::DecodeBudget),
+            "7-dict ResourcesKey must distinguish ColorSpace dicts for memoized Form: {rep_r7:?}"
+        );
+
+        // 4. Per-use FormSummary captures auxiliary ICC decoded bytes on repeated Do invocations.
+        let mut aux_rep = WPdf::new();
+        aux_rep.catalog(WRef::new(1)).pages(WRef::new(2));
+        aux_rep.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut p = aux_rep.page(WRef::new(3));
+            p.media_box(WRect::new(0.0, 0.0, 200.0, 200.0));
+            p.parent(WRef::new(2));
+            p.contents(WRef::new(4));
+            let mut res = p.resources();
+            res.x_objects().pair(WName(b"Fm"), WRef::new(5));
+            res.color_spaces()
+                .insert(WName(b"CS1"))
+                .array()
+                .item(WName(b"ICCBased"))
+                .item(WRef::new(6));
+        }
+        let mut fm_calls = String::new();
+        for _ in 0..20 {
+            fm_calls.push_str("/Fm Do\n");
+        }
+        aux_rep.stream(WRef::new(4), fm_calls.as_bytes());
+        {
+            let mut fm = aux_rep.stream(WRef::new(5), b"/CS1 cs");
+            fm.pair(WName(b"Type"), WName(b"XObject"));
+            fm.pair(WName(b"Subtype"), WName(b"Form"));
+            fm.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+        }
+        {
+            let icc_data = vec![0u8; 10 * 1024];
+            let mut icc = aux_rep.stream(WRef::new(6), &icc_data);
+            icc.pair(WName(b"N"), 3i32);
+        }
+        let mut lim_aux = Limits::attachment();
+        lim_aux.max_total_decompressed_bytes = 100 * 1024;
+        let doc_aux = Document::open(aux_rep.finish(), lim_aux).unwrap();
+        let rep_aux =
+            preflight_page(&doc_aux.raw_pdf().pages()[0], doc_aux.limits(), None).unwrap();
+        assert!(
+            rep_aux.violations.contains(&PreflightViolation::DecodeBudget),
+            "repeated Form Do must re-charge auxiliary ICC bytes captured in FormSummary: {rep_aux:?}"
         );
     }
 }
