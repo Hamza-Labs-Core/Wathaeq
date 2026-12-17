@@ -618,14 +618,20 @@ fn inspect_content_bytes<'a>(
                     //    Hayro evaluates soft-mask groups in a fresh context (+1 Form frame).
                     if let Some(smask_dict) = gs_dict.get::<Dict<'_>>(b"SMask") {
                         if let Some(group_stream) = smask_dict.get::<Stream<'_>>(b"G") {
-                            // `hayro-interpret/src/x_object/soft_mask.rs:93-101` constructs the
-                            // transparency group's `/Group /CS` color space for luminosity masks.
-                            if let Some(group_cs) = group_stream
-                                .dict()
-                                .get::<Dict<'_>>(b"Group")
-                                .and_then(|g| g.get::<Object<'_>>(b"CS"))
-                            {
-                                inspect_color_space(&group_cs, 0, ctx)?;
+                            // `hayro-interpret/src/x_object/soft_mask.rs:92-109` constructs the
+                            // transparency group's `/Group /CS` color space ONLY for `/Luminosity`
+                            // masks (never for `/Alpha` masks).
+                            let is_luminosity = smask_dict
+                                .get::<Name<'_>>(b"S")
+                                .is_some_and(|n| n.as_str() == "Luminosity");
+                            if is_luminosity {
+                                if let Some(group_cs) = group_stream
+                                    .dict()
+                                    .get::<Dict<'_>>(b"Group")
+                                    .and_then(|g| g.get::<Object<'_>>(b"CS"))
+                                {
+                                    inspect_color_space(&group_cs, 0, ctx)?;
+                                }
                             }
                             let (child_ops, child_bytes, child_height, _) = inspect_form_stream(
                                 &group_stream,
@@ -1305,10 +1311,14 @@ fn inspect_type3_font<'a>(
         return Ok(summary);
     };
     let violations_before = ctx.report.violations.len();
-    // Save `ctx.function_visits` so one-time CharProc inspection never inflates the caller's
-    // recurring `FormSummary::function_visits` (recurring execution is charged per glyph in
-    // `charge_type3_glyphs`, keeping accounting strictly independent of traversal order).
+    // Save `ctx.function_visits` and record one-time CharProc inspection bytes into
+    // `ctx.one_time_font_bytes` so one-time Type 3 inspection never inflates an enclosing
+    // Form's recurring `FormSummary::function_visits` or `FormSummary::decoded_bytes`
+    // (recurring execution is charged per glyph in `charge_type3_glyphs`, keeping Form
+    // summaries strictly independent of traversal order).
     let visits_before_t3 = ctx.function_visits;
+    let bytes_before_t3 = ctx.report.total_decoded_bytes;
+    let one_time_before_t3 = ctx.one_time_font_bytes;
 
     for (name, _) in char_procs.entries() {
         ctx.check_cancel()?;
@@ -1336,6 +1346,13 @@ fn inspect_type3_font<'a>(
         }
     }
     ctx.function_visits = visits_before_t3;
+    let t3_total_delta = ctx
+        .report
+        .total_decoded_bytes
+        .saturating_sub(bytes_before_t3);
+    let t3_already_one_time = ctx.one_time_font_bytes.saturating_sub(one_time_before_t3);
+    let t3_inspection_only = t3_total_delta.saturating_sub(t3_already_one_time);
+    ctx.one_time_font_bytes = ctx.one_time_font_bytes.saturating_add(t3_inspection_only);
     summary.violations = ctx.report.violations[violations_before..].to_vec();
     Ok(summary)
 }
@@ -4734,10 +4751,11 @@ mod preflight_unit_tests {
         );
 
         // 2a. Memoized Form invoking `/GS1 gs` (with a complete valid Type 3 `/TR` stitching
-        //     function costing 5 visits): 4 calls (`4 * 5 = 20 > 16`) triggers `OpBudget`, while
-        //     3 calls (`3 * 5 = 15 <= 16`) passes cleanly as a positive boundary control.
+        //     function costing 5 visits): with `max_ops_per_page = 15`, 3 calls (`3 * 5 = 15 == 15`
+        //     exact limit, `6 ops <= 15`) passes with zero violations, while 4 calls (`20 > 15`)
+        //     triggers `OpBudget`.
         let mut fn_op_lim = Limits::attachment();
-        fn_op_lim.max_ops_per_page = 16;
+        fn_op_lim.max_ops_per_page = 15;
         for (page_ops, expect_op_budget) in [
             (b"/Fm Do /Fm Do /Fm Do /Fm Do".as_slice(), true),
             (b"/Fm Do /Fm Do /Fm Do".as_slice(), false),
@@ -4792,25 +4810,30 @@ mod preflight_unit_tests {
             let doc_ffn = Document::open(form_fn.finish(), fn_op_lim).unwrap();
             let rep_ffn =
                 preflight_page(&doc_ffn.raw_pdf().pages()[0], doc_ffn.limits(), None).unwrap();
-            assert_eq!(
-                rep_ffn.violations.contains(&PreflightViolation::OpBudget),
-                expect_op_budget,
-                "memoized Form function_visits expectation mismatch for {page_ops:?}: {rep_ffn:?}"
-            );
+            if expect_op_budget {
+                assert!(
+                    rep_ffn.violations.contains(&PreflightViolation::OpBudget),
+                    "memoized Form over visit cap must trigger OpBudget for {page_ops:?}: {rep_ffn:?}"
+                );
+            } else {
+                assert!(
+                    rep_ffn.violations.is_empty(),
+                    "memoized Form at exact visit cap must have zero violations for {page_ops:?}: {rep_ffn:?}"
+                );
+            }
         }
 
         // 2b. Repeated Type3 glyph inside a memoized Form (testing BOTH recurring charging AND
         //     order independence so one-time CharProc inspection never inflates FormSummary):
         //     - Form executes `BT /T3 12 Tf (a) Tj ET` (4 ops) + CharProc `/GS1 gs` (1 op) +
         //       page `/Fm Do` (1 op) = 6 total_ops and 11 function_visits (1 Type3 + 10 leaves).
-        //     - With `max_ops_per_page = 25`:
-        //       * 2 calls (`12 ops <= 25`, `22 fn_visits <= 25`) MUST pass cleanly (previously
-        //         failed because the 1st call double-counted 11 one-time + 11 glyph = 22 ->
-        //         2 * 22 = 44 > 25!).
-        //       * 3 calls (`18 ops <= 25`, `33 fn_visits > 25`) triggers `OpBudget` purely on
+        //     - With `max_ops_per_page = 22` (exact-limit boundary):
+        //       * 2 calls (`12 ops <= 22`, `22 fn_visits == 22`) MUST pass with zero violations
+        //         (previously failed because 1st call double-counted 11 + 11 = 22 -> 44 > 22!).
+        //       * 3 calls (`18 ops <= 22`, `33 fn_visits > 22`) triggers `OpBudget` purely on
         //         `function_visits`.
         let mut t3_lim = Limits::attachment();
-        t3_lim.max_ops_per_page = 25;
+        t3_lim.max_ops_per_page = 22;
         for (page_ops, expect_op_budget) in [
             (b"/Fm Do /Fm Do /Fm Do".as_slice(), true),
             (b"/Fm Do /Fm Do".as_slice(), false),
@@ -4876,21 +4899,27 @@ mod preflight_unit_tests {
             let doc_t3fn = Document::open(t3_fn.finish(), t3_lim).unwrap();
             let rep_t3fn =
                 preflight_page(&doc_t3fn.raw_pdf().pages()[0], doc_t3fn.limits(), None).unwrap();
-            assert_eq!(
-                rep_t3fn.violations.contains(&PreflightViolation::OpBudget),
-                expect_op_budget,
-                "Type3 inside memoized Form must separate one-time inspection from recurring visits for {page_ops:?}: {rep_t3fn:?}"
-            );
+            if expect_op_budget {
+                assert!(
+                    rep_t3fn.violations.contains(&PreflightViolation::OpBudget),
+                    "Type3 inside memoized Form over visit cap must trigger OpBudget for {page_ops:?}: {rep_t3fn:?}"
+                );
+            } else {
+                assert!(
+                    rep_t3fn.violations.is_empty(),
+                    "Type3 inside memoized Form at exact visit cap must have zero violations for {page_ops:?}: {rep_t3fn:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn round14_image_memo_visits_pattern_base_cs_and_luminosity_smask_group_cs() {
         // 1. Memoized Image XObject with a `/Separation` tint function costing 5 visits:
-        //    invoking `/Im Do` 4 times (`4 * 5 = 20 > 16`) triggers `OpBudget`, while 3 times
-        //    (`3 * 5 = 15 <= 16`) passes cleanly.
+        //    with `max_ops_per_page = 15`, 3 calls (`3 * 5 = 15 == 15` exact limit) passes with
+        //    zero violations, while 4 calls (`20 > 15`) triggers `OpBudget`.
         let mut fn_lim = Limits::attachment();
-        fn_lim.max_ops_per_page = 16;
+        fn_lim.max_ops_per_page = 15;
         for (page_ops, expect_op_budget) in [
             (b"/Im Do /Im Do /Im Do /Im Do".as_slice(), true),
             (b"/Im Do /Im Do /Im Do".as_slice(), false),
@@ -4945,15 +4974,23 @@ mod preflight_unit_tests {
             let doc_im = Document::open(im_pdf.finish(), fn_lim).unwrap();
             let rep_im =
                 preflight_page(&doc_im.raw_pdf().pages()[0], doc_im.limits(), None).unwrap();
-            assert_eq!(
-                rep_im.violations.contains(&PreflightViolation::OpBudget),
-                expect_op_budget,
-                "ImageSummary function_visits replay mismatch for {page_ops:?}: {rep_im:?}"
-            );
+            if expect_op_budget {
+                assert!(
+                    rep_im.violations.contains(&PreflightViolation::OpBudget),
+                    "ImageSummary over visit cap must trigger OpBudget for {page_ops:?}: {rep_im:?}"
+                );
+            } else {
+                assert!(
+                    rep_im.violations.is_empty(),
+                    "ImageSummary at exact visit cap must have zero violations for {page_ops:?}: {rep_im:?}"
+                );
+            }
         }
 
         // 2. Uncolored `[/Pattern [/ICCBased <bomb>]]` base color space AND luminosity soft-mask
-        //    transparency group `/Group << /CS [/ICCBased <bomb>] >>` must both trigger DecodeBudget!
+        //    transparency group `/Group << /CS [/ICCBased <bomb>] >>` must trigger DecodeBudget,
+        //    while an `/S /Alpha` soft mask with the same `/Group /CS` must NOT be suppressed
+        //    (matching `hayro-interpret/src/x_object/soft_mask.rs:92-109`).
         let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; 200 * 1024], 6);
 
         let mut pat_cs_pdf = WPdf::new();
@@ -4990,45 +5027,139 @@ mod preflight_unit_tests {
             "Pattern base color space ICC bomb must trigger DecodeBudget: {rep_pcs:?}"
         );
 
-        let mut sm_cs_pdf = WPdf::new();
-        sm_cs_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
-        sm_cs_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
-        {
-            let mut p = sm_cs_pdf.page(WRef::new(3));
-            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
-            p.parent(WRef::new(2));
-            p.contents(WRef::new(4));
-            p.resources().ext_g_states().pair(WName(b"GS1"), WRef::new(5));
+        for (subtype, expect_decode_budget) in [
+            (b"Luminosity".as_slice(), true),
+            (b"Alpha".as_slice(), false),
+        ] {
+            let mut sm_cs_pdf = WPdf::new();
+            sm_cs_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+            sm_cs_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+            {
+                let mut p = sm_cs_pdf.page(WRef::new(3));
+                p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+                p.parent(WRef::new(2));
+                p.contents(WRef::new(4));
+                p.resources().ext_g_states().pair(WName(b"GS1"), WRef::new(5));
+            }
+            sm_cs_pdf.stream(WRef::new(4), b"/GS1 gs");
+            {
+                let mut gs = sm_cs_pdf.indirect(WRef::new(5)).dict();
+                gs.pair(WName(b"Type"), WName(b"ExtGState"));
+                let mut sm = gs.insert(WName(b"SMask")).dict();
+                sm.pair(WName(b"S"), WName(subtype));
+                sm.pair(WName(b"G"), WRef::new(6));
+            }
+            {
+                let mut grp = sm_cs_pdf.stream(WRef::new(6), b"");
+                grp.pair(WName(b"Type"), WName(b"XObject"));
+                grp.pair(WName(b"Subtype"), WName(b"Form"));
+                grp.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+                let mut gdict = grp.insert(WName(b"Group")).dict();
+                gdict.pair(WName(b"S"), WName(b"Transparency"));
+                let mut cs = gdict.insert(WName(b"CS")).array();
+                cs.item(WName(b"ICCBased"));
+                cs.item(WRef::new(7));
+            }
+            {
+                let mut icc = sm_cs_pdf.stream(WRef::new(7), &bomb);
+                icc.pair(WName(b"N"), 3i32);
+                icc.filter(pdf_writer::Filter::FlateDecode);
+            }
+            let doc_sm = Document::open(sm_cs_pdf.finish(), Limits::attachment()).unwrap();
+            let rep_sm =
+                preflight_page(&doc_sm.raw_pdf().pages()[0], doc_sm.limits(), None).unwrap();
+            if expect_decode_budget {
+                assert!(
+                    rep_sm.violations.contains(&PreflightViolation::DecodeBudget),
+                    "Luminosity soft-mask /Group /CS ICC bomb must trigger DecodeBudget: {rep_sm:?}"
+                );
+            } else {
+                assert!(
+                    rep_sm.violations.is_empty(),
+                    "Alpha soft-mask must ignore /Group /CS and have zero violations: {rep_sm:?}"
+                );
+            }
         }
-        sm_cs_pdf.stream(WRef::new(4), b"/GS1 gs");
-        {
-            let mut gs = sm_cs_pdf.indirect(WRef::new(5)).dict();
-            gs.pair(WName(b"Type"), WName(b"ExtGState"));
-            let mut sm = gs.insert(WName(b"SMask")).dict();
-            sm.pair(WName(b"S"), WName(b"Luminosity"));
-            sm.pair(WName(b"G"), WRef::new(6));
-        }
-        {
-            let mut grp = sm_cs_pdf.stream(WRef::new(6), b"");
-            grp.pair(WName(b"Type"), WName(b"XObject"));
-            grp.pair(WName(b"Subtype"), WName(b"Form"));
-            grp.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
-            let mut gdict = grp.insert(WName(b"Group")).dict();
-            gdict.pair(WName(b"S"), WName(b"Transparency"));
-            let mut cs = gdict.insert(WName(b"CS")).array();
-            cs.item(WName(b"ICCBased"));
-            cs.item(WRef::new(7));
-        }
-        {
-            let mut icc = sm_cs_pdf.stream(WRef::new(7), &bomb);
-            icc.pair(WName(b"N"), 3i32);
-            icc.filter(pdf_writer::Filter::FlateDecode);
-        }
-        let doc_sm = Document::open(sm_cs_pdf.finish(), Limits::attachment()).unwrap();
-        let rep_sm = preflight_page(&doc_sm.raw_pdf().pages()[0], doc_sm.limits(), None).unwrap();
+
+        // 3. Traversal-order independence of FormSummary::decoded_bytes when two Forms share a
+        //    Type 3 font with multiple CharProcs (3 CharProcs * 20 KiB = 60 KiB one-time
+        //    inspection, 20 KiB recurring per glyph):
+        //    - Calling `/FmA` 3x + `/FmB` 1x in EITHER order (`FmA` first vs `FmB` first) must
+        //      report identical `total_decoded_bytes` (`~140 KiB <= 148 KiB`) and zero violations
+        //      (previously `FmA` first baked the 60 KiB one-time inspection into `FmA`'s summary,
+        //      inflating 3x `FmA` + 1x `FmB` to ~260 KiB > 148 KiB!).
+        //    - Calling `/FmA` 4x + `/FmB` 1x (`~160 KiB > 148 KiB`) triggers `DecodeBudget` in
+        //      both traversal orders.
+        let charproc_pad = vec![b' '; 20 * 1024];
+        let mut t3_bytes_lim = Limits::attachment();
+        t3_bytes_lim.max_total_decompressed_bytes = 148 * 1024;
+        let build_shared_t3_forms = |page_ops: &[u8]| -> PreflightReport {
+            let mut pdf = WPdf::new();
+            pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+            pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+            {
+                let mut p = pdf.page(WRef::new(3));
+                p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+                p.parent(WRef::new(2));
+                p.contents(WRef::new(4));
+                let mut res = p.resources();
+                {
+                    let mut xo = res.x_objects();
+                    xo.pair(WName(b"FmA"), WRef::new(5));
+                    xo.pair(WName(b"FmB"), WRef::new(6));
+                }
+                res.fonts().pair(WName(b"T3"), WRef::new(7));
+            }
+            pdf.stream(WRef::new(4), page_ops);
+            for id in [5, 6] {
+                let mut fm = pdf.stream(WRef::new(id), b"BT /T3 12 Tf (a) Tj ET");
+                fm.pair(WName(b"Type"), WName(b"XObject"));
+                fm.pair(WName(b"Subtype"), WName(b"Form"));
+                fm.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+            }
+            {
+                let mut f = pdf.indirect(WRef::new(7)).dict();
+                f.pair(WName(b"Type"), WName(b"Font"));
+                f.pair(WName(b"Subtype"), WName(b"Type3"));
+                let mut cp = f.insert(WName(b"CharProcs")).dict();
+                cp.pair(WName(b"a"), WRef::new(8));
+                cp.pair(WName(b"b"), WRef::new(9));
+                cp.pair(WName(b"c"), WRef::new(10));
+            }
+            for id in [8, 9, 10] {
+                pdf.stream(WRef::new(id), &charproc_pad);
+            }
+            let doc = Document::open(pdf.finish(), t3_bytes_lim).unwrap();
+            preflight_page(&doc.raw_pdf().pages()[0], doc.limits(), None).unwrap()
+        };
+
+        let rep_a_first = build_shared_t3_forms(b"/FmA Do /FmA Do /FmA Do /FmB Do");
+        let rep_b_first = build_shared_t3_forms(b"/FmB Do /FmA Do /FmA Do /FmA Do");
         assert!(
-            rep_sm.violations.contains(&PreflightViolation::DecodeBudget),
-            "Luminosity soft-mask /Group /CS ICC bomb must trigger DecodeBudget: {rep_sm:?}"
+            rep_a_first.violations.is_empty(),
+            "FmA-first traversal must exclude one-time Type3 inspection bytes from FormSummary: {rep_a_first:?}"
+        );
+        assert!(
+            rep_b_first.violations.is_empty(),
+            "FmB-first traversal must have zero violations: {rep_b_first:?}"
+        );
+        assert_eq!(
+            rep_a_first.total_decoded_bytes, rep_b_first.total_decoded_bytes,
+            "shared Type3 Form decoded bytes must be identical across traversal orders"
+        );
+        let rep_over_a = build_shared_t3_forms(b"/FmA Do /FmA Do /FmA Do /FmA Do /FmB Do");
+        let rep_over_b = build_shared_t3_forms(b"/FmB Do /FmA Do /FmA Do /FmA Do /FmA Do");
+        assert!(
+            rep_over_a
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
+            "5x recurring glyph calls must still trigger DecodeBudget (FmA-first): {rep_over_a:?}"
+        );
+        assert!(
+            rep_over_b
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
+            "5x recurring glyph calls must still trigger DecodeBudget (FmB-first): {rep_over_b:?}"
         );
     }
 }

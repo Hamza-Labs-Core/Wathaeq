@@ -1955,12 +1955,22 @@ fn scan_dict_span_pass3(
                             }
                         }
                         b'(' => {
-                            if paren_stack.len() >= MAX_PASS3_TEMP_STACK {
-                                paren_stack.pop_front();
-                                paren_overflow = paren_overflow.saturating_add(1);
+                            if cache.unclosed_parens.contains(&pos) {
+                                for p in paren_stack {
+                                    cache.insert_unclosed_paren(p);
+                                }
+                                return finish(None, first_resume, stack, cache);
                             }
-                            paren_stack.push_back(pos);
-                            pos += 1;
+                            if let Some(&after_inner) = cache.paren_spans.get(&pos) {
+                                pos = after_inner;
+                            } else {
+                                if paren_stack.len() >= MAX_PASS3_TEMP_STACK {
+                                    paren_stack.pop_front();
+                                    paren_overflow = paren_overflow.saturating_add(1);
+                                }
+                                paren_stack.push_back(pos);
+                                pos += 1;
+                            }
                         }
                         b')' => {
                             pos += 1;
@@ -2040,6 +2050,19 @@ fn scan_dict_span_pass3(
         }
         charge_preopen_budget(parse_budget, 1)?;
         pos += 1;
+        if b == b')'
+            && stack.len() == 1
+            && evicted_depth == 0
+            && array_depth == 0
+            && stack.front().is_some_and(|&(_, base, max_c)| max_c == base)
+        {
+            if let Some(&cached_res) = cache.resume_after_skip.get(&pos) {
+                if let Some((open_pos, _, _)) = stack.front() {
+                    cache.insert_span(*open_pos, cached_res);
+                }
+                return finish(cached_res, first_resume, stack, cache);
+            }
+        }
     }
 
     finish(None, first_resume, stack, cache)
@@ -4288,11 +4311,11 @@ mod security_unit_tests {
         ));
 
         // 3. Valid uncompressed binary raster image containing repeated incomplete `" << "`,
-        //    `" << ( "`, balanced nested `" << ( ... ) "`, `" << < "` (terminated by `>`),
-        //    `" << % "` (terminated by `\n`), AND 3000 consecutive unclosed `" << "` tokens
-        //    (exceeding MAX_PASS3_TEMP_STACK = 2048) must open cleanly in O(N) with bounded
-        //    temporary stacks and zero false positives.
-        let mut raster = Vec::with_capacity(112 * 1024);
+        //    `" << < "` (terminated by `>`), `" << % "` (terminated by `\n`), 3000 consecutive
+        //    unclosed `" << "` tokens (exceeding MAX_PASS3_TEMP_STACK = 2048), AND separate
+        //    balanced & unclosed nested `" << ( "` runs exceeding the 2048-entry `paren_stack` cap
+        //    must open cleanly in O(N) with bounded temporary stacks and zero false positives.
+        let mut raster = Vec::with_capacity(144 * 1024);
         for _ in 0..3000 {
             raster.extend_from_slice(b" << ");
         }
@@ -4306,15 +4329,15 @@ mod security_unit_tests {
         }
         raster.extend_from_slice(&[0x7F; 8 * 1024]);
         raster.extend_from_slice(b"\n ");
-        for _ in 0..250 {
+        for _ in 0..2500 {
             raster.extend_from_slice(b" << ( ");
         }
         raster.extend_from_slice(&[0x7F; 8 * 1024]);
-        raster.extend_from_slice(&[b')'; 250]);
-        for _ in 0..500 {
+        raster.extend_from_slice(&[b')'; 2500]);
+        for _ in 0..2500 {
             raster.extend_from_slice(b" << ( ");
         }
-        raster.resize(112 * 1024, 0x7F);
+        raster.resize(144 * 1024, 0x7F);
         let mut rpdf = WPdf::new();
         rpdf.catalog(WRef::new(1)).pages(WRef::new(2));
         rpdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
