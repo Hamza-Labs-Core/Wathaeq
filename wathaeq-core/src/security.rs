@@ -1720,24 +1720,29 @@ fn scan_container_span(
 struct CachedOpenBlock {
     block: usize,
     d_after: [i32; 64],
-    is_close: [bool; 64],
-    min_from_right: [i32; 64],
+    /// Precomputed O(1) first same-block close offset `j + 1` (`1..=64`, `0xFF` = none in block)
+    /// for every byte `off` in `[0..blen)`.
+    same_block_close: [u8; 64],
 }
 
 /// Lazy file-wide 4-ary block min-depth index over `raw_bytes` (`BLOCK = 64` bytes).
 ///
-/// Allocated at most ONCE per file (zero bytes on normal PDFs; `<= 15%` of `raw_bytes.len()` if a
-/// literal string overflows `MAX_PASS3_TEMP_STACK` or an escaped unclosed open reaches EOF).
+/// Allocated at most ONCE per file (zero bytes on normal PDFs; asymptotically ~14.8% of
+/// `raw_bytes.len()` in array payloads — ~9.5 bytes per 64-byte block: 4B `block_start_d`,
+/// ~5.33B 4-ary `levels`, 0.125B `escaped_entry` — plus ~400 bytes of fixed inline block caches
+/// and small `Vec` headers when a literal string overflows `MAX_PASS3_TEMP_STACK` or an escaped
+/// unclosed open reaches EOF).
 /// Answers ANY literal-string close query `find_close(query_pos)` — balanced or unclosed, escaped
 /// or unescaped, arbitrarily deeply nested across any number of nested spikes or intervening `()`
-/// pairs, and in any query order — in O(log_4(N / 64)) time with exact Hayro 0.10.0 escape parity.
+/// pairs, and in any query order — in O(log_4(N / 64)) time with O(1) same-block lookup and exact
+/// Hayro 0.10.0 escape parity.
 struct ParenMinTree {
     block_start_d: Vec<i32>,
     escaped_entry: Vec<u8>,
     /// 4-ary min-tree over per-block minimum unescaped-`)` balance (`levels[0]` = leaf blocks,
     /// `levels.last()` = 1-element root). Blocks with no unescaped `)` store `i32::MAX`.
     levels: Vec<Vec<i32>>,
-    /// Cached per-byte `(d_after, is_close, min_from_right)` for the most-recent open block.
+    /// Cached per-byte `d_after` and O(1) `same_block_close` for the most-recent open block.
     cached_open: Option<CachedOpenBlock>,
     /// Cached `drop -> rel_after_close` (`1..=64`, `0xFF` = absent) for the most-recent hit block,
     /// where `drop = block_start_d[b] - target - 1` is always in `0..64`.
@@ -1855,7 +1860,8 @@ impl ParenMinTree {
         let blen = raw_bytes.len().saturating_sub(base).min(64);
         let mut d_after = [0i32; 64];
         let mut is_close = [false; 64];
-        let mut d = self.block_start_d[block];
+        let start_d = self.block_start_d[block];
+        let mut d = start_d;
         let mut off = 0usize;
         if self.is_escaped_entry(block) && blen > 0 {
             charge_preopen_budget(parse_budget, 1)?;
@@ -1891,19 +1897,27 @@ impl ParenMinTree {
                 }
             }
         }
-        let mut min_close_from_right = [i32::MAX; 64];
-        let mut running_min = i32::MAX;
+        let mut same_block_close = [0xFFu8; 64];
+        let mut next_close_for_delta = [0xFFu8; 129];
         for j in (0..blen).rev() {
-            if is_close[j] && d_after[j] < running_min {
-                running_min = d_after[j];
+            let target = d_after[j] - 1;
+            if let Ok(slot) = usize::try_from(target - start_d + 64) {
+                if slot < 129 {
+                    same_block_close[j] = next_close_for_delta[slot];
+                }
             }
-            min_close_from_right[j] = running_min;
+            if is_close[j] {
+                if let Ok(slot) = usize::try_from(d_after[j] - start_d + 64) {
+                    if slot < 129 {
+                        next_close_for_delta[slot] = (j + 1) as u8;
+                    }
+                }
+            }
         }
         self.cached_open = Some(CachedOpenBlock {
             block,
             d_after,
-            is_close,
-            min_from_right: min_close_from_right,
+            same_block_close,
         });
         Ok(())
     }
@@ -2070,18 +2084,13 @@ impl ParenMinTree {
         self.ensure_open_block(raw_bytes, b0, parse_budget)?;
         let rel = query_pos & 63;
         let base = b0 << 6;
-        let blen = raw_bytes.len().saturating_sub(base).min(64);
         let target = if let Some(ref open) = self.cached_open {
-            let tgt = open.d_after[rel] - 1;
-            if rel + 1 < blen && open.min_from_right[rel + 1] <= tgt {
-                for j in (rel + 1)..blen {
-                    charge_preopen_budget(parse_budget, 1)?;
-                    if open.is_close[j] && open.d_after[j] == tgt {
-                        return Ok(Some(base + j + 1));
-                    }
-                }
+            let rel_close = open.same_block_close[rel];
+            if rel_close != 0xFF {
+                charge_preopen_budget(parse_budget, 1)?;
+                return Ok(Some(base + rel_close as usize));
             }
-            tgt
+            open.d_after[rel] - 1
         } else {
             return Ok(None);
         };
@@ -2397,8 +2406,15 @@ fn scan_dict_span_pass3(
                         }
                         b'(' => {
                             if cache.unclosed_parens.contains(&pos) {
-                                for p in paren_stack {
-                                    cache.insert_unclosed_paren(p);
+                                if cache.unclosed_parens.len().saturating_add(paren_stack.len())
+                                    > cache.max_entries
+                                    || (paren_start > 0 && raw_bytes[paren_start - 1] == b'\\')
+                                {
+                                    let _ = cache.ensure_paren_tree(raw_bytes, parse_budget)?;
+                                } else {
+                                    for p in paren_stack {
+                                        cache.insert_unclosed_paren(p);
+                                    }
                                 }
                                 return finish(None, first_resume, stack, cache);
                             }
@@ -5014,6 +5030,42 @@ mod security_unit_tests {
                 }
                 let mut buf = Vec::with_capacity(200 * 1024);
                 push_nested_spike(&mut buf, 6);
+                buf
+            }),
+            ("comment-inverted-escaped-unclosed", {
+                // First `<< %` skips 5,000 escaped `<< \(` probes on the comment line and caches
+                // the post-newline unclosed `(` in `unclosed_parens`. Subsequent escaped probes
+                // hit that cached unclosed open and MUST promote to `ParenMinTree` instead of
+                // rescanning overlapping escaped prefixes!
+                let mut buf = Vec::with_capacity(110 * 1024);
+                buf.extend_from_slice(b" << % ");
+                for _ in 0..5_000 {
+                    buf.extend_from_slice(b" << \\( ");
+                }
+                buf.extend_from_slice(&[0x7F; 64 * 1024]);
+                buf.extend_from_slice(b"\n ( \\) >> ");
+                buf
+            }),
+            ("same-block-escaped-12x", {
+                // Activate `ParenMinTree` via a 2,500-deep balanced header, then pack 500 blocks
+                // of 12 escaped `<<\(` openings sharing a single `)` inside each 64-byte block
+                // (`12 * 5 = 60` bytes + `) >>` = 64 bytes/block): O(1) `same_block_close` lookup
+                // stays well under `<= 5x` instead of scanning `342` steps per 64-byte block!
+                let mut buf = Vec::with_capacity(64 * 1024);
+                for _ in 0..2_500 {
+                    buf.extend_from_slice(b" << ( ");
+                }
+                buf.extend_from_slice(&[b')'; 2_500]);
+                buf.extend_from_slice(b" >> ");
+                while !buf.len().is_multiple_of(64) {
+                    buf.push(b' ');
+                }
+                for _ in 0..500 {
+                    for _ in 0..12 {
+                        buf.extend_from_slice(b" <<\\(");
+                    }
+                    buf.extend_from_slice(b") >>");
+                }
                 buf
             }),
         ] {
