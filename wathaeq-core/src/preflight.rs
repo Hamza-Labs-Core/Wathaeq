@@ -2976,8 +2976,11 @@ mod preflight_unit_tests {
             p.parent(WRef::new(2));
             p.contents(WRef::new(4));
             let mut res = p.resources();
-            res.fonts().pair(WName(b"T3"), WRef::new(5));
-            res.fonts().pair(WName(b"F1"), WRef::new(7));
+            {
+                let mut fonts = res.fonts();
+                fonts.pair(WName(b"T3"), WRef::new(5));
+                fonts.pair(WName(b"F1"), WRef::new(7));
+            }
             res.x_objects().pair(WName(b"Fm"), WRef::new(8));
             res.ext_g_states().pair(WName(b"GSBad"), WRef::new(9));
         }
@@ -3045,8 +3048,9 @@ mod preflight_unit_tests {
             p.parent(WRef::new(2));
             p.contents(WRef::new(4));
             let mut res = p.resources();
-            res.x_objects().pair(WName(b"PA"), WRef::new(5));
-            res.x_objects().pair(WName(b"PB"), WRef::new(6));
+            let mut xobjs = res.x_objects();
+            xobjs.pair(WName(b"PA"), WRef::new(5));
+            xobjs.pair(WName(b"PB"), WRef::new(6));
         }
         r7_pdf.stream(WRef::new(4), b"/PA Do /PB Do");
         {
