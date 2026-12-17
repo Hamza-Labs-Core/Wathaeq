@@ -624,6 +624,52 @@ fn inspect_trailer_encryption(
     (EncryptionInfo::default(), false)
 }
 
+/// Strictly validate the final `startxref <offset> %%EOF` trailer structure at the end of
+/// `raw_bytes` for incremental saving (ensuring `startxref` is on a token boundary and followed
+/// only by the offset, PDF whitespace/comments, `%%EOF`, and optional trailing whitespace).
+pub(crate) fn find_strict_startxref_offset(raw_bytes: &[u8]) -> Option<usize> {
+    let mut end = raw_bytes.len();
+    while end > 0 && is_pdf_whitespace(raw_bytes[end - 1]) {
+        end -= 1;
+    }
+    let eof_tag = b"%%EOF";
+    if end < eof_tag.len() || &raw_bytes[end - eof_tag.len()..end] != eof_tag {
+        return None;
+    }
+    let eof_pos = end - eof_tag.len();
+    // Require `%%EOF` to start at BOF or after a line break.
+    if eof_pos > 0 && !matches!(raw_bytes[eof_pos - 1], b'\n' | b'\r') {
+        return None;
+    }
+    let search_window = &raw_bytes[..eof_pos];
+    let needle = b"startxref";
+    let pos = search_window
+        .windows(needle.len())
+        .rposition(|w| w == needle)?;
+    // `startxref` must start on a whitespace/delimiter boundary (or BOF).
+    if pos > 0 && !is_pdf_whitespace(raw_bytes[pos - 1]) {
+        return None;
+    }
+    let mut r = Reader::new(&raw_bytes[..end]);
+    r.jump(pos + needle.len());
+    // Must be followed by PDF whitespace before the offset integer.
+    if !r.peek_byte().is_some_and(is_pdf_whitespace) {
+        return None;
+    }
+    r.skip_white_spaces_and_comments();
+    let off = r.read_without_context::<i64>()?;
+    let off_usize = usize::try_from(off).ok()?;
+    if off_usize >= pos {
+        return None;
+    }
+    // Only PDF whitespace/comments may appear between the offset and the final `%%EOF`.
+    r.skip_white_spaces_and_comments();
+    if r.offset() != end {
+        return None;
+    }
+    Some(off_usize)
+}
+
 /// Find the byte offset declared by the last `startxref` marker in `raw_bytes` (scanning backwards
 /// from EOF without an arbitrary 2048-byte tail cutoff).
 pub(crate) fn find_last_startxref_offset(raw_bytes: &[u8]) -> Option<usize> {
@@ -770,6 +816,11 @@ struct BaseXrefAccum {
     root_ref: Option<ObjectIdentifier>,
     info_ref: Option<ObjectIdentifier>,
     obj_gens: HashMap<u32, u16>,
+    /// Tracks every object number already decided by a newer revision (live OR free),
+    /// so an older revision cannot resurrect an object freed in a newer revision.
+    seen_objs: HashSet<u32>,
+    /// Set to `true` if any xref row, generation, or subsection arithmetic is malformed.
+    malformed: bool,
 }
 
 impl BaseXrefAccum {
@@ -781,8 +832,26 @@ impl BaseXrefAccum {
 
     fn note_live_obj(&mut self, obj_num: u32, gen_num: i32) {
         self.note_obj_id(obj_num);
-        let gen_u16 = u16::try_from(gen_num).unwrap_or(0);
-        self.obj_gens.entry(obj_num).or_insert(gen_u16);
+        match u16::try_from(gen_num) {
+            Ok(gen_u16) => {
+                if self.seen_objs.insert(obj_num) {
+                    self.obj_gens.insert(obj_num, gen_u16);
+                }
+            }
+            Err(_) => {
+                self.malformed = true;
+            }
+        }
+    }
+
+    fn note_free_obj(&mut self, obj_num: u32, gen_num: i32) {
+        self.note_obj_id(obj_num);
+        if u16::try_from(gen_num).is_err() {
+            self.malformed = true;
+            return;
+        }
+        // Mark decided by this newer revision so older revisions' live entries are ignored.
+        self.seen_objs.insert(obj_num);
     }
 }
 
@@ -966,6 +1035,11 @@ fn read_trailer_section_at<'a>(
 
         // Advance past `num_entries` xref rows line-by-line (handles standard 20-byte
         // ` \n` / `\r\n` / ` \r` rows as well as 19-byte LF and 21-byte ` \r\n` rows).
+        if start_obj.checked_add(num_entries_u32).is_none() {
+            if let Some(acc) = accum.as_deref_mut() {
+                acc.malformed = true;
+            }
+        }
         for idx in 0..num_entries {
             if *total_xref_entries >= max_entries {
                 return Err(Error::BudgetExceeded(
@@ -979,33 +1053,58 @@ fn read_trailer_section_at<'a>(
             r.forward_while(|b| b != b'\n' && b != b'\r');
             let row = &raw_bytes[row_start..r.offset()];
             charge_preopen_budget(parse_budget, row.len().saturating_add(1))?;
+            let valid_classic_row = row.len() >= 18
+                && row[0..10].iter().all(|b| b.is_ascii_digit())
+                && row[10] == b' '
+                && row[11..16].iter().all(|b| b.is_ascii_digit())
+                && row[16] == b' '
+                && matches!(row[17], b'n' | b'f')
+                && row[18..].iter().all(|b| matches!(b, b' ' | b'\t'));
             if let Some(obj_num) = start_obj.checked_add(idx as u32) {
                 if let Some(acc) = accum.as_deref_mut() {
                     acc.note_obj_id(obj_num);
+                    if !valid_classic_row {
+                        acc.malformed = true;
+                    }
                 }
-                if row.len() >= 18 && row[17] == b'n' {
-                    if let (Some(obj_off), Some(gen_num)) = (
-                        std::str::from_utf8(&row[0..10])
-                            .ok()
-                            .and_then(|s| s.trim().parse::<usize>().ok()),
-                        std::str::from_utf8(&row[11..16])
-                            .ok()
-                            .and_then(|s| s.trim().parse::<i32>().ok()),
-                    ) {
-                        if let Some(acc) = accum.as_deref_mut() {
-                            acc.note_live_obj(obj_num, gen_num);
-                        }
-                        let id = ObjectIdentifier::new(obj_num, gen_num);
-                        if !xref_map.contains_key(&id) {
-                            if xref_map.len() >= max_entries {
-                                return Err(Error::BudgetExceeded(
-                                    "PDF xref map exceeds document object count budget".to_string(),
-                                ));
+                if valid_classic_row {
+                    let obj_off = std::str::from_utf8(&row[0..10])
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok());
+                    let gen_u16 = std::str::from_utf8(&row[11..16])
+                        .ok()
+                        .and_then(|s| s.parse::<u16>().ok());
+                    match (obj_off, gen_u16, row[17]) {
+                        (Some(obj_off), Some(gen_u16), b'n') => {
+                            let gen_num = i32::from(gen_u16);
+                            if let Some(acc) = accum.as_deref_mut() {
+                                acc.note_live_obj(obj_num, gen_num);
                             }
-                            xref_map.insert(id, PreopenXrefEntry::Normal(obj_off));
+                            let id = ObjectIdentifier::new(obj_num, gen_num);
+                            if !xref_map.contains_key(&id) {
+                                if xref_map.len() >= max_entries {
+                                    return Err(Error::BudgetExceeded(
+                                        "PDF xref map exceeds document object count budget"
+                                            .to_string(),
+                                    ));
+                                }
+                                xref_map.insert(id, PreopenXrefEntry::Normal(obj_off));
+                            }
+                        }
+                        (Some(_), Some(gen_u16), b'f') => {
+                            if let Some(acc) = accum.as_deref_mut() {
+                                acc.note_free_obj(obj_num, i32::from(gen_u16));
+                            }
+                        }
+                        _ => {
+                            if let Some(acc) = accum.as_deref_mut() {
+                                acc.malformed = true;
+                            }
                         }
                     }
                 }
+            } else if let Some(acc) = accum.as_deref_mut() {
+                acc.malformed = true;
             }
             *total_xref_entries = total_xref_entries.saturating_add(1);
             if r.peek_byte() == Some(b'\r') {
@@ -1286,7 +1385,30 @@ fn parse_xref_stream_entries(
                 acc.note_obj_id(obj_num);
             }
             match f_type {
-                0 => {}
+                0 => {
+                    let f3_val = if f3_len > 0 {
+                        xref_stream_num_hayro(f3_slice)
+                    } else {
+                        Some(0)
+                    };
+                    if let Some(gen_u32) = f3_val {
+                        if let Ok(gen_u16) = u16::try_from(gen_u32) {
+                            if let Some(acc) = accum.as_deref_mut() {
+                                acc.note_free_obj(obj_num, i32::from(gen_u16));
+                            }
+                        } else {
+                            complete = false;
+                            if let Some(acc) = accum.as_deref_mut() {
+                                acc.malformed = true;
+                            }
+                        }
+                    } else {
+                        complete = false;
+                        if let Some(acc) = accum.as_deref_mut() {
+                            acc.malformed = true;
+                        }
+                    }
+                }
                 1 => {
                     let f2_val = xref_stream_num_hayro(f2_slice);
                     let f3_val = if f3_len > 0 {
@@ -1295,7 +1417,8 @@ fn parse_xref_stream_entries(
                         Some(0)
                     };
                     if let (Some(off), Some(gen_u32)) = (f2_val, f3_val) {
-                        if let Ok(gen_num) = i32::try_from(gen_u32) {
+                        if let Ok(gen_u16) = u16::try_from(gen_u32) {
+                            let gen_num = i32::from(gen_u16);
                             if let Some(acc) = accum.as_deref_mut() {
                                 acc.note_live_obj(obj_num, gen_num);
                             }
@@ -1311,12 +1434,21 @@ fn parse_xref_stream_entries(
                             }
                         } else {
                             complete = false;
+                            if let Some(acc) = accum.as_deref_mut() {
+                                acc.malformed = true;
+                            }
                         }
                     } else {
                         complete = false;
+                        if let Some(acc) = accum.as_deref_mut() {
+                            acc.malformed = true;
+                        }
                     }
                 }
                 2 => {
+                    if let Some(acc) = accum.as_deref_mut() {
+                        acc.note_live_obj(obj_num, 0);
+                    }
                     let f2_val = xref_stream_num_hayro(f2_slice);
                     let f3_ok = if f3_len > 0 {
                         xref_stream_num_hayro(f3_slice).is_some()
@@ -1463,10 +1595,10 @@ pub(crate) fn verify_xref_prev_chain(raw_bytes: &[u8], limits: Limits) -> Result
 /// highest allocated/declared object number across all revisions (for safe incremental saving).
 pub(crate) fn inspect_base_xref(raw_bytes: &[u8], limits: Limits) -> Result<BaseXrefInfo> {
     let limits = limits.clamped();
-    let startxref_offset = find_last_startxref_offset(raw_bytes)
+    let startxref_offset = find_strict_startxref_offset(raw_bytes)
         .filter(|&off| off < raw_bytes.len())
         .ok_or_else(|| {
-            Error::InvalidPdf("base PDF missing valid startxref for incremental save".to_string())
+            Error::InvalidPdf("base PDF missing valid startxref/%%EOF for incremental save".to_string())
         })?;
 
     let max_depth = limits.max_xref_prev_depth;
@@ -1513,7 +1645,7 @@ pub(crate) fn inspect_base_xref(raw_bytes: &[u8], limits: Limits) -> Result<Base
         root_ref: accum.root_ref,
         info_ref: accum.info_ref,
         obj_gens: accum.obj_gens,
-        complete: !incomplete,
+        complete: !incomplete && !accum.malformed,
     })
 }
 

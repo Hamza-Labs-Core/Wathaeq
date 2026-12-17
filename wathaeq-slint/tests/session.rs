@@ -441,3 +441,87 @@ fn session_organizer_shift_range_single_delete_index_shift_drag_crop_and_labels(
     assert!((session.document().page_info(0).unwrap().width - 460.0).abs() < 1.0);
     assert_eq!(session.organizer_cards()[0].label.as_str(), "pre-i");
 }
+
+#[test]
+fn round3_visual_crop_rect_page_label_preserve_merge_queue_and_streaming_export() {
+    use std::sync::atomic::AtomicBool;
+    use wathaeq_core::ImageFormat;
+    use wathaeq_slint::MergeQueueItem;
+
+    let make_pdf = |widths: &[f32]| -> Vec<u8> {
+        let mut pdf = Pdf::new();
+        pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+        let kids: Vec<Ref> = (0..widths.len()).map(|i| Ref::new(3 + i as i32)).collect();
+        pdf.pages(Ref::new(2))
+            .kids(kids.iter().copied())
+            .count(kids.len() as i32);
+        for (i, &w) in widths.iter().enumerate() {
+            let mut p = pdf.page(kids[i]);
+            p.media_box(WriterRect::new(0.0, 0.0, w, 400.0));
+            p.parent(Ref::new(2));
+        }
+        pdf.finish()
+    };
+
+    let mut session = Session::open_with_limits(
+        make_pdf(&[200.0, 300.0, 400.0]),
+        Limits::standalone(),
+        "r3.pdf".to_string(),
+    )
+    .unwrap();
+
+    // 1. Visual 4-edge crop on page 0 (unrotated 200x400): crop left 25% -> width becomes 150!
+    session.toggle_organizer_page(0, false, false);
+    session.organize_crop_rect(0.25, 0.0, 1.0, 1.0).unwrap();
+    assert!(session.sync_live_document().unwrap());
+    assert!(
+        (session.document().page_info(0).unwrap().width - 150.0).abs() < 1.0,
+        "visual left-25% crop on 200pt page must yield 150pt width, got {}",
+        session.document().page_info(0).unwrap().width
+    );
+    assert!((session.document().page_info(0).unwrap().height - 400.0).abs() < 1.0);
+
+    // 2. Setting page labels starting at page 2 (index 2) MUST preserve a page-0 decimal range!
+    session.toggle_organizer_page(2, false, false);
+    session.organize_set_labels(1, "app-".to_string()).unwrap(); // LowerRoman at page 3
+    let labels = session.edit_session().page_labels();
+    assert_eq!(labels[0].start_page, 0, "page-0 range must be synthesized/preserved");
+    assert_eq!(session.organizer_cards()[0].label.as_str(), "1");
+    assert_eq!(session.organizer_cards()[2].label.as_str(), "app-i");
+
+    // 3. Cross-document merge queue: enqueue two PDFs, reorder them, and apply!
+    session.merge_queue_add(MergeQueueItem {
+        label: "A.pdf".to_string(),
+        bytes: make_pdf(&[510.0]),
+        password: String::new(),
+        pages: None,
+    });
+    session.merge_queue_add(MergeQueueItem {
+        label: "B.pdf".to_string(),
+        bytes: make_pdf(&[620.0]),
+        password: String::new(),
+        pages: None,
+    });
+    assert!(session.merge_queue_move(1, -1)); // Move B ahead of A
+    assert_eq!(session.merge_queue()[0].label, "B.pdf");
+    let added = session.merge_queue_apply(session.edit_session().page_count()).unwrap();
+    assert_eq!(added, 2);
+    assert!(session.merge_queue().is_empty());
+    assert!(session.sync_live_document().unwrap());
+    assert_eq!(session.document().page_count(), 5);
+    assert!((session.document().page_info(3).unwrap().width - 620.0).abs() < 1.0);
+    assert!((session.document().page_info(4).unwrap().width - 510.0).abs() < 1.0);
+
+    // 4. Streaming per-page export delivers each page individually without buffering!
+    session.select_organizer_range("").unwrap(); // all pages
+    let cancel = AtomicBool::new(false);
+    let mut delivered = Vec::new();
+    let summary = session
+        .export_images_with(ImageFormat::Png, 72, false, false, &cancel, |img| {
+            delivered.push(img.page);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(summary.exported_pages, 5);
+    assert_eq!(delivered, vec![0, 1, 2, 3, 4]);
+}

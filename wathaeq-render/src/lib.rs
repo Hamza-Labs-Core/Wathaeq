@@ -197,7 +197,16 @@ where
             }
             list.to_vec()
         }
-        None => (0..total).collect(),
+        None => {
+            if doc.has_unexposed_pages() {
+                return Err(Error::BudgetExceeded(format!(
+                    "cannot export images for whole truncated PDF ({} of {} pages exposed); specify explicit pages or increase max_pages",
+                    doc.page_count(),
+                    doc.total_pages()
+                )));
+            }
+            (0..total).collect()
+        }
     };
     let dpi = opts.dpi.clamp(72, 600);
     let scale = f32::from(dpi) / 72.0;
@@ -710,5 +719,93 @@ mod export_tests {
         assert!(dec.pixels[mid * 3 + 2] <= 10);
         let a = dec.alpha.as_ref().unwrap()[mid];
         assert!((120..=136).contains(&a), "expected ~128 alpha, got {a}");
+    }
+
+    #[test]
+    fn round3_arabic_default_font_renders_distinct_glyph_bitmaps_and_truncated_export_fails() {
+        use wathaeq_core::{
+            EditSession, OverlayLayer, SaveMode, WatermarkConfig, WatermarkContent,
+        };
+
+        let blank_page = |n_pages: usize| -> Vec<u8> {
+            let mut b = PdfBuilder::new();
+            let cat = b.alloc_id();
+            let pages = b.alloc_id();
+            let mut kids = Vec::new();
+            for _ in 0..n_pages {
+                let p = b.alloc_id();
+                b.set_object(
+                    p,
+                    PdfVal::Dict(vec![
+                        (b"Type".to_vec(), PdfVal::name(b"Page")),
+                        (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+                        (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 120.0, 120.0)),
+                    ]),
+                );
+                kids.push(PdfVal::obj_ref(p));
+            }
+            b.set_object(
+                pages,
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                    (b"Kids".to_vec(), PdfVal::Array(kids)),
+                    (b"Count".to_vec(), PdfVal::Int(n_pages as i64)),
+                ]),
+            );
+            b.set_object(
+                cat,
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                    (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+                ]),
+            );
+            b.set_catalog_id(cat);
+            b.finish_compact(Limits::standalone()).unwrap()
+        };
+
+        // 1. Render `"س"`, `"ر"`, `"ي"` individually with the default font and assert non-blank + pairwise distinct!
+        let cancel = AtomicBool::new(false);
+        let mut rendered_chars = Vec::new();
+        for ch in ["س", "ر", "ي"] {
+            let mut sess = EditSession::open(blank_page(1), Limits::standalone()).unwrap();
+            sess.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::Text {
+                    text: ch.to_string(),
+                    font_size: 48.0,
+                    color: [0.0, 0.0, 0.0],
+                },
+                angle_deg: 0.0,
+                opacity: 1.0,
+                ..Default::default()
+            }));
+            let bytes = sess.save_bytes(SaveMode::Compact).unwrap();
+            let doc = Document::open(bytes, Limits::standalone()).unwrap();
+            let img = render_checked(&doc, 0, 1.0, RenderOptions::default(), &cancel).unwrap();
+            let ink_pixels = img
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] < 240 || px[1] < 240 || px[2] < 240)
+                .count();
+            assert!(
+                ink_pixels > 20,
+                "Arabic glyph '{ch}' must paint visible ink pixels, found {ink_pixels}"
+            );
+            rendered_chars.push(img.rgba);
+        }
+        assert_ne!(rendered_chars[0], rendered_chars[1], "'س' and 'ر' must render distinctly");
+        assert_ne!(rendered_chars[0], rendered_chars[2], "'س' and 'ي' must render distinctly");
+        assert_ne!(rendered_chars[1], rendered_chars[2], "'ر' and 'ي' must render distinctly");
+
+        // 2. Whole-document image export (`pages: None`) on a truncated document MUST return BudgetExceeded!
+        let mut tight = Limits::standalone();
+        tight.max_pages = 2;
+        let trunc_doc = Document::open(blank_page(3), tight).unwrap();
+        assert!(trunc_doc.has_unexposed_pages());
+        assert!(matches!(
+            export_pages_to_images(&trunc_doc, None, ImageExportOptions::default(), &cancel),
+            Err(Error::BudgetExceeded(_))
+        ));
     }
 }

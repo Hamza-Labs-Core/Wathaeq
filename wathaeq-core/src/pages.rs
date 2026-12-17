@@ -583,6 +583,9 @@ fn collect_page_label_tree(
             {
                 break;
             }
+            // Charge EVERY raw child entry before duplicate detection or xref resolution
+            // so repeated/unresolved/invalid `/Kids` entries cannot bypass traversal budgets.
+            *entries_scanned += 1;
             let kid = match item {
                 MaybeRef::Ref(r) => {
                     let id: ObjectIdentifier = r.into();
@@ -612,6 +615,8 @@ fn collect_page_label_tree(
 }
 
 /// Build a PDF `/PageLabels` number-tree dictionary from `ranges` (for `page_count` pages).
+/// ISO 32000-1 §12.4.2 requires any nonempty `/PageLabels` tree to include a key for page `0`;
+/// if the first range starts after page `0`, a default decimal range starting at `0` is synthesized.
 pub(crate) fn build_page_labels_dict(ranges: &[PageLabelRange], page_count: usize) -> PdfVal {
     let mut sorted: Vec<PageLabelRange> = ranges
         .iter()
@@ -620,6 +625,9 @@ pub(crate) fn build_page_labels_dict(ranges: &[PageLabelRange], page_count: usiz
         .collect();
     sorted.sort_by_key(|r| r.start_page);
     sorted.dedup_by_key(|r| r.start_page);
+    if !sorted.is_empty() && sorted[0].start_page > 0 {
+        sorted.insert(0, PageLabelRange::new(0, PageLabelStyle::Decimal, "", 1));
+    }
 
     let mut nums = Vec::new();
     for (idx, r) in sorted.iter().enumerate() {
@@ -914,10 +922,36 @@ fn write_outline_forest(
 
 /// Remap a single PDF explicit destination array `[page_ref /XYZ ...]` against `src_page_to_dst`.
 /// Returns `Some(remapped_array)` if the target page survived, or `None` if it was deleted.
+fn convert_outline_maybe_ref(
+    val: MaybeRef<HObject<'_>>,
+    copier_builder: &mut Option<(&mut PdfCopier<'_>, &mut PdfBuilder)>,
+    max_depth: usize,
+) -> Result<PdfVal> {
+    if let Some((copier, builder)) = copier_builder.as_mut() {
+        copier.convert_maybe_ref(val, builder, 1)
+    } else {
+        convert_maybe_ref_preserving(val, 1, max_depth)
+    }
+}
+
+fn convert_outline_dict(
+    dict: &HDict<'_>,
+    copier_builder: &mut Option<(&mut PdfCopier<'_>, &mut PdfBuilder)>,
+    max_depth: usize,
+    skip_keys: &[&[u8]],
+) -> Result<PdfVal> {
+    if let Some((copier, builder)) = copier_builder.as_mut() {
+        copier.convert_dict(dict, builder, 1, skip_keys)
+    } else {
+        convert_dict_preserving_refs(dict, max_depth, skip_keys)
+    }
+}
+
 fn remap_explicit_dest_array(
     arr: &HArray<'_>,
     src_page_to_dst: &HashMap<ObjectIdentifier, (u32, u16)>,
     old_idx_to_dst: &HashMap<usize, (u32, u16)>,
+    copier_builder: &mut Option<(&mut PdfCopier<'_>, &mut PdfBuilder)>,
     max_depth: usize,
 ) -> Result<Option<PdfVal>> {
     let mut raw = arr.raw_iter();
@@ -946,7 +980,7 @@ fn remap_explicit_dest_array(
     };
     let mut out = vec![target_ref];
     for elem in raw {
-        out.push(convert_maybe_ref_preserving(elem, 1, max_depth)?);
+        out.push(convert_outline_maybe_ref(elem, copier_builder, max_depth)?);
     }
     Ok(Some(PdfVal::Array(out)))
 }
@@ -955,11 +989,16 @@ fn remap_explicit_dest_array(
 /// destinationless container headers, external/URI actions, and exact destination view parameters
 /// (`/XYZ`, `/FitH`, `/FitV`, `/FitR`, etc.) while pruning bookmarks pointing to deleted pages
 /// without ever re-parenting surviving children under unrelated siblings.
+///
+/// When `copier_builder` is `Some`, indirect references inside `/A` (e.g., `/GoToR` `/F`), `/C`,
+/// and destination parameters are copied into the destination PDF via `PdfCopier` instead of
+/// keeping raw source object numbers.
 fn extract_remapped_outline_forest(
     src_doc: &Document,
     src_page_to_dst: &HashMap<ObjectIdentifier, (u32, u16)>,
     old_idx_to_dst: &HashMap<usize, (u32, u16)>,
     keep_named_dests: bool,
+    mut copier_builder: Option<(&mut PdfCopier<'_>, &mut PdfBuilder)>,
     limits: Limits,
 ) -> Result<Vec<OutlineTreeNode>> {
     let pdf = src_doc.raw_pdf();
@@ -992,6 +1031,7 @@ fn extract_remapped_outline_forest(
         old_idx_to_dst: &HashMap<usize, (u32, u16)>,
         named_dests: &HashMap<String, usize>,
         keep_named_dests: bool,
+        copier_builder: &mut Option<(&mut PdfCopier<'_>, &mut PdfBuilder)>,
         limits: Limits,
         visited: &mut HashSet<ObjectIdentifier>,
         total_seen: &mut usize,
@@ -1021,6 +1061,7 @@ fn extract_remapped_outline_forest(
                     old_idx_to_dst,
                     named_dests,
                     keep_named_dests,
+                    copier_builder,
                     limits,
                     visited,
                     total_seen,
@@ -1068,6 +1109,7 @@ fn extract_remapped_outline_forest(
                             &arr,
                             src_page_to_dst,
                             old_idx_to_dst,
+                            copier_builder,
                             limits.max_depth,
                         )? {
                             Some(v) => LinkOutcome::Dest(v),
@@ -1094,11 +1136,13 @@ fn extract_remapped_outline_forest(
                                 &arr,
                                 src_page_to_dst,
                                 old_idx_to_dst,
+                                copier_builder,
                                 limits.max_depth,
                             )? {
                                 Some(new_d) => {
-                                    let mut act = convert_dict_preserving_refs(
+                                    let mut act = convert_outline_dict(
                                         &action_dict,
+                                        copier_builder,
                                         limits.max_depth,
                                         &[b"D"],
                                     )?;
@@ -1111,8 +1155,9 @@ fn extract_remapped_outline_forest(
                         Some(HObject::String(s)) => {
                             match resolve_named(s.as_bytes(), PdfVal::Str(s.as_bytes().to_vec())) {
                                 LinkOutcome::Dest(new_d) => {
-                                    let mut act = convert_dict_preserving_refs(
+                                    let mut act = convert_outline_dict(
                                         &action_dict,
+                                        copier_builder,
                                         limits.max_depth,
                                         &[b"D"],
                                     )?;
@@ -1125,8 +1170,9 @@ fn extract_remapped_outline_forest(
                         Some(HObject::Name(n)) => {
                             match resolve_named(n.as_ref(), PdfVal::Name(n.as_ref().to_vec())) {
                                 LinkOutcome::Dest(new_d) => {
-                                    let mut act = convert_dict_preserving_refs(
+                                    let mut act = convert_outline_dict(
                                         &action_dict,
+                                        copier_builder,
                                         limits.max_depth,
                                         &[b"D"],
                                     )?;
@@ -1139,8 +1185,13 @@ fn extract_remapped_outline_forest(
                         _ => LinkOutcome::Dangling,
                     }
                 } else {
-                    // External action (e.g., `/URI`, `/GoToR`): preserve intact!
-                    let act = convert_dict_preserving_refs(&action_dict, limits.max_depth, &[])?;
+                    // External action (e.g., `/URI`, `/GoToR`): copy/preserve intact!
+                    let act = convert_outline_dict(
+                        &action_dict,
+                        copier_builder,
+                        limits.max_depth,
+                        &[],
+                    )?;
                     LinkOutcome::Action(act)
                 }
             } else {
@@ -1153,7 +1204,7 @@ fn extract_remapped_outline_forest(
                 .unwrap_or_else(|| PdfVal::text_str("Untitled"));
             let color = dict
                 .get_raw::<HObject<'_>>(b"C")
-                .map(|v| convert_maybe_ref_preserving(v, 1, limits.max_depth))
+                .map(|v| convert_outline_maybe_ref(v, copier_builder, limits.max_depth))
                 .transpose()?;
             let flags = dict.get::<i64>(b"F").map(PdfVal::Int);
             let closed = dict.get::<i64>(b"Count").is_some_and(|c| c < 0);
@@ -1193,8 +1244,6 @@ fn extract_remapped_outline_forest(
                     });
                 }
                 LinkOutcome::Dangling => {
-                    // Target page was deleted. If this node has surviving children, promote them
-                    // directly to this sibling level (never attach them under an unrelated sibling!).
                     out.extend(children);
                 }
             }
@@ -1215,6 +1264,7 @@ fn extract_remapped_outline_forest(
         old_idx_to_dst,
         &named_dests,
         keep_named_dests,
+        &mut copier_builder,
         limits,
         &mut visited,
         &mut total_seen,
@@ -1285,9 +1335,26 @@ pub(crate) enum PageOrigin {
     },
 }
 
+/// Centralized fail-closed truncation guard for document-editing and document-output APIs.
+/// Read-only viewing remains allowed on truncated documents, while editing/rewriting/whole-document
+/// output refuses to silently drop unexposed pages.
+pub(crate) fn ensure_not_truncated(doc: &Document, op: &str) -> Result<()> {
+    if doc.has_unexposed_pages() {
+        return Err(Error::BudgetExceeded(format!(
+            "cannot {op} on a truncated PDF ({} of {} pages exposed); increase max_pages limit",
+            doc.page_count(),
+            doc.total_pages()
+        )));
+    }
+    Ok(())
+}
+
 /// Logical state of one page in the editable document.
 #[derive(Debug, Clone)]
 pub(crate) struct PageSlot {
+    /// Stable monotonic slot identity preserved across reorder/insert/delete/replace/undo/redo
+    /// so explicitly selected overlays stay bound to their intended pages.
+    pub slot_id: u64,
     pub origin: PageOrigin,
     /// Additional permanent clockwise rotation delta applied on top of inherent `/Rotate` (`0, 90, 180, 270`).
     pub rotation_delta: u16,
@@ -1334,8 +1401,38 @@ struct DocumentPatch {
     pages: Vec<PageSlot>,
     page_labels: PageLabelsPatch,
     overlays: Vec<OverlayLayer>,
+    /// Parallel 1-to-1 with `overlays`: stable `slot_id` targets for overlays that specified
+    /// explicit `pages: Some(...)`, or `None` for all-pages overlays.
+    overlay_slot_targets: Vec<Option<Vec<u64>>>,
     /// True if any structural change occurred beyond in-place base-page rotation/crop/labels/overlays.
     structural_edit: bool,
+}
+
+impl DocumentPatch {
+    /// Re-synchronize positional `pages` indices inside `self.overlays` from `overlay_slot_targets`
+    /// whenever `self.pages` changes due to reorder, insertion, or deletion.
+    fn sync_overlay_positions(&mut self) {
+        let pos_by_slot: HashMap<u64, usize> = self
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| (slot.slot_id, idx))
+            .collect();
+        for (layer, targets) in self.overlays.iter_mut().zip(self.overlay_slot_targets.iter()) {
+            let Some(slot_ids) = targets else {
+                continue;
+            };
+            let resolved: Vec<usize> = slot_ids
+                .iter()
+                .filter_map(|sid| pos_by_slot.get(sid).copied())
+                .collect();
+            match layer {
+                OverlayLayer::HeaderFooter(cfg) => cfg.pages = Some(resolved),
+                OverlayLayer::Watermark(cfg) => cfg.pages = Some(resolved),
+                OverlayLayer::Bates(cfg) => cfg.pages = Some(resolved),
+            }
+        }
+    }
 }
 
 /// Summary of a single logical page inside an `EditSession` (for UI grid cards & CLI inspection).
@@ -1365,6 +1462,8 @@ pub struct EditSession {
     current: DocumentPatch,
     undo_stack: Vec<DocumentPatch>,
     redo_stack: Vec<DocumentPatch>,
+    /// Next unique monotonic `PageSlot::slot_id`.
+    next_slot_id: u64,
     /// Unique monotonic revision ID of the current state (never reused after undo + branch).
     revision: u64,
     /// Next unique revision ID to allocate on any new edit.
@@ -1386,21 +1485,25 @@ impl EditSession {
     /// Rejects documents truncated by `limits.max_pages` so pages can never be silently dropped.
     pub fn open_with_password(bytes: Vec<u8>, password: &str, limits: Limits) -> Result<Self> {
         let doc = Arc::new(Document::open_with_password(bytes.clone(), password, limits)?);
-        if doc.has_unexposed_pages() {
-            return Err(Error::BudgetExceeded(format!(
-                "cannot open truncated PDF for editing ({} of {} pages exposed); increase max_pages limit",
-                doc.page_count(),
-                doc.total_pages()
-            )));
-        }
-        Ok(Self::from_document(doc, bytes))
+        Self::try_from_document(doc, bytes)
+    }
+
+    /// Fallible constructor starting an editing session from an already-open `Arc<Document>`,
+    /// rejecting documents truncated by `limits.max_pages`.
+    pub fn try_from_document(doc: Arc<Document>, base_bytes: Vec<u8>) -> Result<Self> {
+        ensure_not_truncated(&doc, "open for editing")?;
+        Ok(Self::from_document(doc, base_bytes))
     }
 
     /// Start an editing session from an already-open `Arc<Document>` and its raw bytes.
+    /// (Read-only hosts such as `Session::open` use this to support viewing truncated documents;
+    /// every mutating and save operation enforces `ensure_not_truncated` before modifying/saving.)
     pub fn from_document(doc: Arc<Document>, base_bytes: Vec<u8>) -> Self {
         let limits = doc.limits();
-        let pages = (0..doc.page_count())
+        let page_count = doc.page_count();
+        let pages = (0..page_count)
             .map(|i| PageSlot {
+                slot_id: (i as u64) + 1,
                 origin: PageOrigin::SourcePage {
                     source_idx: 0,
                     page_idx: i,
@@ -1420,16 +1523,28 @@ impl EditSession {
                 pages,
                 page_labels: PageLabelsPatch::Unchanged(existing_labels),
                 overlays: Vec::new(),
+                overlay_slot_targets: Vec::new(),
                 structural_edit: false,
             },
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            next_slot_id: (page_count as u64) + 1,
             revision: 0,
             next_revision: 1,
             saved_revision: 0,
             undo_revs: Vec::new(),
             redo_revs: Vec::new(),
         }
+    }
+
+    fn alloc_slot_id(&mut self) -> u64 {
+        let id = self.next_slot_id;
+        self.next_slot_id = self.next_slot_id.saturating_add(1);
+        id
+    }
+
+    fn ensure_base_editable(&self, op: &str) -> Result<()> {
+        ensure_not_truncated(&self.sources[0], op)
     }
 
     /// Base document (index 0).
@@ -1578,6 +1693,7 @@ impl EditSession {
     /// Permanently rotate `selected` pages by `delta_degrees` (must be a multiple of 90, e.g. `90`, `-90`, `180`, `270`).
     #[tracing::instrument(level = "debug", skip(self, selected), fields(count = selected.len(), delta_degrees))]
     pub fn rotate_pages(&mut self, selected: &[usize], delta_degrees: i32) -> Result<()> {
+        self.ensure_base_editable("rotate pages")?;
         if delta_degrees % 90 != 0 {
             return Err(Error::InvalidPdf(format!(
                 "rotation must be a multiple of 90 degrees, got {delta_degrees}"
@@ -1605,6 +1721,7 @@ impl EditSession {
     /// Reorder pages according to a complete permutation `new_order` of `0..page_count()`.
     #[tracing::instrument(level = "debug", skip(self, new_order), fields(len = new_order.len()))]
     pub fn reorder_pages(&mut self, new_order: &[usize]) -> Result<()> {
+        self.ensure_base_editable("reorder pages")?;
         let n = self.current.pages.len();
         if new_order.len() != n {
             return Err(Error::InvalidPdf(format!(
@@ -1627,6 +1744,7 @@ impl EditSession {
         self.push_undo_checkpoint();
         let old = self.current.pages.clone();
         self.current.pages = new_order.iter().map(|&i| old[i].clone()).collect();
+        self.current.sync_overlay_positions();
         self.current.structural_edit = true;
         Ok(())
     }
@@ -1656,6 +1774,7 @@ impl EditSession {
     /// Delete `selected` pages (must leave at least 1 page remaining).
     #[tracing::instrument(level = "debug", skip(self, selected), fields(count = selected.len()))]
     pub fn delete_pages(&mut self, selected: &[usize]) -> Result<()> {
+        self.ensure_base_editable("delete pages")?;
         let n = self.current.pages.len();
         if selected.is_empty() {
             return Ok(());
@@ -1680,6 +1799,7 @@ impl EditSession {
             .filter(|(i, _)| !del_set.contains(i))
             .map(|(_, s)| s.clone())
             .collect();
+        self.current.sync_overlay_positions();
         self.current.structural_edit = true;
         Ok(())
     }
@@ -1691,6 +1811,7 @@ impl EditSession {
         count: usize,
         size: PageSize,
     ) -> Result<()> {
+        self.ensure_base_editable("insert blank pages")?;
         if count == 0 {
             return Ok(());
         }
@@ -1703,15 +1824,20 @@ impl EditSession {
         }
         let pos = insert_at.min(self.current.pages.len());
         self.push_undo_checkpoint();
-        let blank = PageSlot {
-            origin: PageOrigin::Blank { width, height },
-            rotation_delta: 0,
-            crop_override: None,
-            base_page_index: None,
-        };
         for offset in 0..count {
-            self.current.pages.insert(pos + offset, blank.clone());
+            let slot_id = self.alloc_slot_id();
+            self.current.pages.insert(
+                pos + offset,
+                PageSlot {
+                    slot_id,
+                    origin: PageOrigin::Blank { width, height },
+                    rotation_delta: 0,
+                    crop_override: None,
+                    base_page_index: None,
+                },
+            );
         }
+        self.current.sync_overlay_positions();
         self.current.structural_edit = true;
         Ok(())
     }
@@ -1724,6 +1850,8 @@ impl EditSession {
         other: Arc<Document>,
         page_indices: Option<&[usize]>,
     ) -> Result<()> {
+        self.ensure_base_editable("insert pages")?;
+        ensure_not_truncated(&other, "insert pages from source PDF")?;
         let indices: Vec<usize> = match page_indices {
             Some(list) => {
                 for &idx in list {
@@ -1736,16 +1864,7 @@ impl EditSession {
                 }
                 list.to_vec()
             }
-            None => {
-                if other.has_unexposed_pages() {
-                    return Err(Error::BudgetExceeded(format!(
-                        "cannot insert all pages from truncated PDF ({} of {} pages exposed); specify explicit pages or increase max_pages",
-                        other.page_count(),
-                        other.total_pages()
-                    )));
-                }
-                (0..other.page_count()).collect()
-            }
+            None => (0..other.page_count()).collect(),
         };
         if indices.is_empty() {
             return Ok(());
@@ -1762,9 +1881,11 @@ impl EditSession {
         let pos = insert_at.min(self.current.pages.len());
         self.push_undo_checkpoint();
         for (offset, page_idx) in indices.into_iter().enumerate() {
+            let slot_id = self.alloc_slot_id();
             self.current.pages.insert(
                 pos + offset,
                 PageSlot {
+                    slot_id,
                     origin: PageOrigin::SourcePage {
                         source_idx,
                         page_idx,
@@ -1775,6 +1896,7 @@ impl EditSession {
                 },
             );
         }
+        self.current.sync_overlay_positions();
         self.current.structural_edit = true;
         Ok(())
     }
@@ -1787,6 +1909,7 @@ impl EditSession {
         size: PageSize,
         margin_pt: f32,
     ) -> Result<()> {
+        self.ensure_base_editable("insert image page")?;
         if self.current.pages.len().saturating_add(1) > self.limits.max_pages {
             return Err(Error::BudgetExceeded(format!(
                 "inserting image page exceeds max_pages ({})",
@@ -1805,9 +1928,11 @@ impl EditSession {
         self.images.push(decoded);
         let pos = insert_at.min(self.current.pages.len());
         self.push_undo_checkpoint();
+        let slot_id = self.alloc_slot_id();
         self.current.pages.insert(
             pos,
             PageSlot {
+                slot_id,
                 origin: PageOrigin::Image {
                     image_idx,
                     page_width,
@@ -1819,12 +1944,14 @@ impl EditSession {
                 base_page_index: None,
             },
         );
+        self.current.sync_overlay_positions();
         self.current.structural_edit = true;
         Ok(())
     }
 
     /// Apply `/CropBox` to `selected` pages (clamped strictly to each page's `/MediaBox`).
     pub fn crop_pages(&mut self, selected: &[usize], spec: CropSpec) -> Result<()> {
+        self.ensure_base_editable("crop pages")?;
         let n = self.current.pages.len();
         if selected.is_empty() {
             return Ok(());
@@ -1838,6 +1965,74 @@ impl EditSession {
             }
             let media = self.slot_media_box(&self.current.pages[idx]);
             let crop = spec.resolve(media)?;
+            resolved.push((idx, crop));
+        }
+        self.push_undo_checkpoint();
+        for (idx, crop) in resolved {
+            self.current.pages[idx].crop_override = Some(crop);
+        }
+        Ok(())
+    }
+
+    /// Apply a visual 4-edge crop rectangle `(left, top, right, bottom)` in normalized top-left
+    /// display coordinates (`0.0..=1.0`, `left < right`, `top < bottom`), performing exact inverse
+    /// mapping through each page's active visible box and effective `/Rotate` into PDF user space.
+    pub fn crop_pages_visual(
+        &mut self,
+        selected: &[usize],
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+    ) -> Result<()> {
+        self.ensure_base_editable("crop pages visually")?;
+        if !left.is_finite()
+            || !top.is_finite()
+            || !right.is_finite()
+            || !bottom.is_finite()
+            || left < 0.0
+            || top < 0.0
+            || right > 1.0
+            || bottom > 1.0
+            || left >= right
+            || top >= bottom
+        {
+            return Err(Error::InvalidPdf(
+                "visual crop rectangle must satisfy 0 <= left < right <= 1 and 0 <= top < bottom <= 1"
+                    .to_string(),
+            ));
+        }
+        let n = self.current.pages.len();
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let unique: BTreeSet<usize> = selected.iter().copied().collect();
+        let mut resolved = Vec::with_capacity(unique.len());
+        for idx in unique {
+            if idx >= n {
+                return Err(Error::PageOutOfBounds { page: idx, count: n });
+            }
+            let slot = &self.current.pages[idx];
+            let media = self.slot_media_box(slot);
+            let ref_box = slot.crop_override.unwrap_or(media);
+            let (_, _, base_rot) = self.slot_geometry(slot);
+            let eff_rot = (base_rot + slot.rotation_delta) % 360;
+            // Inverse-map top-left visual [left..right] x [top..bottom] into bottom-left unrotated [ux0..ux1] x [uy0..uy1].
+            let (ux0, ux1, uy0, uy1) = match eff_rot {
+                90 => (top, bottom, left, right),
+                180 => (1.0 - right, 1.0 - left, top, bottom),
+                270 => (1.0 - bottom, 1.0 - top, 1.0 - right, 1.0 - left),
+                _ => (left, right, 1.0 - bottom, 1.0 - top),
+            };
+            let rw = ref_box.width();
+            let rh = ref_box.height();
+            let candidate = PdfBox::new(
+                ref_box.x0 + ux0 * rw,
+                ref_box.y0 + uy0 * rh,
+                ref_box.x0 + ux1 * rw,
+                ref_box.y0 + uy1 * rh,
+            );
+            let crop = candidate.clamp_to(media)?;
             resolved.push((idx, crop));
         }
         self.push_undo_checkpoint();
@@ -1873,6 +2068,8 @@ impl EditSession {
         replacement_doc: Arc<Document>,
         replacement_pages: &[usize],
     ) -> Result<()> {
+        self.ensure_base_editable("replace pages")?;
+        ensure_not_truncated(&replacement_doc, "replace pages from source PDF")?;
         if target_pages.len() != replacement_pages.len() {
             return Err(Error::InvalidPdf(format!(
                 "replace_pages count mismatch: {} target pages vs {} replacement pages",
@@ -1910,6 +2107,7 @@ impl EditSession {
                 PageOrigin::Blank { .. } | PageOrigin::Image { .. } => None,
             };
             self.current.pages[target_idx] = PageSlot {
+                slot_id: prev.slot_id,
                 origin: PageOrigin::Replaced {
                     visual_source_idx,
                     visual_page_idx: rep_idx,
@@ -1927,6 +2125,7 @@ impl EditSession {
     /// Set custom `/PageLabels` ranges (e.g., `i, ii, iii` followed by `1, 2, 3` or Arabic-Indic).
     /// Passing an empty `Vec` explicitly removes `/PageLabels` from the saved catalog.
     pub fn set_page_labels(&mut self, ranges: Vec<PageLabelRange>) -> Result<()> {
+        self.ensure_base_editable("set page labels")?;
         for r in &ranges {
             if r.start_page >= self.current.pages.len() {
                 return Err(Error::PageOutOfBounds {
@@ -1944,15 +2143,76 @@ impl EditSession {
         Ok(())
     }
 
+    /// Insert or update a single `/PageLabels` range starting at `range.start_page`, preserving
+    /// any preceding ranges (and synthesizing a page-0 decimal range if none existed before it).
+    pub fn upsert_page_label_range(&mut self, range: PageLabelRange) -> Result<()> {
+        self.ensure_base_editable("set page labels")?;
+        if range.start_page >= self.current.pages.len() {
+            return Err(Error::PageOutOfBounds {
+                page: range.start_page,
+                count: self.current.pages.len(),
+            });
+        }
+        let mut ranges: Vec<PageLabelRange> = self
+            .current
+            .page_labels
+            .as_slice()
+            .iter()
+            .filter(|r| r.start_page != range.start_page && r.start_page < self.current.pages.len())
+            .cloned()
+            .collect();
+        ranges.push(range);
+        ranges.sort_by_key(|r| r.start_page);
+        if !ranges.is_empty() && ranges[0].start_page > 0 {
+            ranges.insert(0, PageLabelRange::new(0, PageLabelStyle::Decimal, "", 1));
+        }
+        self.set_page_labels(ranges)
+    }
+
     /// Current page labels configuration.
     pub fn page_labels(&self) -> &[PageLabelRange] {
         self.current.page_labels.as_slice()
     }
 
     /// Attach a non-destructive overlay layer (Header/Footer, Watermark/Background, or Bates).
-    pub fn add_overlay(&mut self, layer: OverlayLayer) {
+    /// Explicitly selected page indices are bound to stable page slot identities so subsequent
+    /// page insertions, reorders, or deletions keep overlays attached to their intended pages.
+    pub fn add_overlay(&mut self, mut layer: OverlayLayer) {
         self.push_undo_checkpoint();
+        let target_slots = {
+            let pages_opt = match &layer {
+                OverlayLayer::HeaderFooter(cfg) => cfg.pages.as_deref(),
+                OverlayLayer::Watermark(cfg) => cfg.pages.as_deref(),
+                OverlayLayer::Bates(cfg) => cfg.pages.as_deref(),
+            };
+            pages_opt.map(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|&idx| self.current.pages.get(idx).map(|s| s.slot_id))
+                    .collect::<Vec<u64>>()
+            })
+        };
+        // Normalize layer's initial positional indices to valid in-bounds indices.
+        if let Some(ref sids) = target_slots {
+            let pos_by_slot: HashMap<u64, usize> = self
+                .current
+                .pages
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.slot_id, i))
+                .collect();
+            let resolved: Vec<usize> = sids
+                .iter()
+                .filter_map(|sid| pos_by_slot.get(sid).copied())
+                .collect();
+            match &mut layer {
+                OverlayLayer::HeaderFooter(cfg) => cfg.pages = Some(resolved),
+                OverlayLayer::Watermark(cfg) => cfg.pages = Some(resolved),
+                OverlayLayer::Bates(cfg) => cfg.pages = Some(resolved),
+            }
+        }
         self.current.overlays.push(layer);
+        self.current.overlay_slot_targets.push(target_slots);
     }
 
     /// Remove all non-destructive overlays (or only Bates overlays when `bates_only` is `true`).
@@ -1970,11 +2230,24 @@ impl EditSession {
         }
         self.push_undo_checkpoint();
         if bates_only {
-            self.current
+            let mut kept_layers = Vec::new();
+            let mut kept_targets = Vec::new();
+            for (layer, target) in self
+                .current
                 .overlays
-                .retain(|o| !matches!(o, OverlayLayer::Bates(_)));
+                .drain(..)
+                .zip(self.current.overlay_slot_targets.drain(..))
+            {
+                if !matches!(layer, OverlayLayer::Bates(_)) {
+                    kept_layers.push(layer);
+                    kept_targets.push(target);
+                }
+            }
+            self.current.overlays = kept_layers;
+            self.current.overlay_slot_targets = kept_targets;
         } else {
             self.current.overlays.clear();
+            self.current.overlay_slot_targets.clear();
         }
     }
 
@@ -1997,31 +2270,50 @@ impl EditSession {
     /// Materialize the current edited document to PDF bytes using explicit [`SaveOptions`].
     #[tracing::instrument(level = "info", skip(self), fields(mode = ?options.mode, allow_decrypt = options.allow_decrypt, pages = self.current.pages.len()))]
     pub fn save_bytes_with_options(&self, options: SaveOptions) -> Result<Vec<u8>> {
-        if self.sources[0].has_unexposed_pages() {
-            return Err(Error::BudgetExceeded(format!(
-                "cannot save truncated PDF ({} of {} pages exposed); increase max_pages limit",
-                self.sources[0].page_count(),
-                self.sources[0].total_pages()
-            )));
+        for src in &self.sources {
+            ensure_not_truncated(src, "save edited PDF")?;
+        }
+        // Validate encryption across EVERY contributing source (primary, secondary insert/replace
+        // sources, AND any PDF watermark source bytes) BEFORE dispatching either save mode.
+        let base_encrypted = self.sources[0].security_report().encryption.encrypted;
+        if options.mode == SaveMode::Incremental && base_encrypted {
+            return Err(Error::EncryptionUnsupported(
+                "incremental save is not supported on encrypted PDFs; use compact save with allow_decrypt"
+                    .to_string(),
+            ));
+        }
+        if !options.allow_decrypt {
+            if self
+                .sources
+                .iter()
+                .any(|s| s.security_report().encryption.encrypted)
+            {
+                return Err(Error::EncryptionUnsupported(
+                    "source PDF is encrypted; saving would write decrypted content — confirm explicitly with allow_decrypt / --allow-decrypt"
+                        .to_string(),
+                ));
+            }
+            for layer in &self.current.overlays {
+                if let OverlayLayer::Watermark(cfg) = layer {
+                    if let crate::overlay::WatermarkContent::PdfPage { bytes, .. } = &cfg.content {
+                        let wm_doc = Document::open(bytes.clone(), self.limits)?;
+                        if wm_doc.security_report().encryption.encrypted {
+                            return Err(Error::EncryptionUnsupported(
+                                "watermark source PDF is encrypted; confirm explicitly with allow_decrypt / --allow-decrypt"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
         }
         match options.mode {
-            SaveMode::Compact => self.build_compact(options.allow_decrypt),
+            SaveMode::Compact => self.build_compact(),
             SaveMode::Incremental => self.build_incremental(),
         }
     }
 
-    fn build_compact(&self, allow_decrypt: bool) -> Result<Vec<u8>> {
-        if !allow_decrypt
-            && self
-                .sources
-                .iter()
-                .any(|s| s.security_report().encryption.encrypted)
-        {
-            return Err(Error::EncryptionUnsupported(
-                "source PDF is encrypted; compact save would write decrypted output — confirm explicitly with allow_decrypt / --allow-decrypt"
-                    .to_string(),
-            ));
-        }
+    fn build_compact(&self) -> Result<Vec<u8>> {
 
         let mut builder = PdfBuilder::new();
         let catalog_id = builder.try_alloc_id()?;
@@ -2251,16 +2543,30 @@ impl EditSession {
         catalog.dict_set(b"Type", PdfVal::name(b"Catalog"));
         catalog.dict_set(b"Pages", PdfVal::obj_ref(pages_id));
 
-        // Clean any `null` widget entries in `/AcroForm /Fields` left behind by pruned deleted pages.
-        prune_null_acroform_fields(&mut builder, &mut catalog, self.limits.max_depth);
+        // Semantically clean deleted-page destinations (`/Dest`, `/A /GoTo`, `/OpenAction`,
+        // `/Dests`, `/Names /Dests`) and recursively prune indirect/direct `/AcroForm /Fields` & `/Kids`.
+        let surviving_dst_pages: HashSet<u32> = slot_page_ids.iter().copied().collect();
+        let empty_deleted: HashSet<u32> = HashSet::new();
+        clean_deleted_page_refs_and_acroform(
+            &mut builder,
+            &slot_page_ids,
+            &mut catalog,
+            &surviving_dst_pages,
+            &empty_deleted,
+            None,
+            None,
+            self.limits.max_depth,
+        )?;
 
         // Rebuild `/Outlines` preserving hierarchy, destinationless headers, external actions,
-        // and explicit view parameters (`/XYZ`, `/FitH`, etc.).
+        // and explicit view parameters (`/XYZ`, `/FitH`, etc.), copying indirect action objects
+        // through `copiers[0]` so cross-document / compact object IDs are always remapped.
         let outline_forest = extract_remapped_outline_forest(
             &self.sources[0],
             &base_src_id_to_dst_ref,
             &base_idx_to_dst_ref,
             true,
+            Some((&mut copiers[0], &mut builder)),
             self.limits,
         )?;
         if let Some(outlines_id) = write_outline_forest(&mut builder, &outline_forest)? {
@@ -2475,13 +2781,30 @@ impl EditSession {
                     visual_page_idx,
                     annot_source,
                 } => {
+                    // Reuse the original base page object number & generation when replacing a
+                    // base page so incoming `/Dest`, `/A /GoTo`, named destinations, and `/OpenAction`
+                    // links targeting that base page stay valid after incremental save!
+                    let (pid, pgen) = match slot
+                        .base_page_index
+                        .and_then(|bi| base_pdf.pages().get(bi))
+                        .and_then(|rp| rp.raw().obj_id())
+                    {
+                        Some(orig_oid) => {
+                            let g = base_info
+                                .obj_gens
+                                .get(&orig_oid.obj_number)
+                                .copied()
+                                .unwrap_or_else(|| u16::try_from(orig_oid.gen_number).unwrap_or(0));
+                            (orig_oid.obj_number, g)
+                        }
+                        None => (builder.try_alloc_id()?, 0),
+                    };
                     let copier = extra_copiers.entry(visual_source_idx).or_insert_with(|| {
                         let mut c =
                             PdfCopier::new(self.sources[visual_source_idx].raw_pdf(), self.limits);
                         c.mark_source_pages_tree_pruned();
                         c
                     });
-                    let pid = builder.try_alloc_id()?;
                     copier.import_page_into(
                         visual_page_idx,
                         pid,
@@ -2495,7 +2818,7 @@ impl EditSession {
                             copy_base_annots_incremental(
                                 base_pdf,
                                 annot_page_idx,
-                                (pid, 0),
+                                (pid, pgen),
                                 &base_info.obj_gens,
                                 self.limits.max_depth,
                                 &mut builder,
@@ -2525,7 +2848,12 @@ impl EditSession {
                         }
                     }
                     apply_slot_overrides(&mut builder, pid, slot);
-                    (pid, 0)
+                    if pgen != 0 {
+                        if let Some(p_obj) = builder.get_object(pid).cloned() {
+                            builder.set_object_with_gen(pid, pgen, p_obj);
+                        }
+                    }
+                    (pid, pgen)
                 }
             };
 
@@ -2582,12 +2910,45 @@ impl EditSession {
                     &base_src_id_to_dst_ref,
                     &base_idx_to_dst_ref,
                     true,
+                    None,
                     self.limits,
                 )?;
                 if let Some(outlines_id) = write_outline_forest(&mut builder, &outline_forest)? {
                     catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
                 } else {
                     catalog.dict_remove(b"Outlines");
+                }
+
+                // If any base pages were deleted, clean dangling destinations & AcroForm widgets
+                // pointing to deleted base pages incrementally too!
+                let surviving_dst_pages: HashSet<u32> = page_ids.iter().copied().collect();
+                let mut deleted_annot_ids: HashSet<u32> = HashSet::new();
+                let mut any_base_deleted = false;
+                for raw_page in base_pdf.pages().iter() {
+                    if let Some(src_oid) = raw_page.raw().obj_id() {
+                        if !base_src_id_to_dst_ref.contains_key(&src_oid) {
+                            any_base_deleted = true;
+                            if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
+                                for elem in annots_arr.raw_iter() {
+                                    if let MaybeRef::Ref(r) = elem {
+                                        deleted_annot_ids.insert(r.obj_number);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if any_base_deleted {
+                    clean_deleted_page_refs_and_acroform(
+                        &mut builder,
+                        &page_ids,
+                        &mut catalog,
+                        &surviving_dst_pages,
+                        &deleted_annot_ids,
+                        Some(base_xref),
+                        Some(&base_info.obj_gens),
+                        self.limits.max_depth,
+                    )?;
                 }
             }
             match &self.current.page_labels {
@@ -2771,73 +3132,487 @@ fn copy_base_annots_incremental(
     Ok(preserved)
 }
 
-/// Remove `PdfVal::Null` references (pruned widgets from deleted pages) from `/AcroForm /Fields`
-/// and any descendant field `/Kids` arrays.
-fn prune_null_acroform_fields(builder: &mut PdfBuilder, catalog: &mut PdfVal, max_depth: usize) {
-    let acro_ref_id = catalog.dict_get(b"AcroForm").and_then(PdfVal::as_ref_num);
-    let mut visited = HashSet::new();
-
-    fn clean_array_in_val(
-        builder: &mut PdfBuilder,
-        val: &mut PdfVal,
-        key: &[u8],
-        depth: usize,
-        max_depth: usize,
-        visited: &mut HashSet<u32>,
-    ) {
-        if depth >= max_depth {
-            return;
-        }
-        let child_ids: Vec<u32> = {
-            let Some(entries) = val.dict_entries_mut() else {
-                return;
-            };
-            let Some((_, arr_val)) = entries.iter_mut().find(|(k, _)| k.as_slice() == key) else {
-                return;
-            };
-            let PdfVal::Array(items) = arr_val else {
-                return;
-            };
-            items.retain(|it| !matches!(it, PdfVal::Null));
-            items.iter().filter_map(PdfVal::as_ref_num).collect()
-        };
-        for cid in child_ids {
-            if !visited.insert(cid) {
-                continue;
+/// Resolve a `PdfVal` that may be an indirect reference from either `builder` or `base_xref`.
+fn resolve_pdf_val(
+    builder: &PdfBuilder,
+    base_xref: Option<&XRef>,
+    val: &PdfVal,
+    max_depth: usize,
+) -> Result<Option<(Option<(u32, u16)>, PdfVal)>> {
+    match val {
+        PdfVal::Ref(id, gen) => {
+            if let Some(obj) = builder.get_object(*id) {
+                return Ok(Some((Some((*id, builder.object_gen(*id))), obj.clone())));
             }
-            let Some(mut obj) = builder.get_object(cid).cloned() else {
-                continue;
-            };
-            clean_array_in_val(builder, &mut obj, b"Kids", depth + 1, max_depth, visited);
-            builder.set_object(cid, obj);
+            if let Some(xref) = base_xref {
+                let oid = ObjectIdentifier::new(*id, i32::from(*gen));
+                if let Some(raw) = xref.get::<HObject<'_>>(oid) {
+                    let converted =
+                        convert_maybe_ref_preserving(MaybeRef::NotRef(raw), 0, max_depth)?;
+                    return Ok(Some((Some((*id, *gen)), converted)));
+                }
+            }
+            Ok(None)
         }
-    }
-
-    if let Some(af_id) = acro_ref_id {
-        if let Some(mut af) = builder.get_object(af_id).cloned() {
-            clean_array_in_val(builder, &mut af, b"Fields", 0, max_depth, &mut visited);
-            builder.set_object(af_id, af);
-        }
-    } else if let Some(mut af) = catalog.dict_remove(b"AcroForm") {
-        clean_array_in_val(builder, &mut af, b"Fields", 0, max_depth, &mut visited);
-        catalog.dict_set(b"AcroForm", af);
+        other => Ok(Some((None, other.clone()))),
     }
 }
 
-fn apply_slot_overrides(builder: &mut PdfBuilder, pid: u32, slot: &PageSlot) {
-    let Some(page_val) = builder.get_object_mut(pid) else {
-        return;
+/// True if a PDF explicit destination array `[page_ref /Fit ...]` targets a deleted/null page.
+fn dest_array_is_dangling(val: &PdfVal, surviving_pages: &HashSet<u32>) -> bool {
+    let PdfVal::Array(items) = val else {
+        return false;
     };
+    match items.first() {
+        Some(PdfVal::Null) => true,
+        Some(PdfVal::Ref(id, _)) => !surviving_pages.contains(id),
+        _ => false,
+    }
+}
+
+/// True if an action dictionary (`/S /GoTo` with `/D [...]`) targets a deleted/null page.
+fn action_is_dangling_goto(
+    builder: &PdfBuilder,
+    base_xref: Option<&XRef>,
+    action_val: &PdfVal,
+    surviving_pages: &HashSet<u32>,
+    max_depth: usize,
+) -> Result<bool> {
+    let Some((_, resolved)) = resolve_pdf_val(builder, base_xref, action_val, max_depth)? else {
+        return Ok(false);
+    };
+    let is_goto = resolved
+        .dict_get(b"S")
+        .is_some_and(|v| matches!(v, PdfVal::Name(n) if n.as_slice() == b"GoTo"));
+    if !is_goto {
+        return Ok(false);
+    }
+    let Some(d_val) = resolved.dict_get(b"D") else {
+        return Ok(false);
+    };
+    let Some((_, d_resolved)) = resolve_pdf_val(builder, base_xref, d_val, max_depth)? else {
+        return Ok(false);
+    };
+    Ok(dest_array_is_dangling(&d_resolved, surviving_pages))
+}
+
+/// Clean dangling destination entries inside a PDF `/Dests` dict or `/Names /Dests` name tree.
+fn clean_dests_tree(
+    builder: &mut PdfBuilder,
+    base_xref: Option<&XRef>,
+    val: &mut PdfVal,
+    surviving_pages: &HashSet<u32>,
+    depth: usize,
+    max_depth: usize,
+    visited: &mut HashSet<u32>,
+) -> Result<()> {
+    if depth >= max_depth {
+        return Ok(());
+    }
+    if let Some(entries) = val.dict_entries_mut() {
+        // Handle `/Names [k1 v1 k2 v2 ...]` name-tree leaf array.
+        if let Some((_, names_val)) = entries.iter_mut().find(|(k, _)| k.as_slice() == b"Names") {
+            let resolved_names = resolve_pdf_val(builder, base_xref, names_val, max_depth)?;
+            if let Some((ref_info, PdfVal::Array(arr))) = resolved_names {
+                let mut filtered = Vec::with_capacity(arr.len());
+                let mut changed = false;
+                let mut i = 0usize;
+                while i + 1 < arr.len() {
+                    let k = &arr[i];
+                    let v = &arr[i + 1];
+                    let dangling = match resolve_pdf_val(builder, base_xref, v, max_depth)? {
+                        Some((_, d @ PdfVal::Array(_))) => dest_array_is_dangling(&d, surviving_pages),
+                        Some((_, d @ PdfVal::Dict(_))) => d
+                            .dict_get(b"D")
+                            .is_some_and(|dv| dest_array_is_dangling(dv, surviving_pages)),
+                        _ => false,
+                    };
+                    if dangling {
+                        changed = true;
+                    } else {
+                        filtered.push(k.clone());
+                        filtered.push(v.clone());
+                    }
+                    i += 2;
+                }
+                if changed {
+                    if let Some((oid, gen)) = ref_info {
+                        builder.set_object_with_gen(oid, gen, PdfVal::Array(filtered));
+                    } else {
+                        *names_val = PdfVal::Array(filtered);
+                    }
+                }
+            }
+        }
+        // Handle `/Kids [...]` name-tree intermediate nodes.
+        let kid_refs: Vec<PdfVal> = entries
+            .iter()
+            .find(|(k, _)| k.as_slice() == b"Kids")
+            .and_then(|(_, v)| match v {
+                PdfVal::Array(a) => Some(a.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        for kr in kid_refs {
+            if let Some((Some((kid_id, kid_gen)), mut kid_obj)) =
+                resolve_pdf_val(builder, base_xref, &kr, max_depth)?
+            {
+                if visited.insert(kid_id) {
+                    clean_dests_tree(
+                        builder,
+                        base_xref,
+                        &mut kid_obj,
+                        surviving_pages,
+                        depth + 1,
+                        max_depth,
+                        visited,
+                    )?;
+                    builder.set_object_with_gen(kid_id, kid_gen, kid_obj);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Semantically clean dangling deleted-page destinations on surviving pages' annotations and
+/// `/Catalog` (`/OpenAction`, `/Dests`, `/Names /Dests`), and recursively clean both direct and
+/// indirect `/AcroForm /Fields` and field `/Kids` arrays (dropping empty non-widget branches and
+/// removing `/AcroForm` if no fields remain).
+#[allow(clippy::too_many_arguments)]
+fn clean_deleted_page_refs_and_acroform(
+    builder: &mut PdfBuilder,
+    page_ids: &[u32],
+    catalog: &mut PdfVal,
+    surviving_pages: &HashSet<u32>,
+    deleted_annot_ids: &HashSet<u32>,
+    base_xref: Option<&XRef>,
+    base_gens: Option<&HashMap<u32, u16>>,
+    max_depth: usize,
+) -> Result<()> {
+    // 1. Clean dangling `/Dest` and `/A /GoTo` targets on every surviving page's annotations.
+    for &pid in page_ids {
+        let Some(page_obj) = builder.get_object(pid).cloned() else {
+            continue;
+        };
+        let Some(annots_val) = page_obj.dict_get(b"Annots").cloned() else {
+            continue;
+        };
+        let Some((annots_ref_info, PdfVal::Array(mut annots_items))) =
+            resolve_pdf_val(builder, base_xref, &annots_val, max_depth)?
+        else {
+            continue;
+        };
+        let mut annots_changed = false;
+        let mut cleaned_annots = Vec::with_capacity(annots_items.len());
+        for item in annots_items.drain(..) {
+            if matches!(item, PdfVal::Null) {
+                annots_changed = true;
+                continue;
+            }
+            if let Some((ref_info, mut adict)) =
+                resolve_pdf_val(builder, base_xref, &item, max_depth)?
+            {
+                let mut modified = false;
+                if let Some(dest_v) = adict.dict_get(b"Dest").cloned() {
+                    if let Some((_, d_res)) =
+                        resolve_pdf_val(builder, base_xref, &dest_v, max_depth)?
+                    {
+                        if dest_array_is_dangling(&d_res, surviving_pages) {
+                            adict.dict_remove(b"Dest");
+                            modified = true;
+                        }
+                    }
+                }
+                if let Some(act_v) = adict.dict_get(b"A").cloned() {
+                    if action_is_dangling_goto(
+                        builder,
+                        base_xref,
+                        &act_v,
+                        surviving_pages,
+                        max_depth,
+                    )? {
+                        adict.dict_remove(b"A");
+                        modified = true;
+                    }
+                }
+                if modified {
+                    if let Some((aid, mut agen)) = ref_info {
+                        if let Some(gens) = base_gens {
+                            if let Some(&g) = gens.get(&aid) {
+                                agen = g;
+                            }
+                        }
+                        builder.set_object_with_gen(aid, agen, adict);
+                        cleaned_annots.push(PdfVal::Ref(aid, agen));
+                    } else {
+                        cleaned_annots.push(adict);
+                        annots_changed = true;
+                    }
+                } else {
+                    cleaned_annots.push(item);
+                }
+            } else {
+                cleaned_annots.push(item);
+            }
+        }
+        if annots_changed {
+            if let Some((arr_id, arr_gen)) = annots_ref_info {
+                builder.set_object_with_gen(arr_id, arr_gen, PdfVal::Array(cleaned_annots));
+            } else if let Some(p_mut) = builder.get_object_mut(pid) {
+                p_mut.dict_set(b"Annots", PdfVal::Array(cleaned_annots));
+            }
+        }
+    }
+
+    // 2. Clean `/Catalog /OpenAction` if it points to a deleted page.
+    if let Some(oa) = catalog.dict_get(b"OpenAction").cloned() {
+        let oa_dangling = if let Some((_, oa_res)) =
+            resolve_pdf_val(builder, base_xref, &oa, max_depth)?
+        {
+            dest_array_is_dangling(&oa_res, surviving_pages)
+                || action_is_dangling_goto(builder, base_xref, &oa_res, surviving_pages, max_depth)?
+        } else {
+            false
+        };
+        if oa_dangling {
+            catalog.dict_remove(b"OpenAction");
+        }
+    }
+
+    // 3. Clean `/Catalog /Dests` dict and `/Catalog /Names /Dests` name tree.
+    if let Some(dests_v) = catalog.dict_get(b"Dests").cloned() {
+        if let Some((ref_info, mut d_obj)) =
+            resolve_pdf_val(builder, base_xref, &dests_v, max_depth)?
+        {
+            if let Some(entries) = d_obj.dict_entries_mut() {
+                let orig_len = entries.len();
+                entries.retain(|(_, v)| !dest_array_is_dangling(v, surviving_pages));
+                if entries.len() != orig_len {
+                    if let Some((did, dgen)) = ref_info {
+                        builder.set_object_with_gen(did, dgen, d_obj);
+                    } else {
+                        catalog.dict_set(b"Dests", d_obj);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(names_v) = catalog.dict_get(b"Names").cloned() {
+        if let Some((names_ref, mut names_obj)) =
+            resolve_pdf_val(builder, base_xref, &names_v, max_depth)?
+        {
+            if let Some(dests_tree_v) = names_obj.dict_get(b"Dests").cloned() {
+                if let Some((dt_ref, mut dt_obj)) =
+                    resolve_pdf_val(builder, base_xref, &dests_tree_v, max_depth)?
+                {
+                    let mut visited = HashSet::new();
+                    clean_dests_tree(
+                        builder,
+                        base_xref,
+                        &mut dt_obj,
+                        surviving_pages,
+                        0,
+                        max_depth,
+                        &mut visited,
+                    )?;
+                    if let Some((dt_id, dt_gen)) = dt_ref {
+                        builder.set_object_with_gen(dt_id, dt_gen, dt_obj);
+                    } else {
+                        names_obj.dict_set(b"Dests", dt_obj);
+                        if let Some((nid, ngen)) = names_ref {
+                            builder.set_object_with_gen(nid, ngen, names_obj);
+                        } else {
+                            catalog.dict_set(b"Names", names_obj);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Recursively clean `/AcroForm /Fields` and field `/Kids` (BOTH direct and indirect arrays!),
+    // dropping `Null`, deleted widgets, empty non-widget branches, and empty `/AcroForm`.
+    #[allow(clippy::too_many_arguments)]
+    fn clean_field_list(
+        builder: &mut PdfBuilder,
+        base_xref: Option<&XRef>,
+        base_gens: Option<&HashMap<u32, u16>>,
+        parent_dict: &mut PdfVal,
+        key: &[u8],
+        surviving_pages: &HashSet<u32>,
+        deleted_annot_ids: &HashSet<u32>,
+        depth: usize,
+        max_depth: usize,
+        visited: &mut HashSet<u32>,
+    ) -> Result<(bool, usize)> {
+        if depth >= max_depth {
+            return Ok((false, 0));
+        }
+        let Some(arr_val) = parent_dict.dict_get(key).cloned() else {
+            return Ok((false, 0));
+        };
+        let Some((arr_ref_info, PdfVal::Array(items))) =
+            resolve_pdf_val(builder, base_xref, &arr_val, max_depth)?
+        else {
+            return Ok((false, 0));
+        };
+
+        let mut kept = Vec::with_capacity(items.len());
+        let mut changed = false;
+
+        for item in items {
+            if matches!(item, PdfVal::Null) {
+                changed = true;
+                continue;
+            }
+            if let PdfVal::Ref(fid, _) = item {
+                if deleted_annot_ids.contains(&fid) {
+                    changed = true;
+                    continue;
+                }
+            }
+            let Some((f_ref_info, mut f_obj)) =
+                resolve_pdf_val(builder, base_xref, &item, max_depth)?
+            else {
+                changed = true;
+                continue;
+            };
+            // Check if this widget's `/P` page reference points to null or a deleted page.
+            if let Some(p_val) = f_obj.dict_get(b"P") {
+                let p_dead = match p_val {
+                    PdfVal::Null => true,
+                    PdfVal::Ref(pid, _) => !surviving_pages.contains(pid),
+                    _ => false,
+                };
+                if p_dead {
+                    changed = true;
+                    continue;
+                }
+            }
+            let had_kids = f_obj.dict_get(b"Kids").is_some();
+            let has_own_rect = f_obj.dict_get(b"Rect").is_some();
+            let mut obj_changed = false;
+            let mut surviving_kids = 0usize;
+            if had_kids {
+                let can_recurse = match f_ref_info {
+                    Some((fid, _)) => visited.insert(fid),
+                    None => true,
+                };
+                if can_recurse {
+                    let (kc, count) = clean_field_list(
+                        builder,
+                        base_xref,
+                        base_gens,
+                        &mut f_obj,
+                        b"Kids",
+                        surviving_pages,
+                        deleted_annot_ids,
+                        depth + 1,
+                        max_depth,
+                        visited,
+                    )?;
+                    obj_changed |= kc;
+                    surviving_kids = count;
+                } else {
+                    surviving_kids = 1;
+                }
+            }
+            // Drop non-widget container branches whose `/Kids` all vanished.
+            if had_kids && surviving_kids == 0 && !has_own_rect {
+                changed = true;
+                continue;
+            }
+            if obj_changed {
+                if let Some((fid, mut fgen)) = f_ref_info {
+                    if let Some(gens) = base_gens {
+                        if let Some(&g) = gens.get(&fid) {
+                            fgen = g;
+                        }
+                    }
+                    builder.set_object_with_gen(fid, fgen, f_obj);
+                    kept.push(PdfVal::Ref(fid, fgen));
+                } else {
+                    kept.push(f_obj);
+                    changed = true;
+                }
+            } else {
+                kept.push(item);
+            }
+        }
+
+        let remaining = kept.len();
+        if changed {
+            if let Some((aid, mut agen)) = arr_ref_info {
+                if let Some(gens) = base_gens {
+                    if let Some(&g) = gens.get(&aid) {
+                        agen = g;
+                    }
+                }
+                builder.set_object_with_gen(aid, agen, PdfVal::Array(kept));
+            } else {
+                parent_dict.dict_set(key, PdfVal::Array(kept));
+            }
+        }
+        Ok((changed, remaining))
+    }
+
+    if let Some(af_val) = catalog.dict_get(b"AcroForm").cloned() {
+        if let Some((af_ref_info, mut af_obj)) =
+            resolve_pdf_val(builder, base_xref, &af_val, max_depth)?
+        {
+            let mut visited = HashSet::new();
+            let (changed, remaining) = clean_field_list(
+                builder,
+                base_xref,
+                base_gens,
+                &mut af_obj,
+                b"Fields",
+                surviving_pages,
+                deleted_annot_ids,
+                0,
+                max_depth,
+                &mut visited,
+            )?;
+            if remaining == 0 && af_obj.dict_get(b"Fields").is_some() {
+                catalog.dict_remove(b"AcroForm");
+            } else if changed {
+                if let Some((af_id, mut af_gen)) = af_ref_info {
+                    if let Some(gens) = base_gens {
+                        if let Some(&g) = gens.get(&af_id) {
+                            af_gen = g;
+                        }
+                    }
+                    builder.set_object_with_gen(af_id, af_gen, af_obj);
+                } else {
+                    catalog.dict_set(b"AcroForm", af_obj);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn apply_slot_overrides(builder: &mut PdfBuilder, pid: u32, slot: &PageSlot) {
     if slot.rotation_delta != 0 {
-        let cur = page_val
-            .dict_get(b"Rotate")
-            .and_then(PdfVal::as_i64)
+        let cur = builder
+            .get_object(pid)
+            .and_then(|p| p.dict_get(b"Rotate"))
+            .and_then(|v| match v {
+                PdfVal::Ref(rid, _) => builder.get_object(*rid).and_then(PdfVal::as_i64),
+                other => other.as_i64(),
+            })
             .unwrap_or(0);
         let eff = (cur + i64::from(slot.rotation_delta)).rem_euclid(360);
-        page_val.dict_set(b"Rotate", PdfVal::Int(eff));
+        if let Some(page_val) = builder.get_object_mut(pid) {
+            page_val.dict_set(b"Rotate", PdfVal::Int(eff));
+        }
     }
     if let Some(crop) = slot.crop_override {
-        page_val.dict_set(b"CropBox", crop.to_pdf_val());
+        if let Some(page_val) = builder.get_object_mut(pid) {
+            page_val.dict_set(b"CropBox", crop.to_pdf_val());
+        }
     }
 }
 
@@ -2988,8 +3763,14 @@ pub(crate) fn apply_overlays_compact_preserving(
     catalog.dict_set(b"Type", PdfVal::name(b"Catalog"));
     catalog.dict_set(b"Pages", PdfVal::obj_ref(pages_id));
 
-    let outline_forest =
-        extract_remapped_outline_forest(doc, &src_id_to_dst, &old_idx_to_dst, true, limits)?;
+    let outline_forest = extract_remapped_outline_forest(
+        doc,
+        &src_id_to_dst,
+        &old_idx_to_dst,
+        true,
+        Some((&mut copier, &mut builder)),
+        limits,
+    )?;
     if let Some(outlines_id) = write_outline_forest(&mut builder, &outline_forest)? {
         catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
     }
@@ -3027,6 +3808,7 @@ pub(crate) fn apply_overlays_compact_preserving(
 /// pruning deleted pages and dangling destinations cleanly.
 #[tracing::instrument(level = "info", skip(doc, selected), fields(count = selected.len()))]
 pub fn extract_pages(doc: &Document, selected: &[usize]) -> Result<Vec<u8>> {
+    ensure_not_truncated(doc, "extract pages")?;
     if selected.is_empty() {
         return Err(Error::InvalidPdf("extract_pages requires at least one page".to_string()));
     }
@@ -3122,8 +3904,36 @@ pub fn extract_pages(doc: &Document, selected: &[usize]) -> Result<Vec<u8>> {
         (b"Pages".to_vec(), PdfVal::obj_ref(pages_id)),
     ]);
 
-    let outline_forest =
-        extract_remapped_outline_forest(doc, &src_id_to_dst, &old_idx_to_dst, false, limits)?;
+    // Preserve filtered `/AcroForm` on extracted documents so interactive form fields on
+    // extracted pages remain functional while fields from excluded pages are cleanly pruned!
+    if let Some(src_cat) = src_pdf.xref().get::<HDict<'_>>(src_pdf.xref().root_id()) {
+        if let Some(raw_af) = src_cat.get_raw::<HObject<'_>>(b"AcroForm") {
+            let af_val = copier.convert_maybe_ref(raw_af, &mut builder, 1)?;
+            catalog.dict_set(b"AcroForm", af_val);
+        }
+    }
+
+    let surviving_dst_pages: HashSet<u32> = page_ids.iter().copied().collect();
+    let empty_deleted: HashSet<u32> = HashSet::new();
+    clean_deleted_page_refs_and_acroform(
+        &mut builder,
+        &page_ids,
+        &mut catalog,
+        &surviving_dst_pages,
+        &empty_deleted,
+        None,
+        None,
+        limits.max_depth,
+    )?;
+
+    let outline_forest = extract_remapped_outline_forest(
+        doc,
+        &src_id_to_dst,
+        &old_idx_to_dst,
+        false,
+        Some((&mut copier, &mut builder)),
+        limits,
+    )?;
     if let Some(outlines_id) = write_outline_forest(&mut builder, &outline_forest)? {
         catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
     }
@@ -3181,6 +3991,7 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
                 pages,
                 bookmark_title,
             } => {
+                ensure_not_truncated(doc, "merge PDF")?;
                 let selected: Vec<usize> = match pages {
                     Some(list) => {
                         for &p in *list {
@@ -3193,16 +4004,7 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
                         }
                         list.to_vec()
                     }
-                    None => {
-                        if doc.has_unexposed_pages() {
-                            return Err(Error::BudgetExceeded(format!(
-                                "cannot merge all pages of truncated PDF ({} of {} pages exposed); specify explicit pages or increase max_pages",
-                                doc.page_count(),
-                                doc.total_pages()
-                            )));
-                        }
-                        (0..doc.page_count()).collect()
-                    }
+                    None => (0..doc.page_count()).collect(),
                 };
                 if selected.is_empty() {
                     continue;
@@ -3250,6 +4052,7 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
                     &src_id_to_dst,
                     &old_idx_to_dst,
                     false,
+                    Some((&mut copier, &mut builder)),
                     limits,
                 )?;
                 if !bookmark_title.trim().is_empty() {
@@ -3457,6 +4260,7 @@ pub fn split_by_bookmarks(doc: &Document) -> Result<Vec<(String, Vec<u8>)>> {
 
 /// Split `doc` according to explicit 1-based range strings (e.g. `["1-3", "4-6", "7"]`).
 pub fn split_by_ranges(doc: &Document, range_specs: &[&str]) -> Result<Vec<Vec<u8>>> {
+    ensure_not_truncated(doc, "split PDF by ranges")?;
     if range_specs.is_empty() {
         return Err(Error::InvalidPdf("split_by_ranges requires at least one range".to_string()));
     }
@@ -4234,5 +5038,205 @@ mod tests {
         let dest_items: Vec<HObject<'_>> = dest.iter::<HObject<'_>>().collect();
         assert_eq!(dest_items.len(), 5, "/XYZ [page /XYZ 0 700 1.5] must stay intact");
         assert!(matches!(dest_items[1], HObject::Name(ref n) if n.as_ref() == b"XYZ"));
+    }
+
+    #[test]
+    fn round2_incremental_replace_preserves_incoming_links_and_overlay_follows_moved_slot() {
+        // 3-page PDF where page 1 has a link targeting page 2 (`4 0 R`).
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = raw.len();
+        raw.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>\nendobj\n");
+        let off3 = raw.len();
+        raw.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Annots [6 0 R] >>\nendobj\n",
+        );
+        let off4 = raw.len();
+        raw.extend_from_slice(
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>\nendobj\n",
+        );
+        let off5 = raw.len();
+        raw.extend_from_slice(
+            b"5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>\nendobj\n",
+        );
+        let off6 = raw.len();
+        raw.extend_from_slice(
+            b"6 0 obj\n<< /Type /Annot /Subtype /Link /Rect [10 10 100 50] /Dest [4 0 R /Fit] >>\nendobj\n",
+        );
+        let xref_off = raw.len();
+        raw.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+        for off in [off1, off2, off3, off4, off5, off6] {
+            raw.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        raw.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R >>\n");
+        raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        // Replacement source PDF
+        let rep_raw = make_labeled_multi_page_pdf(&["NEW PAGE TWO"], false);
+        let rep_doc = Arc::new(Document::open(rep_raw, Limits::standalone()).unwrap());
+
+        // P1-02: Replace page 2 (index 1) and save incrementally -> link on page 1 must STILL jump to page 2!
+        let mut session = EditSession::open(raw.clone(), Limits::standalone()).unwrap();
+        session.replace_pages(&[1], rep_doc, &[0]).unwrap();
+        let inc = session.save_bytes(SaveMode::Incremental).unwrap();
+        let reopened = Document::open(inc, Limits::standalone()).unwrap();
+        assert!(reopened.page_text(1).unwrap().text.contains("NEW PAGE TWO"));
+        let link = reopened
+            .link_at(0, 50.0, 370.0)
+            .unwrap()
+            .expect("incoming link on page 1 must survive incremental replacement");
+        assert_eq!(link.target, crate::security::LinkTarget::InternalPage(1));
+
+        // P1-10: Apply Bates to page index 1, then move page index 1 to index 0 -> Bates must follow it to index 0!
+        let mut sess2 = EditSession::open(raw, Limits::standalone()).unwrap();
+        sess2.add_overlay(OverlayLayer::Bates(crate::overlay::BatesConfig {
+            prefix: "FOLLOW-".to_string(),
+            start_number: 1,
+            digits: 2,
+            pages: Some(vec![1]),
+            ..Default::default()
+        }));
+        sess2.move_pages(&[1], 0).unwrap();
+        let moved_bytes = sess2.save_bytes(SaveMode::Compact).unwrap();
+        let moved_doc = Document::open(moved_bytes, Limits::standalone()).unwrap();
+        assert!(
+            moved_doc.page_text(0).unwrap().text.contains("FOLLOW-01"),
+            "overlay must follow moved page to index 0"
+        );
+        assert!(
+            !moved_doc.page_text(1).unwrap().text.contains("FOLLOW-01"),
+            "unselected page shifted to index 1 must NOT receive the overlay"
+        );
+        // Undo restores original page order AND overlay binding to index 1!
+        assert!(sess2.undo());
+        let undone_bytes = sess2.save_bytes(SaveMode::Compact).unwrap();
+        let undone_doc = Document::open(undone_bytes, Limits::standalone()).unwrap();
+        assert!(undone_doc.page_text(1).unwrap().text.contains("FOLLOW-01"));
+        assert!(!undone_doc.page_text(0).unwrap().text.contains("FOLLOW-01"));
+    }
+
+    #[test]
+    fn round2_delete_cleans_dangling_dest_and_indirect_acroform_and_duplicate_extract_splits_annots() {
+        // 2-page PDF:
+        // - page 1 has link `/Dest [4 0 R /XYZ null null null]` targeting page 2 + widget 7
+        // - page 2 has widget 8
+        // - `/AcroForm /Fields` is an INDIRECT array `10 0 R` -> `[7 0 R 8 0 R]`
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm 9 0 R >>\nendobj\n");
+        let off2 = raw.len();
+        raw.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n");
+        let off3 = raw.len();
+        raw.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Annots [6 0 R 7 0 R] >>\nendobj\n",
+        );
+        let off4 = raw.len();
+        raw.extend_from_slice(
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Annots [8 0 R] >>\nendobj\n",
+        );
+        let off6 = raw.len();
+        raw.extend_from_slice(
+            b"6 0 obj\n<< /Type /Annot /Subtype /Link /Rect [10 10 100 50] /Dest [4 0 R /XYZ null null null] >>\nendobj\n",
+        );
+        let off7 = raw.len();
+        raw.extend_from_slice(
+            b"7 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (KeepField) /Rect [10 60 100 90] /P 3 0 R >>\nendobj\n",
+        );
+        let off8 = raw.len();
+        raw.extend_from_slice(
+            b"8 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (DropField) /Rect [10 60 100 90] /P 4 0 R >>\nendobj\n",
+        );
+        let off9 = raw.len();
+        raw.extend_from_slice(b"9 0 obj\n<< /Fields 10 0 R >>\nendobj\n");
+        let off10 = raw.len();
+        raw.extend_from_slice(b"10 0 obj\n[7 0 R 8 0 R]\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(b"xref\n0 11\n0000000000 65535 f \n");
+        let offs = [
+            (1, off1), (2, off2), (3, off3), (4, off4),
+            (6, off6), (7, off7), (8, off8), (9, off9), (10, off10),
+        ];
+        for id in 1..11 {
+            if let Some((_, o)) = offs.iter().find(|&&(k, _)| k == id) {
+                raw.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+            } else {
+                raw.extend_from_slice(b"0000000000 65535 f \n");
+            }
+        }
+        raw.extend_from_slice(b"trailer\n<< /Size 11 /Root 1 0 R >>\n");
+        raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        // P1-03: Delete page 2 in Compact mode -> no `[null /XYZ ...]`, indirect /Fields has only KeepField!
+        let mut sess = EditSession::open(raw.clone(), Limits::standalone()).unwrap();
+        sess.delete_pages(&[1]).unwrap();
+        let compact = sess.save_bytes(SaveMode::Compact).unwrap();
+        let cdoc = Document::open(compact, Limits::standalone()).unwrap();
+        let cxref = cdoc.raw_pdf().xref();
+        let p0_annots = cdoc.raw_pdf().pages()[0].raw().get::<HArray<'_>>(b"Annots").unwrap();
+        for a in p0_annots.iter::<HDict<'_>>() {
+            assert!(
+                a.get::<HArray<'_>>(b"Dest").is_none(),
+                "dangling [null /XYZ ...] destination must be stripped cleanly"
+            );
+        }
+        let ccat = cxref.get::<HDict<'_>>(cxref.root_id()).unwrap();
+        let caf = ccat.get::<HDict<'_>>(b"AcroForm").unwrap();
+        let cfields = caf.get::<HArray<'_>>(b"Fields").unwrap();
+        assert_eq!(cfields.raw_iter().count(), 1, "indirect /Fields must drop pruned widget");
+
+        // P1-03 + P2-04: Extract `--pages 1,1` preserves /AcroForm AND allocates distinct annotation IDs!
+        let src_doc = Document::open(raw, Limits::standalone()).unwrap();
+        let dup = extract_pages(&src_doc, &[0, 0]).unwrap();
+        let ddoc = Document::open(dup, Limits::standalone()).unwrap();
+        let dxref = ddoc.raw_pdf().xref();
+        assert!(
+            dxref
+                .get::<HDict<'_>>(dxref.root_id())
+                .unwrap()
+                .get::<HDict<'_>>(b"AcroForm")
+                .is_some(),
+            "extract_pages must preserve filtered /AcroForm"
+        );
+        let a0: Vec<ObjectIdentifier> = ddoc.raw_pdf().pages()[0]
+            .raw()
+            .get::<HArray<'_>>(b"Annots")
+            .unwrap()
+            .raw_iter()
+            .filter_map(|e| match e {
+                MaybeRef::Ref(r) => Some(r.into()),
+                _ => None,
+            })
+            .collect();
+        let a1: Vec<ObjectIdentifier> = ddoc.raw_pdf().pages()[1]
+            .raw()
+            .get::<HArray<'_>>(b"Annots")
+            .unwrap()
+            .raw_iter()
+            .filter_map(|e| match e {
+                MaybeRef::Ref(r) => Some(r.into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(a0.len(), 2);
+        assert_eq!(a1.len(), 2);
+        for id in &a0 {
+            assert!(!a1.contains(id), "duplicated extracted pages must not share annotation objects");
+        }
+
+        // P2-10: upsert_page_label_range starting after page 0 synthesizes page 0 decimal range!
+        let multi = make_labeled_multi_page_pdf(&["A", "B", "C", "D"], false);
+        let mut lsess = EditSession::open(multi, Limits::standalone()).unwrap();
+        lsess
+            .upsert_page_label_range(PageLabelRange::new(2, PageLabelStyle::LowerRoman, "", 1))
+            .unwrap();
+        let lbytes = lsess.save_bytes(SaveMode::Compact).unwrap();
+        let ldoc = Document::open(lbytes, Limits::standalone()).unwrap();
+        let labels = read_page_labels(&ldoc);
+        assert_eq!(labels[0].start_page, 0, "/PageLabels tree must start at page 0");
+        assert_eq!(format_page_label(&labels, 0), "1");
+        assert_eq!(format_page_label(&labels, 2), "i");
     }
 }

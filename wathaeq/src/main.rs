@@ -21,7 +21,7 @@
 //!   wathaeq export-images [--format png|jpeg|webp] [--dpi <72..600>] [--pages <range>] [--transparent] [--grayscale] -o <out_dir> <in.pdf>
 //!   wathaeq export-text [--format txt|md|html] [--pages <range>] -o <out_file> <in.pdf>
 //!   wathaeq extract-images [--pages <range>] -o <out_dir> <in.pdf>
-//!   wathaeq impose [--booklet] [--n-up <1|2|4|6|9>] [--scale fit|actual|shrink] [--margin <pt>] [--no-annotations] [--rtl] [--paper a4|letter|legal] [--landscape] -o <out.pdf> <in.pdf>
+//!   wathaeq impose [--booklet] [--n-up <1|2|4|6|9>] [--scale fit|actual|shrink] [--margin <pt>] [--no-annotations] [--grayscale] [--rtl] [--paper a4|letter|legal] [--landscape] -o <out.pdf> <in.pdf>
 
 #![forbid(unsafe_code)]
 
@@ -37,11 +37,12 @@ use wathaeq_core::logging::{default_log_dir, init_file_logging};
 use wathaeq_core::{
     classify_link, export_text_to_writer, extract_embedded_images, extract_pages, impose_for_print,
     merge_sources, parse_page_list_ordered, parse_page_selection, sanitize_external_url,
-    split_by_bookmarks, split_by_ranges, split_by_size, split_every_n, strip_wathaeq_overlays,
-    write_atomic, write_atomic_stream, BatesConfig, CropSpec, Document, EditSession, Error,
-    HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput, NUpLayout, OverlayKind,
-    OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle, PageSize, PrintOptions,
-    PrintScale, SaveMode, SaveOptions, TextExportFormat, WatermarkConfig, WatermarkContent,
+    split_by_bookmarks, split_by_ranges, split_by_size, split_every_n,
+    strip_wathaeq_overlays_with_options, write_atomic, write_atomic_stream, BatesConfig, CropSpec,
+    Document, EditSession, Error, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput,
+    NUpLayout, OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle,
+    PageSize, PrintOptions, PrintScale, SaveMode, SaveOptions, TextExportFormat, WatermarkConfig,
+    WatermarkContent,
 };
 use wathaeq_render::{
     export_pages_to_images_with, render_checked, ImageExportOptions, RenderOptions,
@@ -70,6 +71,19 @@ const SUBCOMMANDS: &[&str] = &[
     "extract-images",
     "impose",
 ];
+
+fn is_password_flag_token(arg: &str) -> bool {
+    arg == "--password"
+        || arg.starts_with("--password=")
+        || arg == "-p"
+        || arg.starts_with("-p=")
+}
+
+fn looks_like_negative_number(s: &str) -> bool {
+    s.strip_prefix('-')
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_digit() || c == '.')
+}
 
 fn redact_arg_for_error(arg: &str) -> String {
     if arg.starts_with("--password=") {
@@ -114,9 +128,7 @@ fn validate_lang(val: &str) -> Result<String, String> {
     {
         Ok(lower)
     } else {
-        Err(format!(
-            "unsupported --lang value '{val}' (supported: en, ar)"
-        ))
+        Err("unsupported --lang value (supported: en, ar)".to_string())
     }
 }
 
@@ -136,9 +148,7 @@ where
         if let Some(val) = arg.strip_prefix("--lang=") {
             lang = Some(validate_lang(val)?);
         } else if arg == "--lang" {
-            let val = args
-                .next()
-                .ok_or_else(|| "--lang requires a value (en or ar)".to_string())?;
+            let val = next_flag_val(&mut args, "--lang")?;
             lang = Some(validate_lang(&val)?);
         } else if let Some(val) = arg.strip_prefix("--password=") {
             password = Some(val.to_string());
@@ -148,32 +158,24 @@ where
                 .ok_or_else(|| "--password requires a value".to_string())?;
             password = Some(val);
         } else if arg == "--render-png" {
-            let out = args
-                .next()
-                .ok_or_else(|| "--render-png requires an output path".to_string())?;
+            let out = next_flag_val(&mut args, "--render-png")?;
             render_png = Some(PathBuf::from(out));
         } else if arg == "--page" {
-            let p = args
-                .next()
-                .ok_or_else(|| "--page requires a 1-based page number".to_string())?;
+            let p = next_flag_val(&mut args, "--page")?;
             let parsed = p
                 .parse::<usize>()
-                .map_err(|_| format!("invalid --page value: {p}"))?;
+                .map_err(|_| "invalid --page value (expected positive integer)".to_string())?;
             if parsed == 0 {
                 return Err("--page must be >= 1 (1-based page index)".to_string());
             }
             page = parsed;
         } else if arg == "--scale" {
-            let s = args
-                .next()
-                .ok_or_else(|| "--scale requires a positive finite float".to_string())?;
+            let s = next_flag_val(&mut args, "--scale")?;
             let parsed = s
                 .parse::<f32>()
-                .map_err(|_| format!("invalid --scale value: {s}"))?;
+                .map_err(|_| "invalid --scale value (expected positive number)".to_string())?;
             if !parsed.is_finite() || parsed <= 0.0 || parsed > 8.0 {
-                return Err(format!(
-                    "--scale must be finite and within (0.0, 8.0], got: {s}"
-                ));
+                return Err("--scale must be finite and within (0.0, 8.0]".to_string());
             }
             scale = parsed;
         } else if arg == "--help" || arg == "-h" {
@@ -260,8 +262,19 @@ fn normalized_identity(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Return true if `input` and `output` refer to the same filesystem target (protecting source PDFs).
+/// Return true if `input` and `output` refer to the same filesystem target (protecting source PDFs),
+/// comparing native `(dev, ino)` identities for existing paths (catching hard links) and falling
+/// back to canonicalized paths for nonexistent output targets.
 fn same_file_target(input: &Path, output: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(input), std::fs::metadata(output)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
     let a = normalized_identity(input);
     let b = normalized_identity(output);
     #[cfg(windows)]
@@ -312,7 +325,40 @@ fn open_external_link_safely(raw_url: &str) {
 // ============================================================================
 
 fn next_flag_val(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
-    args.next().ok_or_else(|| format!("{flag} requires a value"))
+    next_flag_val_ex(args, flag, false, false)
+}
+
+fn next_signed_flag_val(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+) -> Result<String, String> {
+    next_flag_val_ex(args, flag, true, false)
+}
+
+fn next_text_flag_val(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+) -> Result<String, String> {
+    next_flag_val_ex(args, flag, false, true)
+}
+
+fn next_flag_val_ex(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+    allow_negative_num: bool,
+    allow_free_text: bool,
+) -> Result<String, String> {
+    let val = args.next().ok_or_else(|| format!("{flag} requires a value"))?;
+    if is_password_flag_token(&val) {
+        return Err(format!("{flag} requires a value"));
+    }
+    if !allow_free_text
+        && val.starts_with('-')
+        && !(allow_negative_num && looks_like_negative_number(&val))
+    {
+        return Err(format!("{flag} requires a value"));
+    }
+    Ok(val)
 }
 
 fn parse_paper_size(val: &str) -> Result<PageSize, String> {
@@ -320,7 +366,7 @@ fn parse_paper_size(val: &str) -> Result<PageSize, String> {
         "a4" => Ok(PageSize::A4),
         "letter" => Ok(PageSize::Letter),
         "legal" => Ok(PageSize::Legal),
-        other => Err(format!("unsupported --paper '{other}' (expected a4, letter, legal)")),
+        _ => Err("unsupported --paper value (expected a4, letter, legal)".to_string()),
     }
 }
 
@@ -455,7 +501,8 @@ fn allowed_flags_for(subcmd: &str) -> &'static [&'static str] {
         "extract-images" => &["-o", "--password", "--pages"],
         "impose" => &[
             "-o", "--password", "--pages", "--booklet", "--n-up", "--rtl", "--paper",
-            "--landscape", "--scale", "--no-annotations", "--margin", "--allow-decrypt",
+            "--landscape", "--scale", "--no-annotations", "--grayscale", "--margin",
+            "--allow-decrypt",
         ],
         _ => &[],
     }
@@ -553,7 +600,9 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             }
             "--password" => {
                 used_flags.push("--password");
-                password = next_flag_val(&mut iter, "--password")?;
+                password = iter
+                    .next()
+                    .ok_or_else(|| "--password requires a value".to_string())?;
             }
             "--pages" => {
                 used_flags.push("--pages");
@@ -561,8 +610,10 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             }
             "--deg" => {
                 used_flags.push("--deg");
-                let v = next_flag_val(&mut iter, "--deg")?;
-                deg = v.parse::<i32>().map_err(|_| format!("invalid --deg '{v}'"))?;
+                let v = next_signed_flag_val(&mut iter, "--deg")?;
+                deg = v
+                    .parse::<i32>()
+                    .map_err(|_| "invalid --deg value (expected integer degrees)".to_string())?;
             }
             "--incremental" => {
                 used_flags.push("--incremental");
@@ -579,7 +630,10 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             "--every" => {
                 used_flags.push("--every");
                 let v = next_flag_val(&mut iter, "--every")?;
-                every = Some(v.parse::<usize>().map_err(|_| format!("invalid --every '{v}'"))?);
+                every = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| "invalid --every value (expected positive integer)".to_string())?,
+                );
             }
             "--by-bookmarks" => {
                 used_flags.push("--by-bookmarks");
@@ -594,7 +648,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 let v = next_flag_val(&mut iter, "--max-size")?;
                 max_size_bytes = Some(
                     v.parse::<usize>()
-                        .map_err(|_| format!("invalid --max-size '{v}'"))?,
+                        .map_err(|_| "invalid --max-size value (expected byte count)".to_string())?,
                 );
             }
             "--margins" => {
@@ -603,7 +657,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             }
             "--text" => {
                 used_flags.push("--text");
-                text_val = next_flag_val(&mut iter, "--text")?;
+                text_val = next_text_flag_val(&mut iter, "--text")?;
             }
             "--image" => {
                 used_flags.push("--image");
@@ -618,7 +672,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 let v = next_flag_val(&mut iter, "--pdf-page")?;
                 let parsed = v
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid --pdf-page '{v}'"))?;
+                    .map_err(|_| "invalid --pdf-page value (expected positive integer)".to_string())?;
                 if parsed == 0 {
                     return Err("--pdf-page must be >= 1".to_string());
                 }
@@ -634,15 +688,17 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             }
             "--angle" => {
                 used_flags.push("--angle");
-                let v = next_flag_val(&mut iter, "--angle")?;
-                angle = v.parse::<f32>().map_err(|_| format!("invalid --angle '{v}'"))?;
+                let v = next_signed_flag_val(&mut iter, "--angle")?;
+                angle = v
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --angle value (expected numeric degrees)".to_string())?;
             }
             "--opacity" => {
                 used_flags.push("--opacity");
                 let v = next_flag_val(&mut iter, "--opacity")?;
                 opacity = v
                     .parse::<f32>()
-                    .map_err(|_| format!("invalid --opacity '{v}'"))?;
+                    .map_err(|_| "invalid --opacity value (expected 0.0..=1.0)".to_string())?;
             }
             "--scale" => {
                 used_flags.push("--scale");
@@ -658,27 +714,27 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             }
             "--header-left" => {
                 used_flags.push("--header-left");
-                header_left = next_flag_val(&mut iter, "--header-left")?;
+                header_left = next_text_flag_val(&mut iter, "--header-left")?;
             }
             "--header-center" => {
                 used_flags.push("--header-center");
-                header_center = next_flag_val(&mut iter, "--header-center")?;
+                header_center = next_text_flag_val(&mut iter, "--header-center")?;
             }
             "--header-right" => {
                 used_flags.push("--header-right");
-                header_right = next_flag_val(&mut iter, "--header-right")?;
+                header_right = next_text_flag_val(&mut iter, "--header-right")?;
             }
             "--footer-left" => {
                 used_flags.push("--footer-left");
-                footer_left = next_flag_val(&mut iter, "--footer-left")?;
+                footer_left = next_text_flag_val(&mut iter, "--footer-left")?;
             }
             "--footer-center" => {
                 used_flags.push("--footer-center");
-                footer_center = next_flag_val(&mut iter, "--footer-center")?;
+                footer_center = next_text_flag_val(&mut iter, "--footer-center")?;
             }
             "--footer-right" => {
                 used_flags.push("--footer-right");
-                footer_right = next_flag_val(&mut iter, "--footer-right")?;
+                footer_right = next_text_flag_val(&mut iter, "--footer-right")?;
             }
             "--rtl" => {
                 used_flags.push("--rtl");
@@ -690,26 +746,26 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             }
             "--prefix" => {
                 used_flags.push("--prefix");
-                prefix = next_flag_val(&mut iter, "--prefix")?;
+                prefix = next_text_flag_val(&mut iter, "--prefix")?;
                 prefix_set = true;
             }
             "--suffix" => {
                 used_flags.push("--suffix");
-                suffix = next_flag_val(&mut iter, "--suffix")?;
+                suffix = next_text_flag_val(&mut iter, "--suffix")?;
             }
             "--start" => {
                 used_flags.push("--start");
                 let v = next_flag_val(&mut iter, "--start")?;
                 start_num = v
                     .parse::<u64>()
-                    .map_err(|_| format!("invalid --start '{v}'"))?;
+                    .map_err(|_| "invalid --start value (expected non-negative integer)".to_string())?;
             }
             "--digits" => {
                 used_flags.push("--digits");
                 let v = next_flag_val(&mut iter, "--digits")?;
                 digits = v
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid --digits '{v}'"))?;
+                    .map_err(|_| "invalid --digits value (expected positive integer)".to_string())?;
             }
             "--kind" => {
                 used_flags.push("--kind");
@@ -722,7 +778,9 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             "--dpi" => {
                 used_flags.push("--dpi");
                 let v = next_flag_val(&mut iter, "--dpi")?;
-                dpi = v.parse::<u16>().map_err(|_| format!("invalid --dpi '{v}'"))?;
+                dpi = v
+                    .parse::<u16>()
+                    .map_err(|_| "invalid --dpi value (expected 72..=600)".to_string())?;
             }
             "--transparent" => {
                 used_flags.push("--transparent");
@@ -741,7 +799,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 let v = next_flag_val(&mut iter, "--n-up")?;
                 n_up = v
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid --n-up '{v}'"))?;
+                    .map_err(|_| "invalid --n-up value (expected 1, 2, 4, 6, 9)".to_string())?;
             }
             "--paper" => {
                 used_flags.push("--paper");
@@ -760,7 +818,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 let v = next_flag_val(&mut iter, "--margin")?;
                 margin_pt = v
                     .parse::<f32>()
-                    .map_err(|_| format!("invalid --margin '{v}'"))?;
+                    .map_err(|_| "invalid --margin value (expected non-negative points)".to_string())?;
                 if !margin_pt.is_finite() || margin_pt < 0.0 {
                     return Err("--margin must be finite and >= 0".to_string());
                 }
@@ -778,7 +836,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 let v = next_flag_val(&mut iter, "--start-page")?;
                 let parsed = v
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid --start-page '{v}'"))?;
+                    .map_err(|_| "invalid --start-page value (expected positive integer)".to_string())?;
                 if parsed == 0 {
                     return Err("--start-page must be >= 1".to_string());
                 }
@@ -1238,7 +1296,8 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             let doc = Document::open_with_password(bytes, &password, limits)
                 .map_err(|e| e.to_string())?;
             check_doc_rewrite_allowed(&doc, allow_decrypt)?;
-            let out_bytes = strip_wathaeq_overlays(&doc, kind).map_err(|e| e.to_string())?;
+            let out_bytes = strip_wathaeq_overlays_with_options(&doc, kind, allow_decrypt)
+                .map_err(|e| e.to_string())?;
             write_pdf_safely(&inputs, &out_path, &out_bytes)?;
             Ok("Stripped Wathaeq overlays".to_string())
         }
@@ -1263,6 +1322,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 Document::open_with_password(rep_bytes, &password, limits)
                     .map_err(|e| e.to_string())?,
             );
+            check_doc_rewrite_allowed(&rep_doc, allow_decrypt)?;
             let rep_pages = match &src_pages_spec {
                 Some(spec) => {
                     parse_page_list_ordered(spec, rep_doc.page_count()).map_err(|e| e.to_string())?
@@ -1295,12 +1355,12 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     let lbl_prefix = if prefix_set { prefix } else { String::new() };
                     let start_u32 = u32::try_from(start_num.max(1)).unwrap_or(u32::MAX);
                     session
-                        .set_page_labels(vec![PageLabelRange::new(
+                        .upsert_page_label_range(PageLabelRange::new(
                             start_page - 1,
                             style,
                             lbl_prefix,
                             start_u32,
-                        )])
+                        ))
                         .map_err(|e| e.to_string())?;
                 }
             }
@@ -1465,6 +1525,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     booklet,
                     rtl_binding: rtl,
                     include_annotations: !no_annotations,
+                    grayscale,
                     margin_pt,
                 },
             )
@@ -1629,8 +1690,8 @@ fn run() -> ExitCode {
             })
         }
     };
-    let make_export_sink = |base_path: PathBuf, rtl: bool| {
-        move |images: Vec<wathaeq_render::ExportedPageImage>| {
+    let make_export_sink = |base_path: PathBuf| {
+        move |img: wathaeq_render::ExportedPageImage| -> std::result::Result<(), String> {
             let stem = base_path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1639,24 +1700,18 @@ fn run() -> ExitCode {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            for img in &images {
-                let out = parent.join(format!(
-                    "{stem}-page-{:04}.{}",
-                    img.page + 1,
-                    img.format.extension()
-                ));
-                if same_file_target(&base_path, &out) {
-                    return Err("Refusing to overwrite input PDF".to_string());
-                }
-                write_atomic(&out, &img.bytes)
-                    .map_err(|e| format!("Export failed ({:?})", e.kind()))?;
+            let out = parent.join(format!(
+                "{stem}-page-{:04}.{}",
+                img.page + 1,
+                img.format.extension()
+            ));
+            if same_file_target(&base_path, &out) {
+                return Err("Refusing to overwrite input PDF".to_string());
             }
-            tracing::info!(count = images.len(), "exported page images atomically");
-            Ok(if rtl {
-                format!("تم تصدير {} صورة", images.len())
-            } else {
-                format!("Exported {} image(s)", images.len())
-            })
+            write_atomic(&out, &img.bytes)
+                .map_err(|e| format!("Export failed ({:?})", e.kind()))?;
+            tracing::debug!(page = img.page, "exported page image atomically");
+            Ok(())
         }
     };
 
@@ -1666,7 +1721,7 @@ fn run() -> ExitCode {
             session,
             rtl,
             make_save_sink(save_base_path, rtl),
-            make_export_sink(export_base_path, rtl),
+            make_export_sink(export_base_path),
         ) {
             Ok(w) => w,
             Err(err) => {
@@ -1689,7 +1744,7 @@ fn run() -> ExitCode {
                 filename,
                 rtl,
                 make_save_sink(save_base_path, rtl),
-                make_export_sink(export_base_path, rtl),
+                make_export_sink(export_base_path),
             ) {
                 Ok(w) => w,
                 Err(err) => {
@@ -2047,6 +2102,7 @@ mod cli_tests {
                 "--scale".into(),
                 "actual".into(),
                 "--no-annotations".into(),
+                "--grayscale".into(),
                 "--margin".into(),
                 "12".into(),
                 "-o".into(),
@@ -2054,8 +2110,98 @@ mod cli_tests {
                 bates_pdf.to_string_lossy().into(),
             ],
         )
-        .expect("impose with scale/no-annotations/margin");
+        .expect("impose with scale/no-annotations/grayscale/margin");
         assert!(impose_opts.exists());
+        let gray_bytes = std::fs::read(&impose_opts).unwrap();
+        assert!(
+            gray_bytes.windows(b"/DeviceGray".len()).any(|w| w == b"/DeviceGray"),
+            "impose --grayscale must emit /DeviceGray"
+        );
+
+        // 9. Round 3: Password tokens following missing flag values MUST NEVER leak into diagnostics!
+        let err_deg_eq = run_subcommand(
+            "rotate",
+            vec![
+                "--deg".into(),
+                "--password=example-secret".into(),
+                "-o".into(),
+                pw_rot.to_string_lossy().into(),
+                src_pdf.to_string_lossy().into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            !err_deg_eq.contains("example-secret"),
+            "missing --deg before --password= must never leak password: {err_deg_eq}"
+        );
+        let err_deg_sep = run_subcommand(
+            "rotate",
+            vec![
+                "--deg".into(),
+                "--password".into(),
+                "example-secret".into(),
+                "-o".into(),
+                pw_rot.to_string_lossy().into(),
+                src_pdf.to_string_lossy().into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            !err_deg_sep.contains("example-secret"),
+            "missing --deg before --password <pw> must never leak password: {err_deg_sep}"
+        );
+        let err_top_page = parse(&["--page", "--password=top-secret-pw", "doc.pdf"]).unwrap_err();
+        assert!(!err_top_page.contains("top-secret-pw"));
+        let err_top_scale = parse(&["--scale", "--password=top-secret-pw", "doc.pdf"]).unwrap_err();
+        assert!(!err_top_scale.contains("top-secret-pw"));
+        let err_top_lang = parse(&["--lang", "--password=top-secret-pw", "doc.pdf"]).unwrap_err();
+        assert!(!err_top_lang.contains("top-secret-pw"));
+        // Negative degrees (-90) must still work!
+        let neg_rot = dir.join("rot-neg.pdf");
+        run_subcommand(
+            "rotate",
+            vec![
+                "--deg".into(),
+                "-90".into(),
+                "-o".into(),
+                neg_rot.to_string_lossy().into(),
+                src_pdf.to_string_lossy().into(),
+            ],
+        )
+        .expect("--deg -90 must be accepted");
+
+        // 10. Round 3: page-labels starting after page 1 preserves page-0 decimal range!
+        let later_lbl = dir.join("labeled-p2.pdf");
+        run_subcommand(
+            "page-labels",
+            vec![
+                "--start-page".into(),
+                "2".into(),
+                "--style".into(),
+                "lower-roman".into(),
+                "-o".into(),
+                later_lbl.to_string_lossy().into(),
+                src_pdf.to_string_lossy().into(),
+            ],
+        )
+        .expect("page-labels starting at page 2");
+        let ldoc2 = Document::open(std::fs::read(&later_lbl).unwrap(), Limits::standalone()).unwrap();
+        let labels2 = wathaeq_core::read_page_labels(&ldoc2);
+        assert_eq!(labels2[0].start_page, 0);
+        assert_eq!(wathaeq_core::format_page_label(&labels2, 0), "1");
+        assert_eq!(wathaeq_core::format_page_label(&labels2, 1), "i");
+
+        // 11. Round 3: hard-link alias detection on Unix!
+        #[cfg(unix)]
+        {
+            let alias = dir.join("src-hardlink.pdf");
+            if std::fs::hard_link(&src_pdf, &alias).is_ok() {
+                assert!(
+                    same_file_target(&src_pdf, &alias),
+                    "same_file_target must catch hard-link aliases via native dev/ino"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

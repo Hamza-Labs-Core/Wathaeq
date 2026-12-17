@@ -1068,8 +1068,14 @@ impl<'a> PdfCopier<'a> {
                     if let Some(annot_dict) = maybe_dict {
                         let annot_id = if let Some(sid) = src_annot_id {
                             if let Some(&pre) = preallocated_annots.and_then(|m| m.get(&sid)) {
-                                self.seed_mapping(sid, pre);
-                                pre
+                                if dst.get_object(pre).is_some() {
+                                    // Already populated on an earlier occurrence (duplicated page):
+                                    // allocate a distinct annotation object for this page occurrence.
+                                    dst.try_alloc_id()?
+                                } else {
+                                    self.seed_mapping(sid, pre);
+                                    pre
+                                }
                             } else if let Some(mapped) = self.mapped_id(sid) {
                                 // Already mapped to another page (duplicated page): allocate fresh copy.
                                 if dst.get_object(mapped).is_some() {
@@ -1371,22 +1377,22 @@ pub(crate) fn inspect_pdf_base_xref(pdf: &Pdf, limits: Limits) -> Result<BaseXre
         ));
     }
     if let Some(t_root) = info.root_ref {
+        let gen = u16::try_from(t_root.gen_number)
+            .map_err(|_| Error::InvalidPdf("base trailer /Root generation out of range".to_string()))?;
         info.max_obj_id = info.max_obj_id.max(t_root.obj_number);
-        info.obj_gens
-            .entry(t_root.obj_number)
-            .or_insert(u16::try_from(t_root.gen_number).unwrap_or(0));
+        info.obj_gens.entry(t_root.obj_number).or_insert(gen);
     }
     let root = pdf.xref().root_id();
+    let root_gen = u16::try_from(root.gen_number)
+        .map_err(|_| Error::InvalidPdf("base /Root generation out of range".to_string()))?;
     info.max_obj_id = info.max_obj_id.max(root.obj_number);
-    info.obj_gens
-        .entry(root.obj_number)
-        .or_insert(u16::try_from(root.gen_number).unwrap_or(0));
+    info.obj_gens.entry(root.obj_number).or_insert(root_gen);
     for page in pdf.pages().iter() {
         if let Some(id) = page.raw().obj_id() {
+            let page_gen = u16::try_from(id.gen_number)
+                .map_err(|_| Error::InvalidPdf("base page generation out of range".to_string()))?;
             info.max_obj_id = info.max_obj_id.max(id.obj_number);
-            info.obj_gens
-                .entry(id.obj_number)
-                .or_insert(u16::try_from(id.gen_number).unwrap_or(0));
+            info.obj_gens.entry(id.obj_number).or_insert(page_gen);
         }
     }
     if let Ok(cnt) = u32::try_from(pdf.len()) {

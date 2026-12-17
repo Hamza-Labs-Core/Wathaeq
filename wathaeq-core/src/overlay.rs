@@ -639,83 +639,285 @@ fn build_tounicode_cmap(mappings: &[(u16, String)], two_byte: bool) -> PdfVal {
     }
 }
 
-/// Vector stroke glyph generator for built-in Type3 Unicode / Arabic / Arabic-Indic fallback fonts.
-/// Coordinates are in 1000-unit em space (`FontMatrix [0.001 0 0 0.001 0 0]`).
-fn type3_glyph_ops_and_width(ch: char) -> (u16, Vec<u8>) {
-    let code = ch as u32;
-    let width: u16 = if ch == ' ' {
-        280
-    } else if (0x20..=0x7E).contains(&code) {
-        HELVETICA_WIDTHS[(code - 0x20) as usize]
-    } else if (0x0660..=0x0669).contains(&code) || (0x06F0..=0x06F9).contains(&code) {
-        560
-    } else if matches!(code, 0x0627 | 0xFE8D | 0xFE8E | 0x0622..=0x0625 | 0xFE81..=0xFE88) {
-        320
-    } else {
-        580
+/// Decompose an Arabic Presentation Form-B character (`\u{FE80}..=\u{FEFC}`) back to its
+/// `(base_arabic_char, form_kind)` where `form_kind`: `0 = isol, 1 = fina, 2 = init, 3 = medi`.
+fn arabic_presentation_to_base_and_form(ch: char) -> Option<(char, u8)> {
+    let cp = ch as u32;
+    let mapped = match cp {
+        0xFE80 => ('\u{0621}', 0), // ء
+        0xFE81 => ('\u{0622}', 0), 0xFE82 => ('\u{0622}', 1), // آ
+        0xFE83 => ('\u{0623}', 0), 0xFE84 => ('\u{0623}', 1), // أ
+        0xFE85 => ('\u{0624}', 0), 0xFE86 => ('\u{0624}', 1), // ؤ
+        0xFE87 => ('\u{0625}', 0), 0xFE88 => ('\u{0625}', 1), // إ
+        0xFE89 => ('\u{0626}', 0), 0xFE8A => ('\u{0626}', 1), 0xFE8B => ('\u{0626}', 2), 0xFE8C => ('\u{0626}', 3), // ئ
+        0xFE8D => ('\u{0627}', 0), 0xFE8E => ('\u{0627}', 1), // ا
+        0xFE8F => ('\u{0628}', 0), 0xFE90 => ('\u{0628}', 1), 0xFE91 => ('\u{0628}', 2), 0xFE92 => ('\u{0628}', 3), // ب
+        0xFE93 => ('\u{0629}', 0), 0xFE94 => ('\u{0629}', 1), // ة
+        0xFE95 => ('\u{062A}', 0), 0xFE96 => ('\u{062A}', 1), 0xFE97 => ('\u{062A}', 2), 0xFE98 => ('\u{062A}', 3), // ت
+        0xFE99 => ('\u{062B}', 0), 0xFE9A => ('\u{062B}', 1), 0xFE9B => ('\u{062B}', 2), 0xFE9C => ('\u{062B}', 3), // ث
+        0xFE9D => ('\u{062C}', 0), 0xFE9E => ('\u{062C}', 1), 0xFE9F => ('\u{062C}', 2), 0xFEA0 => ('\u{062C}', 3), // ج
+        0xFEA1 => ('\u{062D}', 0), 0xFEA2 => ('\u{062D}', 1), 0xFEA3 => ('\u{062D}', 2), 0xFEA4 => ('\u{062D}', 3), // ح
+        0xFEA5 => ('\u{062E}', 0), 0xFEA6 => ('\u{062E}', 1), 0xFEA7 => ('\u{062E}', 2), 0xFEA8 => ('\u{062E}', 3), // خ
+        0xFEA9 => ('\u{062F}', 0), 0xFEAA => ('\u{062F}', 1), // د
+        0xFEAB => ('\u{0630}', 0), 0xFEAC => ('\u{0630}', 1), // ذ
+        0xFEAD => ('\u{0631}', 0), 0xFEAE => ('\u{0631}', 1), // ر
+        0xFEAF => ('\u{0632}', 0), 0xFEB0 => ('\u{0632}', 1), // ز
+        0xFEB1 => ('\u{0633}', 0), 0xFEB2 => ('\u{0633}', 1), 0xFEB3 => ('\u{0633}', 2), 0xFEB4 => ('\u{0633}', 3), // س
+        0xFEB5 => ('\u{0634}', 0), 0xFEB6 => ('\u{0634}', 1), 0xFEB7 => ('\u{0634}', 2), 0xFEB8 => ('\u{0634}', 3), // ش
+        0xFEB9 => ('\u{0635}', 0), 0xFEBA => ('\u{0635}', 1), 0xFEBB => ('\u{0635}', 2), 0xFEBC => ('\u{0635}', 3), // ص
+        0xFEBD => ('\u{0636}', 0), 0xFEBE => ('\u{0636}', 1), 0xFEBF => ('\u{0636}', 2), 0xFEC0 => ('\u{0636}', 3), // ض
+        0xFEC1 => ('\u{0637}', 0), 0xFEC2 => ('\u{0637}', 1), 0xFEC3 => ('\u{0637}', 2), 0xFEC4 => ('\u{0637}', 3), // ط
+        0xFEC5 => ('\u{0638}', 0), 0xFEC6 => ('\u{0638}', 1), 0xFEC7 => ('\u{0638}', 2), 0xFEC8 => ('\u{0638}', 3), // ظ
+        0xFEC9 => ('\u{0639}', 0), 0xFECA => ('\u{0639}', 1), 0xFECB => ('\u{0639}', 2), 0xFECC => ('\u{0639}', 3), // ع
+        0xFECD => ('\u{063A}', 0), 0xFECE => ('\u{063A}', 1), 0xFECF => ('\u{063A}', 2), 0xFED0 => ('\u{063A}', 3), // غ
+        0xFED1 => ('\u{0641}', 0), 0xFED2 => ('\u{0641}', 1), 0xFED3 => ('\u{0641}', 2), 0xFED4 => ('\u{0641}', 3), // ف
+        0xFED5 => ('\u{0642}', 0), 0xFED6 => ('\u{0642}', 1), 0xFED7 => ('\u{0642}', 2), 0xFED8 => ('\u{0642}', 3), // ق
+        0xFED9 => ('\u{0643}', 0), 0xFEDA => ('\u{0643}', 1), 0xFEDB => ('\u{0643}', 2), 0xFEDC => ('\u{0643}', 3), // ك
+        0xFEDD => ('\u{0644}', 0), 0xFEDE => ('\u{0644}', 1), 0xFEDF => ('\u{0644}', 2), 0xFEE0 => ('\u{0644}', 3), // ل
+        0xFEE1 => ('\u{0645}', 0), 0xFEE2 => ('\u{0645}', 1), 0xFEE3 => ('\u{0645}', 2), 0xFEE4 => ('\u{0645}', 3), // م
+        0xFEE5 => ('\u{0646}', 0), 0xFEE6 => ('\u{0646}', 1), 0xFEE7 => ('\u{0646}', 2), 0xFEE8 => ('\u{0646}', 3), // ن
+        0xFEE9 => ('\u{0647}', 0), 0xFEEA => ('\u{0647}', 1), 0xFEEB => ('\u{0647}', 2), 0xFEEC => ('\u{0647}', 3), // ه
+        0xFEED => ('\u{0648}', 0), 0xFEEE => ('\u{0648}', 1), // و
+        0xFEEF => ('\u{0649}', 0), 0xFEF0 => ('\u{0649}', 1), // ى
+        0xFEF1 => ('\u{064A}', 0), 0xFEF2 => ('\u{064A}', 1), 0xFEF3 => ('\u{064A}', 2), 0xFEF4 => ('\u{064A}', 3), // ي
+        _ => return None,
     };
-
-    // Clean, recognizable vector stroke paths for Arabic-Indic digits `٠-٩`, common punctuation,
-    // Latin characters, and Arabic letter forms so rendered pages show crisp visible ink!
-    let path: &str = match ch {
-        ' ' => "",
-        // Arabic-Indic digits ٠..٩ (and Eastern Arabic-Indic ۰..۹)
-        '\u{0660}' | '\u{06F0}' => "230 330 100 100 re f",
-        '\u{0661}' | '\u{06F1}' => "280 80 m 280 680 l S",
-        '\u{0662}' | '\u{06F2}' => "140 660 m 280 660 l 280 80 l S",
-        '\u{0663}' | '\u{06F3}' => "110 660 m 190 560 l 270 660 l 350 560 l 430 660 l 430 80 l S",
-        '\u{0664}' | '\u{06F4}' => "400 660 m 200 580 l 380 460 l 180 340 l 400 120 l S",
-        '\u{0665}' | '\u{06F5}' => "280 620 m 440 420 l 280 120 l 120 420 l h S",
-        '\u{0666}' | '\u{06F6}' => "420 660 m 240 660 l 240 80 l S",
-        '\u{0667}' | '\u{06F7}' => "120 660 m 280 100 l 440 660 l S",
-        '\u{0668}' | '\u{06F8}' => "120 100 m 280 660 l 440 100 l S",
-        '\u{0669}' | '\u{06F9}' => "400 440 m 220 440 l 220 640 l 400 640 l 400 80 l S",
-        '/' => "100 80 m 400 680 l S",
-        '-' | '\u{2013}' | '\u{2014}' => "80 360 m 420 360 l S",
-        '.' => "110 90 70 70 re f",
-        ':' => "110 90 70 70 re f 110 420 70 70 re f",
-        '0' => "120 100 320 560 re S",
-        '1' => "280 100 m 280 660 l S",
-        '2' => "120 640 m 440 640 l 440 380 l 120 380 l 120 100 l 440 100 l S",
-        '3' => "120 640 m 440 640 l 440 100 l 120 100 l 160 370 m 440 370 l S",
-        '4' => "120 660 m 120 360 l 440 360 l 440 660 m 440 100 l S",
-        '5' => "440 640 m 120 640 l 120 380 l 440 380 l 440 100 l 120 100 l S",
-        '6' => "440 640 m 120 640 l 120 100 l 440 100 l 440 380 l 120 380 l S",
-        '7' => "120 640 m 440 640 l 240 100 l S",
-        '8' => "120 100 320 270 re S 120 370 320 270 re S",
-        '9' => "440 380 m 120 380 l 120 640 l 440 640 l 440 100 l 120 100 l S",
-        // Arabic Alef forms
-        '\u{0627}' | '\u{FE8D}' | '\u{FE8E}' | '\u{0622}'..='\u{0625}' | '\u{FE81}'..='\u{FE88}' => {
-            "160 120 m 160 680 l S"
-        }
-        // Arabic Lam / Lam-Alef forms
-        '\u{0644}' | '\u{FEDD}'..='\u{FEE0}' | '\u{FEF5}'..='\u{FEFC}' => {
-            "120 200 m 420 200 l 420 680 l S"
-        }
-        // General Arabic letters & presentation forms: crisp connected calligraphic baseline stroke
-        c if matches!(c as u32, 0x0600..=0x06FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF) => {
-            "60 220 m 520 220 l 480 420 l 180 420 l S"
-        }
-        // Other printable glyphs: clean geometric stroke outline within advance box
-        _ => "80 120 m 80 620 l 440 620 l 440 120 l S",
-    };
-
-    let ops = if path.is_empty() {
-        format!("{width} 0 d0\n")
-    } else {
-        format!("{width} 0 0 0 {width} 760 d1\n64 w 1 J 1 j\n{path}\n")
-    };
-    (width, ops.into_bytes())
+    Some(mapped)
 }
 
-/// Pure-Rust minimal TrueType (`ttf`) metric & cmap extractor for embedding user-supplied Unicode
-/// fonts as `/Type0 /Identity-H` + `/CIDFontType2` + `/FontFile2`.
+/// Distinct calligraphic vector outline generator for every supported Arabic letter & contextual
+/// form, Lam-Alef ligatures, Arabic-Indic digits, ASCII printable letters/digits/punctuation,
+/// and common symbols. Returns `Err` for scripts that require a custom TrueType font (`--font`).
+fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
+    if ch == ' ' || ch == '\u{00A0}' {
+        return Ok((280, b"280 0 d0\n".to_vec()));
+    }
+    // Arabic tashkeel / combining diacritics (zero-width marks above/below baseline).
+    if matches!(ch as u32, 0x064B..=0x0655 | 0x0670) {
+        let mark = match ch {
+            '\u{064E}' => "120 680 m 260 740 l S", // Fatha
+            '\u{0650}' => "120 -60 m 260 0 l S",   // Kasra
+            '\u{064F}' => "180 700 m 240 760 l 220 660 l S", // Damma
+            '\u{0651}' => "110 720 m 150 670 l 190 720 l 230 670 l 270 720 l S", // Shadda
+            '\u{0652}' => "160 670 60 60 re S", // Sukun
+            _ => "120 710 m 260 760 l 120 670 m 260 720 l S",
+        };
+        return Ok((0, format!("0 0 0 -100 300 800 d1\n44 w 1 J 1 j\n{mark}\n").into_bytes()));
+    }
+
+    let code = ch as u32;
+    let (width, path): (u16, String) = if let Some((base, form)) = arabic_presentation_to_base_and_form(ch)
+        .or_else(|| matches!(code, 0x0621..=0x064A).then_some((ch, 0)))
+    {
+        // Distinct calligraphic stroke geometry per Arabic letter + contextual joining connectors.
+        let (w, body): (u16, &str) = match base {
+            '\u{0621}' => (360, "240 420 m 120 420 l 120 300 l 260 280 l 100 200 l S"), // ء
+            '\u{0627}' => (280, "140 160 m 140 680 l S"), // ا
+            '\u{0622}' => (320, "160 160 m 160 640 l 70 720 m 130 760 l 190 710 l 250 750 l S"), // آ
+            '\u{0623}' => (320, "160 160 m 160 600 l 220 720 m 120 720 l 120 660 l 220 650 l S"), // أ
+            '\u{0625}' => (320, "160 160 m 160 680 l 220 80 m 120 80 l 120 20 l 220 10 l S"), // إ
+            '\u{0628}' => (580, "80 320 m 80 200 l 500 200 l 500 320 l S 270 80 55 55 re f"), // ب (1 dot below)
+            '\u{062A}' => (580, "80 320 m 80 200 l 500 200 l 500 320 l S 220 420 50 50 re f 310 420 50 50 re f"), // ت (2 dots above)
+            '\u{062B}' => (580, "80 320 m 80 200 l 500 200 l 500 320 l S 210 400 45 45 re f 320 400 45 45 re f 265 480 45 45 re f"), // ث (3 dots above)
+            '\u{062C}' => (560, "120 460 m 440 460 l 160 260 l 140 100 l 440 80 l S 280 200 55 55 re f"), // ج (dot inside)
+            '\u{062D}' => (560, "120 460 m 440 460 l 160 260 l 140 100 l 440 80 l S"), // ح (no dot)
+            '\u{062E}' => (560, "120 460 m 440 460 l 160 260 l 140 100 l 440 80 l S 260 560 55 55 re f"), // خ (dot above)
+            '\u{062F}' => (440, "120 440 m 340 360 l 340 200 l 120 200 l S"), // د
+            '\u{0630}' => (440, "120 440 m 340 360 l 340 200 l 120 200 l S 220 520 55 55 re f"), // ذ
+            '\u{0631}' => (400, "300 360 m 280 180 l 160 60 l 80 40 l S"), // ر (descending curve)
+            '\u{0632}' => (400, "300 360 m 280 180 l 160 60 l 80 40 l S 240 450 55 55 re f"), // ز (curve + dot)
+            '\u{0633}' => (680, "620 340 m 620 200 l 500 200 l 500 340 l 500 200 m 380 200 l 380 340 l 380 200 m 260 200 l 260 90 l 80 90 l 80 260 l S"), // س (3 teeth + bowl)
+            '\u{0634}' => (680, "620 340 m 620 200 l 500 200 l 500 340 l 500 200 m 380 200 l 380 340 l 380 200 m 260 200 l 260 90 l 80 90 l 80 260 l S 420 420 45 45 re f 520 420 45 45 re f 470 500 45 45 re f"), // ش
+            '\u{0635}' => (660, "260 200 m 580 200 l 580 360 l 400 380 l 260 200 l 260 90 l 80 90 l 80 260 l S"), // ص
+            '\u{0636}' => (660, "260 200 m 580 200 l 580 360 l 400 380 l 260 200 l 260 90 l 80 90 l 80 260 l S 420 470 55 55 re f"), // ض
+            '\u{0637}' => (580, "100 200 m 500 200 l 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S"), // ط
+            '\u{0638}' => (580, "100 200 m 500 200 l 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S 420 500 55 55 re f"), // ظ
+            '\u{0639}' => (520, "420 460 m 200 460 l 180 320 l 400 300 l 140 200 l 140 60 l 440 60 l S"), // ع
+            '\u{063A}' => (520, "420 460 m 200 460 l 180 320 l 400 300 l 140 200 l 140 60 l 440 60 l S 280 560 55 55 re f"), // غ
+            '\u{0641}' => (580, "420 360 110 110 re S 530 360 m 530 200 l 80 200 l 80 310 l S 445 540 55 55 re f"), // ف
+            '\u{0642}' => (560, "380 360 110 110 re S 490 360 m 490 100 l 100 100 l 100 280 l S 375 540 48 48 re f 465 540 48 48 re f"), // ق
+            '\u{0643}' => (560, "460 660 m 460 200 l 100 200 l 100 310 l 240 460 m 340 520 l 260 360 l 360 400 l S"), // ك
+            '\u{0644}' => (420, "320 680 m 320 120 l 100 120 l 100 280 l S"), // ل
+            '\u{0645}' => (500, "240 260 160 140 re S 240 260 m 120 260 l 120 60 l S"), // م
+            '\u{0646}' => (520, "440 340 m 440 120 l 100 120 l 100 340 l S 245 310 55 55 re f"), // ن (deep bowl + dot)
+            '\u{0647}' => (460, "120 220 220 220 re S 120 330 m 340 330 l S"), // ه
+            '\u{0629}' => (460, "120 220 220 220 re S 160 510 48 48 re f 250 510 48 48 re f"), // ة
+            '\u{0648}' => (460, "200 320 150 150 re S 350 320 m 330 140 l 140 60 l S"), // و
+            '\u{0624}' => (460, "200 320 150 150 re S 350 320 m 330 140 l 140 60 l 240 580 m 180 540 l 260 520 l S"), // ؤ
+            '\u{0649}' => (560, "440 360 m 260 340 l 460 180 l 380 80 l 100 80 l 100 240 l S"), // ى
+            '\u{064A}' => (560, "440 360 m 260 340 l 460 180 l 380 80 l 100 80 l 100 240 l S 210 -20 48 48 re f 300 -20 48 48 re f"), // ي (S-bowl + 2 dots below)
+            '\u{0626}' => (560, "440 360 m 260 340 l 460 180 l 380 80 l 100 80 l 100 240 l 260 470 m 180 470 l 180 410 l 280 400 l S"), // ئ
+            _ => unreachable!(),
+        };
+        let mut s = body.to_string();
+        // Add contextual baseline joining strokes for initial/medial/final forms.
+        match form {
+            1 => s.push_str(&format!(" {} 200 m {} 200 l S", w.saturating_sub(40), w)), // final joins right
+            2 => s.push_str(" 0 200 m 80 200 l S"), // initial joins left
+            3 => s.push_str(&format!(" 0 200 m 80 200 l {} 200 m {} 200 l S", w.saturating_sub(40), w)), // medial joins both
+            _ => {}
+        }
+        (w, s)
+    } else if matches!(code, 0xFEF5..=0xFEFC) {
+        // Lam-Alef ligatures (لا / لأ / لإ / لآ)
+        let extra = match code {
+            0xFEF5 | 0xFEF6 => " 160 720 m 280 760 l 360 710 l S",
+            0xFEF7 | 0xFEF8 => " 220 710 m 150 710 l 150 660 l 240 650 l S",
+            0xFEF9 | 0xFEFA => " 220 90 m 150 90 l 150 40 l 240 30 l S",
+            _ => "",
+        };
+        (520, format!("400 660 m 140 160 l 420 160 l 140 660 l S{extra}"))
+    } else {
+        let w: u16 = if (0x20..=0x7E).contains(&code) {
+            HELVETICA_WIDTHS[(code - 0x20) as usize]
+        } else if (0x0660..=0x0669).contains(&code) || (0x06F0..=0x06F9).contains(&code) {
+            560
+        } else {
+            500
+        };
+        let p: &str = match ch {
+            // Arabic-Indic digits ٠..٩ (and Eastern Arabic-Indic ۰..۹)
+            '\u{0660}' | '\u{06F0}' => "230 330 100 100 re f",
+            '\u{0661}' | '\u{06F1}' => "280 80 m 280 680 l S",
+            '\u{0662}' | '\u{06F2}' => "140 660 m 280 660 l 280 80 l S",
+            '\u{0663}' | '\u{06F3}' => "110 660 m 190 560 l 270 660 l 350 560 l 430 660 l 430 80 l S",
+            '\u{0664}' | '\u{06F4}' => "400 660 m 200 580 l 380 460 l 180 340 l 400 120 l S",
+            '\u{0665}' | '\u{06F5}' => "280 620 m 440 420 l 280 120 l 120 420 l h S",
+            '\u{0666}' | '\u{06F6}' => "420 660 m 240 660 l 240 80 l S",
+            '\u{0667}' | '\u{06F7}' => "120 660 m 280 100 l 440 660 l S",
+            '\u{0668}' | '\u{06F8}' => "120 100 m 280 660 l 440 100 l S",
+            '\u{0669}' | '\u{06F9}' => "400 440 m 220 440 l 220 640 l 400 640 l 400 80 l S",
+            // Arabic punctuation & tatweel
+            '\u{060C}' => "220 260 m 280 360 l 200 420 l S", // ،
+            '\u{061B}' => "220 260 m 280 360 l S 220 100 55 55 re f", // ؛
+            '\u{061F}' => "340 460 m 200 540 l 180 380 l 260 280 l S 230 110 55 55 re f", // ؟
+            '\u{0640}' => "0 200 m 500 200 l S", // ـ tatweel
+            // Common punctuation & symbols
+            '/' => "80 80 m 300 680 l S",
+            '\\' => "80 680 m 300 80 l S",
+            '-' | '\u{2013}' | '\u{2014}' => "60 360 m 320 360 l S",
+            '_' => "40 60 m 480 60 l S",
+            '.' => "100 90 70 70 re f",
+            ',' => "110 90 m 160 160 l 100 10 l S",
+            ':' => "100 90 70 70 re f 100 420 70 70 re f",
+            ';' => "100 420 70 70 re f 110 150 m 160 150 l 100 20 l S",
+            '!' => "140 240 m 140 680 l S 110 90 65 65 re f",
+            '?' => "100 540 m 260 660 l 400 540 l 260 360 l 260 240 l S 230 90 65 65 re f",
+            '(' => "240 680 m 120 500 l 120 240 l 240 60 l S",
+            ')' => "100 680 m 220 500 l 220 240 l 100 60 l S",
+            '[' => "240 680 m 120 680 l 120 60 l 240 60 l S",
+            ']' => "100 680 m 220 680 l 220 60 l 100 60 l S",
+            '{' => "260 680 m 160 640 l 160 400 l 100 370 l 160 340 l 160 100 l 260 60 l S",
+            '}' => "100 680 m 200 640 l 200 400 l 260 370 l 200 340 l 200 100 l 100 60 l S",
+            '+' => "80 370 m 460 370 l 270 180 m 270 560 l S",
+            '=' => "80 440 m 460 440 l 80 280 m 460 280 l S",
+            '*' => "120 240 m 340 500 l 120 500 m 340 240 l 230 200 m 230 540 l S",
+            '#' => "140 120 m 200 640 l 340 120 m 400 640 l 80 280 m 460 280 l 100 480 m 480 480 l S",
+            '@' => "100 140 360 460 re S 200 240 160 200 re S",
+            '%' => "100 100 m 480 660 l S 100 480 110 110 re S 360 120 110 110 re S",
+            '&' => "440 100 m 140 500 l 280 640 l 400 520 l 120 240 l 260 100 l 440 300 l S",
+            '$' => "420 560 m 120 560 l 120 380 l 420 380 l 420 160 l 120 160 l 270 660 m 270 60 l S",
+            '<' => "440 540 m 100 370 l 440 200 l S",
+            '>' => "100 540 m 440 370 l 100 200 l S",
+            '|' => "140 60 m 140 680 l S",
+            '\'' | '`' => "120 500 m 120 680 l S",
+            '"' => "100 500 m 100 680 l 220 500 m 220 680 l S",
+            '^' => "100 440 m 240 660 l 380 440 l S",
+            '~' => "80 360 m 180 440 l 320 300 l 440 380 l S",
+            '\u{00B7}' => "200 340 90 90 re f", // ·
+            '\u{00B0}' => "160 520 140 140 re S", // °
+            '\u{00A9}' => "80 120 360 520 re S 340 500 m 180 500 l 180 260 l 340 260 l S", // ©
+            '\u{00AE}' => "80 120 360 520 re S 180 240 m 180 520 l 320 520 l 320 380 l 180 380 l 340 240 l S", // ®
+            // ASCII digits 0..9
+            '0' => "100 100 340 560 re S 120 120 m 420 640 l S",
+            '1' => "280 100 m 280 660 l 180 560 l S",
+            '2' => "100 640 m 440 640 l 440 380 l 100 380 l 100 100 l 440 100 l S",
+            '3' => "100 640 m 440 640 l 440 100 l 100 100 l 160 370 m 440 370 l S",
+            '4' => "100 660 m 100 360 l 440 360 l 440 660 m 440 100 l S",
+            '5' => "440 640 m 100 640 l 100 380 l 440 380 l 440 100 l 100 100 l S",
+            '6' => "440 640 m 100 640 l 100 100 l 440 100 l 440 380 l 100 380 l S",
+            '7' => "100 640 m 440 640 l 220 100 l S",
+            '8' => "100 100 340 270 re S 100 370 340 270 re S",
+            '9' => "440 380 m 100 380 l 100 640 l 440 640 l 440 100 l 100 100 l S",
+            // ASCII uppercase A..Z
+            'A' => "80 100 m 300 660 l 520 100 l 160 300 m 440 300 l S",
+            'B' => "100 100 m 100 660 l 420 660 l 420 390 l 100 390 l 460 390 l 460 100 l 100 100 l S",
+            'C' => "480 620 m 120 620 l 120 140 l 480 140 l S",
+            'D' => "100 100 m 100 660 l 380 660 l 500 520 l 500 240 l 380 100 l h S",
+            'E' => "460 660 m 100 660 l 100 100 l 460 100 l 100 380 m 400 380 l S",
+            'F' => "460 660 m 100 660 l 100 100 l 100 380 m 380 380 l S",
+            'G' => "480 620 m 120 620 l 120 140 l 480 140 l 480 360 l 300 360 l S",
+            'H' => "100 100 m 100 660 l 500 100 m 500 660 l 100 380 m 500 380 l S",
+            'I' => "140 100 m 140 660 l 60 660 m 220 660 l 60 100 m 220 100 l S",
+            'J' => "380 660 m 380 140 l 260 100 l 100 160 l S",
+            'K' => "100 100 m 100 660 l 480 660 m 120 360 l 480 100 l S",
+            'L' => "100 660 m 100 100 l 440 100 l S",
+            'M' => "100 100 m 100 660 l 360 300 l 620 660 l 620 100 l S",
+            'N' => "100 100 m 100 660 l 500 100 l 500 660 l S",
+            'O' => "120 120 440 520 re S",
+            'P' => "100 100 m 100 660 l 440 660 l 440 380 l 100 380 l S",
+            'Q' => "120 120 440 520 re S 360 240 m 560 60 l S",
+            'R' => "100 100 m 100 660 l 440 660 l 440 380 l 100 380 l 280 380 m 480 100 l S",
+            'S' => "480 640 m 120 640 l 120 380 l 480 380 l 480 100 l 120 100 l S",
+            'T' => "60 660 m 520 660 l 290 660 m 290 100 l S",
+            'U' => "100 660 m 100 120 l 500 120 l 500 660 l S",
+            'V' => "80 660 m 300 100 l 520 660 l S",
+            'W' => "80 660 m 220 100 l 380 460 l 540 100 l 680 660 l S",
+            'X' => "100 660 m 480 100 l 480 660 m 100 100 l S",
+            'Y' => "80 660 m 300 360 l 520 660 l 300 360 m 300 100 l S",
+            'Z' => "100 660 m 480 660 l 100 100 l 480 100 l S",
+            // ASCII lowercase a..z
+            'a' => "140 440 m 400 440 l 400 100 l 120 100 l 120 270 l 400 270 l S",
+            'b' => "100 660 m 100 100 l 420 100 l 420 440 l 100 440 l S",
+            'c' => "420 440 m 120 440 l 120 100 l 420 100 l S",
+            'd' => "420 660 m 420 100 l 100 100 l 100 440 l 420 440 l S",
+            'e' => "100 280 m 420 280 l 420 440 l 100 440 l 100 100 l 420 100 l S",
+            'f' => "300 660 m 160 660 l 160 100 l 80 420 m 280 420 l S",
+            'g' => "420 440 m 100 440 l 100 140 l 420 140 l 420 440 m 420 -80 l 120 -80 l S",
+            'h' => "100 660 m 100 100 l 100 440 m 420 440 l 420 100 l S",
+            'i' => "110 100 m 110 440 l S 80 560 60 60 re f",
+            'j' => "140 440 m 140 -60 l 60 -80 l S 110 560 60 60 re f",
+            'k' => "100 660 m 100 100 l 400 440 m 120 260 l 400 100 l S",
+            'l' => "110 100 m 110 660 l S",
+            'm' => "80 100 m 80 440 l 340 440 l 340 100 l 340 440 m 620 440 l 620 100 l S",
+            'n' => "100 100 m 100 440 l 420 440 l 420 100 l S",
+            'o' => "100 100 320 340 re S",
+            'p' => "100 -80 m 100 440 l 420 440 l 420 120 l 100 120 l S",
+            'q' => "420 -80 m 420 440 l 100 440 l 100 120 l 420 120 l S",
+            'r' => "100 100 m 100 440 l 280 440 l S",
+            's' => "400 440 m 100 440 l 100 280 l 400 280 l 400 100 l 100 100 l S",
+            't' => "160 600 m 160 100 l 260 100 l 60 440 m 260 440 l S",
+            'u' => "100 440 m 100 100 l 420 100 l 420 440 l S",
+            'v' => "80 440 m 240 100 l 400 440 l S",
+            'w' => "60 440 m 180 100 l 320 360 l 460 100 l 580 440 l S",
+            'x' => "80 440 m 400 100 l 400 440 m 80 100 l S",
+            'y' => "80 440 m 240 120 l 400 440 l 240 120 m 140 -80 l S",
+            'z' => "80 440 m 400 440 l 80 100 l 400 100 l S",
+            _ => {
+                return Err(Error::InvalidPdf(format!(
+                    "overlay character U+{code:04X} is not supported by the built-in vector font; provide a custom TrueType font (--font <file.ttf>)"
+                )));
+            }
+        };
+        (w, p.to_string())
+    };
+
+    let ops = format!("{width} 0 0 -120 {width} 780 d1\n56 w 1 J 1 j\n{path}\n");
+    Ok((width, ops.into_bytes()))
+}
+
+/// Pure-Rust TrueType (`ttf`) metric, `cmap`, and OpenType `GSUB` extractor for embedding
+/// user-supplied Unicode fonts as shared `/Type0 /Identity-H` + `/CIDFontType2` + `/FontFile2`.
 struct ParsedTtf {
     units_per_em: u16,
     ascender: i16,
     descender: i16,
     bbox: [i16; 4],
     cmap: HashMap<u32, u16>,
+    /// OpenType GSUB single substitutions per 4-byte feature tag (`b"isol"`, `b"init"`, `b"medi"`, `b"fina"`).
+    gsub_single: HashMap<[u8; 4], HashMap<u16, u16>>,
+    /// OpenType GSUB ligature substitutions (`rlig`/`liga`): `(first_gid, rest_gids) -> lig_gid`.
+    gsub_ligs: HashMap<u16, Vec<(Vec<u16>, u16)>>,
     advance_widths: Vec<u16>,
     last_advance: u16,
 }
@@ -779,19 +981,90 @@ impl ParsedTtf {
             .ok_or_else(|| Error::InvalidPdf("TrueType missing cmap table".to_string()))?;
         let cmap = parse_ttf_cmap(cmap_tbl)?;
 
+        let (gsub_single, gsub_ligs) = tables
+            .get(b"GSUB")
+            .copied()
+            .map(parse_ttf_gsub)
+            .unwrap_or_default();
+
         Ok(Self {
             units_per_em,
             ascender,
             descender,
             bbox,
             cmap,
+            gsub_single,
+            gsub_ligs,
             advance_widths,
             last_advance,
         })
     }
 
-    fn glyph_id(&self, ch: char) -> u16 {
-        self.cmap.get(&(ch as u32)).copied().unwrap_or(0)
+    /// Resolve a shaped visual glyph to a nonzero TrueType GID using:
+    /// 1. OpenType GSUB (`isol`/`init`/`medi`/`fina`) applied to the logical base codepoint,
+    /// 2. Direct `cmap` lookup on the shaped character (Presentation Forms-B),
+    /// 3. Base codepoint `cmap` fallback (validating nonzero GID — never emitting silent `.notdef`!).
+    fn resolve_glyph_id(&self, vis_ch: char, logical: &str) -> Result<u16> {
+        if let Some((base_ch, form)) = arabic_presentation_to_base_and_form(vis_ch) {
+            let tag = match form {
+                1 => *b"fina",
+                2 => *b"init",
+                3 => *b"medi",
+                _ => *b"isol",
+            };
+            if let Some(&base_gid) = self.cmap.get(&(base_ch as u32)) {
+                if base_gid != 0 {
+                    if let Some(sub_map) = self.gsub_single.get(&tag) {
+                        if let Some(&shaped_gid) = sub_map.get(&base_gid) {
+                            if shaped_gid != 0 {
+                                return Ok(shaped_gid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Check GSUB ligatures for multi-char clusters (e.g., Lam-Alef).
+        let logical_chars: Vec<char> = logical.chars().collect();
+        if logical_chars.len() >= 2 {
+            let gids: Option<Vec<u16>> = logical_chars
+                .iter()
+                .map(|c| self.cmap.get(&(*c as u32)).copied().filter(|&g| g != 0))
+                .collect();
+            if let Some(gvec) = gids {
+                if let Some(candidates) = self.gsub_ligs.get(&gvec[0]) {
+                    for (rest, lig_gid) in candidates {
+                        if rest.as_slice() == &gvec[1..] && *lig_gid != 0 {
+                            return Ok(*lig_gid);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(&gid) = self.cmap.get(&(vis_ch as u32)) {
+            if gid != 0 {
+                return Ok(gid);
+            }
+        }
+        // Fallback to unshaped base codepoint in cmap if the font lacks Presentation Forms-B.
+        if let Some((base_ch, _)) = arabic_presentation_to_base_and_form(vis_ch) {
+            if let Some(&gid) = self.cmap.get(&(base_ch as u32)) {
+                if gid != 0 {
+                    return Ok(gid);
+                }
+            }
+        }
+        if let Some(first_logical) = logical_chars.first() {
+            if let Some(&gid) = self.cmap.get(&(*first_logical as u32)) {
+                if gid != 0 {
+                    return Ok(gid);
+                }
+            }
+        }
+        Err(Error::InvalidPdf(format!(
+            "custom TrueType font is missing a glyph for character U+{:04X}",
+            vis_ch as u32
+        )))
     }
 
     fn glyph_width_1000(&self, gid: u16) -> u16 {
@@ -802,6 +1075,157 @@ impl ParsedTtf {
             .unwrap_or(self.last_advance);
         ((u32::from(raw) * 1000) / u32::from(self.units_per_em)).min(u32::from(u16::MAX)) as u16
     }
+}
+
+/// Minimal pure-Rust OpenType `GSUB` parser extracting `isol`/`init`/`medi`/`fina` SingleSubst
+/// (Format 1 & 2) and `rlig`/`liga` LigatureSubst (Format 1) lookups.
+#[allow(clippy::type_complexity)]
+fn parse_ttf_gsub(
+    gsub: &[u8],
+) -> (
+    HashMap<[u8; 4], HashMap<u16, u16>>,
+    HashMap<u16, Vec<(Vec<u16>, u16)>>,
+) {
+    let mut single_out: HashMap<[u8; 4], HashMap<u16, u16>> = HashMap::new();
+    let mut lig_out: HashMap<u16, Vec<(Vec<u16>, u16)>> = HashMap::new();
+    if gsub.len() < 10 {
+        return (single_out, lig_out);
+    }
+    let u16_at = |off: usize| -> Option<u16> {
+        gsub.get(off..off + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    let i16_at = |off: usize| -> Option<i16> {
+        gsub.get(off..off + 2)
+            .map(|b| i16::from_be_bytes([b[0], b[1]]))
+    };
+    let read_coverage = |cov_off: usize| -> Vec<u16> {
+        let mut gids = Vec::new();
+        let Some(fmt) = u16_at(cov_off) else { return gids };
+        let Some(count) = u16_at(cov_off + 2).map(usize::from) else { return gids };
+        match fmt {
+            1 => {
+                for i in 0..count.min(16_384) {
+                    if let Some(g) = u16_at(cov_off + 4 + i * 2) {
+                        gids.push(g);
+                    }
+                }
+            }
+            2 => {
+                for i in 0..count.min(4_096) {
+                    let rec = cov_off + 4 + i * 6;
+                    if let (Some(s), Some(e)) = (u16_at(rec), u16_at(rec + 2)) {
+                        for g in s..=e {
+                            if gids.len() >= 16_384 {
+                                break;
+                            }
+                            gids.push(g);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        gids
+    };
+
+    let Some(feat_list_off) = u16_at(6).map(usize::from) else {
+        return (single_out, lig_out);
+    };
+    let Some(lookup_list_off) = u16_at(8).map(usize::from) else {
+        return (single_out, lig_out);
+    };
+    let Some(feat_count) = u16_at(feat_list_off).map(usize::from) else {
+        return (single_out, lig_out);
+    };
+    let Some(lookup_count) = u16_at(lookup_list_off).map(usize::from) else {
+        return (single_out, lig_out);
+    };
+
+    for fi in 0..feat_count.min(256) {
+        let rec = feat_list_off + 2 + fi * 6;
+        let Some(tag_slice) = gsub.get(rec..rec + 4) else { continue };
+        let tag = [tag_slice[0], tag_slice[1], tag_slice[2], tag_slice[3]];
+        if !matches!(&tag, b"isol" | b"init" | b"medi" | b"fina" | b"rlig" | b"liga") {
+            continue;
+        }
+        let Some(rel_off) = u16_at(rec + 4).map(usize::from) else { continue };
+        let feat_off = feat_list_off + rel_off;
+        let Some(li_count) = u16_at(feat_off + 2).map(usize::from) else { continue };
+        for li in 0..li_count.min(64) {
+            let Some(lidx) = u16_at(feat_off + 4 + li * 2).map(usize::from) else { continue };
+            if lidx >= lookup_count {
+                continue;
+            }
+            let Some(l_rel) = u16_at(lookup_list_off + 2 + lidx * 2).map(usize::from) else { continue };
+            let l_off = lookup_list_off + l_rel;
+            let Some(l_type) = u16_at(l_off) else { continue };
+            let Some(st_count) = u16_at(l_off + 4).map(usize::from) else { continue };
+            for si in 0..st_count.min(64) {
+                let Some(st_rel) = u16_at(l_off + 6 + si * 2).map(usize::from) else { continue };
+                let st_off = l_off + st_rel;
+                match l_type {
+                    1 => {
+                        // SingleSubst (Format 1 or 2)
+                        let Some(fmt) = u16_at(st_off) else { continue };
+                        let Some(cov_rel) = u16_at(st_off + 2).map(usize::from) else { continue };
+                        let cov = read_coverage(st_off + cov_rel);
+                        let entry = single_out.entry(tag).or_default();
+                        if fmt == 1 {
+                            if let Some(delta) = i16_at(st_off + 4) {
+                                for g in cov {
+                                    let mapped = (i32::from(g) + i32::from(delta)).rem_euclid(65536) as u16;
+                                    entry.entry(g).or_insert(mapped);
+                                }
+                            }
+                        } else if fmt == 2 {
+                            if let Some(gcnt) = u16_at(st_off + 4).map(usize::from) {
+                                for (idx, &g) in cov.iter().take(gcnt).enumerate() {
+                                    if let Some(mapped) = u16_at(st_off + 6 + idx * 2) {
+                                        entry.entry(g).or_insert(mapped);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    4 => {
+                        // LigatureSubst (Format 1)
+                        if u16_at(st_off) != Some(1) {
+                            continue;
+                        }
+                        let Some(cov_rel) = u16_at(st_off + 2).map(usize::from) else { continue };
+                        let Some(set_cnt) = u16_at(st_off + 4).map(usize::from) else { continue };
+                        let cov = read_coverage(st_off + cov_rel);
+                        for (idx, &first_g) in cov.iter().take(set_cnt).enumerate() {
+                            let Some(set_rel) = u16_at(st_off + 6 + idx * 2).map(usize::from) else { continue };
+                            let set_off = st_off + set_rel;
+                            let Some(lcnt) = u16_at(set_off).map(usize::from) else { continue };
+                            for k in 0..lcnt.min(128) {
+                                let Some(lig_rel) = u16_at(set_off + 2 + k * 2).map(usize::from) else { continue };
+                                let lig_off = set_off + lig_rel;
+                                let (Some(lig_gid), Some(comp_cnt)) = (u16_at(lig_off), u16_at(lig_off + 2).map(usize::from)) else {
+                                    continue;
+                                };
+                                if comp_cnt >= 2 && comp_cnt <= 8 {
+                                    let mut rest = Vec::with_capacity(comp_cnt - 1);
+                                    for c in 0..comp_cnt - 1 {
+                                        if let Some(cg) = u16_at(lig_off + 4 + c * 2) {
+                                            rest.push(cg);
+                                        }
+                                    }
+                                    if rest.len() == comp_cnt - 1 {
+                                        lig_out.entry(first_g).or_default().push((rest, lig_gid));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (single_out, lig_out)
 }
 
 fn parse_ttf_cmap(cmap: &[u8]) -> Result<HashMap<u32, u16>> {
@@ -916,48 +1340,36 @@ fn parse_ttf_cmap(cmap: &[u8]) -> Result<HashMap<u32, u16>> {
     Ok(map)
 }
 
-/// Prepared text run ready to emit inside a Form XObject stream, along with any extra font
-/// resource(s) and accurate advance width in points.
-struct PreparedText {
-    /// Font resource name inside the Form XObject (`/F1`, `/FU0`, etc.).
-    font_name: String,
-    /// Font indirect object ID to register in the Form XObject's `/Resources /Font`.
-    font_id: u32,
-    /// Serialized PDF string token (`(...)` or `<...>`).
-    pdf_string_token: String,
-    /// Measured advance width in points at `font_size`.
-    width_pt: f64,
+/// Document-wide cache sharing parsed custom TrueType fonts, embedded `/FontFile2` streams,
+/// `/CIDFontType2`, and `/Type0` font objects across all overlay runs & pages (never duplicating
+/// the font program per page!).
+#[derive(Default)]
+struct SharedCustomFontCache {
+    entries: Vec<CachedCustomFont>,
 }
 
-/// Prepare `text` using either:
-/// 1. User-supplied TrueType `font_bytes` (`/Type0 /Identity-H` + `/FontFile2` + `/ToUnicode`),
-/// 2. Standard `/Type1 /Helvetica` when `text` is pure printable ASCII, or
-/// 3. Self-contained Unicode `/Type3` font with Arabic contextual shaping, BiDi visual reordering,
-///    vector stroke `/CharProcs`, and an exact `/ToUnicode` CMap so Arabic & Arabic-Indic text
-///    never degrades into `?`!
-fn prepare_overlay_text(
-    builder: &mut PdfBuilder,
-    helvetica_id: u32,
-    text: &str,
-    font_size: f32,
-    rtl_hint: bool,
-    custom_ttf: Option<&[u8]>,
-    font_slot_seq: &mut usize,
-) -> Result<PreparedText> {
-    if let Some(ttf_bytes) = custom_ttf {
-        let parsed = ParsedTtf::parse(ttf_bytes)?;
-        let visual = shape_and_reorder_visual(text, rtl_hint);
-        let mut hex_str = String::from("<");
-        let mut total_units = 0u64;
-        let mut used_gids: HashMap<u16, String> = HashMap::new();
-        for (vis_ch, logical) in &visual {
-            let gid = parsed.glyph_id(*vis_ch);
-            hex_str.push_str(&format!("{gid:04X}"));
-            total_units += u64::from(parsed.glyph_width_1000(gid));
-            used_gids.entry(gid).or_insert_with(|| logical.clone());
-        }
-        hex_str.push('>');
+struct CachedCustomFont {
+    raw_bytes: Vec<u8>,
+    parsed: ParsedTtf,
+    font_name: String,
+    descriptor_id: u32,
+    cid_font_id: u32,
+    tounicode_id: u32,
+    type0_id: u32,
+    used_gids: HashMap<u16, String>,
+}
 
+impl SharedCustomFontCache {
+    fn get_or_insert<'a>(
+        &'a mut self,
+        ttf_bytes: &[u8],
+        builder: &mut PdfBuilder,
+        font_slot_seq: &mut usize,
+    ) -> Result<&'a mut CachedCustomFont> {
+        if let Some(pos) = self.entries.iter().position(|e| e.raw_bytes.as_slice() == ttf_bytes) {
+            return Ok(&mut self.entries[pos]);
+        }
+        let parsed = ParsedTtf::parse(ttf_bytes)?;
         let font_file_compressed = miniz_oxide::deflate::compress_to_vec_zlib(ttf_bytes, 6);
         let font_file_id = builder.try_add_object(PdfVal::Stream {
             dict: vec![
@@ -983,148 +1395,257 @@ fn prepare_overlay_text(
             (b"ItalicAngle".to_vec(), PdfVal::Int(0)),
             (b"Ascent".to_vec(), PdfVal::Int((f64::from(parsed.ascender) * scale) as i64)),
             (b"Descent".to_vec(), PdfVal::Int((f64::from(parsed.descender) * scale) as i64)),
-            (b"CapHeight".to_vec(), PdfVal::Int((f64::from(parsed.ascender) * scale * 0.7) as i64)),
+            (
+                b"CapHeight".to_vec(),
+                PdfVal::Int((f64::from(parsed.ascender) * scale * 0.7) as i64),
+            ),
             (b"StemV".to_vec(), PdfVal::Int(80)),
             (b"FontFile2".to_vec(), PdfVal::obj_ref(font_file_id)),
         ]))?;
-
-        let mut w_arr = Vec::new();
-        let mut sorted_gids: Vec<(u16, String)> = used_gids.into_iter().collect();
-        sorted_gids.sort_by_key(|(g, _)| *g);
-        for &(gid, _) in &sorted_gids {
-            w_arr.push(PdfVal::Int(i64::from(gid)));
-            w_arr.push(PdfVal::Array(vec![PdfVal::Int(i64::from(
-                parsed.glyph_width_1000(gid),
-            ))]));
-        }
-
-        let cid_font_id = builder.try_add_object(PdfVal::Dict(vec![
-            (b"Type".to_vec(), PdfVal::name(b"Font")),
-            (b"Subtype".to_vec(), PdfVal::name(b"CIDFontType2")),
-            (b"BaseFont".to_vec(), PdfVal::name(b"WathaeqEmbeddedTTF")),
-            (
-                b"CIDSystemInfo".to_vec(),
-                PdfVal::Dict(vec![
-                    (b"Registry".to_vec(), PdfVal::Str(b"Adobe".to_vec())),
-                    (b"Ordering".to_vec(), PdfVal::Str(b"Identity".to_vec())),
-                    (b"Supplement".to_vec(), PdfVal::Int(0)),
-                ]),
-            ),
-            (b"FontDescriptor".to_vec(), PdfVal::obj_ref(descriptor_id)),
-            (b"CIDToGIDMap".to_vec(), PdfVal::name(b"Identity")),
-            (b"DW".to_vec(), PdfVal::Int(550)),
-            (b"W".to_vec(), PdfVal::Array(w_arr)),
-        ]))?;
-
-        let tounicode_id = builder.try_add_object(build_tounicode_cmap(&sorted_gids, true))?;
-        let type0_id = builder.try_add_object(PdfVal::Dict(vec![
-            (b"Type".to_vec(), PdfVal::name(b"Font")),
-            (b"Subtype".to_vec(), PdfVal::name(b"Type0")),
-            (b"BaseFont".to_vec(), PdfVal::name(b"WathaeqEmbeddedTTF")),
-            (b"Encoding".to_vec(), PdfVal::name(b"Identity-H")),
-            (b"DescendantFonts".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(cid_font_id)])),
-            (b"ToUnicode".to_vec(), PdfVal::obj_ref(tounicode_id)),
-        ]))?;
-
+        let cid_font_id = builder.try_alloc_id()?;
+        let tounicode_id = builder.try_alloc_id()?;
+        let type0_id = builder.try_alloc_id()?;
         *font_slot_seq += 1;
+        self.entries.push(CachedCustomFont {
+            raw_bytes: ttf_bytes.to_vec(),
+            parsed,
+            font_name: format!("FT{}", *font_slot_seq),
+            descriptor_id,
+            cid_font_id,
+            tounicode_id,
+            type0_id,
+            used_gids: HashMap::new(),
+        });
+        let idx = self.entries.len() - 1;
+        Ok(&mut self.entries[idx])
+    }
+
+    fn finalize(self, builder: &mut PdfBuilder) {
+        for entry in self.entries {
+            let mut sorted_gids: Vec<(u16, String)> = entry.used_gids.into_iter().collect();
+            sorted_gids.sort_by_key(|(g, _)| *g);
+            let mut w_arr = Vec::new();
+            for &(gid, _) in &sorted_gids {
+                w_arr.push(PdfVal::Int(i64::from(gid)));
+                w_arr.push(PdfVal::Array(vec![PdfVal::Int(i64::from(
+                    entry.parsed.glyph_width_1000(gid),
+                ))]));
+            }
+            builder.set_object(
+                entry.cid_font_id,
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Font")),
+                    (b"Subtype".to_vec(), PdfVal::name(b"CIDFontType2")),
+                    (b"BaseFont".to_vec(), PdfVal::name(b"WathaeqEmbeddedTTF")),
+                    (
+                        b"CIDSystemInfo".to_vec(),
+                        PdfVal::Dict(vec![
+                            (b"Registry".to_vec(), PdfVal::Str(b"Adobe".to_vec())),
+                            (b"Ordering".to_vec(), PdfVal::Str(b"Identity".to_vec())),
+                            (b"Supplement".to_vec(), PdfVal::Int(0)),
+                        ]),
+                    ),
+                    (b"FontDescriptor".to_vec(), PdfVal::obj_ref(entry.descriptor_id)),
+                    (b"CIDToGIDMap".to_vec(), PdfVal::name(b"Identity")),
+                    (b"DW".to_vec(), PdfVal::Int(550)),
+                    (b"W".to_vec(), PdfVal::Array(w_arr)),
+                ]),
+            );
+            builder.set_object(entry.tounicode_id, build_tounicode_cmap(&sorted_gids, true));
+            builder.set_object(
+                entry.type0_id,
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Font")),
+                    (b"Subtype".to_vec(), PdfVal::name(b"Type0")),
+                    (b"BaseFont".to_vec(), PdfVal::name(b"WathaeqEmbeddedTTF")),
+                    (b"Encoding".to_vec(), PdfVal::name(b"Identity-H")),
+                    (
+                        b"DescendantFonts".to_vec(),
+                        PdfVal::Array(vec![PdfVal::obj_ref(entry.cid_font_id)]),
+                    ),
+                    (b"ToUnicode".to_vec(), PdfVal::obj_ref(entry.tounicode_id)),
+                ]),
+            );
+        }
+    }
+}
+
+/// Prepared text run ready to emit inside a Form XObject stream, supporting both single-font runs
+/// and multi-font Type3 runs split cleanly at 255 unique glyphs per font.
+struct PreparedText {
+    /// Font resources `(font_name, font_obj_id)` required in `/Resources /Font`.
+    fonts: Vec<(String, u32)>,
+    /// Ordered `(font_name, pdf_string_token)` segments emitted inside `BT ... ET`.
+    segments: Vec<(String, String)>,
+    /// Measured advance width in points at `font_size`.
+    width_pt: f64,
+}
+
+impl PreparedText {
+    fn emit_bt_ops(&self, font_size: f32, x_pos: f64, y_pos: f64) -> String {
+        let mut out = format!("BT\n1 0 0 1 {x_pos:.2} {y_pos:.2} Tm\n");
+        for (fname, tok) in &self.segments {
+            out.push_str(&format!("/{fname} {font_size:.2} Tf\n{tok} Tj\n"));
+        }
+        out.push_str("ET\n");
+        out
+    }
+
+    fn push_fonts_into(&self, dst: &mut Vec<(Vec<u8>, PdfVal)>) {
+        for (fname, fid) in &self.fonts {
+            if !dst.iter().any(|(k, _)| k.as_slice() == fname.as_bytes()) {
+                dst.push((fname.as_bytes().to_vec(), PdfVal::obj_ref(*fid)));
+            }
+        }
+    }
+}
+
+/// Prepare `text` using either:
+/// 1. User-supplied TrueType `font_bytes` (shared `/Type0 /Identity-H` + OpenType `GSUB` shaping),
+/// 2. Standard `/Type1 /Helvetica` when `text` is pure printable ASCII, or
+/// 3. Self-contained Unicode `/Type3` font(s) split cleanly at 255 unique glyphs per font with
+///    distinct calligraphic vector `/CharProcs` and exact `/ToUnicode` CMaps.
+#[allow(clippy::too_many_arguments)]
+fn prepare_overlay_text(
+    builder: &mut PdfBuilder,
+    helvetica_id: u32,
+    text: &str,
+    font_size: f32,
+    rtl_hint: bool,
+    custom_ttf: Option<&[u8]>,
+    custom_fonts: &mut SharedCustomFontCache,
+    font_slot_seq: &mut usize,
+) -> Result<PreparedText> {
+    if let Some(ttf_bytes) = custom_ttf {
+        let cached = custom_fonts.get_or_insert(ttf_bytes, builder, font_slot_seq)?;
+        let visual = shape_and_reorder_visual(text, rtl_hint);
+        let mut hex_str = String::from("<");
+        let mut total_units = 0u64;
+        for (vis_ch, logical) in &visual {
+            let gid = cached.parsed.resolve_glyph_id(*vis_ch, logical)?;
+            hex_str.push_str(&format!("{gid:04X}"));
+            total_units += u64::from(cached.parsed.glyph_width_1000(gid));
+            cached.used_gids.entry(gid).or_insert_with(|| logical.clone());
+        }
+        hex_str.push('>');
+        let fname = cached.font_name.clone();
+        let fid = cached.type0_id;
         return Ok(PreparedText {
-            font_name: format!("FU{}", *font_slot_seq),
-            font_id: type0_id,
-            pdf_string_token: hex_str,
+            fonts: vec![(fname.clone(), fid)],
+            segments: vec![(fname, hex_str)],
             width_pt: (total_units as f64 / 1000.0) * f64::from(font_size),
         });
     }
 
     if is_pure_ascii_printable(text) && !rtl_hint {
         return Ok(PreparedText {
-            font_name: "F1".to_string(),
-            font_id: helvetica_id,
-            pdf_string_token: pdf_literal_ascii(text),
+            fonts: vec![("F1".to_string(), helvetica_id)],
+            segments: vec![("F1".to_string(), pdf_literal_ascii(text))],
             width_pt: helvetica_text_width(text, font_size),
         });
     }
 
-    // Unicode / Arabic Type3 Font with contextual shaping, BiDi visual order, vector CharProcs,
-    // and exact `/ToUnicode` CMap (never turns Arabic letters or Arabic-Indic digits into `?`!).
+    // Unicode / Arabic Type3 Font(s): split cleanly into multiple fonts whenever unique glyphs
+    // exceed 255 so code 255 is NEVER reused across distinct characters!
     let visual = shape_and_reorder_visual(text, rtl_hint);
-    let mut glyph_map: HashMap<(char, String), u8> = HashMap::new();
-    let mut glyph_order: Vec<(u8, char, String, u16, u32)> = Vec::new();
-    let mut hex_str = String::from("<");
+    let mut unique_glyphs: Vec<(char, String, u16, u32)> = Vec::new();
+    let mut glyph_idx_map: HashMap<(char, String), usize> = HashMap::new();
+    let mut run_indices: Vec<usize> = Vec::with_capacity(visual.len());
     let mut total_units = 0u64;
 
     for (vis_ch, logical) in visual {
         let key = (vis_ch, logical.clone());
-        let code = if let Some(&c) = glyph_map.get(&key) {
-            c
+        let g_idx = if let Some(&idx) = glyph_idx_map.get(&key) {
+            idx
         } else {
-            let next_code = (glyph_order.len() + 1).min(255) as u8;
-            let (w, ops) = type3_glyph_ops_and_width(vis_ch);
+            let (w, ops) = type3_glyph_ops_and_width(vis_ch)?;
             let proc_id = builder.try_add_object(PdfVal::Stream {
                 dict: Vec::new(),
                 data: ops,
             })?;
-            glyph_map.insert(key, next_code);
-            glyph_order.push((next_code, vis_ch, logical, w, proc_id));
-            next_code
+            let idx = unique_glyphs.len();
+            glyph_idx_map.insert(key, idx);
+            unique_glyphs.push((vis_ch, logical, w, proc_id));
+            idx
         };
-        let w = glyph_order
-            .iter()
-            .find(|(c, ..)| *c == code)
-            .map(|(_, _, _, w, _)| *w)
-            .unwrap_or(550);
-        total_units += u64::from(w);
-        hex_str.push_str(&format!("{code:02X}"));
+        total_units += u64::from(unique_glyphs[g_idx].2);
+        run_indices.push(g_idx);
     }
-    hex_str.push('>');
 
-    let last_char = glyph_order.len().clamp(1, 255) as i64;
-    let mut char_procs = Vec::with_capacity(glyph_order.len());
-    let mut diffs = vec![PdfVal::Int(1)];
-    let mut widths = Vec::with_capacity(glyph_order.len());
-    let mut cmap_pairs = Vec::with_capacity(glyph_order.len());
-
-    for (code, _, logical, w, proc_id) in &glyph_order {
-        let gname = format!("g{code}");
-        char_procs.push((gname.as_bytes().to_vec(), PdfVal::obj_ref(*proc_id)));
-        diffs.push(PdfVal::name(gname.as_bytes()));
-        widths.push(PdfVal::Int(i64::from(*w)));
-        cmap_pairs.push((u16::from(*code), logical.clone()));
+    // Emit one Type3 font per chunk of up to 255 unique glyphs.
+    let mut fonts: Vec<(String, u32)> = Vec::new();
+    for chunk in unique_glyphs.chunks(255) {
+        let mut char_procs = Vec::with_capacity(chunk.len());
+        let mut diffs = vec![PdfVal::Int(1)];
+        let mut widths = Vec::with_capacity(chunk.len());
+        let mut cmap_pairs = Vec::with_capacity(chunk.len());
+        for (local_idx, (_, logical, w, proc_id)) in chunk.iter().enumerate() {
+            let code = (local_idx + 1) as u8;
+            let gname = format!("g{code}");
+            char_procs.push((gname.as_bytes().to_vec(), PdfVal::obj_ref(*proc_id)));
+            diffs.push(PdfVal::name(gname.as_bytes()));
+            widths.push(PdfVal::Int(i64::from(*w)));
+            cmap_pairs.push((u16::from(code), logical.clone()));
+        }
+        let last_char = chunk.len().max(1) as i64;
+        let tounicode_id = builder.try_add_object(build_tounicode_cmap(&cmap_pairs, false))?;
+        let type3_id = builder.try_add_object(PdfVal::Dict(vec![
+            (b"Type".to_vec(), PdfVal::name(b"Font")),
+            (b"Subtype".to_vec(), PdfVal::name(b"Type3")),
+            (b"FontBBox".to_vec(), PdfVal::rect(0.0, -200.0, 1000.0, 800.0)),
+            (
+                b"FontMatrix".to_vec(),
+                PdfVal::Array(vec![
+                    PdfVal::Real(0.001),
+                    PdfVal::Int(0),
+                    PdfVal::Int(0),
+                    PdfVal::Real(0.001),
+                    PdfVal::Int(0),
+                    PdfVal::Int(0),
+                ]),
+            ),
+            (b"CharProcs".to_vec(), PdfVal::Dict(char_procs)),
+            (
+                b"Encoding".to_vec(),
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Encoding")),
+                    (b"Differences".to_vec(), PdfVal::Array(diffs)),
+                ]),
+            ),
+            (b"FirstChar".to_vec(), PdfVal::Int(1)),
+            (b"LastChar".to_vec(), PdfVal::Int(last_char)),
+            (b"Widths".to_vec(), PdfVal::Array(widths)),
+            (b"ToUnicode".to_vec(), PdfVal::obj_ref(tounicode_id)),
+        ]))?;
+        *font_slot_seq += 1;
+        fonts.push((format!("FU{}", *font_slot_seq), type3_id));
     }
-    let tounicode_id = builder.try_add_object(build_tounicode_cmap(&cmap_pairs, false))?;
-    let type3_id = builder.try_add_object(PdfVal::Dict(vec![
-        (b"Type".to_vec(), PdfVal::name(b"Font")),
-        (b"Subtype".to_vec(), PdfVal::name(b"Type3")),
-        (b"FontBBox".to_vec(), PdfVal::rect(0.0, -200.0, 1000.0, 800.0)),
-        (
-            b"FontMatrix".to_vec(),
-            PdfVal::Array(vec![
-                PdfVal::Real(0.001),
-                PdfVal::Int(0),
-                PdfVal::Int(0),
-                PdfVal::Real(0.001),
-                PdfVal::Int(0),
-                PdfVal::Int(0),
-            ]),
-        ),
-        (b"CharProcs".to_vec(), PdfVal::Dict(char_procs)),
-        (
-            b"Encoding".to_vec(),
-            PdfVal::Dict(vec![
-                (b"Type".to_vec(), PdfVal::name(b"Encoding")),
-                (b"Differences".to_vec(), PdfVal::Array(diffs)),
-            ]),
-        ),
-        (b"FirstChar".to_vec(), PdfVal::Int(1)),
-        (b"LastChar".to_vec(), PdfVal::Int(last_char)),
-        (b"Widths".to_vec(), PdfVal::Array(widths)),
-        (b"ToUnicode".to_vec(), PdfVal::obj_ref(tounicode_id)),
-    ]))?;
 
-    *font_slot_seq += 1;
+    // Group consecutive glyphs belonging to the same chunk into `<...>` hex segments.
+    let mut segments: Vec<(String, String)> = Vec::new();
+    let mut cur_chunk: Option<usize> = None;
+    let mut cur_hex = String::new();
+    for g_idx in run_indices {
+        let chunk_idx = g_idx / 255;
+        let local_code = ((g_idx % 255) + 1) as u8;
+        if cur_chunk != Some(chunk_idx) {
+            if let Some(prev) = cur_chunk {
+                cur_hex.push('>');
+                segments.push((fonts[prev].0.clone(), std::mem::take(&mut cur_hex)));
+            }
+            cur_chunk = Some(chunk_idx);
+            cur_hex.push('<');
+        }
+        cur_hex.push_str(&format!("{local_code:02X}"));
+    }
+    if let Some(prev) = cur_chunk {
+        cur_hex.push('>');
+        segments.push((fonts[prev].0.clone(), cur_hex));
+    }
+
     Ok(PreparedText {
-        font_name: format!("FU{}", *font_slot_seq),
-        font_id: type3_id,
-        pdf_string_token: hex_str,
+        fonts,
+        segments,
         width_pt: (total_units as f64 / 1000.0) * f64::from(font_size),
     })
 }
@@ -1236,7 +1757,12 @@ fn page_visual_geometry(
 
     let rot = page
         .and_then(|p| p.dict_get(b"Rotate"))
-        .and_then(PdfVal::as_i64)
+        .and_then(|v| {
+            resolve_val_from_builder_or_base(builder, base_xref, v, max_depth)
+                .ok()
+                .flatten()
+        })
+        .and_then(|v| v.as_i64())
         .unwrap_or(0)
         .rem_euclid(360);
 
@@ -1351,9 +1877,9 @@ fn svg_to_pdf_ops(svg_bytes: &[u8], limits: Limits) -> Result<(f64, f64, String)
                 let w = attrs.get("width").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                 let h = attrs.get("height").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                 if w > 0.0 && h > 0.0 {
-                    emit_svg_paint_prefix(&attrs, &mut ops);
+                    emit_svg_paint_prefix(&attrs, &mut ops)?;
                     ops.push_str(&format!("{x:.3} {y:.3} {w:.3} {h:.3} re\n"));
-                    emit_svg_paint_suffix(&attrs, &mut ops);
+                    emit_svg_paint_suffix(&attrs, &mut ops)?;
                 }
             }
             "line" => {
@@ -1361,7 +1887,7 @@ fn svg_to_pdf_ops(svg_bytes: &[u8], limits: Limits) -> Result<(f64, f64, String)
                 let y1 = attrs.get("y1").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                 let x2 = attrs.get("x2").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                 let y2 = attrs.get("y2").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                emit_svg_paint_prefix(&attrs, &mut ops);
+                emit_svg_paint_prefix(&attrs, &mut ops)?;
                 ops.push_str(&format!("{x1:.3} {y1:.3} m {x2:.3} {y2:.3} l S\nQ\n"));
             }
             "circle" | "ellipse" => {
@@ -1380,7 +1906,7 @@ fn svg_to_pdf_ops(svg_bytes: &[u8], limits: Limits) -> Result<(f64, f64, String)
                     let k = 0.5522847498;
                     let kx = rx * k;
                     let ky = ry * k;
-                    emit_svg_paint_prefix(&attrs, &mut ops);
+                    emit_svg_paint_prefix(&attrs, &mut ops)?;
                     ops.push_str(&format!(
                         "{:.3} {:.3} m\n\
                          {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\n\
@@ -1393,14 +1919,14 @@ fn svg_to_pdf_ops(svg_bytes: &[u8], limits: Limits) -> Result<(f64, f64, String)
                         cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry,
                         cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy,
                     ));
-                    emit_svg_paint_suffix(&attrs, &mut ops);
+                    emit_svg_paint_suffix(&attrs, &mut ops)?;
                 }
             }
             "polygon" | "polyline" => {
                 if let Some(pts_s) = attrs.get("points") {
                     let nums = parse_svg_numbers(pts_s);
                     if nums.len() >= 4 {
-                        emit_svg_paint_prefix(&attrs, &mut ops);
+                        emit_svg_paint_prefix(&attrs, &mut ops)?;
                         ops.push_str(&format!("{:.3} {:.3} m\n", nums[0], nums[1]));
                         for pair in nums[2..].as_chunks::<2>().0 {
                             ops.push_str(&format!("{:.3} {:.3} l\n", pair[0], pair[1]));
@@ -1408,7 +1934,7 @@ fn svg_to_pdf_ops(svg_bytes: &[u8], limits: Limits) -> Result<(f64, f64, String)
                         if tag_name == "polygon" {
                             ops.push_str("h\n");
                         }
-                        emit_svg_paint_suffix(&attrs, &mut ops);
+                        emit_svg_paint_suffix(&attrs, &mut ops)?;
                     }
                 }
             }
@@ -1416,9 +1942,9 @@ fn svg_to_pdf_ops(svg_bytes: &[u8], limits: Limits) -> Result<(f64, f64, String)
                 if let Some(d) = attrs.get("d") {
                     let path_ops = svg_path_d_to_pdf(d);
                     if !path_ops.is_empty() {
-                        emit_svg_paint_prefix(&attrs, &mut ops);
+                        emit_svg_paint_prefix(&attrs, &mut ops)?;
                         ops.push_str(&path_ops);
-                        emit_svg_paint_suffix(&attrs, &mut ops);
+                        emit_svg_paint_suffix(&attrs, &mut ops)?;
                     }
                 }
             }
@@ -1514,25 +2040,43 @@ fn parse_svg_numbers(s: &str) -> Vec<f64> {
     out
 }
 
-fn parse_svg_color(val: &str) -> Option<[f64; 3]> {
+fn parse_svg_color(val: &str) -> Result<Option<[f64; 3]>> {
     let v = val.trim().to_ascii_lowercase();
     if v == "none" || v == "transparent" {
-        return None;
+        return Ok(None);
     }
     if let Some(hex) = v.strip_prefix('#') {
-        if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            return Some([f64::from(r) / 255.0, f64::from(g) / 255.0, f64::from(b) / 255.0]);
-        } else if hex.len() == 3 {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-            return Some([f64::from(r) / 255.0, f64::from(g) / 255.0, f64::from(b) / 255.0]);
+        let b = hex.as_bytes();
+        let hex_digit = |c: u8| -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(10 + (c - b'a')),
+                b'A'..=b'F' => Some(10 + (c - b'A')),
+                _ => None,
+            }
+        };
+        if b.len() == 6 && b.iter().all(|c| c.is_ascii_hexdigit()) {
+            let r = (hex_digit(b[0]).unwrap() << 4) | hex_digit(b[1]).unwrap();
+            let g = (hex_digit(b[2]).unwrap() << 4) | hex_digit(b[3]).unwrap();
+            let bl = (hex_digit(b[4]).unwrap() << 4) | hex_digit(b[5]).unwrap();
+            return Ok(Some([
+                f64::from(r) / 255.0,
+                f64::from(g) / 255.0,
+                f64::from(bl) / 255.0,
+            ]));
+        } else if b.len() == 3 && b.iter().all(|c| c.is_ascii_hexdigit()) {
+            let r = hex_digit(b[0]).unwrap() * 17;
+            let g = hex_digit(b[1]).unwrap() * 17;
+            let bl = hex_digit(b[2]).unwrap() * 17;
+            return Ok(Some([
+                f64::from(r) / 255.0,
+                f64::from(g) / 255.0,
+                f64::from(bl) / 255.0,
+            ]));
         }
+        return Err(Error::InvalidPdf(format!("malformed SVG hex color '{val}'")));
     }
-    Some(match v.as_str() {
+    Ok(Some(match v.as_str() {
         "black" => [0.0, 0.0, 0.0],
         "white" => [1.0, 1.0, 1.0],
         "red" => [0.85, 0.1, 0.1],
@@ -1540,17 +2084,17 @@ fn parse_svg_color(val: &str) -> Option<[f64; 3]> {
         "blue" => [0.1, 0.3, 0.85],
         "gray" | "grey" => [0.5, 0.5, 0.5],
         _ => [0.2, 0.2, 0.2],
-    })
+    }))
 }
 
-fn emit_svg_paint_prefix(attrs: &HashMap<String, String>, ops: &mut String) {
+fn emit_svg_paint_prefix(attrs: &HashMap<String, String>, ops: &mut String) -> Result<()> {
     ops.push_str("q\n");
     let fill = attrs.get("fill").map(String::as_str).unwrap_or("black");
-    if let Some([r, g, b]) = parse_svg_color(fill) {
+    if let Some([r, g, b]) = parse_svg_color(fill)? {
         ops.push_str(&format!("{r:.3} {g:.3} {b:.3} rg\n"));
     }
     if let Some(stroke) = attrs.get("stroke") {
-        if let Some([r, g, b]) = parse_svg_color(stroke) {
+        if let Some([r, g, b]) = parse_svg_color(stroke)? {
             ops.push_str(&format!("{r:.3} {g:.3} {b:.3} RG\n"));
         }
     }
@@ -1559,17 +2103,22 @@ fn emit_svg_paint_prefix(attrs: &HashMap<String, String>, ops: &mut String) {
             ops.push_str(&format!("{sw:.3} w\n"));
         }
     }
+    Ok(())
 }
 
-fn emit_svg_paint_suffix(attrs: &HashMap<String, String>, ops: &mut String) {
-    let has_fill = parse_svg_color(attrs.get("fill").map(String::as_str).unwrap_or("black")).is_some();
-    let has_stroke = attrs.get("stroke").and_then(|s| parse_svg_color(s)).is_some();
+fn emit_svg_paint_suffix(attrs: &HashMap<String, String>, ops: &mut String) -> Result<()> {
+    let has_fill = parse_svg_color(attrs.get("fill").map(String::as_str).unwrap_or("black"))?.is_some();
+    let has_stroke = match attrs.get("stroke") {
+        Some(s) => parse_svg_color(s)?.is_some(),
+        None => false,
+    };
     match (has_fill, has_stroke) {
         (true, true) => ops.push_str("B\nQ\n"),
         (true, false) => ops.push_str("f\nQ\n"),
         (false, true) => ops.push_str("S\nQ\n"),
         (false, false) => ops.push_str("n\nQ\n"),
     }
+    Ok(())
 }
 
 fn svg_path_d_to_pdf(d: &str) -> String {
@@ -2061,6 +2610,7 @@ pub(crate) fn apply_overlays_to_builder(
 
     let mut overlay_seq = 0usize;
     let mut font_slot_seq = 0usize;
+    let mut custom_fonts = SharedCustomFontCache::default();
 
     for layer in overlays {
         match layer {
@@ -2137,20 +2687,16 @@ pub(crate) fn apply_overlays_to_builder(
                             font_size,
                             cfg.rtl,
                             cfg.font_bytes.as_deref(),
+                            &mut custom_fonts,
                             &mut font_slot_seq,
                         )?;
-                        if !fonts.iter().any(|(k, _)| k.as_slice() == prep.font_name.as_bytes()) {
-                            fonts.push((prep.font_name.as_bytes().to_vec(), PdfVal::obj_ref(prep.font_id)));
-                        }
+                        prep.push_fonts_into(&mut fonts);
                         let x_pos = match align {
                             0 => f64::from(cfg.margin_x),
                             1 => (w - prep.width_pt) * 0.5,
                             _ => (w - f64::from(cfg.margin_x) - prep.width_pt).max(0.0),
                         };
-                        ops.push_str(&format!(
-                            "BT\n/{} {font_size:.2} Tf\n1 0 0 1 {x_pos:.2} {y_pos:.2} Tm\n{} Tj\nET\n",
-                            prep.font_name, prep.pdf_string_token
-                        ));
+                        ops.push_str(&prep.emit_bt_ops(font_size, x_pos, y_pos));
                         wrote_any = true;
                     }
                     ops.push_str("Q\n");
@@ -2327,17 +2873,17 @@ pub(crate) fn apply_overlays_to_builder(
                                 fs,
                                 false,
                                 cfg.font_bytes.as_deref(),
+                                &mut custom_fonts,
                                 &mut font_slot_seq,
                             )?;
-                            fonts.push((prep.font_name.as_bytes().to_vec(), PdfVal::obj_ref(prep.font_id)));
+                            prep.push_fonts_into(&mut fonts);
                             ops.push_str(&format!("{r:.3} {g:.3} {b:.3} rg\n"));
                             for (cx, cy) in centers {
                                 let ox = -prep.width_pt * 0.5;
                                 let oy = -f64::from(fs) * 0.35;
                                 ops.push_str(&format!(
-                                    "q\n{cos_a:.5} {sin_a:.5} {neg_sin:.5} {cos_a:.5} {cx:.2} {cy:.2} cm\nBT\n/{} {fs:.2} Tf\n1 0 0 1 {ox:.2} {oy:.2} Tm\n{} Tj\nET\nQ\n",
-                                    prep.font_name,
-                                    prep.pdf_string_token,
+                                    "q\n{cos_a:.5} {sin_a:.5} {neg_sin:.5} {cos_a:.5} {cx:.2} {cy:.2} cm\n{}Q\n",
+                                    prep.emit_bt_ops(fs, ox, oy),
                                     neg_sin = -sin_a
                                 ));
                             }
@@ -2454,6 +3000,7 @@ pub(crate) fn apply_overlays_to_builder(
                         font_size,
                         false,
                         cfg.font_bytes.as_deref(),
+                        &mut custom_fonts,
                         &mut font_slot_seq,
                     )?;
                     let m = f64::from(cfg.margin.max(4.0));
@@ -2467,16 +3014,18 @@ pub(crate) fn apply_overlays_to_builder(
                     };
 
                     let ops = format!(
-                        "q\n{r:.3} {g:.3} {b:.3} rg\nBT\n/{} {font_size:.2} Tf\n1 0 0 1 {x_pos:.2} {y_pos:.2} Tm\n{} Tj\nET\nQ\n",
-                        prep.font_name, prep.pdf_string_token
+                        "q\n{r:.3} {g:.3} {b:.3} rg\n{}Q\n",
+                        prep.emit_bt_ops(font_size, x_pos, y_pos)
                     );
+                    let mut b_fonts = Vec::new();
+                    prep.push_fonts_into(&mut b_fonts);
                     let form_id = build_overlay_form(
                         builder,
                         OverlayKind::Bates,
                         (0.0, 0.0, w, h),
                         geom.vis_to_user,
                         ops.as_bytes(),
-                        vec![(prep.font_name.as_bytes().to_vec(), PdfVal::obj_ref(prep.font_id))],
+                        b_fonts,
                         None,
                         Vec::new(),
                         ocg.id,
@@ -2498,6 +3047,7 @@ pub(crate) fn apply_overlays_to_builder(
         }
     }
 
+    custom_fonts.finalize(builder);
     Ok(())
 }
 
@@ -2564,6 +3114,7 @@ pub fn apply_bates_batch(
     let mut counter = config.start_number;
 
     for (doc, name) in docs {
+        crate::pages::ensure_not_truncated(doc, "apply Bates batch")?;
         // Deduplicate & bound `config.pages` ONCE so log counts and stamped pages match identically!
         let dedup_pages: Option<Vec<usize>> = config.pages.as_ref().map(|sel| {
             sel.iter()
@@ -2642,16 +3193,21 @@ pub fn strip_wathaeq_overlays(
     doc: &Document,
     kind_filter: Option<OverlayKind>,
 ) -> Result<Vec<u8>> {
-    if doc.has_unexposed_pages() {
-        return Err(Error::BudgetExceeded(format!(
-            "cannot strip overlays from truncated PDF ({} of {} pages exposed); increase max_pages limit",
-            doc.page_count(),
-            doc.total_pages()
-        )));
-    }
-    if doc.security_report().encryption.encrypted {
+    strip_wathaeq_overlays_with_options(doc, kind_filter, false)
+}
+
+/// Consent-aware variant of [`strip_wathaeq_overlays`] allowing explicit decryption (`allow_decrypt: true`)
+/// when stripping overlays from an encrypted PDF into an unencrypted output PDF.
+pub fn strip_wathaeq_overlays_with_options(
+    doc: &Document,
+    kind_filter: Option<OverlayKind>,
+    allow_decrypt: bool,
+) -> Result<Vec<u8>> {
+    crate::pages::ensure_not_truncated(doc, "strip overlays")?;
+    if !allow_decrypt && doc.security_report().encryption.encrypted {
         return Err(Error::EncryptionUnsupported(
-            "cannot strip overlays from encrypted PDF into unencrypted output".to_string(),
+            "cannot strip overlays from encrypted PDF into unencrypted output without allow_decrypt"
+                .to_string(),
         ));
     }
 
@@ -3335,5 +3891,222 @@ mod tests {
             apply_bates_batch(&[(&d1, "Overflow.pdf")], &overflow_cfg, Limits::standalone()),
             Err(Error::BudgetExceeded(_))
         ));
+    }
+
+    #[test]
+    fn round3_svg_malformed_utf8_color_returns_error_without_panic() {
+        let raw = make_pdf(&["Target"]);
+        let bad_svg = br##"<svg viewBox="0 0 100 100"><rect x="0" y="0" width="50" height="50" fill="#é1"/></svg>"##;
+        let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
+        session.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+            content: WatermarkContent::Svg {
+                bytes: bad_svg.to_vec(),
+            },
+            ..Default::default()
+        }));
+        let err = session.save_bytes(SaveMode::Compact).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidPdf(_)),
+            "malformed UTF-8 SVG hex color must return InvalidPdf without panicking, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn round3_type3_splits_over_255_unique_glyphs_and_custom_ttf_uses_gsub_and_dedups_fontfile2() {
+        // 1. Build a minimal valid synthetic TrueType font with `cmap` (format 4) containing base
+        //    Arabic `س` (U+0633 -> gid 1), `ر` (U+0631 -> gid 2), `ي` (U+064A -> gid 3) plus ASCII
+        //    `A` (U+0041 -> gid 4), and a `GSUB` `init` lookup mapping gid 1 -> gid 5 (NO Presentation
+        //    Forms-B in cmap!). Must resolve shaped gid 5 via GSUB and embed `/FontFile2` ONCE across 2 pages!
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+
+        // `head` (54 bytes): unitsPerEm = 1000, bbox = [0, -200, 800, 800]
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[36..38].copy_from_slice(&0i16.to_be_bytes());
+        head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+        head[40..42].copy_from_slice(&800i16.to_be_bytes());
+        head[42..44].copy_from_slice(&800i16.to_be_bytes());
+        tables.push((*b"head", head));
+
+        // `hhea` (36 bytes): ascender=800, descender=-200, numHMetrics=6
+        let mut hhea = vec![0u8; 36];
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&6u16.to_be_bytes());
+        tables.push((*b"hhea", hhea));
+
+        // `hmtx`: 6 * 4 bytes
+        let mut hmtx = Vec::new();
+        for w in [500u16, 620, 420, 560, 600, 640] {
+            hmtx.extend_from_slice(&w.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+        tables.push((*b"hmtx", hmtx));
+
+        // `cmap`: platform 3, encoding 1, Format 4 with 5 segments:
+        //   0x0041..=0x0041 -> gid 4 (delta = 4 - 0x41)
+        //   0x0631..=0x0631 -> gid 2 (delta = 2 - 0x631)
+        //   0x0633..=0x0633 -> gid 1 (delta = 1 - 0x633)
+        //   0x064A..=0x064A -> gid 3 (delta = 3 - 0x64A)
+        //   0xFFFF..=0xFFFF -> delta 1
+        let segs: &[(u16, u16, i16)] = &[
+            (0x0041, 0x0041, 4i16.wrapping_sub(0x0041)),
+            (0x0631, 0x0631, 2i16.wrapping_sub(0x0631)),
+            (0x0633, 0x0633, 1i16.wrapping_sub(0x0633)),
+            (0x064A, 0x064A, 3i16.wrapping_sub(0x064A)),
+            (0xFFFF, 0xFFFF, 1),
+        ];
+        let seg_count = segs.len() as u16;
+        let seg_count_x2 = seg_count * 2;
+        let mut fmt4 = Vec::new();
+        fmt4.extend_from_slice(&4u16.to_be_bytes()); // format
+        let sub_len = (16 + segs.len() * 8) as u16;
+        fmt4.extend_from_slice(&sub_len.to_be_bytes());
+        fmt4.extend_from_slice(&0u16.to_be_bytes()); // language
+        fmt4.extend_from_slice(&seg_count_x2.to_be_bytes());
+        fmt4.extend_from_slice(&8u16.to_be_bytes()); // searchRange
+        fmt4.extend_from_slice(&2u16.to_be_bytes()); // entrySelector
+        fmt4.extend_from_slice(&2u16.to_be_bytes()); // rangeShift
+        for &(_, end, _) in segs {
+            fmt4.extend_from_slice(&end.to_be_bytes());
+        }
+        fmt4.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+        for &(start, _, _) in segs {
+            fmt4.extend_from_slice(&start.to_be_bytes());
+        }
+        for &(_, _, delta) in segs {
+            fmt4.extend_from_slice(&delta.to_be_bytes());
+        }
+        for _ in segs {
+            fmt4.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset
+        }
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+        cmap.extend_from_slice(&fmt4);
+        tables.push((*b"cmap", cmap));
+
+        // `GSUB`: 1 feature `init` -> lookup 0 -> SingleSubst Format 2 mapping gid 1 (`س`) -> gid 5!
+        // Header (10 bytes): major=1, minor=0, scriptList=10, featureList=12, lookupList=28
+        let mut gsub = Vec::new();
+        gsub.extend_from_slice(&1u16.to_be_bytes()); // major
+        gsub.extend_from_slice(&0u16.to_be_bytes()); // minor
+        gsub.extend_from_slice(&10u16.to_be_bytes()); // scriptListOff
+        gsub.extend_from_slice(&12u16.to_be_bytes()); // featureListOff
+        gsub.extend_from_slice(&28u16.to_be_bytes()); // lookupListOff
+        // ScriptList at 10 (2 bytes): count=0
+        gsub.extend_from_slice(&0u16.to_be_bytes());
+        // FeatureList at 12 (16 bytes): count=1, record=("init", off=8 -> abs 20), FeatureTable at 20 (8 bytes)
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(b"init");
+        gsub.extend_from_slice(&8u16.to_be_bytes());
+        // FeatureTable at 20: params=0, lookupCount=1, lookupIndex=0, pad=0
+        gsub.extend_from_slice(&0u16.to_be_bytes());
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&0u16.to_be_bytes());
+        gsub.extend_from_slice(&0u16.to_be_bytes());
+        // LookupList at 28: count=1, lookupOff=4 (-> abs 32)
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&4u16.to_be_bytes());
+        // LookupTable at 32: type=1 (SingleSubst), flag=0, subCount=1, subOff=8 (-> abs 40)
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&0u16.to_be_bytes());
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&8u16.to_be_bytes());
+        // SingleSubst Format 2 at 40: fmt=2, covOff=8 (-> abs 48), glyphCount=1, subst=[5]
+        gsub.extend_from_slice(&2u16.to_be_bytes());
+        gsub.extend_from_slice(&8u16.to_be_bytes());
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&5u16.to_be_bytes());
+        // Coverage Format 1 at 48: fmt=1, glyphCount=1, glyphs=[1]
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        tables.push((*b"GSUB", gsub));
+
+        // Assemble sfnt binary
+        let mut ttf = Vec::new();
+        ttf.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        ttf.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        ttf.extend_from_slice(&0u16.to_be_bytes());
+        ttf.extend_from_slice(&0u16.to_be_bytes());
+        ttf.extend_from_slice(&0u16.to_be_bytes());
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            ttf.extend_from_slice(tag);
+            ttf.extend_from_slice(&0u32.to_be_bytes()); // checksum
+            ttf.extend_from_slice(&(offset as u32).to_be_bytes());
+            ttf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += data.len();
+        }
+        for (_, data) in &tables {
+            ttf.extend_from_slice(data);
+        }
+
+        // Verify ParsedTtf resolves `س` initial form (U+FEB3) via GSUB to gid 5 (not 0 or 1)!
+        let parsed = ParsedTtf::parse(&ttf).expect("parse synthetic TTF");
+        assert_eq!(parsed.resolve_glyph_id('\u{FEB3}', "س").unwrap(), 5);
+        // Missing glyph (e.g. `Z`) MUST return Err instead of silent `.notdef` (gid 0)!
+        assert!(parsed.resolve_glyph_id('Z', "Z").is_err());
+
+        // Apply custom TTF header across 2 pages -> `/FontFile2` must be embedded ONCE!
+        let raw = make_pdf(&["P1", "P2"]);
+        let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
+        session.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
+            header_right: "سري".to_string(),
+            rtl: true,
+            font_bytes: Some(ttf),
+            ..Default::default()
+        }));
+        let saved = session.save_bytes(SaveMode::Compact).unwrap();
+        let ff2_count = saved
+            .windows(b"/FontFile2".len())
+            .filter(|w| *w == b"/FontFile2")
+            .count();
+        assert_eq!(
+            ff2_count, 1,
+            "shared custom TTF must embed /FontFile2 exactly once across multi-page headers, found {ff2_count}"
+        );
+
+        // 2. Verify Type3 built-in font splits cleanly when >255 unique characters are prepared
+        //    (no glyph-code 255 reuse!).
+        let mut many = String::new();
+        for ch in '\u{0021}'..='\u{007E}' {
+            many.push(ch);
+        }
+        // Add Arabic letters in isolated, initial, medial, final contexts + Arabic-Indic digits + diacritics
+        for ch in [
+            'ا', 'ب', 'ت', 'ث', 'ج', 'ح', 'خ', 'د', 'ذ', 'ر', 'ز', 'س', 'ش', 'ص', 'ض', 'ط', 'ظ',
+            'ع', 'غ', 'ف', 'ق', 'ك', 'ل', 'م', 'ن', 'ه', 'و', 'ي', 'ة', 'ى', 'ئ', 'أ', 'إ', 'آ',
+            'ؤ', 'ء',
+        ] {
+            many.push(' ');
+            many.push(ch);
+            many.push(' ');
+            many.push(ch);
+            many.push('ب');
+            many.push(' ');
+            many.push('ب');
+            many.push(ch);
+            many.push('ب');
+            many.push(' ');
+            many.push('ب');
+            many.push(ch);
+        }
+        for d in '\u{0660}'..='\u{0669}' {
+            many.push(d);
+        }
+        let mut b = PdfBuilder::new();
+        let mut shared = SharedCustomFontCache::new();
+        let prep = prepare_overlay_text(&mut b, &many, "T", 12.0, None, &mut shared)
+            .expect("prepare >255 unique glyphs");
+        assert!(
+            prep.fonts.len() >= 2,
+            "expected >= 2 Type3 font chunks when unique glyphs > 255, got {}",
+            prep.fonts.len()
+        );
     }
 }

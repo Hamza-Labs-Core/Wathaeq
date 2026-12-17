@@ -40,8 +40,9 @@ pub use limits::Limits;
 pub use outline::{EmbeddedFile, OutlineItem};
 pub use overlay::{
     apply_bates_batch, count_wathaeq_overlays, expand_overlay_tokens, gregorian_to_hijri,
-    strip_wathaeq_overlays, BatesConfig, BatesLog, BatesLogEntry, BatesPosition,
-    HeaderFooterConfig, OverlayKind, OverlayPlacement, WatermarkConfig, WatermarkContent,
+    strip_wathaeq_overlays, strip_wathaeq_overlays_with_options, BatesConfig, BatesLog,
+    BatesLogEntry, BatesPosition, HeaderFooterConfig, OverlayKind, OverlayPlacement,
+    WatermarkConfig, WatermarkContent,
 };
 pub use pages::{
     extract_pages, format_page_label, invert_selection, merge_sources, page_boxes,

@@ -121,9 +121,11 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <bool> inspector-open: true;
     in property <int> selected-count: 0;
     in property <bool> dirty: false;
+    in property <bool> doc-encrypted: false;
     in property <bool> can-undo: false;
     in property <bool> can-redo: false;
     in-out property <bool> save-compact: false;
+    in-out property <bool> allow-decrypt-save: false;
     in-out property <string> watermark-text: "CONFIDENTIAL";
     in-out property <float> watermark-opacity: 0.25;
     in-out property <int> watermark-angle: 45;
@@ -136,6 +138,14 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <bool> export-transparent: false;
     in-out property <bool> export-grayscale: false;
     in-out property <float> crop-margin-pt: 36.0;
+    in-out property <float> crop-left: 0.05;
+    in-out property <float> crop-top: 0.05;
+    in-out property <float> crop-right: 0.95;
+    in-out property <float> crop-bottom: 0.95;
+    in property <int> preview-page-index: 0;
+    in property <[string]> merge-sources;
+    in-out property <string> insert-source-path: "";
+    in-out property <string> insert-page-range: "";
     in-out property <int> label-style: 0; // 0=Decimal, 1=LowerRoman, 2=ArabicIndic, 3=Clear
     in-out property <string> label-prefix: "";
 
@@ -209,14 +219,20 @@ export component WathaeqViewer inherits Rectangle {
     callback organize-delete();
     callback organize-delete-page(int);
     callback organize-insert-blank();
+    callback organize-insert-from-file(string, string, int);
+    callback organize-merge-add(string);
+    callback organize-merge-move(int, int);
+    callback organize-merge-remove(int);
+    callback organize-merge-apply();
     callback organize-crop-margins(float);
+    callback organize-crop-rect(float, float, float, float);
     callback organize-set-labels(int, string);
     callback organize-undo();
     callback organize-redo();
     callback organize-apply-watermark(string, float, int, bool, bool);
     callback organize-apply-bates(string, int);
     callback organize-strip-overlays();
-    callback organize-save(bool);
+    callback organize-save(bool, bool);
     callback organize-export-images(int, int, bool, bool);
 
     // Design tokens (from Wathaeq design direction)
@@ -883,6 +899,20 @@ export component WathaeqViewer inherits Rectangle {
                         tip: root.rtl ? "تبديل وضع الحفظ (تراكمي / مضغوط)" : "Toggle Incremental vs Compact GC save";
                         clicked => { root.save-compact = !root.save-compact; }
                     }
+                    if root.doc-encrypted: ToolBtn {
+                        label: root.allow-decrypt-save
+                            ? (root.rtl ? "فك التشفير ✓" : "Decrypt ✓")
+                            : (root.rtl ? "فك التشفير" : "Decrypt");
+                        dark: root.dark;
+                        active: root.allow-decrypt-save;
+                        tip: root.rtl ? "تأكيد حفظ نسخة غير مشفرة بوضع مضغوط" : "Confirm saving an unencrypted Compact copy";
+                        clicked => {
+                            root.allow-decrypt-save = !root.allow-decrypt-save;
+                            if root.allow-decrypt-save {
+                                root.save-compact = true;
+                            }
+                        }
+                    }
                     Rectangle {
                         height: 30px;
                         border-radius: 5px;
@@ -901,7 +931,7 @@ export component WathaeqViewer inherits Rectangle {
                         }
                         TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.organize-save(root.save-compact); }
+                            clicked => { root.organize-save(root.save-compact, root.allow-decrypt-save); }
                         }
                     }
                 }
@@ -1571,7 +1601,7 @@ export component WathaeqViewer inherits Rectangle {
                     width: parent.width;
                     height: parent.height;
                     content-width: parent.width;
-                    content-height: 860px;
+                    content-height: 1420px;
 
                     VerticalLayout {
                         padding: 14px;
@@ -1694,17 +1724,260 @@ export component WathaeqViewer inherits Rectangle {
 
                         Rectangle { height: 1px; background: root.border-hairline; }
 
-                        // Interactive Crop Margins section
+                        // Interactive 4-Edge Visual Crop Box & Uniform Inset section
                         Text {
-                            text: root.rtl ? "قص الهوامش (نقطة)" : "Crop Margins (pt)";
+                            text: root.rtl ? "قص بصري للصفحات" : "Visual Page Crop";
                             font-size: 11px;
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
+                        crop-stage := Rectangle {
+                            height: 200px;
+                            border-radius: 5px;
+                            background: root.bg-thumb;
+                            border-width: 1px;
+                            border-color: root.border-hairline;
+                            clip: true;
+
+                            Image {
+                                width: parent.width;
+                                height: parent.height;
+                                source: root.raster(
+                                    root.preview-page-index,
+                                    0.35 * root.dpr,
+                                    true,
+                                    2 * root.preview-page-index + 1 < root.versions.length
+                                        ? root.versions[2 * root.preview-page-index + 1]
+                                        : 0
+                                );
+                                image-fit: fill;
+                            }
+
+                            // Shaded margins outside the active crop rectangle
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height * root.crop-top;
+                                background: #00000055;
+                            }
+                            Rectangle {
+                                x: 0px;
+                                y: parent.height * root.crop-bottom;
+                                width: parent.width;
+                                height: parent.height * (1.0 - root.crop-bottom);
+                                background: #00000055;
+                            }
+                            Rectangle {
+                                x: 0px;
+                                y: parent.height * root.crop-top;
+                                width: parent.width * root.crop-left;
+                                height: parent.height * (root.crop-bottom - root.crop-top);
+                                background: #00000055;
+                            }
+                            Rectangle {
+                                x: parent.width * root.crop-right;
+                                y: parent.height * root.crop-top;
+                                width: parent.width * (1.0 - root.crop-right);
+                                height: parent.height * (root.crop-bottom - root.crop-top);
+                                background: #00000055;
+                            }
+
+                            // Active crop frame (draggable center moves the crop box)
+                            crop-frame := Rectangle {
+                                x: parent.width * root.crop-left;
+                                y: parent.height * root.crop-top;
+                                width: parent.width * (root.crop-right - root.crop-left);
+                                height: parent.height * (root.crop-bottom - root.crop-top);
+                                border-width: 2px;
+                                border-color: root.accent-blue;
+                                background: transparent;
+
+                                TouchArea {
+                                    property <float> start-l: 0.0;
+                                    property <float> start-t: 0.0;
+                                    property <float> start-r: 1.0;
+                                    property <float> start-b: 1.0;
+                                    mouse-cursor: grab;
+                                    pointer-event(e) => {
+                                        if e.kind == PointerEventKind.down {
+                                            self.start-l = root.crop-left;
+                                            self.start-t = root.crop-top;
+                                            self.start-r = root.crop-right;
+                                            self.start-b = root.crop-bottom;
+                                        }
+                                    }
+                                    moved => {
+                                        if self.pressed && crop-stage.width > 1px && crop-stage.height > 1px {
+                                            let w = self.start-r - self.start-l;
+                                            let h = self.start-b - self.start-t;
+                                            let dx = (self.mouse-x - self.pressed-x) / crop-stage.width;
+                                            let dy = (self.mouse-y - self.pressed-y) / crop-stage.height;
+                                            let nl = max(0.0, min(1.0 - w, self.start-l + dx));
+                                            let nt = max(0.0, min(1.0 - h, self.start-t + dy));
+                                            root.crop-left = nl;
+                                            root.crop-right = nl + w;
+                                            root.crop-top = nt;
+                                            root.crop-bottom = nt + h;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Top-Left corner drag handle
+                            Rectangle {
+                                x: crop-frame.x - 6px;
+                                y: crop-frame.y - 6px;
+                                width: 12px;
+                                height: 12px;
+                                border-radius: 3px;
+                                background: root.accent-blue;
+                                TouchArea {
+                                    property <float> start-l: 0.0;
+                                    property <float> start-t: 0.0;
+                                    mouse-cursor: nwse-resize;
+                                    pointer-event(e) => {
+                                        if e.kind == PointerEventKind.down {
+                                            self.start-l = root.crop-left;
+                                            self.start-t = root.crop-top;
+                                        }
+                                    }
+                                    moved => {
+                                        if self.pressed && crop-stage.width > 1px && crop-stage.height > 1px {
+                                            let dx = (self.mouse-x - self.pressed-x) / crop-stage.width;
+                                            let dy = (self.mouse-y - self.pressed-y) / crop-stage.height;
+                                            root.crop-left = max(0.0, min(root.crop-right - 0.05, self.start-l + dx));
+                                            root.crop-top = max(0.0, min(root.crop-bottom - 0.05, self.start-t + dy));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Top-Right corner drag handle
+                            Rectangle {
+                                x: crop-frame.x + crop-frame.width - 6px;
+                                y: crop-frame.y - 6px;
+                                width: 12px;
+                                height: 12px;
+                                border-radius: 3px;
+                                background: root.accent-blue;
+                                TouchArea {
+                                    property <float> start-r: 1.0;
+                                    property <float> start-t: 0.0;
+                                    mouse-cursor: nesw-resize;
+                                    pointer-event(e) => {
+                                        if e.kind == PointerEventKind.down {
+                                            self.start-r = root.crop-right;
+                                            self.start-t = root.crop-top;
+                                        }
+                                    }
+                                    moved => {
+                                        if self.pressed && crop-stage.width > 1px && crop-stage.height > 1px {
+                                            let dx = (self.mouse-x - self.pressed-x) / crop-stage.width;
+                                            let dy = (self.mouse-y - self.pressed-y) / crop-stage.height;
+                                            root.crop-right = min(1.0, max(root.crop-left + 0.05, self.start-r + dx));
+                                            root.crop-top = max(0.0, min(root.crop-bottom - 0.05, self.start-t + dy));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Bottom-Left corner drag handle
+                            Rectangle {
+                                x: crop-frame.x - 6px;
+                                y: crop-frame.y + crop-frame.height - 6px;
+                                width: 12px;
+                                height: 12px;
+                                border-radius: 3px;
+                                background: root.accent-blue;
+                                TouchArea {
+                                    property <float> start-l: 0.0;
+                                    property <float> start-b: 1.0;
+                                    mouse-cursor: nesw-resize;
+                                    pointer-event(e) => {
+                                        if e.kind == PointerEventKind.down {
+                                            self.start-l = root.crop-left;
+                                            self.start-b = root.crop-bottom;
+                                        }
+                                    }
+                                    moved => {
+                                        if self.pressed && crop-stage.width > 1px && crop-stage.height > 1px {
+                                            let dx = (self.mouse-x - self.pressed-x) / crop-stage.width;
+                                            let dy = (self.mouse-y - self.pressed-y) / crop-stage.height;
+                                            root.crop-left = max(0.0, min(root.crop-right - 0.05, self.start-l + dx));
+                                            root.crop-bottom = min(1.0, max(root.crop-top + 0.05, self.start-b + dy));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Bottom-Right corner drag handle
+                            Rectangle {
+                                x: crop-frame.x + crop-frame.width - 6px;
+                                y: crop-frame.y + crop-frame.height - 6px;
+                                width: 12px;
+                                height: 12px;
+                                border-radius: 3px;
+                                background: root.accent-blue;
+                                TouchArea {
+                                    property <float> start-r: 1.0;
+                                    property <float> start-b: 1.0;
+                                    mouse-cursor: nwse-resize;
+                                    pointer-event(e) => {
+                                        if e.kind == PointerEventKind.down {
+                                            self.start-r = root.crop-right;
+                                            self.start-b = root.crop-bottom;
+                                        }
+                                    }
+                                    moved => {
+                                        if self.pressed && crop-stage.width > 1px && crop-stage.height > 1px {
+                                            let dx = (self.mouse-x - self.pressed-x) / crop-stage.width;
+                                            let dy = (self.mouse-y - self.pressed-y) / crop-stage.height;
+                                            root.crop-right = min(1.0, max(root.crop-left + 0.05, self.start-r + dx));
+                                            root.crop-bottom = min(1.0, max(root.crop-top + 0.05, self.start-b + dy));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            text: "L " + Math.round(root.crop-left * 100) + "% · T "
+                                + Math.round(root.crop-top * 100) + "% · R "
+                                + Math.round((1.0 - root.crop-right) * 100) + "% · B "
+                                + Math.round((1.0 - root.crop-bottom) * 100) + "%";
+                            font-size: 10px;
+                            color: root.ink-muted;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ToolBtn {
+                                label: root.rtl ? "تطبيق القص البصري" : "Apply Visual Crop";
+                                dark: root.dark;
+                                active: true;
+                                clicked => {
+                                    root.organize-crop-rect(
+                                        root.crop-left,
+                                        root.crop-top,
+                                        root.crop-right,
+                                        root.crop-bottom
+                                    );
+                                }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "إعادة ضبط" : "Reset";
+                                dark: root.dark;
+                                clicked => {
+                                    root.crop-left = 0.05;
+                                    root.crop-top = 0.05;
+                                    root.crop-right = 0.95;
+                                    root.crop-bottom = 0.95;
+                                }
+                            }
+                        }
                         HorizontalLayout {
                             alignment: space-between;
                             Text {
-                                text: root.rtl ? "الهامش" : "Inset";
+                                text: root.rtl ? "هامش موحّد" : "Uniform Inset";
                                 font-size: 11px;
                                 color: root.ink-secondary;
                             }
@@ -1721,9 +1994,84 @@ export component WathaeqViewer inherits Rectangle {
                             value <=> root.crop-margin-pt;
                         }
                         ToolBtn {
-                            label: root.rtl ? "قص الصفحات المحددة" : "Apply Crop";
+                            label: root.rtl ? "قص بالهامش الموحّد" : "Apply Uniform Margin";
                             dark: root.dark;
                             clicked => { root.organize-crop-margins(root.crop-margin-pt); }
+                        }
+
+                        Rectangle { height: 1px; background: root.border-hairline; }
+
+                        // Cross-Document Insert & Merge Order section
+                        Text {
+                            text: root.rtl ? "إدراج ودمج مستندات" : "Insert & Merge Documents";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: root.ink-secondary;
+                        }
+                        LineEdit {
+                            height: 30px;
+                            text <=> root.insert-source-path;
+                            placeholder-text: root.rtl ? "مسار PDF أو صورة (PNG/JPEG/WebP/TIFF)" : "PDF or image file path…";
+                        }
+                        LineEdit {
+                            height: 28px;
+                            text <=> root.insert-page-range;
+                            placeholder-text: root.rtl ? "نطاق صفحات اختياري (مثال: ١-٣)" : "Optional page range (e.g. 1-3)";
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ToolBtn {
+                                label: root.rtl ? "إدراج هنا" : "Insert Here";
+                                dark: root.dark;
+                                active: true;
+                                clicked => {
+                                    root.organize-insert-from-file(
+                                        root.insert-source-path,
+                                        root.insert-page-range,
+                                        root.preview-page-index
+                                    );
+                                }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "+ قائمة الدمج" : "+ Queue Merge";
+                                dark: root.dark;
+                                clicked => { root.organize-merge-add(root.insert-source-path); }
+                            }
+                        }
+                        for src[mi] in root.merge-sources: HorizontalLayout {
+                            spacing: 4px;
+                            alignment: space-between;
+                            Text {
+                                text: (mi + 1) + ". " + src;
+                                font-size: 10px;
+                                color: root.ink-primary;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            HorizontalLayout {
+                                spacing: 2px;
+                                ToolBtn {
+                                    label: "↑";
+                                    dark: root.dark;
+                                    clicked => { root.organize-merge-move(mi, -1); }
+                                }
+                                ToolBtn {
+                                    label: "↓";
+                                    dark: root.dark;
+                                    clicked => { root.organize-merge-move(mi, 1); }
+                                }
+                                ToolBtn {
+                                    label: "×";
+                                    dark: root.dark;
+                                    clicked => { root.organize-merge-remove(mi); }
+                                }
+                            }
+                        }
+                        if root.merge-sources.length > 0: ToolBtn {
+                            label: root.rtl ? "دمج الملفات بالترتيب" : "Merge Queued In Order";
+                            dark: root.dark;
+                            active: true;
+                            clicked => { root.organize-merge-apply(); }
                         }
 
                         Rectangle { height: 1px; background: root.border-hairline; }

@@ -1173,8 +1173,18 @@ enum Vp8lPrefixCode {
     },
 }
 
+fn charge_vp8l_budget(work_budget: &mut usize, bytes: usize) -> Result<()> {
+    if bytes > *work_budget {
+        return Err(Error::BudgetExceeded(
+            "VP8L decoder allocations exceed stream budget".to_string(),
+        ));
+    }
+    *work_budget -= bytes;
+    Ok(())
+}
+
 impl Vp8lPrefixCode {
-    fn from_lengths(lengths: &[u8]) -> Result<Self> {
+    fn from_lengths(lengths: &[u8], work_budget: &mut usize) -> Result<Self> {
         let mut max_bits = 0u32;
         let mut non_zero = 0usize;
         let mut last_sym = 0u16;
@@ -1222,6 +1232,10 @@ impl Vp8lPrefixCode {
         }
 
         let table_size = 1usize << max_bits;
+        let table_bytes = table_size
+            .checked_mul(std::mem::size_of::<(u16, u8)>())
+            .ok_or_else(|| Error::BudgetExceeded("VP8L Huffman table size overflow".to_string()))?;
+        charge_vp8l_budget(work_budget, table_bytes)?;
         let mut entries = vec![(0u16, 0u8); table_size];
         for (sym, &len) in lengths.iter().enumerate() {
             if len == 0 {
@@ -1256,7 +1270,11 @@ impl Vp8lPrefixCode {
     }
 }
 
-fn read_vp8l_prefix_code(br: &mut LsbBitReader<'_>, alphabet_size: usize) -> Result<Vp8lPrefixCode> {
+fn read_vp8l_prefix_code(
+    br: &mut LsbBitReader<'_>,
+    alphabet_size: usize,
+    work_budget: &mut usize,
+) -> Result<Vp8lPrefixCode> {
     const CL_ORDER: [usize; 19] = [
         17, 18, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
     ];
@@ -1279,10 +1297,11 @@ fn read_vp8l_prefix_code(br: &mut LsbBitReader<'_>, alphabet_size: usize) -> Res
                 "VP8L simple prefix second symbol invalid or duplicate".to_string(),
             ));
         }
+        charge_vp8l_budget(work_budget, alphabet_size)?;
         let mut lengths = vec![0u8; alphabet_size];
         lengths[usize::from(sym0)] = 1;
         lengths[usize::from(sym1)] = 1;
-        return Vp8lPrefixCode::from_lengths(&lengths);
+        return Vp8lPrefixCode::from_lengths(&lengths, work_budget);
     }
 
     let num_code_lengths = (br.read(4)? + 4) as usize;
@@ -1293,7 +1312,7 @@ fn read_vp8l_prefix_code(br: &mut LsbBitReader<'_>, alphabet_size: usize) -> Res
     for &cl_idx in CL_ORDER.iter().take(num_code_lengths) {
         cl_lengths[cl_idx] = br.read(3)? as u8;
     }
-    let cl_tree = Vp8lPrefixCode::from_lengths(&cl_lengths)?;
+    let cl_tree = Vp8lPrefixCode::from_lengths(&cl_lengths, work_budget)?;
 
     let max_symbol = if br.read(1)? == 1 {
         let length_nbits = 2 + 2 * br.read(3)?;
@@ -1306,6 +1325,7 @@ fn read_vp8l_prefix_code(br: &mut LsbBitReader<'_>, alphabet_size: usize) -> Res
         alphabet_size
     };
 
+    charge_vp8l_budget(work_budget, alphabet_size)?;
     let mut lengths = vec![0u8; alphabet_size];
     let mut sym = 0usize;
     let mut prev_len = 8u8;
@@ -1348,7 +1368,7 @@ fn read_vp8l_prefix_code(br: &mut LsbBitReader<'_>, alphabet_size: usize) -> Res
             _ => return Err(Error::InvalidPdf("invalid VP8L code-length symbol".to_string())),
         }
     }
-    Vp8lPrefixCode::from_lengths(&lengths)
+    Vp8lPrefixCode::from_lengths(&lengths, work_budget)
 }
 
 fn decode_vp8l_length_or_dist(br: &mut LsbBitReader<'_>, prefix_code: u16) -> Result<usize> {
@@ -1407,13 +1427,10 @@ fn decode_vp8l_image_stream(
     let pixel_count = width
         .checked_mul(height)
         .ok_or_else(|| Error::BudgetExceeded("VP8L image dimensions overflow".to_string()))?;
-    let bytes_needed = pixel_count.saturating_mul(4);
-    if bytes_needed > *work_budget {
-        return Err(Error::BudgetExceeded(
-            "VP8L decoded image work exceeds stream budget".to_string(),
-        ));
-    }
-    *work_budget -= bytes_needed;
+    let bytes_needed = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| Error::BudgetExceeded("VP8L pixel buffer overflow".to_string()))?;
+    charge_vp8l_budget(work_budget, bytes_needed)?;
 
     let color_cache_bits = if br.read(1)? == 1 {
         let bits = br.read(4)?;
@@ -1425,7 +1442,9 @@ fn decode_vp8l_image_stream(
         0
     };
     let mut color_cache = if color_cache_bits > 0 {
-        vec![0u32; 1usize << color_cache_bits]
+        let cache_len = 1usize << color_cache_bits;
+        charge_vp8l_budget(work_budget, cache_len.saturating_mul(4))?;
+        vec![0u32; cache_len]
     } else {
         Vec::new()
     };
@@ -1454,14 +1473,18 @@ fn decode_vp8l_image_stream(
 
     let green_alphabet =
         256 + 24 + if color_cache_bits > 0 { 1usize << color_cache_bits } else { 0 };
+    let groups_bytes = num_groups
+        .checked_mul(std::mem::size_of::<Vp8lPrefixGroup>())
+        .ok_or_else(|| Error::BudgetExceeded("VP8L prefix group table overflow".to_string()))?;
+    charge_vp8l_budget(work_budget, groups_bytes)?;
     let mut groups = Vec::with_capacity(num_groups);
     for _ in 0..num_groups {
         groups.push(Vp8lPrefixGroup {
-            green: read_vp8l_prefix_code(br, green_alphabet)?,
-            red: read_vp8l_prefix_code(br, 256)?,
-            blue: read_vp8l_prefix_code(br, 256)?,
-            alpha: read_vp8l_prefix_code(br, 256)?,
-            dist: read_vp8l_prefix_code(br, 40)?,
+            green: read_vp8l_prefix_code(br, green_alphabet, work_budget)?,
+            red: read_vp8l_prefix_code(br, 256, work_budget)?,
+            blue: read_vp8l_prefix_code(br, 256, work_budget)?,
+            alpha: read_vp8l_prefix_code(br, 256, work_budget)?,
+            dist: read_vp8l_prefix_code(br, 40, work_budget)?,
         });
     }
 
@@ -1501,10 +1524,12 @@ fn decode_vp8l_image_stream(
             if dist == 0 || dist > argb.len() {
                 return Err(Error::InvalidPdf("invalid VP8L backward distance".to_string()));
             }
+            if length > pixel_count.saturating_sub(argb.len()) {
+                return Err(Error::InvalidPdf(
+                    "VP8L backward copy length exceeds remaining image pixels".to_string(),
+                ));
+            }
             for _ in 0..length {
-                if argb.len() >= pixel_count {
-                    break;
-                }
                 let px = argb[argb.len() - dist];
                 argb.push(px);
                 if color_cache_bits > 0 {
@@ -1796,7 +1821,14 @@ fn decode_webp(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
                 bits_per_pixel,
                 palette,
             } => {
-                let mut unpacked = vec![0u32; orig_width * cur_height];
+                let unpacked_pixels = orig_width
+                    .checked_mul(cur_height)
+                    .ok_or_else(|| Error::BudgetExceeded("VP8L color-indexing overflow".to_string()))?;
+                let unpacked_bytes = unpacked_pixels
+                    .checked_mul(4)
+                    .ok_or_else(|| Error::BudgetExceeded("VP8L color-indexing byte overflow".to_string()))?;
+                charge_vp8l_budget(&mut work_budget, unpacked_bytes)?;
+                let mut unpacked = vec![0u32; unpacked_pixels];
                 let mask = (1u32 << bits_per_pixel) - 1;
                 let pixels_per_slot = (8 / bits_per_pixel) as usize;
                 for y in 0..cur_height {
@@ -2073,10 +2105,17 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
             "unsupported TIFF photometric={photometric} samples_per_pixel={spp}"
         )));
     }
-    let associated_alpha = if matches!((photometric, spp), (0 | 1, 2) | (2, 4)) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TiffExtraAlpha {
+        None,
+        Associated,
+        Unassociated,
+    }
+    let extra_alpha = if matches!((photometric, spp), (0 | 1, 2) | (2, 4)) {
         match extra_samples.first().copied() {
-            Some(1) => true,          // Associated (premultiplied) alpha -> unpremultiply!
-            Some(0 | 2) | None => false, // Unassociated / unspecified alpha
+            Some(1) => TiffExtraAlpha::Associated, // Premultiplied alpha -> unpremultiply
+            Some(2) => TiffExtraAlpha::Unassociated, // Straight alpha
+            Some(0) | None => TiffExtraAlpha::None, // Unspecified auxiliary channel -> ignore, keep opaque!
             Some(other) => {
                 return Err(Error::InvalidPdf(format!(
                     "unsupported TIFF ExtraSamples value {other}"
@@ -2084,8 +2123,9 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
             }
         }
     } else {
-        false
+        TiffExtraAlpha::None
     };
+    let associated_alpha = extra_alpha == TiffExtraAlpha::Associated;
 
     let expected_raw = pixel_count
         .checked_mul(spp)
@@ -2200,16 +2240,24 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
         (0 | 1, 2) => {
             let invert = photometric == 0;
             let mut pixels = Vec::with_capacity(pixel_count);
-            let mut alpha = Vec::with_capacity(pixel_count);
+            let mut alpha = if extra_alpha != TiffExtraAlpha::None {
+                Vec::with_capacity(pixel_count)
+            } else {
+                Vec::new()
+            };
             let mut has_alpha = false;
             for pair in raw.as_chunks::<2>().0 {
-                let a = pair[1];
-                let g = unpremul(if invert { 255 - pair[0] } else { pair[0] }, a);
-                pixels.push(g);
-                if a != 255 {
-                    has_alpha = true;
+                let g_raw = if invert { 255 - pair[0] } else { pair[0] };
+                if extra_alpha != TiffExtraAlpha::None {
+                    let a = pair[1];
+                    pixels.push(unpremul(g_raw, a));
+                    if a != 255 {
+                        has_alpha = true;
+                    }
+                    alpha.push(a);
+                } else {
+                    pixels.push(g_raw);
                 }
-                alpha.push(a);
             }
             Ok(DecodedImage {
                 width,
@@ -2230,17 +2278,27 @@ fn decode_tiff(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
         }),
         (2, 4) => {
             let mut pixels = Vec::with_capacity(pixel_count * 3);
-            let mut alpha = Vec::with_capacity(pixel_count);
+            let mut alpha = if extra_alpha != TiffExtraAlpha::None {
+                Vec::with_capacity(pixel_count)
+            } else {
+                Vec::new()
+            };
             let mut has_alpha = false;
             for quad in raw.as_chunks::<4>().0 {
-                let a = quad[3];
-                pixels.push(unpremul(quad[0], a));
-                pixels.push(unpremul(quad[1], a));
-                pixels.push(unpremul(quad[2], a));
-                if a != 255 {
-                    has_alpha = true;
+                if extra_alpha != TiffExtraAlpha::None {
+                    let a = quad[3];
+                    pixels.push(unpremul(quad[0], a));
+                    pixels.push(unpremul(quad[1], a));
+                    pixels.push(unpremul(quad[2], a));
+                    if a != 255 {
+                        has_alpha = true;
+                    }
+                    alpha.push(a);
+                } else {
+                    pixels.push(quad[0]);
+                    pixels.push(quad[1]);
+                    pixels.push(quad[2]);
                 }
-                alpha.push(a);
             }
             Ok(DecodedImage {
                 width,
@@ -2380,21 +2438,83 @@ mod tests {
     fn vp8l_rejects_invalid_huffman_trees_and_oversized_simple_symbols() {
         // Over-subscribed Huffman lengths [1, 1, 1] -> Kraft sum > 2^15 -> must reject!
         assert!(Vp8lPrefixCode::from_lengths(&[1, 1, 1]).is_err());
+        let mut budget = 64 * 1024usize;
         // Incomplete Huffman lengths [2, 2] -> Kraft sum < 2^15 -> must reject!
-        assert!(Vp8lPrefixCode::from_lengths(&[2, 2]).is_err());
+        assert!(Vp8lPrefixCode::from_lengths(&[2, 2], &mut budget).is_err());
         // Empty lengths -> must reject!
-        assert!(Vp8lPrefixCode::from_lengths(&[0, 0, 0]).is_err());
+        assert!(Vp8lPrefixCode::from_lengths(&[0, 0, 0], &mut budget).is_err());
         // Invalid single-symbol code length 2 -> must reject!
-        assert!(Vp8lPrefixCode::from_lengths(&[0, 2]).is_err());
-        // Valid 2-symbol canonical tree [1, 1] -> succeeds!
-        assert!(Vp8lPrefixCode::from_lengths(&[1, 1]).is_ok());
+        assert!(Vp8lPrefixCode::from_lengths(&[0, 2], &mut budget).is_err());
+        // Valid 2-symbol canonical tree [1, 1] -> succeeds and debits budget!
+        let before = budget;
+        assert!(Vp8lPrefixCode::from_lengths(&[1, 1], &mut budget).is_ok());
+        assert!(budget < before, "Huffman lookup table must debit work_budget");
+
+        // Tight budget rejects 15-bit Huffman table allocation before committing it!
+        let mut tight_budget = 16usize;
+        let mut deep_lengths = vec![0u8; 16];
+        for (i, slot) in deep_lengths.iter_mut().enumerate().take(15) {
+            *slot = (i + 1) as u8;
+        }
+        deep_lengths[15] = 15;
+        assert!(matches!(
+            Vp8lPrefixCode::from_lengths(&deep_lengths, &mut tight_budget),
+            Err(Error::BudgetExceeded(_))
+        ));
 
         // Simple prefix code with 8-bit symbol 200 on alphabet_size 40 (distance alphabet) -> must reject!
         // Bits LSB-first: is_simple=1 (1), num_symbols=1 (0), is_first_8bits=1 (1), sym0=200 (0xC8)
         let bad_bits: u16 = 0b1 | (1 << 2) | (200u16 << 3);
         let bytes = bad_bits.to_le_bytes();
         let mut br = LsbBitReader::new(&bytes);
-        assert!(read_vp8l_prefix_code(&mut br, 40).is_err());
+        assert!(read_vp8l_prefix_code(&mut br, 40, &mut budget).is_err());
+
+        // Overlong VP8L backward copy on a 2x1 image (1 literal pixel + backward copy of length 3 > 1 remaining) -> must reject!
+        let mut w = LsbBitWriter::new(64);
+        w.write(0, 1); // no color cache
+        w.write(0, 1); // no meta prefix
+        // Green normal code with 2 symbols (sym 0 = len 1, sym 258 = len 1)
+        w.write(0, 1); // green: normal code
+        w.write(5 - 4, 4); // num_code_lengths = 5 (CL_ORDER[0..5] = 17, 18, 0, 1, 2)
+        w.write(0, 3); // cl[17] = 0
+        w.write(1, 3); // cl[18] = 1
+        w.write(0, 3); // cl[0] = 0
+        w.write(1, 3); // cl[1] = 1
+        w.write(0, 3); // cl[2] = 0
+        w.write(0, 1); // use_max_symbol = 0
+        // CL canonical tree: sym 1 -> code 0 (1 bit), sym 18 -> code 1 (1 bit)
+        // Emit lengths for green alphabet (size 280):
+        // sym 0: len 1 -> emit CL sym 1 (bit 0)
+        w.write(0, 1);
+        // syms 1..=257 (257 zeros): 257 = 138 + 119 -> two CL sym 18 repeats!
+        w.write(1, 1); // CL sym 18
+        w.write(138 - 11, 7); // 138 zeros (1..=138)
+        w.write(1, 1); // CL sym 18
+        w.write(119 - 11, 7); // 119 zeros (139..=257)
+        // sym 258 (length prefix 2 -> length = 3): len 1 -> emit CL sym 1 (bit 0)
+        w.write(0, 1);
+        // syms 259..=279 (21 zeros): CL sym 18 + (21 - 11)
+        w.write(1, 1);
+        w.write(21 - 11, 7);
+        // Red, Blue, Alpha, Dist: simple 1-symbol codes (0, 0, 255, 0)
+        for &(val, is8) in &[(0u32, 0u32), (0, 0), (255, 1), (0, 0)] {
+            w.write(1, 1); // simple
+            w.write(0, 1); // 1 symbol
+            w.write(is8, 1);
+            w.write(val, if is8 == 1 { 8 } else { 1 });
+        }
+        // Pixel data:
+        // 1) literal green=0 -> code 0 (1 bit), red/blue/alpha single-symbol (0 bits)
+        w.write(0, 1);
+        // 2) backward copy sym=258 -> code 1 (1 bit) => length=3, dist single-symbol 0 => dist=1 (exceeds 1 remaining pixel!)
+        w.write(1, 1);
+        let stream_bytes = w.finish();
+        let mut br_over = LsbBitReader::new(&stream_bytes);
+        let mut over_budget = 64 * 1024;
+        assert!(
+            decode_vp8l_image_stream(&mut br_over, 2, 1, true, &mut over_budget).is_err(),
+            "VP8L backward copy exceeding remaining pixels must fail"
+        );
     }
 
     #[test]
@@ -2458,5 +2578,41 @@ mod tests {
         let last_entry_off = 8 + 2 + 8 * 12;
         planar_tiff[last_entry_off..last_entry_off + 2].copy_from_slice(&284u16.to_le_bytes());
         assert!(decode_image(&planar_tiff, Limits::standalone()).is_err());
+
+        // 4-sample RGB TIFF with ExtraSamples = 0 (unspecified auxiliary channel filled with 0s)
+        // must remain opaque (alpha: None) and preserve RGB pixels intact!
+        let mut extra0_tiff = Vec::new();
+        extra0_tiff.extend_from_slice(b"II");
+        extra0_tiff.extend_from_slice(&42u16.to_le_bytes());
+        extra0_tiff.extend_from_slice(&8u32.to_le_bytes());
+        let e_entries: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 1),
+            (257, 4, 1, 1),
+            (258, 3, 4, 8 + 2 + 9 * 12 + 4),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (273, 4, 1, 8 + 2 + 9 * 12 + 4 + 8),
+            (277, 3, 1, 4),
+            (279, 4, 1, 4),
+            (338, 3, 1, 0), // ExtraSamples = 0 (unspecified)
+        ];
+        extra0_tiff.extend_from_slice(&(e_entries.len() as u16).to_le_bytes());
+        for &(tag, ftype, count, val) in e_entries {
+            extra0_tiff.extend_from_slice(&tag.to_le_bytes());
+            extra0_tiff.extend_from_slice(&ftype.to_le_bytes());
+            extra0_tiff.extend_from_slice(&count.to_le_bytes());
+            extra0_tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        extra0_tiff.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..4 {
+            extra0_tiff.extend_from_slice(&8u16.to_le_bytes());
+        }
+        extra0_tiff.extend_from_slice(&[200, 100, 50, 0]); // 4th channel is 0 (not alpha!)
+        let dec_extra0 = decode_image(&extra0_tiff, Limits::standalone()).unwrap();
+        assert_eq!(dec_extra0.pixels, vec![200, 100, 50]);
+        assert!(
+            dec_extra0.alpha.is_none(),
+            "unspecified ExtraSamples=0 must NOT turn opaque RGB pixels transparent"
+        );
     }
 }

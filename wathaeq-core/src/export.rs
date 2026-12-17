@@ -10,6 +10,7 @@ use crate::limits::Limits;
 use crate::pages::PageSize;
 use crate::preflight::{decode_stream_bounded, preflight_page, StreamDecodeErr};
 use crate::writer::{find_inherited_entry, PdfBuilder, PdfCopier, PdfVal};
+use hayro_syntax::object::stream::ImageDecodeParams;
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
     Rect as HRect, Stream as HStream,
@@ -54,7 +55,10 @@ pub fn export_text_to_writer<W: Write>(
             }
             list.to_vec()
         }
-        None => (0..total).collect(),
+        None => {
+            crate::pages::ensure_not_truncated(doc, "export whole PDF text")?;
+            (0..total).collect()
+        }
     };
 
     let map_io = |e: std::io::Error| Error::InvalidPdf(format!("text export write failed: {e}"));
@@ -216,7 +220,10 @@ pub fn extract_embedded_images(
             }
             list.to_vec()
         }
-        None => (0..total).collect(),
+        None => {
+            crate::pages::ensure_not_truncated(doc, "extract embedded images from whole PDF")?;
+            (0..total).collect()
+        }
     };
 
     let pdf = doc.raw_pdf();
@@ -578,9 +585,12 @@ fn decode_pdf_image_stream(
         )));
     }
 
-    // Lossless JPEG passthrough when the stream's sole filter is `/DCTDecode` (and no `/SMask`).
-    let has_smask = dict.contains_key(b"SMask");
-    if is_sole_dct_decode(dict) && !has_smask {
+    // Lossless JPEG passthrough ONLY when the stream's sole filter is `/DCTDecode`, has no `/SMask`,
+    // and requires no non-default `/Decode` transformation!
+    let has_smask = dict.contains_key(b"SMask")
+        && !matches!(dict.get::<HName<'_>>(b"SMask").as_deref(), Some(b"None"));
+    let has_custom_decode = dict.contains_key(b"Decode") || dict.contains_key(b"D");
+    if is_sole_dct_decode(dict) && !has_smask && !has_custom_decode {
         let raw = stream.raw_data();
         if raw.len() > limits.max_stream_bytes {
             return Err(Error::BudgetExceeded(
@@ -657,19 +667,56 @@ fn decode_pdf_image_stream(
             "image extraction exceeded max_total_decompressed_bytes".to_string(),
         ));
     }
-    let Some(decoded) = decoded_opt else {
-        // Codec not natively decoded into raw raster (e.g., JPX/JBIG2): skip gracefully.
-        return Ok(None);
+    let decoded = match decoded_opt {
+        Some(buf) => buf,
+        None => {
+            // Bounded codec fallback (e.g. masked `/DCTDecode`, `/CCITTFaxDecode`, `/JPXDecode`,
+            // `/JBIG2Decode`): `decode_stream_bounded` already validated real codec header pixel
+            // dimensions against `max_image_pixels` and pre-filter stream caps. Check the
+            // expected decoded raster size against remaining budgets before decoding samples.
+            let extra_est = expected.saturating_sub(decoded_len);
+            if total_decoded_bytes.saturating_add(extra_est) > limits.max_total_decompressed_bytes {
+                return Err(Error::BudgetExceeded(
+                    "embedded codec image exceeds max_total_decompressed_bytes".to_string(),
+                ));
+            }
+            let params = ImageDecodeParams {
+                is_indexed: matches!(color_space, ResolvedColorSpace::Indexed { .. }),
+                bpc: Some(bpc),
+                num_components: Some(channels as u8),
+                target_dimension: None,
+                width,
+                height,
+            };
+            let Ok(res) = stream.decoded_image(&params) else {
+                return Ok(None);
+            };
+            let actual_extra = res.data.len().saturating_sub(decoded_len);
+            *total_decoded_bytes = total_decoded_bytes.saturating_add(actual_extra);
+            if res.data.len() > limits.max_stream_bytes
+                || *total_decoded_bytes > limits.max_total_decompressed_bytes
+            {
+                return Err(Error::BudgetExceeded(
+                    "decoded embedded image exceeded byte budget".to_string(),
+                ));
+            }
+            res.data.into_owned()
+        }
     };
     let Some(samples) = unpack_pdf_samples(&decoded, width as usize, height as usize, channels, bpc)
     else {
         return Ok(None);
     };
 
-    // Optional `/SMask` alpha stream — ALSO strictly bounded, bit-unpacked, `/Decode`-aware,
-    // and nearest-neighbor resampled when SMask dimensions differ from the parent image!
-    let smask_alpha: Option<Vec<u8>> = if let Some(sm) = dict.get::<HStream<'_>>(b"SMask") {
-        decode_smask_alpha(&sm, width, height, limits, total_decoded_bytes)?
+    // Optional `/SMask` alpha stream — distinguish absent vs invalid/truncated masks so we NEVER
+    // silently emit opaque pixels when a `/SMask` is present!
+    let smask_alpha: Option<Vec<u8>> = if has_smask {
+        let sm = dict.get::<HStream<'_>>(b"SMask").ok_or_else(|| {
+            Error::InvalidPdf(format!(
+                "embedded image '{name}' has invalid non-stream /SMask"
+            ))
+        })?;
+        Some(decode_smask_alpha(&sm, width, height, limits, total_decoded_bytes)?)
     } else {
         None
     };
@@ -760,34 +807,62 @@ fn decode_smask_alpha(
     target_h: u32,
     limits: Limits,
     total_decoded_bytes: &mut usize,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Vec<u8>> {
     let dict = sm.dict();
     let sm_w = dict
         .get::<i32>(b"Width")
         .or_else(|| dict.get::<i32>(b"W"))
         .filter(|&v| v > 0)
         .map(|v| v as u32)
-        .unwrap_or(target_w);
+        .ok_or_else(|| {
+            Error::InvalidPdf("embedded image /SMask is missing valid positive /Width".to_string())
+        })?;
     let sm_h = dict
         .get::<i32>(b"Height")
         .or_else(|| dict.get::<i32>(b"H"))
         .filter(|&v| v > 0)
         .map(|v| v as u32)
-        .unwrap_or(target_h);
+        .ok_or_else(|| {
+            Error::InvalidPdf("embedded image /SMask is missing valid positive /Height".to_string())
+        })?;
     let sm_pixels = (sm_w as u64).saturating_mul(sm_h as u64);
     if sm_pixels > limits.max_image_pixels as u64 {
         return Err(Error::BudgetExceeded(
             "embedded image /SMask exceeds max_image_pixels".to_string(),
         ));
     }
+    // ISO 32000-1 §11.6.5.3: Soft-mask image color space must be grayscale (`/DeviceGray` / 1-component).
+    if dict.contains_key(b"ColorSpace") || dict.contains_key(b"CS") {
+        let cs = resolve_image_color_space(dict, limits, total_decoded_bytes)?;
+        if !matches!(cs, ResolvedColorSpace::Gray) {
+            return Err(Error::InvalidPdf(
+                "embedded image /SMask must use a grayscale color space".to_string(),
+            ));
+        }
+    }
     let sm_bpc_i32 = dict
         .get::<i32>(b"BitsPerComponent")
         .or_else(|| dict.get::<i32>(b"BPC"))
         .unwrap_or(8);
     if !matches!(sm_bpc_i32, 1 | 2 | 4 | 8 | 16) {
-        return Ok(None);
+        return Err(Error::InvalidPdf(format!(
+            "embedded image /SMask has unsupported /BitsPerComponent ({sm_bpc_i32})"
+        )));
     }
     let sm_bpc = sm_bpc_i32 as u8;
+    let sm_row_bytes = (sm_w as usize)
+        .checked_mul(usize::from(sm_bpc))
+        .map(|bits| bits.div_ceil(8))
+        .ok_or_else(|| Error::BudgetExceeded("/SMask row size overflow".to_string()))?;
+    let sm_expected = sm_row_bytes
+        .checked_mul(sm_h as usize)
+        .ok_or_else(|| Error::BudgetExceeded("/SMask buffer size overflow".to_string()))?;
+    if sm_expected > limits.max_stream_bytes {
+        return Err(Error::BudgetExceeded(
+            "embedded image /SMask sample buffer exceeds max_stream_bytes".to_string(),
+        ));
+    }
+
     let remaining = limits
         .max_total_decompressed_bytes
         .saturating_sub(*total_decoded_bytes);
@@ -809,13 +884,46 @@ fn decode_smask_alpha(
             "image extraction /SMask exceeded max_total_decompressed_bytes".to_string(),
         ));
     }
-    let Some(decoded) = decoded_opt else {
-        return Ok(None);
+    let decoded = match decoded_opt {
+        Some(buf) => buf,
+        None => {
+            let extra_est = sm_expected.saturating_sub(decoded_len);
+            if total_decoded_bytes.saturating_add(extra_est) > limits.max_total_decompressed_bytes {
+                return Err(Error::BudgetExceeded(
+                    "embedded image /SMask exceeds max_total_decompressed_bytes".to_string(),
+                ));
+            }
+            let params = ImageDecodeParams {
+                is_indexed: false,
+                bpc: Some(sm_bpc),
+                num_components: Some(1),
+                target_dimension: None,
+                width: sm_w,
+                height: sm_h,
+            };
+            let res = sm.decoded_image(&params).map_err(|_| {
+                Error::InvalidPdf(
+                    "embedded image /SMask could not be decoded with a supported codec".to_string(),
+                )
+            })?;
+            let actual_extra = res.data.len().saturating_sub(decoded_len);
+            *total_decoded_bytes = total_decoded_bytes.saturating_add(actual_extra);
+            if res.data.len() > limits.max_stream_bytes
+                || *total_decoded_bytes > limits.max_total_decompressed_bytes
+            {
+                return Err(Error::BudgetExceeded(
+                    "decoded /SMask exceeded byte budget".to_string(),
+                ));
+            }
+            res.data.into_owned()
+        }
     };
-    let Some(samples) = unpack_pdf_samples(&decoded, sm_w as usize, sm_h as usize, 1, sm_bpc)
-    else {
-        return Ok(None);
-    };
+    let samples = unpack_pdf_samples(&decoded, sm_w as usize, sm_h as usize, 1, sm_bpc)
+        .ok_or_else(|| {
+            Error::InvalidPdf(
+                "embedded image /SMask sample buffer is truncated or invalid".to_string(),
+            )
+        })?;
     let sm_decode = read_decode_array(dict, 2);
     let (dmin, dmax) = sm_decode.as_ref().map(|d| (d[0], d[1])).unwrap_or((0.0, 1.0));
     let max_sample = ((1u32 << sm_bpc) - 1) as f64;
@@ -828,7 +936,7 @@ fn decode_smask_alpha(
         .collect();
 
     if sm_w == target_w && sm_h == target_h {
-        return Ok(Some(src_alpha));
+        return Ok(src_alpha);
     }
     // Nearest-neighbor resample SMask `(sm_w, sm_h)` -> `(target_w, target_h)`.
     let tw = target_w as usize;
@@ -843,7 +951,7 @@ fn decode_smask_alpha(
             resampled.push(src_alpha[sy * sw + sx]);
         }
     }
-    Ok(Some(resampled))
+    Ok(resampled)
 }
 
 fn is_sole_dct_decode(dict: &HDict<'_>) -> bool {
@@ -934,6 +1042,8 @@ pub struct PrintOptions {
     pub rtl_binding: bool,
     /// Render printable annotation appearances (`/AP /N`) into imposed pages (`false` omits annotations).
     pub include_annotations: bool,
+    /// Convert imposed pages to Rec.709 grayscale (`DeviceGray` transparency group + color op conversion).
+    pub grayscale: bool,
     /// Outer sheet margin in points (default `18.0`).
     pub margin_pt: f32,
 }
@@ -948,6 +1058,7 @@ impl Default for PrintOptions {
             booklet: false,
             rtl_binding: false,
             include_annotations: true,
+            grayscale: false,
             margin_pt: 18.0,
         }
     }
@@ -1007,13 +1118,7 @@ pub fn impose_for_print(
             list.to_vec()
         }
         None => {
-            if doc.has_unexposed_pages() {
-                return Err(Error::BudgetExceeded(format!(
-                    "cannot impose whole truncated PDF ({} of {} pages exposed); specify explicit pages or increase max_pages",
-                    doc.page_count(),
-                    doc.total_pages()
-                )));
-            }
+            crate::pages::ensure_not_truncated(doc, "impose whole PDF for print")?;
             (0..total).collect()
         }
     };
@@ -1042,12 +1147,13 @@ pub fn impose_for_print(
         if form_cache.contains_key(&src_idx) {
             continue;
         }
-        let (fid, pw, ph) = page_to_form_xobject(
+        let (fid, pw, ph) = page_to_form_xobject_opts(
             doc,
             src_idx,
             &mut copier,
             &mut builder,
             opts.include_annotations,
+            opts.grayscale,
             limits,
         )?;
         form_cache.insert(src_idx, (fid, pw, ph));
@@ -1226,6 +1332,19 @@ pub(crate) fn page_to_form_xobject(
     include_annotations: bool,
     limits: Limits,
 ) -> Result<(u32, f64, f64)> {
+    page_to_form_xobject_opts(doc, page_idx, copier, builder, include_annotations, false, limits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn page_to_form_xobject_opts(
+    doc: &Document,
+    page_idx: usize,
+    copier: &mut PdfCopier<'_>,
+    builder: &mut PdfBuilder,
+    include_annotations: bool,
+    grayscale: bool,
+    limits: Limits,
+) -> Result<(u32, f64, f64)> {
     let pages = doc.raw_pdf().pages();
     let raw_page = pages.get(page_idx).ok_or(Error::PageOutOfBounds {
         page: page_idx,
@@ -1245,7 +1364,7 @@ pub(crate) fn page_to_form_xobject(
     }
 
     let has_contents_entry = raw_page.raw().contains_key(b"Contents");
-    let stream_bytes = match raw_page.page_stream() {
+    let raw_stream_bytes = match raw_page.page_stream() {
         Some(s) => s.to_vec(),
         None if has_contents_entry => {
             return Err(Error::InvalidPdf(format!(
@@ -1254,6 +1373,11 @@ pub(crate) fn page_to_form_xobject(
             )));
         }
         None => Vec::new(),
+    };
+    let stream_bytes = if grayscale {
+        rewrite_content_stream_to_grayscale(&raw_stream_bytes)
+    } else {
+        raw_stream_bytes
     };
 
     // Copy page `/Resources` (including inherited resources from ancestor `/Pages` nodes).
@@ -1281,6 +1405,20 @@ pub(crate) fn page_to_form_xobject(
     if include_annotations {
         if let Some(annots) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
             let xref = doc.raw_pdf().xref();
+            let mut xobj_dict = match res_val.dict_get(b"XObject").cloned() {
+                Some(PdfVal::Ref(id, _)) => builder
+                    .get_object(id)
+                    .cloned()
+                    .filter(|v| matches!(v, PdfVal::Dict(_)))
+                    .unwrap_or_else(|| PdfVal::Dict(Vec::new())),
+                Some(d @ PdfVal::Dict(_)) => d,
+                _ => PdfVal::Dict(Vec::new()),
+            };
+            let mut used_xobj_names: HashSet<Vec<u8>> = xobj_dict
+                .dict_entries()
+                .map(|entries| entries.iter().map(|(k, _)| k.clone()).collect())
+                .unwrap_or_default();
+
             let mut ap_xobjs: Vec<(Vec<u8>, PdfVal)> = Vec::new();
             let mut ap_seq = 0usize;
             for elem in annots.raw_iter() {
@@ -1292,8 +1430,8 @@ pub(crate) fn page_to_form_xobject(
                     continue;
                 };
                 let flags = adict.get::<i32>(b"F").unwrap_or(0);
-                // Bit 2 (0x02) = Hidden, Bit 6 (0x20) = NoView; skip hidden annotations.
-                if (flags & 0x02) != 0 {
+                // ISO 32000-1 §12.5.3 Table 165: Print bit (0x04) must be set and Hidden bit (0x02) must be clear.
+                if (flags & 0x04) == 0 || (flags & 0x02) != 0 {
                     continue;
                 }
                 let Some(rect) = adict.get::<HRect>(b"Rect") else {
@@ -1324,17 +1462,44 @@ pub(crate) fn page_to_form_xobject(
                     .dict()
                     .get::<HRect>(b"BBox")
                     .unwrap_or(HRect::new(0.0, 0.0, rw, rh));
-                let bw = (ap_bbox.x1 - ap_bbox.x0).abs().max(1e-3);
-                let bh = (ap_bbox.y1 - ap_bbox.y0).abs().max(1e-3);
+                // Transform all 4 corners of `/BBox` through the appearance's `/Matrix` (default identity)
+                // before fitting into the annotation's `/Rect` (ISO 32000-1 §12.5.5).
+                let mat = read_form_matrix(ap_stream.dict());
+                let corners = [
+                    (ap_bbox.x0, ap_bbox.y0),
+                    (ap_bbox.x1, ap_bbox.y0),
+                    (ap_bbox.x1, ap_bbox.y1),
+                    (ap_bbox.x0, ap_bbox.y1),
+                ];
+                let mut min_x = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for (cx, cy) in corners {
+                    let tx_c = mat[0] * cx + mat[2] * cy + mat[4];
+                    let ty_c = mat[1] * cx + mat[3] * cy + mat[5];
+                    min_x = min_x.min(tx_c);
+                    max_x = max_x.max(tx_c);
+                    min_y = min_y.min(ty_c);
+                    max_y = max_y.max(ty_c);
+                }
+                let bw = (max_x - min_x).abs().max(1e-3);
+                let bh = (max_y - min_y).abs().max(1e-3);
                 let sx = rw / bw;
                 let sy = rh / bh;
-                let tx = rect.x0.min(rect.x1) - ap_bbox.x0.min(ap_bbox.x1) * sx;
-                let ty = rect.y0.min(rect.y1) - ap_bbox.y0.min(ap_bbox.y1) * sy;
+                let tx = rect.x0.min(rect.x1) - min_x * sx;
+                let ty = rect.y0.min(rect.y1) - min_y * sy;
 
                 let ap_val = copier.convert_stream(&ap_stream, builder, 1)?;
                 let ap_id = builder.try_add_object(ap_val)?;
-                ap_seq += 1;
-                let ap_name = format!("WqAp{ap_seq}");
+                // Allocate a collision-free name against all existing page XObjects.
+                let ap_name = loop {
+                    ap_seq += 1;
+                    let candidate = format!("WqAp{ap_seq}");
+                    if used_xobj_names.insert(candidate.as_bytes().to_vec()) {
+                        break candidate;
+                    }
+                };
                 ap_xobjs.push((ap_name.as_bytes().to_vec(), PdfVal::obj_ref(ap_id)));
                 annot_ops.push_str(&format!(
                     "q\n{sx:.5} 0 0 {sy:.5} {tx:.3} {ty:.3} cm\n/{ap_name} Do\nQ\n"
@@ -1342,16 +1507,6 @@ pub(crate) fn page_to_form_xobject(
             }
 
             if !ap_xobjs.is_empty() {
-                // Merge annotation appearance XObjects into `res_val`'s `/XObject` dict.
-                let mut xobj_dict = match res_val.dict_get(b"XObject").cloned() {
-                    Some(PdfVal::Ref(id, _)) => builder
-                        .get_object(id)
-                        .cloned()
-                        .filter(|v| matches!(v, PdfVal::Dict(_)))
-                        .unwrap_or_else(|| PdfVal::Dict(Vec::new())),
-                    Some(d @ PdfVal::Dict(_)) => d,
-                    _ => PdfVal::Dict(Vec::new()),
-                };
                 for (k, v) in ap_xobjs {
                     xobj_dict.dict_set(&k, v);
                 }
@@ -1386,18 +1541,216 @@ pub(crate) fn page_to_form_xobject(
     combined.extend_from_slice(b"Q\n");
 
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&combined, 6);
+    let mut form_dict = vec![
+        (b"Type".to_vec(), PdfVal::name(b"XObject")),
+        (b"Subtype".to_vec(), PdfVal::name(b"Form")),
+        (b"FormType".to_vec(), PdfVal::Int(1)),
+        (b"BBox".to_vec(), PdfVal::rect(0.0, 0.0, vis_w, vis_h)),
+        (b"Resources".to_vec(), res_val),
+        (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
+    ];
+    if grayscale {
+        form_dict.push((
+            b"Group".to_vec(),
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Group")),
+                (b"S".to_vec(), PdfVal::name(b"Transparency")),
+                (b"CS".to_vec(), PdfVal::name(b"DeviceGray")),
+            ]),
+        ));
+    }
     let form_id = builder.try_add_object(PdfVal::Stream {
-        dict: vec![
-            (b"Type".to_vec(), PdfVal::name(b"XObject")),
-            (b"Subtype".to_vec(), PdfVal::name(b"Form")),
-            (b"FormType".to_vec(), PdfVal::Int(1)),
-            (b"BBox".to_vec(), PdfVal::rect(0.0, 0.0, vis_w, vis_h)),
-            (b"Resources".to_vec(), res_val),
-            (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
-        ],
+        dict: form_dict,
         data: compressed,
     })?;
     Ok((form_id, vis_w, vis_h))
+}
+
+fn read_form_matrix(dict: &HDict<'_>) -> [f64; 6] {
+    let Some(arr) = dict.get::<HArray<'_>>(b"Matrix") else {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    };
+    let nums: Vec<f64> = arr
+        .iter::<HObject<'_>>()
+        .filter_map(|o| match o {
+            HObject::Number(n) => {
+                let v = n.as_f64();
+                v.is_finite().then_some(v)
+            }
+            _ => None,
+        })
+        .collect();
+    if nums.len() == 6 {
+        [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]]
+    } else {
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    }
+}
+
+/// Convert RGB (`rg`/`RG`) and CMYK (`k`/`K`) color operators inside a PDF content stream to
+/// Rec.709 luminance grayscale (`g`/`G`), preserving strings, comments, hex strings, dicts,
+/// arrays, names, and inline images verbatim.
+fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut num_stack: Vec<(usize, f64)> = Vec::new();
+    let mut i = 0usize;
+    let n = src.len();
+    let is_ws = |b: u8| matches!(b, 0x00 | b'\t' | b'\n' | 0x0C | b'\r' | b' ');
+    let is_delim = |b: u8| matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%');
+
+    while i < n {
+        let b = src[i];
+        if is_ws(b) {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            let start = i;
+            while i < n && src[i] != b'\n' && src[i] != b'\r' {
+                i += 1;
+            }
+            out.extend_from_slice(&src[start..i]);
+            continue;
+        }
+        if b == b'(' {
+            num_stack.clear();
+            let start = i;
+            i += 1;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                match src[i] {
+                    b'\\' => i = (i + 2).min(n),
+                    b'(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            out.extend_from_slice(&src[start..i]);
+            continue;
+        }
+        if b == b'<' {
+            num_stack.clear();
+            let start = i;
+            if i + 1 < n && src[i + 1] == b'<' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < n && depth > 0 {
+                    if i + 1 < n && src[i] == b'<' && src[i + 1] == b'<' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < n && src[i] == b'>' && src[i + 1] == b'>' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                i += 1;
+                while i < n && src[i] != b'>' {
+                    i += 1;
+                }
+                if i < n {
+                    i += 1;
+                }
+            }
+            out.extend_from_slice(&src[start..i]);
+            continue;
+        }
+        if matches!(b, b'[' | b']' | b'{' | b'}' | b')' | b'>') {
+            num_stack.clear();
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' {
+            num_stack.clear();
+            let start = i;
+            i += 1;
+            while i < n && !is_ws(src[i]) && !is_delim(src[i]) {
+                i += 1;
+            }
+            out.extend_from_slice(&src[start..i]);
+            continue;
+        }
+
+        // Regular token (number or operator keyword).
+        let tok_start = i;
+        while i < n && !is_ws(src[i]) && !is_delim(src[i]) {
+            i += 1;
+        }
+        let tok = &src[tok_start..i];
+
+        // Inline image (`BI ... ID ... EI`): copy verbatim up to `EI`.
+        if tok == b"BI" {
+            num_stack.clear();
+            out.extend_from_slice(tok);
+            while i < n {
+                if i + 2 <= n
+                    && &src[i..i + 2] == b"EI"
+                    && (i == 0 || is_ws(src[i - 1]))
+                    && (i + 2 == n || is_ws(src[i + 2]) || is_delim(src[i + 2]))
+                {
+                    out.extend_from_slice(b"EI");
+                    i += 2;
+                    break;
+                }
+                out.push(src[i]);
+                i += 1;
+            }
+            continue;
+        }
+
+        if let Ok(s) = std::str::from_utf8(tok) {
+            if let Ok(v) = s.parse::<f64>() {
+                if v.is_finite() {
+                    let out_pos = out.len();
+                    num_stack.push((out_pos, v));
+                    out.extend_from_slice(tok);
+                    continue;
+                }
+            }
+        }
+
+        match tok {
+            b"rg" | b"RG" if num_stack.len() >= 3 => {
+                let b_c = num_stack.pop().unwrap().1;
+                let g_c = num_stack.pop().unwrap().1;
+                let (first_pos, r_c) = num_stack.pop().unwrap();
+                num_stack.clear();
+                let luma = (0.2126 * r_c + 0.7152 * g_c + 0.0722 * b_c).clamp(0.0, 1.0);
+                out.truncate(first_pos);
+                let op = if tok == b"rg" { "g" } else { "G" };
+                out.extend_from_slice(format!("{luma:.4} {op}").as_bytes());
+            }
+            b"k" | b"K" if num_stack.len() >= 4 => {
+                let k_c = num_stack.pop().unwrap().1;
+                let y_c = num_stack.pop().unwrap().1;
+                let m_c = num_stack.pop().unwrap().1;
+                let (first_pos, c_c) = num_stack.pop().unwrap();
+                num_stack.clear();
+                let r = (1.0 - c_c.clamp(0.0, 1.0)) * (1.0 - k_c.clamp(0.0, 1.0));
+                let g = (1.0 - m_c.clamp(0.0, 1.0)) * (1.0 - k_c.clamp(0.0, 1.0));
+                let b = (1.0 - y_c.clamp(0.0, 1.0)) * (1.0 - k_c.clamp(0.0, 1.0));
+                let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+                out.truncate(first_pos);
+                let op = if tok == b"k" { "g" } else { "G" };
+                out.extend_from_slice(format!("{luma:.4} {op}").as_bytes());
+            }
+            _ => {
+                num_stack.clear();
+                out.extend_from_slice(tok);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1616,7 +1969,7 @@ mod tests {
         raw.extend_from_slice(b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
         let off6 = raw.len();
         raw.extend_from_slice(
-            b"6 0 obj\n<< /Type /Annot /Subtype /Stamp /Rect [120 10 195 50] /AP << /N 7 0 R >> >>\nendobj\n",
+            b"6 0 obj\n<< /Type /Annot /Subtype /Stamp /F 4 /Rect [120 10 195 50] /AP << /N 7 0 R >> >>\nendobj\n",
         );
         let ap_ops = b"BT /F1 10 Tf 5 10 Td (ANNOT_APPEARANCE) Tj ET";
         let off7 = raw.len();
@@ -1762,5 +2115,190 @@ mod tests {
         assert_eq!(ndoc.page_count(), 2);
         let sheet0_text = ndoc.page_text(0).unwrap().text.clone();
         assert!(sheet0_text.contains("P1") && sheet0_text.contains("P4"));
+    }
+
+    #[test]
+    fn round3_imposition_print_flag_matrix_collision_and_grayscale() {
+        // Page has existing `/WqAp1` XObject, color fill `1 0 0 rg`, and 4 annotations:
+        // - `/F 4` (Print): MUST print, with rotated `/Matrix` and non-colliding XObject name!
+        // - absent `/F`: MUST NOT print
+        // - `/F 0` (screen-only): MUST NOT print
+        // - `/F 6` (Print + Hidden): MUST NOT print
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = raw.len();
+        raw.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let off3 = raw.len();
+        raw.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [6 0 R 8 0 R 9 0 R 10 0 R] /Resources << /Font << /F1 5 0 R >> /XObject << /WqAp1 11 0 R >> >> >>\nendobj\n",
+        );
+        let s1 = b"1 0 0 rg 10 10 40 40 re f /WqAp1 Do";
+        let off4 = raw.len();
+        raw.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", s1.len()).as_bytes());
+        raw.extend_from_slice(s1);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off5 = raw.len();
+        raw.extend_from_slice(b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+        let off6 = raw.len();
+        raw.extend_from_slice(
+            b"6 0 obj\n<< /Type /Annot /Subtype /Stamp /F 4 /Rect [100 100 180 140] /AP << /N 7 0 R >> >>\nendobj\n",
+        );
+        let ap_ok = b"BT /F1 10 Tf 2 10 Td (PRINT_OK) Tj ET";
+        let off7 = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "7 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 80 40] /Matrix [0 1 -1 0 40 0] /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n",
+                ap_ok.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(ap_ok);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let off8 = raw.len();
+        raw.extend_from_slice(
+            b"8 0 obj\n<< /Type /Annot /Subtype /Stamp /Rect [10 10 80 40] /AP << /N 12 0 R >> >>\nendobj\n",
+        );
+        let off9 = raw.len();
+        raw.extend_from_slice(
+            b"9 0 obj\n<< /Type /Annot /Subtype /Stamp /F 0 /Rect [10 50 80 80] /AP << /N 12 0 R >> >>\nendobj\n",
+        );
+        let off10 = raw.len();
+        raw.extend_from_slice(
+            b"10 0 obj\n<< /Type /Annot /Subtype /Stamp /F 6 /Rect [10 90 80 120] /AP << /N 12 0 R >> >>\nendobj\n",
+        );
+        let existing_ops = b"BT /F1 10 Tf 5 200 Td (ORIG_WQAP1) Tj ET";
+        let off11 = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "11 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 250] /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n",
+                existing_ops.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(existing_ops);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let ap_no = b"BT /F1 10 Tf 2 10 Td (MUST_NOT_PRINT) Tj ET";
+        let off12 = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "12 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 80 40] /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n",
+                ap_no.len()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(ap_no);
+        raw.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_off = raw.len();
+        raw.extend_from_slice(b"xref\n0 13\n0000000000 65535 f \n");
+        for off in [off1, off2, off3, off4, off5, off6, off7, off8, off9, off10, off11, off12] {
+            raw.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        raw.extend_from_slice(b"trailer\n<< /Size 13 /Root 1 0 R >>\n");
+        raw.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+
+        let doc = Document::open(raw, Limits::standalone()).unwrap();
+        let gray_pdf = impose_for_print(
+            &doc,
+            None,
+            PrintOptions {
+                include_annotations: true,
+                grayscale: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let gdoc = Document::open(gray_pdf.clone(), Limits::standalone()).unwrap();
+        let text: String = gdoc
+            .page_text(0)
+            .unwrap()
+            .text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(text.contains("ORIG_WQAP1"), "existing /WqAp1 XObject must not be overwritten: {text}");
+        assert!(text.contains("PRINT_OK"), "/F 4 annotation must print: {text}");
+        assert!(!text.contains("MUST_NOT_PRINT"), "absent /F, /F 0, and /F 6 annotations must NOT print: {text}");
+        assert!(
+            gray_pdf.windows(b"/DeviceGray".len()).any(|w| w == b"/DeviceGray"),
+            "grayscale imposition must emit /DeviceGray transparency group"
+        );
+        // Verify `rewrite_content_stream_to_grayscale` converts RGB/CMYK color ops cleanly.
+        let rewritten = String::from_utf8(rewrite_content_stream_to_grayscale(
+            b"1 0 0 rg (1 0 0 rg) Tj 0 1 0 RG 0 0 0 1 k",
+        ))
+        .unwrap();
+        assert!(rewritten.contains("0.2126 g"));
+        assert!(rewritten.contains("(1 0 0 rg)"), "string literals must remain untouched");
+        assert!(rewritten.contains("0.7152 G"));
+        assert!(rewritten.contains("0.0000 g"));
+    }
+
+    #[test]
+    fn round3_masked_jpeg_extracts_as_png_and_truncated_smask_errors() {
+        let rgba = vec![200u8; 4 * 4 * 4];
+        let jpg = encode_jpeg(4, 4, &rgba, 90).unwrap();
+        let smask_ok = vec![128u8; 4 * 4];
+
+        // 1. Valid `/DCTDecode` image with 8-bit grayscale `/SMask` -> extracted as PNG with alpha=128!
+        let mut pdf = WPdf::new();
+        pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+        pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut sm = pdf.image_xobject(WRef::new(5), &smask_ok);
+            sm.width(4).height(4).bits_per_component(8);
+            sm.color_space().device_gray();
+        }
+        {
+            let mut im = pdf.image_xobject(WRef::new(4), &jpg);
+            im.width(4).height(4).bits_per_component(8);
+            im.color_space().device_rgb();
+            im.filter(WFilter::DctDecode);
+            im.s_mask(WRef::new(5));
+        }
+        pdf.stream(WRef::new(6), b"/ImJpgSm Do");
+        pdf.page(WRef::new(3))
+            .parent(WRef::new(2))
+            .media_box(WRect::new(0.0, 0.0, 100.0, 100.0))
+            .contents(WRef::new(6))
+            .resources()
+            .x_objects()
+            .pair(Name(b"ImJpgSm"), WRef::new(4));
+        let doc = Document::open(pdf.finish(), Limits::standalone()).unwrap();
+        let imgs = extract_embedded_images(&doc, None).unwrap();
+        assert_eq!(imgs.len(), 1, "masked JPEG must be decoded and extracted as PNG");
+        assert_eq!(imgs[0].format, ImageFormat::Png);
+        let dec = decode_image(&imgs[0].bytes, Limits::standalone()).unwrap();
+        assert_eq!(dec.alpha.as_ref().unwrap()[0], 128);
+
+        // 2. Truncated `/SMask` sample buffer MUST return Err instead of silently emitting opaque PNG!
+        let mut bad = WPdf::new();
+        bad.catalog(WRef::new(1)).pages(WRef::new(2));
+        bad.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+        {
+            let mut sm = bad.image_xobject(WRef::new(5), &[128u8; 3]); // truncated: needs 16 bytes!
+            sm.width(4).height(4).bits_per_component(8);
+            sm.color_space().device_gray();
+        }
+        {
+            let mut im = bad.image_xobject(WRef::new(4), &[200u8; 4 * 4 * 3]);
+            im.width(4).height(4).bits_per_component(8);
+            im.color_space().device_rgb();
+            im.s_mask(WRef::new(5));
+        }
+        bad.stream(WRef::new(6), b"/ImBadSm Do");
+        bad.page(WRef::new(3))
+            .parent(WRef::new(2))
+            .media_box(WRect::new(0.0, 0.0, 100.0, 100.0))
+            .contents(WRef::new(6))
+            .resources()
+            .x_objects()
+            .pair(Name(b"ImBadSm"), WRef::new(4));
+        let bad_doc = Document::open(bad.finish(), Limits::standalone()).unwrap();
+        assert!(
+            matches!(extract_embedded_images(&bad_doc, None), Err(Error::InvalidPdf(_))),
+            "truncated /SMask must fail explicitly instead of silently dropping transparency"
+        );
     }
 }
