@@ -637,23 +637,12 @@ pub(crate) fn read_trailer_dict_at<'a>(
         let num_entries = r.read_without_context::<u32>()? as usize;
         r.skip_white_spaces();
 
-        // Advance past `num_entries` xref rows (standard 20-byte rows, or line-delimited rows
-        // when writers emit 19-byte LF-terminated entries).
+        // Advance past `num_entries` xref rows line-by-line (handles standard 20-byte
+        // ` \n` / `\r\n` / ` \r` rows as well as 19-byte LF and 21-byte ` \r\n` rows).
         for _ in 0..num_entries {
             if r.at_end() {
                 return None;
             }
-            // Fast path: 20-byte standard xref entry (`nnnnnnnnnn ggggg n/f \r\n`).
-            if let Some(row) = r.peek_bytes(20) {
-                if matches!(row[17], b'n' | b'f')
-                    && matches!(row[18], b' ' | b'\r' | b'\n')
-                    && matches!(row[19], b'\r' | b'\n')
-                {
-                    r.skip_bytes(20)?;
-                    continue;
-                }
-            }
-            // Fallback: advance one text line (handles 19-byte `\n` entries).
             r.forward_while(|b| b != b'\n' && b != b'\r');
             if r.peek_byte() == Some(b'\r') {
                 r.forward();
