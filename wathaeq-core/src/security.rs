@@ -1883,11 +1883,9 @@ fn verify_objstm_members_nesting(
 
             if header_ok {
                 let mut end = decoded.len();
-                for start_opt in starts.into_iter().rev() {
-                    if let Some(start) = start_opt {
-                        verify_lexical_nesting_slice(&decoded[start..end], max_depth)?;
-                        end = start;
-                    }
+                for start in starts.into_iter().rev().flatten() {
+                    verify_lexical_nesting_slice(&decoded[start..end], max_depth)?;
+                    end = start;
                 }
                 return Ok(());
             }
