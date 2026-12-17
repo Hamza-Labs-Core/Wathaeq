@@ -734,6 +734,7 @@ pub struct PdfCopier<'a> {
     limits: Limits,
     map: HashMap<ObjectIdentifier, u32>,
     pruned: HashSet<ObjectIdentifier>,
+    duplicated_annots: Vec<(u32, u32)>,
     copied_count: usize,
 }
 
@@ -745,8 +746,15 @@ impl<'a> PdfCopier<'a> {
             limits: limits.clamped(),
             map: HashMap::new(),
             pruned: HashSet::new(),
+            duplicated_annots: Vec::new(),
             copied_count: 0,
         }
+    }
+
+    /// Drain `(canonical_annot_id, duplicate_annot_id)` pairs created when a source page
+    /// containing indirect annotations/widgets was imported more than once.
+    pub(crate) fn take_duplicated_annots(&mut self) -> Vec<(u32, u32)> {
+        std::mem::take(&mut self.duplicated_annots)
     }
 
     /// Pre-seed an explicit mapping (e.g., mapping source page IDs to target page IDs so
@@ -1070,8 +1078,11 @@ impl<'a> PdfCopier<'a> {
                             if let Some(&pre) = preallocated_annots.and_then(|m| m.get(&sid)) {
                                 if dst.get_object(pre).is_some() {
                                     // Already populated on an earlier occurrence (duplicated page):
-                                    // allocate a distinct annotation object for this page occurrence.
-                                    dst.try_alloc_id()?
+                                    // allocate a distinct annotation object for this page occurrence
+                                    // and record its canonical counterpart so `/AcroForm` stays synced.
+                                    let fresh = dst.try_alloc_id()?;
+                                    self.duplicated_annots.push((pre, fresh));
+                                    fresh
                                 } else {
                                     self.seed_mapping(sid, pre);
                                     pre
@@ -1079,7 +1090,9 @@ impl<'a> PdfCopier<'a> {
                             } else if let Some(mapped) = self.mapped_id(sid) {
                                 // Already mapped to another page (duplicated page): allocate fresh copy.
                                 if dst.get_object(mapped).is_some() {
-                                    dst.try_alloc_id()?
+                                    let fresh = dst.try_alloc_id()?;
+                                    self.duplicated_annots.push((mapped, fresh));
+                                    fresh
                                 } else {
                                     mapped
                                 }
@@ -1139,6 +1152,16 @@ fn convert_dict_preserving_refs_inner(
     Ok(PdfVal::Dict(entries))
 }
 
+/// Fallibly convert a PDF object generation number (`i32`) into a valid `u16` (`0..=65535`),
+/// returning `Error::InvalidPdf` instead of silently substituting `0`.
+pub(crate) fn checked_pdf_gen(gen: i32) -> Result<u16> {
+    u16::try_from(gen).map_err(|_| {
+        Error::InvalidPdf(format!(
+            "PDF object generation number ({gen}) is outside valid u16 range 0..=65535"
+        ))
+    })
+}
+
 pub(crate) fn convert_maybe_ref_preserving(
     item: MaybeRef<HObject<'_>>,
     depth: usize,
@@ -1149,7 +1172,7 @@ pub(crate) fn convert_maybe_ref_preserving(
     }
     match item {
         MaybeRef::Ref(r) => {
-            let gen = u16::try_from(r.gen_number).unwrap_or(0);
+            let gen = checked_pdf_gen(r.gen_number)?;
             Ok(PdfVal::Ref(r.obj_number, gen))
         }
         MaybeRef::NotRef(obj) => convert_object_preserving(&obj, depth + 1, max_depth),

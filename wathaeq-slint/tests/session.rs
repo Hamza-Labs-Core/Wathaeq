@@ -337,8 +337,10 @@ fn session_phase2_organizer_selection_rotate_insert_delete_overlays_undo_and_sav
     session.organize_insert_blank().unwrap();
     assert_eq!(session.organizer_cards().len(), 4);
 
-    session.organize_apply_watermark("CONFIDENTIAL".to_string(), 0.25, 45, false, false);
-    session.organize_apply_bates("WTH-".to_string(), 1);
+    session
+        .organize_apply_watermark("CONFIDENTIAL".to_string(), 0.25, 45, false, false)
+        .unwrap();
+    session.organize_apply_bates("WTH-".to_string(), 1).unwrap();
 
     let display_bottom_text = |doc: &Document, page: usize| -> String {
         let pt = doc.page_text(page).unwrap();
@@ -490,18 +492,24 @@ fn round3_visual_crop_rect_page_label_preserve_merge_queue_and_streaming_export(
     assert_eq!(session.organizer_cards()[2].label.as_str(), "app-i");
 
     // 3. Cross-document merge queue: enqueue two PDFs, reorder them, and apply!
-    session.merge_queue_add(MergeQueueItem {
-        label: "A.pdf".to_string(),
-        bytes: make_pdf(&[510.0]),
-        password: String::new(),
-        pages: None,
-    });
-    session.merge_queue_add(MergeQueueItem {
-        label: "B.pdf".to_string(),
-        bytes: make_pdf(&[620.0]),
-        password: String::new(),
-        pages: None,
-    });
+    session
+        .merge_queue_add(MergeQueueItem {
+            label: "A.pdf".to_string(),
+            bytes: std::sync::Arc::from(make_pdf(&[510.0])),
+            password: String::new(),
+            pages: None,
+            source_path: None,
+        })
+        .unwrap();
+    session
+        .merge_queue_add(MergeQueueItem {
+            label: "B.pdf".to_string(),
+            bytes: std::sync::Arc::from(make_pdf(&[620.0])),
+            password: String::new(),
+            pages: None,
+            source_path: None,
+        })
+        .unwrap();
     assert!(session.merge_queue_move(1, -1)); // Move B ahead of A
     assert_eq!(session.merge_queue()[0].label, "B.pdf");
     let added = session.merge_queue_apply(session.edit_session().page_count()).unwrap();
@@ -524,4 +532,146 @@ fn round3_visual_crop_rect_page_label_preserve_merge_queue_and_streaming_export(
         .unwrap();
     assert_eq!(summary.exported_pages, 5);
     assert_eq!(delivered, vec![0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn round4_cropbox_view_rotation_atomic_merge_bookmarks_queue_cap_and_truncated_overlay_guard() {
+    use std::sync::Arc;
+    use wathaeq_core::{Error, SaveMode};
+    use wathaeq_slint::MergeQueueItem;
+
+    // 1. Visual crop MUST honor existing CropBox [100 100 500 700] inside MediaBox [0 0 600 800]
+    //    AND view-only rotation (`set_rotation(90)`).
+    let mut pdf = Pdf::new();
+    pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+    pdf.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    {
+        let mut p = pdf.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 600.0, 800.0));
+        p.crop_box(WriterRect::new(100.0, 100.0, 500.0, 700.0));
+        p.parent(Ref::new(2));
+    }
+    let mut sess = Session::open_with_limits(pdf.finish(), Limits::standalone(), "cb.pdf".to_string()).unwrap();
+    // Crop left 25% of visible 400x600 region -> new CropBox x0 = 200, width = 300!
+    sess.organize_crop_rect(0.25, 0.0, 1.0, 1.0).unwrap();
+    assert!(sess.sync_live_document().unwrap());
+    let info1 = sess.document().page_info(0).unwrap();
+    assert!(
+        (info1.width - 300.0).abs() < 1.0 && (info1.height - 600.0).abs() < 1.0,
+        "left 25% crop of [100..500] must yield width 300 (x0=200), got {}x{}",
+        info1.width,
+        info1.height
+    );
+    // Now rotate view 90° CW: displayed size is 600x300 (height=300, width=600).
+    // Cropping left 50% of displayed 90°-rotated view trims 300pt along PDF Y -> PDF height 600 -> 300!
+    sess.set_rotation(90);
+    sess.organize_crop_rect(0.5, 0.0, 1.0, 1.0).unwrap();
+    assert!(sess.sync_live_document().unwrap());
+    let info2 = sess.document().page_info(0).unwrap();
+    assert!(
+        (info2.width - 300.0).abs() < 1.0 && (info2.height - 300.0).abs() < 1.0,
+        "50% left crop under 90° view rotation must crop PDF Y from 600 to 300, got {}x{}",
+        info2.width,
+        info2.height
+    );
+    sess.set_rotation(0);
+
+    // 2. Atomic merge rollback: valid PDF followed by corrupt image bytes -> ZERO pages inserted
+    //    and both items remain intact in `merge_queue`!
+    let make_multi = |widths: &[f32]| -> Vec<u8> {
+        let mut p = Pdf::new();
+        p.catalog(Ref::new(1)).pages(Ref::new(2));
+        let kids: Vec<Ref> = (0..widths.len()).map(|i| Ref::new(3 + i as i32)).collect();
+        p.pages(Ref::new(2)).kids(kids.iter().copied()).count(kids.len() as i32);
+        for (i, &w) in widths.iter().enumerate() {
+            let mut pg = p.page(kids[i]);
+            pg.media_box(WriterRect::new(0.0, 0.0, w, 400.0));
+            pg.parent(Ref::new(2));
+        }
+        p.finish()
+    };
+    let five_pager = make_multi(&[110.0, 220.0, 330.0, 440.0, 550.0]);
+    sess.merge_queue_add(MergeQueueItem {
+        label: "Subset.pdf".to_string(),
+        bytes: Arc::from(five_pager.clone()),
+        password: String::new(),
+        pages: Some(vec![1, 2]),
+        source_path: None,
+    })
+    .unwrap();
+    sess.merge_queue_add(MergeQueueItem {
+        label: "Broken.png".to_string(),
+        bytes: Arc::from(b"NOT_A_VALID_IMAGE".to_vec()),
+        password: String::new(),
+        pages: None,
+        source_path: None,
+    })
+    .unwrap();
+    let before_count = sess.edit_session().page_count();
+    let before_rev = sess.edit_session().revision();
+    assert!(sess.merge_queue_apply(before_count).is_err());
+    assert_eq!(sess.edit_session().page_count(), before_count, "failed merge must not partially mutate document");
+    assert_eq!(sess.edit_session().revision(), before_rev, "failed merge must not bump revision");
+    assert_eq!(sess.merge_queue().len(), 2, "failed merge must restore entire queue without loss");
+
+    // Remove the broken item, then apply -> inserts ONLY selected pages [1, 2] (widths 220 & 330)
+    // AND emits an automatic top-level bookmark `"Subset.pdf"`!
+    assert!(sess.merge_queue_remove(1));
+    assert_eq!(sess.merge_queue_apply(before_count).unwrap(), 2);
+    let saved = sess.save_edited_bytes(SaveMode::Compact).unwrap();
+    let reopened = wathaeq_core::Document::open(saved, Limits::standalone()).unwrap();
+    assert_eq!(reopened.page_count(), 3);
+    assert!((reopened.page_info(1).unwrap().width - 220.0).abs() < 1.0);
+    assert!((reopened.page_info(2).unwrap().width - 330.0).abs() < 1.0);
+    assert!(
+        reopened.outline().iter().any(|o| o.title == "Subset.pdf" && o.page == Some(1)),
+        "ordered merge must emit automatic top-level bookmark pointing at merged start page: {:?}",
+        reopened.outline()
+    );
+
+    // 3. Aggregate merge queue memory cap (`4 * max_input_bytes`) rejects over-budget enqueue!
+    let mut small_lim = Limits::standalone();
+    small_lim.max_input_bytes = 2048;
+    let base_small = make_multi(&[200.0]);
+    let mut cap_sess = Session::open_with_limits(base_small, small_lim, "cap.pdf".to_string()).unwrap();
+    let chunk = Arc::<[u8]>::from(vec![0u8; 2000]);
+    for i in 0..4 {
+        cap_sess
+            .merge_queue_add(MergeQueueItem {
+                label: format!("f{i}.bin"),
+                bytes: Arc::clone(&chunk),
+                password: String::new(),
+                pages: None,
+                source_path: None,
+            })
+            .unwrap();
+    }
+    let over = cap_sess.merge_queue_add(MergeQueueItem {
+        label: "overflow.bin".to_string(),
+        bytes: chunk,
+        password: String::new(),
+        pages: None,
+        source_path: None,
+    });
+    assert!(
+        matches!(over, Err(Error::BudgetExceeded(_))),
+        "5th 2000-byte item exceeds 4*2048 aggregate queue cap, got {over:?}"
+    );
+
+    // 4. Truncated document MUST reject overlay mutations before mutating revision/dirty!
+    let mut trunc_lim = Limits::standalone();
+    trunc_lim.max_pages = 1;
+    let mut trunc_sess =
+        Session::open_with_limits(five_pager, trunc_lim, "trunc.pdf".to_string()).unwrap();
+    let rev0 = trunc_sess.edit_session().revision();
+    assert!(matches!(
+        trunc_sess.organize_apply_watermark("NOPE".to_string(), 0.3, 0, false, false),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert!(matches!(
+        trunc_sess.organize_apply_bates("NO-".to_string(), 1),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(trunc_sess.edit_session().revision(), rev0);
+    assert!(!trunc_sess.edit_session().is_dirty());
 }

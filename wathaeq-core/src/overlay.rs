@@ -709,68 +709,172 @@ fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
     let (width, path): (u16, String) = if let Some((base, form)) = arabic_presentation_to_base_and_form(ch)
         .or_else(|| matches!(code, 0x0621..=0x063A | 0x0641..=0x064A).then_some((ch, 0)))
     {
-        // Distinct calligraphic stroke geometry per Arabic letter + contextual joining connectors.
-        let (w, body): (u16, &str) = match base {
-            '\u{0621}' => (360, "240 420 m 120 420 l 120 300 l 260 280 l 100 200 l S"), // ء
-            '\u{0627}' => (280, "140 160 m 140 680 l S"), // ا
-            '\u{0622}' => (320, "160 160 m 160 640 l 70 720 m 130 760 l 190 710 l 250 750 l S"), // آ
-            '\u{0623}' => (320, "160 160 m 160 600 l 220 720 m 120 720 l 120 660 l 220 650 l S"), // أ
-            '\u{0625}' => (320, "160 160 m 160 680 l 220 80 m 120 80 l 120 20 l 220 10 l S"), // إ
-            '\u{0628}' => (580, "80 320 m 80 200 l 500 200 l 500 320 l S 270 80 55 55 re f"), // ب (1 dot below)
-            '\u{062A}' => (580, "80 320 m 80 200 l 500 200 l 500 320 l S 220 420 50 50 re f 310 420 50 50 re f"), // ت (2 dots above)
-            '\u{062B}' => (580, "80 320 m 80 200 l 500 200 l 500 320 l S 210 400 45 45 re f 320 400 45 45 re f 265 480 45 45 re f"), // ث (3 dots above)
-            '\u{062C}' => (560, "120 460 m 440 460 l 160 260 l 140 100 l 440 80 l S 280 200 55 55 re f"), // ج (dot inside)
-            '\u{062D}' => (560, "120 460 m 440 460 l 160 260 l 140 100 l 440 80 l S"), // ح (no dot)
-            '\u{062E}' => (560, "120 460 m 440 460 l 160 260 l 140 100 l 440 80 l S 260 560 55 55 re f"), // خ (dot above)
-            '\u{062F}' => (440, "120 440 m 340 360 l 340 200 l 120 200 l S"), // د
-            '\u{0630}' => (440, "120 440 m 340 360 l 340 200 l 120 200 l S 220 520 55 55 re f"), // ذ
-            '\u{0631}' => (400, "300 360 m 280 180 l 160 60 l 80 40 l S"), // ر (descending curve)
-            '\u{0632}' => (400, "300 360 m 280 180 l 160 60 l 80 40 l S 240 450 55 55 re f"), // ز (curve + dot)
-            '\u{0633}' => (680, "620 340 m 620 200 l 500 200 l 500 340 l 500 200 m 380 200 l 380 340 l 380 200 m 260 200 l 260 90 l 80 90 l 80 260 l S"), // س (3 teeth + bowl)
-            '\u{0634}' => (680, "620 340 m 620 200 l 500 200 l 500 340 l 500 200 m 380 200 l 380 340 l 380 200 m 260 200 l 260 90 l 80 90 l 80 260 l S 420 420 45 45 re f 520 420 45 45 re f 470 500 45 45 re f"), // ش
-            '\u{0635}' => (660, "260 200 m 580 200 l 580 360 l 400 380 l 260 200 l 260 90 l 80 90 l 80 260 l S"), // ص
-            '\u{0636}' => (660, "260 200 m 580 200 l 580 360 l 400 380 l 260 200 l 260 90 l 80 90 l 80 260 l S 420 470 55 55 re f"), // ض
-            '\u{0637}' => (580, "100 200 m 500 200 l 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S"), // ط
-            '\u{0638}' => (580, "100 200 m 500 200 l 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S 420 500 55 55 re f"), // ظ
-            '\u{0639}' => (520, "420 460 m 200 460 l 180 320 l 400 300 l 140 200 l 140 60 l 440 60 l S"), // ع
-            '\u{063A}' => (520, "420 460 m 200 460 l 180 320 l 400 300 l 140 200 l 140 60 l 440 60 l S 280 560 55 55 re f"), // غ
-            '\u{0641}' => (580, "420 360 110 110 re S 530 360 m 530 200 l 80 200 l 80 310 l S 445 540 55 55 re f"), // ف
-            '\u{0642}' => (560, "380 360 110 110 re S 490 360 m 490 100 l 100 100 l 100 280 l S 375 540 48 48 re f 465 540 48 48 re f"), // ق
-            '\u{0643}' => (560, "460 660 m 460 200 l 100 200 l 100 310 l 240 460 m 340 520 l 260 360 l 360 400 l S"), // ك
-            '\u{0644}' => (420, "320 680 m 320 120 l 100 120 l 100 280 l S"), // ل
-            '\u{0645}' => (500, "240 260 160 140 re S 240 260 m 120 260 l 120 60 l S"), // م
-            '\u{0646}' => (520, "440 340 m 440 120 l 100 120 l 100 340 l S 245 310 55 55 re f"), // ن (deep bowl + dot)
-            '\u{0647}' => (460, "120 220 220 220 re S 120 330 m 340 330 l S"), // ه
-            '\u{0629}' => (460, "120 220 220 220 re S 160 510 48 48 re f 250 510 48 48 re f"), // ة
-            '\u{0648}' => (460, "200 320 150 150 re S 350 320 m 330 140 l 140 60 l S"), // و
-            '\u{0624}' => (460, "200 320 150 150 re S 350 320 m 330 140 l 140 60 l 240 580 m 180 540 l 260 520 l S"), // ؤ
-            '\u{0649}' => (560, "440 360 m 260 340 l 460 180 l 380 80 l 100 80 l 100 240 l S"), // ى
-            '\u{064A}' => (560, "440 360 m 260 340 l 460 180 l 380 80 l 100 80 l 100 240 l S 210 -20 48 48 re f 300 -20 48 48 re f"), // ي (S-bowl + 2 dots below)
-            '\u{0626}' => (560, "440 360 m 260 340 l 460 180 l 380 80 l 100 80 l 100 240 l 260 470 m 180 470 l 180 410 l 280 400 l S"), // ئ
+        // Distinct contextual calligraphic stroke geometry per Arabic letter with letter-specific
+        // baseline joining anchors (`y = 200`) reaching cleanly from `x = 0` (left join) to
+        // `x = w` (right join) with zero gaps between adjacent glyphs.
+        let (w, body): (u16, String) = match (base, form) {
+            ('\u{0621}', _) => (360, "240 420 m 120 420 l 120 300 l 260 280 l 100 200 l S".to_string()), // ء
+            // Alef family (right-joining only: stem anchored at baseline y=200; final extends right to w)
+            ('\u{0627}', 1) => (280, "140 680 m 140 200 l 280 200 l S".to_string()),
+            ('\u{0627}', _) => (280, "140 200 m 140 680 l S".to_string()),
+            ('\u{0622}', 1) => (320, "160 640 m 160 200 l 320 200 l 70 720 m 130 760 l 190 710 l 250 750 l S".to_string()),
+            ('\u{0622}', _) => (320, "160 200 m 160 640 l 70 720 m 130 760 l 190 710 l 250 750 l S".to_string()),
+            ('\u{0623}', 1) => (320, "160 600 m 160 200 l 320 200 l 220 720 m 120 720 l 120 660 l 220 650 l S".to_string()),
+            ('\u{0623}', _) => (320, "160 200 m 160 600 l 220 720 m 120 720 l 120 660 l 220 650 l S".to_string()),
+            ('\u{0625}', 1) => (320, "160 680 m 160 200 l 320 200 l 220 80 m 120 80 l 120 20 l 220 10 l S".to_string()),
+            ('\u{0625}', _) => (320, "160 200 m 160 680 l 220 80 m 120 80 l 120 20 l 220 10 l S".to_string()),
+            // Ba / Ta / Tha (distinct isolated, final, initial, medial tooth forms)
+            ('\u{0628}', 2) => (380, "300 320 m 300 200 l 0 200 l S 220 80 55 55 re f".to_string()),
+            ('\u{0628}', 3) => (380, "0 200 m 380 200 l 190 200 m 190 320 l S 162 80 55 55 re f".to_string()),
+            ('\u{0628}', 1) => (580, "80 320 m 80 200 l 580 200 l 500 200 m 500 320 l S 270 80 55 55 re f".to_string()),
+            ('\u{0628}', _) => (580, "80 320 m 80 200 l 500 200 l 500 320 l S 270 80 55 55 re f".to_string()),
+            ('\u{062A}', 2) => (380, "300 320 m 300 200 l 0 200 l S 190 420 50 50 re f 280 420 50 50 re f".to_string()),
+            ('\u{062A}', 3) => (380, "0 200 m 380 200 l 190 200 m 190 320 l S 120 420 50 50 re f 210 420 50 50 re f".to_string()),
+            ('\u{062A}', 1) => (580, "80 320 m 80 200 l 580 200 l 500 200 m 500 320 l S 220 420 50 50 re f 310 420 50 50 re f".to_string()),
+            ('\u{062A}', _) => (580, "80 320 m 80 200 l 500 200 l 500 320 l S 220 420 50 50 re f 310 420 50 50 re f".to_string()),
+            ('\u{062B}', 2) => (380, "300 320 m 300 200 l 0 200 l S 185 400 45 45 re f 285 400 45 45 re f 235 480 45 45 re f".to_string()),
+            ('\u{062B}', 3) => (380, "0 200 m 380 200 l 190 200 m 190 320 l S 115 400 45 45 re f 215 400 45 45 re f 165 480 45 45 re f".to_string()),
+            ('\u{062B}', 1) => (580, "80 320 m 80 200 l 580 200 l 500 200 m 500 320 l S 210 400 45 45 re f 320 400 45 45 re f 265 480 45 45 re f".to_string()),
+            ('\u{062B}', _) => (580, "80 320 m 80 200 l 500 200 l 500 320 l S 210 400 45 45 re f 320 400 45 45 re f 265 480 45 45 re f".to_string()),
+            // Jeem / Ha / Kha
+            ('\u{062C}', 2) => (480, "180 380 m 400 380 l 260 200 l 0 200 l S 220 80 55 55 re f".to_string()),
+            ('\u{062C}', 3) => (480, "140 380 m 360 380 l 220 200 l 0 200 l 220 200 m 480 200 l S 220 80 55 55 re f".to_string()),
+            ('\u{062C}', 1) => (560, "120 420 m 420 420 l 180 200 l 160 80 l 440 80 l 180 200 m 560 200 l S 280 120 55 55 re f".to_string()),
+            ('\u{062C}', _) => (560, "120 460 m 440 460 l 160 260 l 140 100 l 440 80 l S 280 200 55 55 re f".to_string()),
+            ('\u{062D}', 2) => (480, "180 380 m 400 380 l 260 200 l 0 200 l S".to_string()),
+            ('\u{062D}', 3) => (480, "140 380 m 360 380 l 220 200 l 0 200 l 220 200 m 480 200 l S".to_string()),
+            ('\u{062D}', 1) => (560, "120 420 m 420 420 l 180 200 l 160 80 l 440 80 l 180 200 m 560 200 l S".to_string()),
+            ('\u{062D}', _) => (560, "120 460 m 440 460 l 160 260 l 140 100 l 440 80 l S".to_string()),
+            ('\u{062E}', 2) => (480, "180 380 m 400 380 l 260 200 l 0 200 l S 260 470 55 55 re f".to_string()),
+            ('\u{062E}', 3) => (480, "140 380 m 360 380 l 220 200 l 0 200 l 220 200 m 480 200 l S 220 470 55 55 re f".to_string()),
+            ('\u{062E}', 1) => (560, "120 420 m 420 420 l 180 200 l 160 80 l 440 80 l 180 200 m 560 200 l S 260 520 55 55 re f".to_string()),
+            ('\u{062E}', _) => (560, "120 460 m 440 460 l 160 260 l 140 100 l 440 80 l S 260 560 55 55 re f".to_string()),
+            // Dal / Thal (right-joining only)
+            ('\u{062F}', 1) => (440, "120 440 m 340 360 l 340 200 l 120 200 l 340 200 m 440 200 l S".to_string()),
+            ('\u{062F}', _) => (440, "120 440 m 340 360 l 340 200 l 120 200 l S".to_string()),
+            ('\u{0630}', 1) => (440, "120 440 m 340 360 l 340 200 l 120 200 l 340 200 m 440 200 l S 220 520 55 55 re f".to_string()),
+            ('\u{0630}', _) => (440, "120 440 m 340 360 l 340 200 l 120 200 l S 220 520 55 55 re f".to_string()),
+            // Ra / Zay (right-joining only; passes directly through (300, 200))
+            ('\u{0631}', 1) => (400, "300 360 m 300 200 l 160 60 l 80 40 l 300 200 m 400 200 l S".to_string()),
+            ('\u{0631}', _) => (400, "300 360 m 300 200 l 160 60 l 80 40 l S".to_string()),
+            ('\u{0632}', 1) => (400, "300 360 m 300 200 l 160 60 l 80 40 l 300 200 m 400 200 l S 240 450 55 55 re f".to_string()),
+            ('\u{0632}', _) => (400, "300 360 m 300 200 l 160 60 l 80 40 l S 240 450 55 55 re f".to_string()),
+            // Seen / Sheen (initial & medial omit descending bowl and join smoothly on y=200)
+            ('\u{0633}', 2) => (520, "460 340 m 460 200 l 320 200 l 320 340 l 320 200 m 180 200 l 180 340 l 180 200 m 0 200 l S".to_string()),
+            ('\u{0633}', 3) => (560, "0 200 m 560 200 l 440 200 m 440 340 l 300 200 m 300 340 l 160 200 m 160 340 l S".to_string()),
+            ('\u{0633}', 1) => (680, "620 340 m 620 200 l 680 200 l 620 200 m 500 200 l 500 340 l 500 200 m 380 200 l 380 340 l 380 200 m 260 200 l 260 90 l 80 90 l 80 260 l S".to_string()),
+            ('\u{0633}', _) => (680, "620 340 m 620 200 l 500 200 l 500 340 l 500 200 m 380 200 l 380 340 l 380 200 m 260 200 l 260 90 l 80 90 l 80 260 l S".to_string()),
+            ('\u{0634}', 2) => (520, "460 340 m 460 200 l 320 200 l 320 340 l 320 200 m 180 200 l 180 340 l 180 200 m 0 200 l S 260 420 45 45 re f 360 420 45 45 re f 310 500 45 45 re f".to_string()),
+            ('\u{0634}', 3) => (560, "0 200 m 560 200 l 440 200 m 440 340 l 300 200 m 300 340 l 160 200 m 160 340 l S 240 420 45 45 re f 340 420 45 45 re f 290 500 45 45 re f".to_string()),
+            ('\u{0634}', 1) => (680, "620 340 m 620 200 l 680 200 l 620 200 m 500 200 l 500 340 l 500 200 m 380 200 l 380 340 l 380 200 m 260 200 l 260 90 l 80 90 l 80 260 l S 420 420 45 45 re f 520 420 45 45 re f 470 500 45 45 re f".to_string()),
+            ('\u{0634}', _) => (680, "620 340 m 620 200 l 500 200 l 500 340 l 500 200 m 380 200 l 380 340 l 380 200 m 260 200 l 260 90 l 80 90 l 80 260 l S 420 420 45 45 re f 520 420 45 45 re f 470 500 45 45 re f".to_string()),
+            // Sad / Dad
+            ('\u{0635}', 2) => (520, "0 200 m 440 200 l 440 360 l 260 380 l 120 200 l S".to_string()),
+            ('\u{0635}', 3) => (560, "0 200 m 560 200 l 460 200 m 460 360 l 280 380 l 140 200 l S".to_string()),
+            ('\u{0635}', 1) => (660, "260 200 m 660 200 l 580 200 m 580 360 l 400 380 l 260 200 l 260 90 l 80 90 l 80 260 l S".to_string()),
+            ('\u{0635}', _) => (660, "260 200 m 580 200 l 580 360 l 400 380 l 260 200 l 260 90 l 80 90 l 80 260 l S".to_string()),
+            ('\u{0636}', 2) => (520, "0 200 m 440 200 l 440 360 l 260 380 l 120 200 l S 280 470 55 55 re f".to_string()),
+            ('\u{0636}', 3) => (560, "0 200 m 560 200 l 460 200 m 460 360 l 280 380 l 140 200 l S 300 470 55 55 re f".to_string()),
+            ('\u{0636}', 1) => (660, "260 200 m 660 200 l 580 200 m 580 360 l 400 380 l 260 200 l 260 90 l 80 90 l 80 260 l S 420 470 55 55 re f".to_string()),
+            ('\u{0636}', _) => (660, "260 200 m 580 200 l 580 360 l 400 380 l 260 200 l 260 90 l 80 90 l 80 260 l S 420 470 55 55 re f".to_string()),
+            // Ta / Zha (already on y=200 from x=100..500)
+            ('\u{0637}', 1) => (580, "100 200 m 580 200 l 500 200 m 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S".to_string()),
+            ('\u{0637}', 2) => (580, "0 200 m 500 200 l 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S".to_string()),
+            ('\u{0637}', 3) => (580, "0 200 m 580 200 l 500 200 m 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S".to_string()),
+            ('\u{0637}', _) => (580, "100 200 m 500 200 l 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S".to_string()),
+            ('\u{0638}', 1) => (580, "100 200 m 580 200 l 500 200 m 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S 420 500 55 55 re f".to_string()),
+            ('\u{0638}', 2) => (580, "0 200 m 500 200 l 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S 420 500 55 55 re f".to_string()),
+            ('\u{0638}', 3) => (580, "0 200 m 580 200 l 500 200 m 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S 420 500 55 55 re f".to_string()),
+            ('\u{0638}', _) => (580, "100 200 m 500 200 l 500 360 l 300 380 l 100 200 l 280 200 m 280 680 l S 420 500 55 55 re f".to_string()),
+            // Ain / Ghain
+            ('\u{0639}', 2) => (460, "380 420 m 180 420 l 180 200 l 0 200 l S".to_string()),
+            ('\u{0639}', 3) => (460, "0 200 m 460 200 l 160 200 m 160 380 l 320 380 l 320 200 l S".to_string()),
+            ('\u{0639}', 1) => (520, "360 360 m 200 360 l 200 200 l 140 80 l 440 80 l 200 200 m 520 200 l S".to_string()),
+            ('\u{0639}', _) => (520, "420 460 m 200 460 l 180 320 l 400 300 l 140 200 l 140 60 l 440 60 l S".to_string()),
+            ('\u{063A}', 2) => (460, "380 420 m 180 420 l 180 200 l 0 200 l S 240 500 55 55 re f".to_string()),
+            ('\u{063A}', 3) => (460, "0 200 m 460 200 l 160 200 m 160 380 l 320 380 l 320 200 l S 215 470 55 55 re f".to_string()),
+            ('\u{063A}', 1) => (520, "360 360 m 200 360 l 200 200 l 140 80 l 440 80 l 200 200 m 520 200 l S 260 460 55 55 re f".to_string()),
+            ('\u{063A}', _) => (520, "420 460 m 200 460 l 180 320 l 400 300 l 140 200 l 140 60 l 440 60 l S 280 560 55 55 re f".to_string()),
+            // Fa / Qaf
+            ('\u{0641}', 2) => (460, "280 320 110 110 re S 390 320 m 390 200 l 0 200 l S 305 500 55 55 re f".to_string()),
+            ('\u{0641}', 3) => (460, "180 320 110 110 re S 0 200 m 460 200 l 235 200 m 235 320 l S 205 500 55 55 re f".to_string()),
+            ('\u{0641}', 1) => (580, "420 360 110 110 re S 530 360 m 530 200 l 580 200 l 530 200 m 80 200 l 80 310 l S 445 540 55 55 re f".to_string()),
+            ('\u{0641}', _) => (580, "420 360 110 110 re S 530 360 m 530 200 l 80 200 l 80 310 l S 445 540 55 55 re f".to_string()),
+            ('\u{0642}', 2) => (460, "280 320 110 110 re S 390 320 m 390 200 l 0 200 l S 270 500 48 48 re f 360 500 48 48 re f".to_string()),
+            ('\u{0642}', 3) => (460, "180 320 110 110 re S 0 200 m 460 200 l 235 200 m 235 320 l S 170 500 48 48 re f 260 500 48 48 re f".to_string()),
+            ('\u{0642}', 1) => (560, "380 360 110 110 re S 490 360 m 490 100 l 100 100 l 100 280 l 490 200 m 560 200 l S 375 540 48 48 re f 465 540 48 48 re f".to_string()),
+            ('\u{0642}', _) => (560, "380 360 110 110 re S 490 360 m 490 100 l 100 100 l 100 280 l S 375 540 48 48 re f 465 540 48 48 re f".to_string()),
+            // Kaf
+            ('\u{0643}', 2) => (460, "380 560 m 200 420 l 360 300 l 360 200 l 0 200 l S".to_string()),
+            ('\u{0643}', 3) => (480, "380 560 m 200 420 l 360 300 l 360 200 l 0 200 l 360 200 m 480 200 l S".to_string()),
+            ('\u{0643}', 1) => (560, "460 660 m 460 200 l 560 200 l 460 200 m 100 200 l 100 310 l 240 460 m 340 520 l 260 360 l 360 400 l S".to_string()),
+            ('\u{0643}', _) => (560, "460 660 m 460 200 l 100 200 l 100 310 l 240 460 m 340 520 l 260 360 l 360 400 l S".to_string()),
+            // Lam
+            ('\u{0644}', 2) => (340, "240 680 m 240 200 l 0 200 l S".to_string()),
+            ('\u{0644}', 3) => (360, "180 680 m 180 200 l 0 200 m 360 200 l S".to_string()),
+            ('\u{0644}', 1) => (420, "320 680 m 320 120 l 100 120 l 100 280 l 320 200 m 420 200 l S".to_string()),
+            ('\u{0644}', _) => (420, "320 680 m 320 120 l 100 120 l 100 280 l S".to_string()),
+            // Meem
+            ('\u{0645}', 2) => (440, "200 200 150 150 re S 200 200 m 0 200 l S".to_string()),
+            ('\u{0645}', 3) => (460, "160 200 150 150 re S 0 200 m 460 200 l S".to_string()),
+            ('\u{0645}', 1) => (500, "240 200 160 160 re S 240 200 m 120 200 l 120 60 l 400 200 m 500 200 l S".to_string()),
+            ('\u{0645}', _) => (500, "240 200 160 160 re S 240 200 m 120 200 l 120 60 l S".to_string()),
+            // Noon
+            ('\u{0646}', 2) => (380, "300 320 m 300 200 l 0 200 l S 250 420 55 55 re f".to_string()),
+            ('\u{0646}', 3) => (380, "0 200 m 380 200 l 190 200 m 190 320 l S 162 420 55 55 re f".to_string()),
+            ('\u{0646}', 1) => (520, "440 340 m 440 120 l 100 120 l 100 340 l 440 200 m 520 200 l S 245 310 55 55 re f".to_string()),
+            ('\u{0646}', _) => (520, "440 340 m 440 120 l 100 120 l 100 340 l S 245 310 55 55 re f".to_string()),
+            // Ha / Ta Marbuta
+            ('\u{0647}', 2) => (460, "180 200 200 200 re S 180 200 m 0 200 l S".to_string()),
+            ('\u{0647}', 3) => (460, "140 140 180 260 re S 0 200 m 460 200 l S".to_string()),
+            ('\u{0647}', 1) => (460, "120 200 220 220 re S 120 310 m 340 310 l 340 200 m 460 200 l S".to_string()),
+            ('\u{0647}', _) => (460, "120 200 220 220 re S 120 310 m 340 310 l S".to_string()),
+            ('\u{0629}', 1) => (460, "120 200 220 220 re S 340 200 m 460 200 l S 160 510 48 48 re f 250 510 48 48 re f".to_string()),
+            ('\u{0629}', _) => (460, "120 200 220 220 re S 160 510 48 48 re f 250 510 48 48 re f".to_string()),
+            // Waw / Waw-Hamza (right-joining only)
+            ('\u{0648}', 1) => (460, "200 280 150 150 re S 350 280 m 350 200 l 310 120 l 140 60 l 350 200 m 460 200 l S".to_string()),
+            ('\u{0648}', _) => (460, "200 280 150 150 re S 350 280 m 350 200 l 310 120 l 140 60 l S".to_string()),
+            ('\u{0624}', 1) => (460, "200 280 150 150 re S 350 280 m 350 200 l 310 120 l 140 60 l 350 200 m 460 200 l 240 540 m 180 500 l 260 480 l S".to_string()),
+            ('\u{0624}', _) => (460, "200 280 150 150 re S 350 280 m 350 200 l 310 120 l 140 60 l 240 540 m 180 500 l 260 480 l S".to_string()),
+            // Alef Maksura / Ya / Ya-Hamza
+            ('\u{0649}', 1) => (560, "440 360 m 260 340 l 460 200 l 380 80 l 100 80 l 100 240 l 460 200 m 560 200 l S".to_string()),
+            ('\u{0649}', _) => (560, "440 360 m 260 340 l 460 200 l 380 80 l 100 80 l 100 240 l S".to_string()),
+            ('\u{064A}', 2) => (380, "300 320 m 300 200 l 0 200 l S 190 80 48 48 re f 270 80 48 48 re f".to_string()),
+            ('\u{064A}', 3) => (380, "0 200 m 380 200 l 190 200 m 190 320 l S 125 80 48 48 re f 205 80 48 48 re f".to_string()),
+            ('\u{064A}', 1) => (560, "440 360 m 260 340 l 460 200 l 380 80 l 100 80 l 100 240 l 460 200 m 560 200 l S 210 -20 48 48 re f 300 -20 48 48 re f".to_string()),
+            ('\u{064A}', _) => (560, "440 360 m 260 340 l 460 200 l 380 80 l 100 80 l 100 240 l S 210 -20 48 48 re f 300 -20 48 48 re f".to_string()),
+            ('\u{0626}', 2) => (380, "300 320 m 300 200 l 0 200 l S 260 470 m 180 470 l 180 410 l 280 400 l S".to_string()),
+            ('\u{0626}', 3) => (380, "0 200 m 380 200 l 190 200 m 190 320 l S 220 470 m 140 470 l 140 410 l 240 400 l S".to_string()),
+            ('\u{0626}', 1) => (560, "440 360 m 260 340 l 460 200 l 380 80 l 100 80 l 100 240 l 460 200 m 560 200 l 260 470 m 180 470 l 180 410 l 280 400 l S".to_string()),
+            ('\u{0626}', _) => (560, "440 360 m 260 340 l 460 200 l 380 80 l 100 80 l 100 240 l 260 470 m 180 470 l 180 410 l 280 400 l S".to_string()),
             _ => {
                 return Err(Error::InvalidPdf(format!(
                     "overlay character U+{code:04X} is not supported by the built-in vector font; provide a custom TrueType font (--font <file.ttf>)"
                 )));
             }
         };
-        let mut s = body.to_string();
-        // Add contextual baseline joining strokes for initial/medial/final forms.
-        match form {
-            1 => s.push_str(&format!(" {} 200 m {} 200 l S", w.saturating_sub(40), w)), // final joins right
-            2 => s.push_str(" 0 200 m 80 200 l S"), // initial joins left
-            3 => s.push_str(&format!(" 0 200 m 80 200 l {} 200 m {} 200 l S", w.saturating_sub(40), w)), // medial joins both
-            _ => {}
-        }
-        (w, s)
+        (w, body)
     } else if matches!(code, 0xFEF5..=0xFEFC) {
-        // Lam-Alef ligatures (لا / لأ / لإ / لآ)
+        // Lam-Alef ligatures (لا / لأ / لإ / لآ): isolated vs final forms have distinct
+        // geometry, width, and baseline right-joining tail (`400 200 -> 560 200`).
+        let is_final = matches!(code, 0xFEF6 | 0xFEF8 | 0xFEFA | 0xFEFC);
         let extra = match code {
             0xFEF5 | 0xFEF6 => " 160 720 m 280 760 l 360 710 l S",
             0xFEF7 | 0xFEF8 => " 220 710 m 150 710 l 150 660 l 240 650 l S",
             0xFEF9 | 0xFEFA => " 220 90 m 150 90 l 150 40 l 240 30 l S",
             _ => "",
         };
-        (520, format!("400 660 m 140 160 l 420 160 l 140 660 l S{extra}"))
+        if is_final {
+            (
+                560,
+                format!("400 660 m 140 200 l 400 200 l 140 660 l 400 200 m 560 200 l S{extra}"),
+            )
+        } else {
+            (
+                520,
+                format!("400 660 m 140 200 l 400 200 l 140 660 l S{extra}"),
+            )
+        }
     } else {
         let w: u16 = if (0x20..=0x7E).contains(&code) {
             HELVETICA_WIDTHS[(code - 0x20) as usize]
@@ -906,7 +1010,10 @@ fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
         (w, p.to_string())
     };
 
-    let ops = format!("{width} 0 0 -120 {width} 780 d1\n56 w 1 J 1 j\n{path}\n");
+    let ops = format!(
+        "{width} 0 -30 -140 {} 800 d1\n56 w 1 J 1 j\n{path}\n",
+        u32::from(width) + 30
+    );
     Ok((width, ops.into_bytes()))
 }
 
@@ -1007,68 +1114,231 @@ impl ParsedTtf {
     /// Resolve a shaped visual glyph to a nonzero TrueType GID using:
     /// 1. OpenType GSUB (`isol`/`init`/`medi`/`fina`) applied to the logical base codepoint,
     /// 2. Direct `cmap` lookup on the shaped character (Presentation Forms-B),
-    /// 3. Base codepoint `cmap` fallback (validating nonzero GID — never emitting silent `.notdef`!).
-    fn resolve_glyph_id(&self, vis_ch: char, logical: &str) -> Result<u16> {
-        if let Some((base_ch, form)) = arabic_presentation_to_base_and_form(vis_ch) {
-            let tag = match form {
-                1 => *b"fina",
-                2 => *b"init",
-                3 => *b"medi",
-                _ => *b"isol",
-            };
-            if let Some(&base_gid) = self.cmap.get(&(base_ch as u32)) {
-                if base_gid != 0 {
-                    if let Some(sub_map) = self.gsub_single.get(&tag) {
-                        if let Some(&shaped_gid) = sub_map.get(&base_gid) {
-                            if shaped_gid != 0 {
-                                return Ok(shaped_gid);
+    /// Shape logical `text` through OpenType `GSUB` (`isol`/`init`/`medi`/`fina` single
+    /// substitutions and general `rlig`/`liga` multi-glyph ligatures) BEFORE visual BiDi
+    /// reordering. Never collapses Lam-Alef unless a matching GSUB ligature or Presentation
+    /// Form-B glyph actually exists in the font, and never silently drops characters or emits
+    /// `.notdef` (GID 0).
+    fn shape_and_reorder(&self, text: &str, rtl_hint: bool) -> Result<Vec<(u16, String)>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let has_rtl = text
+            .chars()
+            .any(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFEFC));
+        let base_level = if rtl_hint || has_rtl {
+            Some(Level::rtl())
+        } else {
+            Some(Level::ltr())
+        };
+        let bidi = BidiInfo::new(text, base_level);
+
+        let mut visual_runs: Vec<(&str, bool)> = Vec::new();
+        for para in &bidi.paragraphs {
+            let (_, runs) = bidi.visual_runs(para, para.range.clone());
+            for run in runs {
+                let slice = &text[run.clone()];
+                if slice.is_empty() {
+                    continue;
+                }
+                let is_rtl = bidi.levels[run.start].is_rtl();
+                visual_runs.push((slice, is_rtl));
+            }
+        }
+        if visual_runs.is_empty() {
+            visual_runs.push((text, rtl_hint || has_rtl));
+        }
+
+        let mut out: Vec<(u16, String)> = Vec::with_capacity(text.chars().count());
+        for (run_str, is_rtl) in visual_runs {
+            let run_chars: Vec<char> = run_str.chars().collect();
+            // Step 1: Resolve each logical character to `(base_gid, shaped_gid, char)`.
+            let mut resolved: Vec<(u16, u16, char)> = Vec::with_capacity(run_chars.len());
+            for (i, &ch) in run_chars.iter().enumerate() {
+                let base_gid = self.cmap.get(&(ch as u32)).copied().unwrap_or(0);
+                let mut form_tag: Option<[u8; 4]> = None;
+                let mut pres_code: u16 = 0;
+
+                if let Some((iso, fin, init, med)) = arabic_forms(ch) {
+                    let prev_joins_left = run_chars[..i]
+                        .iter()
+                        .rev()
+                        .find(|&&c| !is_arabic_transparent(c))
+                        .and_then(|&c| arabic_forms(c))
+                        .is_some_and(|(_, _, p_init, _)| p_init != 0);
+                    let next_joins_right = run_chars[i + 1..]
+                        .iter()
+                        .find(|&&c| !is_arabic_transparent(c))
+                        .and_then(|&c| arabic_forms(c))
+                        .is_some_and(|(_, n_fin, _, _)| n_fin != 0);
+                    let (tag, code) = match (prev_joins_left, next_joins_right) {
+                        (true, true) if med != 0 => (*b"medi", med),
+                        (true, _) if fin != 0 => (*b"fina", fin),
+                        (false, true) if init != 0 => (*b"init", init),
+                        _ => (*b"isol", iso),
+                    };
+                    form_tag = Some(tag);
+                    pres_code = code;
+                } else if let Some((base_ch, form)) = arabic_presentation_to_base_and_form(ch) {
+                    let tag = match form {
+                        1 => *b"fina",
+                        2 => *b"init",
+                        3 => *b"medi",
+                        _ => *b"isol",
+                    };
+                    form_tag = Some(tag);
+                    if base_gid == 0 {
+                        // Allow GSUB via base Arabic codepoint when input already used Presentation Form-B
+                        let b = self.cmap.get(&(base_ch as u32)).copied().unwrap_or(0);
+                        if b != 0 {
+                            let shaped = self
+                                .gsub_single
+                                .get(&tag)
+                                .and_then(|m| m.get(&b))
+                                .copied()
+                                .filter(|&g| g != 0)
+                                .unwrap_or(b);
+                            resolved.push((b, shaped, ch));
+                            continue;
+                        }
+                    }
+                }
+
+                let shaped_from_gsub = if base_gid != 0 {
+                    form_tag
+                        .and_then(|tag| self.gsub_single.get(&tag))
+                        .and_then(|m| m.get(&base_gid))
+                        .copied()
+                        .filter(|&g| g != 0)
+                } else {
+                    None
+                };
+
+                let shaped_gid = if let Some(g) = shaped_from_gsub {
+                    g
+                } else if base_gid != 0 {
+                    // If the font has NO GSUB single substitutions for this feature, prefer
+                    // Presentation Form-B in cmap if present; otherwise keep base_gid.
+                    if pres_code != 0 && self.gsub_single.is_empty() {
+                        self.cmap
+                            .get(&u32::from(pres_code))
+                            .copied()
+                            .filter(|&g| g != 0)
+                            .unwrap_or(base_gid)
+                    } else {
+                        base_gid
+                    }
+                } else if pres_code != 0 {
+                    self.cmap
+                        .get(&u32::from(pres_code))
+                        .copied()
+                        .filter(|&g| g != 0)
+                        .ok_or_else(|| {
+                            Error::InvalidPdf(format!(
+                                "custom TrueType font is missing a glyph for character U+{:04X}",
+                                ch as u32
+                            ))
+                        })?
+                } else {
+                    return Err(Error::InvalidPdf(format!(
+                        "custom TrueType font is missing a glyph for character U+{:04X}",
+                        ch as u32
+                    )));
+                };
+
+                resolved.push((base_gid, shaped_gid, ch));
+            }
+
+            // Step 2: Apply greedy OpenType GSUB ligature substitution (`rlig`/`liga`) across
+            // the entire logical glyph sequence (longest match first), checking shaped GIDs first
+            // and base GIDs second. Only fall back to Presentation Form-B Lam-Alef if the font
+            // actually defines that Presentation Form glyph in `cmap`.
+            let mut run_out: Vec<(u16, String)> = Vec::with_capacity(resolved.len());
+            let mut i = 0usize;
+            while i < resolved.len() {
+                let mut matched_lig: Option<(u16, usize)> = None;
+                for use_shaped in [true, false] {
+                    let first_g = if use_shaped {
+                        resolved[i].1
+                    } else {
+                        resolved[i].0
+                    };
+                    if first_g == 0 {
+                        continue;
+                    }
+                    if let Some(candidates) = self.gsub_ligs.get(&first_g) {
+                        for (rest, lig_gid) in candidates {
+                            if *lig_gid == 0 || i + 1 + rest.len() > resolved.len() {
+                                continue;
+                            }
+                            let all_match = rest.iter().enumerate().all(|(k, &expected)| {
+                                let actual = if use_shaped {
+                                    resolved[i + 1 + k].1
+                                } else {
+                                    resolved[i + 1 + k].0
+                                };
+                                actual == expected
+                            });
+                            if all_match {
+                                matched_lig = Some((*lig_gid, 1 + rest.len()));
+                                break;
                             }
                         }
                     }
+                    if matched_lig.is_some() {
+                        break;
+                    }
                 }
-            }
-        }
-        // Check GSUB ligatures for multi-char clusters (e.g., Lam-Alef).
-        let logical_chars: Vec<char> = logical.chars().collect();
-        if logical_chars.len() >= 2 {
-            let gids: Option<Vec<u16>> = logical_chars
-                .iter()
-                .map(|c| self.cmap.get(&(*c as u32)).copied().filter(|&g| g != 0))
-                .collect();
-            if let Some(gvec) = gids {
-                if let Some(candidates) = self.gsub_ligs.get(&gvec[0]) {
-                    for (rest, lig_gid) in candidates {
-                        if rest.as_slice() == &gvec[1..] && *lig_gid != 0 {
-                            return Ok(*lig_gid);
+
+                if let Some((lig_gid, count)) = matched_lig {
+                    let logical: String = resolved[i..i + count].iter().map(|(_, _, c)| *c).collect();
+                    run_out.push((lig_gid, logical));
+                    i += count;
+                    continue;
+                }
+
+                // Optional Presentation Form-B Lam-Alef ligature ONLY when the font actually
+                // contains the presentation-form glyph in `cmap` (never dropping Alef!).
+                if resolved[i].2 == '\u{0644}' && i + 1 < resolved.len() && self.gsub_ligs.is_empty() {
+                    let next_ch = resolved[i + 1].2;
+                    let pres_pair = match next_ch {
+                        '\u{0622}' => Some((0xFEF5u32, 0xFEF6u32)),
+                        '\u{0623}' => Some((0xFEF7u32, 0xFEF8u32)),
+                        '\u{0625}' => Some((0xFEF9u32, 0xFEFAu32)),
+                        '\u{0627}' => Some((0xFEFBu32, 0xFEFCu32)),
+                        _ => None,
+                    };
+                    if let Some((iso_cp, fin_cp)) = pres_pair {
+                        let prev_joins_left = run_chars[..i]
+                            .iter()
+                            .rev()
+                            .find(|&&c| !is_arabic_transparent(c))
+                            .and_then(|&c| arabic_forms(c))
+                            .is_some_and(|(_, _, p_init, _)| p_init != 0);
+                        let target_cp = if prev_joins_left { fin_cp } else { iso_cp };
+                        if let Some(&la_gid) = self.cmap.get(&target_cp).filter(|&&g| g != 0) {
+                            let mut logical = String::new();
+                            logical.push(resolved[i].2);
+                            logical.push(next_ch);
+                            run_out.push((la_gid, logical));
+                            i += 2;
+                            continue;
                         }
                     }
                 }
+
+                let (_, gid, ch) = resolved[i];
+                run_out.push((gid, ch.to_string()));
+                i += 1;
             }
-        }
-        if let Some(&gid) = self.cmap.get(&(vis_ch as u32)) {
-            if gid != 0 {
-                return Ok(gid);
+
+            // Step 3: Reverse RTL runs into visual left-to-right display order after GSUB.
+            if is_rtl {
+                run_out.reverse();
             }
+            out.extend(run_out);
         }
-        // Fallback to unshaped base codepoint in cmap if the font lacks Presentation Forms-B.
-        if let Some((base_ch, _)) = arabic_presentation_to_base_and_form(vis_ch) {
-            if let Some(&gid) = self.cmap.get(&(base_ch as u32)) {
-                if gid != 0 {
-                    return Ok(gid);
-                }
-            }
-        }
-        if let Some(first_logical) = logical_chars.first() {
-            if let Some(&gid) = self.cmap.get(&(*first_logical as u32)) {
-                if gid != 0 {
-                    return Ok(gid);
-                }
-            }
-        }
-        Err(Error::InvalidPdf(format!(
-            "custom TrueType font is missing a glyph for character U+{:04X}",
-            vis_ch as u32
-        )))
+        Ok(out)
     }
 
     fn glyph_width_1000(&self, gid: u16) -> u16 {
@@ -1228,6 +1498,10 @@ fn parse_ttf_gsub(
                 }
             }
         }
+    }
+    // Ensure longest ligature matches are tried first for each starting GID.
+    for candidates in lig_out.values_mut() {
+        candidates.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()));
     }
     (single_out, lig_out)
 }
@@ -1522,14 +1796,13 @@ fn prepare_overlay_text(
 ) -> Result<PreparedText> {
     if let Some(ttf_bytes) = custom_ttf {
         let cached = custom_fonts.get_or_insert(ttf_bytes, builder, font_slot_seq)?;
-        let visual = shape_and_reorder_visual(text, rtl_hint);
+        let shaped = cached.parsed.shape_and_reorder(text, rtl_hint)?;
         let mut hex_str = String::from("<");
         let mut total_units = 0u64;
-        for (vis_ch, logical) in &visual {
-            let gid = cached.parsed.resolve_glyph_id(*vis_ch, logical)?;
+        for (gid, logical) in &shaped {
             hex_str.push_str(&format!("{gid:04X}"));
-            total_units += u64::from(cached.parsed.glyph_width_1000(gid));
-            cached.used_gids.entry(gid).or_insert_with(|| logical.clone());
+            total_units += u64::from(cached.parsed.glyph_width_1000(*gid));
+            cached.used_gids.entry(*gid).or_insert_with(|| logical.clone());
         }
         hex_str.push('>');
         let fname = cached.font_name.clone();
@@ -2785,6 +3058,13 @@ pub(crate) fn apply_overlays_to_builder(
                     }
                     WatermarkContent::PdfPage { bytes, page_index } => {
                         let wm_doc = Document::open(bytes.clone(), limits)?;
+                        crate::pages::ensure_not_truncated(&wm_doc, "apply PDF watermark")?;
+                        if *page_index >= wm_doc.page_count() {
+                            return Err(Error::PageOutOfBounds {
+                                page: *page_index,
+                                count: wm_doc.page_count(),
+                            });
+                        }
                         let mut wm_copier = PdfCopier::new(wm_doc.raw_pdf(), limits);
                         let (fid, fw, fh) = crate::export::page_to_form_xobject(
                             &wm_doc,
@@ -3588,43 +3868,51 @@ mod tests {
         let raw = make_pdf(&["Body One", "Body Two"]);
         let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
 
-        session.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
-            header_left: "CONFIDENTIAL".to_string(),
-            footer_center: "Page <<Page>> of <<TotalPages>>".to_string(),
-            shrink_to_avoid_overlap: true,
-            ..Default::default()
-        }));
+        session
+            .add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
+                header_left: "CONFIDENTIAL".to_string(),
+                footer_center: "Page <<Page>> of <<TotalPages>>".to_string(),
+                shrink_to_avoid_overlap: true,
+                ..Default::default()
+            }))
+            .unwrap();
 
-        session.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
-            content: WatermarkContent::Text {
-                text: "DRAFT".to_string(),
-                font_size: 48.0,
-                color: [0.6, 0.2, 0.2],
-            },
-            angle_deg: 0.0,
-            opacity: 0.3,
-            tile: true,
-            placement: OverlayPlacement::Behind,
-            show_on_screen: true,
-            show_on_print: false,
-            ..Default::default()
-        }));
+        session
+            .add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::Text {
+                    text: "DRAFT".to_string(),
+                    font_size: 48.0,
+                    color: [0.6, 0.2, 0.2],
+                },
+                angle_deg: 0.0,
+                opacity: 0.3,
+                tile: true,
+                placement: OverlayPlacement::Behind,
+                show_on_screen: true,
+                show_on_print: false,
+                ..Default::default()
+            }))
+            .unwrap();
 
         let png = encode_png(4, 4, &[120u8; 4 * 4 * 4]).unwrap();
-        session.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
-            content: WatermarkContent::Image { bytes: png },
-            angle_deg: 45.0,
-            opacity: 0.4,
-            placement: OverlayPlacement::Above,
-            ..Default::default()
-        }));
+        session
+            .add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::Image { bytes: png },
+                angle_deg: 45.0,
+                opacity: 0.4,
+                placement: OverlayPlacement::Above,
+                ..Default::default()
+            }))
+            .unwrap();
 
-        session.add_overlay(OverlayLayer::Bates(BatesConfig {
-            prefix: "EXH-".to_string(),
-            start_number: 100,
-            digits: 5,
-            ..Default::default()
-        }));
+        session
+            .add_overlay(OverlayLayer::Bates(BatesConfig {
+                prefix: "EXH-".to_string(),
+                start_number: 100,
+                digits: 5,
+                ..Default::default()
+            }))
+            .unwrap();
 
         let saved = session.save_bytes(SaveMode::Compact).unwrap();
         let reopened = Document::open(saved, Limits::standalone()).unwrap();
@@ -3714,39 +4002,45 @@ mod tests {
 
         // First incremental stamp: one screen-visible watermark + one print-only (view-hidden) watermark
         let mut s1_sess = EditSession::open(raw.clone(), Limits::standalone()).unwrap();
-        s1_sess.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
-            content: WatermarkContent::Text {
-                text: "STAMP-1".to_string(),
-                font_size: 24.0,
-                color: [0.3, 0.3, 0.3],
-            },
-            angle_deg: 0.0,
-            show_on_screen: true,
-            show_on_print: true,
-            ..Default::default()
-        }));
-        s1_sess.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
-            content: WatermarkContent::Text {
-                text: "PRINT-ONLY".to_string(),
-                font_size: 24.0,
-                color: [0.3, 0.3, 0.3],
-            },
-            angle_deg: 0.0,
-            show_on_screen: false,
-            show_on_print: true,
-            ..Default::default()
-        }));
+        s1_sess
+            .add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::Text {
+                    text: "STAMP-1".to_string(),
+                    font_size: 24.0,
+                    color: [0.3, 0.3, 0.3],
+                },
+                angle_deg: 0.0,
+                show_on_screen: true,
+                show_on_print: true,
+                ..Default::default()
+            }))
+            .unwrap();
+        s1_sess
+            .add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::Text {
+                    text: "PRINT-ONLY".to_string(),
+                    font_size: 24.0,
+                    color: [0.3, 0.3, 0.3],
+                },
+                angle_deg: 0.0,
+                show_on_screen: false,
+                show_on_print: true,
+                ..Default::default()
+            }))
+            .unwrap();
         let inc1 = s1_sess.save_bytes(SaveMode::Incremental).unwrap();
         assert!(inc1.starts_with(&raw));
 
         // Second incremental stamp on top of the first! Must NOT collide with WqOv1/WqOc1!
         let mut s2_sess = EditSession::open(inc1.clone(), Limits::standalone()).unwrap();
-        s2_sess.add_overlay(OverlayLayer::Bates(BatesConfig {
-            prefix: "B-".to_string(),
-            start_number: 1,
-            digits: 3,
-            ..Default::default()
-        }));
+        s2_sess
+            .add_overlay(OverlayLayer::Bates(BatesConfig {
+                prefix: "B-".to_string(),
+                start_number: 1,
+                digits: 3,
+                ..Default::default()
+            }))
+            .unwrap();
         let inc2 = s2_sess.save_bytes(SaveMode::Incremental).unwrap();
         assert!(inc2.starts_with(&inc1));
 
@@ -3781,21 +4075,25 @@ mod tests {
     fn arabic_rtl_overlays_preserve_unicode_and_arabic_indic_digits_without_question_marks() {
         let raw = make_pdf(&["English Body", "Second Page"]);
         let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
-        session.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
-            header_right: "وثيقة رسمية".to_string(),
-            footer_center: "صفحة <<Page>> من <<TotalPages>>".to_string(),
-            rtl: true,
-            ..Default::default()
-        }));
-        session.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
-            content: WatermarkContent::Text {
-                text: "سري".to_string(),
-                font_size: 36.0,
-                color: [0.5, 0.1, 0.1],
-            },
-            angle_deg: 0.0,
-            ..Default::default()
-        }));
+        session
+            .add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
+                header_right: "وثيقة رسمية".to_string(),
+                footer_center: "صفحة <<Page>> من <<TotalPages>>".to_string(),
+                rtl: true,
+                ..Default::default()
+            }))
+            .unwrap();
+        session
+            .add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::Text {
+                    text: "سري".to_string(),
+                    font_size: 36.0,
+                    color: [0.5, 0.1, 0.1],
+                },
+                angle_deg: 0.0,
+                ..Default::default()
+            }))
+            .unwrap();
 
         let saved = session.save_bytes(SaveMode::Compact).unwrap();
         let reopened = Document::open(saved, Limits::standalone()).unwrap();
@@ -3814,23 +4112,27 @@ mod tests {
         let svg = br##"<svg viewBox="0 0 100 100"><rect x="10" y="10" width="80" height="80" fill="#aa2222" stroke="black" stroke-width="2"/><circle cx="50" cy="50" r="20" fill="none" stroke="blue"/></svg>"##;
 
         let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
-        session.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
-            content: WatermarkContent::PdfPage {
-                bytes: stamp_pdf,
-                page_index: 0,
-            },
-            angle_deg: 0.0,
-            opacity: 0.5,
-            ..Default::default()
-        }));
-        session.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
-            content: WatermarkContent::Svg {
-                bytes: svg.to_vec(),
-            },
-            angle_deg: 15.0,
-            opacity: 0.4,
-            ..Default::default()
-        }));
+        session
+            .add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::PdfPage {
+                    bytes: stamp_pdf,
+                    page_index: 0,
+                },
+                angle_deg: 0.0,
+                opacity: 0.5,
+                ..Default::default()
+            }))
+            .unwrap();
+        session
+            .add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::Svg {
+                    bytes: svg.to_vec(),
+                },
+                angle_deg: 15.0,
+                opacity: 0.4,
+                ..Default::default()
+            }))
+            .unwrap();
 
         let saved = session.save_bytes(SaveMode::Compact).unwrap();
         let reopened = Document::open(saved, Limits::standalone()).unwrap();
@@ -3904,12 +4206,14 @@ mod tests {
             r##"<svg viewBox="0 0 100 100"><rect x="0" y="0" width="50" height="50" fill="#é1"/></svg>"##
                 .as_bytes();
         let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
-        session.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
-            content: WatermarkContent::Svg {
-                bytes: bad_svg.to_vec(),
-            },
-            ..Default::default()
-        }));
+        session
+            .add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::Svg {
+                    bytes: bad_svg.to_vec(),
+                },
+                ..Default::default()
+            }))
+            .unwrap();
         let err = session.save_bytes(SaveMode::Compact).unwrap_err();
         assert!(
             matches!(err, Error::InvalidPdf(_)),
@@ -4052,22 +4356,33 @@ mod tests {
             ttf.extend_from_slice(data);
         }
 
-        // Verify ParsedTtf resolves `س` initial form (U+FEB3) via GSUB to gid 5 (not 0 or 1)!
+        // Verify ParsedTtf shapes `"سري"` via GSUB `init` so `س` resolves to gid 5 (not 0 or 1),
+        // visually ordered RTL as `[ي(3), ر(2), س_init(5)]`!
         let parsed = ParsedTtf::parse(&ttf).expect("parse synthetic TTF");
-        assert_eq!(parsed.resolve_glyph_id('\u{FEB3}', "س").unwrap(), 5);
+        let shaped = parsed.shape_and_reorder("سري", true).unwrap();
+        assert_eq!(
+            shaped,
+            vec![
+                (3u16, "ي".to_string()),
+                (2u16, "ر".to_string()),
+                (5u16, "س".to_string()),
+            ]
+        );
         // Missing glyph (e.g. `Z`) MUST return Err instead of silent `.notdef` (gid 0)!
-        assert!(parsed.resolve_glyph_id('Z', "Z").is_err());
+        assert!(parsed.shape_and_reorder("Z", false).is_err());
 
         // Apply custom TTF header across 2 pages -> `/FontFile2` must be embedded ONCE!
         let raw = make_pdf(&["P1", "P2"]);
         let mut session = EditSession::open(raw, Limits::standalone()).unwrap();
-        session.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
-            header_right: "سري".to_string(),
-            footer_center: String::new(),
-            rtl: true,
-            font_bytes: Some(ttf),
-            ..Default::default()
-        }));
+        session
+            .add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
+                header_right: "سري".to_string(),
+                footer_center: String::new(),
+                rtl: true,
+                font_bytes: Some(ttf),
+                ..Default::default()
+            }))
+            .unwrap();
         let saved = session.save_bytes(SaveMode::Compact).unwrap();
         let reopened = Document::open(saved, Limits::standalone()).unwrap();
         let xref = reopened.raw_pdf().xref();
@@ -4180,5 +4495,181 @@ mod tests {
             "expected >= 2 Type3 font chunks when unique glyphs > 255, got {}",
             prep.fonts.len()
         );
+    }
+
+    #[test]
+    fn round4_custom_ttf_preserves_lam_alef_without_ligature_and_applies_general_gsub_ligatures() {
+        // Build a synthetic TTF with:
+        //   'f' (0x0066) -> gid 1
+        //   'i' (0x0069) -> gid 2
+        //   'ا' (0x0627) -> gid 3
+        //   'ل' (0x0644) -> gid 4
+        //   GSUB `liga` lookup: [gid 1 ('f'), gid 2 ('i')] -> gid 5 ('fi' ligature)
+        //   NO Lam-Alef ligature and NO Presentation Form-B entries!
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[36..38].copy_from_slice(&0i16.to_be_bytes());
+        head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+        head[40..42].copy_from_slice(&800i16.to_be_bytes());
+        head[42..44].copy_from_slice(&800i16.to_be_bytes());
+        tables.push((*b"head", head));
+
+        let mut hhea = vec![0u8; 36];
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&6u16.to_be_bytes());
+        tables.push((*b"hhea", hhea));
+
+        let mut hmtx = Vec::new();
+        for w in [500u16, 400, 300, 320, 440, 620] {
+            hmtx.extend_from_slice(&w.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+        tables.push((*b"hmtx", hmtx));
+
+        let segs: &[(u16, u16, i16)] = &[
+            (0x0066, 0x0066, 1i16.wrapping_sub(0x0066)),
+            (0x0069, 0x0069, 2i16.wrapping_sub(0x0069)),
+            (0x0627, 0x0627, 3i16.wrapping_sub(0x0627)),
+            (0x0644, 0x0644, 4i16.wrapping_sub(0x0644)),
+            (0xFFFF, 0xFFFF, 1),
+        ];
+        let seg_count_x2 = (segs.len() as u16) * 2;
+        let mut fmt4 = Vec::new();
+        fmt4.extend_from_slice(&4u16.to_be_bytes());
+        fmt4.extend_from_slice(&((16 + segs.len() * 8) as u16).to_be_bytes());
+        fmt4.extend_from_slice(&0u16.to_be_bytes());
+        fmt4.extend_from_slice(&seg_count_x2.to_be_bytes());
+        fmt4.extend_from_slice(&8u16.to_be_bytes());
+        fmt4.extend_from_slice(&2u16.to_be_bytes());
+        fmt4.extend_from_slice(&2u16.to_be_bytes());
+        for &(_, end, _) in segs {
+            fmt4.extend_from_slice(&end.to_be_bytes());
+        }
+        fmt4.extend_from_slice(&0u16.to_be_bytes());
+        for &(start, _, _) in segs {
+            fmt4.extend_from_slice(&start.to_be_bytes());
+        }
+        for &(_, _, delta) in segs {
+            fmt4.extend_from_slice(&delta.to_be_bytes());
+        }
+        for _ in segs {
+            fmt4.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&fmt4);
+        tables.push((*b"cmap", cmap));
+
+        // GSUB: 1 feature `liga` -> lookup 0 -> LigatureSubst Format 1: [1, 2] -> 5
+        let mut gsub = Vec::new();
+        gsub.extend_from_slice(&1u16.to_be_bytes()); // major
+        gsub.extend_from_slice(&0u16.to_be_bytes()); // minor
+        gsub.extend_from_slice(&10u16.to_be_bytes()); // scriptListOff
+        gsub.extend_from_slice(&12u16.to_be_bytes()); // featureListOff
+        gsub.extend_from_slice(&28u16.to_be_bytes()); // lookupListOff
+        // ScriptList at 10
+        gsub.extend_from_slice(&0u16.to_be_bytes());
+        // FeatureList at 12: count=1, ("liga", off=8 -> 20)
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(b"liga");
+        gsub.extend_from_slice(&8u16.to_be_bytes());
+        // FeatureTable at 20: params=0, lookupCount=1, idx=0, pad=0
+        gsub.extend_from_slice(&0u16.to_be_bytes());
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&0u16.to_be_bytes());
+        gsub.extend_from_slice(&0u16.to_be_bytes());
+        // LookupList at 28: count=1, lookupOff=4 (-> 32)
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&4u16.to_be_bytes());
+        // LookupTable at 32: type=4 (LigatureSubst), flag=0, subCount=1, subOff=8 (-> 40)
+        gsub.extend_from_slice(&4u16.to_be_bytes());
+        gsub.extend_from_slice(&0u16.to_be_bytes());
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&8u16.to_be_bytes());
+        // LigatureSubst Format 1 at 40: fmt=1, covOff=8 (-> 48), ligSetCount=1, ligSetOff=14 (-> 54)
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&8u16.to_be_bytes());
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&14u16.to_be_bytes());
+        // Coverage Format 1 at 48 (6 bytes): fmt=1, count=1, glyph=[1]
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        // LigatureSet at 54 (4 bytes): ligCount=1, ligOff=4 (-> 58)
+        gsub.extend_from_slice(&1u16.to_be_bytes());
+        gsub.extend_from_slice(&4u16.to_be_bytes());
+        // Ligature at 58 (6 bytes): ligGlyph=5, compCount=2, components=[2]
+        gsub.extend_from_slice(&5u16.to_be_bytes());
+        gsub.extend_from_slice(&2u16.to_be_bytes());
+        gsub.extend_from_slice(&2u16.to_be_bytes());
+        tables.push((*b"GSUB", gsub));
+
+        let mut ttf = Vec::new();
+        ttf.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        ttf.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        ttf.extend_from_slice(&0u16.to_be_bytes());
+        ttf.extend_from_slice(&0u16.to_be_bytes());
+        ttf.extend_from_slice(&0u16.to_be_bytes());
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            ttf.extend_from_slice(tag);
+            ttf.extend_from_slice(&0u32.to_be_bytes());
+            ttf.extend_from_slice(&(offset as u32).to_be_bytes());
+            ttf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += data.len();
+        }
+        for (_, data) in &tables {
+            ttf.extend_from_slice(data);
+        }
+
+        let parsed = ParsedTtf::parse(&ttf).expect("parse synthetic ligature TTF");
+
+        // 1. `"لا"` WITHOUT any Lam-Alef ligature in font MUST emit BOTH Alef (gid 3) and Lam (gid 4)
+        //    in visual RTL order — NEVER silently discarding Alef!
+        let la_shaped = parsed.shape_and_reorder("لا", true).unwrap();
+        assert_eq!(
+            la_shaped,
+            vec![(3u16, "ا".to_string()), (4u16, "ل".to_string())],
+            "Lam-Alef without ligature must emit both glyphs distinctly"
+        );
+
+        // 2. General multi-char GSUB `liga` ligature `"fi"` MUST collapse into gid 5 with logical `"fi"`!
+        let fi_shaped = parsed.shape_and_reorder("fi", false).unwrap();
+        assert_eq!(fi_shaped, vec![(5u16, "fi".to_string())]);
+
+        // 3. End-to-end overlay preparation emits `<00030004>` for `"لا"` and `<0005>` for `"fi"`,
+        //    and extracted text preserves `"لا"` cleanly!
+        let raw = make_pdf(&["Body"]);
+        let mut sess = EditSession::open(raw, Limits::standalone()).unwrap();
+        sess.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+            content: WatermarkContent::Text {
+                text: "لا".to_string(),
+                font_size: 24.0,
+                color: [0.0, 0.0, 0.0],
+            },
+            font_bytes: Some(ttf),
+            angle_deg: 0.0,
+            ..Default::default()
+        }))
+        .unwrap();
+        let saved = sess.save_bytes(SaveMode::Compact).unwrap();
+        let reopened = Document::open(saved, Limits::standalone()).unwrap();
+        let extracted = reopened.page_text(0).unwrap().text.clone();
+        assert!(
+            extracted.contains('ل') && extracted.contains('ا'),
+            "extracted text must retain both Lam and Alef: {extracted}"
+        );
+
+        // 4. Built-in Type3 isolated vs final Lam-Alef must have distinct widths and geometry.
+        let (iso_w, iso_ops) = type3_glyph_ops_and_width('\u{FEFB}').unwrap();
+        let (fin_w, fin_ops) = type3_glyph_ops_and_width('\u{FEFC}').unwrap();
+        assert_ne!(iso_w, fin_w, "isolated vs final Lam-Alef must have distinct widths");
+        assert_ne!(iso_ops, fin_ops, "isolated vs final Lam-Alef must have distinct vector outlines");
     }
 }

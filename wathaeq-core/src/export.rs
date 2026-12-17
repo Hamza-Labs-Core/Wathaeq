@@ -585,12 +585,16 @@ fn decode_pdf_image_stream(
         )));
     }
 
-    // Lossless JPEG passthrough ONLY when the stream's sole filter is `/DCTDecode`, has no `/SMask`,
-    // and requires no non-default `/Decode` transformation!
+    // Lossless JPEG passthrough ONLY when the stream's sole filter is `/DCTDecode`, has no `/SMask`
+    // or `/Mask`, and requires no non-default `/Decode` transformation!
     let has_smask = dict.contains_key(b"SMask")
-        && !matches!(dict.get::<HName<'_>>(b"SMask").as_deref(), Some(b"None"));
+        && !matches!(dict.get::<HName<'_>>(b"SMask").as_deref(), Some(b"None"))
+        && !matches!(dict.get::<HObject<'_>>(b"SMask"), Some(HObject::Null(_)));
+    let has_mask = dict
+        .get::<HObject<'_>>(b"Mask")
+        .is_some_and(|o| !matches!(o, HObject::Null(_)));
     let has_custom_decode = dict.contains_key(b"Decode") || dict.contains_key(b"D");
-    if is_sole_dct_decode(dict) && !has_smask && !has_custom_decode {
+    if is_sole_dct_decode(dict) && !has_smask && !has_mask && !has_custom_decode {
         let raw = stream.raw_data();
         if raw.len() > limits.max_stream_bytes {
             return Err(Error::BudgetExceeded(
@@ -721,6 +725,34 @@ fn decode_pdf_image_stream(
         None
     };
 
+    // Optional `/Mask` (ISO 32000-1 §8.9.6.3 explicit 1-bit image mask stream OR §8.9.6.4
+    // color-key mask array `[min_0 max_0 ... min_{n-1} max_{n-1}]`). Never silently drop!
+    let explicit_mask_alpha: Option<Vec<u8>> = if has_mask {
+        match dict.get::<HObject<'_>>(b"Mask") {
+            Some(HObject::Stream(mask_stream)) => Some(decode_explicit_mask_alpha(
+                &mask_stream,
+                width,
+                height,
+                limits,
+                total_decoded_bytes,
+            )?),
+            Some(HObject::Array(mask_arr)) => Some(decode_color_key_mask_alpha(
+                &mask_arr,
+                &samples,
+                width,
+                height,
+                channels,
+            )?),
+            _ => {
+                return Err(Error::InvalidPdf(format!(
+                    "embedded image '{name}' has unsupported /Mask object"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
     let decode_arr = read_decode_array(dict, channels * 2);
     let max_sample = ((1u32 << bpc) - 1) as f64;
     let map_channel = |raw_val: u16, ch_idx: usize, default_max: f64| -> f64 {
@@ -783,7 +815,9 @@ fn decode_pdf_image_stream(
                 }
             }
         };
-        let a = smask_alpha.as_ref().map(|m| m[i]).unwrap_or(255);
+        let sm_a = smask_alpha.as_ref().map(|m| m[i]).unwrap_or(255);
+        let mk_a = explicit_mask_alpha.as_ref().map(|m| m[i]).unwrap_or(255);
+        let a = if mk_a == 0 { 0 } else { sm_a };
         rgba.push(r);
         rgba.push(g);
         rgba.push(b);
@@ -952,6 +986,200 @@ fn decode_smask_alpha(
         }
     }
     Ok(resampled)
+}
+
+/// Decode an explicit 1-bit `/Mask` image stream (ISO 32000-1 §8.9.6.3) into a target-resolution
+/// alpha channel (`255` = painted/opaque, `0` = masked/transparent).
+fn decode_explicit_mask_alpha(
+    mask: &HStream<'_>,
+    target_w: u32,
+    target_h: u32,
+    limits: Limits,
+    total_decoded_bytes: &mut usize,
+) -> Result<Vec<u8>> {
+    let dict = mask.dict();
+    let m_w = dict
+        .get::<i32>(b"Width")
+        .or_else(|| dict.get::<i32>(b"W"))
+        .filter(|&v| v > 0)
+        .map(|v| v as u32)
+        .ok_or_else(|| {
+            Error::InvalidPdf("embedded image /Mask stream is missing valid positive /Width".to_string())
+        })?;
+    let m_h = dict
+        .get::<i32>(b"Height")
+        .or_else(|| dict.get::<i32>(b"H"))
+        .filter(|&v| v > 0)
+        .map(|v| v as u32)
+        .ok_or_else(|| {
+            Error::InvalidPdf("embedded image /Mask stream is missing valid positive /Height".to_string())
+        })?;
+    let m_pixels = (m_w as u64).saturating_mul(m_h as u64);
+    if m_pixels > limits.max_image_pixels as u64 {
+        return Err(Error::BudgetExceeded(
+            "embedded image /Mask stream exceeds max_image_pixels".to_string(),
+        ));
+    }
+    let m_bpc = dict
+        .get::<i32>(b"BitsPerComponent")
+        .or_else(|| dict.get::<i32>(b"BPC"))
+        .unwrap_or(1);
+    if m_bpc != 1 {
+        return Err(Error::InvalidPdf(format!(
+            "embedded image explicit /Mask stream must have /BitsPerComponent 1 (found {m_bpc})"
+        )));
+    }
+    let m_row_bytes = (m_w as usize).div_ceil(8);
+    let m_expected = m_row_bytes
+        .checked_mul(m_h as usize)
+        .ok_or_else(|| Error::BudgetExceeded("/Mask buffer size overflow".to_string()))?;
+    if m_expected > limits.max_stream_bytes {
+        return Err(Error::BudgetExceeded(
+            "embedded image /Mask sample buffer exceeds max_stream_bytes".to_string(),
+        ));
+    }
+
+    let remaining = limits
+        .max_total_decompressed_bytes
+        .saturating_sub(*total_decoded_bytes);
+    let (decoded_opt, decoded_len) = decode_stream_bounded(
+        mask,
+        limits,
+        remaining,
+        None,
+        true,
+        Some((u64::from(m_w), u64::from(m_h))),
+    )
+    .map_err(|e| match e {
+        StreamDecodeErr::Cancelled => Error::Cancelled,
+        _ => Error::BudgetExceeded("embedded image /Mask exceeded decode budget".to_string()),
+    })?;
+    *total_decoded_bytes = total_decoded_bytes.saturating_add(decoded_len);
+    if *total_decoded_bytes > limits.max_total_decompressed_bytes {
+        return Err(Error::BudgetExceeded(
+            "image extraction /Mask exceeded max_total_decompressed_bytes".to_string(),
+        ));
+    }
+    let decoded = match decoded_opt {
+        Some(buf) => buf,
+        None => {
+            let extra_est = m_expected.saturating_sub(decoded_len);
+            if total_decoded_bytes.saturating_add(extra_est) > limits.max_total_decompressed_bytes {
+                return Err(Error::BudgetExceeded(
+                    "embedded image /Mask exceeds max_total_decompressed_bytes".to_string(),
+                ));
+            }
+            let params = ImageDecodeParams {
+                is_indexed: false,
+                bpc: Some(1),
+                num_components: Some(1),
+                target_dimension: None,
+                width: m_w,
+                height: m_h,
+            };
+            let res = mask.decoded_image(&params).map_err(|_| {
+                Error::InvalidPdf(
+                    "embedded image /Mask stream could not be decoded with a supported codec"
+                        .to_string(),
+                )
+            })?;
+            let actual_extra = res.data.len().saturating_sub(decoded_len);
+            *total_decoded_bytes = total_decoded_bytes.saturating_add(actual_extra);
+            if res.data.len() > limits.max_stream_bytes
+                || *total_decoded_bytes > limits.max_total_decompressed_bytes
+            {
+                return Err(Error::BudgetExceeded(
+                    "decoded /Mask exceeded byte budget".to_string(),
+                ));
+            }
+            res.data.into_owned()
+        }
+    };
+    let samples = unpack_pdf_samples(&decoded, m_w as usize, m_h as usize, 1, 1).ok_or_else(|| {
+        Error::InvalidPdf("embedded image /Mask sample buffer is truncated or invalid".to_string())
+    })?;
+    // ISO 32000-1 §8.9.6.2 & §8.9.6.3: default /Decode is [0 1]; mapped value 0 paints (opaque 255),
+    // mapped value 1 masks out (transparent 0).
+    let m_decode = read_decode_array(dict, 2);
+    let (dmin, dmax) = m_decode.as_ref().map(|d| (d[0], d[1])).unwrap_or((0.0, 1.0));
+    let src_alpha: Vec<u8> = samples
+        .into_iter()
+        .map(|s| {
+            let v = dmin + f64::from(s) * (dmax - dmin);
+            if v < 0.5 { 255 } else { 0 }
+        })
+        .collect();
+
+    if m_w == target_w && m_h == target_h {
+        return Ok(src_alpha);
+    }
+    let tw = target_w as usize;
+    let th = target_h as usize;
+    let sw = m_w as usize;
+    let sh = m_h as usize;
+    let mut resampled = Vec::with_capacity(tw * th);
+    for y in 0..th {
+        let sy = (y * sh) / th;
+        for x in 0..tw {
+            let sx = (x * sw) / tw;
+            resampled.push(src_alpha[sy * sw + sx]);
+        }
+    }
+    Ok(resampled)
+}
+
+/// Evaluate a color-key `/Mask [min_0 max_0 ... min_{n-1} max_{n-1}]` array (ISO 32000-1 §8.9.6.4)
+/// against raw unpacked component samples: any pixel whose raw samples all fall within
+/// `[min_c..=max_c]` becomes transparent (`0`); all other pixels remain opaque (`255`).
+fn decode_color_key_mask_alpha(
+    arr: &HArray<'_>,
+    samples: &[u16],
+    width: u32,
+    height: u32,
+    channels: usize,
+) -> Result<Vec<u8>> {
+    let mut bounds: Vec<i32> = Vec::new();
+    for item in arr.iter::<HObject<'_>>() {
+        match item {
+            HObject::Number(n) => {
+                let v = n.as_f64();
+                if !v.is_finite() || v.fract() != 0.0 || v < 0.0 || v > f64::from(u16::MAX) {
+                    return Err(Error::InvalidPdf(
+                        "embedded image color-key /Mask contains invalid integer bound".to_string(),
+                    ));
+                }
+                bounds.push(v as i32);
+            }
+            _ => {
+                return Err(Error::InvalidPdf(
+                    "embedded image color-key /Mask must contain integer pairs".to_string(),
+                ));
+            }
+        }
+    }
+    if bounds.len() != channels * 2 {
+        return Err(Error::InvalidPdf(format!(
+            "embedded image color-key /Mask length {} does not match {} channels",
+            bounds.len(),
+            channels
+        )));
+    }
+    let px_count = (width as usize).saturating_mul(height as usize);
+    let mut alpha = Vec::with_capacity(px_count);
+    for i in 0..px_count {
+        let mut masked = true;
+        for c in 0..channels {
+            let s = i32::from(samples[i * channels + c]);
+            let lo = bounds[c * 2];
+            let hi = bounds[c * 2 + 1];
+            if s < lo || s > hi {
+                masked = false;
+                break;
+            }
+        }
+        alpha.push(if masked { 0 } else { 255 });
+    }
+    Ok(alpha)
 }
 
 fn is_sole_dct_decode(dict: &HDict<'_>) -> bool {
@@ -1598,6 +1826,137 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
     let is_ws = |b: u8| matches!(b, 0x00 | b'\t' | b'\n' | 0x0C | b'\r' | b' ');
     let is_delim = |b: u8| matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%');
 
+    fn skip_comment(src: &[u8], mut i: usize) -> usize {
+        while i < src.len() && src[i] != b'\n' && src[i] != b'\r' {
+            i += 1;
+        }
+        i
+    }
+    fn skip_literal_string(src: &[u8], mut i: usize) -> usize {
+        let n = src.len();
+        if i >= n || src[i] != b'(' {
+            return i;
+        }
+        i += 1;
+        let mut depth = 1usize;
+        while i < n && depth > 0 {
+            match src[i] {
+                b'\\' => i = (i + 2).min(n),
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        i
+    }
+    fn skip_hex_string(src: &[u8], mut i: usize) -> usize {
+        let n = src.len();
+        if i >= n || src[i] != b'<' {
+            return i;
+        }
+        i += 1;
+        while i < n && src[i] != b'>' {
+            i += 1;
+        }
+        if i < n {
+            i += 1;
+        }
+        i
+    }
+    fn skip_name(src: &[u8], mut i: usize) -> usize {
+        let n = src.len();
+        if i >= n || src[i] != b'/' {
+            return i;
+        }
+        i += 1;
+        while i < n
+            && !matches!(src[i], 0x00 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
+            && !matches!(
+                src[i],
+                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+            )
+        {
+            i += 1;
+        }
+        i
+    }
+    /// Skip a PDF dictionary `<< ... >>` with full lexical awareness of nested dicts,
+    /// literal strings `(...)`, hex strings `<...>`, names `/...`, and comments `%...`.
+    fn skip_dict(src: &[u8], mut i: usize) -> usize {
+        let n = src.len();
+        if i + 1 >= n || src[i] != b'<' || src[i + 1] != b'<' {
+            return i;
+        }
+        i += 2;
+        let mut depth = 1usize;
+        while i < n && depth > 0 {
+            match src[i] {
+                b'%' => i = skip_comment(src, i),
+                b'(' => i = skip_literal_string(src, i),
+                b'/' => i = skip_name(src, i),
+                b'<' => {
+                    if i + 1 < n && src[i + 1] == b'<' {
+                        depth += 1;
+                        i += 2;
+                    } else {
+                        i = skip_hex_string(src, i);
+                    }
+                }
+                b'>' => {
+                    if i + 1 < n && src[i + 1] == b'>' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        i
+    }
+    /// Skip a PDF array `[ ... ]` with full lexical awareness of nested arrays, dicts,
+    /// literal strings, hex strings, names, and comments so numbers inside arrays never
+    /// collide with color-operator operand stacks.
+    fn skip_array(src: &[u8], mut i: usize) -> usize {
+        let n = src.len();
+        if i >= n || src[i] != b'[' {
+            return i;
+        }
+        i += 1;
+        let mut depth = 1usize;
+        while i < n && depth > 0 {
+            match src[i] {
+                b'%' => i = skip_comment(src, i),
+                b'(' => i = skip_literal_string(src, i),
+                b'/' => i = skip_name(src, i),
+                b'<' => {
+                    if i + 1 < n && src[i + 1] == b'<' {
+                        i = skip_dict(src, i);
+                    } else {
+                        i = skip_hex_string(src, i);
+                    }
+                }
+                b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b']' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        i
+    }
+
     while i < n {
         let b = src[i];
         if is_ws(b) {
@@ -1607,31 +1966,14 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
         }
         if b == b'%' {
             let start = i;
-            while i < n && src[i] != b'\n' && src[i] != b'\r' {
-                i += 1;
-            }
+            i = skip_comment(src, i);
             out.extend_from_slice(&src[start..i]);
             continue;
         }
         if b == b'(' {
             num_stack.clear();
             let start = i;
-            i += 1;
-            let mut depth = 1usize;
-            while i < n && depth > 0 {
-                match src[i] {
-                    b'\\' => i = (i + 2).min(n),
-                    b'(' => {
-                        depth += 1;
-                        i += 1;
-                    }
-                    b')' => {
-                        depth -= 1;
-                        i += 1;
-                    }
-                    _ => i += 1,
-                }
-            }
+            i = skip_literal_string(src, i);
             out.extend_from_slice(&src[start..i]);
             continue;
         }
@@ -1639,32 +1981,21 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
             num_stack.clear();
             let start = i;
             if i + 1 < n && src[i + 1] == b'<' {
-                i += 2;
-                let mut depth = 1usize;
-                while i < n && depth > 0 {
-                    if i + 1 < n && src[i] == b'<' && src[i + 1] == b'<' {
-                        depth += 1;
-                        i += 2;
-                    } else if i + 1 < n && src[i] == b'>' && src[i + 1] == b'>' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
+                i = skip_dict(src, i);
             } else {
-                i += 1;
-                while i < n && src[i] != b'>' {
-                    i += 1;
-                }
-                if i < n {
-                    i += 1;
-                }
+                i = skip_hex_string(src, i);
             }
             out.extend_from_slice(&src[start..i]);
             continue;
         }
-        if matches!(b, b'[' | b']' | b'{' | b'}' | b')' | b'>') {
+        if b == b'[' {
+            num_stack.clear();
+            let start = i;
+            i = skip_array(src, i);
+            out.extend_from_slice(&src[start..i]);
+            continue;
+        }
+        if matches!(b, b']' | b'{' | b'}' | b')' | b'>') {
             num_stack.clear();
             out.push(b);
             i += 1;
@@ -1673,10 +2004,7 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
         if b == b'/' {
             num_stack.clear();
             let start = i;
-            i += 1;
-            while i < n && !is_ws(src[i]) && !is_delim(src[i]) {
-                i += 1;
-            }
+            i = skip_name(src, i);
             out.extend_from_slice(&src[start..i]);
             continue;
         }
@@ -1688,23 +2016,155 @@ fn rewrite_content_stream_to_grayscale(src: &[u8]) -> Vec<u8> {
         }
         let tok = &src[tok_start..i];
 
-        // Inline image (`BI ... ID ... EI`): copy verbatim up to `EI`.
+        // Inline image (`BI <dict entries> ID <single ws> <image data> EI`): parse the inline
+        // dictionary with PDF-aware token skipping, compute exact minimum payload length for
+        // uncompressed or `/L`-sized inline images, and copy the entire `BI ... EI` verbatim!
         if tok == b"BI" {
             num_stack.clear();
-            out.extend_from_slice(tok);
+            let bi_start = tok_start;
+            let mut img_w: Option<u64> = None;
+            let mut img_h: Option<u64> = None;
+            let mut img_bpc: Option<u64> = None;
+            let mut img_channels: Option<u64> = None;
+            let mut img_is_mask = false;
+            let mut img_filtered = false;
+            let mut img_explicit_len: Option<usize> = None;
+            let mut last_key: Vec<u8> = Vec::new();
+            let mut found_id = false;
+
             while i < n {
-                if i + 2 <= n
-                    && &src[i..i + 2] == b"EI"
-                    && (i == 0 || is_ws(src[i - 1]))
-                    && (i + 2 == n || is_ws(src[i + 2]) || is_delim(src[i + 2]))
-                {
-                    out.extend_from_slice(b"EI");
-                    i += 2;
+                while i < n && is_ws(src[i]) {
+                    i += 1;
+                }
+                if i >= n {
                     break;
                 }
-                out.push(src[i]);
-                i += 1;
+                match src[i] {
+                    b'%' => i = skip_comment(src, i),
+                    b'(' => {
+                        i = skip_literal_string(src, i);
+                        last_key.clear();
+                    }
+                    b'<' => {
+                        if i + 1 < n && src[i + 1] == b'<' {
+                            i = skip_dict(src, i);
+                        } else {
+                            i = skip_hex_string(src, i);
+                        }
+                        last_key.clear();
+                    }
+                    b'[' => {
+                        let arr_start = i;
+                        i = skip_array(src, i);
+                        if matches!(last_key.as_slice(), b"F" | b"Filter") {
+                            img_filtered = true;
+                        } else if matches!(last_key.as_slice(), b"CS" | b"ColorSpace") {
+                            // e.g. [/Indexed /DeviceRGB ...] -> 1 channel index
+                            let slice = &src[arr_start..i];
+                            if slice.windows(b"/I".len()).any(|w| w == b"/I") {
+                                img_channels = Some(1);
+                            }
+                        }
+                        last_key.clear();
+                    }
+                    b'/' => {
+                        let ns = i + 1;
+                        i = skip_name(src, i);
+                        let name_bytes = &src[ns..i];
+                        if last_key.is_empty() {
+                            last_key = name_bytes.to_vec();
+                        } else {
+                            if matches!(last_key.as_slice(), b"F" | b"Filter") {
+                                img_filtered = true;
+                            } else if matches!(last_key.as_slice(), b"CS" | b"ColorSpace") {
+                                img_channels = match name_bytes {
+                                    b"G" | b"DeviceGray" | b"I" | b"Indexed" => Some(1),
+                                    b"RGB" | b"DeviceRGB" => Some(3),
+                                    b"CMYK" | b"DeviceCMYK" => Some(4),
+                                    _ => None,
+                                };
+                            }
+                            last_key.clear();
+                        }
+                    }
+                    _ => {
+                        let ks = i;
+                        while i < n && !is_ws(src[i]) && !is_delim(src[i]) {
+                            i += 1;
+                        }
+                        let val = &src[ks..i];
+                        if val == b"ID" && last_key.is_empty() {
+                            found_id = true;
+                            break;
+                        }
+                        if let Ok(s) = std::str::from_utf8(val) {
+                            match last_key.as_slice() {
+                                b"W" | b"Width" => img_w = s.parse::<u64>().ok(),
+                                b"H" | b"Height" => img_h = s.parse::<u64>().ok(),
+                                b"BPC" | b"BitsPerComponent" => img_bpc = s.parse::<u64>().ok(),
+                                b"IM" | b"ImageMask" => img_is_mask = val == b"true",
+                                b"L" | b"Length" => img_explicit_len = s.parse::<usize>().ok(),
+                                _ => {}
+                            }
+                        }
+                        last_key.clear();
+                    }
+                }
             }
+
+            if found_id {
+                // Consume the single mandatory whitespace after `ID` (ISO 32000-1 §8.9.7).
+                if i < n && is_ws(src[i]) {
+                    if src[i] == b'\r' && i + 1 < n && src[i + 1] == b'\n' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let data_start = i;
+                let min_payload: usize = if let Some(el) = img_explicit_len {
+                    el
+                } else if !img_filtered {
+                    if let (Some(w), Some(h)) = (img_w, img_h) {
+                        let ch = if img_is_mask { 1 } else { img_channels.unwrap_or(1) };
+                        let bpc = if img_is_mask { 1 } else { img_bpc.unwrap_or(8) };
+                        let row_bytes = w
+                            .saturating_mul(ch)
+                            .saturating_mul(bpc)
+                            .div_ceil(8);
+                        usize::try_from(row_bytes.saturating_mul(h)).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                i = data_start.saturating_add(min_payload).min(n);
+
+                // Scan for `EI` preceded by whitespace (or at exact end of min_payload) and
+                // followed by EOF or PDF whitespace/delimiter + plausible PDF content bytes.
+                while i + 2 <= n {
+                    let prev_ok = i == data_start
+                        || (min_payload > 0 && i == data_start.saturating_add(min_payload))
+                        || is_ws(src[i - 1]);
+                    let next_ok = i + 2 == n || is_ws(src[i + 2]) || is_delim(src[i + 2]);
+                    if &src[i..i + 2] == b"EI" && prev_ok && next_ok {
+                        let lookahead_ok = src[i + 2..]
+                            .iter()
+                            .take(16)
+                            .all(|&c| is_ws(c) || (0x20..=0x7E).contains(&c));
+                        if !img_filtered || lookahead_ok {
+                            i += 2;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                if i > n {
+                    i = n;
+                }
+            }
+            out.extend_from_slice(&src[bi_start..i]);
             continue;
         }
 
@@ -2302,6 +2762,169 @@ mod tests {
         assert!(
             matches!(extract_embedded_images(&bad_doc, None), Err(Error::InvalidPdf(_))),
             "truncated /SMask must fail explicitly instead of silently dropping transparency"
+        );
+    }
+
+    #[test]
+    fn round4_explicit_image_mask_color_key_mask_and_pdf_aware_grayscale_rewriter() {
+        // 1. JPEG-backed image with explicit 1-bit `/Mask` stream -> MUST decode to PNG with alpha
+        //    (NOT lossless opaque JPEG passthrough!). Row 0 bit 0 = 1 (masked -> alpha 0),
+        //    remaining bits = 0 (painted -> alpha 255).
+        let rgba = vec![200u8; 4 * 4 * 4];
+        let jpg = encode_jpeg(4, 4, &rgba, 90).unwrap();
+        let mut b = PdfBuilder::new();
+        let cat = b.alloc_id();
+        let pages = b.alloc_id();
+        let page_id = b.alloc_id();
+        let mask_id = b.alloc_id();
+        let im_exp_id = b.alloc_id();
+        let im_key_id = b.alloc_id();
+        let content_id = b.alloc_id();
+
+        // 4x4 1-bit explicit mask: 1 byte per row; row 0 = 0b1000_0000 (pixel 0 masked out, pixels 1..3 opaque)
+        b.set_object(
+            mask_id,
+            PdfVal::Stream {
+                dict: vec![
+                    (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                    (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                    (b"Width".to_vec(), PdfVal::Int(4)),
+                    (b"Height".to_vec(), PdfVal::Int(4)),
+                    (b"BitsPerComponent".to_vec(), PdfVal::Int(1)),
+                    (b"ImageMask".to_vec(), PdfVal::Bool(true)),
+                ],
+                data: vec![0x80u8, 0x00, 0x00, 0x00],
+            },
+        );
+        b.set_object(
+            im_exp_id,
+            PdfVal::Stream {
+                dict: vec![
+                    (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                    (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                    (b"Width".to_vec(), PdfVal::Int(4)),
+                    (b"Height".to_vec(), PdfVal::Int(4)),
+                    (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
+                    (b"ColorSpace".to_vec(), PdfVal::name(b"DeviceRGB")),
+                    (b"Filter".to_vec(), PdfVal::name(b"DCTDecode")),
+                    (b"Mask".to_vec(), PdfVal::obj_ref(mask_id)),
+                ],
+                data: jpg,
+            },
+        );
+        // 2. RGB image with color-key `/Mask [255 255 0 0 255 255]` (magenta keyed transparent!).
+        let mut rgb = vec![10u8, 20, 30, 255, 0, 255, 10, 20, 30, 10, 20, 30];
+        rgb.resize(2 * 2 * 3, 10);
+        b.set_object(
+            im_key_id,
+            PdfVal::Stream {
+                dict: vec![
+                    (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                    (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                    (b"Width".to_vec(), PdfVal::Int(2)),
+                    (b"Height".to_vec(), PdfVal::Int(2)),
+                    (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
+                    (b"ColorSpace".to_vec(), PdfVal::name(b"DeviceRGB")),
+                    (
+                        b"Mask".to_vec(),
+                        PdfVal::Array(vec![
+                            PdfVal::Int(255),
+                            PdfVal::Int(255),
+                            PdfVal::Int(0),
+                            PdfVal::Int(0),
+                            PdfVal::Int(255),
+                            PdfVal::Int(255),
+                        ]),
+                    ),
+                ],
+                data: rgb,
+            },
+        );
+        b.set_object(
+            content_id,
+            PdfVal::Stream {
+                dict: Vec::new(),
+                data: b"/ImExpMask Do /ImKeyMask Do".to_vec(),
+            },
+        );
+        b.set_object(
+            page_id,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 100.0, 100.0)),
+                (b"Contents".to_vec(), PdfVal::obj_ref(content_id)),
+                (
+                    b"Resources".to_vec(),
+                    PdfVal::Dict(vec![(
+                        b"XObject".to_vec(),
+                        PdfVal::Dict(vec![
+                            (b"ImExpMask".to_vec(), PdfVal::obj_ref(im_exp_id)),
+                            (b"ImKeyMask".to_vec(), PdfVal::obj_ref(im_key_id)),
+                        ]),
+                    )]),
+                ),
+            ]),
+        );
+        b.set_object(
+            pages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(page_id)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        b.set_object(
+            cat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+            ]),
+        );
+        b.set_catalog_id(cat);
+        let doc = Document::open(b.finish_compact(Limits::standalone()).unwrap(), Limits::standalone()).unwrap();
+        let imgs = extract_embedded_images(&doc, None).unwrap();
+        assert_eq!(imgs.len(), 2);
+
+        let exp = imgs.iter().find(|i| i.name == "ImExpMask").unwrap();
+        assert_eq!(exp.format, ImageFormat::Png, "JPEG with explicit /Mask must NOT passthrough as opaque JPEG");
+        let exp_dec = decode_image(&exp.bytes, Limits::standalone()).unwrap();
+        let exp_alpha = exp_dec.alpha.as_ref().expect("explicit /Mask must produce PNG alpha");
+        assert_eq!(exp_alpha[0], 0, "masked bit 1 must have alpha 0");
+        assert_eq!(exp_alpha[1], 255, "unmasked bit 0 must have alpha 255");
+
+        let ck = imgs.iter().find(|i| i.name == "ImKeyMask").unwrap();
+        assert_eq!(ck.format, ImageFormat::Png);
+        let ck_dec = decode_image(&ck.bytes, Limits::standalone()).unwrap();
+        let ck_alpha = ck_dec.alpha.as_ref().expect("color-key /Mask must produce PNG alpha");
+        assert_eq!(ck_alpha[0], 255, "non-key pixel must remain opaque");
+        assert_eq!(ck_alpha[1], 0, "magenta color-key pixel must become transparent");
+
+        // 3. PDF-aware grayscale rewriter MUST leave marked-content `/ActualText` containing `>>`
+        //    and RGB-like text untouched while rewriting real graphics operators, AND preserve
+        //    uncompressed inline images whose binary payload contains ` EI ` bytes!
+        let marked = b"/Span << /ActualText (>> 1 0 0 rg <<) >> BDC 1 0 0 rg 0 0 10 10 re f EMC";
+        let out_marked = String::from_utf8(rewrite_content_stream_to_grayscale(marked)).unwrap();
+        assert!(
+            out_marked.contains("/ActualText (>> 1 0 0 rg <<)"),
+            "dictionary string containing `>>` and `1 0 0 rg` must stay verbatim: {out_marked}"
+        );
+        assert!(
+            out_marked.contains("BDC 0.2126 g 0 0 10 10 re f EMC"),
+            "real paint operator after BDC must still be converted to grayscale: {out_marked}"
+        );
+
+        let inline = b"BI /W 2 /H 2 /CS /G /BPC 8 ID  EI\n EI 1 0 0 rg";
+        // Payload is 4 bytes (` EI\n`) followed by ` EI` terminator and real `1 0 0 rg`!
+        let out_inline = rewrite_content_stream_to_grayscale(inline);
+        let out_inline_str = String::from_utf8(out_inline).unwrap();
+        assert!(
+            out_inline_str.starts_with("BI /W 2 /H 2 /CS /G /BPC 8 ID  EI\n EI"),
+            "inline image containing ` EI ` bytes inside its 4-byte payload must stay verbatim: {out_inline_str}"
+        );
+        assert!(
+            out_inline_str.ends_with("0.2126 g"),
+            "graphics operator after inline image must still convert to grayscale: {out_inline_str}"
         );
     }
 }

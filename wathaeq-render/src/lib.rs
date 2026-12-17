@@ -777,7 +777,8 @@ mod export_tests {
                 angle_deg: 0.0,
                 opacity: 1.0,
                 ..Default::default()
-            }));
+            }))
+            .unwrap();
             let bytes = sess.save_bytes(SaveMode::Compact).unwrap();
             let doc = Document::open(bytes, Limits::standalone()).unwrap();
             let img = render_checked(&doc, 0, 1.0, RenderOptions::default(), &cancel).unwrap();
@@ -797,6 +798,105 @@ mod export_tests {
         assert_ne!(rendered_chars[0], rendered_chars[1], "'س' and 'ر' must render distinctly");
         assert_ne!(rendered_chars[0], rendered_chars[2], "'س' and 'ي' must render distinctly");
         assert_ne!(rendered_chars[1], rendered_chars[2], "'ر' and 'ي' must render distinctly");
+
+        // 1b. Connected-word Arabic contextual joining pixel regressions (`"با"`, `"بلا"`, `"بسب"`,
+        //     and isolated vs final Lam-Alef): verify continuous baseline ink across inter-glyph
+        //     joins with zero gaps AND distinct rendered bitmaps for isolated vs final Lam-Alef!
+        let wide_blank = {
+            let mut b = PdfBuilder::new();
+            let cat = b.alloc_id();
+            let pages = b.alloc_id();
+            let p = b.alloc_id();
+            b.set_object(
+                p,
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Page")),
+                    (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+                    (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 240.0, 140.0)),
+                ]),
+            );
+            b.set_object(
+                pages,
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                    (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(p)])),
+                    (b"Count".to_vec(), PdfVal::Int(1)),
+                ]),
+            );
+            b.set_object(
+                cat,
+                PdfVal::Dict(vec![
+                    (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                    (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+                ]),
+            );
+            b.set_catalog_id(cat);
+            b.finish_compact(Limits::standalone()).unwrap()
+        };
+        let render_word = |word: &str| -> RenderedImage {
+            let mut sess = EditSession::open(wide_blank.clone(), Limits::standalone()).unwrap();
+            sess.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::Text {
+                    text: word.to_string(),
+                    font_size: 48.0,
+                    color: [0.0, 0.0, 0.0],
+                },
+                angle_deg: 0.0,
+                opacity: 1.0,
+                ..Default::default()
+            }))
+            .unwrap();
+            let bytes = sess.save_bytes(SaveMode::Compact).unwrap();
+            let doc = Document::open(bytes, Limits::standalone()).unwrap();
+            render_checked(&doc, 0, 1.0, RenderOptions::default(), &cancel).unwrap()
+        };
+        for word in ["با", "بلا", "بسب"] {
+            let img = render_word(word);
+            let w = img.width as usize;
+            let h = img.height as usize;
+            // Locate the horizontal baseline row with the longest continuous dark run!
+            let mut best_contiguous = 0usize;
+            let mut best_row_span = 0usize;
+            for y in 0..h {
+                let mut cur = 0usize;
+                let mut row_max = 0usize;
+                let mut first_x: Option<usize> = None;
+                let mut last_x: usize = 0;
+                for x in 0..w {
+                    let off = (y * w + x) * 4;
+                    let is_dark = img.rgba[off] < 200 || img.rgba[off + 1] < 200 || img.rgba[off + 2] < 200;
+                    if is_dark {
+                        if first_x.is_none() {
+                            first_x = Some(x);
+                        }
+                        last_x = x;
+                        cur += 1;
+                        row_max = row_max.max(cur);
+                    } else {
+                        cur = 0;
+                    }
+                }
+                if row_max > best_contiguous {
+                    best_contiguous = row_max;
+                    best_row_span = first_x.map_or(0, |fx| last_x - fx + 1);
+                }
+            }
+            assert!(
+                best_contiguous >= 18,
+                "connected Arabic word '{word}' must render a continuous baseline stroke across glyph joins, longest run={best_contiguous}px"
+            );
+            assert_eq!(
+                best_contiguous, best_row_span,
+                "connected Arabic word '{word}' must have ZERO gaps along its baseline row (run={best_contiguous}px, span={best_row_span}px)"
+            );
+        }
+        // Isolated vs final Lam-Alef must render distinct pixel bitmaps!
+        let iso_la = render_word("\u{FEFB}");
+        let fin_la = render_word("\u{FEFC}");
+        assert_ne!(
+            iso_la.rgba, fin_la.rgba,
+            "isolated vs final Lam-Alef must render visibly distinct bitmaps"
+        );
 
         // 2. Whole-document image export (`pages: None`) on a truncated document MUST return BudgetExceeded!
         let mut tight = Limits::standalone();

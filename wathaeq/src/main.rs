@@ -85,14 +85,37 @@ fn looks_like_negative_number(s: &str) -> bool {
         .is_some_and(|c| c.is_ascii_digit() || c == '.')
 }
 
-fn redact_arg_for_error(arg: &str) -> String {
-    if arg.starts_with("--password=") {
-        "--password=<redacted>".to_string()
-    } else if arg.starts_with("-p=") {
-        "-p=<redacted>".to_string()
-    } else {
-        arg.to_string()
+/// Resolve a non-colliding edited output path next to `base_path`, verifying the chosen path
+/// never aliases `base_path` or any contributing imported/merged source file in `extra_inputs`.
+fn resolve_safe_edited_output_path(
+    base_path: &Path,
+    extra_inputs: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document");
+    let parent = base_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let collides = |candidate: &Path| -> bool {
+        same_file_target(base_path, candidate)
+            || extra_inputs.iter().any(|p| same_file_target(p, candidate))
+    };
+
+    let first = parent.join(format!("{stem}-edited.pdf"));
+    if !collides(&first) {
+        return Ok(first);
     }
+    for n in 2usize..=10_000 {
+        let candidate = parent.join(format!("{stem}-edited-{n}.pdf"));
+        if !collides(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err("Refusing to overwrite any contributing input file".to_string())
 }
 
 #[derive(PartialEq)]
@@ -181,14 +204,11 @@ where
         } else if arg == "--help" || arg == "-h" {
             return Err(USAGE.to_string());
         } else if arg.starts_with('-') {
-            return Err(format!(
-                "unknown option: {}\n{USAGE}",
-                redact_arg_for_error(&arg)
-            ));
+            return Err(format!("unknown option\n{USAGE}"));
         } else if file.is_none() {
             file = Some(PathBuf::from(arg));
         } else {
-            return Err(format!("unexpected argument: {}", redact_arg_for_error(&arg)));
+            return Err("unexpected positional argument (expected a single input PDF)".to_string());
         }
     }
 
@@ -433,9 +453,10 @@ fn parse_print_scale(val: &str) -> Result<PrintScale, String> {
                     }
                 }
             }
-            Err(format!(
-                "unsupported --scale '{other}' (expected fit, actual, shrink, or <pct>%)"
-            ))
+            Err(
+                "unsupported --scale value (expected fit, actual, shrink, or <pct>%)"
+                    .to_string(),
+            )
         }
     }
 }
@@ -459,9 +480,10 @@ fn parse_label_style(val: &str) -> Result<Option<PageLabelStyle>, String> {
         "arabic-indic" | "ar" => Ok(Some(PageLabelStyle::ArabicIndic)),
         "none" => Ok(Some(PageLabelStyle::None)),
         "clear" => Ok(None),
-        other => Err(format!(
-            "unsupported --style '{other}' (expected decimal, upper-roman, lower-roman, upper-alpha, lower-alpha, arabic-indic, none, clear)"
-        )),
+        _ => Err(
+            "unsupported --style value (expected decimal, upper-roman, lower-roman, upper-alpha, lower-alpha, arabic-indic, none, clear)"
+                .to_string(),
+        ),
     }
 }
 
@@ -529,7 +551,7 @@ fn require_single_input<'a>(subcmd: &str, inputs: &'a [PathBuf]) -> Result<&'a P
 
 fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
     if !SUBCOMMANDS.contains(&subcmd) {
-        return Err(format!("unknown subcommand '{subcmd}'\n{USAGE}"));
+        return Err(format!("unknown subcommand\n{USAGE}"));
     }
     let limits = Limits::standalone();
     let mut iter = rest.into_iter();
@@ -848,10 +870,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other if other.starts_with('-') => {
-                return Err(format!(
-                    "unknown option '{}' for {subcmd}",
-                    redact_arg_for_error(other)
-                ));
+                return Err(format!("unknown option for {subcmd}"));
             }
             path => raw_inputs.push(path.to_string()),
         }
@@ -1085,7 +1104,10 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 .map(|s| {
                     s.trim()
                         .parse::<f64>()
-                        .map_err(|_| format!("invalid margin '{s}'"))
+                        .map_err(|_| {
+                            "invalid --margins value (expected 1 or 4 non-negative numbers)"
+                                .to_string()
+                        })
                 })
                 .collect::<Result<_, _>>()?;
             if nums.len() != 4 {
@@ -1151,7 +1173,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 Some(v) => {
                     let s = v
                         .parse::<f32>()
-                        .map_err(|_| format!("invalid --scale '{v}'"))?;
+                        .map_err(|_| "invalid --scale value (expected positive number)".to_string())?;
                     if !s.is_finite() || s <= 0.0 {
                         return Err("--scale must be finite and > 0".to_string());
                     }
@@ -1188,22 +1210,24 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 ),
                 None => None,
             };
-            session.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
-                content,
-                angle_deg: angle,
-                opacity,
-                scale: wm_scale,
-                tile,
-                placement: if behind {
-                    OverlayPlacement::Behind
-                } else {
-                    OverlayPlacement::Above
-                },
-                pages,
-                show_on_screen: true,
-                show_on_print: true,
-                font_bytes,
-            }));
+            session
+                .add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                    content,
+                    angle_deg: angle,
+                    opacity,
+                    scale: wm_scale,
+                    tile,
+                    placement: if behind {
+                        OverlayPlacement::Behind
+                    } else {
+                        OverlayPlacement::Above
+                    },
+                    pages,
+                    show_on_screen: true,
+                    show_on_print: true,
+                    font_bytes,
+                }))
+                .map_err(|e| e.to_string())?;
             let out_bytes = session
                 .save_bytes_with_options(save_options)
                 .map_err(|e| e.to_string())?;
@@ -1231,20 +1255,22 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("Document.pdf")
                 .to_string();
-            session.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
-                header_left,
-                header_center,
-                header_right,
-                footer_left,
-                footer_center,
-                footer_right,
-                rtl,
-                pages,
-                filename,
-                shrink_to_avoid_overlap: shrink,
-                font_bytes,
-                ..Default::default()
-            }));
+            session
+                .add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
+                    header_left,
+                    header_center,
+                    header_right,
+                    footer_left,
+                    footer_center,
+                    footer_right,
+                    rtl,
+                    pages,
+                    filename,
+                    shrink_to_avoid_overlap: shrink,
+                    font_bytes,
+                    ..Default::default()
+                }))
+                .map_err(|e| e.to_string())?;
             let out_bytes = session
                 .save_bytes_with_options(save_options)
                 .map_err(|e| e.to_string())?;
@@ -1267,15 +1293,17 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 ),
                 None => None,
             };
-            session.add_overlay(OverlayLayer::Bates(BatesConfig {
-                prefix,
-                suffix,
-                start_number: start_num,
-                digits,
-                pages,
-                font_bytes,
-                ..Default::default()
-            }));
+            session
+                .add_overlay(OverlayLayer::Bates(BatesConfig {
+                    prefix,
+                    suffix,
+                    start_number: start_num,
+                    digits,
+                    pages,
+                    font_bytes,
+                    ..Default::default()
+                }))
+                .map_err(|e| e.to_string())?;
             let out_bytes = session
                 .save_bytes_with_options(save_options)
                 .map_err(|e| e.to_string())?;
@@ -1290,7 +1318,12 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 Some("watermark") => Some(OverlayKind::Watermark),
                 Some("bates") => Some(OverlayKind::Bates),
                 Some("header-footer") => Some(OverlayKind::HeaderFooter),
-                Some(other) => return Err(format!("unknown --kind '{other}'")),
+                Some(_) => {
+                    return Err(
+                        "unsupported --kind value (expected watermark, bates, header-footer)"
+                            .to_string(),
+                    );
+                }
             };
             let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
             let doc = Document::open_with_password(bytes, &password, limits)
@@ -1377,10 +1410,10 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 "" | "png" => ImageFormat::Png,
                 "jpg" | "jpeg" => ImageFormat::Jpeg,
                 "webp" => ImageFormat::WebP,
-                other => {
-                    return Err(format!(
-                        "unsupported --format '{other}' (expected png, jpeg, webp)"
-                    ));
+                _ => {
+                    return Err(
+                        "unsupported --format value (expected png, jpeg, webp)".to_string(),
+                    );
                 }
             };
             let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
@@ -1437,10 +1470,10 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 "" | "txt" | "text" => TextExportFormat::PlainText,
                 "md" | "markdown" => TextExportFormat::Markdown,
                 "html" | "htm" => TextExportFormat::Html,
-                other => {
-                    return Err(format!(
-                        "unsupported --format '{other}' (expected txt, md, html)"
-                    ));
+                _ => {
+                    return Err(
+                        "unsupported --format value (expected txt, md, html)".to_string(),
+                    );
                 }
             };
             let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
@@ -1494,10 +1527,10 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 4 => NUpLayout::Four,
                 6 => NUpLayout::Six,
                 9 => NUpLayout::Nine,
-                other => {
-                    return Err(format!(
-                        "unsupported --n-up {other} (expected 1, 2, 4, 6, 9)"
-                    ));
+                _ => {
+                    return Err(
+                        "unsupported --n-up value (expected 1, 2, 4, 6, 9)".to_string(),
+                    );
                 }
             };
             let print_scale = match &scale_raw {
@@ -1537,7 +1570,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 format!("Generated {n_up}-up print PDF")
             })
         }
-        _ => Err(format!("unknown subcommand '{subcmd}'\n{USAGE}")),
+        _ => Err(format!("unknown subcommand\n{USAGE}")),
     }
 }
 
@@ -1662,19 +1695,8 @@ fn run() -> ExitCode {
     let export_base_path = cli.file.clone();
 
     let make_save_sink = |base_path: PathBuf, rtl: bool| {
-        move |pdf_bytes: Vec<u8>, compact: bool| {
-            let stem = base_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("document");
-            let parent = base_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let out = parent.join(format!("{stem}-edited.pdf"));
-            if same_file_target(&base_path, &out) {
-                return Err("Refusing to overwrite input PDF".to_string());
-            }
+        move |pdf_bytes: Vec<u8>, compact: bool, extra_inputs: &[PathBuf]| {
+            let out = resolve_safe_edited_output_path(&base_path, extra_inputs)?;
             write_atomic(&out, &pdf_bytes)
                 .map_err(|e| format!("Save failed ({:?})", e.kind()))?;
             let mode_tag = if compact { "compact" } else { "incremental" };
@@ -2202,6 +2224,65 @@ mod cli_tests {
                 );
             }
         }
+
+        // 12. Round 4: Save target resolution protects all contributing imported/merged files!
+        let report_base = dir.join("report.pdf");
+        let report_merged = dir.join("report-edited.pdf");
+        std::fs::copy(&src_pdf, &report_base).unwrap();
+        std::fs::copy(&src_pdf, &report_merged).unwrap();
+        let chosen = resolve_safe_edited_output_path(&report_base, &[report_merged.clone()]).unwrap();
+        assert_ne!(
+            chosen, report_merged,
+            "save output must never collide with a contributing merged source"
+        );
+        assert_eq!(chosen, dir.join("report-edited-2.pdf"));
+
+        // 13. Round 4: CLI diagnostics must NEVER echo raw invalid option values!
+        let sentinel = "RAW_SENTINEL_VAL_99";
+        let e_scale = parse_print_scale(sentinel).unwrap_err();
+        assert!(!e_scale.contains(sentinel), "impose --scale echoed raw value: {e_scale}");
+        let e_style = parse_label_style(sentinel).unwrap_err();
+        assert!(!e_style.contains(sentinel), "page-labels --style echoed raw value: {e_style}");
+        let e_fmt = run_subcommand(
+            "export-text",
+            vec![
+                "--format".into(),
+                sentinel.into(),
+                "-o".into(),
+                dir.join("never.txt").to_string_lossy().into(),
+                src_pdf.to_string_lossy().into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(!e_fmt.contains(sentinel), "export-text --format echoed raw value: {e_fmt}");
+        let e_wm_scale = run_subcommand(
+            "watermark",
+            vec![
+                "--text".into(),
+                "X".into(),
+                "--scale".into(),
+                sentinel.into(),
+                "-o".into(),
+                dir.join("never-wm.pdf").to_string_lossy().into(),
+                src_pdf.to_string_lossy().into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(!e_wm_scale.contains(sentinel), "watermark --scale echoed raw value: {e_wm_scale}");
+        let e_pages = run_subcommand(
+            "rotate",
+            vec![
+                "--pages".into(),
+                sentinel.into(),
+                "-o".into(),
+                dir.join("never-rot.pdf").to_string_lossy().into(),
+                src_pdf.to_string_lossy().into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(!e_pages.contains(sentinel), "page-range error echoed raw value: {e_pages}");
+        let e_unk = parse(&[&format!("--{sentinel}"), "doc.pdf"]).unwrap_err();
+        assert!(!e_unk.contains(sentinel), "unknown option echoed raw value: {e_unk}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

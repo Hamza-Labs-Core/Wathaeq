@@ -48,8 +48,9 @@ pub use pages::{
     extract_pages, format_page_label, invert_selection, merge_sources, page_boxes,
     parse_page_list_ordered, parse_page_selection, read_page_labels, select_all, select_even,
     select_odd, split_by_bookmarks, split_by_ranges, split_by_size, split_every_n,
-    to_arabic_indic, BookmarkSpec, CropSpec, EditSession, EditablePageSummary, MergeInput,
-    OverlayLayer, PageBoxes, PageLabelRange, PageLabelStyle, PageSize, PdfBox,
+    to_arabic_indic, AtomicInsertSource, BookmarkSpec, CropSpec, EditSession,
+    EditablePageSummary, MergeInput, OverlayLayer, PageBoxes, PageLabelRange, PageLabelStyle,
+    PageSize, PdfBox,
 };
 pub use preflight::{preflight_page, PreflightReport, PreflightViolation};
 pub use search::{find_matches, find_matches_bounded, normalize_for_search, SearchMatch};

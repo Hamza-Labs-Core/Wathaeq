@@ -13,14 +13,15 @@ use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, VecMod
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use wathaeq_core::{
-    classify_link, parse_page_list_ordered, parse_page_selection, BatesConfig, CropSpec, Document,
-    EditSession, Error, ImageFormat, Limits, LinkClass, LinkTarget, OverlayLayer, OverlayPlacement,
-    PageInfo, PageLabelRange, PageLabelStyle, PageSize, Rect, Result, SaveMode, SaveOptions,
-    SearchMatch, WatermarkConfig, WatermarkContent,
+    classify_link, parse_page_list_ordered, parse_page_selection, AtomicInsertSource, BatesConfig,
+    CropSpec, Document, EditSession, Error, ImageFormat, Limits, LinkClass, LinkTarget,
+    OverlayLayer, OverlayPlacement, PageInfo, PageLabelRange, PageLabelStyle, PageSize, Rect,
+    Result, SaveMode, SaveOptions, SearchMatch, WatermarkConfig, WatermarkContent,
 };
 use wathaeq_render::{
     export_pages_to_images, export_pages_to_images_with, render_checked_with_cache,
@@ -509,20 +510,23 @@ enum RenderOutcome {
 }
 
 struct ExportOutcome {
+    gen: u64,
     result: std::result::Result<ImageExportSummary, String>,
 }
 
 /// Queued external document or raster image staged for ordered cross-document merge in Organizer mode.
 #[derive(Debug, Clone)]
 pub struct MergeQueueItem {
-    /// Short display label shown in the Organizer merge list.
+    /// Short display label shown in the Organizer merge list and used for automatic bookmarks.
     pub label: String,
-    /// Raw PDF or raster image bytes.
-    pub bytes: Vec<u8>,
+    /// Shared immutable PDF or raster image bytes (avoids redundant copies across queue edits).
+    pub bytes: Arc<[u8]>,
     /// Optional password when the queued source is an encrypted PDF.
     pub password: String,
     /// Optional explicit zero-based page list when merging a PDF subset.
     pub pages: Option<Vec<usize>>,
+    /// Optional source filesystem path registered for save-target collision protection.
+    pub source_path: Option<PathBuf>,
 }
 
 struct SearchOutcome {
@@ -541,6 +545,7 @@ pub struct Session {
     selected_pages: BTreeSet<usize>,
     organizer_anchor: Option<usize>,
     merge_queue: Vec<MergeQueueItem>,
+    contributing_paths: Vec<PathBuf>,
     title: String,
     options: RenderOptions,
     page_cache: LruCache,
@@ -590,6 +595,7 @@ impl Session {
             selected_pages: BTreeSet::new(),
             organizer_anchor: None,
             merge_queue: Vec::new(),
+            contributing_paths: Vec::new(),
             title,
             options: RenderOptions::default(),
             page_cache: LruCache::new(PAGE_CACHE_BYTES),
@@ -842,7 +848,7 @@ impl Session {
 
     /// Crop currently selected pages (or all pages if none selected) using a normalized 4-edge
     /// visual crop rectangle `(left, top, right, bottom)` in `0.0..=1.0`, mapping cleanly through
-    /// each page's MediaBox and effective `/Rotate` into PDF user space.
+    /// each page's effective visible CropBox, `/Rotate`, and current viewer-only rotation.
     pub fn organize_crop_rect(
         &mut self,
         left: f32,
@@ -861,7 +867,21 @@ impl Session {
             f64::from(top),
             f64::from(right),
             f64::from(bottom),
+            self.options.rotation,
         )
+    }
+
+    /// Extra filesystem paths of documents/images imported into this editing session
+    /// (checked by host save sinks so saving never overwrites any contributing source file).
+    pub fn contributing_paths(&self) -> &[PathBuf] {
+        &self.contributing_paths
+    }
+
+    /// Record an imported source filesystem path for save-target collision protection.
+    pub fn record_contributing_path(&mut self, path: PathBuf) {
+        if !self.contributing_paths.iter().any(|p| p == &path) {
+            self.contributing_paths.push(path);
+        }
     }
 
     /// Insert pages from another PDF byte buffer at `at` (clamped to `0..=page_count`).
@@ -900,9 +920,23 @@ impl Session {
         &self.merge_queue
     }
 
-    /// Enqueue a PDF or raster image buffer for ordered cross-document merging.
-    pub fn merge_queue_add(&mut self, item: MergeQueueItem) {
+    /// Total bytes currently retained by all queued merge items.
+    pub fn merge_queue_bytes(&self) -> usize {
+        self.merge_queue.iter().map(|i| i.bytes.len()).sum()
+    }
+
+    /// Enqueue a PDF or raster image buffer for ordered cross-document merging, enforcing an
+    /// aggregate memory cap (`4 × max_input_bytes`) across all queued buffers.
+    pub fn merge_queue_add(&mut self, item: MergeQueueItem) -> Result<()> {
+        let max_queue_bytes = self.edit.limits().max_input_bytes.saturating_mul(4);
+        let next_total = self.merge_queue_bytes().saturating_add(item.bytes.len());
+        if next_total > max_queue_bytes {
+            return Err(Error::BudgetExceeded(format!(
+                "merge queue aggregate size ({next_total} bytes) exceeds limit ({max_queue_bytes} bytes)"
+            )));
+        }
         self.merge_queue.push(item);
+        Ok(())
     }
 
     /// Reorder a queued merge item by `delta` (`-1` up, `+1` down).
@@ -932,36 +966,67 @@ impl Session {
         true
     }
 
-    /// Append/insert every queued cross-document merge item in its current order at `at`, clearing
-    /// the queue on success and returning total pages inserted.
+    /// Atomically stage, validate, and insert every queued cross-document merge item in its
+    /// current order at `at` as a single undoable operation with automatic top-level bookmarks.
+    ///
+    /// On ANY failure, zero partial edits are applied and the original queue items are moved back
+    /// intact without duplicating their buffers.
     pub fn merge_queue_apply(&mut self, at: usize) -> Result<usize> {
         let items = std::mem::take(&mut self.merge_queue);
-        let mut cursor = at.min(self.edit.page_count());
-        let mut added = 0usize;
-        for (i, item) in items.iter().enumerate() {
-            let res = if item.bytes.starts_with(b"%PDF-") {
-                self.organize_insert_pdf_bytes(
-                    item.bytes.clone(),
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let limits = self.edit.limits();
+        let mut staged: Vec<AtomicInsertSource> = Vec::with_capacity(items.len());
+        for item in &items {
+            if item.bytes.starts_with(b"%PDF-") {
+                let doc = match Document::open_with_password(
+                    item.bytes.to_vec(),
                     &item.password,
-                    item.pages.as_deref(),
-                    cursor,
-                )
+                    limits,
+                ) {
+                    Ok(d) => Arc::new(d),
+                    Err(err) => {
+                        self.merge_queue = items;
+                        return Err(err);
+                    }
+                };
+                staged.push(AtomicInsertSource::Pdf {
+                    label: item.label.clone(),
+                    doc,
+                    pages: item.pages.clone(),
+                });
             } else {
-                self.organize_insert_image_bytes(&item.bytes, cursor).map(|()| 1)
-            };
-            match res {
-                Ok(n) => {
-                    cursor += n;
-                    added += n;
+                if item.pages.is_some() {
+                    self.merge_queue = items;
+                    return Err(Error::InvalidPdf(
+                        "page range selection is only supported for PDF files".to_string(),
+                    ));
                 }
-                Err(err) => {
-                    // Restore remaining unapplied items so the user can fix or retry.
-                    self.merge_queue = items[i..].to_vec();
-                    return Err(err);
-                }
+                staged.push(AtomicInsertSource::Image {
+                    label: item.label.clone(),
+                    bytes: item.bytes.to_vec(),
+                    page_size: PageSize::A4,
+                    margin_pt: 0.0,
+                });
             }
         }
-        Ok(added)
+
+        let insert_at = at.min(self.edit.page_count());
+        match self.edit.insert_sources_atomic(insert_at, staged) {
+            Ok(added) => {
+                for item in items {
+                    if let Some(p) = item.source_path {
+                        self.record_contributing_path(p);
+                    }
+                }
+                Ok(added)
+            }
+            Err(err) => {
+                self.merge_queue = items;
+                Err(err)
+            }
+        }
     }
 
     /// Set or clear PDF `/PageLabels` starting at the first selected page (or page 0), preserving
@@ -988,9 +1053,9 @@ impl Session {
         angle_deg: i32,
         behind: bool,
         tile: bool,
-    ) {
+    ) -> Result<()> {
         if text.trim().is_empty() {
-            return;
+            return Ok(());
         }
         let pages = if self.selected_pages.is_empty() {
             None
@@ -1016,11 +1081,11 @@ impl Session {
             show_on_screen: true,
             show_on_print: true,
             font_bytes: None,
-        }));
+        }))
     }
 
     /// Apply Bates numbering non-destructively via `EditSession`.
-    pub fn organize_apply_bates(&mut self, prefix: String, start_number: u64) {
+    pub fn organize_apply_bates(&mut self, prefix: String, start_number: u64) -> Result<()> {
         let pages = if self.selected_pages.is_empty() {
             None
         } else {
@@ -1031,12 +1096,12 @@ impl Session {
             start_number: start_number.max(1),
             pages,
             ..Default::default()
-        }));
+        }))
     }
 
     /// Remove all non-destructive overlays staged in `EditSession`.
-    pub fn organize_strip_overlays(&mut self) {
-        self.edit.remove_overlays(false);
+    pub fn organize_strip_overlays(&mut self) -> Result<()> {
+        self.edit.remove_overlays(false)
     }
 
     /// Undo the last organizer edit, clamping selected page indices safely.
@@ -1808,7 +1873,7 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
     Ok(win)
 }
 
-type SaveSink = Box<dyn Fn(Vec<u8>, bool) -> std::result::Result<String, String>>;
+type SaveSink = Box<dyn Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String>>;
 type ExportPageSink = Arc<dyn Fn(ExportedPageImage) -> std::result::Result<(), String> + Send + Sync>;
 type RefreshReader = Rc<dyn Fn(&ViewerWindow, &mut Session)>;
 
@@ -1817,7 +1882,7 @@ type RefreshReader = Rc<dyn Fn(&ViewerWindow, &mut Session)>;
 pub fn window_editable(
     session: Session,
     rtl: bool,
-    on_save: impl Fn(Vec<u8>, bool) -> std::result::Result<String, String> + 'static,
+    on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
     on_export_page: impl Fn(ExportedPageImage) -> std::result::Result<(), String> + Send + Sync + 'static,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
     let win = ViewerWindow::new()?;
@@ -1848,7 +1913,7 @@ pub fn window_locked_editable(
     limits: Limits,
     filename: String,
     rtl: bool,
-    on_save: impl Fn(Vec<u8>, bool) -> std::result::Result<String, String> + 'static,
+    on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
     on_export_page: impl Fn(ExportedPageImage) -> std::result::Result<(), String> + Send + Sync + 'static,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
     window_locked_inner(
@@ -1995,7 +2060,7 @@ fn bind_session_inner(
     win.set_security_summary(sec_summary.into());
     win.set_truncation_notice(session.truncation_notice(rtl).into());
     win.set_footer_meta(session.footer_meta(rtl).into());
-    let encrypted = session.document().security_report().encryption.encrypted;
+    let encrypted = session.edit_session().requires_decrypt_consent();
     win.set_doc_encrypted(encrypted);
     if encrypted {
         win.set_save_compact(true);
@@ -2110,15 +2175,23 @@ fn bind_session_inner(
     let (search_done_tx, search_done_rx) = mpsc::channel::<SearchOutcome>();
     let search_done_rx = Rc::new(RefCell::new(search_done_rx));
 
-    // Background streaming image export coordination.
+    // Background streaming image export coordination with generation tracking and serialized
+    // sink delivery so superseded/cancelled workers never overwrite newer status or output files.
+    let export_gen = Rc::new(RefCell::new(0u64));
     let export_cancel: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+    let export_write_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     let (export_done_tx, export_done_rx) = mpsc::channel::<ExportOutcome>();
     let export_done_rx = Rc::new(RefCell::new(export_done_rx));
     {
+        let export_gen = Rc::clone(&export_gen);
         let export_done_rx = Rc::clone(&export_done_rx);
         let weak = win.as_weak();
         win.on_drain_export(move || {
+            let active_gen = *export_gen.borrow();
             while let Ok(outcome) = export_done_rx.borrow().try_recv() {
+                if outcome.gen != active_gen {
+                    continue;
+                }
                 if let Some(w) = weak.upgrade() {
                     let rtl_now = w.get_rtl();
                     match outcome.result {
@@ -2940,6 +3013,7 @@ fn bind_session_inner(
             if let Some(w) = weak.upgrade() {
                 match res {
                     Ok(n) => {
+                        s.record_contributing_path(PathBuf::from(trimmed));
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
                         let rtl_now = w.get_rtl();
@@ -2963,7 +3037,7 @@ fn bind_session_inner(
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
-        win.on_organize_merge_add(move |path_str| {
+        win.on_organize_merge_add(move |path_str, range_str| {
             let trimmed = path_str.as_str().trim();
             if trimmed.is_empty() {
                 return;
@@ -2974,16 +3048,30 @@ fn bind_session_inner(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Document".to_string());
-            let res = read_bounded_local_file(path, s.edit.limits());
+            let limits = s.edit.limits();
+            let range_t = range_str.as_str().trim();
+            let res: Result<()> = read_bounded_local_file(path, limits).and_then(|bytes| {
+                let parsed_pages = if range_t.is_empty() {
+                    None
+                } else if bytes.starts_with(b"%PDF-") {
+                    let tmp = Document::open(bytes.clone(), limits)?;
+                    Some(parse_page_list_ordered(range_t, tmp.page_count())?)
+                } else {
+                    return Err(Error::InvalidPdf(
+                        "page range selection is only supported for PDF files".to_string(),
+                    ));
+                };
+                s.merge_queue_add(MergeQueueItem {
+                    label,
+                    bytes: Arc::from(bytes),
+                    password: String::new(),
+                    pages: parsed_pages,
+                    source_path: Some(PathBuf::from(trimmed)),
+                })
+            });
             if let Some(w) = weak.upgrade() {
                 match res {
-                    Ok(bytes) => {
-                        s.merge_queue_add(MergeQueueItem {
-                            label,
-                            bytes,
-                            password: String::new(),
-                            pages: None,
-                        });
+                    Ok(()) => {
                         w.set_error_text("".into());
                         sync_organizer_ui(&w, &s);
                     }
@@ -3133,18 +3221,27 @@ fn bind_session_inner(
         let weak = win.as_weak();
         win.on_organize_apply_watermark(move |text, opacity, angle, behind, tile| {
             let mut s = state.borrow_mut();
-            s.organize_apply_watermark(text.to_string(), opacity, angle, behind, tile);
+            let res = s.organize_apply_watermark(text.to_string(), opacity, angle, behind, tile);
             if let Some(w) = weak.upgrade() {
-                refresh(&w, &mut s);
-                let rtl_now = w.get_rtl();
-                w.set_status(
-                    if rtl_now {
-                        "تمت إضافة العلامة المائية (غير متلفة)"
-                    } else {
-                        "Watermark staged (non-destructive)"
+                match res {
+                    Ok(()) => {
+                        w.set_error_text("".into());
+                        refresh(&w, &mut s);
+                        let rtl_now = w.get_rtl();
+                        w.set_status(
+                            if rtl_now {
+                                "تمت إضافة العلامة المائية (غير متلفة)"
+                            } else {
+                                "Watermark staged (non-destructive)"
+                            }
+                            .into(),
+                        );
                     }
-                    .into(),
-                );
+                    Err(err) => {
+                        sync_organizer_ui(&w, &s);
+                        w.set_error_text(format!("{err}").into());
+                    }
+                }
             }
         });
     }
@@ -3154,18 +3251,27 @@ fn bind_session_inner(
         let weak = win.as_weak();
         win.on_organize_apply_bates(move |prefix, start| {
             let mut s = state.borrow_mut();
-            s.organize_apply_bates(prefix.to_string(), start.max(1) as u64);
+            let res = s.organize_apply_bates(prefix.to_string(), start.max(1) as u64);
             if let Some(w) = weak.upgrade() {
-                refresh(&w, &mut s);
-                let rtl_now = w.get_rtl();
-                w.set_status(
-                    if rtl_now {
-                        "تم تطبيق ترقيم بيتس"
-                    } else {
-                        "Bates numbering staged"
+                match res {
+                    Ok(()) => {
+                        w.set_error_text("".into());
+                        refresh(&w, &mut s);
+                        let rtl_now = w.get_rtl();
+                        w.set_status(
+                            if rtl_now {
+                                "تم تطبيق ترقيم بيتس"
+                            } else {
+                                "Bates numbering staged"
+                            }
+                            .into(),
+                        );
                     }
-                    .into(),
-                );
+                    Err(err) => {
+                        sync_organizer_ui(&w, &s);
+                        w.set_error_text(format!("{err}").into());
+                    }
+                }
             }
         });
     }
@@ -3175,18 +3281,27 @@ fn bind_session_inner(
         let weak = win.as_weak();
         win.on_organize_strip_overlays(move || {
             let mut s = state.borrow_mut();
-            s.organize_strip_overlays();
+            let res = s.organize_strip_overlays();
             if let Some(w) = weak.upgrade() {
-                refresh(&w, &mut s);
-                let rtl_now = w.get_rtl();
-                w.set_status(
-                    if rtl_now {
-                        "تمت إزالة الطبقات المضافة"
-                    } else {
-                        "Staged overlays cleared"
+                match res {
+                    Ok(()) => {
+                        w.set_error_text("".into());
+                        refresh(&w, &mut s);
+                        let rtl_now = w.get_rtl();
+                        w.set_status(
+                            if rtl_now {
+                                "تمت إزالة الطبقات المضافة"
+                            } else {
+                                "Staged overlays cleared"
+                            }
+                            .into(),
+                        );
                     }
-                    .into(),
-                );
+                    Err(err) => {
+                        sync_organizer_ui(&w, &s);
+                        w.set_error_text(format!("{err}").into());
+                    }
+                }
             }
         });
     }
@@ -3202,7 +3317,7 @@ fn bind_session_inner(
             if let Some(sink) = &save_sink {
                 let mut s = state.borrow_mut();
                 match s.save_edited_bytes_with_options(SaveOptions { mode, allow_decrypt }) {
-                    Ok(bytes) => match sink(bytes, compact) {
+                    Ok(bytes) => match sink(bytes, compact, s.contributing_paths()) {
                         Ok(msg) => {
                             // Clear dirty ONLY after durable persistence succeeds!
                             s.mark_saved();
@@ -3232,7 +3347,9 @@ fn bind_session_inner(
     }
     {
         let state = Rc::clone(&state);
+        let export_gen = Rc::clone(&export_gen);
         let export_cancel = Rc::clone(&export_cancel);
+        let export_write_lock = Arc::clone(&export_write_lock);
         let export_done_tx = export_done_tx.clone();
         let weak = win.as_weak();
         win.on_organize_export_images(move |fmt, dpi, transparent, grayscale| {
@@ -3264,6 +3381,11 @@ fn bind_session_inner(
                 if let Some(prev) = export_cancel.borrow_mut().take() {
                     prev.store(true, Ordering::Relaxed);
                 }
+                let my_gen = {
+                    let mut g = export_gen.borrow_mut();
+                    *g = g.wrapping_add(1);
+                    *g
+                };
                 let cancel = Arc::new(AtomicBool::new(false));
                 *export_cancel.borrow_mut() = Some(Arc::clone(&cancel));
 
@@ -3281,6 +3403,7 @@ fn bind_session_inner(
                 }
 
                 let sink = Arc::clone(sink);
+                let write_lock = Arc::clone(&export_write_lock);
                 let tx = export_done_tx.clone();
                 let weak_bg = weak.clone();
                 let opts = ImageExportOptions {
@@ -3298,10 +3421,21 @@ fn bind_session_inner(
                             pages.as_deref(),
                             opts,
                             &cancel,
-                            |img| sink(img).map_err(Error::InvalidPdf),
+                            |img| {
+                                let _guard = write_lock.lock().map_err(|_| {
+                                    Error::InvalidPdf("export writer lock poisoned".to_string())
+                                })?;
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err(Error::Cancelled);
+                                }
+                                sink(img).map_err(Error::InvalidPdf)
+                            },
                         )
                         .map_err(|e| format!("{e}"));
-                        let _ = tx.send(ExportOutcome { result: res });
+                        let _ = tx.send(ExportOutcome {
+                            gen: my_gen,
+                            result: res,
+                        });
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = weak_bg.upgrade() {
                                 w.invoke_drain_export();
@@ -3363,11 +3497,14 @@ fn sync_organizer_ui(win: &ViewerWindow, session: &Session) {
     let merge_labels: Vec<slint::SharedString> = session
         .merge_queue
         .iter()
-        .map(|m| m.label.clone().into())
+        .map(|m| match &m.pages {
+            Some(sel) => format!("{} ({}p)", m.label, sel.len()).into(),
+            None => m.label.clone().into(),
+        })
         .collect();
     win.set_merge_sources(Rc::new(VecModel::from(merge_labels)).into());
     win.set_dirty(session.edit.is_dirty());
-    win.set_doc_encrypted(session.document().security_report().encryption.encrypted);
+    win.set_doc_encrypted(session.edit.requires_decrypt_consent());
     win.set_can_undo(session.edit.can_undo());
     win.set_can_redo(session.edit.can_redo());
 }
