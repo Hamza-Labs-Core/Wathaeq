@@ -4800,7 +4800,7 @@ mod security_unit_tests {
         ] {
             let initial_budget = payload.len() * 4;
             let mut budget = initial_budget;
-            let mut cache = Pass3DictCache::new(&payload, depth_lim.max_object_count);
+            let mut cache = Pass3DictCache::new(&payload, depth_lim.max_objects);
             for idx in 0..payload.len().saturating_sub(1) {
                 if &payload[idx..idx + 2] == b"<<" {
                     let _ = scan_dict_span_pass3(
