@@ -7974,15 +7974,16 @@ mod tests {
                 .unwrap();
         let mut idx_map = HashMap::new();
         idx_map.insert(0usize, (tp0, 0u16));
-        let err = extract_remapped_outline_forest(
+        let Err(err) = extract_remapped_outline_forest(
             &trunc_doc,
             &HashMap::new(),
             &idx_map,
             true,
             None,
             tight,
-        )
-        .expect_err("truncated named destination table must fail closed with BudgetExceeded");
+        ) else {
+            panic!("truncated named destination table must fail closed with BudgetExceeded");
+        };
         assert!(
             matches!(err, Error::BudgetExceeded(_)),
             "expected BudgetExceeded on truncated dests table, got {err:?}"
