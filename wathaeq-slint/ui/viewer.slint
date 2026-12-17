@@ -748,6 +748,10 @@ export component WathaeqViewer inherits Rectangle {
             background: root.bg-toolbar;
 
             HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
                 padding-left: 12px;
                 padding-right: 12px;
                 spacing: 6px;
@@ -1326,8 +1330,8 @@ export component WathaeqViewer inherits Rectangle {
                 y: 0px;
                 width: max(0px, parent.width - root.inspector-w);
                 height: parent.height;
-                viewport-width: max(0px, parent.width - root.inspector-w);
-                viewport-height: max(
+                content-width: max(0px, parent.width - root.inspector-w);
+                content-height: max(
                     parent.height,
                     64px + (root.organizer-cards.length == 0
                         ? 0
@@ -1531,8 +1535,8 @@ export component WathaeqViewer inherits Rectangle {
                 ScrollView {
                     width: parent.width;
                     height: parent.height;
-                    viewport-width: parent.width;
-                    viewport-height: 620px;
+                    content-width: parent.width;
+                    content-height: 620px;
 
                     VerticalLayout {
                         padding: 14px;
