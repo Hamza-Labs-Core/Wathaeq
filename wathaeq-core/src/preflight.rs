@@ -4688,7 +4688,8 @@ mod preflight_unit_tests {
             fns.item(WRef::new(child));
         }
         {
-            let mut s0 = fdag.stream(WRef::new(8), &vec![0u8; 40 * 1024]);
+            let samples = vec![0u8; 40 * 1024];
+            let mut s0 = fdag.stream(WRef::new(8), &samples);
             s0.pair(WName(b"FunctionType"), 0i32);
             s0.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
             s0.insert(WName(b"Range")).array().items([0.0f32, 1.0]);
