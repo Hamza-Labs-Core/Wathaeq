@@ -1562,11 +1562,15 @@ fn walk_xref_chain(
 ///
 /// Deducts EVERY scanned byte from `parse_budget` (including on malformed/unclosed literal strings,
 /// comments, hex strings, or excessive nesting) and enforces `max_depth` on combined dictionary
-/// (`<< >>`) and array (`[ ]`) nesting, returning `Err(Error::BudgetExceeded)` on exhaustion.
+/// (`<< >>`) and array (`[ ]`) nesting.
 ///
-/// When `strict_boundary` is `false` (Pass 3 raw fallback scan across stream payloads), a `<<`
-/// whose first non-whitespace/comment byte is neither `/` nor `>` is rejected immediately as
-/// non-dictionary binary data (`Ok(None)`) so binary raster streams never false-positive.
+/// - When `strict_boundary == true` (established PDF object/trailer/XRef boundaries), exceeding
+///   `max_depth` immediately returns `Err(Error::BudgetExceeded)`.
+/// - When `strict_boundary == false` (Pass 3 raw repair scan across binary stream payloads),
+///   scanning continues up to Hayro's own `MAX_OBJECT_NESTING_DEPTH` (512) without rejecting
+///   non-name entries (matching `hayro-syntax/src/object/dict.rs:318-325`) and returns
+///   `Ok(Some((end_pos, exceeded_max_depth)))` so Pass 3 only fails closed on actual PDF candidate
+///   or stream dictionaries, never on binary raster payloads.
 fn scan_container_span(
     raw_bytes: &[u8],
     start: usize,
@@ -1574,7 +1578,8 @@ fn scan_container_span(
     strict_boundary: bool,
     max_depth: usize,
     parse_budget: &mut usize,
-) -> Result<Option<usize>> {
+) -> Result<Option<(usize, bool)>> {
+    const HAYRO_MAX_NESTING: usize = 512;
     let valid_start = if expect_array {
         raw_bytes.get(start) == Some(&b'[')
     } else {
@@ -1584,19 +1589,11 @@ fn scan_container_span(
         return Ok(None);
     }
 
-    if !expect_array && !strict_boundary {
-        let mut probe = Reader::new(raw_bytes);
-        probe.jump(start + 2);
-        skip_ws_and_comments_budgeted(&mut probe, parse_budget)?;
-        if !matches!(probe.peek_byte(), Some(b'/' | b'>')) {
-            return Ok(None);
-        }
-    }
-
     let mut pos = start;
     let len = raw_bytes.len();
     let mut dict_depth = 0usize;
     let mut array_depth = 0usize;
+    let mut exceeded_max_depth = false;
 
     while pos < len {
         let b = raw_bytes[pos];
@@ -1604,10 +1601,17 @@ fn scan_container_span(
             charge_preopen_budget(parse_budget, 2)?;
             pos += 2;
             dict_depth = dict_depth.saturating_add(1);
-            if dict_depth.saturating_add(array_depth) > max_depth {
-                return Err(Error::BudgetExceeded(
-                    "PDF pre-open dictionary/array nesting exceeds depth limit".to_string(),
-                ));
+            let combined = dict_depth.saturating_add(array_depth);
+            if combined > max_depth {
+                if strict_boundary {
+                    return Err(Error::BudgetExceeded(
+                        "PDF pre-open dictionary/array nesting exceeds depth limit".to_string(),
+                    ));
+                }
+                exceeded_max_depth = true;
+                if combined > HAYRO_MAX_NESTING {
+                    return Ok(None);
+                }
             }
             continue;
         }
@@ -1616,7 +1620,7 @@ fn scan_container_span(
             pos += 2;
             dict_depth = dict_depth.saturating_sub(1);
             if !expect_array && dict_depth == 0 {
-                return Ok(Some(pos));
+                return Ok(Some((pos, exceeded_max_depth)));
             }
             continue;
         }
@@ -1624,10 +1628,17 @@ fn scan_container_span(
             charge_preopen_budget(parse_budget, 1)?;
             pos += 1;
             array_depth = array_depth.saturating_add(1);
-            if dict_depth.saturating_add(array_depth) > max_depth {
-                return Err(Error::BudgetExceeded(
-                    "PDF pre-open dictionary/array nesting exceeds depth limit".to_string(),
-                ));
+            let combined = dict_depth.saturating_add(array_depth);
+            if combined > max_depth {
+                if strict_boundary {
+                    return Err(Error::BudgetExceeded(
+                        "PDF pre-open dictionary/array nesting exceeds depth limit".to_string(),
+                    ));
+                }
+                exceeded_max_depth = true;
+                if combined > HAYRO_MAX_NESTING {
+                    return Ok(None);
+                }
             }
             continue;
         }
@@ -1636,7 +1647,7 @@ fn scan_container_span(
             pos += 1;
             array_depth = array_depth.saturating_sub(1);
             if expect_array && array_depth == 0 {
-                return Ok(Some(pos));
+                return Ok(Some((pos, exceeded_max_depth)));
             }
             continue;
         }
@@ -1712,7 +1723,7 @@ fn scan_dict_span(
     strict_boundary: bool,
     max_depth: usize,
     parse_budget: &mut usize,
-) -> Result<Option<usize>> {
+) -> Result<Option<(usize, bool)>> {
     scan_container_span(
         raw_bytes,
         start,
@@ -1729,13 +1740,14 @@ fn scan_array_span(
     max_depth: usize,
     parse_budget: &mut usize,
 ) -> Result<Option<usize>> {
-    scan_container_span(raw_bytes, start, true, true, max_depth, parse_budget)
+    Ok(
+        scan_container_span(raw_bytes, start, true, true, max_depth, parse_budget)?
+            .map(|(end, _)| end),
+    )
 }
 
-/// Linear O(N) structural nesting check over the decoded member payload of an Object Stream
-/// (`/Type /ObjStm`, which per ISO 32000-1 §7.5.7 contains only pure PDF objects, never streams).
-fn verify_objstm_member_nesting(decoded: &[u8], first: usize, max_depth: usize) -> Result<()> {
-    let slice = decoded.get(first..).unwrap_or(decoded);
+/// Linear O(N) structural nesting check over one bounded PDF object slice.
+fn verify_lexical_nesting_slice(slice: &[u8], max_depth: usize) -> Result<()> {
     let mut pos = 0usize;
     let len = slice.len();
     let mut dict_depth = 0usize;
@@ -1827,6 +1839,68 @@ fn verify_objstm_member_nesting(decoded: &[u8], first: usize, max_depth: usize) 
     Ok(())
 }
 
+/// Validate nesting depth independently across every bounded member range of a decoded Object
+/// Stream (`/Type /ObjStm`), matching `hayro-syntax/src/xref.rs:991-1026`'s exact offset-table
+/// slicing so an unclosed string or comment in one member can never mask a deeply nested object in
+/// a subsequent member. Falls back to scanning the decoded suffix if `/N` or `/First` is indirect.
+fn verify_objstm_members_nesting(
+    dict: &Dict<'_>,
+    decoded: &[u8],
+    max_depth: usize,
+    max_entries: usize,
+) -> Result<()> {
+    if let (Some(num_objects), Some(first_offset)) =
+        (dict.get::<usize>(b"N"), dict.get::<usize>(b"First"))
+    {
+        if num_objects > max_entries {
+            return Err(Error::BudgetExceeded(
+                "PDF Object Stream declares excessive member count".to_string(),
+            ));
+        }
+        if let Some(header) = decoded.get(..first_offset) {
+            let mut r = Reader::new(header);
+            let mut starts: Vec<Option<usize>> = Vec::with_capacity(num_objects);
+            let mut last_start: Option<usize> = None;
+            let mut header_ok = true;
+
+            for _ in 0..num_objects {
+                r.skip_white_spaces_and_comments();
+                if r.read_without_context::<u32>().is_none() {
+                    header_ok = false;
+                    break;
+                }
+                r.skip_white_spaces_and_comments();
+                let Some(rel_off) = r.read_without_context::<usize>() else {
+                    header_ok = false;
+                    break;
+                };
+                let start = first_offset
+                    .checked_add(rel_off)
+                    .filter(|&s| s < decoded.len() && last_start.is_none_or(|last| s > last));
+                last_start = start.or(last_start);
+                starts.push(start);
+            }
+
+            if header_ok {
+                let mut end = decoded.len();
+                for start_opt in starts.into_iter().rev() {
+                    if let Some(start) = start_opt {
+                        verify_lexical_nesting_slice(&decoded[start..end], max_depth)?;
+                        end = start;
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let fallback_slice = dict
+        .get::<usize>(b"First")
+        .and_then(|f| decoded.get(f..))
+        .unwrap_or(decoded);
+    verify_lexical_nesting_slice(fallback_slice, max_depth)
+}
+
 /// Parse a `Dict` at `pos` strictly bounded by [`scan_dict_span`] and `parse_budget`, returning
 /// `(dict, after_dict_abs_offset)`.
 fn read_dict_budgeted<'a>(
@@ -1836,7 +1910,10 @@ fn read_dict_budgeted<'a>(
     max_depth: usize,
     parse_budget: &mut usize,
 ) -> Result<Option<(Dict<'a>, usize)>> {
-    read_dict_budgeted_with_mode(raw_bytes, pos, ctx, true, max_depth, parse_budget)
+    Ok(
+        read_dict_budgeted_with_mode(raw_bytes, pos, ctx, true, max_depth, parse_budget)?
+            .map(|(dict, after, _)| (dict, after)),
+    )
 }
 
 fn read_dict_budgeted_with_mode<'a>(
@@ -1846,15 +1923,16 @@ fn read_dict_budgeted_with_mode<'a>(
     strict_boundary: bool,
     max_depth: usize,
     parse_budget: &mut usize,
-) -> Result<Option<(Dict<'a>, usize)>> {
-    let Some(dict_end) = scan_dict_span(raw_bytes, pos, strict_boundary, max_depth, parse_budget)?
+) -> Result<Option<(Dict<'a>, usize, bool)>> {
+    let Some((dict_end, exceeded_max_depth)) =
+        scan_dict_span(raw_bytes, pos, strict_boundary, max_depth, parse_budget)?
     else {
         return Ok(None);
     };
     let slice = &raw_bytes[pos..dict_end];
     let mut r = Reader::new(slice);
     let dict = r.read_with_context::<Dict<'a>>(ctx);
-    Ok(dict.map(|d| (d, pos + r.offset())))
+    Ok(dict.map(|d| (d, pos + r.offset(), exceeded_max_depth)))
 }
 
 /// Given an index `obj_pos` pointing at `b"obj"` in `raw_bytes`, check whether it is preceded by
@@ -2160,7 +2238,7 @@ fn preflight_raw_object_streams<'a>(
                 r.jump(already_end.max(cur_pos + 2));
                 continue;
             }
-            if let Some((dict, after_dict)) = read_dict_budgeted_with_mode(
+            if let Some((dict, after_dict, exceeded_max_depth)) = read_dict_budgeted_with_mode(
                 raw_bytes,
                 cur_pos,
                 &ctx,
@@ -2168,11 +2246,25 @@ fn preflight_raw_object_streams<'a>(
                 limits.max_depth,
                 parse_budget,
             )? {
-                if dict_indicates_encryption(&dict) {
+                let is_enc = dict_indicates_encryption(&dict);
+                if is_enc {
                     has_encrypt = true;
                 }
                 let (is_objstm_cand, is_xref_cand) =
                     classify_stream_dict(&dict, last_obj_num, type2_targets);
+                if exceeded_max_depth {
+                    let followed_by_stream = {
+                        let mut st = Reader::new(raw_bytes);
+                        st.jump(after_dict);
+                        skip_ws_and_comments_budgeted(&mut st, parse_budget)?;
+                        st.forward_tag(b"stream").is_some()
+                    };
+                    if is_enc || is_objstm_cand || is_xref_cand || followed_by_stream {
+                        return Err(Error::BudgetExceeded(
+                            "PDF repair dictionary exceeds nesting depth limit".to_string(),
+                        ));
+                    }
+                }
                 if (is_objstm_cand || is_xref_cand) && seen_dict_positions.insert(cur_pos) {
                     push_candidate(
                         &mut discovered,
@@ -2279,12 +2371,12 @@ fn preflight_raw_object_streams<'a>(
                         }
                         if cand.is_objstm_cand {
                             if let Some(decoded) = decoded_opt {
-                                let first = cand
-                                    .dict
-                                    .get::<usize>(b"First")
-                                    .filter(|&f| f < decoded.len())
-                                    .unwrap_or(0);
-                                verify_objstm_member_nesting(&decoded, first, limits.max_depth)?;
+                                verify_objstm_members_nesting(
+                                    &cand.dict,
+                                    &decoded,
+                                    limits.max_depth,
+                                    max_candidates,
+                                )?;
                             }
                         }
                     }
@@ -3558,13 +3650,15 @@ mod security_unit_tests {
         let mut depth_lim = Limits::attachment();
         depth_lim.max_depth = 16;
 
-        // 1. Valid uncompressed binary image stream whose raw pixel bytes contain 128 `[` bytes
-        //    AND `<<[[[[...` (70 `[` bytes after `<<`) must open cleanly without false positives.
-        let mut pixels = vec![b'['; 128];
-        pixels.extend_from_slice(b"<<");
+        // 1. Valid uncompressed binary image stream whose raw pixel bytes contain whitespace-
+        //    delimited `[` runs AND whitespace-separated `<<[[[...70...]]]>>` tokens (forcing
+        //    Pass 3 to land directly on `<<`) must open cleanly without false positives.
+        let mut pixels = b" ".to_vec();
+        pixels.extend_from_slice(&[b'['; 128]);
+        pixels.extend_from_slice(b" <<");
         pixels.extend_from_slice(&[b'['; 70]);
         pixels.extend_from_slice(&[b']'; 70]);
-        pixels.extend_from_slice(b">>");
+        pixels.extend_from_slice(b">> ");
         let mut img_pdf = WPdf::new();
         img_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
         img_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
@@ -3588,29 +3682,33 @@ mod security_unit_tests {
         let img_bytes = img_pdf.finish();
         assert!(
             Document::open(img_bytes, depth_lim).is_ok(),
-            "valid uncompressed binary image containing `[` and `<<[[[` bytes must not false-positive"
+            "valid uncompressed binary image containing spaced `[` and `<<[[[` bytes must not false-positive"
         );
 
-        // 2. Pass 3 repair parity: an unlinked `[` token preceding a repair-only ObjStm bomb
-        //    must NOT cause Pass 3 to jump past the embedded stream dictionary.
+        // 2. Pass 3 repair parity:
+        //    (a) An unlinked `[` token preceding a repair-only ObjStm bomb must NOT jump past it.
+        //    (b) A repair-only dict starting with a non-Name token (`<< 123 /Type /ObjStm ... >>`,
+        //        accepted by Hayro's `dict.rs:318-325`) must ALSO be caught!
         let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; 200 * 1024], 6);
-        let mut repair_arr = b"%PDF-1.7\n5 0 obj 123 endobj\n[ ".to_vec();
-        repair_arr.extend_from_slice(
-            format!(
-                "<< /Type /ObjStm /N 1 /First 0 /Filter /FlateDecode /Length {} >>\nstream\n",
-                bomb.len()
-            )
-            .as_bytes(),
-        );
-        repair_arr.extend_from_slice(&bomb);
-        repair_arr.extend_from_slice(b"\nendstream ]\n");
-        assert!(matches!(
-            verify_xref_prev_chain(&repair_arr, Limits::attachment()),
-            Err(Error::BudgetExceeded(_))
-        ));
+        for prefix in [
+            "5 0 obj 123 endobj\n[ << /Type /ObjStm",
+            "5 0 obj 123 endobj\n<< 123 /Type /ObjStm",
+        ] {
+            let mut repair_cand = format!("%PDF-1.7\n{prefix} /N 1 /First 0 /Filter /FlateDecode /Length {} >>\nstream\n", bomb.len()).into_bytes();
+            repair_cand.extend_from_slice(&bomb);
+            repair_cand.extend_from_slice(b"\nendstream ]\n");
+            assert!(
+                matches!(
+                    verify_xref_prev_chain(&repair_cand, Limits::attachment()),
+                    Err(Error::BudgetExceeded(_))
+                ),
+                "Pass 3 repair candidate `{prefix}` must be caught"
+            );
+        }
 
-        // 3. Compressed `/ObjStm` members enforce `limits.max_depth` on decoded objects:
-        //    17-deep compressed array fails closed, while exact 16-deep compressed array passes.
+        // 3. Compressed `/ObjStm` members enforce `limits.max_depth` independently per bounded
+        //    member range: 17-deep fails closed, exact 16-deep succeeds (`Ok`), and an unclosed
+        //    literal string `(` in Member 1 cannot mask a 17-deep array in Member 2.
         for (nest, expect_err) in [(17usize, true), (16usize, false)] {
             let mut member = b"10 0 ".to_vec();
             let first = member.len();
@@ -3628,11 +3726,39 @@ mod security_unit_tests {
             ostm_pdf.extend_from_slice(&compressed);
             ostm_pdf.extend_from_slice(b"\nendstream\nendobj\n");
             let res = verify_xref_prev_chain(&ostm_pdf, depth_lim);
-            assert_eq!(
-                matches!(res, Err(Error::BudgetExceeded(_))),
-                expect_err,
-                "compressed ObjStm member nesting {nest} vs max_depth=16 mismatch: {res:?}"
-            );
+            if expect_err {
+                assert!(
+                    matches!(res, Err(Error::BudgetExceeded(_))),
+                    "compressed ObjStm member nesting {nest} > max_depth=16 must fail: {res:?}"
+                );
+            } else {
+                assert!(
+                    res.is_ok(),
+                    "compressed ObjStm member nesting {nest} == max_depth=16 must succeed: {res:?}"
+                );
+            }
         }
+
+        // Member 1 = unclosed `(`, Member 2 = 17-deep `[[...]]` at relative offset 2.
+        let mut two_members = b"10 0 11 2 ".to_vec();
+        let first_two = two_members.len();
+        two_members.extend_from_slice(b"( ");
+        two_members.extend(std::iter::repeat_n(b'[', 17));
+        two_members.extend(std::iter::repeat_n(b']', 17));
+        let comp_two = miniz_oxide::deflate::compress_to_vec_zlib(&two_members, 6);
+        let mut mask_pdf = b"%PDF-1.7\n".to_vec();
+        mask_pdf.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /ObjStm /N 2 /First {first_two} /Filter /FlateDecode /Length {} >>\nstream\n",
+                comp_two.len()
+            )
+            .as_bytes(),
+        );
+        mask_pdf.extend_from_slice(&comp_two);
+        mask_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        assert!(matches!(
+            verify_xref_prev_chain(&mask_pdf, depth_lim),
+            Err(Error::BudgetExceeded(_))
+        ));
     }
 }

@@ -169,6 +169,9 @@ fn array_identity(a: &Array<'_>) -> DictId {
 #[derive(Debug, Clone)]
 struct FunctionSummary {
     subtree_height: usize,
+    /// Saturating expanded construction count mirroring `hayro-interpret/src/function/type3.rs`,
+    /// which recursively constructs every subfunction without memoization.
+    expanded_visits: usize,
     violations: Vec<PreflightViolation>,
 }
 
@@ -905,94 +908,126 @@ fn inspect_shading_object(obj: &Object<'_>, ctx: &mut PreflightCtx<'_>) -> Resul
     Ok(())
 }
 
-/// Inspect a PDF function (Type 0/2/3/4) or function array with:
-/// - a cumulative per-page traversal visit budget (`max_ops_per_page.min(16_384)` -> `OpBudget`),
-/// - active-set cycle detection on both `Dict` and `Array` nodes, and
-/// - depth-aware subtree-height memoization (`function_memo`) so shared DAG subfunctions cannot
-///   blow up exponentially and still enforce `limits.max_depth` regardless of traversal order.
+/// Inspect a PDF function (Type 0/2/3/4, either `Dict` or `Stream` matching
+/// `hayro-interpret/src/function/mod.rs:81-112`) or function array with:
+/// - a cumulative expanded-construction visit budget (`max_ops_per_page.min(16_384)` -> `OpBudget`)
+///   mirroring `hayro-interpret/src/function/type3.rs:15-20`, which constructs subfunctions
+///   recursively without memoization,
+/// - active-set cycle detection on `Dict`, `Stream`, and `Array` nodes, and
+/// - depth-aware + cost-aware memoization (`function_memo`) so exponential DAGs are rejected in
+///   O(V) preflight time BEFORE rendering ever expands them.
 fn inspect_function_or_array(
     obj: &Object<'_>,
     depth: usize,
     ctx: &mut PreflightCtx<'_>,
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     ctx.check_cancel()?;
     let visit_cap = ctx.limits.max_ops_per_page.min(16_384);
-    ctx.function_visits = ctx.function_visits.saturating_add(1);
-    if ctx.function_visits > visit_cap {
-        ctx.report.record(PreflightViolation::OpBudget);
-        return Ok(0);
-    }
     if depth >= ctx.limits.max_depth {
+        ctx.function_visits = ctx.function_visits.saturating_add(1);
         ctx.report.record(PreflightViolation::XObjectDepth);
-        return Ok(0);
+        return Ok((0, 1));
     }
-    match obj {
-        Object::Stream(stream) => {
-            // Type 0 (sampled) or Type 4 (PostScript calculator) function stream.
-            ctx.verify_aux_stream(stream)?;
-            Ok(0)
-        }
-        Object::Dict(dict) => {
-            let key = (dict_identity(dict), false);
-            if let Some(summary) = ctx.function_memo.get(&key).cloned() {
-                for v in summary.violations {
-                    ctx.report.record(v);
-                }
-                if depth.saturating_add(summary.subtree_height) >= ctx.limits.max_depth {
-                    ctx.report.record(PreflightViolation::XObjectDepth);
-                }
-                return Ok(summary.subtree_height);
+
+    let inspect_fn_dict = |dict: &Dict<'_>,
+                           stream_opt: Option<&Stream<'_>>,
+                           ctx: &mut PreflightCtx<'_>|
+     -> Result<(usize, usize)> {
+        let key = (dict_identity(dict), false);
+        if let Some(summary) = ctx.function_memo.get(&key).cloned() {
+            ctx.function_visits = ctx.function_visits.saturating_add(summary.expanded_visits);
+            if ctx.function_visits > visit_cap {
+                ctx.report.record(PreflightViolation::OpBudget);
             }
-            if !ctx.active_functions.insert(key) {
+            for v in summary.violations {
+                ctx.report.record(v);
+            }
+            if depth.saturating_add(summary.subtree_height) >= ctx.limits.max_depth {
                 ctx.report.record(PreflightViolation::XObjectDepth);
-                return Ok(0);
             }
-            let violations_before = ctx.report.violations.len();
-            let mut max_child_height = 0usize;
-            // Type 3 (stitching) function holds `/Functions` array of sub-functions.
-            if let Some(subs) = dict.get::<Array<'_>>(b"Functions") {
-                for sub in subs.iter::<Object<'_>>() {
-                    if ctx.function_visits > visit_cap {
-                        break;
-                    }
-                    let child_h = inspect_function_or_array(&sub, depth + 1, ctx)?;
-                    max_child_height = max_child_height.max(child_h.saturating_add(1));
-                }
-            }
-            let new_violations = ctx.report.violations[violations_before..].to_vec();
-            ctx.active_functions.remove(&key);
-            ctx.function_memo.insert(
-                key,
-                FunctionSummary {
-                    subtree_height: max_child_height,
-                    violations: new_violations,
-                },
-            );
-            Ok(max_child_height)
+            return Ok((summary.subtree_height, summary.expanded_visits));
         }
+
+        ctx.function_visits = ctx.function_visits.saturating_add(1);
+        if ctx.function_visits > visit_cap {
+            ctx.report.record(PreflightViolation::OpBudget);
+            return Ok((0, 1));
+        }
+        if !ctx.active_functions.insert(key) {
+            ctx.report.record(PreflightViolation::XObjectDepth);
+            return Ok((0, 1));
+        }
+        let violations_before = ctx.report.violations.len();
+        if let Some(stream) = stream_opt {
+            // Type 0 (sampled) or Type 4 (PostScript calculator) stream, or stream-backed Type 3.
+            ctx.verify_aux_stream(stream)?;
+        }
+        let mut max_child_height = 0usize;
+        let mut expanded_visits = 1usize;
+        // Type 3 (stitching) function holds `/Functions` array of sub-functions (accepted on
+        // both dicts and streams by `hayro-interpret/src/function/mod.rs:81-112`).
+        if let Some(subs) = dict.get::<Array<'_>>(b"Functions") {
+            for sub in subs.iter::<Object<'_>>() {
+                if ctx.function_visits > visit_cap {
+                    ctx.report.record(PreflightViolation::OpBudget);
+                    break;
+                }
+                let (child_h, child_cost) = inspect_function_or_array(&sub, depth + 1, ctx)?;
+                max_child_height = max_child_height.max(child_h.saturating_add(1));
+                expanded_visits = expanded_visits.saturating_add(child_cost);
+            }
+        }
+        let new_violations = ctx.report.violations[violations_before..].to_vec();
+        ctx.active_functions.remove(&key);
+        ctx.function_memo.insert(
+            key,
+            FunctionSummary {
+                subtree_height: max_child_height,
+                expanded_visits,
+                violations: new_violations,
+            },
+        );
+        Ok((max_child_height, expanded_visits))
+    };
+
+    match obj {
+        Object::Stream(stream) => inspect_fn_dict(stream.dict(), Some(stream), ctx),
+        Object::Dict(dict) => inspect_fn_dict(dict, None, ctx),
         Object::Array(arr) => {
             let key = (array_identity(arr), true);
             if let Some(summary) = ctx.function_memo.get(&key).cloned() {
+                ctx.function_visits = ctx.function_visits.saturating_add(summary.expanded_visits);
+                if ctx.function_visits > visit_cap {
+                    ctx.report.record(PreflightViolation::OpBudget);
+                }
                 for v in summary.violations {
                     ctx.report.record(v);
                 }
                 if depth.saturating_add(summary.subtree_height) >= ctx.limits.max_depth {
                     ctx.report.record(PreflightViolation::XObjectDepth);
                 }
-                return Ok(summary.subtree_height);
+                return Ok((summary.subtree_height, summary.expanded_visits));
+            }
+            ctx.function_visits = ctx.function_visits.saturating_add(1);
+            if ctx.function_visits > visit_cap {
+                ctx.report.record(PreflightViolation::OpBudget);
+                return Ok((0, 1));
             }
             if !ctx.active_functions.insert(key) {
                 ctx.report.record(PreflightViolation::XObjectDepth);
-                return Ok(0);
+                return Ok((0, 1));
             }
             let violations_before = ctx.report.violations.len();
             let mut max_child_height = 0usize;
+            let mut expanded_visits = 1usize;
             for item in arr.iter::<Object<'_>>() {
                 if ctx.function_visits > visit_cap {
+                    ctx.report.record(PreflightViolation::OpBudget);
                     break;
                 }
-                let child_h = inspect_function_or_array(&item, depth + 1, ctx)?;
+                let (child_h, child_cost) = inspect_function_or_array(&item, depth + 1, ctx)?;
                 max_child_height = max_child_height.max(child_h.saturating_add(1));
+                expanded_visits = expanded_visits.saturating_add(child_cost);
             }
             let new_violations = ctx.report.violations[violations_before..].to_vec();
             ctx.active_functions.remove(&key);
@@ -1000,12 +1035,19 @@ fn inspect_function_or_array(
                 key,
                 FunctionSummary {
                     subtree_height: max_child_height,
+                    expanded_visits,
                     violations: new_violations,
                 },
             );
-            Ok(max_child_height)
+            Ok((max_child_height, expanded_visits))
         }
-        _ => Ok(0),
+        _ => {
+            ctx.function_visits = ctx.function_visits.saturating_add(1);
+            if ctx.function_visits > visit_cap {
+                ctx.report.record(PreflightViolation::OpBudget);
+            }
+            Ok((0, 1))
+        }
     }
 }
 
@@ -4368,58 +4410,90 @@ mod preflight_unit_tests {
 
     #[test]
     fn round11_function_dag_memo_depth_reuse_and_visit_budget() {
-        // 1. Exponential Type 3 stitching-function DAG (2^24 paths across 24 shared nodes)
-        //    completes instantaneously via `function_memo` with zero false-positive violations.
-        let mut dag_pdf = WPdf::new();
-        dag_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
-        dag_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
-        {
-            let mut p = dag_pdf.page(WRef::new(3));
-            p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
-            p.parent(WRef::new(2));
-            p.contents(WRef::new(4));
-            p.resources()
-                .insert(WName(b"Shading"))
-                .dict()
-                .pair(WName(b"Sh"), WRef::new(5));
+        // 1a. Exponential Type 3 stitching-function DAG (2^24 expanded constructions in Hayro's
+        //     non-memoized `type3.rs:15-20`) completes instantaneously in preflight via
+        //     `function_memo` AND rejects with `OpBudget` because `expanded_visits > 16_384`!
+        let build_dag_pdf = |levels: i32, stream_backed: bool| {
+            let mut dag_pdf = WPdf::new();
+            dag_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+            dag_pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+            {
+                let mut p = dag_pdf.page(WRef::new(3));
+                p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
+                p.parent(WRef::new(2));
+                p.contents(WRef::new(4));
+                p.resources()
+                    .insert(WName(b"Shading"))
+                    .dict()
+                    .pair(WName(b"Sh"), WRef::new(5));
+            }
+            dag_pdf.stream(WRef::new(4), b"/Sh sh");
+            {
+                let mut sh = dag_pdf.indirect(WRef::new(5)).dict();
+                sh.pair(WName(b"ShadingType"), 2i32);
+                sh.pair(WName(b"ColorSpace"), WName(b"DeviceRGB"));
+                sh.insert(WName(b"Coords"))
+                    .array()
+                    .items([0.0f32, 0.0, 100.0, 100.0]);
+                sh.pair(WName(b"Function"), WRef::new(10));
+            }
+            let leaf_id = 10 + levels;
+            for id in 10..leaf_id {
+                if stream_backed && id == 10 {
+                    let mut st = dag_pdf.stream(WRef::new(id), b"");
+                    st.pair(WName(b"FunctionType"), 3i32);
+                    st.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+                    st.insert(WName(b"Bounds")).array().item(0.5f32);
+                    st.insert(WName(b"Encode"))
+                        .array()
+                        .items([0.0f32, 1.0, 0.0, 1.0]);
+                    let mut fns = st.insert(WName(b"Functions")).array();
+                    fns.item(WRef::new(id + 1));
+                    fns.item(WRef::new(id + 1));
+                } else {
+                    let mut st = dag_pdf.indirect(WRef::new(id)).dict();
+                    st.pair(WName(b"FunctionType"), 3i32);
+                    st.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+                    st.insert(WName(b"Bounds")).array().item(0.5f32);
+                    st.insert(WName(b"Encode"))
+                        .array()
+                        .items([0.0f32, 1.0, 0.0, 1.0]);
+                    let mut fns = st.insert(WName(b"Functions")).array();
+                    fns.item(WRef::new(id + 1));
+                    fns.item(WRef::new(id + 1));
+                }
+            }
+            {
+                let mut leaf = dag_pdf.indirect(WRef::new(leaf_id)).dict();
+                leaf.pair(WName(b"FunctionType"), 2i32);
+                leaf.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
+                leaf.insert(WName(b"C0")).array().items([0.0f32, 0.0, 0.0]);
+                leaf.insert(WName(b"C1")).array().items([1.0f32, 1.0, 1.0]);
+                leaf.pair(WName(b"N"), 1.0f32);
+            }
+            dag_pdf.finish()
+        };
+
+        for stream_backed in [false, true] {
+            let doc_big = Document::open(build_dag_pdf(24, stream_backed), Limits::attachment())
+                .unwrap();
+            let rep_big =
+                preflight_page(&doc_big.raw_pdf().pages()[0], doc_big.limits(), None).unwrap();
+            assert!(
+                rep_big.violations.contains(&PreflightViolation::OpBudget),
+                "2^24 stitching-function DAG (stream_backed={stream_backed}) must trigger OpBudget: {rep_big:?}"
+            );
+
+            // 1b. Small shared DAG (4 levels = 31 expanded visits) passes cleanly.
+            let doc_small = Document::open(build_dag_pdf(4, stream_backed), Limits::attachment())
+                .unwrap();
+            let rep_small =
+                preflight_page(&doc_small.raw_pdf().pages()[0], doc_small.limits(), None).unwrap();
+            assert!(
+                rep_small.violations.is_empty(),
+                "small shared DAG (stream_backed={stream_backed}) must pass cleanly: {rep_small:?}"
+            );
         }
-        dag_pdf.stream(WRef::new(4), b"/Sh sh");
-        {
-            let mut sh = dag_pdf.indirect(WRef::new(5)).dict();
-            sh.pair(WName(b"ShadingType"), 2i32);
-            sh.pair(WName(b"ColorSpace"), WName(b"DeviceRGB"));
-            sh.insert(WName(b"Coords"))
-                .array()
-                .items([0.0f32, 0.0, 100.0, 100.0]);
-            sh.pair(WName(b"Function"), WRef::new(10));
-        }
-        for id in 10..34 {
-            let mut st = dag_pdf.indirect(WRef::new(id)).dict();
-            st.pair(WName(b"FunctionType"), 3i32);
-            st.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
-            st.insert(WName(b"Bounds")).array().item(0.5f32);
-            st.insert(WName(b"Encode"))
-                .array()
-                .items([0.0f32, 1.0, 0.0, 1.0]);
-            let mut fns = st.insert(WName(b"Functions")).array();
-            fns.item(WRef::new(id + 1));
-            fns.item(WRef::new(id + 1));
-        }
-        {
-            let mut leaf = dag_pdf.indirect(WRef::new(34)).dict();
-            leaf.pair(WName(b"FunctionType"), 2i32);
-            leaf.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
-            leaf.insert(WName(b"C0")).array().items([0.0f32, 0.0, 0.0]);
-            leaf.insert(WName(b"C1")).array().items([1.0f32, 1.0, 1.0]);
-            leaf.pair(WName(b"N"), 1.0f32);
-        }
-        let doc_dag = Document::open(dag_pdf.finish(), Limits::attachment()).unwrap();
-        let rep_dag =
-            preflight_page(&doc_dag.raw_pdf().pages()[0], doc_dag.limits(), None).unwrap();
-        assert!(
-            rep_dag.violations.is_empty(),
-            "2^24 stitching-function DAG within max_depth=64 must memoize cleanly: {rep_dag:?}"
-        );
 
         // 2. Cached function subtree reused deeper than `max_depth` triggers `XObjectDepth`
         //    regardless of whether the shallow or deep shading executes first.
