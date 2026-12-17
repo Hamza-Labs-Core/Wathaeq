@@ -1717,16 +1717,179 @@ fn scan_container_span(
     Ok(None)
 }
 
+/// O(1)-memory monotonic two-pointer cursor for balanced nested literal strings
+/// `((((...))))` spanning arbitrary overflow cycles (> `MAX_PASS3_TEMP_STACK`).
+///
+/// Tracks the proven outer matched prefix/suffix pairs of a balanced `(...)` scan so every
+/// subsequent Pass 3 query inside `[left_pos, left_end)` finds its exact closing `)` in O(1)
+/// amortized time without rescanning the body or storing O(K) stack/map entries.
+struct BalancedParenCursor {
+    left_pos: usize,
+    left_end: usize,
+    right_pos: usize,
+    right_min: usize,
+    pairs_left: usize,
+}
+
+impl BalancedParenCursor {
+    fn step_prev_unescaped_close(
+        raw_bytes: &[u8],
+        right_pos: usize,
+        right_min: usize,
+        parse_budget: &mut usize,
+    ) -> Result<Option<usize>> {
+        let mut idx = right_pos;
+        while idx > right_min + 1 {
+            idx -= 1;
+            charge_preopen_budget(parse_budget, 1)?;
+            if raw_bytes[idx] == b')' {
+                let mut bs = 0usize;
+                while idx > right_min + 1 + bs && raw_bytes[idx - 1 - bs] == b'\\' {
+                    charge_preopen_budget(parse_budget, 1)?;
+                    bs += 1;
+                }
+                if bs & 1 == 0 {
+                    return Ok(Some(idx));
+                }
+                idx = idx.saturating_sub(bs);
+            }
+        }
+        Ok(None)
+    }
+
+    fn lookup(
+        &mut self,
+        raw_bytes: &[u8],
+        query_pos: usize,
+        parse_budget: &mut usize,
+    ) -> Result<Option<usize>> {
+        if self.pairs_left == 0 || query_pos < self.left_pos || query_pos >= self.left_end {
+            return Ok(None);
+        }
+        while self.left_pos < query_pos {
+            charge_preopen_budget(parse_budget, 1)?;
+            match raw_bytes[self.left_pos] {
+                b'\\' => {
+                    self.left_pos += 1;
+                    if self.left_pos < self.left_end {
+                        charge_preopen_budget(parse_budget, 1)?;
+                        self.left_pos += 1;
+                    }
+                }
+                b'(' => {
+                    self.left_pos += 1;
+                    self.pairs_left = self.pairs_left.saturating_sub(1);
+                    match Self::step_prev_unescaped_close(
+                        raw_bytes,
+                        self.right_pos,
+                        self.right_min,
+                        parse_budget,
+                    )? {
+                        Some(prev_close) => self.right_pos = prev_close,
+                        None => {
+                            self.pairs_left = 0;
+                            return Ok(None);
+                        }
+                    }
+                    if self.pairs_left == 0 {
+                        return Ok(None);
+                    }
+                }
+                _ => {
+                    self.left_pos += 1;
+                }
+            }
+        }
+        if self.left_pos > query_pos || self.pairs_left == 0 {
+            // `query_pos` was escaped inside the outer literal string; fall back to normal scan.
+            return Ok(None);
+        }
+        self.left_pos += 1;
+        self.pairs_left = self.pairs_left.saturating_sub(1);
+        match Self::step_prev_unescaped_close(
+            raw_bytes,
+            self.right_pos,
+            self.right_min,
+            parse_budget,
+        )? {
+            Some(close_idx) => {
+                self.right_pos = close_idx;
+                Ok(Some(close_idx + 1))
+            }
+            None => {
+                self.pairs_left = 0;
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// O(1)-memory monotonic cursor for unclosed nested literal-string prefixes reaching EOF,
+/// handling arbitrarily many overflow cycles without repeated prefix scans.
+struct UnclosedParenCursor {
+    cur_pos: usize,
+    end_pos: usize,
+    opens_left: usize,
+}
+
+impl UnclosedParenCursor {
+    fn contains(
+        &mut self,
+        raw_bytes: &[u8],
+        query_pos: usize,
+        parse_budget: &mut usize,
+    ) -> Result<bool> {
+        if self.opens_left == 0 || query_pos < self.cur_pos || query_pos >= self.end_pos {
+            return Ok(false);
+        }
+        while self.cur_pos < query_pos {
+            charge_preopen_budget(parse_budget, 1)?;
+            match raw_bytes[self.cur_pos] {
+                b'\\' => {
+                    self.cur_pos += 1;
+                    if self.cur_pos < self.end_pos {
+                        charge_preopen_budget(parse_budget, 1)?;
+                        self.cur_pos += 1;
+                    }
+                }
+                b'(' => {
+                    self.cur_pos += 1;
+                    self.opens_left = self.opens_left.saturating_sub(1);
+                    if self.opens_left == 0 {
+                        return Ok(false);
+                    }
+                }
+                _ => {
+                    self.cur_pos += 1;
+                }
+            }
+        }
+        if self.cur_pos > query_pos || self.opens_left == 0 {
+            return Ok(false);
+        }
+        self.cur_pos += 1;
+        self.opens_left = self.opens_left.saturating_sub(1);
+        Ok(true)
+    }
+}
+
 struct Pass3DictCache {
     spans: HashMap<usize, Option<(usize, bool)>>,
     unclosed_parens: HashSet<usize>,
     /// Memoized balanced literal-string spans `open_paren_pos -> after_close_paren` so repeated
     /// nested `<< ( ... )` raster patterns skip the body in O(1) without rescanning.
     paren_spans: HashMap<usize, usize>,
+    /// O(1)-memory monotonic cursor covering arbitrarily deep balanced `(((...)))` runs.
+    balanced_paren_cursor: Option<BalancedParenCursor>,
+    /// O(1)-memory monotonic cursor covering arbitrarily deep unclosed `(((...` runs.
+    unclosed_paren_cursor: Option<UnclosedParenCursor>,
     /// Memoized continuation results after jumping past a hex `<...>`, balanced `(...)`, or
     /// comment `%...\n` at `dict_depth == 1 && array_depth == 0`, eliminating overlapping re-scans
     /// across repeated incomplete `" << < "` / `" << % "` / `" << ( ... ) "` raster tokens.
     resume_after_skip: HashMap<usize, Option<(usize, bool)>>,
+    /// Most-recent resume point `(pos, res)` so arbitrarily long trailing-`)` chains remain O(1)
+    /// even if `resume_after_skip` reaches `max_entries`.
+    last_resume_close: Option<(usize, Option<(usize, bool)>)>,
     /// Most-recent scanned hex `<...>` interval `(start, after_end)` for O(1) monotonic jumps.
     last_hex_span: Option<(usize, usize)>,
     /// Most-recent scanned `%...\n` comment interval `(start, after_end)` for O(1) monotonic jumps.
@@ -1734,20 +1897,28 @@ struct Pass3DictCache {
     /// Offset of the last `>>` anywhere in `raw_bytes` (precomputed once in O(N)); any `<<`
     /// starting after `last_close_dict` cannot possibly close.
     last_close_dict: Option<usize>,
+    /// Offset of the last `)` anywhere in `raw_bytes` (precomputed once in O(N)); any `(`
+    /// starting at or after `last_close_paren` cannot possibly close.
+    last_close_paren: Option<usize>,
     max_entries: usize,
 }
 
 impl Pass3DictCache {
     fn new(raw_bytes: &[u8], max_entries: usize) -> Self {
         let last_close_dict = raw_bytes.windows(2).rposition(|w| w == b">>");
+        let last_close_paren = raw_bytes.iter().rposition(|&b| b == b')');
         Self {
             spans: HashMap::new(),
             unclosed_parens: HashSet::new(),
             paren_spans: HashMap::new(),
+            balanced_paren_cursor: None,
+            unclosed_paren_cursor: None,
             resume_after_skip: HashMap::new(),
+            last_resume_close: None,
             last_hex_span: None,
             last_comment_span: None,
             last_close_dict,
+            last_close_paren,
             max_entries,
         }
     }
@@ -1771,9 +1942,19 @@ impl Pass3DictCache {
     }
 
     fn insert_resume(&mut self, pos: usize, val: Option<(usize, bool)>) {
+        self.last_resume_close = Some((pos, val));
         if self.resume_after_skip.len() < self.max_entries {
             self.resume_after_skip.insert(pos, val);
         }
+    }
+
+    fn get_resume(&self, pos: usize) -> Option<Option<(usize, bool)>> {
+        if let Some((rp, val)) = self.last_resume_close {
+            if rp == pos {
+                return Some(val);
+            }
+        }
+        self.resume_after_skip.get(&pos).copied()
     }
 }
 
@@ -1922,7 +2103,7 @@ fn scan_dict_span_pass3(
                 && array_depth == 0
                 && stack.front().is_some_and(|&(_, base, max_c)| max_c == base)
             {
-                if let Some(&cached_res) = cache.resume_after_skip.get(&pos) {
+                if let Some(cached_res) = cache.get_resume(pos) {
                     if let Some((open_pos, _, _)) = stack.front() {
                         cache.insert_span(*open_pos, cached_res);
                     }
@@ -1935,15 +2116,38 @@ fn scan_dict_span_pass3(
             continue;
         }
         if b == b'(' {
-            if cache.unclosed_parens.contains(&pos) {
+            if cache.last_close_paren.is_none_or(|last| pos >= last)
+                || cache.unclosed_parens.contains(&pos)
+            {
                 return finish(None, first_resume, stack, cache);
             }
-            if let Some(&after_paren) = cache.paren_spans.get(&pos) {
+            if let Some(ref mut cursor) = cache.unclosed_paren_cursor {
+                if cursor.contains(raw_bytes, pos, parse_budget)? {
+                    return finish(None, first_resume, stack, cache);
+                }
+            }
+            let cached_after = if let Some(&after_paren) = cache.paren_spans.get(&pos) {
                 charge_preopen_budget(parse_budget, 1)?;
+                Some(after_paren)
+            } else if let Some(ref mut cursor) = cache.balanced_paren_cursor {
+                cursor.lookup(raw_bytes, pos, parse_budget)?
+            } else {
+                None
+            };
+            if let Some(after_paren) = cached_after {
                 pos = after_paren;
             } else {
+                let paren_start = pos;
                 let mut paren_stack: VecDeque<usize> = VecDeque::new();
                 let mut paren_overflow = 0usize;
+                let mut cur_depth = 0usize;
+                let mut first_close: Option<usize> = None;
+                let mut prefix_opens = 0usize;
+                let mut last_open = paren_start;
+                let mut suffix_closes = 0usize;
+                let mut min_after_first_close = usize::MAX;
+                let mut min_between = usize::MAX;
+                let mut used_inner_shortcut = false;
                 while pos < len {
                     charge_preopen_budget(parse_budget, 1)?;
                     match raw_bytes[pos] {
@@ -1962,8 +2166,17 @@ fn scan_dict_span_pass3(
                                 return finish(None, first_resume, stack, cache);
                             }
                             if let Some(&after_inner) = cache.paren_spans.get(&pos) {
+                                used_inner_shortcut = true;
                                 pos = after_inner;
                             } else {
+                                if first_close.is_none() {
+                                    prefix_opens = prefix_opens.saturating_add(1);
+                                } else {
+                                    min_between = min_between.min(min_after_first_close);
+                                }
+                                last_open = pos;
+                                suffix_closes = 0;
+                                cur_depth = cur_depth.saturating_add(1);
                                 if paren_stack.len() >= MAX_PASS3_TEMP_STACK {
                                     paren_stack.pop_front();
                                     paren_overflow = paren_overflow.saturating_add(1);
@@ -1973,6 +2186,11 @@ fn scan_dict_span_pass3(
                             }
                         }
                         b')' => {
+                            if first_close.is_none() {
+                                first_close = Some(pos);
+                            }
+                            cur_depth = cur_depth.saturating_sub(1);
+                            suffix_closes = suffix_closes.saturating_add(1);
                             pos += 1;
                             if let Some(open_p) = paren_stack.pop_back() {
                                 cache.insert_paren_span(open_p, pos);
@@ -1982,6 +2200,7 @@ fn scan_dict_span_pass3(
                             if paren_stack.is_empty() && paren_overflow == 0 {
                                 break;
                             }
+                            min_after_first_close = min_after_first_close.min(cur_depth);
                         }
                         _ => {
                             pos += 1;
@@ -1992,7 +2211,46 @@ fn scan_dict_span_pass3(
                     for p in paren_stack {
                         cache.insert_unclosed_paren(p);
                     }
+                    if !used_inner_shortcut {
+                        let min_tail = if first_close.is_some() {
+                            min_after_first_close.min(cur_depth)
+                        } else {
+                            prefix_opens
+                        };
+                        let unclosed_prefix = prefix_opens.min(min_tail);
+                        if unclosed_prefix > 1
+                            && cache
+                                .unclosed_paren_cursor
+                                .as_ref()
+                                .is_none_or(|c| c.opens_left == 0 || start >= c.end_pos)
+                        {
+                            cache.unclosed_paren_cursor = Some(UnclosedParenCursor {
+                                cur_pos: paren_start + 1,
+                                end_pos: first_close.unwrap_or(len),
+                                opens_left: unclosed_prefix - 1,
+                            });
+                        }
+                    }
                     return finish(None, first_resume, stack, cache);
+                }
+                if !used_inner_shortcut {
+                    if let Some(fc) = first_close {
+                        let outer_matched = min_between.min(prefix_opens).min(suffix_closes);
+                        if outer_matched > 1
+                            && cache
+                                .balanced_paren_cursor
+                                .as_ref()
+                                .is_none_or(|c| c.pairs_left == 0 || start >= c.left_end)
+                        {
+                            cache.balanced_paren_cursor = Some(BalancedParenCursor {
+                                left_pos: paren_start + 1,
+                                left_end: fc,
+                                right_pos: pos - 1,
+                                right_min: last_open,
+                                pairs_left: outer_matched - 1,
+                            });
+                        }
+                    }
                 }
             }
             if stack.len() == 1
@@ -2000,7 +2258,7 @@ fn scan_dict_span_pass3(
                 && array_depth == 0
                 && stack.front().is_some_and(|&(_, base, max_c)| max_c == base)
             {
-                if let Some(&cached_res) = cache.resume_after_skip.get(&pos) {
+                if let Some(cached_res) = cache.get_resume(pos) {
                     if let Some((open_pos, _, _)) = stack.front() {
                         cache.insert_span(*open_pos, cached_res);
                     }
@@ -2036,7 +2294,7 @@ fn scan_dict_span_pass3(
                 && array_depth == 0
                 && stack.front().is_some_and(|&(_, base, max_c)| max_c == base)
             {
-                if let Some(&cached_res) = cache.resume_after_skip.get(&pos) {
+                if let Some(cached_res) = cache.get_resume(pos) {
                     if let Some((open_pos, _, _)) = stack.front() {
                         cache.insert_span(*open_pos, cached_res);
                     }
@@ -2056,7 +2314,7 @@ fn scan_dict_span_pass3(
             && array_depth == 0
             && stack.front().is_some_and(|&(_, base, max_c)| max_c == base)
         {
-            if let Some(&cached_res) = cache.resume_after_skip.get(&pos) {
+            if let Some(cached_res) = cache.get_resume(pos) {
                 if let Some((open_pos, _, _)) = stack.front() {
                     cache.insert_span(*open_pos, cached_res);
                 }
@@ -4312,10 +4570,11 @@ mod security_unit_tests {
 
         // 3. Valid uncompressed binary raster image containing repeated incomplete `" << "`,
         //    `" << < "` (terminated by `>`), `" << % "` (terminated by `\n`), 3000 consecutive
-        //    unclosed `" << "` tokens (exceeding MAX_PASS3_TEMP_STACK = 2048), AND separate
-        //    balanced & unclosed nested `" << ( "` runs exceeding the 2048-entry `paren_stack` cap
-        //    must open cleanly in O(N) with bounded temporary stacks and zero false positives.
-        let mut raster = Vec::with_capacity(144 * 1024);
+        //    unclosed `" << "` tokens (exceeding MAX_PASS3_TEMP_STACK = 2048), AND multi-cycle
+        //    balanced (10,000 = ~5 overflow cycles) & unclosed (10,000 before a trailing `)` +
+        //    5,000 after the last `)`) nested `" << ( "` runs must open cleanly in O(N) with
+        //    bounded temporary stacks and zero false positives.
+        let mut raster = Vec::with_capacity(288 * 1024);
         for _ in 0..3000 {
             raster.extend_from_slice(b" << ");
         }
@@ -4329,15 +4588,19 @@ mod security_unit_tests {
         }
         raster.extend_from_slice(&[0x7F; 8 * 1024]);
         raster.extend_from_slice(b"\n ");
-        for _ in 0..2500 {
+        for _ in 0..10_000 {
             raster.extend_from_slice(b" << ( ");
         }
         raster.extend_from_slice(&[0x7F; 8 * 1024]);
-        raster.extend_from_slice(&[b')'; 2500]);
-        for _ in 0..2500 {
+        raster.extend_from_slice(&[b')'; 10_000]);
+        for _ in 0..10_000 {
             raster.extend_from_slice(b" << ( ");
         }
-        raster.resize(144 * 1024, 0x7F);
+        raster.extend_from_slice(b") ");
+        for _ in 0..5_000 {
+            raster.extend_from_slice(b" << ( ");
+        }
+        raster.resize(288 * 1024, 0x7F);
         let mut rpdf = WPdf::new();
         rpdf.catalog(WRef::new(1)).pages(WRef::new(2));
         rpdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
