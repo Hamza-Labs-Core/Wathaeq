@@ -1966,8 +1966,8 @@ fn scan_dict_span_pass3(
                             pos += 1;
                             if let Some(open_p) = paren_stack.pop_back() {
                                 cache.insert_paren_span(open_p, pos);
-                            } else if paren_overflow > 0 {
-                                paren_overflow -= 1;
+                            } else {
+                                paren_overflow = paren_overflow.saturating_sub(1);
                             }
                             if paren_stack.is_empty() && paren_overflow == 0 {
                                 break;
