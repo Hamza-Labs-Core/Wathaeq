@@ -1717,6 +1717,54 @@ fn scan_container_span(
     Ok(None)
 }
 
+fn clear_bit_range(bits: &mut [u8], start_bit: usize, end_bit: usize) {
+    if start_bit > end_bit || bits.is_empty() {
+        return;
+    }
+    let end_bit = end_bit.min(bits.len() * 8 - 1);
+    let first_byte = start_bit >> 3;
+    let last_byte = end_bit >> 3;
+    let first_mask = !((1u8 << (start_bit & 7)).wrapping_sub(1));
+    let last_shift = (end_bit & 7) + 1;
+    let last_mask = if last_shift == 8 {
+        0xFF
+    } else {
+        (1u8 << last_shift) - 1
+    };
+    if first_byte == last_byte {
+        bits[first_byte] &= !(first_mask & last_mask);
+    } else {
+        bits[first_byte] &= !first_mask;
+        if first_byte + 1 < last_byte {
+            bits[first_byte + 1..last_byte].fill(0);
+        }
+        bits[last_byte] &= !last_mask;
+    }
+}
+
+fn is_bit_range_clear(bits: &[u8], start_bit: usize, end_bit: usize) -> bool {
+    if start_bit > end_bit || bits.is_empty() {
+        return true;
+    }
+    let end_bit = end_bit.min(bits.len() * 8 - 1);
+    let first_byte = start_bit >> 3;
+    let last_byte = end_bit >> 3;
+    let first_mask = !((1u8 << (start_bit & 7)).wrapping_sub(1));
+    let last_shift = (end_bit & 7) + 1;
+    let last_mask = if last_shift == 8 {
+        0xFF
+    } else {
+        (1u8 << last_shift) - 1
+    };
+    if first_byte == last_byte {
+        (bits[first_byte] & first_mask & last_mask) == 0
+    } else {
+        (bits[first_byte] & first_mask) == 0
+            && bits[first_byte + 1..last_byte].iter().all(|&b| b == 0)
+            && (bits[last_byte] & last_mask) == 0
+    }
+}
+
 /// O(1)-memory monotonic two-pointer cursor for balanced nested literal strings
 /// spanning arbitrary overflow cycles (> `MAX_PASS3_TEMP_STACK`) and arbitrary intervening
 /// balanced `()` islands / temporary spikes.
@@ -1724,8 +1772,12 @@ fn scan_container_span(
 /// Paired with `Pass3DictCache::balanced_match_bitmap` (a single file-relative 1-bit-per-byte
 /// buffer populated via one backward pass on `[paren_start, last_open]`), every marked outer `(`
 /// in `[left_pos, left_end)` maps in lockstep to its exact matching `)` in `(right_min, right_pos)`
-/// in O(1) amortized time while unmarked intervening `()` pairs return `Ok(None)` in O(1).
+/// in O(1) amortized time while unmarked intervening opens return `Ok(None)` in O(1).
+/// Nested deeply balanced spikes push onto a stack of disjoint cursors and clear their exact bit
+/// range on pop so outer cursors resume intact.
 struct BalancedParenCursor {
+    clear_start: usize,
+    clear_end: usize,
     left_pos: usize,
     left_end: usize,
     right_pos: usize,
@@ -1776,6 +1828,14 @@ impl BalancedParenCursor {
             return Ok(None);
         }
         while self.left_pos < query_pos {
+            if (self.left_pos & 7) == 0
+                && self.left_pos + 8 <= query_pos
+                && bitmap.get(self.left_pos >> 3) == Some(&0)
+            {
+                charge_preopen_budget(parse_budget, 1)?;
+                self.left_pos += 8;
+                continue;
+            }
             charge_preopen_budget(parse_budget, 1)?;
             let is_marked = bitmap
                 .get(self.left_pos >> 3)
@@ -1834,11 +1894,11 @@ struct Pass3DictCache {
     paren_spans: HashMap<usize, usize>,
     /// File-relative 1-bit-per-byte scratch bitmap (`<= raw_bytes.len().div_ceil(8)` bytes,
     /// allocated at most once per file) marking proven suffix-matched outer `(` positions for
-    /// `balanced_paren_cursor` across arbitrary intervening `()` pairs and deep spikes.
+    /// `balanced_paren_cursors` across arbitrary intervening `()` pairs and deep spikes.
     balanced_match_bitmap: Option<Vec<u8>>,
-    /// O(1)-memory monotonic cursor covering arbitrarily deep balanced runs (with or without
-    /// intervening `()` pairs).
-    balanced_paren_cursor: Option<BalancedParenCursor>,
+    /// Strictly nested stack of disjoint balanced cursors so a deeply balanced temporary spike
+    /// inside an active outer cursor can install its own cursor without clobbering the outer one.
+    balanced_paren_cursors: Vec<BalancedParenCursor>,
     /// Most-recent flat (depth-1, zero nested unescaped `(`) balanced literal string
     /// `(open_pos, after_close)` so escaped `\(` prefixes inside flat strings resolve in O(1).
     last_flat_paren_span: Option<(usize, usize)>,
@@ -1872,7 +1932,7 @@ impl Pass3DictCache {
             unclosed_paren_bitmap: None,
             paren_spans: HashMap::new(),
             balanced_match_bitmap: None,
-            balanced_paren_cursor: None,
+            balanced_paren_cursors: Vec::new(),
             last_flat_paren_span: None,
             resume_after_skip: HashMap::new(),
             last_resume_close: None,
@@ -1960,9 +2020,24 @@ impl Pass3DictCache {
         Ok(())
     }
 
+    fn pop_finished_balanced_cursors(&mut self, cur_pos: usize) {
+        while self
+            .balanced_paren_cursors
+            .last()
+            .is_some_and(|top| top.pairs_left == 0 || cur_pos >= top.left_end)
+        {
+            if let Some(popped) = self.balanced_paren_cursors.pop() {
+                if let Some(ref mut bits) = self.balanced_match_bitmap {
+                    clear_bit_range(bits, popped.clear_start, popped.clear_end);
+                }
+            }
+        }
+    }
+
     fn install_balanced_paren_cursor(
         &mut self,
         raw_bytes: &[u8],
+        start: usize,
         paren_start: usize,
         last_open: usize,
         after_close: usize,
@@ -1972,13 +2047,25 @@ impl Pass3DictCache {
         if suffix_closes <= 1 || last_open < paren_start || after_close <= last_open + 1 {
             return Ok(());
         }
+        self.pop_finished_balanced_cursors(start);
+        if let Some(parent) = self.balanced_paren_cursors.last() {
+            if paren_start < parent.left_pos
+                || last_open >= parent.left_end
+                || after_close > parent.right_pos
+            {
+                return Ok(());
+            }
+            if let Some(ref bits) = self.balanced_match_bitmap {
+                if !is_bit_range_clear(bits, paren_start, last_open) {
+                    return Ok(());
+                }
+            }
+        }
         let bits = self
             .balanced_match_bitmap
             .get_or_insert_with(|| vec![0u8; raw_bytes.len().div_ceil(8)]);
-        let byte_start = paren_start >> 3;
-        let byte_end = (last_open >> 3).min(bits.len().saturating_sub(1));
-        if byte_start <= byte_end {
-            bits[byte_start..=byte_end].fill(0);
+        if self.balanced_paren_cursors.is_empty() {
+            clear_bit_range(bits, paren_start, last_open);
         }
         let mut cur = suffix_closes;
         let mut min_right = suffix_closes;
@@ -2012,13 +2099,17 @@ impl Pass3DictCache {
             }
         }
         if marked > 1 {
-            self.balanced_paren_cursor = Some(BalancedParenCursor {
+            self.balanced_paren_cursors.push(BalancedParenCursor {
+                clear_start: paren_start,
+                clear_end: last_open,
                 left_pos: paren_start + 1,
                 left_end: last_open + 1,
                 right_pos: after_close - 1,
                 right_min: last_open,
                 pairs_left: marked - 1,
             });
+        } else {
+            clear_bit_range(bits, paren_start, last_open);
         }
         Ok(())
     }
@@ -2029,8 +2120,15 @@ impl Pass3DictCache {
         query_pos: usize,
         parse_budget: &mut usize,
     ) -> Result<Option<usize>> {
-        let (Some(ref mut cursor), Some(ref bitmap)) =
-            (&mut self.balanced_paren_cursor, &self.balanced_match_bitmap)
+        self.pop_finished_balanced_cursors(query_pos);
+        let Some(ref bitmap) = self.balanced_match_bitmap else {
+            return Ok(None);
+        };
+        let Some(cursor) = self
+            .balanced_paren_cursors
+            .iter_mut()
+            .rev()
+            .find(|c| query_pos >= c.left_pos && query_pos < c.left_end)
         else {
             return Ok(None);
         };
@@ -2335,13 +2433,10 @@ fn scan_dict_span_pass3(
                 if (max_paren_depth > MAX_PASS3_TEMP_STACK
                     || cache.paren_spans.len() >= cache.max_entries)
                     && suffix_closes > 1
-                    && cache
-                        .balanced_paren_cursor
-                        .as_ref()
-                        .is_none_or(|c| c.pairs_left == 0 || start >= c.left_end)
                 {
                     cache.install_balanced_paren_cursor(
                         raw_bytes,
+                        start,
                         paren_start,
                         last_open,
                         pos,
@@ -4868,6 +4963,28 @@ mod security_unit_tests {
                 }
                 buf.extend_from_slice(&[0x7F; 64 * 1024]);
                 buf.extend_from_slice(b" \\) >> ");
+                buf
+            }),
+            ("outer-cursor-with-nested-10k-spike", {
+                // Active outer cursor (`5,000 + 5,000 = 10,000` outer balanced pairs) wrapping a
+                // deeply balanced temporary spike (`10,000` separated pairs with its own `<< (`
+                // probes): inner spike must push onto `balanced_paren_cursors`, clear its exact
+                // bit range on pop, and let the outer cursor resume cleanly within 5x budget!
+                let mut buf = Vec::with_capacity(220 * 1024);
+                for _ in 0..5_000 {
+                    buf.extend_from_slice(b" << ( ");
+                }
+                for _ in 0..10_000 {
+                    buf.extend_from_slice(b" << ( () ");
+                }
+                buf.extend_from_slice(&[0x7F; 8 * 1024]);
+                buf.extend_from_slice(&[b')'; 10_000]);
+                for _ in 0..5_000 {
+                    buf.extend_from_slice(b" << ( ");
+                }
+                buf.extend_from_slice(&[0x7F; 8 * 1024]);
+                buf.extend_from_slice(&[b')'; 10_000]);
+                buf.extend_from_slice(b" >> ");
                 buf
             }),
         ] {
