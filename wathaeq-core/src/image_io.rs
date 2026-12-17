@@ -2408,13 +2408,13 @@ mod tests {
         ihdr.extend_from_slice(&2u32.to_be_bytes());
         ihdr.extend_from_slice(&1u32.to_be_bytes());
         ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-        write_png_chunk(&mut png, b"IHDR", &ihdr);
+        push_png_chunk(&mut png, b"IHDR", &ihdr).unwrap();
         let trns = [0u8, 10, 0, 20, 0, 30];
-        write_png_chunk(&mut png, b"tRNS", &trns);
+        push_png_chunk(&mut png, b"tRNS", &trns).unwrap();
         let raw_scan = [0u8, 10, 20, 30, 40, 50, 60];
         let idat = miniz_oxide::deflate::compress_to_vec_zlib(&raw_scan, 6);
-        write_png_chunk(&mut png, b"IDAT", &idat);
-        write_png_chunk(&mut png, b"IEND", &[]);
+        push_png_chunk(&mut png, b"IDAT", &idat).unwrap();
+        push_png_chunk(&mut png, b"IEND", &[]).unwrap();
 
         let dec = decode_image(&png, Limits::standalone()).unwrap();
         let alpha = dec.alpha.as_ref().expect("RGB tRNS must produce alpha channel");
