@@ -2038,12 +2038,11 @@ impl Pass3DictCache {
         &mut self,
         raw_bytes: &[u8],
         start: usize,
-        paren_start: usize,
-        last_open: usize,
-        after_close: usize,
+        span: (usize, usize, usize),
         suffix_closes: usize,
         parse_budget: &mut usize,
     ) -> Result<()> {
+        let (paren_start, last_open, after_close) = span;
         if suffix_closes <= 1 || last_open < paren_start || after_close <= last_open + 1 {
             return Ok(());
         }
@@ -2442,9 +2441,7 @@ fn scan_dict_span_pass3(
                     cache.install_balanced_paren_cursor(
                         raw_bytes,
                         start,
-                        paren_start,
-                        last_open,
-                        pos,
+                        (paren_start, last_open, pos),
                         suffix_closes,
                         parse_budget,
                     )?;
