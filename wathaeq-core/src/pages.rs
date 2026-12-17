@@ -475,16 +475,12 @@ pub fn format_page_label(ranges: &[PageLabelRange], page_idx: usize) -> String {
         PageLabelStyle::ArabicIndic => to_arabic_indic(num),
         PageLabelStyle::None => String::new(),
     };
-    let mut combined = String::with_capacity((range.prefix.len() + suffix.len()).min(MAX_PAGE_LABEL_LEN * 4));
-    let mut chars = 0usize;
-    for ch in range.prefix.chars().chain(suffix.chars()) {
-        if chars >= MAX_PAGE_LABEL_LEN {
-            break;
-        }
-        combined.push(ch);
-        chars += 1;
-    }
-    combined
+    range
+        .prefix
+        .chars()
+        .chain(suffix.chars())
+        .take(MAX_PAGE_LABEL_LEN)
+        .collect()
 }
 
 /// Read `/PageLabels` from `doc`'s catalog number tree (if present), with cycle detection and

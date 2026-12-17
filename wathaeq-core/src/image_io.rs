@@ -1402,7 +1402,6 @@ fn decode_vp8l_image_stream(
     width: usize,
     height: usize,
     is_top_level: bool,
-    limits: Limits,
     work_budget: &mut usize,
 ) -> Result<Vec<u32>> {
     let pixel_count = width
@@ -1436,7 +1435,7 @@ fn decode_vp8l_image_stream(
         let hbits = br.read(3)? + 2;
         let mw = vp8l_sub_size(width, hbits);
         let mh = vp8l_sub_size(height, hbits);
-        let mimg = decode_vp8l_image_stream(br, mw, mh, false, limits, work_budget)?;
+        let mimg = decode_vp8l_image_stream(br, mw, mh, false, work_budget)?;
         let mut max_gid = 0usize;
         for &px in &mimg {
             let gid = ((px >> 8) & 0xFFFF) as usize;
@@ -1643,7 +1642,7 @@ fn decode_webp(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
                 let size_bits = br.read(3)? + 2;
                 let bw = vp8l_sub_size(cur_width, size_bits);
                 let bh = vp8l_sub_size(cur_height, size_bits);
-                let data = decode_vp8l_image_stream(&mut br, bw, bh, false, limits, &mut work_budget)?;
+                let data = decode_vp8l_image_stream(&mut br, bw, bh, false, &mut work_budget)?;
                 transforms.push(Vp8lTransform::Predictor {
                     size_bits,
                     blocks_w: bw,
@@ -1654,7 +1653,7 @@ fn decode_webp(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
                 let size_bits = br.read(3)? + 2;
                 let bw = vp8l_sub_size(cur_width, size_bits);
                 let bh = vp8l_sub_size(cur_height, size_bits);
-                let data = decode_vp8l_image_stream(&mut br, bw, bh, false, limits, &mut work_budget)?;
+                let data = decode_vp8l_image_stream(&mut br, bw, bh, false, &mut work_budget)?;
                 transforms.push(Vp8lTransform::Color {
                     size_bits,
                     blocks_w: bw,
@@ -1667,7 +1666,7 @@ fn decode_webp(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
             3 => {
                 let table_size = (br.read(8)? + 1) as usize;
                 let mut palette =
-                    decode_vp8l_image_stream(&mut br, table_size, 1, false, limits, &mut work_budget)?;
+                    decode_vp8l_image_stream(&mut br, table_size, 1, false, &mut work_budget)?;
                 for i in 1..palette.len() {
                     palette[i] = vp8l_add_pixels(palette[i], palette[i - 1]);
                 }
@@ -1703,7 +1702,6 @@ fn decode_webp(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
         cur_width,
         cur_height,
         true,
-        limits,
         &mut work_budget,
     )?;
     let mut img_w = cur_width;
@@ -2393,7 +2391,7 @@ mod tests {
 
         // Simple prefix code with 8-bit symbol 200 on alphabet_size 40 (distance alphabet) -> must reject!
         // Bits LSB-first: is_simple=1 (1), num_symbols=1 (0), is_first_8bits=1 (1), sym0=200 (0xC8)
-        let bad_bits: u16 = 0b1 | (0 << 1) | (1 << 2) | (200u16 << 3);
+        let bad_bits: u16 = 0b1 | (1 << 2) | (200u16 << 3);
         let bytes = bad_bits.to_le_bytes();
         let mut br = LsbBitReader::new(&bytes);
         assert!(read_vp8l_prefix_code(&mut br, 40).is_err());
