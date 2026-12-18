@@ -23,6 +23,7 @@ pub mod pages;
 pub mod preflight;
 pub mod search;
 pub mod security;
+pub mod signature;
 pub mod text;
 pub mod writer;
 

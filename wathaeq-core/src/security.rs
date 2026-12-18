@@ -6,7 +6,9 @@ use crate::limits::Limits;
 use crate::preflight::{
     decode_raw_bytes_bounded, has_non_crypt_or_unresolved_filter, StreamDecodeErr,
 };
-use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, String as PdfString};
+use hayro_syntax::object::{
+    Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, String as PdfString,
+};
 use hayro_syntax::reader::{Reader, ReaderContext, ReaderExt};
 use hayro_syntax::xref::XRef;
 use hayro_syntax::Pdf;
@@ -458,30 +460,19 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
         }
         match obj {
             Object::Dict(dict) => {
-                inspect_dict_security(
-                    &dict,
-                    raw_bytes,
-                    &mut report,
-                    &mut seen_sig_ids,
-                    0,
-                    limits,
-                );
+                inspect_dict_security(&dict, raw_bytes, &mut report, &mut seen_sig_ids, 0, limits);
             }
             Object::Array(arr) => {
-                inspect_array_security(
-                    &arr,
-                    raw_bytes,
-                    &mut report,
-                    &mut seen_sig_ids,
-                    0,
-                    limits,
-                );
+                inspect_array_security(&arr, raw_bytes, &mut report, &mut seen_sig_ids, 0, limits);
             }
             Object::Stream(stream) => {
                 let dict = stream.dict();
                 // Check declared raw stream `/Length` against raw input/stream ceilings
                 // (actual decoded-stream budgets are enforced during streaming preflight).
-                if let Some(len) = dict.get::<i64>(b"Length").and_then(|n| usize::try_from(n).ok()) {
+                if let Some(len) = dict
+                    .get::<i64>(b"Length")
+                    .and_then(|n| usize::try_from(n).ok())
+                {
                     total_raw_stream_bytes = total_raw_stream_bytes.saturating_add(len);
                     if len > limits.max_stream_bytes
                         || total_raw_stream_bytes > limits.max_total_decompressed_bytes
@@ -517,14 +508,7 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
                         report.oversized_images = report.oversized_images.saturating_add(1);
                     }
                 }
-                inspect_dict_security(
-                    dict,
-                    raw_bytes,
-                    &mut report,
-                    &mut seen_sig_ids,
-                    0,
-                    limits,
-                );
+                inspect_dict_security(dict, raw_bytes, &mut report, &mut seen_sig_ids, 0, limits);
             }
             _ => {}
         }
@@ -807,10 +791,54 @@ pub(crate) struct BaseXrefInfo {
     pub obj_gens: HashMap<u32, u16>,
     /// True if the entire xref chain parsed cleanly without malformed sections.
     pub complete: bool,
+    pub ids: Option<TrailerIds>,
+    pub encrypted: bool,
+    pub ambiguous: bool,
+    /// Newest first, including each section's own changed object numbers.
+    pub revisions: Vec<XrefRevision>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct XrefRevision {
+    pub offset: usize,
+    pub size: u32,
+    pub root: Option<ObjectIdentifier>,
+    pub info: Option<ObjectIdentifier>,
+    pub changes: Vec<(u32, Option<usize>)>,
+}
+
+/// Exact PDF string tokens, including delimiters, escape sequences and hex case.
+/// Keep construction private so only the two validated strings can be emitted.
+#[derive(Clone, Debug)]
+pub(crate) struct TrailerIds([Vec<u8>; 2]);
+
+impl TrailerIds {
+    pub(crate) fn tokens(&self) -> &[Vec<u8>; 2] {
+        &self.0
+    }
+}
+
+pub(crate) fn trailer_ids(dict: &Dict<'_>) -> Option<TrailerIds> {
+    let array = dict.get::<Array<'_>>(b"ID")?;
+    let mut reader = Reader::new(array.data());
+    let ctx = ReaderContext::dummy();
+    let mut token = || {
+        reader.skip_white_spaces_and_comments();
+        let start = reader.offset();
+        reader.read_with_context::<PdfString<'_>>(&ctx)?;
+        Some(array.data()[start..reader.offset()].to_vec())
+    };
+    let pair = TrailerIds([token()?, token()?]);
+    reader.skip_white_spaces_and_comments();
+    reader.at_end().then_some(pair)
 }
 
 #[derive(Default)]
 struct BaseXrefAccum {
+    ids: Option<TrailerIds>,
+    ambiguous: bool,
+    revisions: Vec<XrefRevision>,
+    section_ids: HashSet<u32>,
     uses_xref_stream: bool,
     max_obj_id: u32,
     root_ref: Option<ObjectIdentifier>,
@@ -824,6 +852,15 @@ struct BaseXrefAccum {
 }
 
 impl BaseXrefAccum {
+    fn note_row(&mut self, number: u32, offset: Option<usize>) {
+        if !self.section_ids.insert(number) {
+            self.ambiguous = true;
+        }
+        if let Some(section) = self.revisions.last_mut() {
+            section.changes.push((number, offset));
+        }
+    }
+
     fn note_obj_id(&mut self, obj_num: u32) {
         if obj_num > self.max_obj_id {
             self.max_obj_id = obj_num;
@@ -832,6 +869,7 @@ impl BaseXrefAccum {
 
     fn note_live_obj(&mut self, obj_num: u32, gen_num: i32) {
         self.note_obj_id(obj_num);
+        self.ambiguous |= obj_num == 0 || gen_num == 65535;
         match u16::try_from(gen_num) {
             Ok(gen_u16) => {
                 if self.seen_objs.insert(obj_num) {
@@ -845,6 +883,7 @@ impl BaseXrefAccum {
     }
 
     fn note_free_obj(&mut self, obj_num: u32, gen_num: i32) {
+        self.note_row(obj_num, None);
         self.note_obj_id(obj_num);
         if u16::try_from(gen_num).is_err() {
             self.malformed = true;
@@ -1078,6 +1117,7 @@ fn read_trailer_section_at<'a>(
                         (Some(obj_off), Some(gen_u16), b'n') => {
                             let gen_num = i32::from(gen_u16);
                             if let Some(acc) = accum.as_deref_mut() {
+                                acc.note_row(obj_num, Some(obj_off));
                                 acc.note_live_obj(obj_num, gen_num);
                             }
                             let id = ObjectIdentifier::new(obj_num, gen_num);
@@ -1214,21 +1254,22 @@ fn slice_raw_stream_after_dict<'a>(
         }
     };
 
-    let compute_fallback =
-        |endstreams: &mut EndstreamIndex, budget: &mut usize| -> Result<Option<(&'a [u8], usize)>> {
-            let Some(end_abs) = endstreams.find_from(reader.data, start)? else {
-                return Ok(None);
-            };
-            let Some(tail) = reader.data.get(start..end_abs) else {
-                return Ok(None);
-            };
-            let mut data_end = tail.len();
-            while data_end > 0 && is_pdf_whitespace(tail[data_end - 1]) {
-                charge_preopen_budget(budget, 1)?;
-                data_end -= 1;
-            }
-            Ok(Some((&tail[..data_end], start)))
+    let compute_fallback = |endstreams: &mut EndstreamIndex,
+                            budget: &mut usize|
+     -> Result<Option<(&'a [u8], usize)>> {
+        let Some(end_abs) = endstreams.find_from(reader.data, start)? else {
+            return Ok(None);
         };
+        let Some(tail) = reader.data.get(start..end_abs) else {
+            return Ok(None);
+        };
+        let mut data_end = tail.len();
+        while data_end > 0 && is_pdf_whitespace(tail[data_end - 1]) {
+            charge_preopen_budget(budget, 1)?;
+            data_end -= 1;
+        }
+        Ok(Some((&tail[..data_end], start)))
+    };
 
     // Case 1: Indirect `/Length N G R`.
     if let Some(len_ref) = dict.get_ref(b"Length") {
@@ -1420,6 +1461,7 @@ fn parse_xref_stream_entries(
                         if let Ok(gen_u16) = u16::try_from(gen_u32) {
                             let gen_num = i32::from(gen_u16);
                             if let Some(acc) = accum.as_deref_mut() {
+                                acc.note_row(obj_num, Some(off as usize));
                                 acc.note_live_obj(obj_num, gen_num);
                             }
                             let id = ObjectIdentifier::new(obj_num, gen_num);
@@ -1457,7 +1499,7 @@ fn parse_xref_stream_entries(
                     };
                     if let Some(stm_num) = f2_val {
                         if let Some(acc) = accum.as_deref_mut() {
-                            acc.note_live_obj(obj_num, 0);
+                            acc.note_row(obj_num, None);
                             acc.note_obj_id(stm_num);
                         }
                         let id = ObjectIdentifier::new(obj_num, 0);
@@ -1598,7 +1640,9 @@ pub(crate) fn inspect_base_xref(raw_bytes: &[u8], limits: Limits) -> Result<Base
     let startxref_offset = find_strict_startxref_offset(raw_bytes)
         .filter(|&off| off < raw_bytes.len())
         .ok_or_else(|| {
-            Error::InvalidPdf("base PDF missing valid startxref/%%EOF for incremental save".to_string())
+            Error::InvalidPdf(
+                "base PDF missing valid startxref/%%EOF for incremental save".to_string(),
+            )
         })?;
 
     let max_depth = limits.max_xref_prev_depth;
@@ -1646,6 +1690,10 @@ pub(crate) fn inspect_base_xref(raw_bytes: &[u8], limits: Limits) -> Result<Base
         info_ref: accum.info_ref,
         obj_gens: accum.obj_gens,
         complete: !incomplete && !accum.malformed,
+        ambiguous: accum.ambiguous,
+        ids: accum.ids,
+        encrypted: has_encrypt,
+        revisions: accum.revisions,
     })
 }
 
@@ -1694,6 +1742,13 @@ fn walk_xref_chain(
     }
 
     let max_entries = limits.max_objects.saturating_add(4096);
+    if let Some(acc) = accum.as_deref_mut() {
+        acc.section_ids.clear();
+        acc.revisions.push(XrefRevision {
+            offset,
+            ..Default::default()
+        });
+    }
     let Some((trailer, xref_stream_info)) = read_trailer_section_at(
         raw_bytes,
         offset,
@@ -1714,6 +1769,31 @@ fn walk_xref_chain(
     };
 
     if let Some(acc) = accum.as_deref_mut() {
+        let section = acc.revisions.last_mut().expect("section initialized above");
+        section.size = trailer.get::<u32>(b"Size").unwrap_or(0);
+        section.root = trailer.get_ref(b"Root").map(ObjectIdentifier::from);
+        section.info = trailer.get_ref(b"Info").map(ObjectIdentifier::from);
+        acc.ambiguous |= trailer.contains_key(b"XRefStm")
+            || section.size == 0
+            || section.root.is_none()
+            || (trailer.contains_key(b"Info") && section.info.is_none())
+            || trailer
+                .keys()
+                .map(|key| key.as_ref().to_vec())
+                .collect::<HashSet<_>>()
+                .len()
+                != trailer.len()
+            || (trailer.contains_key(b"Prev")
+                && !matches!(
+                    trailer.get_raw::<Object<'_>>(b"Prev"),
+                    Some(MaybeRef::NotRef(Object::Number(n))) if n.to_string().bytes().all(|b| b.is_ascii_digit())
+                ))
+            || trailer.contains_key(b"Encrypt");
+        let ids = trailer_ids(&trailer);
+        acc.ambiguous |= trailer.contains_key(b"ID") && ids.is_none();
+        if depth == 0 {
+            acc.ids = ids;
+        }
         if let Some(sz) = trailer.get::<u32>(b"Size") {
             if sz > 0 {
                 acc.note_obj_id(sz - 1);
@@ -1821,6 +1901,11 @@ fn walk_xref_chain(
             incomplete = true;
             continue;
         };
+        if next_off >= offset {
+            if let Some(acc) = accum.as_deref_mut() {
+                acc.ambiguous = true;
+            }
+        }
         let (child_h, child_inc) = walk_xref_chain(
             raw_bytes,
             next_off,
@@ -2584,9 +2669,7 @@ fn scan_dict_span_pass3(
             pos += 2;
             dict_depth = dict_depth.saturating_sub(1);
             if let Some((open_pos, base_combined, max_combined)) = stack.pop_back() {
-                let standalone_depth = max_combined
-                    .saturating_sub(base_combined)
-                    .saturating_add(1);
+                let standalone_depth = max_combined.saturating_sub(base_combined).saturating_add(1);
                 let res = if standalone_depth > HAYRO_MAX_NESTING {
                     None
                 } else {
@@ -2699,7 +2782,10 @@ fn scan_dict_span_pass3(
                         }
                         b'(' => {
                             if cache.unclosed_parens.contains(&pos) {
-                                if cache.unclosed_parens.len().saturating_add(paren_stack.len())
+                                if cache
+                                    .unclosed_parens
+                                    .len()
+                                    .saturating_add(paren_stack.len())
                                     > cache.max_entries
                                     || (paren_start > 0 && raw_bytes[paren_start - 1] == b'\\')
                                 {
@@ -2748,7 +2834,10 @@ fn scan_dict_span_pass3(
                         None => return finish(None, first_resume, stack, cache),
                     }
                 } else if !paren_stack.is_empty() {
-                    if cache.unclosed_parens.len().saturating_add(paren_stack.len())
+                    if cache
+                        .unclosed_parens
+                        .len()
+                        .saturating_add(paren_stack.len())
                         > cache.max_entries
                         || (paren_start > 0 && raw_bytes[paren_start - 1] == b'\\')
                     {
@@ -3124,7 +3213,7 @@ fn verify_objstm_members_nesting(
 
 /// Parse a `Dict` at `pos` strictly bounded by [`scan_dict_span`] and `parse_budget`, returning
 /// `(dict, after_dict_abs_offset)`.
-fn read_dict_budgeted<'a>(
+pub(crate) fn read_dict_budgeted<'a>(
     raw_bytes: &'a [u8],
     pos: usize,
     ctx: &ReaderContext<'a>,
@@ -3214,10 +3303,12 @@ fn classify_stream_dict(
     let is_xref_type = dict
         .get::<Name<'_>>(b"Type")
         .is_some_and(|n| n.as_str() == "XRef");
-    let has_unresolved_type = dict.contains_key(b"Type") && dict.get::<Object<'_>>(b"Type").is_none();
+    let has_unresolved_type =
+        dict.contains_key(b"Type") && dict.get::<Object<'_>>(b"Type").is_none();
     let has_objstm_keys = !is_xref_type && dict.contains_key(b"N") && dict.contains_key(b"First");
     let is_type2_target = obj_num.is_some_and(|n| type2_targets.contains(&n));
-    let is_objstm_cand = is_objstm_type || has_unresolved_type || has_objstm_keys || is_type2_target;
+    let is_objstm_cand =
+        is_objstm_type || has_unresolved_type || has_objstm_keys || is_type2_target;
     (is_objstm_cand, is_xref_type)
 }
 
@@ -3762,22 +3853,12 @@ fn inspect_array_security(
     for item in arr.raw_iter() {
         if let MaybeRef::NotRef(obj) = item {
             match obj {
-                Object::Dict(d) => inspect_dict_security(
-                    &d,
-                    raw_bytes,
-                    report,
-                    seen_sig_ids,
-                    depth + 1,
-                    limits,
-                ),
-                Object::Array(a) => inspect_array_security(
-                    &a,
-                    raw_bytes,
-                    report,
-                    seen_sig_ids,
-                    depth + 1,
-                    limits,
-                ),
+                Object::Dict(d) => {
+                    inspect_dict_security(&d, raw_bytes, report, seen_sig_ids, depth + 1, limits)
+                }
+                Object::Array(a) => {
+                    inspect_array_security(&a, raw_bytes, report, seen_sig_ids, depth + 1, limits)
+                }
                 _ => {}
             }
         }
@@ -3799,7 +3880,9 @@ fn inspect_dict_security(
     }
     let has_js_key = dict.contains_key(b"JS");
     let action_s = dict.get::<Name<'_>>(b"S");
-    let is_js_action = action_s.as_ref().is_some_and(|n| n.as_str() == "JavaScript");
+    let is_js_action = action_s
+        .as_ref()
+        .is_some_and(|n| n.as_str() == "JavaScript");
     if has_js_key || is_js_action {
         report.javascript_count = report.javascript_count.saturating_add(1);
         report.record_blocked(BlockedActionKind::JavaScript);
@@ -3942,7 +4025,8 @@ fn inspect_form_fields(
                     None => true,
                 };
                 if should_push {
-                    let summary = parse_sig_dict(&field_name, &v, raw_bytes, limits.max_string_bytes);
+                    let summary =
+                        parse_sig_dict(&field_name, &v, raw_bytes, limits.max_string_bytes);
                     report.signatures.push(summary);
                 }
             }
@@ -3978,7 +4062,9 @@ fn parse_sig_dict(
     let signing_time = v
         .get::<PdfString<'_>>(b"M")
         .map(|s| decode_pdf_string_bounded(s.as_bytes(), max_string_bytes));
-    let sub_filter = v.get::<Name<'_>>(b"SubFilter").map(|n| n.as_str().to_string());
+    let sub_filter = v
+        .get::<Name<'_>>(b"SubFilter")
+        .map(|n| n.as_str().to_string());
     let contents_bytes = v
         .get::<PdfString<'_>>(b"Contents")
         .map(|s| s.as_bytes().to_vec());
@@ -4031,7 +4117,7 @@ fn parse_sig_dict(
     }
 }
 
-fn decode_pdf_hex_gap(gap: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_pdf_hex_gap(gap: &[u8]) -> Option<Vec<u8>> {
     if gap.len() < 2 || gap.first() != Some(&b'<') || gap.last() != Some(&b'>') {
         return None;
     }
@@ -4111,9 +4197,8 @@ mod security_unit_tests {
         assert_eq!(i56.cipher.as_deref(), Some("AES-256"));
         assert!(!i56.weak_cipher);
 
-        let v5_unknown = parse_dict_bytes(
-            b"<< /Filter /Standard /V 5 /R 6 /StmF /Bogus /StrF /Bogus >>",
-        );
+        let v5_unknown =
+            parse_dict_bytes(b"<< /Filter /Standard /V 5 /R 6 /StmF /Bogus /StrF /Bogus >>");
         let i5u = parse_encrypt_dict(&v5_unknown);
         assert_eq!(i5u.cipher.as_deref(), Some("Unknown"));
         assert!(i5u.weak_cipher);
@@ -4257,7 +4342,8 @@ mod security_unit_tests {
         );
 
         // 5. Present but unreadable /StmF or /EFF selectors must classify as Unknown + weak_cipher.
-        let bad_stmf = parse_dict_bytes(b"<< /Filter /Standard /V 4 /R 4 /StmF 123 /StrF /Identity >>");
+        let bad_stmf =
+            parse_dict_bytes(b"<< /Filter /Standard /V 4 /R 4 /StmF 123 /StrF /Identity >>");
         let info_s = parse_encrypt_dict(&bad_stmf);
         assert_eq!(info_s.cipher.as_deref(), Some("Unknown"));
         assert!(info_s.weak_cipher);
@@ -4301,9 +4387,8 @@ mod security_unit_tests {
         hex_os.extend_from_slice(b"1 0 obj\n<< /Decoy 1 >>\nstream\nno-endstream-here\n");
         hex_os.extend_from_slice(b"2 0 obj\n<< /Pad (");
         hex_os.extend_from_slice(&vec![b'x'; 5000]);
-        hex_os.extend_from_slice(
-            b") /Type /Obj#53tm /Filter /FlateDecode /Length 2 >>\nstream \t\n",
-        );
+        hex_os
+            .extend_from_slice(b") /Type /Obj#53tm /Filter /FlateDecode /Length 2 >>\nstream \t\n");
         hex_os.extend_from_slice(&bomb);
         hex_os.extend_from_slice(b"\nendstream\nendobj\n");
         assert!(matches!(
@@ -4374,7 +4459,8 @@ mod security_unit_tests {
         paren_hide.extend_from_slice(b"1 0 obj\n<< /Decoy 1 >>\nstream\n(no-endstream-here\n");
         paren_hide.extend_from_slice(b"2 0 obj\n<< /Pad (");
         paren_hide.extend_from_slice(&vec![b'x'; 5000]);
-        paren_hide.extend_from_slice(b") /Type /Obj#53tm /Filter /FlateDecode /Length 2 >>\nstream \t\n");
+        paren_hide
+            .extend_from_slice(b") /Type /Obj#53tm /Filter /FlateDecode /Length 2 >>\nstream \t\n");
         paren_hide.extend_from_slice(&bomb);
         paren_hide.extend_from_slice(b"\nendstream\nendobj\n");
         assert!(matches!(
@@ -4821,10 +4907,8 @@ mod security_unit_tests {
             multi_xref.extend_from_slice(b"0000000000 65535 f \n");
         }
         multi_xref.extend_from_slice(
-            format!(
-                "trailer\n<< /Size 5000 /Prev {sec1} >>\nstartxref\n{sec2}\n%%EOF\n"
-            )
-            .as_bytes(),
+            format!("trailer\n<< /Size 5000 /Prev {sec1} >>\nstartxref\n{sec2}\n%%EOF\n")
+                .as_bytes(),
         );
         assert!(matches!(
             verify_xref_prev_chain(&multi_xref, tight),
@@ -4933,7 +5017,11 @@ mod security_unit_tests {
             "5 0 obj 123 endobj\n[ << /Type /ObjStm",
             "5 0 obj 123 endobj\n<< 123 /Type /ObjStm",
         ] {
-            let mut repair_cand = format!("%PDF-1.7\n{prefix} /N 1 /First 0 /Filter /FlateDecode /Length {} >>\nstream\n", bomb.len()).into_bytes();
+            let mut repair_cand = format!(
+                "%PDF-1.7\n{prefix} /N 1 /First 0 /Filter /FlateDecode /Length {} >>\nstream\n",
+                bomb.len()
+            )
+            .into_bytes();
             repair_cand.extend_from_slice(&bomb);
             repair_cand.extend_from_slice(b"\nendstream ]\n");
             assert!(
@@ -5377,7 +5465,9 @@ mod security_unit_tests {
                         &mut cache,
                     )
                     .unwrap_or_else(|e| {
-                        panic!("{label} exceeded strict 5x linear parse_budget at offset {idx}: {e}")
+                        panic!(
+                            "{label} exceeded strict 5x linear parse_budget at offset {idx}: {e}"
+                        )
                     });
                     if probe_idx < 3 || probe_idx.is_multiple_of(2047) {
                         sampled.push((idx, res));

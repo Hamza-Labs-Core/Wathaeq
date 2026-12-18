@@ -1973,6 +1973,44 @@ impl PreparedText {
     }
 }
 
+/// Reuse the overlay shaper, glyph preflight, ToUnicode and font emitters for a
+/// single self-contained line in a signature appearance.
+pub(crate) fn signature_line(
+    builder: &mut PdfBuilder,
+    text: &str,
+    font: Option<&[u8]>,
+    width: f64,
+    height: f64,
+) -> Result<(PdfVal, String)> {
+    let latin = if font.is_none() && is_pure_ascii_printable(text) {
+        builder.try_add_object(PdfVal::Dict(vec![
+            (b"Type".to_vec(), PdfVal::name(b"Font")),
+            (b"Subtype".to_vec(), PdfVal::name(b"Type1")),
+            (b"BaseFont".to_vec(), PdfVal::name(b"Helvetica")),
+            (b"Encoding".to_vec(), PdfVal::name(b"WinAnsiEncoding")),
+        ]))?
+    } else {
+        0
+    };
+    let mut cache = SharedCustomFontCache::default();
+    let line = prepare_overlay_text(builder, latin, text, 1.0, false, font, &mut cache, &mut 0)?;
+    cache.finalize(builder);
+    let mut fonts = Vec::new();
+    line.push_fonts_into(&mut fonts);
+    let size = (width * 0.95 / line.width_pt.max(0.01)).min(height * 0.75);
+    if size < 0.1 {
+        return Err(Error::InvalidPdf("signature label does not fit".into()));
+    }
+    Ok((
+        PdfVal::Dict(fonts),
+        line.emit_bt_ops(
+            size as f32,
+            (width - size * line.width_pt) * 0.5,
+            (height - size * 0.6) * 0.5,
+        ),
+    ))
+}
+
 /// Prepare `text` using either:
 /// 1. User-supplied TrueType `font_bytes` (shared `/Type0 /Identity-H` + OpenType `GSUB` shaping),
 /// 2. Standard `/Type1 /Helvetica` when `text` is pure printable ASCII, or
