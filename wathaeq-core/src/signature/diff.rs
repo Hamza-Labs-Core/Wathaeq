@@ -408,10 +408,36 @@ fn references(v: &V, out: &mut Vec<u32>) {
     }
 }
 
+fn collect_array_non_field_refs(items: &[V], fields: &HashMap<u32, Field>, refs: &mut Vec<u32>) {
+    for item in items {
+        if !item.as_ref_num().is_some_and(|n| fields.contains_key(&n)) {
+            references(item, refs);
+        }
+    }
+}
+
+fn collect_container_edge(
+    value: &V,
+    fields: &HashMap<u32, Field>,
+    arrays: &mut HashSet<u32>,
+    refs: &mut Vec<u32>,
+) {
+    if let Some(id) = value.as_ref_num() {
+        arrays.insert(id);
+    } else if let V::Array(items) = value {
+        collect_array_non_field_refs(items, fields, refs);
+    } else {
+        references(value, refs);
+    }
+}
+
 // A field or DSS dictionary cannot double as a page resource, appearance,
-// action target or arbitrary object elsewhere in the signed graph.
+// action target, trailer /Info dictionary, or arbitrary object elsewhere in the signed graph.
 fn protected(snap: &Snapshot<'_>) -> Result<HashSet<u32>> {
     let mut refs = Vec::new();
+    if let Some(info) = snap.rev.info {
+        refs.push(info.obj_number);
+    }
     let mut arrays = HashSet::new();
     let form = snap.form()?;
     let form_id = snap.catalog().dict_get(b"AcroForm").and_then(V::as_ref_num);
@@ -434,7 +460,7 @@ fn protected(snap: &Snapshot<'_>) -> Result<HashSet<u32>> {
                 if let Some(entries) = v.dict_entries() {
                     for (key, item) in entries {
                         if key == b"Fields" {
-                            arrays.extend(item.as_ref_num());
+                            collect_container_edge(item, &snap.fields, &mut arrays, &mut refs);
                         } else {
                             references(item, &mut refs);
                         }
@@ -446,7 +472,7 @@ fn protected(snap: &Snapshot<'_>) -> Result<HashSet<u32>> {
                 || (snap.fields.contains_key(&id) && k == b"Kids")
                 || (page && k == b"Annots")
             {
-                arrays.extend(v.as_ref_num());
+                collect_container_edge(v, &snap.fields, &mut arrays, &mut refs);
             } else {
                 references(v, &mut refs);
             }
@@ -460,14 +486,7 @@ fn protected(snap: &Snapshot<'_>) -> Result<HashSet<u32>> {
                 if snap.evidence.containers.contains_key(&id) {
                     refs.push(id);
                 }
-                for item in items {
-                    if !item
-                        .as_ref_num()
-                        .is_some_and(|n| snap.fields.contains_key(&n))
-                    {
-                        references(item, &mut refs);
-                    }
-                }
+                collect_array_non_field_refs(items, &snap.fields, &mut refs);
             } else if !snap.evidence.containers.contains_key(&id) {
                 references(&entry.value, &mut refs);
             }

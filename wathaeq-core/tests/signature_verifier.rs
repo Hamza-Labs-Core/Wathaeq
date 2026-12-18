@@ -42,6 +42,10 @@ struct Pdf {
 
 impl Pdf {
     fn append(&mut self, objects: &[(u32, &str)]) {
+        self.append_with_trailer(objects, "");
+    }
+
+    fn append_with_trailer(&mut self, objects: &[(u32, &str)], extra_trailer: &str) {
         let mut rows = String::new();
         let mut prev = String::new();
         if self.last == 0 {
@@ -60,7 +64,7 @@ impl Pdf {
         self.last = self.bytes.len();
         self.bytes.extend(
             format!(
-                "xref\n{rows}trailer\n<< /Root 1 0 R /Size {} {prev} >>\nstartxref\n{}\n%%EOF\n",
+                "xref\n{rows}trailer\n<< /Root 1 0 R /Size {} {prev} {extra_trailer} >>\nstartxref\n{}\n%%EOF\n",
                 self.size, self.last
             )
             .bytes(),
@@ -773,4 +777,59 @@ fn object_stream_members_and_ordinary_values_share_one_materialization_budget() 
     assert!(
         matches!(inspect_signatures(&pdf, limits), Err(wathaeq_core::Error::BudgetExceeded(reason)) if reason.contains("materialization"))
     );
+}
+
+#[test]
+fn direct_annotation_array_protects_inline_shared_references() {
+    let mut pdf = Pdf::certified_with(
+        "",
+        2,
+        &[
+            (1, DSS_CATALOG),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R /Annots [6 0 R 8 0 R << /Type /Annot /Subtype /Link /Alias 13 0 R >>] >>",
+            ),
+            (12, "<< /Certs 13 0 R >>"),
+            (13, "[14 0 R]"),
+            (14, CERT),
+        ],
+    );
+    pdf.append(&[(13, "[14 0 R 15 0 R]"), (15, NEXT_CERT)]);
+    assert_shadow(&pdf);
+}
+
+#[test]
+fn classic_trailer_info_shared_with_dss_cannot_be_mutated() {
+    let mut pdf = Pdf::default();
+    let sig = format!(
+        "<< /Type /Sig /SubFilter /ETSI.CAdES.detached /Contents {GAP} /ByteRange {RANGE} /Reference [<< /TransformMethod /DocMDP /TransformParams << /P 1 /V /1.2 >> >>] >>"
+    );
+    let objects = vec![
+        (1, DSS_CATALOG),
+        (2, "<< /Type /Pages /Count 1 /Kids [3 0 R] >>"),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R /Annots [6 0 R] >>",
+        ),
+        (4, "<< /Length 3 >>\nstream\nq Q\nendstream"),
+        (5, "<< /Fields [6 0 R] >>"),
+        (
+            6,
+            "<< /FT /Sig /T (first) /Subtype /Widget /V 7 0 R /AP << /N 11 0 R >> >>",
+        ),
+        (7, sig.as_str()),
+        (
+            11,
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 3 >>\nstream\nq Q\nendstream",
+        ),
+        (12, "<< /Certs [13 0 R] >>"),
+        (13, CERT),
+    ];
+    pdf.append_with_trailer(&objects, "/Info 12 0 R");
+    pdf.append_with_trailer(
+        &[(12, "<< /Certs [13 0 R 14 0 R] >>"), (14, NEXT_CERT)],
+        "/Info 12 0 R",
+    );
+    assert_shadow(&pdf);
 }
