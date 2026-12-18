@@ -393,12 +393,11 @@ pub fn expand_overlay_tokens(
 
 /// Standard Helvetica AFM advance widths in 1/1000 em for printable ASCII `0x20..=0x7E`.
 const HELVETICA_WIDTHS: [u16; 95] = [
-    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
-    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
-    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
-    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
-    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
-    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
+    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
+    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
 ];
 
 fn is_pure_ascii_printable(s: &str) -> bool {
@@ -645,41 +644,122 @@ fn arabic_presentation_to_base_and_form(ch: char) -> Option<(char, u8)> {
     let cp = ch as u32;
     let mapped = match cp {
         0xFE80 => ('\u{0621}', 0), // ء
-        0xFE81 => ('\u{0622}', 0), 0xFE82 => ('\u{0622}', 1), // آ
-        0xFE83 => ('\u{0623}', 0), 0xFE84 => ('\u{0623}', 1), // أ
-        0xFE85 => ('\u{0624}', 0), 0xFE86 => ('\u{0624}', 1), // ؤ
-        0xFE87 => ('\u{0625}', 0), 0xFE88 => ('\u{0625}', 1), // إ
-        0xFE89 => ('\u{0626}', 0), 0xFE8A => ('\u{0626}', 1), 0xFE8B => ('\u{0626}', 2), 0xFE8C => ('\u{0626}', 3), // ئ
-        0xFE8D => ('\u{0627}', 0), 0xFE8E => ('\u{0627}', 1), // ا
-        0xFE8F => ('\u{0628}', 0), 0xFE90 => ('\u{0628}', 1), 0xFE91 => ('\u{0628}', 2), 0xFE92 => ('\u{0628}', 3), // ب
-        0xFE93 => ('\u{0629}', 0), 0xFE94 => ('\u{0629}', 1), // ة
-        0xFE95 => ('\u{062A}', 0), 0xFE96 => ('\u{062A}', 1), 0xFE97 => ('\u{062A}', 2), 0xFE98 => ('\u{062A}', 3), // ت
-        0xFE99 => ('\u{062B}', 0), 0xFE9A => ('\u{062B}', 1), 0xFE9B => ('\u{062B}', 2), 0xFE9C => ('\u{062B}', 3), // ث
-        0xFE9D => ('\u{062C}', 0), 0xFE9E => ('\u{062C}', 1), 0xFE9F => ('\u{062C}', 2), 0xFEA0 => ('\u{062C}', 3), // ج
-        0xFEA1 => ('\u{062D}', 0), 0xFEA2 => ('\u{062D}', 1), 0xFEA3 => ('\u{062D}', 2), 0xFEA4 => ('\u{062D}', 3), // ح
-        0xFEA5 => ('\u{062E}', 0), 0xFEA6 => ('\u{062E}', 1), 0xFEA7 => ('\u{062E}', 2), 0xFEA8 => ('\u{062E}', 3), // خ
-        0xFEA9 => ('\u{062F}', 0), 0xFEAA => ('\u{062F}', 1), // د
-        0xFEAB => ('\u{0630}', 0), 0xFEAC => ('\u{0630}', 1), // ذ
-        0xFEAD => ('\u{0631}', 0), 0xFEAE => ('\u{0631}', 1), // ر
-        0xFEAF => ('\u{0632}', 0), 0xFEB0 => ('\u{0632}', 1), // ز
-        0xFEB1 => ('\u{0633}', 0), 0xFEB2 => ('\u{0633}', 1), 0xFEB3 => ('\u{0633}', 2), 0xFEB4 => ('\u{0633}', 3), // س
-        0xFEB5 => ('\u{0634}', 0), 0xFEB6 => ('\u{0634}', 1), 0xFEB7 => ('\u{0634}', 2), 0xFEB8 => ('\u{0634}', 3), // ش
-        0xFEB9 => ('\u{0635}', 0), 0xFEBA => ('\u{0635}', 1), 0xFEBB => ('\u{0635}', 2), 0xFEBC => ('\u{0635}', 3), // ص
-        0xFEBD => ('\u{0636}', 0), 0xFEBE => ('\u{0636}', 1), 0xFEBF => ('\u{0636}', 2), 0xFEC0 => ('\u{0636}', 3), // ض
-        0xFEC1 => ('\u{0637}', 0), 0xFEC2 => ('\u{0637}', 1), 0xFEC3 => ('\u{0637}', 2), 0xFEC4 => ('\u{0637}', 3), // ط
-        0xFEC5 => ('\u{0638}', 0), 0xFEC6 => ('\u{0638}', 1), 0xFEC7 => ('\u{0638}', 2), 0xFEC8 => ('\u{0638}', 3), // ظ
-        0xFEC9 => ('\u{0639}', 0), 0xFECA => ('\u{0639}', 1), 0xFECB => ('\u{0639}', 2), 0xFECC => ('\u{0639}', 3), // ع
-        0xFECD => ('\u{063A}', 0), 0xFECE => ('\u{063A}', 1), 0xFECF => ('\u{063A}', 2), 0xFED0 => ('\u{063A}', 3), // غ
-        0xFED1 => ('\u{0641}', 0), 0xFED2 => ('\u{0641}', 1), 0xFED3 => ('\u{0641}', 2), 0xFED4 => ('\u{0641}', 3), // ف
-        0xFED5 => ('\u{0642}', 0), 0xFED6 => ('\u{0642}', 1), 0xFED7 => ('\u{0642}', 2), 0xFED8 => ('\u{0642}', 3), // ق
-        0xFED9 => ('\u{0643}', 0), 0xFEDA => ('\u{0643}', 1), 0xFEDB => ('\u{0643}', 2), 0xFEDC => ('\u{0643}', 3), // ك
-        0xFEDD => ('\u{0644}', 0), 0xFEDE => ('\u{0644}', 1), 0xFEDF => ('\u{0644}', 2), 0xFEE0 => ('\u{0644}', 3), // ل
-        0xFEE1 => ('\u{0645}', 0), 0xFEE2 => ('\u{0645}', 1), 0xFEE3 => ('\u{0645}', 2), 0xFEE4 => ('\u{0645}', 3), // م
-        0xFEE5 => ('\u{0646}', 0), 0xFEE6 => ('\u{0646}', 1), 0xFEE7 => ('\u{0646}', 2), 0xFEE8 => ('\u{0646}', 3), // ن
-        0xFEE9 => ('\u{0647}', 0), 0xFEEA => ('\u{0647}', 1), 0xFEEB => ('\u{0647}', 2), 0xFEEC => ('\u{0647}', 3), // ه
-        0xFEED => ('\u{0648}', 0), 0xFEEE => ('\u{0648}', 1), // و
-        0xFEEF => ('\u{0649}', 0), 0xFEF0 => ('\u{0649}', 1), // ى
-        0xFEF1 => ('\u{064A}', 0), 0xFEF2 => ('\u{064A}', 1), 0xFEF3 => ('\u{064A}', 2), 0xFEF4 => ('\u{064A}', 3), // ي
+        0xFE81 => ('\u{0622}', 0),
+        0xFE82 => ('\u{0622}', 1), // آ
+        0xFE83 => ('\u{0623}', 0),
+        0xFE84 => ('\u{0623}', 1), // أ
+        0xFE85 => ('\u{0624}', 0),
+        0xFE86 => ('\u{0624}', 1), // ؤ
+        0xFE87 => ('\u{0625}', 0),
+        0xFE88 => ('\u{0625}', 1), // إ
+        0xFE89 => ('\u{0626}', 0),
+        0xFE8A => ('\u{0626}', 1),
+        0xFE8B => ('\u{0626}', 2),
+        0xFE8C => ('\u{0626}', 3), // ئ
+        0xFE8D => ('\u{0627}', 0),
+        0xFE8E => ('\u{0627}', 1), // ا
+        0xFE8F => ('\u{0628}', 0),
+        0xFE90 => ('\u{0628}', 1),
+        0xFE91 => ('\u{0628}', 2),
+        0xFE92 => ('\u{0628}', 3), // ب
+        0xFE93 => ('\u{0629}', 0),
+        0xFE94 => ('\u{0629}', 1), // ة
+        0xFE95 => ('\u{062A}', 0),
+        0xFE96 => ('\u{062A}', 1),
+        0xFE97 => ('\u{062A}', 2),
+        0xFE98 => ('\u{062A}', 3), // ت
+        0xFE99 => ('\u{062B}', 0),
+        0xFE9A => ('\u{062B}', 1),
+        0xFE9B => ('\u{062B}', 2),
+        0xFE9C => ('\u{062B}', 3), // ث
+        0xFE9D => ('\u{062C}', 0),
+        0xFE9E => ('\u{062C}', 1),
+        0xFE9F => ('\u{062C}', 2),
+        0xFEA0 => ('\u{062C}', 3), // ج
+        0xFEA1 => ('\u{062D}', 0),
+        0xFEA2 => ('\u{062D}', 1),
+        0xFEA3 => ('\u{062D}', 2),
+        0xFEA4 => ('\u{062D}', 3), // ح
+        0xFEA5 => ('\u{062E}', 0),
+        0xFEA6 => ('\u{062E}', 1),
+        0xFEA7 => ('\u{062E}', 2),
+        0xFEA8 => ('\u{062E}', 3), // خ
+        0xFEA9 => ('\u{062F}', 0),
+        0xFEAA => ('\u{062F}', 1), // د
+        0xFEAB => ('\u{0630}', 0),
+        0xFEAC => ('\u{0630}', 1), // ذ
+        0xFEAD => ('\u{0631}', 0),
+        0xFEAE => ('\u{0631}', 1), // ر
+        0xFEAF => ('\u{0632}', 0),
+        0xFEB0 => ('\u{0632}', 1), // ز
+        0xFEB1 => ('\u{0633}', 0),
+        0xFEB2 => ('\u{0633}', 1),
+        0xFEB3 => ('\u{0633}', 2),
+        0xFEB4 => ('\u{0633}', 3), // س
+        0xFEB5 => ('\u{0634}', 0),
+        0xFEB6 => ('\u{0634}', 1),
+        0xFEB7 => ('\u{0634}', 2),
+        0xFEB8 => ('\u{0634}', 3), // ش
+        0xFEB9 => ('\u{0635}', 0),
+        0xFEBA => ('\u{0635}', 1),
+        0xFEBB => ('\u{0635}', 2),
+        0xFEBC => ('\u{0635}', 3), // ص
+        0xFEBD => ('\u{0636}', 0),
+        0xFEBE => ('\u{0636}', 1),
+        0xFEBF => ('\u{0636}', 2),
+        0xFEC0 => ('\u{0636}', 3), // ض
+        0xFEC1 => ('\u{0637}', 0),
+        0xFEC2 => ('\u{0637}', 1),
+        0xFEC3 => ('\u{0637}', 2),
+        0xFEC4 => ('\u{0637}', 3), // ط
+        0xFEC5 => ('\u{0638}', 0),
+        0xFEC6 => ('\u{0638}', 1),
+        0xFEC7 => ('\u{0638}', 2),
+        0xFEC8 => ('\u{0638}', 3), // ظ
+        0xFEC9 => ('\u{0639}', 0),
+        0xFECA => ('\u{0639}', 1),
+        0xFECB => ('\u{0639}', 2),
+        0xFECC => ('\u{0639}', 3), // ع
+        0xFECD => ('\u{063A}', 0),
+        0xFECE => ('\u{063A}', 1),
+        0xFECF => ('\u{063A}', 2),
+        0xFED0 => ('\u{063A}', 3), // غ
+        0xFED1 => ('\u{0641}', 0),
+        0xFED2 => ('\u{0641}', 1),
+        0xFED3 => ('\u{0641}', 2),
+        0xFED4 => ('\u{0641}', 3), // ف
+        0xFED5 => ('\u{0642}', 0),
+        0xFED6 => ('\u{0642}', 1),
+        0xFED7 => ('\u{0642}', 2),
+        0xFED8 => ('\u{0642}', 3), // ق
+        0xFED9 => ('\u{0643}', 0),
+        0xFEDA => ('\u{0643}', 1),
+        0xFEDB => ('\u{0643}', 2),
+        0xFEDC => ('\u{0643}', 3), // ك
+        0xFEDD => ('\u{0644}', 0),
+        0xFEDE => ('\u{0644}', 1),
+        0xFEDF => ('\u{0644}', 2),
+        0xFEE0 => ('\u{0644}', 3), // ل
+        0xFEE1 => ('\u{0645}', 0),
+        0xFEE2 => ('\u{0645}', 1),
+        0xFEE3 => ('\u{0645}', 2),
+        0xFEE4 => ('\u{0645}', 3), // م
+        0xFEE5 => ('\u{0646}', 0),
+        0xFEE6 => ('\u{0646}', 1),
+        0xFEE7 => ('\u{0646}', 2),
+        0xFEE8 => ('\u{0646}', 3), // ن
+        0xFEE9 => ('\u{0647}', 0),
+        0xFEEA => ('\u{0647}', 1),
+        0xFEEB => ('\u{0647}', 2),
+        0xFEEC => ('\u{0647}', 3), // ه
+        0xFEED => ('\u{0648}', 0),
+        0xFEEE => ('\u{0648}', 1), // و
+        0xFEEF => ('\u{0649}', 0),
+        0xFEF0 => ('\u{0649}', 1), // ى
+        0xFEF1 => ('\u{064A}', 0),
+        0xFEF2 => ('\u{064A}', 1),
+        0xFEF3 => ('\u{064A}', 2),
+        0xFEF4 => ('\u{064A}', 3), // ي
         _ => return None,
     };
     Some(mapped)
@@ -695,19 +775,23 @@ fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
     // Arabic tashkeel / combining diacritics (zero-width marks above/below baseline).
     if matches!(ch as u32, 0x064B..=0x0655 | 0x0670) {
         let mark = match ch {
-            '\u{064E}' => "120 680 m 260 740 l S", // Fatha
-            '\u{0650}' => "120 -60 m 260 0 l S",   // Kasra
+            '\u{064E}' => "120 680 m 260 740 l S",           // Fatha
+            '\u{0650}' => "120 -60 m 260 0 l S",             // Kasra
             '\u{064F}' => "180 700 m 240 760 l 220 660 l S", // Damma
             '\u{0651}' => "110 720 m 150 670 l 190 720 l 230 670 l 270 720 l S", // Shadda
-            '\u{0652}' => "160 670 60 60 re S", // Sukun
+            '\u{0652}' => "160 670 60 60 re S",              // Sukun
             _ => "120 710 m 260 760 l 120 670 m 260 720 l S",
         };
-        return Ok((0, format!("0 0 0 -100 300 800 d1\n44 w 1 J 1 j\n{mark}\n").into_bytes()));
+        return Ok((
+            0,
+            format!("0 0 0 -100 300 800 d1\n44 w 1 J 1 j\n{mark}\n").into_bytes(),
+        ));
     }
 
     let code = ch as u32;
-    let (width, path): (u16, String) = if let Some((base, form)) = arabic_presentation_to_base_and_form(ch)
-        .or_else(|| matches!(code, 0x0621..=0x063A | 0x0641..=0x064A).then_some((ch, 0)))
+    let (width, path): (u16, String) = if let Some((base, form)) =
+        arabic_presentation_to_base_and_form(ch)
+            .or_else(|| matches!(code, 0x0621..=0x063A | 0x0641..=0x064A).then_some((ch, 0)))
     {
         // Distinct contextual calligraphic stroke geometry per Arabic letter with letter-specific
         // baseline joining anchors (`y = 200`) reaching cleanly from `x = 0` (left join) to
@@ -888,7 +972,9 @@ fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
             '\u{0660}' | '\u{06F0}' => "230 330 100 100 re f",
             '\u{0661}' | '\u{06F1}' => "280 80 m 280 680 l S",
             '\u{0662}' | '\u{06F2}' => "140 660 m 280 660 l 280 80 l S",
-            '\u{0663}' | '\u{06F3}' => "110 660 m 190 560 l 270 660 l 350 560 l 430 660 l 430 80 l S",
+            '\u{0663}' | '\u{06F3}' => {
+                "110 660 m 190 560 l 270 660 l 350 560 l 430 660 l 430 80 l S"
+            }
             '\u{0664}' | '\u{06F4}' => "400 660 m 200 580 l 380 460 l 180 340 l 400 120 l S",
             '\u{0665}' | '\u{06F5}' => "280 620 m 440 420 l 280 120 l 120 420 l h S",
             '\u{0666}' | '\u{06F6}' => "420 660 m 240 660 l 240 80 l S",
@@ -899,7 +985,7 @@ fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
             '\u{060C}' => "220 260 m 280 360 l 200 420 l S", // ،
             '\u{061B}' => "220 260 m 280 360 l S 220 100 55 55 re f", // ؛
             '\u{061F}' => "340 460 m 200 540 l 180 380 l 260 280 l S 230 110 55 55 re f", // ؟
-            '\u{0640}' => "0 200 m 500 200 l S", // ـ tatweel
+            '\u{0640}' => "0 200 m 500 200 l S",             // ـ tatweel
             // Common punctuation & symbols
             '/' => "80 80 m 300 680 l S",
             '\\' => "80 680 m 300 80 l S",
@@ -920,11 +1006,15 @@ fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
             '+' => "80 370 m 460 370 l 270 180 m 270 560 l S",
             '=' => "80 440 m 460 440 l 80 280 m 460 280 l S",
             '*' => "120 240 m 340 500 l 120 500 m 340 240 l 230 200 m 230 540 l S",
-            '#' => "140 120 m 200 640 l 340 120 m 400 640 l 80 280 m 460 280 l 100 480 m 480 480 l S",
+            '#' => {
+                "140 120 m 200 640 l 340 120 m 400 640 l 80 280 m 460 280 l 100 480 m 480 480 l S"
+            }
             '@' => "100 140 360 460 re S 200 240 160 200 re S",
             '%' => "100 100 m 480 660 l S 100 480 110 110 re S 360 120 110 110 re S",
             '&' => "440 100 m 140 500 l 280 640 l 400 520 l 120 240 l 260 100 l 440 300 l S",
-            '$' => "420 560 m 120 560 l 120 380 l 420 380 l 420 160 l 120 160 l 270 660 m 270 60 l S",
+            '$' => {
+                "420 560 m 120 560 l 120 380 l 420 380 l 420 160 l 120 160 l 270 660 m 270 60 l S"
+            }
             '<' => "440 540 m 100 370 l 440 200 l S",
             '>' => "100 540 m 440 370 l 100 200 l S",
             '|' => "140 60 m 140 680 l S",
@@ -932,10 +1022,12 @@ fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
             '"' => "100 500 m 100 680 l 220 500 m 220 680 l S",
             '^' => "100 440 m 240 660 l 380 440 l S",
             '~' => "80 360 m 180 440 l 320 300 l 440 380 l S",
-            '\u{00B7}' => "200 340 90 90 re f", // ·
+            '\u{00B7}' => "200 340 90 90 re f",   // ·
             '\u{00B0}' => "160 520 140 140 re S", // °
             '\u{00A9}' => "80 120 360 520 re S 340 500 m 180 500 l 180 260 l 340 260 l S", // ©
-            '\u{00AE}' => "80 120 360 520 re S 180 240 m 180 520 l 320 520 l 320 380 l 180 380 l 340 240 l S", // ®
+            '\u{00AE}' => {
+                "80 120 360 520 re S 180 240 m 180 520 l 320 520 l 320 380 l 180 380 l 340 240 l S"
+            } // ®
             // ASCII digits 0..9
             '0' => "100 100 340 560 re S 120 120 m 420 640 l S",
             '1' => "280 100 m 280 660 l 180 560 l S",
@@ -949,7 +1041,9 @@ fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
             '9' => "440 380 m 100 380 l 100 640 l 440 640 l 440 100 l 100 100 l S",
             // ASCII uppercase A..Z
             'A' => "80 100 m 300 660 l 520 100 l 160 300 m 440 300 l S",
-            'B' => "100 100 m 100 660 l 420 660 l 420 390 l 100 390 l 460 390 l 460 100 l 100 100 l S",
+            'B' => {
+                "100 100 m 100 660 l 420 660 l 420 390 l 100 390 l 460 390 l 460 100 l 100 100 l S"
+            }
             'C' => "480 620 m 120 620 l 120 140 l 480 140 l S",
             'D' => "100 100 m 100 660 l 380 660 l 500 520 l 500 240 l 380 100 l h S",
             'E' => "460 660 m 100 660 l 100 100 l 460 100 l 100 380 m 400 380 l S",
@@ -1036,7 +1130,9 @@ struct ParsedTtf {
 impl ParsedTtf {
     fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < 12 {
-            return Err(Error::InvalidPdf("TrueType font data too short".to_string()));
+            return Err(Error::InvalidPdf(
+                "TrueType font data too short".to_string(),
+            ));
         }
         let sfnt = &data[0..4];
         if sfnt != [0x00, 0x01, 0x00, 0x00] && sfnt != b"true" {
@@ -1046,21 +1142,34 @@ impl ParsedTtf {
         }
         let num_tables = u16::from_be_bytes([data[4], data[5]]) as usize;
         if data.len() < 12 + num_tables * 16 {
-            return Err(Error::InvalidPdf("truncated TrueType table directory".to_string()));
+            return Err(Error::InvalidPdf(
+                "truncated TrueType table directory".to_string(),
+            ));
         }
         let mut tables: HashMap<[u8; 4], &[u8]> = HashMap::new();
         for i in 0..num_tables {
             let rec = 12 + i * 16;
             let tag = [data[rec], data[rec + 1], data[rec + 2], data[rec + 3]];
-            let off = u32::from_be_bytes([data[rec + 8], data[rec + 9], data[rec + 10], data[rec + 11]]) as usize;
-            let len = u32::from_be_bytes([data[rec + 12], data[rec + 13], data[rec + 14], data[rec + 15]]) as usize;
-            let end = off.checked_add(len).filter(|&e| e <= data.len()).ok_or_else(|| {
-                Error::InvalidPdf("TrueType table out of bounds".to_string())
-            })?;
+            let off =
+                u32::from_be_bytes([data[rec + 8], data[rec + 9], data[rec + 10], data[rec + 11]])
+                    as usize;
+            let len = u32::from_be_bytes([
+                data[rec + 12],
+                data[rec + 13],
+                data[rec + 14],
+                data[rec + 15],
+            ]) as usize;
+            let end = off
+                .checked_add(len)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| Error::InvalidPdf("TrueType table out of bounds".to_string()))?;
             tables.insert(tag, &data[off..end]);
         }
 
-        let head = tables.get(b"head").copied().filter(|t| t.len() >= 44)
+        let head = tables
+            .get(b"head")
+            .copied()
+            .filter(|t| t.len() >= 44)
             .ok_or_else(|| Error::InvalidPdf("TrueType missing valid head table".to_string()))?;
         let units_per_em = u16::from_be_bytes([head[18], head[19]]).max(1);
         let bbox = [
@@ -1070,13 +1179,18 @@ impl ParsedTtf {
             i16::from_be_bytes([head[42], head[43]]),
         ];
 
-        let hhea = tables.get(b"hhea").copied().filter(|t| t.len() >= 36)
+        let hhea = tables
+            .get(b"hhea")
+            .copied()
+            .filter(|t| t.len() >= 36)
             .ok_or_else(|| Error::InvalidPdf("TrueType missing valid hhea table".to_string()))?;
         let ascender = i16::from_be_bytes([hhea[4], hhea[5]]);
         let descender = i16::from_be_bytes([hhea[6], hhea[7]]);
         let num_hmetrics = u16::from_be_bytes([hhea[34], hhea[35]]) as usize;
 
-        let hmtx = tables.get(b"hmtx").copied()
+        let hmtx = tables
+            .get(b"hmtx")
+            .copied()
             .ok_or_else(|| Error::InvalidPdf("TrueType missing hmtx table".to_string()))?;
         let mut advance_widths = Vec::with_capacity(num_hmetrics);
         for i in 0..num_hmetrics {
@@ -1088,7 +1202,10 @@ impl ParsedTtf {
         }
         let last_advance = advance_widths.last().copied().unwrap_or(units_per_em / 2);
 
-        let cmap_tbl = tables.get(b"cmap").copied().filter(|t| t.len() >= 4)
+        let cmap_tbl = tables
+            .get(b"cmap")
+            .copied()
+            .filter(|t| t.len() >= 4)
             .ok_or_else(|| Error::InvalidPdf("TrueType missing cmap table".to_string()))?;
         let cmap = parse_ttf_cmap(cmap_tbl)?;
 
@@ -1288,7 +1405,8 @@ impl ParsedTtf {
                 }
 
                 if let Some((lig_gid, count)) = matched_lig {
-                    let logical: String = resolved[i..i + count].iter().map(|(_, _, c)| *c).collect();
+                    let logical: String =
+                        resolved[i..i + count].iter().map(|(_, _, c)| *c).collect();
                     run_out.push((lig_gid, logical));
                     i += count;
                     continue;
@@ -1296,7 +1414,10 @@ impl ParsedTtf {
 
                 // Optional Presentation Form-B Lam-Alef ligature ONLY when the font actually
                 // contains the presentation-form glyph in `cmap` (never dropping Alef!).
-                if resolved[i].2 == '\u{0644}' && i + 1 < resolved.len() && self.gsub_ligs.is_empty() {
+                if resolved[i].2 == '\u{0644}'
+                    && i + 1 < resolved.len()
+                    && self.gsub_ligs.is_empty()
+                {
                     let next_ch = resolved[i + 1].2;
                     let pres_pair = match next_ch {
                         '\u{0622}' => Some((0xFEF5u32, 0xFEF6u32)),
@@ -1372,8 +1493,12 @@ fn parse_ttf_gsub(
     };
     let read_coverage = |cov_off: usize| -> Vec<u16> {
         let mut gids = Vec::new();
-        let Some(fmt) = u16_at(cov_off) else { return gids };
-        let Some(count) = u16_at(cov_off + 2).map(usize::from) else { return gids };
+        let Some(fmt) = u16_at(cov_off) else {
+            return gids;
+        };
+        let Some(count) = u16_at(cov_off + 2).map(usize::from) else {
+            return gids;
+        };
         match fmt {
             1 => {
                 for i in 0..count.min(16_384) {
@@ -1415,37 +1540,59 @@ fn parse_ttf_gsub(
 
     for fi in 0..feat_count.min(256) {
         let rec = feat_list_off + 2 + fi * 6;
-        let Some(tag_slice) = gsub.get(rec..rec + 4) else { continue };
+        let Some(tag_slice) = gsub.get(rec..rec + 4) else {
+            continue;
+        };
         let tag = [tag_slice[0], tag_slice[1], tag_slice[2], tag_slice[3]];
-        if !matches!(&tag, b"isol" | b"init" | b"medi" | b"fina" | b"rlig" | b"liga") {
+        if !matches!(
+            &tag,
+            b"isol" | b"init" | b"medi" | b"fina" | b"rlig" | b"liga"
+        ) {
             continue;
         }
-        let Some(rel_off) = u16_at(rec + 4).map(usize::from) else { continue };
+        let Some(rel_off) = u16_at(rec + 4).map(usize::from) else {
+            continue;
+        };
         let feat_off = feat_list_off + rel_off;
-        let Some(li_count) = u16_at(feat_off + 2).map(usize::from) else { continue };
+        let Some(li_count) = u16_at(feat_off + 2).map(usize::from) else {
+            continue;
+        };
         for li in 0..li_count.min(64) {
-            let Some(lidx) = u16_at(feat_off + 4 + li * 2).map(usize::from) else { continue };
+            let Some(lidx) = u16_at(feat_off + 4 + li * 2).map(usize::from) else {
+                continue;
+            };
             if lidx >= lookup_count {
                 continue;
             }
-            let Some(l_rel) = u16_at(lookup_list_off + 2 + lidx * 2).map(usize::from) else { continue };
+            let Some(l_rel) = u16_at(lookup_list_off + 2 + lidx * 2).map(usize::from) else {
+                continue;
+            };
             let l_off = lookup_list_off + l_rel;
-            let Some(l_type) = u16_at(l_off) else { continue };
-            let Some(st_count) = u16_at(l_off + 4).map(usize::from) else { continue };
+            let Some(l_type) = u16_at(l_off) else {
+                continue;
+            };
+            let Some(st_count) = u16_at(l_off + 4).map(usize::from) else {
+                continue;
+            };
             for si in 0..st_count.min(64) {
-                let Some(st_rel) = u16_at(l_off + 6 + si * 2).map(usize::from) else { continue };
+                let Some(st_rel) = u16_at(l_off + 6 + si * 2).map(usize::from) else {
+                    continue;
+                };
                 let st_off = l_off + st_rel;
                 match l_type {
                     1 => {
                         // SingleSubst (Format 1 or 2)
                         let Some(fmt) = u16_at(st_off) else { continue };
-                        let Some(cov_rel) = u16_at(st_off + 2).map(usize::from) else { continue };
+                        let Some(cov_rel) = u16_at(st_off + 2).map(usize::from) else {
+                            continue;
+                        };
                         let cov = read_coverage(st_off + cov_rel);
                         let entry = single_out.entry(tag).or_default();
                         if fmt == 1 {
                             if let Some(delta) = i16_at(st_off + 4) {
                                 for g in cov {
-                                    let mapped = (i32::from(g) + i32::from(delta)).rem_euclid(65536) as u16;
+                                    let mapped =
+                                        (i32::from(g) + i32::from(delta)).rem_euclid(65536) as u16;
                                     entry.entry(g).or_insert(mapped);
                                 }
                             }
@@ -1464,17 +1611,31 @@ fn parse_ttf_gsub(
                         if u16_at(st_off) != Some(1) {
                             continue;
                         }
-                        let Some(cov_rel) = u16_at(st_off + 2).map(usize::from) else { continue };
-                        let Some(set_cnt) = u16_at(st_off + 4).map(usize::from) else { continue };
+                        let Some(cov_rel) = u16_at(st_off + 2).map(usize::from) else {
+                            continue;
+                        };
+                        let Some(set_cnt) = u16_at(st_off + 4).map(usize::from) else {
+                            continue;
+                        };
                         let cov = read_coverage(st_off + cov_rel);
                         for (idx, &first_g) in cov.iter().take(set_cnt).enumerate() {
-                            let Some(set_rel) = u16_at(st_off + 6 + idx * 2).map(usize::from) else { continue };
+                            let Some(set_rel) = u16_at(st_off + 6 + idx * 2).map(usize::from)
+                            else {
+                                continue;
+                            };
                             let set_off = st_off + set_rel;
-                            let Some(lcnt) = u16_at(set_off).map(usize::from) else { continue };
+                            let Some(lcnt) = u16_at(set_off).map(usize::from) else {
+                                continue;
+                            };
                             for k in 0..lcnt.min(128) {
-                                let Some(lig_rel) = u16_at(set_off + 2 + k * 2).map(usize::from) else { continue };
+                                let Some(lig_rel) = u16_at(set_off + 2 + k * 2).map(usize::from)
+                                else {
+                                    continue;
+                                };
                                 let lig_off = set_off + lig_rel;
-                                let (Some(lig_gid), Some(comp_cnt)) = (u16_at(lig_off), u16_at(lig_off + 2).map(usize::from)) else {
+                                let (Some(lig_gid), Some(comp_cnt)) =
+                                    (u16_at(lig_off), u16_at(lig_off + 2).map(usize::from))
+                                else {
                                     continue;
                                 };
                                 if (2..=8).contains(&comp_cnt) {
@@ -1506,7 +1667,9 @@ fn parse_ttf_gsub(
 fn parse_ttf_cmap(cmap: &[u8]) -> Result<HashMap<u32, u16>> {
     let num_sub = u16::from_be_bytes([cmap[2], cmap[3]]) as usize;
     if cmap.len() < 4 + num_sub * 8 {
-        return Err(Error::InvalidPdf("truncated TrueType cmap table".to_string()));
+        return Err(Error::InvalidPdf(
+            "truncated TrueType cmap table".to_string(),
+        ));
     }
     let mut best_f12: Option<usize> = None;
     let mut best_f4: Option<usize> = None;
@@ -1514,7 +1677,8 @@ fn parse_ttf_cmap(cmap: &[u8]) -> Result<HashMap<u32, u16>> {
         let rec = 4 + i * 8;
         let platform = u16::from_be_bytes([cmap[rec], cmap[rec + 1]]);
         let encoding = u16::from_be_bytes([cmap[rec + 2], cmap[rec + 3]]);
-        let off = u32::from_be_bytes([cmap[rec + 4], cmap[rec + 5], cmap[rec + 6], cmap[rec + 7]]) as usize;
+        let off = u32::from_be_bytes([cmap[rec + 4], cmap[rec + 5], cmap[rec + 6], cmap[rec + 7]])
+            as usize;
         if off + 2 > cmap.len() {
             continue;
         }
@@ -1545,9 +1709,20 @@ fn parse_ttf_cmap(cmap: &[u8]) -> Result<HashMap<u32, u16>> {
                 if rec + 12 > cmap.len() {
                     break;
                 }
-                let start = u32::from_be_bytes([cmap[rec], cmap[rec + 1], cmap[rec + 2], cmap[rec + 3]]);
-                let end = u32::from_be_bytes([cmap[rec + 4], cmap[rec + 5], cmap[rec + 6], cmap[rec + 7]]);
-                let start_gid = u32::from_be_bytes([cmap[rec + 8], cmap[rec + 9], cmap[rec + 10], cmap[rec + 11]]);
+                let start =
+                    u32::from_be_bytes([cmap[rec], cmap[rec + 1], cmap[rec + 2], cmap[rec + 3]]);
+                let end = u32::from_be_bytes([
+                    cmap[rec + 4],
+                    cmap[rec + 5],
+                    cmap[rec + 6],
+                    cmap[rec + 7],
+                ]);
+                let start_gid = u32::from_be_bytes([
+                    cmap[rec + 8],
+                    cmap[rec + 9],
+                    cmap[rec + 10],
+                    cmap[rec + 11],
+                ]);
                 for cp in start..=end {
                     if entries >= 131_072 {
                         break;
@@ -1574,9 +1749,16 @@ fn parse_ttf_cmap(cmap: &[u8]) -> Result<HashMap<u32, u16>> {
             let range_base = delta_base + seg_count * 2;
             if range_base + seg_count * 2 <= cmap.len() {
                 for s in 0..seg_count {
-                    let end_c = u16::from_be_bytes([cmap[end_base + s * 2], cmap[end_base + s * 2 + 1]]);
-                    let start_c = u16::from_be_bytes([cmap[start_base + s * 2], cmap[start_base + s * 2 + 1]]);
-                    let delta = i16::from_be_bytes([cmap[delta_base + s * 2], cmap[delta_base + s * 2 + 1]]);
+                    let end_c =
+                        u16::from_be_bytes([cmap[end_base + s * 2], cmap[end_base + s * 2 + 1]]);
+                    let start_c = u16::from_be_bytes([
+                        cmap[start_base + s * 2],
+                        cmap[start_base + s * 2 + 1],
+                    ]);
+                    let delta = i16::from_be_bytes([
+                        cmap[delta_base + s * 2],
+                        cmap[delta_base + s * 2 + 1],
+                    ]);
                     let ro_pos = range_base + s * 2;
                     let range_off = u16::from_be_bytes([cmap[ro_pos], cmap[ro_pos + 1]]) as usize;
                     if start_c == 0xFFFF && end_c == 0xFFFF {
@@ -1641,7 +1823,11 @@ impl SharedCustomFontCache {
         builder: &mut PdfBuilder,
         font_slot_seq: &mut usize,
     ) -> Result<&'a mut CachedCustomFont> {
-        if let Some(pos) = self.entries.iter().position(|e| e.raw_bytes.as_slice() == ttf_bytes) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.raw_bytes.as_slice() == ttf_bytes)
+        {
             return Ok(&mut self.entries[pos]);
         }
         let parsed = ParsedTtf::parse(ttf_bytes)?;
@@ -1668,8 +1854,14 @@ impl SharedCustomFontCache {
                 ]),
             ),
             (b"ItalicAngle".to_vec(), PdfVal::Int(0)),
-            (b"Ascent".to_vec(), PdfVal::Int((f64::from(parsed.ascender) * scale) as i64)),
-            (b"Descent".to_vec(), PdfVal::Int((f64::from(parsed.descender) * scale) as i64)),
+            (
+                b"Ascent".to_vec(),
+                PdfVal::Int((f64::from(parsed.ascender) * scale) as i64),
+            ),
+            (
+                b"Descent".to_vec(),
+                PdfVal::Int((f64::from(parsed.descender) * scale) as i64),
+            ),
             (
                 b"CapHeight".to_vec(),
                 PdfVal::Int((f64::from(parsed.ascender) * scale * 0.7) as i64),
@@ -1720,7 +1912,10 @@ impl SharedCustomFontCache {
                             (b"Supplement".to_vec(), PdfVal::Int(0)),
                         ]),
                     ),
-                    (b"FontDescriptor".to_vec(), PdfVal::obj_ref(entry.descriptor_id)),
+                    (
+                        b"FontDescriptor".to_vec(),
+                        PdfVal::obj_ref(entry.descriptor_id),
+                    ),
                     (b"CIDToGIDMap".to_vec(), PdfVal::name(b"Identity")),
                     (b"DW".to_vec(), PdfVal::Int(550)),
                     (b"W".to_vec(), PdfVal::Array(w_arr)),
@@ -1799,7 +1994,10 @@ fn prepare_overlay_text(
         for (gid, logical) in &shaped {
             hex_str.push_str(&format!("{gid:04X}"));
             total_units += u64::from(cached.parsed.glyph_width_1000(*gid));
-            cached.used_gids.entry(*gid).or_insert_with(|| logical.clone());
+            cached
+                .used_gids
+                .entry(*gid)
+                .or_insert_with(|| logical.clone());
         }
         hex_str.push('>');
         let fname = cached.font_name.clone();
@@ -1866,7 +2064,10 @@ fn prepare_overlay_text(
         let type3_id = builder.try_add_object(PdfVal::Dict(vec![
             (b"Type".to_vec(), PdfVal::name(b"Font")),
             (b"Subtype".to_vec(), PdfVal::name(b"Type3")),
-            (b"FontBBox".to_vec(), PdfVal::rect(0.0, -200.0, 1000.0, 800.0)),
+            (
+                b"FontBBox".to_vec(),
+                PdfVal::rect(0.0, -200.0, 1000.0, 800.0),
+            ),
             (
                 b"FontMatrix".to_vec(),
                 PdfVal::Array(vec![
@@ -2004,12 +2205,20 @@ fn page_visual_geometry(
     let page = builder.get_object(page_id);
     let mb = page
         .and_then(|p| p.dict_get(b"MediaBox"))
-        .and_then(|v| resolve_val_from_builder_or_base(builder, base_xref, v, max_depth).ok().flatten())
+        .and_then(|v| {
+            resolve_val_from_builder_or_base(builder, base_xref, v, max_depth)
+                .ok()
+                .flatten()
+        })
         .and_then(|v| parse_pdf_rect(&v))
         .unwrap_or((0.0, 0.0, 612.0, 792.0));
     let cb_opt = page
         .and_then(|p| p.dict_get(b"CropBox"))
-        .and_then(|v| resolve_val_from_builder_or_base(builder, base_xref, v, max_depth).ok().flatten())
+        .and_then(|v| {
+            resolve_val_from_builder_or_base(builder, base_xref, v, max_depth)
+                .ok()
+                .flatten()
+        })
         .and_then(|v| parse_pdf_rect(&v));
 
     // Effective visible box = MediaBox ∩ CropBox (ISO 32000-1 §14.11.2.1).
@@ -2137,19 +2346,41 @@ fn svg_to_pdf_ops(svg_bytes: &[u8], limits: Limits) -> Result<(f64, f64, String)
                         vb_h = nums[3];
                     }
                 } else {
-                    if let Some(w) = attrs.get("width").and_then(|s| parse_svg_numbers(s).first().copied()) {
-                        if w > 0.0 { vb_w = w; }
+                    if let Some(w) = attrs
+                        .get("width")
+                        .and_then(|s| parse_svg_numbers(s).first().copied())
+                    {
+                        if w > 0.0 {
+                            vb_w = w;
+                        }
                     }
-                    if let Some(h) = attrs.get("height").and_then(|s| parse_svg_numbers(s).first().copied()) {
-                        if h > 0.0 { vb_h = h; }
+                    if let Some(h) = attrs
+                        .get("height")
+                        .and_then(|s| parse_svg_numbers(s).first().copied())
+                    {
+                        if h > 0.0 {
+                            vb_h = h;
+                        }
                     }
                 }
             }
             "rect" => {
-                let x = attrs.get("x").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                let y = attrs.get("y").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                let w = attrs.get("width").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                let h = attrs.get("height").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let x = attrs
+                    .get("x")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let y = attrs
+                    .get("y")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let w = attrs
+                    .get("width")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let h = attrs
+                    .get("height")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
                 if w > 0.0 && h > 0.0 {
                     emit_svg_paint_prefix(&attrs, &mut ops)?;
                     ops.push_str(&format!("{x:.3} {y:.3} {w:.3} {h:.3} re\n"));
@@ -2157,23 +2388,50 @@ fn svg_to_pdf_ops(svg_bytes: &[u8], limits: Limits) -> Result<(f64, f64, String)
                 }
             }
             "line" => {
-                let x1 = attrs.get("x1").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                let y1 = attrs.get("y1").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                let x2 = attrs.get("x2").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                let y2 = attrs.get("y2").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let x1 = attrs
+                    .get("x1")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let y1 = attrs
+                    .get("y1")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let x2 = attrs
+                    .get("x2")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let y2 = attrs
+                    .get("y2")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
                 emit_svg_paint_prefix(&attrs, &mut ops)?;
                 ops.push_str(&format!("{x1:.3} {y1:.3} m {x2:.3} {y2:.3} l S\nQ\n"));
             }
             "circle" | "ellipse" => {
-                let cx = attrs.get("cx").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                let cy = attrs.get("cy").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                let cx = attrs
+                    .get("cx")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let cy = attrs
+                    .get("cy")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
                 let (rx, ry) = if tag_name == "circle" {
-                    let r = attrs.get("r").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                    let r = attrs
+                        .get("r")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0);
                     (r, r)
                 } else {
                     (
-                        attrs.get("rx").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0),
-                        attrs.get("ry").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0),
+                        attrs
+                            .get("rx")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0),
+                        attrs
+                            .get("ry")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0),
                     )
                 };
                 if rx > 0.0 && ry > 0.0 {
@@ -2187,11 +2445,32 @@ fn svg_to_pdf_ops(svg_bytes: &[u8], limits: Limits) -> Result<(f64, f64, String)
                          {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\n\
                          {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\n\
                          {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\nh\n",
-                        cx + rx, cy,
-                        cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry,
-                        cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy,
-                        cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry,
-                        cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy,
+                        cx + rx,
+                        cy,
+                        cx + rx,
+                        cy + ky,
+                        cx + kx,
+                        cy + ry,
+                        cx,
+                        cy + ry,
+                        cx - kx,
+                        cy + ry,
+                        cx - rx,
+                        cy + ky,
+                        cx - rx,
+                        cy,
+                        cx - rx,
+                        cy - ky,
+                        cx - kx,
+                        cy - ry,
+                        cx,
+                        cy - ry,
+                        cx + kx,
+                        cy - ry,
+                        cx + rx,
+                        cy - ky,
+                        cx + rx,
+                        cy,
                     ));
                     emit_svg_paint_suffix(&attrs, &mut ops)?;
                 }
@@ -2250,7 +2529,11 @@ fn parse_xml_attrs(s: &str) -> HashMap<String, String> {
             i += 1;
         }
         let key_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
             i += 1;
         }
         if i == key_start {
@@ -2294,21 +2577,27 @@ fn parse_svg_numbers(s: &str) -> Vec<f64> {
         if ch.is_ascii_digit() || matches!(ch, '.' | '+' | '-' | 'e' | 'E') {
             if (ch == '-' || ch == '+') && !cur.is_empty() && !cur.ends_with(['e', 'E']) {
                 if let Ok(v) = cur.parse::<f64>() {
-                    if v.is_finite() { out.push(v); }
+                    if v.is_finite() {
+                        out.push(v);
+                    }
                 }
                 cur.clear();
             }
             cur.push(ch);
         } else if !cur.is_empty() {
             if let Ok(v) = cur.parse::<f64>() {
-                if v.is_finite() { out.push(v); }
+                if v.is_finite() {
+                    out.push(v);
+                }
             }
             cur.clear();
         }
     }
     if !cur.is_empty() {
         if let Ok(v) = cur.parse::<f64>() {
-            if v.is_finite() { out.push(v); }
+            if v.is_finite() {
+                out.push(v);
+            }
         }
     }
     out
@@ -2348,7 +2637,9 @@ fn parse_svg_color(val: &str) -> Result<Option<[f64; 3]>> {
                 f64::from(bl) / 255.0,
             ]));
         }
-        return Err(Error::InvalidPdf(format!("malformed SVG hex color '{val}'")));
+        return Err(Error::InvalidPdf(format!(
+            "malformed SVG hex color '{val}'"
+        )));
     }
     Ok(Some(match v.as_str() {
         "black" => [0.0, 0.0, 0.0],
@@ -2372,7 +2663,10 @@ fn emit_svg_paint_prefix(attrs: &HashMap<String, String>, ops: &mut String) -> R
             ops.push_str(&format!("{r:.3} {g:.3} {b:.3} RG\n"));
         }
     }
-    if let Some(sw) = attrs.get("stroke-width").and_then(|s| s.parse::<f64>().ok()) {
+    if let Some(sw) = attrs
+        .get("stroke-width")
+        .and_then(|s| s.parse::<f64>().ok())
+    {
         if sw.is_finite() && sw > 0.0 {
             ops.push_str(&format!("{sw:.3} w\n"));
         }
@@ -2381,7 +2675,8 @@ fn emit_svg_paint_prefix(attrs: &HashMap<String, String>, ops: &mut String) -> R
 }
 
 fn emit_svg_paint_suffix(attrs: &HashMap<String, String>, ops: &mut String) -> Result<()> {
-    let has_fill = parse_svg_color(attrs.get("fill").map(String::as_str).unwrap_or("black"))?.is_some();
+    let has_fill =
+        parse_svg_color(attrs.get("fill").map(String::as_str).unwrap_or("black"))?.is_some();
     let has_stroke = match attrs.get("stroke") {
         Some(s) => parse_svg_color(s)?.is_some(),
         None => false,
@@ -2447,44 +2742,79 @@ fn svg_path_d_to_pdf(d: &str) -> String {
             b'M' | b'm' => {
                 let Some(x) = read_num(&mut i) else { break };
                 let Some(y) = read_num(&mut i) else { break };
-                if cmd == b'm' { cx += x; cy += y; } else { cx = x; cy = y; }
-                sx = cx; sy = cy;
+                if cmd == b'm' {
+                    cx += x;
+                    cy += y;
+                } else {
+                    cx = x;
+                    cy = y;
+                }
+                sx = cx;
+                sy = cy;
                 ops.push_str(&format!("{cx:.3} {cy:.3} m\n"));
                 cmd = if cmd == b'm' { b'l' } else { b'L' };
             }
             b'L' | b'l' => {
                 let Some(x) = read_num(&mut i) else { break };
                 let Some(y) = read_num(&mut i) else { break };
-                if cmd == b'l' { cx += x; cy += y; } else { cx = x; cy = y; }
+                if cmd == b'l' {
+                    cx += x;
+                    cy += y;
+                } else {
+                    cx = x;
+                    cy = y;
+                }
                 ops.push_str(&format!("{cx:.3} {cy:.3} l\n"));
             }
             b'H' | b'h' => {
                 let Some(x) = read_num(&mut i) else { break };
-                if cmd == b'h' { cx += x; } else { cx = x; }
+                if cmd == b'h' {
+                    cx += x;
+                } else {
+                    cx = x;
+                }
                 ops.push_str(&format!("{cx:.3} {cy:.3} l\n"));
             }
             b'V' | b'v' => {
                 let Some(y) = read_num(&mut i) else { break };
-                if cmd == b'v' { cy += y; } else { cy = y; }
+                if cmd == b'v' {
+                    cy += y;
+                } else {
+                    cy = y;
+                }
                 ops.push_str(&format!("{cx:.3} {cy:.3} l\n"));
             }
             b'C' | b'c' => {
                 let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x), Some(y)) = (
-                    read_num(&mut i), read_num(&mut i), read_num(&mut i),
-                    read_num(&mut i), read_num(&mut i), read_num(&mut i),
-                ) else { break };
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                ) else {
+                    break;
+                };
                 let (ax1, ay1, ax2, ay2, ax, ay) = if cmd == b'c' {
                     (cx + x1, cy + y1, cx + x2, cy + y2, cx + x, cy + y)
                 } else {
                     (x1, y1, x2, y2, x, y)
                 };
-                cx = ax; cy = ay;
-                ops.push_str(&format!("{ax1:.3} {ay1:.3} {ax2:.3} {ay2:.3} {ax:.3} {ay:.3} c\n"));
+                cx = ax;
+                cy = ay;
+                ops.push_str(&format!(
+                    "{ax1:.3} {ay1:.3} {ax2:.3} {ay2:.3} {ax:.3} {ay:.3} c\n"
+                ));
             }
             b'Q' | b'q' => {
                 let (Some(qx), Some(qy), Some(x), Some(y)) = (
-                    read_num(&mut i), read_num(&mut i), read_num(&mut i), read_num(&mut i),
-                ) else { break };
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                    read_num(&mut i),
+                ) else {
+                    break;
+                };
                 let (aqx, aqy, ax, ay) = if cmd == b'q' {
                     (cx + qx, cy + qy, cx + x, cy + y)
                 } else {
@@ -2495,12 +2825,16 @@ fn svg_path_d_to_pdf(d: &str) -> String {
                 let c1y = cy + (2.0 / 3.0) * (aqy - cy);
                 let c2x = ax + (2.0 / 3.0) * (aqx - ax);
                 let c2y = ay + (2.0 / 3.0) * (aqy - ay);
-                cx = ax; cy = ay;
-                ops.push_str(&format!("{c1x:.3} {c1y:.3} {c2x:.3} {c2y:.3} {ax:.3} {ay:.3} c\n"));
+                cx = ax;
+                cy = ay;
+                ops.push_str(&format!(
+                    "{c1x:.3} {c1y:.3} {c2x:.3} {c2y:.3} {ax:.3} {ay:.3} c\n"
+                ));
             }
             b'Z' | b'z' => {
                 ops.push_str("h\n");
-                cx = sx; cy = sy;
+                cx = sx;
+                cy = sy;
                 cmd = b' ';
             }
             _ => break,
@@ -2519,8 +2853,16 @@ fn create_ocg(
     show_on_screen: bool,
     show_on_print: bool,
 ) -> Result<CreatedOcg> {
-    let view_state = if show_on_screen { b"ON".as_slice() } else { b"OFF".as_slice() };
-    let print_state = if show_on_print { b"ON".as_slice() } else { b"OFF".as_slice() };
+    let view_state = if show_on_screen {
+        b"ON".as_slice()
+    } else {
+        b"OFF".as_slice()
+    };
+    let print_state = if show_on_print {
+        b"ON".as_slice()
+    } else {
+        b"OFF".as_slice()
+    };
     let usage = PdfVal::Dict(vec![
         (
             b"View".to_vec(),
@@ -2535,12 +2877,12 @@ fn create_ocg(
         (b"Type".to_vec(), PdfVal::name(b"OCG")),
         (b"Name".to_vec(), PdfVal::text_str(kind.ocg_label())),
         (b"Usage".to_vec(), usage),
-        (b"WathaeqOverlayKind".to_vec(), PdfVal::name(kind.pdf_name())),
+        (
+            b"WathaeqOverlayKind".to_vec(),
+            PdfVal::name(kind.pdf_name()),
+        ),
     ]))?;
-    Ok(CreatedOcg {
-        id,
-        show_on_screen,
-    })
+    Ok(CreatedOcg { id, show_on_screen })
 }
 
 /// Merge newly created Wathaeq OCGs into any existing catalog `/OCProperties` dictionary without
@@ -2600,12 +2942,18 @@ pub(crate) fn merge_oc_properties(
     as_arr.push(PdfVal::Dict(vec![
         (b"Event".to_vec(), PdfVal::name(b"View")),
         (b"OCGs".to_vec(), PdfVal::Array(new_refs.clone())),
-        (b"Category".to_vec(), PdfVal::Array(vec![PdfVal::name(b"View")])),
+        (
+            b"Category".to_vec(),
+            PdfVal::Array(vec![PdfVal::name(b"View")]),
+        ),
     ]));
     as_arr.push(PdfVal::Dict(vec![
         (b"Event".to_vec(), PdfVal::name(b"Print")),
         (b"OCGs".to_vec(), PdfVal::Array(new_refs)),
-        (b"Category".to_vec(), PdfVal::Array(vec![PdfVal::name(b"Print")])),
+        (
+            b"Category".to_vec(),
+            PdfVal::Array(vec![PdfVal::name(b"Print")]),
+        ),
     ]));
 
     d_dict.dict_set(b"Order", PdfVal::Array(order));
@@ -2641,9 +2989,10 @@ fn ensure_page_resources_dict(
     match existing {
         Some(PdfVal::Dict(_)) => Ok(()),
         Some(ref_val @ PdfVal::Ref(_, _)) => {
-            let resolved = resolve_val_from_builder_or_base(builder, base_xref, &ref_val, max_depth)?
-                .filter(|v| matches!(v, PdfVal::Dict(_)))
-                .unwrap_or_else(|| PdfVal::Dict(Vec::new()));
+            let resolved =
+                resolve_val_from_builder_or_base(builder, base_xref, &ref_val, max_depth)?
+                    .filter(|v| matches!(v, PdfVal::Dict(_)))
+                    .unwrap_or_else(|| PdfVal::Dict(Vec::new()));
             if let Some(p) = builder.get_object_mut(page_id) {
                 p.dict_set(b"Resources", resolved);
             }
@@ -2683,7 +3032,10 @@ fn ensure_resource_subdict(
     };
     if let Some(page) = builder.get_object_mut(page_id) {
         if let Some(entries) = page.dict_entries_mut() {
-            if let Some((_, res)) = entries.iter_mut().find(|(k, _)| k.as_slice() == b"Resources") {
+            if let Some((_, res)) = entries
+                .iter_mut()
+                .find(|(k, _)| k.as_slice() == b"Resources")
+            {
                 res.dict_set(sub_key, replacement);
             }
         }
@@ -2698,7 +3050,9 @@ fn next_collision_free_overlay_names(
     page_id: u32,
     seq: &mut usize,
 ) -> (String, String) {
-    let res = builder.get_object(page_id).and_then(|p| p.dict_get(b"Resources"));
+    let res = builder
+        .get_object(page_id)
+        .and_then(|p| p.dict_get(b"Resources"));
     let xobj_dict = res.and_then(|r| r.dict_get(b"XObject"));
     let prop_dict = res.and_then(|r| r.dict_get(b"Properties"));
     loop {
@@ -2760,7 +3114,8 @@ fn resolve_flat_contents(
                     let oid = ObjectIdentifier::new(id, i32::from(gen));
                     if let Some(HObject::Array(arr)) = xref.get::<HObject<'_>>(oid) {
                         for elem in arr.raw_iter() {
-                            let converted = convert_maybe_ref_preserving(elem, depth + 1, max_depth)?;
+                            let converted =
+                                convert_maybe_ref_preserving(elem, depth + 1, max_depth)?;
                             flatten_val(builder, base_xref, converted, depth + 1, max_depth, out)?;
                         }
                         return Ok(());
@@ -2801,12 +3156,21 @@ fn attach_form_overlay_to_page(
 
     if let Some(page) = builder.get_object_mut(page_id) {
         if let Some(entries) = page.dict_entries_mut() {
-            if let Some((_, res_val)) = entries.iter_mut().find(|(k, _)| k.as_slice() == b"Resources") {
+            if let Some((_, res_val)) = entries
+                .iter_mut()
+                .find(|(k, _)| k.as_slice() == b"Resources")
+            {
                 if let Some(res_entries) = res_val.dict_entries_mut() {
-                    if let Some((_, xdict)) = res_entries.iter_mut().find(|(k, _)| k.as_slice() == b"XObject") {
+                    if let Some((_, xdict)) = res_entries
+                        .iter_mut()
+                        .find(|(k, _)| k.as_slice() == b"XObject")
+                    {
                         xdict.dict_set(xobj_name.as_bytes(), PdfVal::obj_ref(form_id));
                     }
-                    if let Some((_, pdict)) = res_entries.iter_mut().find(|(k, _)| k.as_slice() == b"Properties") {
+                    if let Some((_, pdict)) = res_entries
+                        .iter_mut()
+                        .find(|(k, _)| k.as_slice() == b"Properties")
+                    {
                         pdict.dict_set(prop_name.as_bytes(), PdfVal::obj_ref(ocg_id));
                     }
                 }
@@ -2814,15 +3178,17 @@ fn attach_form_overlay_to_page(
         }
     }
 
-    let draw_ops = format!(
-        "q\n/Artifact BMC\n/OC /{prop_name} BDC\n/{xobj_name} Do\nEMC\nEMC\nQ\n"
-    );
+    let draw_ops =
+        format!("q\n/Artifact BMC\n/OC /{prop_name} BDC\n/{xobj_name} Do\nEMC\nEMC\nQ\n");
     let draw_compressed = miniz_oxide::deflate::compress_to_vec_zlib(draw_ops.as_bytes(), 6);
     let draw_stream_id = builder.try_add_object(PdfVal::Stream {
         dict: vec![
             (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
             (b"WathaeqOverlayStream".to_vec(), PdfVal::Bool(true)),
-            (b"WathaeqOverlayKind".to_vec(), PdfVal::name(kind.pdf_name())),
+            (
+                b"WathaeqOverlayKind".to_vec(),
+                PdfVal::name(kind.pdf_name()),
+            ),
         ],
         data: draw_compressed,
     })?;
@@ -2838,14 +3204,20 @@ fn attach_form_overlay_to_page(
         let q_id = builder.try_add_object(PdfVal::Stream {
             dict: vec![
                 (b"WathaeqOverlayStream".to_vec(), PdfVal::Bool(true)),
-                (b"WathaeqOverlayKind".to_vec(), PdfVal::name(kind.pdf_name())),
+                (
+                    b"WathaeqOverlayKind".to_vec(),
+                    PdfVal::name(kind.pdf_name()),
+                ),
             ],
             data: prefix_ops.into_bytes(),
         })?;
         let big_q_id = builder.try_add_object(PdfVal::Stream {
             dict: vec![
                 (b"WathaeqOverlayStream".to_vec(), PdfVal::Bool(true)),
-                (b"WathaeqOverlayKind".to_vec(), PdfVal::name(kind.pdf_name())),
+                (
+                    b"WathaeqOverlayKind".to_vec(),
+                    PdfVal::name(kind.pdf_name()),
+                ),
             ],
             data: b"\nQ\n".to_vec(),
         })?;
@@ -2930,9 +3302,21 @@ pub(crate) fn apply_overlays_to_builder(
                     };
 
                     let slots: [(&str, f64, u8); 6] = [
-                        (hl_raw, h - f64::from(cfg.margin_y) - f64::from(font_size), 0),
-                        (&cfg.header_center, h - f64::from(cfg.margin_y) - f64::from(font_size), 1),
-                        (hr_raw, h - f64::from(cfg.margin_y) - f64::from(font_size), 2),
+                        (
+                            hl_raw,
+                            h - f64::from(cfg.margin_y) - f64::from(font_size),
+                            0,
+                        ),
+                        (
+                            &cfg.header_center,
+                            h - f64::from(cfg.margin_y) - f64::from(font_size),
+                            1,
+                        ),
+                        (
+                            hr_raw,
+                            h - f64::from(cfg.margin_y) - f64::from(font_size),
+                            2,
+                        ),
                         (fl_raw, f64::from(cfg.margin_y), 0),
                         (&cfg.footer_center, f64::from(cfg.margin_y), 1),
                         (fr_raw, f64::from(cfg.margin_y), 2),
@@ -3079,7 +3463,8 @@ pub(crate) fn apply_overlays_to_builder(
                     }
                     WatermarkContent::Svg { bytes } => {
                         let (sw, sh, svg_ops) = svg_to_pdf_ops(bytes, limits)?;
-                        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(svg_ops.as_bytes(), 6);
+                        let compressed =
+                            miniz_oxide::deflate::compress_to_vec_zlib(svg_ops.as_bytes(), 6);
                         let fid = builder.try_add_object(PdfVal::Stream {
                             dict: vec![
                                 (b"Type".to_vec(), PdfVal::name(b"XObject")),
@@ -3169,7 +3554,14 @@ pub(crate) fn apply_overlays_to_builder(
                                 ));
                             }
                         }
-                        (WatermarkContent::Image { .. }, PreparedWatermarkAsset::XObj { id, width: iw, height: ih }) => {
+                        (
+                            WatermarkContent::Image { .. },
+                            PreparedWatermarkAsset::XObj {
+                                id,
+                                width: iw,
+                                height: ih,
+                            },
+                        ) => {
                             xobjs.push((b"Im0".to_vec(), PdfVal::obj_ref(*id)));
                             let base_fit = (w * 0.5 / iw).min(h * 0.5 / ih);
                             let draw_w = iw * base_fit * scale;
@@ -3185,7 +3577,11 @@ pub(crate) fn apply_overlays_to_builder(
                         }
                         (
                             WatermarkContent::PdfPage { .. } | WatermarkContent::Svg { .. },
-                            PreparedWatermarkAsset::XObj { id, width: fw, height: fh },
+                            PreparedWatermarkAsset::XObj {
+                                id,
+                                width: fw,
+                                height: fh,
+                            },
                         ) => {
                             xobjs.push((b"Wm0".to_vec(), PdfVal::obj_ref(*id)));
                             let base_fit = (w * 0.6 / fw).min(h * 0.6 / fh) * scale;
@@ -3287,8 +3683,13 @@ pub(crate) fn apply_overlays_to_builder(
                     let m = f64::from(cfg.margin.max(4.0));
                     let (x_pos, y_pos) = match cfg.position {
                         BatesPosition::TopLeft => (m, h - m - f64::from(font_size)),
-                        BatesPosition::TopCenter => ((w - prep.width_pt) * 0.5, h - m - f64::from(font_size)),
-                        BatesPosition::TopRight => ((w - m - prep.width_pt).max(0.0), h - m - f64::from(font_size)),
+                        BatesPosition::TopCenter => {
+                            ((w - prep.width_pt) * 0.5, h - m - f64::from(font_size))
+                        }
+                        BatesPosition::TopRight => (
+                            (w - m - prep.width_pt).max(0.0),
+                            h - m - f64::from(font_size),
+                        ),
                         BatesPosition::BottomLeft => (m, m),
                         BatesPosition::BottomCenter => ((w - prep.width_pt) * 0.5, m),
                         BatesPosition::BottomRight => ((w - m - prep.width_pt).max(0.0), m),
@@ -3364,14 +3765,20 @@ fn build_overlay_form(
             (b"Type".to_vec(), PdfVal::name(b"XObject")),
             (b"Subtype".to_vec(), PdfVal::name(b"Form")),
             (b"FormType".to_vec(), PdfVal::Int(1)),
-            (b"BBox".to_vec(), PdfVal::rect(bbox.0, bbox.1, bbox.2, bbox.3)),
+            (
+                b"BBox".to_vec(),
+                PdfVal::rect(bbox.0, bbox.1, bbox.2, bbox.3),
+            ),
             (
                 b"Matrix".to_vec(),
                 PdfVal::Array(matrix.iter().map(|&v| PdfVal::Real(v)).collect()),
             ),
             (b"Resources".to_vec(), PdfVal::Dict(resources)),
             (b"OC".to_vec(), PdfVal::obj_ref(ocg_id)),
-            (b"WathaeqOverlayKind".to_vec(), PdfVal::name(kind.pdf_name())),
+            (
+                b"WathaeqOverlayKind".to_vec(),
+                PdfVal::name(kind.pdf_name()),
+            ),
             (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
         ],
         data: compressed,
@@ -3432,11 +3839,8 @@ pub fn apply_bates_batch(
             (String::new(), String::new(), counter)
         };
 
-        let stamped_bytes = apply_overlays_compact_preserving(
-            doc,
-            &[OverlayLayer::Bates(local_cfg)],
-            limits,
-        )?;
+        let stamped_bytes =
+            apply_overlays_compact_preserving(doc, &[OverlayLayer::Bates(local_cfg)], limits)?;
         outputs.push(stamped_bytes);
 
         counter = next_counter;
@@ -3470,10 +3874,7 @@ fn matches_overlay_kind(val: &PdfVal, kind_filter: Option<OverlayKind>) -> bool 
 /// `/Resources /XObject` & `/Resources /Properties` entries, draw & shrink `q`/`Q` wrapper
 /// streams, and matching Wathaeq OCGs from `/Catalog /OCProperties`, while preserving all
 /// original page content, unrelated OCGs, non-matching overlay layers, bookmarks, and metadata!
-pub fn strip_wathaeq_overlays(
-    doc: &Document,
-    kind_filter: Option<OverlayKind>,
-) -> Result<Vec<u8>> {
+pub fn strip_wathaeq_overlays(doc: &Document, kind_filter: Option<OverlayKind>) -> Result<Vec<u8>> {
     strip_wathaeq_overlays_with_options(doc, kind_filter, false)
 }
 
@@ -3538,7 +3939,9 @@ pub fn strip_wathaeq_overlays_with_options(
     // Also identify any Wathaeq OCGs matching `kind_filter` inside `/Catalog /OCProperties`
     // and prune ONLY those OCGs while preserving all unrelated document OCGs!
     if let Some(ocp_val) = catalog.dict_remove(b"OCProperties") {
-        if let Some(cleaned) = prune_oc_properties(&mut builder, ocp_val, kind_filter, &removed_ocg_ids) {
+        if let Some(cleaned) =
+            prune_oc_properties(&mut builder, ocp_val, kind_filter, &removed_ocg_ids)
+        {
             catalog.dict_set(b"OCProperties", cleaned);
         }
     }
@@ -3625,14 +4028,23 @@ fn strip_page_overlays(
     // Remove matching resource entries from `/Resources /XObject` and `/Resources /Properties`.
     if let Some(page) = builder.get_object_mut(page_id) {
         if let Some(entries) = page.dict_entries_mut() {
-            if let Some((_, res)) = entries.iter_mut().find(|(k, _)| k.as_slice() == b"Resources") {
+            if let Some((_, res)) = entries
+                .iter_mut()
+                .find(|(k, _)| k.as_slice() == b"Resources")
+            {
                 if let Some(res_entries) = res.dict_entries_mut() {
-                    if let Some((_, xdict)) = res_entries.iter_mut().find(|(k, _)| k.as_slice() == b"XObject") {
+                    if let Some((_, xdict)) = res_entries
+                        .iter_mut()
+                        .find(|(k, _)| k.as_slice() == b"XObject")
+                    {
                         if let Some(xe) = xdict.dict_entries_mut() {
                             xe.retain(|(k, _)| !remove_xobj_names.contains(k));
                         }
                     }
-                    if let Some((_, pdict)) = res_entries.iter_mut().find(|(k, _)| k.as_slice() == b"Properties") {
+                    if let Some((_, pdict)) = res_entries
+                        .iter_mut()
+                        .find(|(k, _)| k.as_slice() == b"Properties")
+                    {
                         if let Some(pe) = pdict.dict_entries_mut() {
                             pe.retain(|(k, _)| !remove_prop_names.contains(k));
                         }
@@ -3716,7 +4128,10 @@ fn prune_oc_properties(
 
     if let Some(d_raw) = ocp.dict_remove(b"D") {
         let mut d_dict = match d_raw {
-            PdfVal::Ref(id, _) => builder.get_object(id).cloned().unwrap_or_else(|| PdfVal::Dict(Vec::new())),
+            PdfVal::Ref(id, _) => builder
+                .get_object(id)
+                .cloned()
+                .unwrap_or_else(|| PdfVal::Dict(Vec::new())),
             other => other,
         };
         for key in [b"Order".as_slice(), b"ON".as_slice(), b"OFF".as_slice()] {
@@ -3778,13 +4193,11 @@ pub fn count_wathaeq_overlays(doc: &Document, page_idx: usize) -> Result<usize> 
     let xref = doc.raw_pdf().xref();
     for (_, val) in xobjs.entries() {
         let dict = match val {
-            MaybeRef::Ref(r) => xref
-                .get::<HObject<'_>>(r.into())
-                .and_then(|o| match o {
-                    HObject::Stream(s) => Some(s.dict().clone()),
-                    HObject::Dict(d) => Some(d),
-                    _ => None,
-                }),
+            MaybeRef::Ref(r) => xref.get::<HObject<'_>>(r.into()).and_then(|o| match o {
+                HObject::Stream(s) => Some(s.dict().clone()),
+                HObject::Dict(d) => Some(d),
+                _ => None,
+            }),
             MaybeRef::NotRef(HObject::Dict(d)) => Some(d),
             _ => None,
         };
@@ -4043,10 +4456,22 @@ mod tests {
 
         let reopened = Document::open(inc2, Limits::standalone()).unwrap();
         let text = reopened.page_text(0).unwrap().text.clone();
-        assert!(text.contains("Part One Body"), "indirect /Resources & /Contents array stream 1 must survive");
-        assert!(text.contains("Part Two Body"), "indirect /Contents array stream 2 must survive");
-        assert!(text.contains("STAMP-1"), "first visible overlay must survive second save without collision");
-        assert!(!text.contains("PRINT-ONLY"), "show_on_screen=false overlay must be hidden in view state (/D /OFF)");
+        assert!(
+            text.contains("Part One Body"),
+            "indirect /Resources & /Contents array stream 1 must survive"
+        );
+        assert!(
+            text.contains("Part Two Body"),
+            "indirect /Contents array stream 2 must survive"
+        );
+        assert!(
+            text.contains("STAMP-1"),
+            "first visible overlay must survive second save without collision"
+        );
+        assert!(
+            !text.contains("PRINT-ONLY"),
+            "show_on_screen=false overlay must be hidden in view state (/D /OFF)"
+        );
         assert!(text.contains("B-001"), "second overlay must be present");
         assert_eq!(count_wathaeq_overlays(&reopened, 0).unwrap(), 3);
 
@@ -4055,17 +4480,40 @@ mod tests {
         let cat = xref.get::<HDict<'_>>(xref.root_id()).unwrap();
         let ocp = cat.get::<HDict<'_>>(b"OCProperties").unwrap();
         let ocgs = ocp.get::<HArray<'_>>(b"OCGs").unwrap();
-        assert_eq!(ocgs.raw_iter().count(), 4, "existing OCG + 3 new overlay OCGs must all be present");
+        assert_eq!(
+            ocgs.raw_iter().count(),
+            4,
+            "existing OCG + 3 new overlay OCGs must all be present"
+        );
         let d_dict = ocp.get::<HDict<'_>>(b"D").unwrap();
-        assert!(d_dict.get::<HArray<'_>>(b"OFF").is_some(), "view-hidden OCG must be listed in /OFF");
-        assert!(d_dict.get::<HArray<'_>>(b"AS").is_some(), "View/Print /AS usage rules must be emitted");
+        assert!(
+            d_dict.get::<HArray<'_>>(b"OFF").is_some(),
+            "view-hidden OCG must be listed in /OFF"
+        );
+        assert!(
+            d_dict.get::<HArray<'_>>(b"AS").is_some(),
+            "View/Print /AS usage rules must be emitted"
+        );
 
         // Stripping Wathaeq overlays must preserve the original unrelated OCG!
         let stripped = strip_wathaeq_overlays(&reopened, None).unwrap();
         let clean = Document::open(stripped, Limits::standalone()).unwrap();
-        let clean_cat = clean.raw_pdf().xref().get::<HDict<'_>>(clean.raw_pdf().xref().root_id()).unwrap();
-        let clean_ocp = clean_cat.get::<HDict<'_>>(b"OCProperties").expect("unrelated OCG must survive strip");
-        assert_eq!(clean_ocp.get::<HArray<'_>>(b"OCGs").unwrap().raw_iter().count(), 1);
+        let clean_cat = clean
+            .raw_pdf()
+            .xref()
+            .get::<HDict<'_>>(clean.raw_pdf().xref().root_id())
+            .unwrap();
+        let clean_ocp = clean_cat
+            .get::<HDict<'_>>(b"OCProperties")
+            .expect("unrelated OCG must survive strip");
+        assert_eq!(
+            clean_ocp
+                .get::<HArray<'_>>(b"OCGs")
+                .unwrap()
+                .raw_iter()
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -4095,11 +4543,26 @@ mod tests {
         let saved = session.save_bytes(SaveMode::Compact).unwrap();
         let reopened = Document::open(saved, Limits::standalone()).unwrap();
         let text0 = reopened.page_text(0).unwrap().text.clone();
-        assert!(!text0.contains('?'), "Arabic overlay text must NEVER degrade to '?': {text0}");
-        assert!(text0.contains('١'), "RTL page number must preserve Arabic-Indic ١: {text0}");
-        assert!(text0.contains('٢'), "RTL total pages must preserve Arabic-Indic ٢: {text0}");
-        assert!(text0.contains("وثيقة") || text0.contains("رسمية"), "Arabic header must extract cleanly: {text0}");
-        assert!(text0.contains("سري"), "Arabic watermark must extract cleanly: {text0}");
+        assert!(
+            !text0.contains('?'),
+            "Arabic overlay text must NEVER degrade to '?': {text0}"
+        );
+        assert!(
+            text0.contains('١'),
+            "RTL page number must preserve Arabic-Indic ١: {text0}"
+        );
+        assert!(
+            text0.contains('٢'),
+            "RTL total pages must preserve Arabic-Indic ٢: {text0}"
+        );
+        assert!(
+            text0.contains("وثيقة") || text0.contains("رسمية"),
+            "Arabic header must extract cleanly: {text0}"
+        );
+        assert!(
+            text0.contains("سري"),
+            "Arabic watermark must extract cleanly: {text0}"
+        );
     }
 
     #[test]
@@ -4142,20 +4605,53 @@ mod tests {
     #[test]
     fn bates_batch_deduplicates_pages_checks_overflow_and_preserves_metadata_and_bookmarks() {
         let mut p = WPdf::new();
-        p.catalog(WRef::new(1)).pages(WRef::new(2)).outlines(WRef::new(7));
-        p.pages(WRef::new(2)).kids([WRef::new(3), WRef::new(5)]).count(2);
+        p.catalog(WRef::new(1))
+            .pages(WRef::new(2))
+            .outlines(WRef::new(7));
+        p.pages(WRef::new(2))
+            .kids([WRef::new(3), WRef::new(5)])
+            .count(2);
         p.type1_font(WRef::new(9)).base_font(Name(b"Helvetica"));
         let mut c1 = Content::new();
-        c1.begin_text().set_font(Name(b"F1"), 12.0).next_line(72.0, 700.0).show(Str(b"Doc1P1")).end_text();
+        c1.begin_text()
+            .set_font(Name(b"F1"), 12.0)
+            .next_line(72.0, 700.0)
+            .show(Str(b"Doc1P1"))
+            .end_text();
         p.stream(WRef::new(4), &c1.finish());
-        p.page(WRef::new(3)).parent(WRef::new(2)).media_box(WRect::new(0.0, 0.0, 612.0, 792.0)).contents(WRef::new(4)).resources().fonts().pair(Name(b"F1"), WRef::new(9));
+        p.page(WRef::new(3))
+            .parent(WRef::new(2))
+            .media_box(WRect::new(0.0, 0.0, 612.0, 792.0))
+            .contents(WRef::new(4))
+            .resources()
+            .fonts()
+            .pair(Name(b"F1"), WRef::new(9));
         let mut c2 = Content::new();
-        c2.begin_text().set_font(Name(b"F1"), 12.0).next_line(72.0, 700.0).show(Str(b"Doc1P2")).end_text();
+        c2.begin_text()
+            .set_font(Name(b"F1"), 12.0)
+            .next_line(72.0, 700.0)
+            .show(Str(b"Doc1P2"))
+            .end_text();
         p.stream(WRef::new(6), &c2.finish());
-        p.page(WRef::new(5)).parent(WRef::new(2)).media_box(WRect::new(0.0, 0.0, 612.0, 792.0)).contents(WRef::new(6)).resources().fonts().pair(Name(b"F1"), WRef::new(9));
-        p.outline(WRef::new(7)).first(WRef::new(8)).last(WRef::new(8)).count(1);
-        p.outline_item(WRef::new(8)).parent(WRef::new(7)).title(pdf_writer::TextStr("Bookmark Kept")).dest().page(WRef::new(3)).fit();
-        p.document_info(WRef::new(10)).title(pdf_writer::TextStr("Legal Exhibit"));
+        p.page(WRef::new(5))
+            .parent(WRef::new(2))
+            .media_box(WRect::new(0.0, 0.0, 612.0, 792.0))
+            .contents(WRef::new(6))
+            .resources()
+            .fonts()
+            .pair(Name(b"F1"), WRef::new(9));
+        p.outline(WRef::new(7))
+            .first(WRef::new(8))
+            .last(WRef::new(8))
+            .count(1);
+        p.outline_item(WRef::new(8))
+            .parent(WRef::new(7))
+            .title(pdf_writer::TextStr("Bookmark Kept"))
+            .dest()
+            .page(WRef::new(3))
+            .fit();
+        p.document_info(WRef::new(10))
+            .title(pdf_writer::TextStr("Legal Exhibit"));
         let d1 = Document::open(p.finish(), Limits::standalone()).unwrap();
         let d2 = Document::open(make_pdf(&["F2P1", "F2P2"]), Limits::standalone()).unwrap();
 
@@ -4168,9 +4664,12 @@ mod tests {
             pages: Some(vec![0, 0, 1]),
             ..Default::default()
         };
-        let (outputs, log) =
-            apply_bates_batch(&[(&d1, "Exhibit1.pdf"), (&d2, "Exhibit2.pdf")], &cfg, Limits::standalone())
-                .expect("bates batch");
+        let (outputs, log) = apply_bates_batch(
+            &[(&d1, "Exhibit1.pdf"), (&d2, "Exhibit2.pdf")],
+            &cfg,
+            Limits::standalone(),
+        )
+        .expect("bates batch");
 
         assert_eq!(log.entries[0].stamped_pages, 2);
         assert_eq!(log.entries[0].first_bates, "CASE-0001-A");
@@ -4180,7 +4679,11 @@ mod tests {
         assert_eq!(log.next_number, 5);
 
         let out1 = Document::open(outputs[0].clone(), Limits::standalone()).unwrap();
-        assert_eq!(out1.outline().len(), 1, "bates batch must preserve bookmarks");
+        assert_eq!(
+            out1.outline().len(),
+            1,
+            "bates batch must preserve bookmarks"
+        );
         assert_eq!(out1.outline()[0].title, "Bookmark Kept");
         assert_eq!(out1.metadata().title.as_deref(), Some("Legal Exhibit"));
 
@@ -4191,7 +4694,11 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            apply_bates_batch(&[(&d1, "Overflow.pdf")], &overflow_cfg, Limits::standalone()),
+            apply_bates_batch(
+                &[(&d1, "Overflow.pdf")],
+                &overflow_cfg,
+                Limits::standalone()
+            ),
             Err(Error::BudgetExceeded(_))
         ));
     }
@@ -4304,7 +4811,7 @@ mod tests {
         gsub.extend_from_slice(&10u16.to_be_bytes()); // scriptListOff
         gsub.extend_from_slice(&12u16.to_be_bytes()); // featureListOff
         gsub.extend_from_slice(&28u16.to_be_bytes()); // lookupListOff
-        // ScriptList at 10 (2 bytes): count=0
+                                                      // ScriptList at 10 (2 bytes): count=0
         gsub.extend_from_slice(&0u16.to_be_bytes());
         // FeatureList at 12 (16 bytes): count=1, record=("init", off=8 -> abs 20), FeatureTable at 20 (8 bytes)
         gsub.extend_from_slice(&1u16.to_be_bytes());
@@ -4398,7 +4905,11 @@ mod tests {
                 let Some(HObject::Stream(form)) = xref.get::<HObject<'_>>(r.into()) else {
                     continue;
                 };
-                if form.dict().get::<HName<'_>>(b"WathaeqOverlayKind").is_none() {
+                if form
+                    .dict()
+                    .get::<HName<'_>>(b"WathaeqOverlayKind")
+                    .is_none()
+                {
                     continue;
                 }
                 let fonts = form
@@ -4477,7 +4988,8 @@ mod tests {
             many.push(sym);
         }
         // Add isolated & final Lam-Alef ligatures (`لا`, `لأ`, `لإ`, `لآ`) to push well past 255 unique glyphs.
-        for lig in [" لا ", " بلا ", " لأ ", " بلأ ", " لإ ", " بلإ ", " لآ ", " بلآ "] {
+        for lig in [" لا ", " بلا ", " لأ ", " بلأ ", " لإ ", " بلإ ", " لآ ", " بلآ "]
+        {
             many.push_str(lig);
         }
         // Also add diacritic combinations on letters to guarantee >255 unique `(vis_ch, logical)` keys.
@@ -4485,8 +4997,17 @@ mod tests {
         let helv = b.alloc_id();
         let mut shared = SharedCustomFontCache::default();
         let mut font_seq = 0usize;
-        let prep = prepare_overlay_text(&mut b, helv, &many, 12.0, false, None, &mut shared, &mut font_seq)
-            .expect("prepare >255 unique glyphs");
+        let prep = prepare_overlay_text(
+            &mut b,
+            helv,
+            &many,
+            12.0,
+            false,
+            None,
+            &mut shared,
+            &mut font_seq,
+        )
+        .expect("prepare >255 unique glyphs");
         assert!(
             prep.fonts.len() >= 2,
             "expected >= 2 Type3 font chunks when unique glyphs > 255, got {}",
@@ -4570,7 +5091,7 @@ mod tests {
         gsub.extend_from_slice(&10u16.to_be_bytes()); // scriptListOff
         gsub.extend_from_slice(&12u16.to_be_bytes()); // featureListOff
         gsub.extend_from_slice(&28u16.to_be_bytes()); // lookupListOff
-        // ScriptList at 10
+                                                      // ScriptList at 10
         gsub.extend_from_slice(&0u16.to_be_bytes());
         // FeatureList at 12: count=1, ("liga", off=8 -> 20)
         gsub.extend_from_slice(&1u16.to_be_bytes());
@@ -4666,7 +5187,13 @@ mod tests {
         // 4. Built-in Type3 isolated vs final Lam-Alef must have distinct widths and geometry.
         let (iso_w, iso_ops) = type3_glyph_ops_and_width('\u{FEFB}').unwrap();
         let (fin_w, fin_ops) = type3_glyph_ops_and_width('\u{FEFC}').unwrap();
-        assert_ne!(iso_w, fin_w, "isolated vs final Lam-Alef must have distinct widths");
-        assert_ne!(iso_ops, fin_ops, "isolated vs final Lam-Alef must have distinct vector outlines");
+        assert_ne!(
+            iso_w, fin_w,
+            "isolated vs final Lam-Alef must have distinct widths"
+        );
+        assert_ne!(
+            iso_ops, fin_ops,
+            "isolated vs final Lam-Alef must have distinct vector outlines"
+        );
     }
 }
