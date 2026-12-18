@@ -8,9 +8,7 @@ use super::{
     locks::{array, named},
     sha256, DssEvidence,
 };
-use crate::{
-    preflight::decode_raw_bytes_bounded, security::BaseXrefInfo, Limits, PdfVal as V, Result,
-};
+use crate::{preflight::decode_raw_bytes_bounded, security::BaseXrefInfo, Limits, Result};
 use hayro_syntax::{
     object::Dict,
     reader::{Reader, ReaderExt},

@@ -678,7 +678,7 @@ fn compare(
         if old
             .objects
             .get(&id)
-            .is_some_and(|prior| std::ptr::eq(*prior, entry))
+            .is_some_and(|prior| std::ptr::eq(*prior, *entry))
         {
             continue;
         }
