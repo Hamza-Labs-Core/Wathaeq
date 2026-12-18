@@ -14,7 +14,7 @@ desktop-clipboard = ["dep:arboard"]
 test-probe = []
 
 [dependencies]
-wathaeq-core.workspace = true
+wathaeq-core = { workspace = true, default-features = true }
 wathaeq-render.workspace = true
 slint.workspace = true
 arboard = { workspace = true, optional = true }

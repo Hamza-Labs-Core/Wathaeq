@@ -6,8 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["logging"]
+logging = ["wathaeq-core/logging"]
+
 [dependencies]
-wathaeq-core.workspace = true
+wathaeq-core = { workspace = true, default-features = false }
 hayro.workspace = true
 tracing.workspace = true
 

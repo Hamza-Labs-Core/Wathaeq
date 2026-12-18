@@ -10,7 +10,7 @@
 //!   verbatim (required for signed PDFs).
 //! - **`SaveMode::Compact`**: BFS reachability garbage-collection from `/Catalog` (and `/Info`),
 //!   cleanly renumbering surviving objects `1..=N` and dropping deleted unreachable objects.
-//! - Atomic write-to-sibling-temp + `sync_all()` + `rename()` (`write_atomic`).
+//! - Native atomic write-to-sibling-temp + `sync_all()` + `rename()` (`write_atomic`).
 
 use crate::error::{Error, Result};
 use crate::image_io::{DecodedImage, ImageColor};
@@ -24,9 +24,12 @@ use hayro_syntax::page::Rotation;
 use hayro_syntax::xref::XRef;
 use hayro_syntax::Pdf;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 /// Serialization strategy when saving a modified PDF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -511,7 +514,9 @@ impl PdfBuilder {
     pub fn finish_compact(&self, limits: Limits) -> Result<Vec<u8>> {
         let limits = limits.clamped();
         if self.catalog_id == 0 || !self.objects.contains_key(&self.catalog_id) {
-            return Err(Error::InvalidPdf("PDF builder has no /Catalog object".to_string()));
+            return Err(Error::InvalidPdf(
+                "PDF builder has no /Catalog object".to_string(),
+            ));
         }
 
         // BFS reachability from catalog + info.
@@ -597,9 +602,9 @@ impl PdfBuilder {
                 return Ok(());
             }
             let objstm_id = *next_extra_id;
-            *next_extra_id = objstm_id
-                .checked_add(1)
-                .ok_or_else(|| Error::BudgetExceeded("PDF object ID space exhausted".to_string()))?;
+            *next_extra_id = objstm_id.checked_add(1).ok_or_else(|| {
+                Error::BudgetExceeded("PDF object ID space exhausted".to_string())
+            })?;
 
             let first = header.len();
             let mut raw = Vec::with_capacity(first + body.len());
@@ -689,9 +694,8 @@ impl PdfBuilder {
             .checked_add(1)
             .ok_or_else(|| Error::BudgetExceeded("PDF object ID space exhausted".to_string()))?;
         let xref_offset = out.len();
-        let xref_offset_u32 = u32::try_from(xref_offset).map_err(|_| {
-            Error::BudgetExceeded("compact PDF output exceeds 4 GiB".to_string())
-        })?;
+        let xref_offset_u32 = u32::try_from(xref_offset)
+            .map_err(|_| Error::BudgetExceeded("compact PDF output exceeds 4 GiB".to_string()))?;
         xref_entries.insert(xref_stream_id, (1, xref_offset_u32, 0));
 
         // Build contiguous `[1, 4, 2]` binary XRef stream covering `0..size`.
@@ -800,7 +804,9 @@ impl<'a> PdfCopier<'a> {
                     break;
                 }
                 self.mark_pruned(pid);
-                cur = xref.get::<HDict<'_>>(pid).and_then(|d| d.get_ref(b"Parent"));
+                cur = xref
+                    .get::<HDict<'_>>(pid)
+                    .and_then(|d| d.get_ref(b"Parent"));
             }
         }
     }
@@ -910,7 +916,9 @@ impl<'a> PdfCopier<'a> {
         depth: usize,
     ) -> Result<PdfVal> {
         if depth > self.limits.max_depth {
-            return Err(Error::BudgetExceeded("array nesting exceeded max_depth".to_string()));
+            return Err(Error::BudgetExceeded(
+                "array nesting exceeded max_depth".to_string(),
+            ));
         }
         let mut items = Vec::new();
         for elem in arr.raw_iter() {
@@ -928,7 +936,9 @@ impl<'a> PdfCopier<'a> {
         skip_keys: &[&[u8]],
     ) -> Result<PdfVal> {
         if depth > self.limits.max_depth {
-            return Err(Error::BudgetExceeded("dict nesting exceeded max_depth".to_string()));
+            return Err(Error::BudgetExceeded(
+                "dict nesting exceeded max_depth".to_string(),
+            ));
         }
         let mut entries = Vec::new();
         for (key, val) in dict.entries() {
@@ -1050,9 +1060,12 @@ impl<'a> PdfCopier<'a> {
 
         // Materialize inherited `/Resources` by walking `/Parent` if not present directly on page dict.
         if page_val.dict_get(b"Resources").is_none() {
-            if let Some(inherited_res) =
-                find_inherited_entry(self.pdf.xref(), raw_dict, b"Resources", self.limits.max_depth)
-            {
+            if let Some(inherited_res) = find_inherited_entry(
+                self.pdf.xref(),
+                raw_dict,
+                b"Resources",
+                self.limits.max_depth,
+            ) {
                 let res_val = self.convert_maybe_ref(inherited_res, dst, 1)?;
                 page_val.dict_set(b"Resources", res_val);
             } else {
@@ -1138,7 +1151,9 @@ fn convert_dict_preserving_refs_inner(
     skip_keys: &[&[u8]],
 ) -> Result<PdfVal> {
     if depth > max_depth {
-        return Err(Error::BudgetExceeded("dict nesting exceeded max_depth".to_string()));
+        return Err(Error::BudgetExceeded(
+            "dict nesting exceeded max_depth".to_string(),
+        ));
     }
     let mut entries = Vec::new();
     for (key, val) in dict.entries() {
@@ -1168,7 +1183,9 @@ pub(crate) fn convert_maybe_ref_preserving(
     max_depth: usize,
 ) -> Result<PdfVal> {
     if depth > max_depth {
-        return Err(Error::BudgetExceeded("object nesting exceeded max_depth".to_string()));
+        return Err(Error::BudgetExceeded(
+            "object nesting exceeded max_depth".to_string(),
+        ));
     }
     match item {
         MaybeRef::Ref(r) => {
@@ -1181,7 +1198,9 @@ pub(crate) fn convert_maybe_ref_preserving(
 
 fn convert_object_preserving(obj: &HObject<'_>, depth: usize, max_depth: usize) -> Result<PdfVal> {
     if depth > max_depth {
-        return Err(Error::BudgetExceeded("object nesting exceeded max_depth".to_string()));
+        return Err(Error::BudgetExceeded(
+            "object nesting exceeded max_depth".to_string(),
+        ));
     }
     match obj {
         HObject::Null(_) => Ok(PdfVal::Null),
@@ -1308,10 +1327,14 @@ pub fn write_incremental_update(
     if base_uses_xref_stream {
         // ISO 32000-1 §7.5.8.1: incremental update to an XRef-stream PDF must also use an XRef stream.
         let xref_stream_id = max_id.checked_add(1).ok_or_else(|| {
-            Error::BudgetExceeded("PDF object identifier space exhausted for XRef stream".to_string())
+            Error::BudgetExceeded(
+                "PDF object identifier space exhausted for XRef stream".to_string(),
+            )
         })?;
         let new_size = xref_stream_id.checked_add(1).ok_or_else(|| {
-            Error::BudgetExceeded("PDF /Size exceeds u32::MAX for incremental XRef stream".to_string())
+            Error::BudgetExceeded(
+                "PDF /Size exceeds u32::MAX for incremental XRef stream".to_string(),
+            )
         })?;
         let xref_offset = out.len();
         offsets.insert(xref_stream_id, (xref_offset, 0));
@@ -1356,7 +1379,9 @@ pub fn write_incremental_update(
         out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
     } else {
         let new_size = max_id.checked_add(1).ok_or_else(|| {
-            Error::BudgetExceeded("PDF /Size exceeds u32::MAX for incremental xref table".to_string())
+            Error::BudgetExceeded(
+                "PDF /Size exceeds u32::MAX for incremental xref table".to_string(),
+            )
         })?;
         let xref_offset = out.len();
         out.extend_from_slice(b"xref\n");
@@ -1408,8 +1433,9 @@ pub(crate) fn inspect_pdf_base_xref(pdf: &Pdf, limits: Limits) -> Result<BaseXre
         ));
     }
     if let Some(t_root) = info.root_ref {
-        let gen = u16::try_from(t_root.gen_number)
-            .map_err(|_| Error::InvalidPdf("base trailer /Root generation out of range".to_string()))?;
+        let gen = u16::try_from(t_root.gen_number).map_err(|_| {
+            Error::InvalidPdf("base trailer /Root generation out of range".to_string())
+        })?;
         info.max_obj_id = info.max_obj_id.max(t_root.obj_number);
         info.obj_gens.entry(t_root.obj_number).or_insert(gen);
     }
@@ -1461,7 +1487,10 @@ fn write_name(out: &mut Vec<u8>, name: &[u8]) {
 }
 
 fn write_str(out: &mut Vec<u8>, bytes: &[u8]) {
-    if bytes.iter().all(|&b| matches!(b, 0x09 | 0x0A | 0x0D | 0x20..=0x7E)) {
+    if bytes
+        .iter()
+        .all(|&b| matches!(b, 0x09 | 0x0A | 0x0D | 0x20..=0x7E))
+    {
         out.push(b'(');
         for &b in bytes {
             match b {
@@ -1561,6 +1590,7 @@ fn write_val(out: &mut Vec<u8>, val: &PdfVal) {
 
 /// Atomically stream bytes to `out_path` via an exclusively created (`create_new(true)`) sibling
 /// temporary file + `sync_all()` + `rename()`, cleaning up the temporary file on any error.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic_stream<T, E, F>(out_path: &Path, write_fn: F) -> std::result::Result<T, E>
 where
     E: From<std::io::Error>,
@@ -1636,6 +1666,7 @@ where
 
 /// Atomically write `bytes` to `out_path` via a unique sibling temporary file + `sync_all()` +
 /// `rename()`, so an existing file is never truncated or half-written if a write fails.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_stream(out_path, |w| w.write_all(bytes))
 }
@@ -1701,14 +1732,19 @@ mod tests {
         let pages_id = builder.alloc_id();
         let mut copier = PdfCopier::new(doc.raw_pdf(), Limits::standalone());
         // Import only page 2 (index 1) and add an unreachable garbage object.
-        let p2_id = copier.import_page(1, pages_id, &mut builder).expect("import page 2");
+        let p2_id = copier
+            .import_page(1, pages_id, &mut builder)
+            .expect("import page 2");
         let _orphan = builder.add_object(PdfVal::Str(b"UNREACHABLE_GARBAGE".to_vec()));
 
         builder.set_object(
             pages_id,
             PdfVal::Dict(vec![
                 (b"Type".to_vec(), PdfVal::name(b"Pages")),
-                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(p2_id)])),
+                (
+                    b"Kids".to_vec(),
+                    PdfVal::Array(vec![PdfVal::obj_ref(p2_id)]),
+                ),
                 (b"Count".to_vec(), PdfVal::Int(1)),
             ]),
         );
@@ -1737,7 +1773,11 @@ mod tests {
 
         let reopened = Document::open(out, Limits::standalone()).expect("reopen compacted PDF");
         assert_eq!(reopened.page_count(), 1);
-        assert!(reopened.page_text(0).unwrap().text.contains("Page Two World"));
+        assert!(reopened
+            .page_text(0)
+            .unwrap()
+            .text
+            .contains("Page Two World"));
     }
 
     #[test]
@@ -1816,7 +1856,11 @@ mod tests {
         assert_eq!(reopened.page_count(), 2);
         assert_eq!(reopened.page_info(0).unwrap().rotation, 90);
         assert_eq!(reopened.page_info(1).unwrap().rotation, 0);
-        assert!(reopened.page_text(0).unwrap().text.contains("Page One Hello"));
+        assert!(reopened
+            .page_text(0)
+            .unwrap()
+            .text
+            .contains("Page One Hello"));
     }
 
     #[test]
@@ -1896,7 +1940,11 @@ mod tests {
         );
         let reopened = Document::open(compact.clone(), Limits::standalone()).unwrap();
         assert_eq!(reopened.page_count(), 1);
-        assert!(reopened.page_text(0).unwrap().text.contains("Page One Hello"));
+        assert!(reopened
+            .page_text(0)
+            .unwrap()
+            .text
+            .contains("Page One Hello"));
 
         // Follow-up incremental save on top of the compacted XRef-stream PDF must preserve prefix!
         let info = inspect_pdf_base_xref(reopened.raw_pdf(), Limits::standalone()).unwrap();
@@ -1927,7 +1975,11 @@ mod tests {
         assert!(inc.starts_with(&compact));
         let reopened2 = Document::open(inc, Limits::standalone()).unwrap();
         assert_eq!(reopened2.page_info(0).unwrap().rotation, 270);
-        assert!(reopened2.page_text(0).unwrap().text.contains("Page One Hello"));
+        assert!(reopened2
+            .page_text(0)
+            .unwrap()
+            .text
+            .contains("Page One Hello"));
     }
 
     #[test]
@@ -1958,7 +2010,10 @@ mod tests {
 
         let doc = Document::open(raw.clone(), Limits::standalone()).expect("open nonzero-gen PDF");
         let info = inspect_pdf_base_xref(doc.raw_pdf(), Limits::standalone()).expect("inspect");
-        assert_eq!(info.max_obj_id, 4, "must ignore decoy /Size 999 in stream/string");
+        assert_eq!(
+            info.max_obj_id, 4,
+            "must ignore decoy /Size 999 in stream/string"
+        );
         assert_eq!(info.info_ref, Some(ObjectIdentifier::new(4, 5)));
         assert_eq!(info.obj_gens.get(&3), Some(&3));
 
@@ -2002,7 +2057,10 @@ mod tests {
         let mut near_max = PdfBuilder::try_with_start_after(u32::MAX - 4).unwrap();
         assert!(near_max.try_alloc_id().is_ok());
         assert!(near_max.try_alloc_id().is_ok());
-        assert!(matches!(near_max.try_alloc_id(), Err(Error::BudgetExceeded(_))));
+        assert!(matches!(
+            near_max.try_alloc_id(),
+            Err(Error::BudgetExceeded(_))
+        ));
         assert!(matches!(
             PdfBuilder::try_with_start_after(u32::MAX),
             Err(Error::BudgetExceeded(_))
@@ -2048,7 +2106,10 @@ mod tests {
         let mut bad_gens = info.obj_gens.clone();
         bad_gens.remove(&page);
         let mut updates = BTreeMap::new();
-        updates.insert(page, PdfVal::Dict(vec![(b"Type".to_vec(), PdfVal::name(b"Page"))]));
+        updates.insert(
+            page,
+            PdfVal::Dict(vec![(b"Type".to_vec(), PdfVal::name(b"Page"))]),
+        );
         let err = write_incremental_update(
             &raw,
             false,
@@ -2061,7 +2122,10 @@ mod tests {
             info.uses_xref_stream,
         )
         .unwrap_err();
-        assert!(matches!(err, Error::InvalidPdf(_)), "expected InvalidPdf, got {err:?}");
+        assert!(
+            matches!(err, Error::InvalidPdf(_)),
+            "expected InvalidPdf, got {err:?}"
+        );
 
         // Newly allocated object (`id > prev_max_id`) may omit `obj_gens` and defaults to gen 0.
         let new_id = info.max_obj_id + 1;

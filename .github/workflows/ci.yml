@@ -25,6 +25,19 @@ jobs:
       - run: cargo build --release --locked -j 4
       - run: cargo test --release --locked -j 4
       - run: cargo clippy --release --locked -j 4 --workspace --all-targets -- -D warnings
+  wasm32-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Check byte-oriented PDF APIs without default features
+        run: cargo check -p wathaeq-core -p wathaeq-render --target wasm32-unknown-unknown --no-default-features --locked
+      - name: Check that default logging stays native-only
+        run: cargo check -p wathaeq-core -p wathaeq-render --target wasm32-unknown-unknown --locked
   fuzz-check:
     runs-on: ubuntu-latest
     steps:
