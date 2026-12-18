@@ -1072,3 +1072,66 @@ fn stamp_must_fit_the_document_wide_stream_budget() {
         matches!(prepare(&base, &step, HexCapacity::KiB32), Err(wathaeq_core::Error::BudgetExceeded(msg)) if msg.contains("signed document"))
     );
 }
+
+#[test]
+fn approval_respects_signature_dictionary_depth_limit() {
+    let mut pdf = fixture(false, 0, "", "");
+    certification_with_rect(&mut pdf, 9, "", "30 350 150 410");
+    let tight = Limits {
+        max_depth: 10,
+        ..LIMITS
+    };
+    let base = VerifiedBase::new(pdf.clone(), tight).unwrap();
+    assert!(matches!(
+        prepare(&base, &plan(1), HexCapacity::KiB32),
+        Err(wathaeq_core::Error::BudgetExceeded(_))
+    ));
+
+    let enough = Limits {
+        max_depth: 12,
+        ..LIMITS
+    };
+    let base = VerifiedBase::new(pdf, enough).unwrap();
+    let approval = finish(prepare(&base, &plan(1), HexCapacity::KiB32).unwrap(), DER);
+    VerifiedBase::new(approval.bytes, enough).unwrap();
+}
+
+#[test]
+fn overflowing_widget_number_is_rejected_on_import() {
+    let mut pdf = fixture(false, 0, "", "");
+    let huge = format!("1{}", "0".repeat(309));
+    let blank = format!(
+        "<< /FT /Sig /Subtype /Widget /F 4 /P 3 4 R /T (r1.sig) /Rect [30 350 150 410] /Overflow {huge} >>"
+    );
+    let sig = format!(
+        "<< /Type /Sig /Reference [<< /TransformMethod /DocMDP /TransformParams << /V /1.2 /P 2 >> >>] {PLACEHOLDER} /Contents {HEX} >>"
+    );
+    update(
+        &mut pdf,
+        &[
+            (
+                1,
+                2,
+                Some("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R] >> /Perms << /DocMDP 8 0 R >> >>"),
+            ),
+            (
+                3,
+                4,
+                Some("<< /Type /Page /Parent 2 0 R /Annots [6 0 R 7 0 R] >>"),
+            ),
+            (
+                6,
+                0,
+                Some("<< /FT /Sig /Subtype /Widget /F 4 /P 3 4 R /T (r0.sig) /Rect [20 400 140 460] /V 8 0 R >>"),
+            ),
+            (7, 0, Some(&blank)),
+            (8, 0, Some(&sig)),
+        ],
+        9,
+    );
+    patch_gap(&mut pdf);
+    assert!(matches!(
+        VerifiedBase::new(pdf, LIMITS),
+        Err(wathaeq_core::Error::InvalidPdf(msg)) if msg.contains("non-finite")
+    ));
+}

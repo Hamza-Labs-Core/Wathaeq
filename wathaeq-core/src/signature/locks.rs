@@ -221,15 +221,35 @@ fn mixed_widget_numbers_must_be_exact_in_both_directions() {
     }
 }
 
-// The candidate has one more revision than the base xref. Compare its
-// re-parsed widget against the base using the same rule as a later import.
-pub(super) fn check_serialized_widget(
+// The candidate has one more revision than the base xref. Validate the newly
+// serialized signature and widget under the same recursive conversion and depth
+// budget as import, and compare a rewritten widget against the base.
+pub(super) fn check_serialized_revision(
     doc: &Document,
     base: &BaseXrefInfo,
     field: u32,
+    sig: u32,
 ) -> Result<()> {
-    if let Some(&generation) = base.obj_gens.get(&field) {
-        let current = resolve_dict(doc, base, &V::Ref(field, generation), doc.limits())?;
+    let limits = doc.limits();
+    let convert_live = |id: u32, generation: u16| -> Result<V> {
+        let dict = doc
+            .raw_pdf()
+            .xref()
+            .get::<Dict<'_>>(ObjectIdentifier::new(id, i32::from(generation)))
+            .ok_or_else(|| invalid("serialized signature object cannot be resolved"))?;
+        let converted = convert_dict_preserving_refs(&dict, limits.max_depth, &[])?;
+        if converted
+            .dict_entries()
+            .is_none_or(|entries| entries.len() != dict.len())
+        {
+            return Err(invalid("ambiguous or malformed serialized dictionary"));
+        }
+        Ok(converted)
+    };
+    let _ = convert_live(sig, 0)?;
+    let generation = base.obj_gens.get(&field).copied().unwrap_or(0);
+    let current = convert_live(field, generation)?;
+    if base.obj_gens.contains_key(&field) {
         check_reserved_field(doc, base, 0, field, &current)?;
     }
     Ok(())

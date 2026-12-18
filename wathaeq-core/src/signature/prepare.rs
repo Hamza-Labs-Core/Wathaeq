@@ -258,7 +258,7 @@ pub fn prepare(
     if candidate.truncated() || candidate.security_report().truncated {
         return Err(budget("signed document exceeded inspection budget"));
     }
-    locks::check_serialized_widget(&candidate, info, widget)?;
+    locks::check_serialized_revision(&candidate, info, widget, sig)?;
     let page = candidate
         .raw_pdf()
         .pages()
