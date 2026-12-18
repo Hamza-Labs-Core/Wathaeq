@@ -77,10 +77,11 @@ fn validate_reachable(
     Ok(())
 }
 
-fn valid_transition(old: Option<XrefRow>, new: XrefRow) -> bool {
+fn valid_transition(old: Option<XrefRow>, new: XrefRow, initial: bool) -> bool {
     match (old, new) {
-        (None, XrefRow::Free(_)) => true,
-        (None, live) => live.generation() == 0,
+        (None, XrefRow::Free(g)) => matches!(g, 0 | u16::MAX),
+        // The initial snapshot can already have live, nonzero generations.
+        (None, live) => initial || live.generation() == 0,
         (Some(XrefRow::Free(g)), XrefRow::Free(next)) => next == g,
         (Some(XrefRow::Free(g)), live) => g != u16::MAX && live.generation() == g,
         (Some(live), XrefRow::Free(next)) => next == live.generation().saturating_add(1),
@@ -120,15 +121,32 @@ fn check_value(
             refs.push(ObjectIdentifier::new(id.obj_number, id.gen_number));
         }
         MaybeRef::NotRef(Object::Array(arr)) => {
-            for item in arr.raw_iter() {
+            // The lenient array iterator stops silently at an unreadable item.
+            let mut items = Reader::new(arr.data());
+            items.skip_white_spaces_and_comments();
+            while !items.at_end() {
+                let item = items
+                    .read_without_context::<MaybeRef<Object<'_>>>()
+                    .ok_or_else(|| invalid("invalid historical array item"))?;
                 check_value(&item, size, depth - 1, false, refs)?;
+                items.skip_white_spaces_and_comments();
             }
         }
         MaybeRef::NotRef(Object::Dict(dict)) => {
+            // Hayro may coalesce keys even before entries() is called. Inspect
+            // decoded names in the original bytes, including ObjStm members.
+            let mut keys = HashSet::new();
+            visit_dict_tokens(dict.data(), |key, _| {
+                keys.insert(key.to_vec()).then_some(())
+            })
+            .ok_or_else(|| invalid("duplicate or malformed dictionary key"))?;
             if !top && is_signature(dict) {
                 return Err(invalid("signature must be an uncompressed indirect object"));
             }
-            for (_, item) in dict.entries() {
+            for key in keys {
+                let item = dict
+                    .get_raw::<Object<'_>>(key)
+                    .ok_or_else(|| invalid("invalid historical dictionary value"))?;
                 check_value(&item, size, depth - 1, false, refs)?;
             }
         }
@@ -146,11 +164,7 @@ fn is_signature(dict: &Dict<'_>) -> bool {
 
 fn contents(dict: &Dict<'_>, pos: usize) -> Result<Range<usize>> {
     let mut gap = None;
-    let mut keys = HashSet::new();
     visit_dict_tokens(dict.data(), |key, range| {
-        if !keys.insert(key.to_vec()) {
-            return None;
-        }
         if key == b"Contents" {
             let token = &dict.data()[range.clone()];
             if !token.starts_with(b"<") || token.starts_with(b"<<") || !token.ends_with(b">") {
@@ -326,7 +340,7 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
                 history.indexed.insert((number, row.generation()));
             }
             let old = rows.insert(number, row);
-            if idx + 1 != info.revisions.len() && !valid_transition(old, row) {
+            if !valid_transition(old, row, idx + 1 == info.revisions.len()) {
                 return Err(invalid("invalid xref generation transition"));
             }
             if let Some(off) = row.offset() {

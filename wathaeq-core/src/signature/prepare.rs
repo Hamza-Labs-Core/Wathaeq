@@ -58,6 +58,7 @@ impl VerifiedBase {
         if doc.raw_pdf().len() != history.indexed.len() {
             return Err(invalid("xref disagrees with the parsed document"));
         }
+        locks::check_page_tree(&doc, &info)?;
         if let Some(id) = info.info_ref {
             locks::reference(id, &info)?;
         }
@@ -257,6 +258,7 @@ pub fn prepare(
     if candidate.truncated() || candidate.security_report().truncated {
         return Err(budget("signed document exceeded inspection budget"));
     }
+    locks::check_serialized_widget(&candidate, info, widget)?;
     let page = candidate
         .raw_pdf()
         .pages()

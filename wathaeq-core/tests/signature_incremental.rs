@@ -547,9 +547,14 @@ fn trailer_identity_prev_and_historical_generation() {
 
 #[test]
 fn compressed_row_must_select_its_own_member() {
-    for index in [0u16, 1, 2] {
+    for (index, extra) in [
+        (0u16, ""),
+        (1, ""),
+        (2, ""),
+        (0, "/Extra [<< /Key 1 /K#65y 2 >>]"),
+    ] {
         let mut pdf = b"%PDF-1.7\n".to_vec();
-        let objects = "1 0 2 34 << /Type /Catalog /Pages 2 0 R >> << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 500 600] >>";
+        let objects = format!("1 0 2 34 << /Type /Catalog /Pages 2 0 R >> << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 500 600] {extra} >>");
         let stream = pdf.len() as u32;
         pdf.extend(format!("4 0 obj\n<< /Type /ObjStm /N 2 /First 9 /Length {} >>\nstream\n{objects}\nendstream\nendobj\n",objects.len()).bytes());
         let page = pdf.len() as u32;
@@ -571,7 +576,10 @@ fn compressed_row_must_select_its_own_member() {
             pdf.extend(member.to_be_bytes());
         }
         pdf.extend(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").bytes());
-        assert_eq!(VerifiedBase::new(pdf, LIMITS).is_ok(), index == 0);
+        assert_eq!(
+            VerifiedBase::new(pdf, LIMITS).is_ok(),
+            index == 0 && extra.is_empty()
+        );
     }
 }
 
@@ -663,6 +671,99 @@ fn clipped_crop_and_raw_rotation_are_checked_before_placement() {
 }
 
 #[test]
+fn recovered_pages_cannot_bypass_reachability() {
+    let mut pdf = fixture(false, 0, "", "");
+    // Hayro can recover page 3 via its Contents even though the catalog
+    // no longer reaches it, and still resolve the older generation of 4.
+    update(
+        &mut pdf,
+        &[
+            (
+                2,
+                0,
+                Some("<< /Type /Pages /Count 1 /MediaBox [0 0 500 600] >>"),
+            ),
+            (4, 1, None),
+        ],
+        6,
+    );
+    assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+}
+
+#[test]
+fn page_tree_requires_unique_children_and_exact_subtree_counts() {
+    for (kids, count, allowed) in [
+        ("7 0 R 3 4 R", 2, true),
+        ("7 0 R 3 4 R", 1, false),
+        ("7 0 R 3 4 R 7 0 R", 2, false),
+        ("7 0 R 3 4 R 2 0 R", 2, false),
+        ("7 0 R 3 0 R", 2, false),
+    ] {
+        let mut pdf = fixture(false, 0, "", "");
+        let branch = format!("<< /Type /Pages /Parent 2 0 R /Count {count} /Kids [{kids}] >>");
+        update(
+            &mut pdf,
+            &[
+                (
+                    2,
+                    0,
+                    Some("<< /Type /Pages /Count 2 /Kids [6 0 R] /MediaBox [0 0 500 600] >>"),
+                ),
+                (3, 4, Some("<< /Type /Page /Parent 6 0 R >>")),
+                (6, 0, Some(&branch)),
+                (7, 0, Some("<< /Type /Page /Parent 6 0 R >>")),
+            ],
+            8,
+        );
+        assert_eq!(VerifiedBase::new(pdf, LIMITS).is_ok(), allowed, "{branch}");
+    }
+}
+
+#[test]
+fn duplicate_contents_cannot_hide_a_freed_reference() {
+    let mut pdf = fixture(false, 0, "", "");
+    update(
+        &mut pdf,
+        &[
+            (
+                3,
+                4,
+                Some("<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Contents 4 0 R >>"),
+            ),
+            (4, 1, None),
+            (6, 0, Some("<< /Length 0 >>\nstream\n\nendstream")),
+        ],
+        7,
+    );
+    assert!(matches!(VerifiedBase::new(pdf, LIMITS),
+        Err(wathaeq_core::Error::InvalidPdf(msg)) if msg.contains("duplicate")));
+}
+
+#[test]
+fn duplicate_direct_outline_links_cannot_hide_actions() {
+    for key in ["First", "F#69rst"] {
+        let mut pdf = fixture(false, 0, "", "");
+        let catalog =
+            format!("<< /Type /Catalog /Pages 2 0 R /Outlines << /First 6 0 R /{key} 7 0 R >> >>");
+        update(
+            &mut pdf,
+            &[
+                (1, 2, Some(&catalog)),
+                (6, 0, Some("<< /Title (first) /Dest [3 4 R /Fit] >>")),
+                (
+                    7,
+                    0,
+                    Some("<< /Title (hidden) /A << /S /Hide /T (r0.sig) >> >>"),
+                ),
+            ],
+            8,
+        );
+        assert!(matches!(VerifiedBase::new(pdf, LIMITS),
+            Err(wathaeq_core::Error::InvalidPdf(msg)) if msg.contains("duplicate")));
+    }
+}
+
+#[test]
 fn unchanged_objects_cannot_keep_freed_or_superseded_references() {
     for number in [2, 4] {
         let mut pdf = fixture(false, 0, "", "");
@@ -686,6 +787,20 @@ fn unchanged_objects_cannot_keep_freed_or_superseded_references() {
         7,
     );
     assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+}
+
+#[test]
+fn first_free_row_cannot_seed_an_arbitrary_generation() {
+    for generation in [0, 1, 42, u16::MAX] {
+        let mut pdf = fixture(false, 0, "", "");
+        update(&mut pdf, &[(6, generation, None)], 7);
+        assert_eq!(
+            VerifiedBase::new(pdf.clone(), LIMITS).is_ok(),
+            matches!(generation, 0 | u16::MAX)
+        );
+        update(&mut pdf, &[(6, generation, Some("(reused)"))], 7);
+        assert_eq!(VerifiedBase::new(pdf, LIMITS).is_ok(), generation == 0);
+    }
 }
 
 #[test]
@@ -761,6 +876,7 @@ fn classic_rows_and_headers_must_match_the_fixed_stride_parser() {
         ("\r\n", true),
         (" \n", true),
         ("\r ", true),
+        (" \r", true),
     ] {
         let bytes = pdf.replace(" \n", ending).into_bytes();
         assert_eq!(
@@ -827,16 +943,48 @@ fn approval_accepts_equivalent_real_and_integer_widget_coordinates() {
 }
 
 #[test]
+fn approval_preserves_sub_micro_point_widget_coordinates() {
+    let mut pdf = fixture(false, 0, "", "");
+    certification_with_rect(&mut pdf, 9, "", "30.0000005 350.0 150.0 410.0");
+    let prefix = pdf.len();
+    let base = VerifiedBase::new(pdf, LIMITS).unwrap();
+    let approval = finish(prepare(&base, &plan(1), HexCapacity::KiB32).unwrap(), DER);
+    assert!(String::from_utf8_lossy(&approval.bytes[prefix..])
+        .contains("/Rect [30.0000005 350 150 410]"));
+    VerifiedBase::new(approval.bytes, LIMITS).unwrap();
+}
+
+#[test]
+fn unrelated_page_parent_cannot_hide_inherited_rotation() {
+    let mut pdf = fixture(false, 0, "", "");
+    update(
+        &mut pdf,
+        &[
+            (
+                2,
+                0,
+                Some(
+                    "<< /Type /Pages /Count 1 /Kids [3 4 R] /MediaBox [0 0 500 600] /Rotate 45 >>",
+                ),
+            ),
+            (3, 4, Some("<< /Type /Page /Parent 6 0 R >>")),
+            (6, 0, Some("<< /Title (unrelated) >>")),
+        ],
+        7,
+    );
+    assert!(matches!(VerifiedBase::new(pdf, LIMITS),
+        Err(wathaeq_core::Error::InvalidPdf(msg)) if msg.contains("Parent mismatch")));
+}
+
+#[test]
 fn cyclic_page_parents_cannot_hide_inherited_rotation() {
     let mut pdf = fixture(false, 0, "", "");
     update(&mut pdf, &[
         (2, 0, Some("<< /Type /Pages /Count 1 /Kids [3 4 R] /MediaBox [0 0 500 600] /Parent 2 0 R >>")),
         (3, 4, Some("<< /Type /Page /Parent 2 0 R >>")),
     ], 6);
-    let base = VerifiedBase::new(pdf, LIMITS).unwrap();
-    assert!(
-        matches!(prepare(&base, &plan(0), HexCapacity::KiB32), Err(wathaeq_core::Error::InvalidPdf(msg)) if msg.contains("cyclic page inheritance"))
-    );
+    assert!(matches!(VerifiedBase::new(pdf, LIMITS),
+        Err(wathaeq_core::Error::InvalidPdf(msg)) if msg.contains("root has a Parent")));
 }
 
 #[test]
@@ -878,8 +1026,7 @@ fn inherited_rotation_beyond_the_depth_limit_fails_closed() {
             .map(|(id, body)| (*id, 0, Some(body.as_str()))),
     );
     update(&mut pdf, &rows, 14);
-    let base = VerifiedBase::new(pdf, limits).unwrap();
-    assert!(matches!(prepare(&base, &plan(0), HexCapacity::KiB32),
+    assert!(matches!(VerifiedBase::new(pdf, limits),
         Err(wathaeq_core::Error::BudgetExceeded(msg)) if msg.contains("inheritance depth")));
 }
 

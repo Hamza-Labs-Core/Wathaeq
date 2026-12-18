@@ -13,9 +13,9 @@ use crate::{
     writer::{convert_dict_preserving_refs, convert_maybe_ref_preserving},
     Document, Limits, PdfBuilder, PdfVal as V, Result,
 };
-use hayro_syntax::object::{Dict, MaybeRef, ObjectIdentifier};
+use hayro_syntax::object::{Array, Dict, MaybeRef, Name, ObjRef, ObjectIdentifier};
 use hayro_syntax::reader::{Reader, ReaderContext, ReaderExt};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub(super) struct Forms {
     catalog: V,
@@ -182,7 +182,15 @@ fn prior(
 // keys, references, strings, and all non-numeric values exact.
 fn same_widget_value(a: &V, b: &V) -> bool {
     match (a, b) {
-        (V::Int(n), V::Real(r)) | (V::Real(r), V::Int(n)) => r.is_finite() && *n as f64 == *r,
+        (V::Int(n), V::Real(r)) | (V::Real(r), V::Int(n)) => {
+            // Casting the integer first loses bits above 2^53. The upper
+            // bound is exclusive because i64::MAX rounds up to 2^63.
+            r.is_finite()
+                && r.fract() == 0.0
+                && (i64::MIN as f64..9_223_372_036_854_775_808.0_f64).contains(r)
+                && *r as i64 == *n
+                && (*r as i64) as f64 == *r
+        }
         (V::Array(left), V::Array(right)) => {
             left.len() == right.len()
                 && left.iter().zip(right).all(|(x, y)| same_widget_value(x, y))
@@ -198,17 +206,46 @@ fn same_widget_value(a: &V, b: &V) -> bool {
     }
 }
 
+#[test]
+fn mixed_widget_numbers_must_be_exact_in_both_directions() {
+    for (integer, real, equal) in [
+        (9_007_199_254_740_993, 9_007_199_254_740_992.0, false),
+        (30, 30.0, true),
+        (30, 30.0000005, false),
+        (i64::MAX, i64::MAX as f64, false),
+        (i64::MIN, i64::MIN as f64, true),
+    ] {
+        let (a, b) = (V::Int(integer), V::Real(real));
+        assert_eq!(same_widget_value(&a, &b), equal);
+        assert_eq!(same_widget_value(&b, &a), equal);
+    }
+}
+
+// The candidate has one more revision than the base xref. Compare its
+// re-parsed widget against the base using the same rule as a later import.
+pub(super) fn check_serialized_widget(
+    doc: &Document,
+    base: &BaseXrefInfo,
+    field: u32,
+) -> Result<()> {
+    if let Some(&generation) = base.obj_gens.get(&field) {
+        let current = resolve_dict(doc, base, &V::Ref(field, generation), doc.limits())?;
+        check_reserved_field(doc, base, 0, field, &current)?;
+    }
+    Ok(())
+}
+
 /// Compare the actual older widget with the current dictionary, excluding
 /// just the entries this signing profile fills. Resolve no historical references
 /// against the latest xref, which would let a later object shadow the old value.
 fn check_reserved_field(
     doc: &Document,
     info: &BaseXrefInfo,
-    idx: usize,
+    first_prior: usize,
     field: u32,
     current: &V,
 ) -> Result<()> {
-    let off = info.revisions[idx + 1..]
+    let off = info.revisions[first_prior..]
         .iter()
         .find_map(|rev| rev.changes.iter().find(|(id, _)| *id == field))
         .filter(|(_, row)| info.obj_gens.get(&field) == Some(&row.generation()))
@@ -291,12 +328,102 @@ fn check_outlines(doc: &Document, info: &BaseXrefInfo, catalog: &V, limits: Limi
     Ok(())
 }
 
+struct PageBranch<'a> {
+    id: ObjRef,
+    kids: Reader<'a>,
+    start: usize,
+    count: usize,
+}
+
+fn page_branch<'a>(id: ObjRef, dict: &Dict<'a>, start: usize) -> Result<PageBranch<'a>> {
+    if dict.get::<Name<'_>>(b"Type").as_deref() != Some(b"Pages")
+        || !crate::security::strict_dictionary_numbers(dict, &[b"Count"])
+    {
+        return Err(invalid("invalid Pages node"));
+    }
+    let count = dict
+        .get::<usize>(b"Count")
+        .ok_or_else(|| invalid("invalid Pages Count"))?;
+    let kids = dict
+        .get::<Array<'_>>(b"Kids")
+        .ok_or_else(|| invalid("missing Pages Kids"))?;
+    Ok(PageBranch {
+        id,
+        kids: Reader::new(kids.data()),
+        start,
+        count,
+    })
+}
+
+// Hayro can recover pages by scanning the xref when the tree is broken.
+// Walk the catalog independently and prove both the displayed order and
+// the complete inheritance chain of each page before using either.
+pub(super) fn check_page_tree(doc: &Document, info: &BaseXrefInfo) -> Result<()> {
+    let pdf = doc.raw_pdf();
+    let xref = pdf.xref();
+    let pages = pdf.pages();
+    if pages.len() > doc.limits().max_pages {
+        return Err(budget("cannot scan every page"));
+    }
+    let root = xref
+        .get::<Dict<'_>>(xref.root_id())
+        .and_then(|catalog| catalog.get_ref(b"Pages"))
+        .ok_or_else(|| invalid("missing catalog Pages reference"))?;
+    let resolve = |id: ObjRef| {
+        reference(id.into(), info)?;
+        xref.get::<Dict<'_>>(id.into())
+            .ok_or_else(|| invalid("unresolved page tree node"))
+    };
+    let tree = resolve(root)?;
+    if tree.contains_key(b"Parent") {
+        return Err(invalid("page tree root has a Parent"));
+    }
+    let mut seen = HashSet::from([root]);
+    let mut stack = vec![page_branch(root, &tree, 0)?];
+    let mut index = 0;
+    while let Some(parent) = stack.last_mut() {
+        parent.kids.skip_white_spaces_and_comments();
+        if parent.kids.at_end() {
+            if index - parent.start != parent.count {
+                return Err(invalid("incorrect Pages Count"));
+            }
+            stack.pop();
+            continue;
+        }
+        let id = parent
+            .kids
+            .read_without_context::<ObjRef>()
+            .ok_or_else(|| invalid("indirect page tree child required"))?;
+        if !seen.insert(id) {
+            return Err(invalid("cyclic or repeated page tree node"));
+        }
+        let node = resolve(id)?;
+        if node.get_ref(b"Parent") != Some(parent.id) {
+            return Err(invalid("page tree Parent mismatch"));
+        }
+        if node.get::<Name<'_>>(b"Type").as_deref() == Some(b"Page") {
+            if node.contains_key(b"Kids")
+                || pages.get(index).and_then(|page| page.raw().obj_id()) != Some(id.into())
+            {
+                return Err(invalid("page tree disagrees with displayed pages"));
+            }
+            index += 1;
+        } else {
+            if stack.len() >= doc.limits().max_depth {
+                return Err(budget("page inheritance depth exceeded"));
+            }
+            stack.push(page_branch(id, &node, index)?);
+        }
+    }
+    if index != pages.len() {
+        return Err(invalid("unaccounted displayed pages"));
+    }
+    Ok(())
+}
+
 fn widget_pages(doc: &Document, info: &BaseXrefInfo, limits: Limits) -> Result<BTreeMap<u32, V>> {
     let pdf = doc.raw_pdf();
     let mut pages = BTreeMap::new();
-    if pdf.pages().len() > limits.max_pages {
-        return Err(budget("cannot scan every page"));
-    }
     for page in pdf.pages().iter() {
         let raw = page.raw();
         if TRIGGERS.iter().any(|key| raw.contains_key(key)) {
@@ -306,7 +433,7 @@ fn widget_pages(doc: &Document, info: &BaseXrefInfo, limits: Limits) -> Result<B
             continue;
         }
         let arr = raw
-            .get::<hayro_syntax::object::Array<'_>>(b"Annots")
+            .get::<Array<'_>>(b"Annots")
             .ok_or_else(|| invalid("invalid annotations"))?;
         for (i, item) in arr.raw_iter().enumerate() {
             if i >= limits.max_page_annotations {
@@ -466,7 +593,7 @@ impl Forms {
                 return Err(invalid("incompatible signature history"));
             }
             if i > 0 {
-                check_reserved_field(doc, info, idx, p.field, &fields[key].1)?;
+                check_reserved_field(doc, info, idx + 1, p.field, &fields[key].1)?;
                 let previous = &info.revisions[idx + 1];
                 // No catalog/page rewrites, object reuse, free entries, or changes
                 // to earlier signatures, fonts, stamps or appearance streams.
@@ -547,9 +674,9 @@ impl Forms {
             append_annotation(base, builder, slot.page, page, id)?;
             Ok(id)
         };
-        let place = placement(&base.doc, &plan.slot)?;
+        let place = placement(base, &plan.slot)?;
         for slot in &plan.reserve {
-            allocate(slot, &placement(&base.doc, slot)?)?;
+            allocate(slot, &placement(base, slot)?)?;
         }
         let id = if let Some((V::Ref(id, _), widget)) = self.fields.get(&plan.slot.name) {
             let page = base.page_ref(plan.slot.page)?;
@@ -648,7 +775,7 @@ fn annotations(base: &super::VerifiedBase, page: usize) -> Result<Vec<V>> {
         return Ok(Vec::new());
     }
     let arr = raw
-        .get::<hayro_syntax::object::Array<'_>>(b"Annots")
+        .get::<Array<'_>>(b"Annots")
         .ok_or_else(|| invalid("invalid annotations"))?;
     let mut refs = Vec::new();
     for item in arr.raw_iter() {

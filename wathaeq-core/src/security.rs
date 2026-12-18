@@ -1270,7 +1270,7 @@ fn read_trailer_section_at<'a>(
                 acc.ambiguous |= r.offset() - row_start != 20
                     || !matches!(
                         &raw_bytes[row_start + 18..r.offset()],
-                        b"\r\n" | b" \n" | b"\r "
+                        b"\r\n" | b" \n" | b"\r " | b" \r"
                     );
             }
         }

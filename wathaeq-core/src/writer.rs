@@ -626,7 +626,7 @@ impl PdfBuilder {
                 ],
                 data: compressed,
             };
-            write_indirect_object(out, objstm_id, 0, &objstm_val);
+            write_indirect_object(out, objstm_id, 0, &objstm_val, RealFormat::Compact);
             xref_entries.insert(objstm_id, (1, offset, 0));
             for (idx, &member_id) in members.iter().enumerate() {
                 xref_entries.insert(member_id, (2, objstm_id, idx as u16));
@@ -647,17 +647,17 @@ impl PdfBuilder {
                 let offset = u32::try_from(out.len()).map_err(|_| {
                     Error::BudgetExceeded("compact PDF output exceeds 4 GiB".to_string())
                 })?;
-                write_indirect_object(&mut out, new_id, 0, &val);
+                write_indirect_object(&mut out, new_id, 0, &val, RealFormat::Compact);
                 xref_entries.insert(new_id, (1, offset, 0));
             } else {
                 serialized_scratch.clear();
-                write_val(&mut serialized_scratch, &val);
+                write_val(&mut serialized_scratch, &val, RealFormat::Compact);
                 if serialized_scratch.len() > MAX_OBJSTM_BYTES {
                     // Very large non-stream object: emit directly as a normal indirect object.
                     let offset = u32::try_from(out.len()).map_err(|_| {
                         Error::BudgetExceeded("compact PDF output exceeds 4 GiB".to_string())
                     })?;
-                    write_indirect_object(&mut out, new_id, 0, &val);
+                    write_indirect_object(&mut out, new_id, 0, &val, RealFormat::Compact);
                     xref_entries.insert(new_id, (1, offset, 0));
                     continue;
                 }
@@ -727,7 +727,7 @@ impl PdfBuilder {
             dict: xref_dict,
             data: xref_compressed,
         };
-        write_indirect_object(&mut out, xref_stream_id, 0, &xref_obj);
+        write_indirect_object(&mut out, xref_stream_id, 0, &xref_obj, RealFormat::Compact);
         out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
         Ok(out)
     }
@@ -1328,7 +1328,7 @@ impl SignatureSlots {
             out.push(b' ');
             write_name(out, key);
             out.push(b' ');
-            write_val(out, val);
+            write_val(out, val, RealFormat::Exact);
         }
         out.extend_from_slice(b" /ByteRange [0");
         for decimal in &mut self.decimals {
@@ -1392,6 +1392,11 @@ impl IncrementalWriter<'_> {
         if let Some((info_num, _)) = info_ref {
             max_id = max_id.max(info_num);
         }
+        let reals = if slots.is_some() {
+            RealFormat::Exact
+        } else {
+            RealFormat::Compact
+        };
         for (&id, val) in updates {
             let gen = match obj_gens.get(&id).copied() {
                 Some(g) => g,
@@ -1412,7 +1417,7 @@ impl IncrementalWriter<'_> {
                 }
                 slot.emit(&mut out, val)?;
             } else {
-                write_indirect_object(&mut out, id, gen, val);
+                write_indirect_object(&mut out, id, gen, val, reals);
             }
         }
 
@@ -1464,7 +1469,7 @@ impl IncrementalWriter<'_> {
                 dict.push((b"Info".to_vec(), PdfVal::Ref(info_num, info_gen)));
             }
             out.extend_from_slice(format!("{xref_stream_id} 0 obj\n").as_bytes());
-            write_dict_start(&mut out, &dict, ids);
+            write_dict_start(&mut out, &dict, ids, reals);
             write_stream_body(&mut out, &compressed);
             out.extend_from_slice(b"\nendobj\n");
             out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
@@ -1492,7 +1497,7 @@ impl IncrementalWriter<'_> {
             if let Some((info_num, info_gen)) = info_ref {
                 trailer.push((b"Info".to_vec(), PdfVal::Ref(info_num, info_gen)));
             }
-            write_dict_start(&mut out, &trailer, ids);
+            write_dict_start(&mut out, &trailer, ids, reals);
             out.extend_from_slice(b" >>");
             out.extend_from_slice(format!("\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes());
         }
@@ -1557,9 +1562,15 @@ pub(crate) fn inspect_pdf_base_xref(pdf: &Pdf, limits: Limits) -> Result<BaseXre
 // Pure-Rust PDF Object Serializer
 // ============================================================================
 
-fn write_indirect_object(out: &mut Vec<u8>, id: u32, gen: u16, val: &PdfVal) {
+#[derive(Clone, Copy)]
+enum RealFormat {
+    Compact,
+    Exact,
+}
+
+fn write_indirect_object(out: &mut Vec<u8>, id: u32, gen: u16, val: &PdfVal, reals: RealFormat) {
     out.extend_from_slice(format!("{id} {gen} obj\n").as_bytes());
-    write_val(out, val);
+    write_val(out, val, reals);
     out.extend_from_slice(b"\nendobj\n");
 }
 
@@ -1609,9 +1620,19 @@ fn write_str(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
-fn write_real(out: &mut Vec<u8>, val: f64) {
+fn write_real(out: &mut Vec<u8>, val: f64, reals: RealFormat) {
     if !val.is_finite() {
         out.push(b'0');
+        return;
+    }
+    if matches!(reals, RealFormat::Exact) {
+        // Signing must preserve existing widget numbers. Display uses a
+        // round-trippable decimal without exponents. Above 2^53 its digits
+        // may denote a different integer, so keep a real token there.
+        out.extend_from_slice(val.to_string().as_bytes());
+        if val.abs() >= 9_007_199_254_740_992.0 {
+            out.extend_from_slice(b".0");
+        }
         return;
     }
     let rounded = val.round();
@@ -1629,13 +1650,13 @@ fn write_real(out: &mut Vec<u8>, val: f64) {
     }
 }
 
-fn write_val(out: &mut Vec<u8>, val: &PdfVal) {
+fn write_val(out: &mut Vec<u8>, val: &PdfVal, reals: RealFormat) {
     match val {
         PdfVal::Null => out.extend_from_slice(b"null"),
         PdfVal::Bool(true) => out.extend_from_slice(b"true"),
         PdfVal::Bool(false) => out.extend_from_slice(b"false"),
         PdfVal::Int(i) => out.extend_from_slice(format!("{i}").as_bytes()),
-        PdfVal::Real(r) => write_real(out, *r),
+        PdfVal::Real(r) => write_real(out, *r, reals),
         PdfVal::Str(bytes) => write_str(out, bytes),
         PdfVal::Name(name) => write_name(out, name),
         PdfVal::Ref(n, g) => out.extend_from_slice(format!("{n} {g} R").as_bytes()),
@@ -1645,12 +1666,12 @@ fn write_val(out: &mut Vec<u8>, val: &PdfVal) {
                 if i > 0 {
                     out.push(b' ');
                 }
-                write_val(out, item);
+                write_val(out, item, reals);
             }
             out.push(b']');
         }
         PdfVal::Dict(entries) => {
-            write_dict_start(out, entries, None);
+            write_dict_start(out, entries, None, reals);
             out.extend_from_slice(b" >>");
         }
         PdfVal::Stream { dict, data } => {
@@ -1658,6 +1679,7 @@ fn write_val(out: &mut Vec<u8>, val: &PdfVal) {
                 out,
                 dict.iter().filter(|(k, _)| k.as_slice() != b"Length"),
                 None,
+                reals,
             );
             write_stream_body(out, data);
         }
@@ -1668,13 +1690,14 @@ fn write_dict_start<'a>(
     out: &mut Vec<u8>,
     entries: impl IntoIterator<Item = &'a (Vec<u8>, PdfVal)>,
     ids: Option<&crate::security::TrailerIds>,
+    reals: RealFormat,
 ) {
     out.extend_from_slice(b"<<");
     for (k, v) in entries {
         out.push(b' ');
         write_name(out, k);
         out.push(b' ');
-        write_val(out, v);
+        write_val(out, v, reals);
     }
     if let Some(ids) = ids {
         let [first, second] = ids.tokens();
