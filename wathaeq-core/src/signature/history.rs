@@ -150,10 +150,8 @@ fn check_value(
                 check_value(&item, size, depth - 1, false, refs)?;
             }
         }
-        MaybeRef::NotRef(Object::Number(num)) => {
-            if !num.as_f64().is_finite() {
-                return Err(invalid("non-finite historical number"));
-            }
+        MaybeRef::NotRef(Object::Number(num)) if !num.as_f64().is_finite() => {
+            return Err(invalid("non-finite historical number"));
         }
         _ => {}
     }
