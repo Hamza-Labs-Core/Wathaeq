@@ -2,14 +2,18 @@
 //! PDF structure is checked locally. All cryptographic decisions belong to the caller.
 use super::{budget, diff, history, invalid, prepare::der_length, sha256::hash_parts};
 use crate::{
-    security::{decode_pdf_hex_gap, inspect_base_xref, signature_range},
+    security::{decode_pdf_hex_gap, inspect_base_xref, signature_range, signed_end},
     Error, Limits, Result,
 };
 use hayro_syntax::{
-    object::Dict,
+    object::{Dict, String as PdfString},
     reader::{Reader, ReaderExt},
 };
-use std::ops::{Range, RangeInclusive};
+use std::{
+    collections::BTreeMap,
+    ops::{Range, RangeInclusive},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureKind {
@@ -91,6 +95,16 @@ pub enum PadesProfile {
     Unknown,
 }
 
+/// Certificate path validation at one instant, as assessed by the backend.
+pub type TrustStatus = VerificationStatus;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustPolicy {
+    Current,
+    AtTrustedTime,
+    Both,
+}
+
 /// Untrusted, decoded validation material. The backend validates DER semantics,
 /// issuer relationships, freshness and authorization before relying on it.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -98,6 +112,30 @@ pub struct DssEvidence {
     pub certs: Vec<Vec<u8>>,
     pub ocsps: Vec<Vec<u8>>,
     pub crls: Vec<Vec<u8>>,
+    /// Optional hints indexed by the uppercase SHA-1 of unpadded signature DER.
+    pub vri: BTreeMap<String, Arc<VriEvidence>>,
+}
+
+/// Untrusted per-signature material. TU is a claimed PDF date, TS a timestamp stream.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct VriEvidence {
+    pub certs: Vec<Vec<u8>>,
+    pub ocsps: Vec<Vec<u8>>,
+    pub crls: Vec<Vec<u8>>,
+    pub tu: Option<Vec<u8>>,
+    pub ts: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for VriEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VriEvidence")
+            .field("certs", &self.certs.len())
+            .field("ocsps", &self.ocsps.len())
+            .field("crls", &self.crls.len())
+            .field("tu", &self.tu.is_some())
+            .field("ts", &self.ts.is_some())
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for DssEvidence {
@@ -106,6 +144,7 @@ impl std::fmt::Debug for DssEvidence {
             .field("certs", &self.certs.len())
             .field("ocsps", &self.ocsps.len())
             .field("crls", &self.crls.len())
+            .field("vri", &self.vri.len())
             .finish()
     }
 }
@@ -118,6 +157,10 @@ pub struct SignedSlices<'a> {
     pub byte_range: [usize; 4],
     pub revision_index: usize,
     pub kind: SignatureKind,
+    /// Snapshot in the revision covered by these signed slices.
+    pub signed_dss: Option<&'a DssEvidence>,
+    /// Matching hint from the latest DSS. Its contents require independent validation.
+    pub vri: Option<&'a VriEvidence>,
     /// Latest validation material, which may postdate this signature.
     pub dss: Option<&'a DssEvidence>,
 }
@@ -129,7 +172,11 @@ pub trait EvidenceVerifier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CryptoCheckOutcome {
     pub integrity: VerificationStatus,
-    pub trust: VerificationStatus,
+    pub current_trust: TrustStatus,
+    pub historical_trust: TrustStatus,
+    /// Selects which path checks govern acceptance. Trusted time, integrity
+    /// and revocation must independently be valid under every policy.
+    pub trust_policy: TrustPolicy,
     pub trusted_time: VerificationStatus,
     pub revocation: VerificationStatus,
     pub profile: PadesProfile,
@@ -145,12 +192,18 @@ pub struct RevisionSignatureReport {
     /// All zeros if the four integers could not be parsed.
     pub byte_range: [usize; 4],
     pub covers_whole_document: bool,
+    /// Matching hint from the latest DSS, never an independent trust decision.
+    pub vri: Option<Arc<VriEvidence>>,
     /// All zeros if the two signed slices could not be established.
     pub range_digest: [u8; 32],
     pub structural_integrity: VerificationStatus,
     pub later_changes: ChangeClassification,
     pub crypto_integrity: VerificationStatus,
-    pub trust: VerificationStatus,
+    pub current_trust: TrustStatus,
+    pub historical_trust: TrustStatus,
+    /// Selects which path checks govern acceptance. Trusted time, integrity
+    /// and revocation must independently be valid under every policy.
+    pub trust_policy: TrustPolicy,
     pub trusted_time: VerificationStatus,
     pub revocation: VerificationStatus,
     pub profile: PadesProfile,
@@ -170,10 +223,20 @@ impl RevisionSignatureReport {
             ChangeClassification::Unverifiable(s) => Indeterminate(s.clone()),
             _ => Valid,
         };
+        let trust = match self.trust_policy {
+            TrustPolicy::Current => &self.current_trust,
+            TrustPolicy::AtTrustedTime => &self.historical_trust,
+            TrustPolicy::Both
+                if self.current_trust.severity() > self.historical_trust.severity() =>
+            {
+                &self.current_trust
+            }
+            TrustPolicy::Both => &self.historical_trust,
+        };
         [
             &self.structural_integrity,
             &self.crypto_integrity,
-            &self.trust,
+            trust,
             &self.trusted_time,
             &self.revocation,
             &changes,
@@ -237,7 +300,21 @@ fn run(
     let signatures = analysis
         .candidates
         .into_iter()
-        .map(|candidate| check(bytes, candidate, dss.as_ref(), verifier, &mut work))
+        .map(|candidate| {
+            let signed_dss = analysis
+                .dss_history
+                .iter()
+                .find(|(index, _)| *index == candidate.revision)
+                .map(|(_, snapshot)| snapshot);
+            check(
+                bytes,
+                candidate,
+                signed_dss,
+                dss.as_ref(),
+                verifier,
+                &mut work,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     let overall = signatures
         .iter()
@@ -264,14 +341,23 @@ pub(super) struct Candidate {
 }
 
 fn cms(gap: &[u8]) -> Option<Vec<u8>> {
-    if gap.len() > 65536 + 2
-        || gap.len() < 4
-        || !gap.len().is_multiple_of(2)
-        || !gap[1..gap.len() - 1].iter().all(u8::is_ascii_hexdigit)
-    {
+    if !(4..=65538).contains(&gap.len()) {
         return None;
     }
-    let mut decoded = decode_pdf_hex_gap(gap)?;
+    let mut decoded = if gap.starts_with(b"(") {
+        let mut reader = Reader::new(gap);
+        let literal = reader.read_without_context::<PdfString<'_>>()?;
+        if !reader.at_end() || literal.as_bytes().len() > 32768 {
+            return None;
+        }
+        literal.as_bytes().to_vec()
+    } else {
+        if !gap.len().is_multiple_of(2) || !gap[1..gap.len() - 1].iter().all(u8::is_ascii_hexdigit)
+        {
+            return None;
+        }
+        decode_pdf_hex_gap(gap)?
+    };
     let n = der_length(&decoded)?;
     if !decoded.get(n..)?.iter().all(|&b| b == 0) {
         return None;
@@ -284,6 +370,7 @@ fn cms(gap: &[u8]) -> Option<Vec<u8>> {
 fn check(
     bytes: &[u8],
     candidate: Candidate,
+    signed_dss: Option<&DssEvidence>,
     dss: Option<&DssEvidence>,
     verifier: Option<&dyn EvidenceVerifier>,
     work: &mut usize,
@@ -293,8 +380,8 @@ fn check(
         .read_without_context::<Dict<'_>>()
         .ok_or_else(|| invalid("unreadable signature dictionary"))?;
     let byte_range = signature_range(&dict).unwrap_or_default();
-    let [start, a, b, c] = byte_range;
-    let end = b.checked_add(c);
+    let [_, a, b, c] = byte_range;
+    let end = signed_end(bytes, byte_range, candidate.gap).filter(|n| candidate.end.contains(n));
     let covers_whole_document = end == Some(bytes.len());
     let mut report = RevisionSignatureReport {
         field_name: candidate.field_name,
@@ -302,25 +389,20 @@ fn check(
         revision_index: candidate.revision,
         byte_range,
         covers_whole_document,
+        vri: None,
         range_digest: [0; 32],
         structural_integrity: Invalid("invalid ByteRange or Contents span".into()),
         later_changes: candidate.changes,
         crypto_integrity: NotChecked,
-        trust: NotChecked,
+        current_trust: NotChecked,
+        historical_trust: NotChecked,
+        trust_policy: TrustPolicy::Both,
         trusted_time: NotChecked,
         revocation: NotChecked,
         profile: PadesProfile::Unknown,
         reason: None,
     };
-    if let Some(end) = end.filter(|n| {
-        start == 0
-            && a > 0
-            && a < b
-            && c > 0
-            && (a..b) == candidate.gap
-            && candidate.end.contains(n)
-            && *n <= bytes.len()
-    }) {
+    if let Some(end) = end {
         *work = work
             .checked_sub(a + c)
             .ok_or_else(|| budget("signature hashing budget"))?;
@@ -328,6 +410,9 @@ fn check(
         report.range_digest = hash_parts(&[before, after]);
         if let Some(der) = cms(&bytes[a..b]) {
             report.structural_integrity = Valid;
+            report.vri = dss
+                .and_then(|d| d.vri.get(&super::dss::vri_key(&der)))
+                .cloned();
             if verifier.is_some() && !candidate.supported {
                 report.crypto_integrity =
                     Unsupported("unsupported signature type or subfilter".into());
@@ -340,10 +425,14 @@ fn check(
                     byte_range,
                     revision_index: candidate.revision,
                     kind: candidate.kind,
+                    signed_dss,
+                    vri: report.vri.as_deref(),
                     dss,
                 });
                 report.crypto_integrity = outcome.integrity;
-                report.trust = outcome.trust;
+                report.current_trust = outcome.current_trust;
+                report.historical_trust = outcome.historical_trust;
+                report.trust_policy = outcome.trust_policy;
                 report.trusted_time = outcome.trusted_time;
                 report.revocation = outcome.revocation;
                 report.profile = outcome.profile;

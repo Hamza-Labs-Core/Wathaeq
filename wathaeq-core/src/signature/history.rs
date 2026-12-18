@@ -4,8 +4,11 @@
 use super::{budget, invalid};
 use crate::{
     preflight::decode_raw_bytes_bounded,
-    security::{strict_dictionary_numbers, visit_dict_tokens, BaseXrefInfo, XrefRevision, XrefRow},
-    writer::convert_maybe_ref_preserving,
+    security::{
+        signature_contents, strict_dictionary_numbers, visit_dict_tokens, BaseXrefInfo,
+        XrefRevision, XrefRow,
+    },
+    writer::{convert_bounded, MaterializationBudget},
     Limits, PdfVal, Result,
 };
 use hayro_syntax::{
@@ -42,6 +45,7 @@ pub(super) struct Entry {
 }
 
 struct Scan<'a> {
+    materialization: MaterializationBudget,
     remaining: usize,
     references: References,
     index: Option<&'a mut Index>,
@@ -130,6 +134,7 @@ fn check_value(
     depth: usize,
     top: bool,
     refs: &mut Vec<ObjectIdentifier>,
+    materialization: &mut MaterializationBudget,
 ) -> Result<()> {
     if depth == 0 {
         return Err(budget("historical object too deep"));
@@ -139,6 +144,7 @@ fn check_value(
             if id.obj_number >= size {
                 return Err(invalid("reference outside Size"));
             }
+            materialization.reserve_slot(refs)?;
             refs.push(ObjectIdentifier::new(id.obj_number, id.gen_number));
         }
         MaybeRef::NotRef(Object::Array(arr)) => {
@@ -149,7 +155,7 @@ fn check_value(
                 let item = items
                     .read_without_context::<MaybeRef<Object<'_>>>()
                     .ok_or_else(|| invalid("invalid historical array item"))?;
-                check_value(&item, size, depth - 1, false, refs)?;
+                check_value(&item, size, depth - 1, false, refs, materialization)?;
                 items.skip_white_spaces_and_comments();
             }
         }
@@ -157,10 +163,17 @@ fn check_value(
             // Hayro may coalesce keys even before entries() is called. Inspect
             // decoded names in the original bytes, including ObjStm members.
             let mut keys = HashSet::new();
-            visit_dict_tokens(dict.data(), |key, _| {
+            // Bound the validation pass too, before it can build a large
+            // temporary key set ahead of the owned value conversion.
+            let mut charge = Ok(());
+            let valid = visit_dict_tokens(dict.data(), |key, _| {
+                charge = materialization
+                    .charge(key.len().saturating_add(std::mem::size_of::<Vec<u8>>()));
+                charge.as_ref().ok()?;
                 keys.insert(key.to_vec()).then_some(())
-            })
-            .ok_or_else(|| invalid("duplicate or malformed dictionary key"))?;
+            });
+            charge?;
+            valid.ok_or_else(|| invalid("duplicate or malformed dictionary key"))?;
             if !top && is_signature(dict) {
                 return Err(invalid("signature must be an uncompressed indirect object"));
             }
@@ -168,7 +181,7 @@ fn check_value(
                 let item = dict
                     .get_raw::<Object<'_>>(key)
                     .ok_or_else(|| invalid("invalid historical dictionary value"))?;
-                check_value(&item, size, depth - 1, false, refs)?;
+                check_value(&item, size, depth - 1, false, refs, materialization)?;
             }
         }
         MaybeRef::NotRef(Object::Number(num)) if !num.as_f64().is_finite() => {
@@ -184,22 +197,6 @@ fn is_signature(dict: &Dict<'_>) -> bool {
         || dict
             .get::<Name<'_>>(b"Type")
             .is_some_and(|n| matches!(n.as_ref(), b"Sig" | b"DocTimeStamp"))
-}
-
-fn contents(dict: &Dict<'_>, pos: usize) -> Result<Range<usize>> {
-    let mut gap = None;
-    visit_dict_tokens(dict.data(), |key, range| {
-        if key == b"Contents" {
-            let token = &dict.data()[range.clone()];
-            if !token.starts_with(b"<") || token.starts_with(b"<<") || !token.ends_with(b">") {
-                return None;
-            }
-            gap = Some(pos + range.start..pos + range.end);
-        }
-        Some(())
-    })
-    .and(gap)
-    .ok_or_else(|| invalid("ambiguous or indirect signature Contents"))
 }
 
 fn stream_body(
@@ -310,7 +307,14 @@ fn object_stream(
             .read_without_context::<MaybeRef<Object<'_>>>()
             .ok_or_else(|| invalid("missing ObjStm member"))?;
         let mut refs = Vec::new();
-        check_value(&val, size, limits.max_depth, false, &mut refs)?;
+        check_value(
+            &val,
+            size,
+            limits.max_depth,
+            false,
+            &mut refs,
+            &mut scan.materialization,
+        )?;
         if !refs.is_empty() {
             scan.references.insert((offset, number), refs);
         }
@@ -318,7 +322,7 @@ fn object_stream(
             index.objects.insert(
                 (offset, number),
                 Entry {
-                    value: convert_maybe_ref_preserving(val, 0, limits.max_depth)?,
+                    value: convert_bounded(val, 0, limits.max_depth, &mut scan.materialization)?,
                     token: 0..0,
                     stream: None,
                 },
@@ -368,6 +372,12 @@ fn walk(
     let mut rows = Rows::new();
     let mut members = HashMap::new();
     let mut scan = Scan {
+        // Independent of stream decoding, with the same caller-selected ceiling.
+        materialization: MaterializationBudget(if index.is_some() {
+            limits.max_total_decompressed_bytes
+        } else {
+            usize::MAX
+        }),
         remaining: limits
             .max_total_decompressed_bytes
             .saturating_sub(info.decoded_xref_bytes),
@@ -440,7 +450,14 @@ fn walk(
                 .read_without_context::<MaybeRef<Object<'_>>>()
                 .ok_or_else(|| invalid("unreadable historical object"))?;
             let mut refs = Vec::new();
-            check_value(&value, size, limits.max_depth, true, &mut refs)?;
+            check_value(
+                &value,
+                size,
+                limits.max_depth,
+                true,
+                &mut refs,
+                &mut scan.materialization,
+            )?;
             if off == rev.offset {
                 trailer_refs.clone_from(&refs);
             }
@@ -455,10 +472,10 @@ fn walk(
                     if r.peek_bytes(6) == Some(b"stream") {
                         return Err(invalid("signature dictionary cannot be a stream"));
                     }
-                    let gap = match contents(dict, pos) {
-                        Ok(gap) => gap,
-                        Err(_) if scan.index.is_some() => 0..0,
-                        Err(err) => return Err(err),
+                    let gap = match signature_contents(dict, bytes) {
+                        Some(gap) => gap,
+                        None if scan.index.is_some() => 0..0,
+                        None => return Err(invalid("ambiguous or indirect signature Contents")),
                     };
                     history.signatures.insert(off, gap);
                 }
@@ -485,7 +502,12 @@ fn walk(
                 index.objects.insert(
                     (off, 0),
                     Entry {
-                        value: convert_maybe_ref_preserving(value, 0, limits.max_depth)?,
+                        value: convert_bounded(
+                            value,
+                            0,
+                            limits.max_depth,
+                            &mut scan.materialization,
+                        )?,
                         token,
                         stream,
                     },
@@ -527,6 +549,7 @@ fn walk(
                 limits.max_depth,
                 false,
                 &mut trailer_refs,
+                &mut scan.materialization,
             )?;
         }
         validate_reachable(&rows, &scan.references, &trailer_refs)?;

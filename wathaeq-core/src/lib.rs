@@ -61,7 +61,8 @@ pub use security::{
 pub use signature::{
     inspect_signatures, verify_signatures, ChangeClassification, CryptoCheckOutcome,
     DocumentVerificationReport, DssEvidence, EvidenceVerifier, PadesProfile,
-    RevisionSignatureReport, SignatureKind, SignedSlices, VerificationStatus,
+    RevisionSignatureReport, SignatureKind, SignedSlices, TrustPolicy, TrustStatus,
+    VerificationStatus, VriEvidence,
 };
 pub use text::{Caret, GlyphBox, PageText};
 #[cfg(not(target_arch = "wasm32"))]

@@ -24,6 +24,7 @@ pub(super) struct Analysis {
 struct Field {
     name: String,
     kind: Vec<u8>,
+    flags: i64,
 }
 
 pub(super) struct Snapshot<'a> {
@@ -157,8 +158,14 @@ impl<'a> Snapshot<'a> {
         let Some(top) = form.dict_get(b"Fields") else {
             return Ok(fields);
         };
-        let mut stack = vec![(self.resolve(top)?, String::new(), Vec::<u8>::new(), 1usize)];
-        while let Some((items, parent, inherited, depth)) = stack.pop() {
+        let mut stack = vec![(
+            self.resolve(top)?,
+            String::new(),
+            Vec::<u8>::new(),
+            0,
+            1usize,
+        )];
+        while let Some((items, parent, inherited, inherited_flags, depth)) = stack.pop() {
             if depth > limits.max_depth {
                 return Err(budget("field depth"));
             }
@@ -188,10 +195,31 @@ impl<'a> Snapshot<'a> {
                     None => inherited.clone(),
                     _ => return Err(invalid("invalid field type")),
                 };
+                let flags = match field.dict_get(b"Ff") {
+                    Some(V::Int(flags)) => *flags,
+                    None => inherited_flags,
+                    _ => return Err(invalid("invalid field flags")),
+                };
                 if let Some(kids) = field.dict_get(b"Kids") {
-                    stack.push((self.resolve(kids)?, key.clone(), kind.clone(), depth + 1));
+                    stack.push((
+                        self.resolve(kids)?,
+                        key.clone(),
+                        kind.clone(),
+                        flags,
+                        depth + 1,
+                    ));
                 }
-                if fields.insert(id, Field { name: key, kind }).is_some() {
+                if fields
+                    .insert(
+                        id,
+                        Field {
+                            name: key,
+                            kind,
+                            flags,
+                        },
+                    )
+                    .is_some()
+                {
                     return Err(invalid("cyclic field tree"));
                 }
             }
@@ -220,12 +248,13 @@ impl<'a> Snapshot<'a> {
 #[derive(Default)]
 struct Policy {
     frozen: bool,
+    archival_only: bool,
     locked: HashSet<String>,
 }
 
 impl Policy {
     fn permits(&self, key: &str) -> bool {
-        !self.frozen && !self.locked.contains(key)
+        !self.frozen && !self.archival_only && !self.locked.contains(key)
     }
 
     fn accumulate(
@@ -259,7 +288,7 @@ impl Policy {
                 if named(transform, b"TransformMethod", b"DocMDP") && !doc_mdp {
                     doc_mdp = true;
                     match params.dict_get(b"P") {
-                        Some(V::Int(1)) => self.frozen = true,
+                        Some(V::Int(1)) => self.archival_only = true,
                         Some(V::Int(2 | 3)) => {}
                         _ => return Err(invalid("unknown DocMDP permission")),
                     }
@@ -383,25 +412,79 @@ fn references(v: &V, out: &mut Vec<u32>) {
 // action target or arbitrary object elsewhere in the signed graph.
 fn protected(snap: &Snapshot<'_>) -> Result<HashSet<u32>> {
     let mut refs = Vec::new();
+    let mut arrays = HashSet::new();
     let form = snap.form()?;
+    let form_id = snap.catalog().dict_get(b"AcroForm").and_then(V::as_ref_num);
+    // Defer array objects until all legitimate ownership edges are known.
     for (&id, entry) in &snap.objects {
         let value = &entry.value;
+        if snap.evidence.containers.contains_key(&id) || matches!(value, V::Array(_)) {
+            continue;
+        }
         let Some(entries) = value.dict_entries() else {
             references(value, &mut refs);
             continue;
         };
         let page = named(value, b"Type", b"Page");
         for (k, v) in entries {
-            let normal = (id == snap.root && matches!(k.as_slice(), b"DSS" | b"AcroForm"))
-                || (form.is_some_and(|f| std::ptr::eq(f, value)) && k == b"Fields")
+            if id == snap.root && k == b"DSS" {
+                continue;
+            }
+            if id == snap.root && k == b"AcroForm" {
+                if let Some(entries) = v.dict_entries() {
+                    for (key, item) in entries {
+                        if key == b"Fields" {
+                            arrays.extend(item.as_ref_num());
+                        } else {
+                            references(item, &mut refs);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (form.is_some_and(|f| std::ptr::eq(f, value)) && k == b"Fields")
                 || (snap.fields.contains_key(&id) && k == b"Kids")
-                || (page && k == b"Annots");
-            if !normal {
+                || (page && k == b"Annots")
+            {
+                arrays.extend(v.as_ref_num());
+            } else {
                 references(v, &mut refs);
             }
         }
     }
-    Ok(refs.into_iter().collect())
+    for (&id, entry) in &snap.objects {
+        if let V::Array(items) = &entry.value {
+            if arrays.contains(&id) {
+                // Only the actual field references are normal edges. Protect
+                // aliases inside direct annotations and mixed-use DSS arrays.
+                if snap.evidence.containers.contains_key(&id) {
+                    refs.push(id);
+                }
+                for item in items {
+                    if !item
+                        .as_ref_num()
+                        .is_some_and(|n| snap.fields.contains_key(&n))
+                    {
+                        references(item, &mut refs);
+                    }
+                }
+            } else if !snap.evidence.containers.contains_key(&id) {
+                references(&entry.value, &mut refs);
+            }
+        }
+    }
+    // An outside edge to a normal container protects its contents too.
+    let mut protected = HashSet::new();
+    while let Some(id) = refs.pop() {
+        if protected.insert(id)
+            && (Some(id) == form_id
+                || arrays.contains(&id)
+                || snap.evidence.containers.contains_key(&id))
+        {
+            references(&snap.entry(id)?.value, &mut refs);
+        }
+    }
+    Ok(protected)
 }
 
 // Admit only fresh, passive appearance resources. An alias to an old stream
@@ -444,12 +527,7 @@ fn field_edit(
     let before = &old.entry(id)?.value;
     let after = &new.entry(id)?.value;
     let field = &old.fields[&id];
-    if new.entry(id)?.stream.is_some()
-        || !passive(after)
-        || before
-            .dict_get(b"Ff")
-            .is_some_and(|v| v.as_i64().is_none_or(|f| f & 1 != 0))
-    {
+    if new.entry(id)?.stream.is_some() || !passive(after) || field.flags & 1 != 0 {
         return Err(invalid("active or read-only field"));
     }
     let value = after
@@ -575,7 +653,7 @@ fn compare(
         || old.rev.info != new.rev.info
         || old.cert != new.cert
         || old.objects.keys().any(|id| !new.objects.contains_key(id))
-        || !old.evidence.hashes.is_subset(&new.evidence.hashes)
+        || !new.evidence.retains(&old.evidence)
         || (old.catalog().dict_get(b"DSS").is_some() && new.catalog().dict_get(b"DSS").is_none())
     {
         return Err(invalid("removed or redirected signed objects"));
@@ -626,26 +704,32 @@ fn compare(
             return Err(invalid("active DSS"));
         }
         evidence |= new_dss != old_dss;
-        for &id in &new.evidence.objects {
-            if id >= old.rev.size {
-                allowed.insert(id);
-                evidence = true;
-            } else if root.as_ref_num() == Some(id)
-                && old_dss == new_dss
-                && !protected.contains(&id)
-                && !std::ptr::eq(old.entry(id)?, new.entry(id)?)
-            {
-                allowed.insert(id);
-                evidence = true;
+        for (&id, role) in &new.evidence.containers {
+            if id < old.rev.size {
+                if old.evidence.containers.get(&id) != Some(role) {
+                    return Err(invalid("repurposed DSS container"));
+                }
+                if std::ptr::eq(old.entry(id)?, new.entry(id)?) {
+                    continue;
+                }
+                if protected.contains(&id) {
+                    return Err(invalid("shared DSS container"));
+                }
             }
+            allowed.insert(id);
+            evidence = true;
         }
-        if let Some(vri) = dict.dict_get(b"VRI") {
-            let previous = old_dss
-                .map(|v| old.resolve(v))
-                .transpose()?
-                .and_then(|v| v.dict_get(b"VRI"));
-            if previous != Some(vri) {
-                fresh_graph(old, new, vri, &mut allowed)?;
+        for &id in &new.evidence.streams {
+            if id >= old.rev.size {
+                if !passive(&new.entry(id)?.value) {
+                    return Err(invalid("active DSS stream"));
+                }
+                allowed.insert(id);
+                evidence = true;
+            } else if !old.evidence.streams.contains(&id)
+                || !std::ptr::eq(old.entry(id)?, new.entry(id)?)
+            {
+                return Err(invalid("reused or modified DSS stream"));
             }
         }
     }

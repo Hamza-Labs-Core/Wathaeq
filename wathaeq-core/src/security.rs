@@ -4187,21 +4187,12 @@ fn parse_sig_dict(
     let sub_filter = v
         .get::<Name<'_>>(b"SubFilter")
         .map(|n| n.as_str().to_string());
-    let contents_bytes = v
+    let contents_len = v
         .get::<PdfString<'_>>(b"Contents")
-        .map(|s| s.as_bytes().to_vec());
-    let contents_len = contents_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
-
-    let covers_whole_document = signature_range(v).is_some_and(|[start, a, b, c]| {
-        start == 0
-            && a > 0
-            && a < b
-            && c > 0
-            && b.checked_add(c) == Some(raw_bytes.len())
-            && contents_bytes.as_ref().is_some_and(|contents| {
-                decode_pdf_hex_gap(&raw_bytes[a..b]).as_ref() == Some(contents)
-            })
-    });
+        .map_or(0, |s| s.as_bytes().len());
+    let covers_whole_document = signature_range(v)
+        .and_then(|range| signed_end(raw_bytes, range, signature_contents(v, raw_bytes)?))
+        == Some(raw_bytes.len());
 
     SignatureSummary {
         field_name: field_name.to_string(),
@@ -4213,6 +4204,45 @@ fn parse_sig_dict(
         covers_whole_document,
         contents_len,
     }
+}
+
+// Require a direct string token in this exact dictionary. Equal decoded bytes
+// elsewhere (including in another signature) do not identify the signed gap.
+pub(crate) fn signature_contents(dict: &Dict<'_>, bytes: &[u8]) -> Option<std::ops::Range<usize>> {
+    let mut gap = None;
+    visit_dict_tokens(dict.data(), |key, span| {
+        if key == b"Contents" {
+            let token = &dict.data()[span];
+            if gap.is_some() {
+                return None;
+            }
+            match token {
+                [b'(', .., b')'] => {}
+                [b'<', hex @ .., b'>']
+                    if hex
+                        .iter()
+                        .all(|&b| b.is_ascii_hexdigit() || is_pdf_whitespace(b)) => {}
+                _ => return None,
+            }
+            let start = (token.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)?;
+            let end = start.checked_add(token.len())?;
+            if end > bytes.len() {
+                return None;
+            }
+            gap = Some(start..end);
+        }
+        Some(())
+    })?;
+    gap
+}
+
+pub(crate) fn signed_end(
+    bytes: &[u8],
+    [start, a, b, c]: [usize; 4],
+    gap: std::ops::Range<usize>,
+) -> Option<usize> {
+    let end = b.checked_add(c)?;
+    (start == 0 && a > 0 && a < b && c > 0 && end <= bytes.len() && (a..b) == gap).then_some(end)
 }
 
 // Read original integer tokens. Numeric conversions can round fractions or
