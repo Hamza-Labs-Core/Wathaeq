@@ -358,3 +358,301 @@ fn deterministic_plan_and_invalid_inputs() {
     step.appearance.ink = vec![vec![[0., 0.], [1.1, 0.]]];
     assert!(make(&step).is_err());
 }
+
+fn last_xref(pdf: &[u8]) -> usize {
+    String::from_utf8_lossy(pdf)
+        .rsplit_once("startxref\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+// Build independent incremental fixtures, including histories the production
+// writer deliberately cannot generate. None denotes a free xref entry.
+fn append(pdf: &mut Vec<u8>, rows: &[(u32, u16, Option<&str>)], size: u32, trailer: &str) {
+    let mut xref = String::from("xref\n");
+    pdf.push(b'\n');
+    for &(number, generation, body) in rows {
+        let (offset, kind) = if let Some(value) = body {
+            let offset = pdf.len();
+            pdf.extend(format!("{number} {generation} obj\n{value}\nendobj\n").bytes());
+            (offset, 'n')
+        } else {
+            (0, 'f')
+        };
+        xref.push_str(&format!(
+            "{number} 1\n{offset:010} {generation:05} {kind} \n"
+        ));
+    }
+    let at = pdf.len();
+    pdf.extend(
+        format!(
+            "{xref}trailer\n<< /Size {size} /Root 1 2 R {trailer} >>\nstartxref\n{at}\n%%EOF\n"
+        )
+        .bytes(),
+    );
+}
+
+fn update(pdf: &mut Vec<u8>, rows: &[(u32, u16, Option<&str>)], size: u32) {
+    let prev = last_xref(pdf);
+    append(pdf, rows, size, &format!("/Prev {prev}"));
+}
+
+const PLACEHOLDER: &str = "/ByteRange [0 0000000000 0000000000 0000000000]";
+const HEX: &str = "<30030201AB>";
+
+fn patch_gap(pdf: &mut [u8]) {
+    let pos = pdf
+        .windows(PLACEHOLDER.len())
+        .rposition(|p| p == PLACEHOLDER.as_bytes())
+        .unwrap();
+    let a = pdf
+        .windows(HEX.len())
+        .rposition(|p| p == HEX.as_bytes())
+        .unwrap();
+    let b = a + HEX.len();
+    let c = pdf.len() - b;
+    let range = format!("/ByteRange [0 {a:010} {b:010} {c:010}]");
+    pdf[pos..pos + range.len()].copy_from_slice(range.as_bytes());
+}
+
+fn certification(pdf: &mut Vec<u8>, size: u32, extra: &str) {
+    let sig = format!("<< /Type /Sig /Reference [<< /TransformMethod /DocMDP /TransformParams << /V /1.2 /P 2 >> >>] {PLACEHOLDER} /Contents {HEX} {extra} >>");
+    update(pdf, &[
+        (1,2,Some("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R] >> /Perms << /DocMDP 8 0 R >> >>")),
+        (3,4,Some("<< /Type /Page /Parent 2 0 R /Annots [6 0 R 7 0 R] >>")),
+        (6,0,Some("<< /FT /Sig /Subtype /Widget /F 4 /P 3 4 R /T (r0.sig) /Rect [20 400 140 460] /V 8 0 R >>")),
+        (7,0,Some("<< /FT /Sig /Subtype /Widget /F 4 /P 3 4 R /T (r1.sig) /Rect [30 350 150 410] >>")),
+        (8,0,Some(&sig)),
+    ],size);
+    patch_gap(pdf);
+}
+
+#[test]
+fn shrinking_certification_cannot_make_object_90_fresh() {
+    let mut pdf = fixture(false, 0, "", "");
+    update(&mut pdf, &[(90, 0, Some("(protected)"))], 91);
+    VerifiedBase::new(pdf.clone(), LIMITS).unwrap();
+    certification(&mut pdf, 20, "");
+    assert!(VerifiedBase::new(pdf.clone(), LIMITS).is_err());
+    let approval = format!("<< /Type /Sig /Reference [<< /TransformMethod /FieldMDP /Data 1 2 R /TransformParams << /V /1.2 /Action /Include /Fields [(r1.sig)] >> >>] {PLACEHOLDER} /Contents {HEX} >>");
+    update(&mut pdf,&[
+        (7,0,Some("<< /FT /Sig /Subtype /Widget /F 4 /P 3 4 R /T (r1.sig) /Rect [30 350 150 410] /V 20 0 R /Lock << /Action /Include /Fields [(r1.sig)] >> >>")),
+        (20,0,Some(&approval)),
+        (90,0,Some("(overwritten)")),
+    ],91);
+    patch_gap(&mut pdf);
+    assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+
+    let mut dangling = fixture(false, 0, "", "");
+    update(&mut dangling, &[(6, 0, Some("<< /Ref 90 0 R >>"))], 20);
+    assert!(VerifiedBase::new(dangling, LIMITS).is_err());
+}
+
+#[test]
+fn revision_markers_inside_page_content_are_not_boundaries() {
+    let mut pdf = fixture(false, 0, "", "");
+    let content = "BT (startxref\n17\n%%EOF\n) Tj ET";
+    let stream = format!(
+        "<< /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    );
+    update(&mut pdf, &[(4, 0, Some(&stream))], 6);
+    VerifiedBase::new(pdf, LIMITS).unwrap();
+}
+
+#[test]
+fn bypassed_and_detached_certifications_are_rejected() {
+    let mut pdf = fixture(false, 0, "", "");
+    let unsigned = last_xref(&pdf);
+    certification(&mut pdf, 20, "");
+    VerifiedBase::new(pdf.clone(), LIMITS).unwrap();
+    let mut detached = pdf.clone();
+    update(
+        &mut detached,
+        &[
+            (1, 2, Some("<< /Type /Catalog /Pages 2 0 R >>")),
+            (8, 0, Some("null")),
+        ],
+        20,
+    );
+    assert!(VerifiedBase::new(detached, LIMITS).is_err());
+    append(
+        &mut pdf,
+        &[(20, 0, Some("(unsigned)"))],
+        21,
+        &format!("/Prev {unsigned}"),
+    );
+    assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+}
+
+#[test]
+fn signature_gap_must_be_the_unique_direct_contents_token() {
+    for key in ["Decoy", "Contents", "Cont#65nts"] {
+        let mut pdf = fixture(false, 0, "", "");
+        certification(&mut pdf, 20, &format!("/{key} {HEX}"));
+        assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+    }
+    let mut pdf = fixture(false, 0, "", "");
+    certification(&mut pdf, 20, &format!("/Decoy {HEX}"));
+    let at = pdf
+        .windows(HEX.len())
+        .position(|p| p == HEX.as_bytes())
+        .unwrap();
+    pdf[at..at + HEX.len()].copy_from_slice(b"5 6 R       ");
+    assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+}
+
+#[test]
+fn trailer_identity_prev_and_historical_generation() {
+    let base = fixture(false, 0, ID, "");
+    let prev = last_xref(&base);
+    for trailer in [
+        format!("/Prev {prev}-4 {ID}"),
+        format!("/Prev {prev}"),
+        format!("/Prev {prev} /ID [<FF> (B)]"),
+    ] {
+        let mut pdf = base.clone();
+        append(&mut pdf, &[(6, 0, Some("null"))], 7, &trailer);
+        assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+    }
+    let mut pdf = base;
+    append(
+        &mut pdf,
+        &[(6, 0, Some("(new)"))],
+        7,
+        &format!("/Prev {prev} /ID [<00FF0180> (changed)]"),
+    );
+    VerifiedBase::new(pdf, LIMITS).unwrap();
+
+    let mut pdf = fixture(false, 0, "", "");
+    update(&mut pdf, &[(6, 0, Some("(old generation)"))], 7);
+    update(&mut pdf, &[(6, 1, None)], 7);
+    update(&mut pdf, &[(6, 1, Some("(new generation)"))], 7);
+    let base = VerifiedBase::new(pdf.clone(), LIMITS).unwrap();
+    prepare(&base, &plan(0), HexCapacity::KiB32).unwrap();
+    let pos = pdf.windows(7).position(|p| p == b"6 0 obj").unwrap();
+    pdf[pos + 2] = b'1';
+    assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+}
+
+#[test]
+fn compressed_row_must_select_its_own_member() {
+    for index in [0u16, 1, 2] {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let objects = "1 0 2 34 << /Type /Catalog /Pages 2 0 R >> << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 500 600] >>";
+        let stream = pdf.len() as u32;
+        pdf.extend(format!("4 0 obj\n<< /Type /ObjStm /N 2 /First 9 /Length {} >>\nstream\n{objects}\nendstream\nendobj\n",objects.len()).bytes());
+        let page = pdf.len() as u32;
+        pdf.extend(b"3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n");
+        let xref = pdf.len() as u32;
+        pdf.extend(
+            b"5 0 obj\n<< /Type /XRef /Root 1 0 R /Size 6 /W [1 4 2] /Length 42 >>\nstream\n",
+        );
+        for (kind, offset, member) in [
+            (0, 0, 65535),
+            (2, 4, index),
+            (2, 4, 1),
+            (1, page, 0),
+            (1, stream, 0),
+            (1, xref, 0),
+        ] {
+            pdf.push(kind);
+            pdf.extend(offset.to_be_bytes());
+            pdf.extend(member.to_be_bytes());
+        }
+        pdf.extend(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").bytes());
+        assert_eq!(VerifiedBase::new(pdf, LIMITS).is_ok(), index == 0);
+    }
+}
+
+#[test]
+fn page_and_annotation_actions_are_never_carried_into_signing() {
+    for trigger in [
+        "/AA << /O << /S /Hide /T (x) >> >>",
+        "/A 7 0 R",
+        "/OpenAction << /S /Named /N /Print >>",
+    ] {
+        let mut pdf = fixture(false, 0, "", "");
+        let page = format!("<< /Type /Page /Parent 2 0 R {trigger} >>");
+        update(&mut pdf, &[(3, 4, Some(&page))], 8);
+        assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+    }
+    let mut pdf = fixture(false, 0, "", "");
+    update(
+        &mut pdf,
+        &[
+            (
+                3,
+                4,
+                Some("<< /Type /Page /Parent 2 0 R /Annots [6 0 R] >>"),
+            ),
+            (
+                6,
+                0,
+                Some("<< /Subtype /Link /A << /S /GoTo /Next << /S /Hide >> >> >>"),
+            ),
+        ],
+        7,
+    );
+    assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+}
+
+#[test]
+fn imported_widget_requires_visibility_print_and_unique_page() {
+    for (flags, duplicate) in [
+        (4, false),
+        (1, false),
+        (2, false),
+        (32, false),
+        (6, false),
+        (36, false),
+        (0, false),
+        (4, true),
+    ] {
+        let mut pdf = fixture(false, 0, "", "");
+        let widget = format!("<< /FT /Sig /Subtype /Widget /T (r0.sig) /P 3 4 R /Rect [30 420 150 480] /F {flags} >>");
+        let second = if duplicate { "[6 0 R]" } else { "[]" };
+        let page = format!("<< /Type /Page /Parent 2 0 R /Annots {second} >>");
+        update(&mut pdf,&[
+            (1,2,Some("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] >> >>")),
+            (2,0,Some("<< /Type /Pages /Count 2 /Kids [3 4 R 7 0 R] /MediaBox [0 0 500 600] /CropBox [10 20 410 520] >>")),
+            (3,4,Some("<< /Type /Page /Parent 2 0 R /Annots [6 0 R] >>")),
+            (6,0,Some(&widget)),(7,0,Some(&page)),
+        ],8);
+        let result = VerifiedBase::new(pdf, LIMITS)
+            .and_then(|base| prepare(&base, &plan(0), HexCapacity::KiB32));
+        assert_eq!(result.is_ok(), flags == 4 && !duplicate);
+    }
+}
+
+#[test]
+fn clipped_crop_and_raw_rotation_are_checked_before_placement() {
+    for rotation in [0, 45] {
+        let mut pdf = fixture(false, 0, "", "");
+        let parent = format!("<< /Type /Pages /Kids [3 4 R] /Count 1 /MediaBox [0 0 500 600] /CropBox [-50 0 500 600] /Rotate {rotation} >>");
+        update(
+            &mut pdf,
+            &[
+                (2, 0, Some(&parent)),
+                (3, 4, Some("<< /Type /Page /Parent 2 0 R >>")),
+            ],
+            6,
+        );
+        let base = VerifiedBase::new(pdf, LIMITS).unwrap();
+        let result = prepare(&base, &plan(0), HexCapacity::KiB32);
+        if rotation == 0 {
+            assert!(
+                String::from_utf8_lossy(result.unwrap().bytes()).contains("/Rect [20 500 140 560]")
+            );
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    let base = VerifiedBase::new(fixture(false, 37, "", ""), LIMITS).unwrap();
+    assert!(prepare(&base, &plan(0), HexCapacity::KiB32).is_err());
+}

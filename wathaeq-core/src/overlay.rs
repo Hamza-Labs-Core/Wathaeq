@@ -1131,7 +1131,7 @@ struct ParsedTtf {
 }
 
 impl ParsedTtf {
-    fn parse(data: &[u8]) -> Result<Self> {
+    fn tables(data: &[u8]) -> Result<HashMap<[u8; 4], &[u8]>> {
         if data.len() < 12 {
             return Err(Error::InvalidPdf(
                 "TrueType font data too short".to_string(),
@@ -1169,6 +1169,11 @@ impl ParsedTtf {
             tables.insert(tag, &data[off..end]);
         }
 
+        Ok(tables)
+    }
+
+    fn parse(data: &[u8]) -> Result<Self> {
+        let tables = Self::tables(data)?;
         let head = tables
             .get(b"head")
             .copied()
@@ -1891,55 +1896,69 @@ impl SharedCustomFontCache {
     }
 
     fn finalize(self, builder: &mut PdfBuilder) {
-        for entry in self.entries {
-            let mut sorted_gids: Vec<(u16, String)> = entry.used_gids.into_iter().collect();
+        for mut entry in self.entries {
+            let mut sorted_gids: Vec<_> =
+                std::mem::take(&mut entry.used_gids).into_iter().collect();
             sorted_gids.sort_by_key(|(g, _)| *g);
-            let mut w_arr = Vec::new();
-            for &(gid, _) in &sorted_gids {
-                w_arr.push(PdfVal::Int(i64::from(gid)));
-                w_arr.push(PdfVal::Array(vec![PdfVal::Int(i64::from(
-                    entry.parsed.glyph_width_1000(gid),
-                ))]));
-            }
-            builder.set_object(
-                entry.cid_font_id,
-                PdfVal::Dict(vec![
-                    (b"Type".to_vec(), PdfVal::name(b"Font")),
-                    (b"Subtype".to_vec(), PdfVal::name(b"CIDFontType2")),
-                    (b"BaseFont".to_vec(), PdfVal::name(b"WathaeqEmbeddedTTF")),
-                    (
-                        b"CIDSystemInfo".to_vec(),
-                        PdfVal::Dict(vec![
-                            (b"Registry".to_vec(), PdfVal::Str(b"Adobe".to_vec())),
-                            (b"Ordering".to_vec(), PdfVal::Str(b"Identity".to_vec())),
-                            (b"Supplement".to_vec(), PdfVal::Int(0)),
-                        ]),
-                    ),
-                    (
-                        b"FontDescriptor".to_vec(),
-                        PdfVal::obj_ref(entry.descriptor_id),
-                    ),
-                    (b"CIDToGIDMap".to_vec(), PdfVal::name(b"Identity")),
-                    (b"DW".to_vec(), PdfVal::Int(550)),
-                    (b"W".to_vec(), PdfVal::Array(w_arr)),
-                ]),
-            );
-            builder.set_object(entry.tounicode_id, build_tounicode_cmap(&sorted_gids, true));
-            builder.set_object(
-                entry.type0_id,
-                PdfVal::Dict(vec![
-                    (b"Type".to_vec(), PdfVal::name(b"Font")),
-                    (b"Subtype".to_vec(), PdfVal::name(b"Type0")),
-                    (b"BaseFont".to_vec(), PdfVal::name(b"WathaeqEmbeddedTTF")),
-                    (b"Encoding".to_vec(), PdfVal::name(b"Identity-H")),
-                    (
-                        b"DescendantFonts".to_vec(),
-                        PdfVal::Array(vec![PdfVal::obj_ref(entry.cid_font_id)]),
-                    ),
-                    (b"ToUnicode".to_vec(), PdfVal::obj_ref(entry.tounicode_id)),
-                ]),
-            );
+            entry.emit(builder, &sorted_gids, PdfVal::name(b"Identity"), |cid| cid);
         }
+    }
+}
+
+impl CachedCustomFont {
+    fn emit(
+        &self,
+        builder: &mut PdfBuilder,
+        mappings: &[(u16, String)],
+        cid_map: PdfVal,
+        glyph: impl Fn(u16) -> u16,
+    ) {
+        let mut w_arr = Vec::new();
+        for &(cid, _) in mappings {
+            let gid = glyph(cid);
+            w_arr.push(PdfVal::Int(i64::from(cid)));
+            w_arr.push(PdfVal::Array(vec![PdfVal::Int(i64::from(
+                self.parsed.glyph_width_1000(gid),
+            ))]));
+        }
+        builder.set_object(
+            self.cid_font_id,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Font")),
+                (b"Subtype".to_vec(), PdfVal::name(b"CIDFontType2")),
+                (b"BaseFont".to_vec(), PdfVal::name(b"WathaeqEmbeddedTTF")),
+                (
+                    b"CIDSystemInfo".to_vec(),
+                    PdfVal::Dict(vec![
+                        (b"Registry".to_vec(), PdfVal::Str(b"Adobe".to_vec())),
+                        (b"Ordering".to_vec(), PdfVal::Str(b"Identity".to_vec())),
+                        (b"Supplement".to_vec(), PdfVal::Int(0)),
+                    ]),
+                ),
+                (
+                    b"FontDescriptor".to_vec(),
+                    PdfVal::obj_ref(self.descriptor_id),
+                ),
+                (b"CIDToGIDMap".to_vec(), cid_map),
+                (b"DW".to_vec(), PdfVal::Int(550)),
+                (b"W".to_vec(), PdfVal::Array(w_arr)),
+            ]),
+        );
+        builder.set_object(self.tounicode_id, build_tounicode_cmap(mappings, true));
+        builder.set_object(
+            self.type0_id,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Font")),
+                (b"Subtype".to_vec(), PdfVal::name(b"Type0")),
+                (b"BaseFont".to_vec(), PdfVal::name(b"WathaeqEmbeddedTTF")),
+                (b"Encoding".to_vec(), PdfVal::name(b"Identity-H")),
+                (
+                    b"DescendantFonts".to_vec(),
+                    PdfVal::Array(vec![PdfVal::obj_ref(self.cid_font_id)]),
+                ),
+                (b"ToUnicode".to_vec(), PdfVal::obj_ref(self.tounicode_id)),
+            ]),
+        );
     }
 }
 
@@ -1973,6 +1992,90 @@ impl PreparedText {
     }
 }
 
+/// The signature uses only the shaped CIDs in /W, ToUnicode and the text run.
+/// Keep the original sfnt for Identity-H: renumbering glyf would also require
+/// rewriting composite dependencies, loca, metrics, shaping tables and checksums.
+/// Verify the final GIDs (including substitutions), not just cmap coverage.
+fn check_signature_glyphs(entry: &CachedCustomFont, shaped: &[(u16, String)]) -> Result<()> {
+    let tables = ParsedTtf::tables(&entry.raw_bytes)?;
+    let malformed = || Error::InvalidPdf("invalid TrueType signature glyph data".into());
+    let table = |tag: &[u8; 4]| tables.get(tag).copied().ok_or_else(malformed);
+    let word = |data: &[u8], at: usize| -> Result<usize> {
+        let bytes = data.get(at..at + 2).ok_or_else(malformed)?;
+        Ok(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+    };
+    let count = word(table(b"maxp")?, 4)?;
+    let metrics = word(table(b"hhea")?, 34)?;
+    let format = word(table(b"head")?, 50)?;
+    if format > 1
+        || metrics == 0
+        || metrics > count
+        || table(b"hmtx")?.len() < 2 * (count + metrics)
+    {
+        return Err(malformed());
+    }
+    let loca = table(b"loca")?;
+    let glyf = table(b"glyf")?;
+    let offset = |gid: usize| -> Result<usize> {
+        if format == 0 {
+            Ok(2 * word(loca, gid * 2)?)
+        } else {
+            Ok((word(loca, gid * 4)? << 16) | word(loca, gid * 4 + 2)?)
+        }
+    };
+    for (gid, logical) in shaped {
+        let gid = usize::from(*gid);
+        if gid == 0 || gid >= count {
+            return Err(malformed());
+        }
+        let outline = glyf
+            .get(offset(gid)?..offset(gid + 1)?)
+            .ok_or_else(malformed)?;
+        if outline.len() < 10 && !logical.chars().all(char::is_whitespace) {
+            return Err(malformed());
+        }
+    }
+    Ok(())
+}
+
+/// Assign a dense CID per (glyph, logical text) pair. Distinct source clusters
+/// can share one outline without losing their separate ToUnicode mappings.
+fn signature_ttf(builder: &mut PdfBuilder, font: &[u8], text: &str) -> Result<PreparedText> {
+    let mut cache = SharedCustomFontCache::default();
+    let entry = cache.get_or_insert(font, builder, &mut 0)?;
+    let shaped = entry.parsed.shape_and_reorder(text, false)?;
+    check_signature_glyphs(entry, &shaped)?;
+    let mut cids = HashMap::new();
+    let mut gids = vec![0u16]; // CID zero is .notdef.
+    let mut mappings = Vec::new();
+    let mut token = String::from("<");
+    let mut advance = 0u64;
+    for (gid, logical) in shaped {
+        let cid = *cids.entry((gid, logical.clone())).or_insert_with(|| {
+            // Signature text is bounded to 512 characters before shaping.
+            let cid = gids.len() as u16;
+            gids.push(gid);
+            mappings.push((cid, logical));
+            cid
+        });
+        token.push_str(&format!("{cid:04X}"));
+        advance += u64::from(entry.parsed.glyph_width_1000(gid));
+    }
+    token.push('>');
+    let map = builder.try_add_object(PdfVal::Stream {
+        dict: Vec::new(),
+        data: gids.iter().flat_map(|gid| gid.to_be_bytes()).collect(),
+    })?;
+    entry.emit(builder, &mappings, PdfVal::obj_ref(map), |cid| {
+        gids[usize::from(cid)]
+    });
+    Ok(PreparedText {
+        fonts: vec![(entry.font_name.clone(), entry.type0_id)],
+        segments: vec![(entry.font_name.clone(), token)],
+        width_pt: advance as f64 / 1000.,
+    })
+}
+
 /// Reuse the overlay shaper, glyph preflight, ToUnicode and font emitters for a
 /// single self-contained line in a signature appearance.
 pub(crate) fn signature_line(
@@ -1992,9 +2095,20 @@ pub(crate) fn signature_line(
     } else {
         0
     };
-    let mut cache = SharedCustomFontCache::default();
-    let line = prepare_overlay_text(builder, latin, text, 1.0, false, font, &mut cache, &mut 0)?;
-    cache.finalize(builder);
+    let line = if let Some(ttf) = font {
+        signature_ttf(builder, ttf, text)?
+    } else {
+        prepare_overlay_text(
+            builder,
+            latin,
+            text,
+            1.0,
+            false,
+            None,
+            &mut SharedCustomFontCache::default(),
+            &mut 0,
+        )?
+    };
     let mut fonts = Vec::new();
     line.push_fonts_into(&mut fonts);
     let size = (width * 0.95 / line.width_pt.max(0.01)).min(height * 0.75);

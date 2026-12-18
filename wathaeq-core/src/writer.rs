@@ -426,6 +426,14 @@ impl PdfBuilder {
     /// Embed a `DecodedImage` as a PDF Image XObject (lossless `/DCTDecode` passthrough for JPEG,
     /// Flate-compressed pixels + optional `/SMask` for PNG/WebP/TIFF). Returns the Image XObject ID.
     pub fn try_embed_image_xobject(&mut self, img: &DecodedImage) -> Result<u32> {
+        self.embed_image_with_limits(img, None)
+    }
+
+    pub(crate) fn embed_image_with_limits(
+        &mut self,
+        img: &DecodedImage,
+        limits: Option<Limits>,
+    ) -> Result<u32> {
         let cs = match img.color {
             ImageColor::Gray => b"DeviceGray".as_slice(),
             ImageColor::Rgb => b"DeviceRGB".as_slice(),
@@ -464,41 +472,35 @@ impl PdfBuilder {
             });
         }
 
-        let smask_id = if let Some(alpha) = &img.alpha {
-            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(alpha, 6);
-            Some(self.try_add_object(PdfVal::Stream {
-                dict: vec![
-                    (b"Type".to_vec(), PdfVal::name(b"XObject")),
-                    (b"Subtype".to_vec(), PdfVal::name(b"Image")),
-                    (b"Width".to_vec(), PdfVal::Int(i64::from(img.width))),
-                    (b"Height".to_vec(), PdfVal::Int(i64::from(img.height))),
-                    (b"ColorSpace".to_vec(), PdfVal::name(b"DeviceGray")),
-                    (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
-                    (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
-                ],
-                data: compressed,
-            })?)
-        } else {
-            None
+        let mut plane = |pixels: &[u8], color: &[u8], mask: Option<u32>| {
+            let mut dict = vec![
+                (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                (b"Subtype".to_vec(), PdfVal::name(b"Image")),
+                (b"Width".to_vec(), PdfVal::Int(i64::from(img.width))),
+                (b"Height".to_vec(), PdfVal::Int(i64::from(img.height))),
+                (b"ColorSpace".to_vec(), PdfVal::name(color)),
+                (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
+            ];
+            if let Some(id) = mask {
+                dict.push((b"SMask".to_vec(), PdfVal::obj_ref(id)));
+            }
+            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(pixels, 6);
+            let data = if limits.is_some_and(|l| {
+                pixels.len() > crate::preflight::expansion_limit(compressed.len(), l)
+            }) {
+                pixels.to_vec()
+            } else {
+                dict.push((b"Filter".to_vec(), PdfVal::name(b"FlateDecode")));
+                compressed
+            };
+            self.try_add_object(PdfVal::Stream { dict, data })
         };
-
-        let compressed_pixels = miniz_oxide::deflate::compress_to_vec_zlib(&img.pixels, 6);
-        let mut dict = vec![
-            (b"Type".to_vec(), PdfVal::name(b"XObject")),
-            (b"Subtype".to_vec(), PdfVal::name(b"Image")),
-            (b"Width".to_vec(), PdfVal::Int(i64::from(img.width))),
-            (b"Height".to_vec(), PdfVal::Int(i64::from(img.height))),
-            (b"ColorSpace".to_vec(), PdfVal::name(cs)),
-            (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
-            (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
-        ];
-        if let Some(smask) = smask_id {
-            dict.push((b"SMask".to_vec(), PdfVal::obj_ref(smask)));
-        }
-        self.try_add_object(PdfVal::Stream {
-            dict,
-            data: compressed_pixels,
-        })
+        let mask = img
+            .alpha
+            .as_deref()
+            .map(|alpha| plane(alpha, b"DeviceGray", None))
+            .transpose()?;
+        plane(&img.pixels, cs, mask)
     }
 
     /// Embed a `DecodedImage` as a PDF Image XObject (convenience wrapper over `try_embed_image_xobject`).

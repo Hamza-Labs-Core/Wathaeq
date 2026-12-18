@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::{budget, invalid, FieldSlot};
 use crate::{
-    image_io, overlay, page_boxes, Document, ImageColor, Limits, PdfBuilder, PdfVal as V, Result,
+    image_io, overlay, writer::find_inherited_entry, Document, ImageColor, Limits, PdfBuilder,
+    PdfVal as V, Result,
 };
-use hayro_syntax::object::Object;
+use hayro_syntax::object::{MaybeRef, Object};
 use std::fmt::Write;
 
 /// Optional layers painted from back to front. Ink points are normalized to
@@ -14,7 +15,8 @@ pub struct Appearance {
     pub ink: Vec<Vec<[f64; 2]>>,
     /// A single logical Unicode line. Missing glyphs always fail preflight.
     pub text: String,
-    /// Optional trusted, licensed TrueType font pack for the overlay shaper.
+    /// Optional trusted, licensed TrueType font. The complete font program
+    /// is embedded with a CID map limited to the shaped text.
     pub font_ttf: Option<Vec<u8>>,
 }
 
@@ -26,8 +28,25 @@ pub(super) struct Placement {
 }
 
 pub(super) fn placement(doc: &Document, slot: &FieldSlot) -> Result<Placement> {
-    let crop = page_boxes(doc, slot.page)?.crop;
+    let info = doc.page_info(slot.page)?;
     let page = &doc.raw_pdf().pages()[slot.page];
+    let crop = page.intersected_crop_box();
+    // The page API normalizes unsupported rotations to zero. Validate the
+    // original inheritable number before relying on the normalized rotation.
+    let rotation = page.raw().get_raw::<Object<'_>>(b"Rotate").or_else(|| {
+        find_inherited_entry(page.xref(), page.raw(), b"Rotate", doc.limits().max_depth)
+    });
+    if let Some(value) = rotation {
+        let value = match value {
+            MaybeRef::Ref(id) => page.xref().get::<Object<'_>>(id.into()),
+            MaybeRef::NotRef(v) => Some(v),
+        };
+        if !matches!(value, Some(Object::Number(n)) if n.as_f64() % 90. == 0.
+            && n.as_f64().rem_euclid(360.) == f64::from(info.rotation))
+        {
+            return Err(invalid("invalid effective page rotation"));
+        }
+    }
     let unit = match page.raw().get::<Object<'_>>(b"UserUnit") {
         Some(Object::Number(n)) => n.as_f64(),
         None if !page.raw().contains_key(b"UserUnit") => 1.,
@@ -44,7 +63,7 @@ pub(super) fn placement(doc: &Document, slot: &FieldSlot) -> Result<Placement> {
     let (l, b, right, top) = (crop.x0, crop.y0, crop.x1, crop.y1);
     // Undo page rotation once for the rectangle, and rotate the local form's
     // axes by the same inverse. Its transformed BBox then fits Rect exactly.
-    let (bounds, matrix) = match doc.page_info(slot.page)?.rotation {
+    let (bounds, matrix) = match info.rotation {
         0 => (
             [l + x, top - y - h, l + x + w, top - y],
             [1., 0., 0., 1., 0., 0.],
@@ -89,6 +108,8 @@ fn stamp(builder: &mut PdfBuilder, png: &[u8], mut limits: Limits) -> Result<u32
     let mut chunks = png
         .strip_prefix(b"\x89PNG\r\n\x1a\n")
         .ok_or_else(|| invalid("expected PNG stamp"))?;
+    let mut pixels = 0usize;
+    let mut alpha = false;
     let mut first = true;
     let mut data = false;
     loop {
@@ -108,15 +129,22 @@ fn stamp(builder: &mut PdfBuilder, png: &[u8], mut limits: Limits) -> Result<u32
         }
         match kind {
             b"IHDR" if len == 13 => {
+                pixels = 1;
+                alpha = matches!(chunks[17], 4 | 6);
                 for dim in [&chunks[8..12], &chunks[12..16]] {
-                    if u32::from_be_bytes(dim.try_into().unwrap()) > 4096 {
+                    let length = u32::from_be_bytes(dim.try_into().unwrap()) as usize;
+                    pixels = pixels
+                        .checked_mul(length)
+                        .ok_or_else(|| budget("stamp pixel overflow"))?;
+                    if length > 4096 {
                         return Err(budget("stamp dimension exceeds 4096"));
                     }
                 }
             }
             b"IDAT" => data = true,
             b"IEND" if len == 0 && chunks.len() == 12 && data => break,
-            b"PLTE" | b"tRNS" if !data => {}
+            b"PLTE" if !data => {}
+            b"tRNS" if !data => alpha = true,
             b"acTL" | b"tRNS" => return Err(invalid("unsupported stamp chunk")),
             _ if kind[0].is_ascii_uppercase() => {
                 return Err(invalid("unknown or misplaced PNG chunk"))
@@ -128,14 +156,25 @@ fn stamp(builder: &mut PdfBuilder, png: &[u8], mut limits: Limits) -> Result<u32
     }
     limits.max_image_pixels = limits.max_image_pixels.min(4_194_304);
     limits.max_stream_bytes = limits.max_stream_bytes.min(32 * 1024 * 1024);
+    // Palette expansion happens inside decode_image. Reserve the output
+    // planes here, including potential transparency, before any pixel decode.
+    let plane_bytes = pixels
+        .checked_mul(3 + usize::from(alpha))
+        .ok_or_else(|| budget("stamp plane overflow"))?;
+    if plane_bytes
+        > limits
+            .max_stream_bytes
+            .min(limits.max_total_decompressed_bytes)
+    {
+        return Err(budget("stamp RGB and alpha exceed stream budget"));
+    }
     let mut image = image_io::decode_image(png, limits)?;
     if image.color == ImageColor::Gray {
         image.pixels = image.pixels.iter().flat_map(|&gray| [gray; 3]).collect();
         image.color = ImageColor::Rgb;
     }
-    // Decoded PNG samples are straight RGB. The builder deflates the two planes
-    // independently and never receives PNG chunks, profiles or text metadata.
-    builder.try_embed_image_xobject(&image)
+    // Only straight RGB and the optional independent alpha plane are emitted.
+    builder.embed_image_with_limits(&image, Some(limits))
 }
 
 fn draw_ink(

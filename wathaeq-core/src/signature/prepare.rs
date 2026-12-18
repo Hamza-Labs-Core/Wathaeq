@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::{
-    appearance, budget, invalid,
+    appearance, budget, history, invalid,
     locks::{self, Forms},
     sha256::{hash_parts, sha256},
     FieldPlan, HexCapacity,
@@ -10,7 +10,6 @@ use crate::{
     writer::{IncrementalWriter, SignatureSlots},
     Document, Error, Limits, PdfBuilder, PdfVal as V, Result,
 };
-use hayro_syntax::reader::{Reader, ReaderExt};
 
 /// Immutable structurally checked input. No CMS or trust validation is performed.
 pub struct VerifiedBase {
@@ -44,63 +43,7 @@ impl VerifiedBase {
         {
             return Err(budget("no room for another revision"));
         }
-        // Check actual object headers, including superseded entries. A viewer
-        // tolerating an incorrect xref offset must not make it signable.
-        let mut seen = std::collections::HashSet::new();
-        let mut parse_budget = bytes.len().saturating_mul(4);
-        for section in &info.revisions {
-            for reference in [section.root, section.info].into_iter().flatten() {
-                locks::reference(reference, &info)?;
-            }
-            if section.size as usize > limits.max_objects {
-                return Err(budget("xref size exceeds limit"));
-            }
-            for &(id, off) in &section.changes {
-                if id >= section.size {
-                    return Err(invalid("xref row outside Size"));
-                }
-                let superseded = !seen.insert(id);
-                let Some(off) = off else {
-                    continue;
-                };
-                if off > section.offset {
-                    return Err(invalid("invalid object offset"));
-                }
-                let mut reader = Reader::new(&bytes[off..bytes.len().min(off + 128)]);
-                if reader.read_without_context::<u32>() != Some(id) {
-                    return Err(invalid("xref object number mismatch"));
-                }
-                reader.skip_white_spaces_and_comments();
-                let gen = reader
-                    .read_without_context::<u32>()
-                    .and_then(|n| u16::try_from(n).ok());
-                reader.skip_white_spaces_and_comments();
-                if gen.is_none()
-                    || gen != info.obj_gens.get(&id).copied()
-                    || reader.forward_tag(b"obj").is_none()
-                {
-                    return Err(invalid("xref generation or object header mismatch"));
-                }
-                if superseded {
-                    reader.skip_white_spaces_and_comments();
-                    let pos = off + reader.offset();
-                    if bytes[pos..].starts_with(b"<<") {
-                        let ctx = hayro_syntax::reader::ReaderContext::dummy();
-                        let (prior, _) = crate::security::read_dict_budgeted(
-                            &bytes,
-                            pos,
-                            &ctx,
-                            limits.max_depth,
-                            &mut parse_budget,
-                        )?
-                        .ok_or_else(|| invalid("unreadable historical object"))?;
-                        if prior.contains_key(b"ByteRange") {
-                            return Err(invalid("superseded signature object"));
-                        }
-                    }
-                }
-            }
-        }
+        let history = history::verify(&bytes, &info, limits)?;
         let hash = sha256(&bytes);
         let doc = Document::open(bytes, limits)?;
         let report = doc.security_report();
@@ -112,13 +55,13 @@ impl VerifiedBase {
         {
             return Err(invalid("unsafe, repaired or incompletely scanned PDF"));
         }
-        if doc.raw_pdf().len() != info.obj_gens.len() {
+        if doc.raw_pdf().len() != history.indexed.len() {
             return Err(invalid("xref disagrees with the parsed document"));
         }
         if let Some(id) = info.info_ref {
             locks::reference(id, &info)?;
         }
-        let forms = Forms::inspect(&doc, &info, limits)?;
+        let forms = Forms::inspect(&doc, &info, &history, limits)?;
         Ok(Self {
             doc,
             limits,
@@ -308,6 +251,17 @@ pub fn prepare(
         let value = u64::try_from(n).map_err(|_| budget("offset exceeds u64"))?;
         out[pos..pos + 20].copy_from_slice(format!("{value:20}").as_bytes());
     }
+    // Preflight the actual serialized page, including earlier appearances and
+    // shared resources, under exactly the limits used by the renderer.
+    let candidate = Document::open(out.clone(), base.limits)?;
+    let page = candidate
+        .raw_pdf()
+        .pages()
+        .get(plan.slot.page)
+        .ok_or_else(|| invalid("signed page cannot be resolved"))?;
+    if crate::preflight_page(page, base.limits, None)?.has_render_violation() {
+        return Err(budget("signed page failed rendering preflight"));
+    }
     let generation = info.revisions.len();
     let plan_digest = hash_parts(&[
         b"Wathaeq/sign/v1",
@@ -358,7 +312,7 @@ pub fn embed(mut prepared: PreparedRevision, cms_der: &[u8]) -> Result<SignedRev
         return Err(invalid("reservation is not empty"));
     }
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for (pair, &byte) in slot.chunks_exact_mut(2).zip(cms_der) {
+    for (pair, &byte) in slot.as_chunks_mut::<2>().0.iter_mut().zip(cms_der) {
         pair[0] = HEX[usize::from(byte >> 4)];
         pair[1] = HEX[usize::from(byte & 15)];
     }

@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod appearance;
+mod history;
 mod locks;
 mod prepare;
 mod sha256;

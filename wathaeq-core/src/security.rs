@@ -804,7 +804,32 @@ pub(crate) struct XrefRevision {
     pub size: u32,
     pub root: Option<ObjectIdentifier>,
     pub info: Option<ObjectIdentifier>,
-    pub changes: Vec<(u32, Option<usize>)>,
+    pub ids: Option<TrailerIds>,
+    pub trailer: std::ops::Range<usize>,
+    pub changes: Vec<(u32, XrefRow)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum XrefRow {
+    Free(u16),
+    InUse { offset: usize, generation: u16 },
+    Compressed { stream: u32, index: u32 },
+}
+
+impl XrefRow {
+    pub fn offset(self) -> Option<usize> {
+        match self {
+            Self::InUse { offset, .. } => Some(offset),
+            _ => None,
+        }
+    }
+
+    pub fn generation(self) -> u16 {
+        match self {
+            Self::Free(g) | Self::InUse { generation: g, .. } => g,
+            Self::Compressed { .. } => 0,
+        }
+    }
 }
 
 /// Exact PDF string tokens, including delimiters, escape sequences and hex case.
@@ -833,6 +858,44 @@ pub(crate) fn trailer_ids(dict: &Dict<'_>) -> Option<TrailerIds> {
     reader.at_end().then_some(pair)
 }
 
+/// Visit the original tokens in source order. Dict::keys can coalesce duplicate
+/// keys, and a parsed Number can lose malformed suffixes such as a trailing minus.
+pub(crate) fn visit_dict_tokens(
+    data: &[u8],
+    mut visit: impl FnMut(&[u8], std::ops::Range<usize>) -> Option<()>,
+) -> Option<()> {
+    let mut r = Reader::new(data);
+    r.forward_tag(b"<<")?;
+    loop {
+        r.skip_white_spaces_and_comments();
+        if r.forward_tag(b">>").is_some() {
+            return r.at_end().then_some(());
+        }
+        let key = r.read_without_context::<Name<'_>>()?;
+        r.skip_white_spaces_and_comments();
+        let start = r.offset();
+        r.skip::<MaybeRef<Object<'_>>>(false)?;
+        visit(key.as_ref(), start..r.offset())?;
+    }
+}
+
+pub(crate) fn strict_dictionary_numbers(dict: &Dict<'_>, keys: &[&[u8]]) -> bool {
+    let mut seen = HashSet::new();
+    visit_dict_tokens(dict.data(), |key, span| {
+        if !seen.insert(key.to_vec()) {
+            return None;
+        }
+        if keys.contains(&key) {
+            let raw = &dict.data()[span];
+            if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+        }
+        Some(())
+    })
+    .is_some()
+}
+
 #[derive(Default)]
 struct BaseXrefAccum {
     ids: Option<TrailerIds>,
@@ -852,12 +915,12 @@ struct BaseXrefAccum {
 }
 
 impl BaseXrefAccum {
-    fn note_row(&mut self, number: u32, offset: Option<usize>) {
+    fn note_row(&mut self, number: u32, row: XrefRow) {
         if !self.section_ids.insert(number) {
             self.ambiguous = true;
         }
         if let Some(section) = self.revisions.last_mut() {
-            section.changes.push((number, offset));
+            section.changes.push((number, row));
         }
     }
 
@@ -883,12 +946,12 @@ impl BaseXrefAccum {
     }
 
     fn note_free_obj(&mut self, obj_num: u32, gen_num: i32) {
-        self.note_row(obj_num, None);
         self.note_obj_id(obj_num);
         if u16::try_from(gen_num).is_err() {
             self.malformed = true;
             return;
         }
+        self.note_row(obj_num, XrefRow::Free(gen_num as u16));
         // Mark decided by this newer revision so older revisions' live entries are ignored.
         self.seen_objs.insert(obj_num);
     }
@@ -1026,6 +1089,9 @@ fn read_trailer_section_at<'a>(
                     if let Some((body, body_offset)) = list.pop() {
                         if let Some(acc) = accum.as_deref_mut() {
                             acc.note_live_obj(stream_obj_num, stream_gen_num);
+                            if let Some(section) = acc.revisions.last_mut() {
+                                section.trailer = dict_pos..after_dict;
+                            }
                         }
                         return Ok(Some((
                             dict,
@@ -1054,11 +1120,17 @@ fn read_trailer_section_at<'a>(
         if r.forward_tag(b"trailer").is_some() {
             skip_ws_and_comments_budgeted(&mut r, parse_budget)?;
             let dict_pos = r.offset();
-            let Some((dict, _)) =
+            let Some((dict, after_dict)) =
                 read_dict_budgeted(raw_bytes, dict_pos, ctx, max_depth, parse_budget)?
             else {
                 return Ok(None);
             };
+            if let Some(section) = accum
+                .as_deref_mut()
+                .and_then(|acc| acc.revisions.last_mut())
+            {
+                section.trailer = dict_pos..after_dict;
+            }
             return Ok(Some((dict, None)));
         }
         // Parse subsection header: `<first_obj_num> <entry_count>`.
@@ -1117,7 +1189,13 @@ fn read_trailer_section_at<'a>(
                         (Some(obj_off), Some(gen_u16), b'n') => {
                             let gen_num = i32::from(gen_u16);
                             if let Some(acc) = accum.as_deref_mut() {
-                                acc.note_row(obj_num, Some(obj_off));
+                                acc.note_row(
+                                    obj_num,
+                                    XrefRow::InUse {
+                                        offset: obj_off,
+                                        generation: gen_u16,
+                                    },
+                                );
                                 acc.note_live_obj(obj_num, gen_num);
                             }
                             let id = ObjectIdentifier::new(obj_num, gen_num);
@@ -1461,7 +1539,13 @@ fn parse_xref_stream_entries(
                         if let Ok(gen_u16) = u16::try_from(gen_u32) {
                             let gen_num = i32::from(gen_u16);
                             if let Some(acc) = accum.as_deref_mut() {
-                                acc.note_row(obj_num, Some(off as usize));
+                                acc.note_row(
+                                    obj_num,
+                                    XrefRow::InUse {
+                                        offset: off as usize,
+                                        generation: gen_u16,
+                                    },
+                                );
                                 acc.note_live_obj(obj_num, gen_num);
                             }
                             let id = ObjectIdentifier::new(obj_num, gen_num);
@@ -1492,14 +1576,22 @@ fn parse_xref_stream_entries(
                         acc.note_live_obj(obj_num, 0);
                     }
                     let f2_val = xref_stream_num_hayro(f2_slice);
-                    let f3_ok = if f3_len > 0 {
-                        xref_stream_num_hayro(f3_slice).is_some()
+                    let member = if f3_len > 0 {
+                        xref_stream_num_hayro(f3_slice)
                     } else {
-                        true
+                        Some(0)
                     };
                     if let Some(stm_num) = f2_val {
                         if let Some(acc) = accum.as_deref_mut() {
-                            acc.note_row(obj_num, None);
+                            if let Some(index) = member {
+                                acc.note_row(
+                                    obj_num,
+                                    XrefRow::Compressed {
+                                        stream: stm_num,
+                                        index,
+                                    },
+                                );
+                            }
                             acc.note_obj_id(stm_num);
                         }
                         let id = ObjectIdentifier::new(obj_num, 0);
@@ -1512,7 +1604,7 @@ fn parse_xref_stream_entries(
                             xref_map.insert(id, PreopenXrefEntry::ObjStream(stm_num));
                         }
                         type2_targets.insert(stm_num);
-                        if !f3_ok {
+                        if member.is_none() {
                             complete = false;
                         }
                     } else {
@@ -1777,19 +1869,10 @@ fn walk_xref_chain(
             || section.size == 0
             || section.root.is_none()
             || (trailer.contains_key(b"Info") && section.info.is_none())
-            || trailer
-                .keys()
-                .map(|key| key.as_ref().to_vec())
-                .collect::<HashSet<_>>()
-                .len()
-                != trailer.len()
-            || (trailer.contains_key(b"Prev")
-                && !matches!(
-                    trailer.get_raw::<Object<'_>>(b"Prev"),
-                    Some(MaybeRef::NotRef(Object::Number(n))) if n.to_string().bytes().all(|b| b.is_ascii_digit())
-                ))
+            || !strict_dictionary_numbers(&trailer, &[b"Prev", b"Size"])
             || trailer.contains_key(b"Encrypt");
         let ids = trailer_ids(&trailer);
+        section.ids = ids.clone();
         acc.ambiguous |= trailer.contains_key(b"ID") && ids.is_none();
         if depth == 0 {
             acc.ids = ids;

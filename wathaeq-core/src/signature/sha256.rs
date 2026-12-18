@@ -45,7 +45,7 @@ pub(super) fn hash_parts(parts: &[&[u8]]) -> [u8; 32] {
     buf[56..].copy_from_slice(&bits.to_be_bytes());
     compress(&mut state, &buf);
     let mut result = [0; 32];
-    for (chunk, word) in result.chunks_exact_mut(4).zip(state) {
+    for (chunk, word) in result.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         chunk.copy_from_slice(&word.to_be_bytes());
     }
     result

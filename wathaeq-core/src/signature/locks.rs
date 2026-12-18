@@ -4,10 +4,12 @@
 //! object ID or a replacement dictionary, including for appearance resources.
 use super::{
     appearance::{placement, Placement},
-    budget, invalid, FieldPlan, FieldSlot,
+    budget,
+    history::History,
+    invalid, FieldPlan, FieldSlot,
 };
 use crate::{
-    security::{decode_pdf_hex_gap, find_strict_startxref_offset, BaseXrefInfo},
+    security::{decode_pdf_hex_gap, BaseXrefInfo},
     writer::{convert_dict_preserving_refs, convert_maybe_ref_preserving},
     Document, Limits, PdfBuilder, PdfVal as V, Result,
 };
@@ -84,7 +86,7 @@ fn named(value: &V, key: &[u8], expected: &[u8]) -> bool {
 
 struct Prior {
     end: usize,
-    gap: usize,
+    gap: std::ops::Range<usize>,
     field: u32,
     sig: u32,
     certifies: bool,
@@ -168,7 +170,7 @@ fn prior(
     }
     Ok(Prior {
         end,
-        gap: a,
+        gap: a..b,
         field,
         sig: *id,
         certifies: doc_mdp,
@@ -189,7 +191,8 @@ fn check_reserved_field(
     let off = info.revisions[idx + 1..]
         .iter()
         .find_map(|rev| rev.changes.iter().find(|(id, _)| *id == field))
-        .and_then(|(_, off)| *off)
+        .filter(|(_, row)| info.obj_gens.get(&field) == Some(&row.generation()))
+        .and_then(|(_, row)| row.offset())
         .ok_or_else(|| invalid("missing prior field allocation"))?;
     let bytes = doc.raw_pdf().data().as_ref();
     let mut reader = Reader::new(&bytes[off..bytes.len().min(off + 128)]);
@@ -226,19 +229,79 @@ fn check_reserved_field(
     Ok(())
 }
 
+// Reject triggers at the point of attachment. No action, including an
+// unresolved reference or a /Next chain, is followed or selectively allowed.
+const TRIGGERS: &[&[u8]] = &[b"A", b"AA", b"OpenAction", b"Next"];
+
+fn widget_pages(doc: &Document, info: &BaseXrefInfo, limits: Limits) -> Result<BTreeMap<u32, V>> {
+    let pdf = doc.raw_pdf();
+    let mut pages = BTreeMap::new();
+    if pdf.pages().len() > limits.max_pages {
+        return Err(budget("cannot scan every page"));
+    }
+    for page in pdf.pages().iter() {
+        let raw = page.raw();
+        if TRIGGERS.iter().any(|key| raw.contains_key(key)) {
+            return Err(invalid("active page"));
+        }
+        if !raw.contains_key(b"Annots") {
+            continue;
+        }
+        let arr = raw
+            .get::<hayro_syntax::object::Array<'_>>(b"Annots")
+            .ok_or_else(|| invalid("invalid annotations"))?;
+        for (i, item) in arr.raw_iter().enumerate() {
+            if i >= limits.max_page_annotations {
+                return Err(budget("annotation count exceeded"));
+            }
+            let (annot, id) = match item {
+                MaybeRef::Ref(r) => {
+                    reference(r.into(), info)?;
+                    let dict = pdf
+                        .xref()
+                        .get::<Dict<'_>>(r.into())
+                        .ok_or_else(|| invalid("unresolved annotation"))?;
+                    (dict, Some(r.obj_number))
+                }
+                MaybeRef::NotRef(hayro_syntax::object::Object::Dict(d)) => (d, None),
+                _ => return Err(invalid("malformed annotation")),
+            };
+            if TRIGGERS.iter().any(|key| annot.contains_key(key)) {
+                return Err(invalid("active annotation"));
+            }
+            if let Some(id) = id {
+                let page_id = raw
+                    .obj_id()
+                    .ok_or_else(|| invalid("indirect page required"))?;
+                if pages.insert(id, reference(page_id, info)?).is_some() {
+                    return Err(invalid("annotation belongs to multiple page entries"));
+                }
+            }
+        }
+    }
+    Ok(pages)
+}
+
 impl Forms {
-    pub(super) fn inspect(doc: &Document, info: &BaseXrefInfo, limits: Limits) -> Result<Self> {
+    pub(super) fn inspect(
+        doc: &Document,
+        info: &BaseXrefInfo,
+        verified: &History,
+        limits: Limits,
+    ) -> Result<Self> {
         let pdf = doc.raw_pdf();
         let root = reference(pdf.xref().root_id(), info)?;
         let catalog = resolve_dict(doc, info, &root, limits)?;
-        if catalog.dict_get(b"OpenAction").is_some() || catalog.dict_get(b"AA").is_some() {
+        if TRIGGERS.iter().any(|key| catalog.dict_get(key).is_some()) {
             return Err(invalid("active catalog"));
         }
+        let pages = widget_pages(doc, info, limits)?;
         let form = match catalog.dict_get(b"AcroForm") {
             None => V::Dict(vec![(b"Fields".to_vec(), V::Array(Vec::new()))]),
             Some(val) => resolve_dict(doc, info, val, limits)?,
         };
-        if form.dict_get(b"XFA").is_some()
+        if TRIGGERS.iter().any(|key| form.dict_get(key).is_some())
+            || form.dict_get(b"XFA").is_some()
             || form.dict_get(b"NeedAppearances") == Some(&V::Bool(true))
         {
             return Err(invalid("unsupported dynamic form"));
@@ -271,6 +334,18 @@ impl Forms {
             {
                 return Err(invalid("unsupported field hierarchy or actions"));
             }
+            let Some(V::Int(flags)) = field.dict_get(b"F") else {
+                return Err(invalid("missing widget flags"));
+            };
+            if flags & (0x01 | 0x02 | 0x04 | 0x20) != 0x04
+                || pages
+                    .get(&id)
+                    .is_none_or(|page| field.dict_get(b"P") != Some(page))
+            {
+                return Err(invalid(
+                    "widget must be visible and printable on exactly one page",
+                ));
+            }
             let key = name(
                 field
                     .dict_get(b"T")
@@ -296,7 +371,8 @@ impl Forms {
             }
         }
         history.sort_by_key(|(_, p)| p.end);
-        if history.len() != doc.security_report().signatures.len()
+        if history.len() != verified.signatures.len()
+            || history.len() != doc.security_report().signatures.len()
             || cert.is_some() != history.first().is_some_and(|(_, p)| p.certifies)
         {
             return Err(invalid("unaccounted signatures or certification"));
@@ -311,13 +387,17 @@ impl Forms {
                 rev.changes
                     .iter()
                     .find(|(n, _)| *n == id)
-                    .and_then(|(_, offset)| *offset)
+                    .and_then(|(_, row)| row.offset())
             };
             if p.end <= last
                 || (idx == 0 && p.end != pdf.data().as_ref().len())
-                || find_strict_startxref_offset(&pdf.data().as_ref()[..p.end]) != Some(rev.offset)
-                || !here(p.sig).is_some_and(|off| off >= last && off < p.gap)
-                || p.gap >= rev.offset
+                || !verified.ends[&rev.offset].contains(&p.end)
+                || !here(p.sig).is_some_and(|off| {
+                    off >= last
+                        && off < p.gap.start
+                        && verified.signatures.get(&off) == Some(&p.gap)
+                })
+                || p.gap.end > rev.offset
                 || (i > 0 && p.certifies)
                 || locked.contains(key)
             {
@@ -330,10 +410,16 @@ impl Forms {
                 // to earlier signatures, fonts, stamps or appearance streams.
                 if rev.root != previous.root
                     || rev.info != previous.info
-                    || p.field >= previous.size
+                    || verified
+                        .first_allocation
+                        .get(&p.field)
+                        .is_none_or(|&first| first <= idx)
                     || here(p.field).is_none()
-                    || rev.changes.iter().any(|&(id, off)| {
-                        (id < previous.size && id != p.field) || off.is_none_or(|v| v < last)
+                    || rev.changes.iter().any(|&(id, row)| {
+                        let fresh = verified.first_allocation.get(&id) == Some(&idx)
+                            && id >= previous.size
+                            && row.generation() == 0;
+                        (!fresh && id != p.field) || row.offset().is_none_or(|v| v < last)
                     })
                 {
                     return Err(invalid("forbidden changes after signing"));
@@ -403,12 +489,10 @@ impl Forms {
         for slot in &plan.reserve {
             allocate(slot, &placement(&base.doc, slot)?)?;
         }
-        let id = if let Some((V::Ref(id, gen), widget)) = self.fields.get(&plan.slot.name) {
+        let id = if let Some((V::Ref(id, _), widget)) = self.fields.get(&plan.slot.name) {
             let page = base.page_ref(plan.slot.page)?;
-            let annots = annotations(base, plan.slot.page)?;
             if widget.dict_get(b"P") != Some(&page)
                 || !matches_rect(widget.dict_get(b"Rect"), &place.rect)
-                || annots.iter().filter(|v| **v == V::Ref(*id, *gen)).count() != 1
             {
                 return Err(invalid(
                     "reserved widget does not match the approved page and rectangle",
