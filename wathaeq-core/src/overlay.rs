@@ -488,6 +488,19 @@ fn is_arabic_transparent(ch: char) -> bool {
     matches!(ch as u32, 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06ED)
 }
 
+// Reverse the clusters, preserving the logical order of marks on each base.
+fn reverse_rtl_clusters<T>(run: &mut [T], is_mark: impl Fn(&T) -> bool) {
+    run.reverse();
+    let mut start = 0;
+    for i in 0..run.len() {
+        if !is_mark(&run[i]) {
+            run[start..=i].reverse();
+            start = i + 1;
+        }
+    }
+    run[start..].reverse();
+}
+
 /// Apply Arabic contextual shaping (including Lam-Alef ligatures) returning `(visual_char, logical_unicode_str)` pairs,
 /// then reorder visually left-to-right using UAX #9 (`unicode-bidi`).
 fn shape_and_reorder_visual(text: &str, rtl_hint: bool) -> Vec<(char, String)> {
@@ -586,7 +599,9 @@ fn shape_and_reorder_visual(text: &str, rtl_hint: bool) -> Vec<(char, String)> {
             .map(|(b, _)| run.start + b)
         {
             if bidi.levels[first_b].is_rtl() {
-                run_indices.reverse();
+                reverse_rtl_clusters(&mut run_indices, |&idx| {
+                    is_arabic_transparent(shaped_logical[idx].0)
+                });
             }
         }
         for idx in run_indices {
@@ -778,11 +793,12 @@ fn type3_glyph_ops_and_width(ch: char) -> Result<(u16, Vec<u8>)> {
     // Arabic tashkeel / combining diacritics (zero-width marks above/below baseline).
     if matches!(ch as u32, 0x064B..=0x0655 | 0x0670) {
         let mark = match ch {
-            '\u{064E}' => "120 680 m 260 740 l S",           // Fatha
-            '\u{0650}' => "120 -60 m 260 0 l S",             // Kasra
-            '\u{064F}' => "180 700 m 240 760 l 220 660 l S", // Damma
+            '\u{064E}' => "120 680 m 260 740 l S",                 // Fatha
+            '\u{064D}' => "120 -60 m 260 0 l 120 10 m 260 70 l S", // Kasratan
+            '\u{0650}' => "120 -60 m 260 0 l S",                   // Kasra
+            '\u{064F}' => "180 700 m 240 760 l 220 660 l S",       // Damma
             '\u{0651}' => "110 720 m 150 670 l 190 720 l 230 670 l 270 720 l S", // Shadda
-            '\u{0652}' => "160 670 60 60 re S",              // Sukun
+            '\u{0652}' => "160 670 60 60 re S",                    // Sukun
             _ => "120 710 m 260 760 l 120 670 m 260 720 l S",
         };
         return Ok((
@@ -1401,7 +1417,13 @@ impl ParsedTtf {
                                 };
                                 actual == expected
                             });
-                            if all_match {
+                            // Keep mark outlines separate for explicit positioning, including
+                            // fonts with a precomposed shadda/vowel ligature.
+                            if all_match
+                                && !resolved[i..i + 1 + rest.len()]
+                                    .iter()
+                                    .any(|&(_, _, ch)| is_arabic_transparent(ch))
+                            {
                                 matched_lig = Some((*lig_gid, 1 + rest.len()));
                                 break;
                             }
@@ -1458,9 +1480,11 @@ impl ParsedTtf {
                 i += 1;
             }
 
-            // Step 3: Reverse RTL runs into visual left-to-right display order after GSUB.
+            // Step 3: Reorder whole clusters after GSUB.
             if is_rtl {
-                run_out.reverse();
+                reverse_rtl_clusters(&mut run_out, |(_, text)| {
+                    text.starts_with(is_arabic_transparent)
+                });
             }
             out.extend(run_out);
         }
@@ -1962,22 +1986,104 @@ impl CachedCustomFont {
     }
 }
 
-/// Prepared text run ready to emit inside a Form XObject stream, supporting both single-font runs
-/// and multi-font Type3 runs split cleanly at 255 unique glyphs per font.
+struct TextSegment {
+    font: String,
+    token: String,
+    // Absolute origin relative to the line, in thousandths of an em.
+    x: f64,
+    y: f64,
+}
+
 struct PreparedText {
-    /// Font resources `(font_name, font_obj_id)` required in `/Resources /Font`.
     fonts: Vec<(String, u32)>,
-    /// Ordered `(font_name, pdf_string_token)` segments emitted inside `BT ... ET`.
-    segments: Vec<(String, String)>,
-    /// Measured advance width in points at `font_size`.
+    segments: Vec<TextSegment>,
     width_pt: f64,
+    vertical: [f64; 2],
+}
+
+// Both CID and Type3 fonts use the same placement in 1000-unit text space.
+// A new text matrix after a mark restores the pen even for nonzero-width marks.
+#[derive(Default)]
+struct TextLayout {
+    segments: Vec<TextSegment>,
+    pen: f64,
+    center: f64,
+    below: f64,
+    above: f64,
+    bottom: f64,
+    top: f64,
+    after_mark: bool,
+}
+
+impl TextLayout {
+    fn push(&mut self, font: &str, hex: &str, logical: &str, width: u16, bounds: [f64; 4]) {
+        const GAP: f64 = 80.;
+        let [left, bottom, right, top] = bounds;
+        let mark = logical
+            .chars()
+            .next()
+            .filter(|&ch| is_arabic_transparent(ch));
+        let (x, y) = if let Some(ch) = mark {
+            let y = if matches!(
+                ch as u32,
+                0x064D | 0x0650 | 0x0655 | 0x0656 | 0x065C | 0x065F | 0x06E3 | 0x06EA | 0x06ED
+            ) {
+                let y = self.below - GAP - top;
+                self.below = bottom + y;
+                y
+            } else {
+                let y = self.above + GAP - bottom;
+                self.above = top + y;
+                y
+            };
+            (self.center - (left + right) * 0.5, y)
+        } else {
+            let x = self.pen;
+            self.center = x + f64::from(width) * 0.5;
+            self.pen += f64::from(width);
+            self.below = bottom;
+            self.above = top;
+            (x, 0.)
+        };
+        self.bottom = self.bottom.min(y + bottom);
+        self.top = self.top.max(y + top);
+        if mark.is_some() || self.after_mark || self.segments.last().is_none_or(|s| s.font != font)
+        {
+            self.segments.push(TextSegment {
+                font: font.into(),
+                token: String::from("<"),
+                x,
+                y,
+            });
+        }
+        self.segments.last_mut().unwrap().token.push_str(hex);
+        self.after_mark = mark.is_some();
+    }
+
+    fn finish(mut self, fonts: Vec<(String, u32)>, font_size: f32) -> PreparedText {
+        for segment in &mut self.segments {
+            segment.token.push('>');
+        }
+        PreparedText {
+            fonts,
+            segments: self.segments,
+            width_pt: self.pen * f64::from(font_size) / 1000.,
+            vertical: [self.bottom / 1000., self.top / 1000.],
+        }
+    }
 }
 
 impl PreparedText {
     fn emit_bt_ops(&self, font_size: f32, x_pos: f64, y_pos: f64) -> String {
-        let mut out = format!("BT\n1 0 0 1 {x_pos:.2} {y_pos:.2} Tm\n");
-        for (fname, tok) in &self.segments {
-            out.push_str(&format!("/{fname} {font_size:.2} Tf\n{tok} Tj\n"));
+        let mut out = String::from("BT\n");
+        let scale = f64::from(font_size) / 1000.;
+        for segment in &self.segments {
+            let x = x_pos + scale * segment.x;
+            let y = y_pos + scale * segment.y;
+            out.push_str(&format!(
+                "1 0 0 1 {x:.3} {y:.3} Tm\n/{} {font_size:.2} Tf\n{} Tj\n",
+                segment.font, segment.token
+            ));
         }
         out.push_str("ET\n");
         out
@@ -1996,7 +2102,7 @@ impl PreparedText {
 /// Keep the original sfnt for Identity-H: renumbering glyf would also require
 /// rewriting composite dependencies, loca, metrics, shaping tables and checksums.
 /// Verify the final GIDs (including substitutions), not just cmap coverage.
-fn check_signature_glyphs(entry: &CachedCustomFont, shaped: &[(u16, String)]) -> Result<()> {
+fn glyph_bounds(entry: &CachedCustomFont, shaped: &[(u16, String)]) -> Result<Vec<[f64; 4]>> {
     let tables = ParsedTtf::tables(&entry.raw_bytes)?;
     let malformed = || Error::InvalidPdf("invalid TrueType signature glyph data".into());
     let table = |tag: &[u8; 4]| tables.get(tag).copied().ok_or_else(malformed);
@@ -2023,6 +2129,8 @@ fn check_signature_glyphs(entry: &CachedCustomFont, shaped: &[(u16, String)]) ->
             Ok((word(loca, gid * 4)? << 16) | word(loca, gid * 4 + 2)?)
         }
     };
+    let scale = 1000. / f64::from(entry.parsed.units_per_em);
+    let mut bounds = Vec::with_capacity(shaped.len());
     for (gid, logical) in shaped {
         let gid = usize::from(*gid);
         if gid == 0 || gid >= count {
@@ -2031,11 +2139,21 @@ fn check_signature_glyphs(entry: &CachedCustomFont, shaped: &[(u16, String)]) ->
         let outline = glyf
             .get(offset(gid)?..offset(gid + 1)?)
             .ok_or_else(malformed)?;
-        if outline.len() < 10 && !logical.chars().all(char::is_whitespace) {
+        if outline.is_empty() && logical.chars().all(char::is_whitespace) {
+            bounds.push([0.; 4]);
+            continue;
+        }
+        if outline.len() < 10 {
             return Err(malformed());
         }
+        let bbox = [2usize, 4, 6, 8]
+            .map(|i| f64::from(i16::from_be_bytes([outline[i], outline[i + 1]])) * scale);
+        if bbox[0] > bbox[2] || bbox[1] > bbox[3] {
+            return Err(malformed());
+        }
+        bounds.push(bbox);
     }
-    Ok(())
+    Ok(bounds)
 }
 
 /// Assign a dense CID per (glyph, logical text) pair. Distinct source clusters
@@ -2044,24 +2162,27 @@ fn signature_ttf(builder: &mut PdfBuilder, font: &[u8], text: &str) -> Result<Pr
     let mut cache = SharedCustomFontCache::default();
     let entry = cache.get_or_insert(font, builder, &mut 0)?;
     let shaped = entry.parsed.shape_and_reorder(text, false)?;
-    check_signature_glyphs(entry, &shaped)?;
+    let bounds = glyph_bounds(entry, &shaped)?;
     let mut cids = HashMap::new();
     let mut gids = vec![0u16]; // CID zero is .notdef.
     let mut mappings = Vec::new();
-    let mut token = String::from("<");
-    let mut advance = 0u64;
-    for (gid, logical) in shaped {
+    let mut layout = TextLayout::default();
+    for ((gid, logical), bbox) in shaped.into_iter().zip(bounds) {
         let cid = *cids.entry((gid, logical.clone())).or_insert_with(|| {
             // Signature text is bounded to 512 characters before shaping.
             let cid = gids.len() as u16;
             gids.push(gid);
-            mappings.push((cid, logical));
+            mappings.push((cid, logical.clone()));
             cid
         });
-        token.push_str(&format!("{cid:04X}"));
-        advance += u64::from(entry.parsed.glyph_width_1000(gid));
+        layout.push(
+            &entry.font_name,
+            &format!("{cid:04X}"),
+            &logical,
+            entry.parsed.glyph_width_1000(gid),
+            bbox,
+        );
     }
-    token.push('>');
     let map = builder.try_add_object(PdfVal::Stream {
         dict: Vec::new(),
         data: gids.iter().flat_map(|gid| gid.to_be_bytes()).collect(),
@@ -2069,11 +2190,7 @@ fn signature_ttf(builder: &mut PdfBuilder, font: &[u8], text: &str) -> Result<Pr
     entry.emit(builder, &mappings, PdfVal::obj_ref(map), |cid| {
         gids[usize::from(cid)]
     });
-    Ok(PreparedText {
-        fonts: vec![(entry.font_name.clone(), entry.type0_id)],
-        segments: vec![(entry.font_name.clone(), token)],
-        width_pt: advance as f64 / 1000.,
-    })
+    Ok(layout.finish(vec![(entry.font_name.clone(), entry.type0_id)], 1.))
 }
 
 /// Reuse the overlay shaper, glyph preflight, ToUnicode and font emitters for a
@@ -2111,7 +2228,15 @@ pub(crate) fn signature_line(
     };
     let mut fonts = Vec::new();
     line.push_fonts_into(&mut fonts);
-    let size = (width * 0.95 / line.width_pt.max(0.01)).min(height * 0.75);
+    // Reserve space for ascenders and descenders, extending either side
+    // for deeper stacks so the appearance clip cannot cut off the vowel.
+    let bottom = line.vertical[0].min(-0.35);
+    let top = line.vertical[1].max(if text.chars().any(|c| arabic_forms(c).is_some()) {
+        1.15
+    } else {
+        0.95
+    });
+    let size = (width * 0.95 / line.width_pt.max(0.01)).min(height * 0.975 / (top - bottom));
     if size < 0.1 {
         return Err(Error::InvalidPdf("signature label does not fit".into()));
     }
@@ -2120,7 +2245,7 @@ pub(crate) fn signature_line(
         line.emit_bt_ops(
             size as f32,
             (width - size * line.width_pt) * 0.5,
-            (height - size * 0.6) * 0.5,
+            (height - size * (top + bottom)) * 0.5,
         ),
     ))
 }
@@ -2144,30 +2269,35 @@ fn prepare_overlay_text(
     if let Some(ttf_bytes) = custom_ttf {
         let cached = custom_fonts.get_or_insert(ttf_bytes, builder, font_slot_seq)?;
         let shaped = cached.parsed.shape_and_reorder(text, rtl_hint)?;
-        let mut hex_str = String::from("<");
-        let mut total_units = 0u64;
-        for (gid, logical) in &shaped {
-            hex_str.push_str(&format!("{gid:04X}"));
-            total_units += u64::from(cached.parsed.glyph_width_1000(*gid));
-            cached
-                .used_gids
-                .entry(*gid)
-                .or_insert_with(|| logical.clone());
+        let bounds = if text.chars().any(is_arabic_transparent) {
+            Some(glyph_bounds(cached, &shaped)?)
+        } else {
+            None
+        };
+        let mut layout = TextLayout::default();
+        for (i, (gid, logical)) in shaped.into_iter().enumerate() {
+            layout.push(
+                &cached.font_name,
+                &format!("{gid:04X}"),
+                &logical,
+                cached.parsed.glyph_width_1000(gid),
+                bounds.as_ref().map_or([0.; 4], |boxes| boxes[i]),
+            );
+            cached.used_gids.entry(gid).or_insert(logical);
         }
-        hex_str.push('>');
-        let fname = cached.font_name.clone();
-        let fid = cached.type0_id;
-        return Ok(PreparedText {
-            fonts: vec![(fname.clone(), fid)],
-            segments: vec![(fname, hex_str)],
-            width_pt: (total_units as f64 / 1000.0) * f64::from(font_size),
-        });
+        return Ok(layout.finish(vec![(cached.font_name.clone(), cached.type0_id)], font_size));
     }
 
     if is_pure_ascii_printable(text) && !rtl_hint {
         return Ok(PreparedText {
             fonts: vec![("F1".to_string(), helvetica_id)],
-            segments: vec![("F1".to_string(), pdf_literal_ascii(text))],
+            segments: vec![TextSegment {
+                font: "F1".into(),
+                token: pdf_literal_ascii(text),
+                x: 0.,
+                y: 0.,
+            }],
+            vertical: [0.; 2],
             width_pt: helvetica_text_width(text, font_size),
         });
     }
@@ -2178,7 +2308,6 @@ fn prepare_overlay_text(
     let mut unique_glyphs: Vec<(char, String, u16, u32)> = Vec::new();
     let mut glyph_idx_map: HashMap<(char, String), usize> = HashMap::new();
     let mut run_indices: Vec<usize> = Vec::with_capacity(visual.len());
-    let mut total_units = 0u64;
 
     for (vis_ch, logical) in visual {
         let key = (vis_ch, logical.clone());
@@ -2195,7 +2324,6 @@ fn prepare_overlay_text(
             unique_glyphs.push((vis_ch, logical, w, proc_id));
             idx
         };
-        total_units += u64::from(unique_glyphs[g_idx].2);
         run_indices.push(g_idx);
     }
 
@@ -2251,33 +2379,33 @@ fn prepare_overlay_text(
         fonts.push((format!("FU{}", *font_slot_seq), type3_id));
     }
 
-    // Group consecutive glyphs belonging to the same chunk into `<...>` hex segments.
-    let mut segments: Vec<(String, String)> = Vec::new();
-    let mut cur_chunk: Option<usize> = None;
-    let mut cur_hex = String::new();
-    for g_idx in run_indices {
-        let chunk_idx = g_idx / 255;
-        let local_code = ((g_idx % 255) + 1) as u8;
-        if cur_chunk != Some(chunk_idx) {
-            if let Some(prev) = cur_chunk {
-                cur_hex.push('>');
-                segments.push((fonts[prev].0.clone(), std::mem::take(&mut cur_hex)));
+    let mut layout = TextLayout::default();
+    for idx in run_indices {
+        let (ch, logical, width, _) = &unique_glyphs[idx];
+        let code = idx % 255 + 1;
+        // The vector mark paths are centered at x=190. Include the round
+        // stroke caps in their bounds and leave room for dots on the base.
+        let bounds = match *ch {
+            '\u{0650}' => [98., -82., 282., 22.],
+            '\u{064D}' => [98., -82., 282., 92.],
+            ch if is_arabic_transparent(ch) => [88., 638., 292., 782.],
+            _ => {
+                let top = match logical.as_str() {
+                    "ب" | "ت" | "ث" | "م" | "س" | "د" | "ر" => 530.,
+                    _ => 800.,
+                };
+                [0., -140., f64::from(*width), top]
             }
-            cur_chunk = Some(chunk_idx);
-            cur_hex.push('<');
-        }
-        cur_hex.push_str(&format!("{local_code:02X}"));
+        };
+        layout.push(
+            &fonts[idx / 255].0,
+            &format!("{code:02X}"),
+            logical,
+            *width,
+            bounds,
+        );
     }
-    if let Some(prev) = cur_chunk {
-        cur_hex.push('>');
-        segments.push((fonts[prev].0.clone(), cur_hex));
-    }
-
-    Ok(PreparedText {
-        fonts,
-        segments,
-        width_pt: (total_units as f64 / 1000.0) * f64::from(font_size),
-    })
+    Ok(layout.finish(fonts, font_size))
 }
 
 // ============================================================================
@@ -4446,6 +4574,25 @@ mod tests {
         assert!(expanded.contains("Page 2 of 10"));
         assert!(expanded.contains("2024-07-08"));
         assert!(expanded.contains("1446-01-01 H"));
+    }
+
+    #[test]
+    fn combining_marks_stack_independently_without_advancing_the_pen() {
+        let mut line = TextLayout::default();
+        line.push("F", "01", "م", 500, [0., -100., 500., 400.]);
+        for mark in ["\u{0651}", "\u{0650}", "\u{064E}", "\u{064D}"] {
+            // A mark may have negative bearings and a nonzero font advance.
+            line.push("F", "02", mark, 200, [-100., 60., 40., 180.]);
+        }
+        line.push("F", "03", "ت", 450, [0., 0., 450., 500.]);
+        let run = line.finish(vec![], 1.);
+        let s = &run.segments;
+        assert_eq!(s.len(), 6);
+        assert!(s[1].y + 60. > 400. && s[2].y + 180. < -100.);
+        assert!(s[3].y + 60. > s[1].y + 180.);
+        assert!(s[4].y + 180. < s[2].y + 60.);
+        assert!(s[1..5].iter().all(|m| m.x == 280.));
+        assert_eq!((s[5].x, s[5].y), (500., 0.));
     }
 
     #[test]

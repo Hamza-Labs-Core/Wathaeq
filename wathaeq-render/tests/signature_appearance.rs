@@ -86,6 +86,38 @@ fn ink(page: &Rendered, start: usize, end: usize) -> usize {
         .count()
 }
 
+// All three labels have the same advance and baseline. Isolate each
+// mark's ink and require white space between it and the preceding band.
+fn assert_stacked(plain: &Rendered, shadda: &Rendered, both: &Rendered) {
+    let red = |p: &Rendered, x: usize, y: usize| p.rgba[4 * (y * p.width as usize + x)];
+    let added_band = |before: &Rendered, after: &Rendered| {
+        let (mut left, mut right, mut top, mut bottom) = (172, 0, 160, 0);
+        let mut pixels = 0;
+        for y in 48..160 {
+            for x in 32..172 {
+                if red(after, x, y) < 160 && red(before, x, y) > 240 {
+                    left = left.min(x);
+                    right = right.max(x);
+                    top = top.min(y);
+                    bottom = bottom.max(y);
+                    pixels += 1;
+                }
+            }
+        }
+        assert!(pixels >= 8, "missing combining mark");
+        (left, right, top, bottom)
+    };
+    let (l, r, top, bottom) = added_band(plain, shadda);
+    let (fl, fr, _, fb) = added_band(shadda, both);
+    assert!(fl <= r && l <= fr, "marks must share a base");
+    assert!(fb + 1 < top, "fatha overlaps shadda");
+    assert!((fb + 1..top).any(|y| (l.min(fl)..=r.max(fr)).all(|x| red(both, x, y) > 240)));
+    let base_top = (48..160)
+        .find(|&y| (l..=r).any(|x| red(plain, x, y) < 160))
+        .unwrap();
+    assert!(bottom + 1 < base_top, "shadda overlaps the base glyph");
+}
+
 #[test]
 fn bilingual_label_and_stacked_marks_paint_at_every_rotation() {
     for rotation in [0, 90, 180, 270] {
@@ -100,13 +132,11 @@ fn bilingual_label_and_stacked_marks_paint_at_every_rotation() {
             )
         };
         let plain = label("ABC تم");
+        let shadda = label("ABC تمّ");
         let marked = label("ABC تمَّ");
         // Each script must contribute visible ink inside the approved rectangle.
         assert!(ink(&marked, 32, 172) > 30 && ink(&marked, 172, 312) > 30);
-        assert!(
-            ink(&marked, 32, 312) > ink(&plain, 32, 312),
-            "missing harakat at {rotation}"
-        );
+        assert_stacked(&plain, &shadda, &marked);
     }
 }
 
@@ -198,5 +228,10 @@ fn embedded_truetype_bilingual_ink_and_missing_glyph() {
     assert!(!pdf.contains("/CIDToGIDMap /Identity"));
     let page = render(&base, label("ABC تمَّ"));
     assert!(ink(&page, 32, 172) > 30 && ink(&page, 172, 312) > 30);
+    assert_stacked(
+        &render(&base, label("ABC تم")),
+        &render(&base, label("ABC تمّ")),
+        &page,
+    );
     assert!(prepare(&base, &plan(label("ABC \u{10FFFF}")), HexCapacity::KiB32).is_err());
 }

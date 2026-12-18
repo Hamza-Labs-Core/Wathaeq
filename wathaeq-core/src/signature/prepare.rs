@@ -254,6 +254,9 @@ pub fn prepare(
     // Preflight the actual serialized page, including earlier appearances and
     // shared resources, under exactly the limits used by the renderer.
     let candidate = Document::open(out.clone(), base.limits)?;
+    if candidate.truncated() || candidate.security_report().truncated {
+        return Err(budget("signed document exceeded inspection budget"));
+    }
     let page = candidate
         .raw_pdf()
         .pages()

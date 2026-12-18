@@ -421,12 +421,17 @@ fn patch_gap(pdf: &mut [u8]) {
 }
 
 fn certification(pdf: &mut Vec<u8>, size: u32, extra: &str) {
+    certification_with_rect(pdf, size, extra, "30 350 150 410");
+}
+
+fn certification_with_rect(pdf: &mut Vec<u8>, size: u32, extra: &str, rect: &str) {
+    let blank = format!("<< /FT /Sig /Subtype /Widget /F 4 /P 3 4 R /T (r1.sig) /Rect [{rect}] >>");
     let sig = format!("<< /Type /Sig /Reference [<< /TransformMethod /DocMDP /TransformParams << /V /1.2 /P 2 >> >>] {PLACEHOLDER} /Contents {HEX} {extra} >>");
     update(pdf, &[
         (1,2,Some("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R] >> /Perms << /DocMDP 8 0 R >> >>")),
         (3,4,Some("<< /Type /Page /Parent 2 0 R /Annots [6 0 R 7 0 R] >>")),
         (6,0,Some("<< /FT /Sig /Subtype /Widget /F 4 /P 3 4 R /T (r0.sig) /Rect [20 400 140 460] /V 8 0 R >>")),
-        (7,0,Some("<< /FT /Sig /Subtype /Widget /F 4 /P 3 4 R /T (r1.sig) /Rect [30 350 150 410] >>")),
+        (7,0,Some(&blank)),
         (8,0,Some(&sig)),
     ],size);
     patch_gap(pdf);
@@ -655,4 +660,268 @@ fn clipped_crop_and_raw_rotation_are_checked_before_placement() {
     }
     let base = VerifiedBase::new(fixture(false, 37, "", ""), LIMITS).unwrap();
     assert!(prepare(&base, &plan(0), HexCapacity::KiB32).is_err());
+}
+
+#[test]
+fn unchanged_objects_cannot_keep_freed_or_superseded_references() {
+    for number in [2, 4] {
+        let mut pdf = fixture(false, 0, "", "");
+        update(&mut pdf, &[(number, 1, None)], 6);
+        assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+    }
+    // Check both edges even if the live generation was visited first.
+    let mut pdf = fixture(false, 0, "", "");
+    update(&mut pdf, &[(6, 0, Some("null"))], 7);
+    update(&mut pdf, &[(6, 1, None)], 7);
+    update(
+        &mut pdf,
+        &[
+            (
+                3,
+                4,
+                Some("<< /Type /Page /Parent 2 0 R /Resources << /X [6 1 R 6 0 R] >> >>"),
+            ),
+            (6, 1, Some("null")),
+        ],
+        7,
+    );
+    assert!(VerifiedBase::new(pdf, LIMITS).is_err());
+}
+
+#[test]
+fn generation_changes_require_free_then_reuse() {
+    let mut pdf = fixture(false, 0, "", "");
+    update(&mut pdf, &[(6, 0, Some("(old)"))], 7);
+    for row in [
+        (6, 1, Some("(new)")),
+        (6, 0, None),
+        (6, 2, None),
+        (7, 1, Some("null")),
+    ] {
+        let mut bad = pdf.clone();
+        update(&mut bad, &[row], 8);
+        assert!(VerifiedBase::new(bad, LIMITS).is_err());
+    }
+    update(&mut pdf, &[(6, 1, None)], 7);
+    for body in [None, Some("(wrong generation)")] {
+        let mut bad = pdf.clone();
+        update(&mut bad, &[(6, 2, body)], 7);
+        assert!(VerifiedBase::new(bad, LIMITS).is_err());
+    }
+    update(&mut pdf, &[(6, 1, None)], 7);
+    update(&mut pdf, &[(6, 1, Some("(reused)"))], 7);
+    VerifiedBase::new(pdf, LIMITS).unwrap();
+}
+
+#[test]
+fn outline_siblings_are_allowed_but_bookmark_actions_are_rejected() {
+    for (entry, allowed) in [
+        ("/Dest [3 4 R /Fit]", true),
+        (
+            "/A << /S /GoTo /D [3 4 R /Fit] /Next << /S /Hide /T (r0.sig) >> >>",
+            false,
+        ),
+        ("/A << /S /GoTo /D [3 4 R /Fit] >>", false),
+        ("/A 4 0 R", false),
+    ] {
+        let mut pdf = fixture(false, 0, "", "");
+        let item = format!("<< /Title (child) /Parent 8 0 R {entry} >>");
+        update(
+            &mut pdf,
+            &[
+                (
+                    1,
+                    2,
+                    Some("<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>"),
+                ),
+                (6, 0, Some("<< /Type /Outlines /First 7 0 R /Last 8 0 R >>")),
+                (7, 0, Some("<< /Title (first) /Parent 6 0 R /Next 8 0 R >>")),
+                (
+                    8,
+                    0,
+                    Some(
+                        "<< /Title (second) /Parent 6 0 R /Prev 7 0 R /First 9 0 R /Last 9 0 R >>",
+                    ),
+                ),
+                (9, 0, Some(&item)),
+            ],
+            10,
+        );
+        assert_eq!(VerifiedBase::new(pdf, LIMITS).is_ok(), allowed, "{entry}");
+    }
+}
+
+#[test]
+fn classic_rows_and_headers_must_match_the_fixed_stride_parser() {
+    let pdf = String::from_utf8(fixture(false, 0, "", "")).unwrap();
+    for (ending, allowed) in [
+        ("\n", false),
+        (" \r\n", false),
+        ("\t\n", false),
+        ("\r\n", true),
+        (" \n", true),
+        ("\r ", true),
+    ] {
+        let bytes = pdf.replace(" \n", ending).into_bytes();
+        assert_eq!(
+            VerifiedBase::new(bytes, LIMITS).is_ok(),
+            allowed,
+            "{ending:?}"
+        );
+    }
+    for header in ["0  6\n", "0\t6\n", "0 6 ", "0 6 % comment\n"] {
+        let bytes = pdf
+            .replace("xref\n0 6\n", &format!("xref\n{header}"))
+            .into_bytes();
+        assert!(VerifiedBase::new(bytes, LIMITS).is_err());
+    }
+}
+
+#[test]
+fn compressed_blank_widget_is_rejected_on_import() {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut rows = vec![(0u8, 0u32, 65535u16)];
+    for body in [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 500 600] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>",
+    ] {
+        let n = rows.len();
+        rows.push((1, pdf.len() as u32, 0));
+        pdf.extend(format!("{n} 0 obj\n{body}\nendobj\n").bytes());
+    }
+    let member =
+        "4 0 << /FT /Sig /Subtype /Widget /F 4 /P 3 0 R /T (r1.sig) /Rect [20 430 140 490] >>";
+    rows.push((2, 5, 0));
+    rows.push((1, pdf.len() as u32, 0));
+    pdf.extend(format!("5 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length {} >>\nstream\n{member}\nendstream\nendobj\n", member.len()).bytes());
+    let xref = pdf.len();
+    rows.push((1, xref as u32, 0));
+    pdf.extend(b"6 0 obj\n<< /Type /XRef /Root 1 0 R /Size 7 /W [1 4 2] /Length 49 >>\nstream\n");
+    for (kind, offset, index) in rows {
+        pdf.push(kind);
+        pdf.extend(offset.to_be_bytes());
+        pdf.extend(index.to_be_bytes());
+    }
+    pdf.extend(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").bytes());
+    assert!(
+        matches!(VerifiedBase::new(pdf, LIMITS), Err(wathaeq_core::Error::InvalidPdf(msg)) if msg.contains("compressed reserved"))
+    );
+}
+
+#[test]
+fn approval_accepts_equivalent_real_and_integer_widget_coordinates() {
+    let mut pdf = fixture(false, 0, "", "");
+    certification_with_rect(&mut pdf, 9, "", "30.0 350.0 150.0 410.0");
+    let base = VerifiedBase::new(pdf, LIMITS).unwrap();
+    let approval = finish(prepare(&base, &plan(1), HexCapacity::KiB32).unwrap(), DER);
+    VerifiedBase::new(approval.bytes.clone(), LIMITS).unwrap();
+    let mut changed = approval.bytes;
+    let rect = b"[30 350 150 410]";
+    let pos = changed
+        .windows(rect.len())
+        .rposition(|s| s == rect)
+        .unwrap();
+    changed[pos + 2] = b'1';
+    assert!(VerifiedBase::new(changed, LIMITS).is_err());
+}
+
+#[test]
+fn cyclic_page_parents_cannot_hide_inherited_rotation() {
+    let mut pdf = fixture(false, 0, "", "");
+    update(&mut pdf, &[
+        (2, 0, Some("<< /Type /Pages /Count 1 /Kids [3 4 R] /MediaBox [0 0 500 600] /Parent 2 0 R >>")),
+        (3, 4, Some("<< /Type /Page /Parent 2 0 R >>")),
+    ], 6);
+    let base = VerifiedBase::new(pdf, LIMITS).unwrap();
+    assert!(
+        matches!(prepare(&base, &plan(0), HexCapacity::KiB32), Err(wathaeq_core::Error::InvalidPdf(msg)) if msg.contains("cyclic page inheritance"))
+    );
+}
+
+#[test]
+fn inherited_rotation_beyond_the_depth_limit_fails_closed() {
+    let limits = Limits {
+        max_depth: 8,
+        ..LIMITS
+    };
+    let mut pdf = fixture(false, 0, "", "");
+    let ancestors: Vec<_> = (6..=13)
+        .map(|id| {
+            let parent = if id == 6 { 2 } else { id - 1 };
+            let kid = if id == 13 {
+                "3 4 R".to_owned()
+            } else {
+                format!("{} 0 R", id + 1)
+            };
+            (
+                id,
+                format!("<< /Type /Pages /Parent {parent} 0 R /Kids [{kid}] /Count 1 >>"),
+            )
+        })
+        .collect();
+    let mut rows = vec![
+        (
+            2,
+            0,
+            Some("<< /Type /Pages /Count 1 /Kids [6 0 R] /Rotate 45 >>"),
+        ),
+        (
+            3,
+            4,
+            Some("<< /Type /Page /Parent 13 0 R /MediaBox [0 0 500 600] >>"),
+        ),
+    ];
+    rows.extend(
+        ancestors
+            .iter()
+            .map(|(id, body)| (*id, 0, Some(body.as_str()))),
+    );
+    update(&mut pdf, &rows, 14);
+    let base = VerifiedBase::new(pdf, limits).unwrap();
+    assert!(matches!(prepare(&base, &plan(0), HexCapacity::KiB32),
+        Err(wathaeq_core::Error::BudgetExceeded(msg)) if msg.contains("inheritance depth")));
+}
+
+#[test]
+fn stamp_must_fit_the_document_wide_stream_budget() {
+    let limits = Limits {
+        max_total_decompressed_bytes: 65536,
+        ..LIMITS
+    };
+    let mut pdf = fixture(false, 0, "", "");
+    let content = " ".repeat(65536 - 256);
+    let stream = format!(
+        "<< /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    );
+    update(
+        &mut pdf,
+        &[
+            (
+                2,
+                0,
+                Some("<< /Type /Pages /Count 2 /Kids [3 4 R 6 0 R] /MediaBox [0 0 500 600] >>"),
+            ),
+            (
+                6,
+                0,
+                Some("<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>"),
+            ),
+            (7, 0, Some(&stream)),
+        ],
+        8,
+    );
+    let base = VerifiedBase::new(pdf, limits).unwrap();
+    let mut step = plan(0);
+    prepare(&base, &step, HexCapacity::KiB32).unwrap();
+    let pixels: Vec<u8> = (0..1024u32)
+        .flat_map(|i| [i as u8, (i >> 2) as u8, (i >> 4) as u8, 255])
+        .collect();
+    step.appearance.stamp_png = Some(encode_png(32, 32, &pixels).unwrap());
+    let single = VerifiedBase::new(fixture(false, 0, "", ""), limits).unwrap();
+    prepare(&single, &step, HexCapacity::KiB32).unwrap();
+    assert!(
+        matches!(prepare(&base, &step, HexCapacity::KiB32), Err(wathaeq_core::Error::BudgetExceeded(msg)) if msg.contains("signed document"))
+    );
 }

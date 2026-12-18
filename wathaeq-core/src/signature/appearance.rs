@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::{budget, invalid, FieldSlot};
-use crate::{
-    image_io, overlay, writer::find_inherited_entry, Document, ImageColor, Limits, PdfBuilder,
-    PdfVal as V, Result,
+use crate::{image_io, overlay, Document, ImageColor, Limits, PdfBuilder, PdfVal as V, Result};
+use hayro_syntax::{
+    object::{Dict, MaybeRef, Object, ObjectIdentifier},
+    xref::XRef,
 };
-use hayro_syntax::object::{MaybeRef, Object};
+use std::collections::HashSet;
 use std::fmt::Write;
 
 /// Optional layers painted from back to front. Ink points are normalized to
@@ -27,15 +28,50 @@ pub(super) struct Placement {
     matrix: V,
 }
 
+// Absence is established only at the end of a valid chain. Keep the
+// viewer's best-effort inheritance behavior separate from signing.
+fn find_inherited_entry_strict<'a>(
+    xref: &'a XRef,
+    start: &Dict<'a>,
+    key: &[u8],
+    max_depth: usize,
+) -> Result<Option<MaybeRef<Object<'a>>>> {
+    let mut visited = HashSet::new();
+    let mut current = start.clone();
+    loop {
+        if current.contains_key(key) {
+            return current
+                .get_raw::<Object<'_>>(key)
+                .map(Some)
+                .ok_or_else(|| invalid("invalid inherited attribute"));
+        }
+        if !current.contains_key(b"Parent") {
+            return Ok(None);
+        }
+        if visited.len() >= max_depth {
+            return Err(budget("page inheritance depth exceeded"));
+        }
+        let id: ObjectIdentifier = current
+            .get_ref(b"Parent")
+            .ok_or_else(|| invalid("invalid page parent"))?
+            .into();
+        if !visited.insert(id) {
+            return Err(invalid("cyclic page inheritance"));
+        }
+        current = xref
+            .get::<Dict<'a>>(id)
+            .ok_or_else(|| invalid("unresolved page parent"))?;
+    }
+}
+
 pub(super) fn placement(doc: &Document, slot: &FieldSlot) -> Result<Placement> {
     let info = doc.page_info(slot.page)?;
     let page = &doc.raw_pdf().pages()[slot.page];
     let crop = page.intersected_crop_box();
     // The page API normalizes unsupported rotations to zero. Validate the
     // original inheritable number before relying on the normalized rotation.
-    let rotation = page.raw().get_raw::<Object<'_>>(b"Rotate").or_else(|| {
-        find_inherited_entry(page.xref(), page.raw(), b"Rotate", doc.limits().max_depth)
-    });
+    let rotation =
+        find_inherited_entry_strict(page.xref(), page.raw(), b"Rotate", doc.limits().max_depth)?;
     if let Some(value) = rotation {
         let value = match value {
             MaybeRef::Ref(id) => page.xref().get::<Object<'_>>(id.into()),

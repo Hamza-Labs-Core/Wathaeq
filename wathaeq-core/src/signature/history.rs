@@ -18,6 +18,7 @@ use std::ops::Range;
 pub(super) struct History {
     // Hayro indexes live rows by (number, generation), retaining old generations even after free.
     pub indexed: HashSet<(u32, u16)>,
+    pub compressed: HashSet<u32>,
     pub signatures: HashMap<usize, Range<usize>>,
     // A signature may include trailing whitespace after its own EOF, but
     // never a byte of the next revision.
@@ -26,6 +27,66 @@ pub(super) struct History {
 }
 
 type Rows = HashMap<u32, XrefRow>;
+
+// Key physical objects by file offset and member number (zero for an
+// uncompressed object). This keeps superseded members out of later revisions.
+type References = HashMap<(usize, u32), Vec<ObjectIdentifier>>;
+
+fn validate_reachable(
+    rows: &Rows,
+    references: &References,
+    trailer: &[ObjectIdentifier],
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    let mut pending = vec![trailer];
+    while let Some(edges) = pending.pop() {
+        for id in edges {
+            let number = id.obj_number;
+            let row = rows
+                .get(&number)
+                .ok_or_else(|| invalid("missing referenced object"))?;
+            if matches!(row, XrefRow::Free(_)) || i32::from(row.generation()) != id.gen_number {
+                return Err(invalid("stale or freed PDF reference"));
+            }
+            // Check every edge, even a second reference with a different generation.
+            if !seen.insert(number) {
+                continue;
+            }
+            let key = match *row {
+                XrefRow::InUse { offset, .. } => (offset, 0),
+                XrefRow::Compressed { stream, .. } => {
+                    // The member index and container generation are checked by verify.
+                    let offset = rows
+                        .get(&stream)
+                        .and_then(|row| row.offset())
+                        .ok_or_else(|| invalid("missing object stream"))?;
+                    if seen.insert(stream) {
+                        if let Some(edges) = references.get(&(offset, 0)) {
+                            pending.push(edges);
+                        }
+                    }
+                    (offset, number)
+                }
+                XrefRow::Free(_) => return Err(invalid("freed object")),
+            };
+            if let Some(edges) = references.get(&key) {
+                pending.push(edges);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn valid_transition(old: Option<XrefRow>, new: XrefRow) -> bool {
+    match (old, new) {
+        (None, XrefRow::Free(_)) => true,
+        (None, live) => live.generation() == 0,
+        (Some(XrefRow::Free(g)), XrefRow::Free(next)) => next == g,
+        (Some(XrefRow::Free(g)), live) => g != u16::MAX && live.generation() == g,
+        (Some(live), XrefRow::Free(next)) => next == live.generation().saturating_add(1),
+        (Some(live), updated) => updated.generation() == live.generation(),
+    }
+}
 
 fn unsigned(r: &mut Reader<'_>) -> Result<usize> {
     let start = r.offset();
@@ -41,17 +102,26 @@ fn tag(r: &mut Reader<'_>, token: &[u8]) -> Result<()> {
         .ok_or_else(|| invalid("unexpected PDF revision structure"))
 }
 
-fn check_value(value: &MaybeRef<Object<'_>>, size: u32, depth: usize, top: bool) -> Result<()> {
+fn check_value(
+    value: &MaybeRef<Object<'_>>,
+    size: u32,
+    depth: usize,
+    top: bool,
+    refs: &mut Vec<ObjectIdentifier>,
+) -> Result<()> {
     if depth == 0 {
         return Err(budget("historical object too deep"));
     }
     match value {
-        MaybeRef::Ref(id) if id.obj_number >= size => {
-            return Err(invalid("reference outside Size"))
+        MaybeRef::Ref(id) => {
+            if id.obj_number >= size {
+                return Err(invalid("reference outside Size"));
+            }
+            refs.push(ObjectIdentifier::new(id.obj_number, id.gen_number));
         }
         MaybeRef::NotRef(Object::Array(arr)) => {
             for item in arr.raw_iter() {
-                check_value(&item, size, depth - 1, false)?;
+                check_value(&item, size, depth - 1, false, refs)?;
             }
         }
         MaybeRef::NotRef(Object::Dict(dict)) => {
@@ -59,7 +129,7 @@ fn check_value(value: &MaybeRef<Object<'_>>, size: u32, depth: usize, top: bool)
                 return Err(invalid("signature must be an uncompressed indirect object"));
             }
             for (_, item) in dict.entries() {
-                check_value(&item, size, depth - 1, false)?;
+                check_value(&item, size, depth - 1, false, refs)?;
             }
         }
         _ => {}
@@ -136,6 +206,8 @@ fn object_stream(
     size: u32,
     limits: Limits,
     remaining: &mut usize,
+    offset: usize,
+    references: &mut References,
 ) -> Result<Vec<u32>> {
     if !strict_dictionary_numbers(dict, &[b"N", b"First"]) {
         return Err(invalid("ambiguous ObjStm metadata"));
@@ -186,13 +258,17 @@ fn object_stream(
         return Err(invalid("ObjStm First does not delimit header"));
     }
     starts.push(data.len());
-    for pair in starts.windows(2) {
+    for (&number, pair) in ids.iter().zip(starts.windows(2)) {
         let mut member = Reader::new(&data[pair[0]..pair[1]]);
         member.skip_white_spaces_and_comments();
         let val = member
             .read_without_context::<MaybeRef<Object<'_>>>()
             .ok_or_else(|| invalid("missing ObjStm member"))?;
-        check_value(&val, size, limits.max_depth, false)?;
+        let mut refs = Vec::new();
+        check_value(&val, size, limits.max_depth, false, &mut refs)?;
+        if !refs.is_empty() {
+            references.insert((offset, number), refs);
+        }
         member.skip_white_spaces_and_comments();
         if !member.at_end() {
             return Err(invalid("invalid ObjStm member boundary"));
@@ -221,6 +297,7 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
     let mut history = History::default();
     let mut rows = Rows::new();
     let mut members = HashMap::new();
+    let mut references = References::new();
     let mut remaining = limits.max_total_decompressed_bytes;
     let mut size = 0;
     let mut permanent_id = None;
@@ -249,6 +326,9 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
                 history.indexed.insert((number, row.generation()));
             }
             let old = rows.insert(number, row);
+            if idx + 1 != info.revisions.len() && !valid_transition(old, row) {
+                return Err(invalid("invalid xref generation transition"));
+            }
             if let Some(off) = row.offset() {
                 if off > rev.offset {
                     return Err(invalid("object after xref"));
@@ -263,19 +343,11 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
                 }
             }
         }
-        for reference in [rev.root, rev.info].into_iter().flatten() {
-            if rows.get(&reference.obj_number).is_none_or(|row| {
-                matches!(row, XrefRow::Free(_))
-                    || i32::from(row.generation()) != reference.gen_number
-            }) {
-                return Err(invalid("stale historical trailer reference"));
-            }
-        }
-
         // Every byte between consecutive trailers must belong to an indexed
         // object or PDF trivia. This also rules out an unlinked intermediate xref.
         objects.sort_unstable();
         let mut stream_xref = false;
+        let mut trailer_refs = Vec::new();
         for (off, expected) in objects {
             r.skip_white_spaces_and_comments();
             if r.offset() != off || r.read_without_context::<ObjectIdentifier>() != Some(expected) {
@@ -286,7 +358,14 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
             let value = r
                 .read_without_context::<MaybeRef<Object<'_>>>()
                 .ok_or_else(|| invalid("unreadable historical object"))?;
-            check_value(&value, size, limits.max_depth, true)?;
+            let mut refs = Vec::new();
+            check_value(&value, size, limits.max_depth, true, &mut refs)?;
+            if off == rev.offset {
+                trailer_refs.clone_from(&refs);
+            }
+            if !refs.is_empty() {
+                references.insert((off, 0), refs);
+            }
             r.skip_white_spaces_and_comments();
             if let MaybeRef::NotRef(Object::Dict(dict)) = value {
                 if is_signature(&dict) {
@@ -301,7 +380,15 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
                         .get::<Name<'_>>(b"Type")
                         .is_some_and(|n| n.as_str() == "ObjStm")
                     {
-                        let ids = object_stream(&dict, raw, size, limits, &mut remaining)?;
+                        let ids = object_stream(
+                            &dict,
+                            raw,
+                            size,
+                            limits,
+                            &mut remaining,
+                            off,
+                            &mut references,
+                        )?;
                         members.insert(off, ids);
                     }
                     stream_xref = off == rev.offset && pos == rev.trailer.start;
@@ -319,6 +406,9 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
                 else {
                     return Err(invalid("missing object stream"));
                 };
+                if idx == 0 {
+                    history.compressed.insert(number);
+                }
                 if members.get(&offset).and_then(|ids| ids.get(index as usize)) != Some(&number) {
                     return Err(invalid("xref object stream member mismatch"));
                 }
@@ -341,8 +431,10 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
                 size,
                 limits.max_depth,
                 false,
+                &mut trailer_refs,
             )?;
         }
+        validate_reachable(&rows, &references, &trailer_refs)?;
         footer(&mut r, rev)?;
         let eof = r.offset();
         r.skip_white_spaces();

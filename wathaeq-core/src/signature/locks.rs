@@ -178,6 +178,26 @@ fn prior(
     })
 }
 
+// Serialization can turn integral real numbers into integer tokens. Keep
+// keys, references, strings, and all non-numeric values exact.
+fn same_widget_value(a: &V, b: &V) -> bool {
+    match (a, b) {
+        (V::Int(n), V::Real(r)) | (V::Real(r), V::Int(n)) => r.is_finite() && *n as f64 == *r,
+        (V::Array(left), V::Array(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(x, y)| same_widget_value(x, y))
+        }
+        (V::Dict(left), V::Dict(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|((k, x), (l, y))| k == l && same_widget_value(x, y))
+        }
+        _ => a == b,
+    }
+}
+
 /// Compare the actual older widget with the current dictionary, excluding
 /// just the entries this signing profile fills. Resolve no historical references
 /// against the latest xref, which would let a later object shadow the old value.
@@ -223,7 +243,7 @@ fn check_reserved_field(
     for key in [b"V".as_slice(), b"AP", b"Lock"] {
         bare.dict_remove(key);
     }
-    if prior != bare {
+    if !same_widget_value(&prior, &bare) {
         return Err(invalid("reserved field changed during approval"));
     }
     Ok(())
@@ -232,6 +252,44 @@ fn check_reserved_field(
 // Reject triggers at the point of attachment. No action, including an
 // unresolved reference or a /Next chain, is followed or selectively allowed.
 const TRIGGERS: &[&[u8]] = &[b"A", b"AA", b"OpenAction", b"Next"];
+
+// In the outline graph /Next is a sibling link. Reject actions at their
+// attachment point, before any /Next inside an action can be interpreted.
+fn check_outlines(doc: &Document, info: &BaseXrefInfo, catalog: &V, limits: Limits) -> Result<()> {
+    let Some(root) = catalog.dict_get(b"Outlines") else {
+        return Ok(());
+    };
+    let mut pending = vec![root.clone()];
+    let mut visited = BTreeSet::new();
+    let mut count = 0;
+    while let Some(node) = pending.pop() {
+        if let V::Ref(id, generation) = &node {
+            if !visited.insert((*id, *generation)) {
+                continue;
+            }
+        }
+        if count > limits.max_outline_items {
+            return Err(budget("outline count exceeded"));
+        }
+        count += 1;
+        let dict = resolve_dict(doc, info, &node, limits)?;
+        if [b"A".as_slice(), b"AA", b"OpenAction", b"S"]
+            .iter()
+            .any(|k| dict.dict_get(k).is_some())
+        {
+            return Err(invalid("active outline"));
+        }
+        for link in [b"First".as_slice(), b"Last", b"Next", b"Prev", b"Parent"] {
+            if let Some(target) = dict.dict_get(link) {
+                if !matches!(target, V::Ref(..)) {
+                    return Err(invalid("indirect outline link required"));
+                }
+                pending.push(target.clone());
+            }
+        }
+    }
+    Ok(())
+}
 
 fn widget_pages(doc: &Document, info: &BaseXrefInfo, limits: Limits) -> Result<BTreeMap<u32, V>> {
     let pdf = doc.raw_pdf();
@@ -295,6 +353,7 @@ impl Forms {
         if TRIGGERS.iter().any(|key| catalog.dict_get(key).is_some()) {
             return Err(invalid("active catalog"));
         }
+        check_outlines(doc, info, &catalog, limits)?;
         let pages = widget_pages(doc, info, limits)?;
         let form = match catalog.dict_get(b"AcroForm") {
             None => V::Dict(vec![(b"Fields".to_vec(), V::Array(Vec::new()))]),
@@ -360,6 +419,9 @@ impl Forms {
                     key.clone(),
                     prior(pdf.data().as_ref(), id, &field, &sig, &root, cert)?,
                 ));
+            } else if verified.compressed.contains(&id) {
+                // Historical approvals compare the exact prior indirect dictionary.
+                return Err(invalid("compressed reserved signature widget"));
             } else if field.dict_get(b"Lock").is_some()
                 || field.dict_get(b"AP").is_some()
                 || field.dict_get(b"Ff").is_some_and(|f| f != &V::Int(0))

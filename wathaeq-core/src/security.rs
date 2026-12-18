@@ -1113,13 +1113,27 @@ fn read_trailer_section_at<'a>(
     if r.forward_tag(b"xref").is_none() {
         return Ok(None);
     }
+    // Signing must agree with Hayro's fixed 20-byte stride. Keep the
+    // viewer's tolerant line parser, but flag any noncanonical separators.
+    let after_xref = r.offset();
     skip_ws_and_comments_budgeted(&mut r, parse_budget)?;
-
+    if let Some(acc) = accum.as_deref_mut() {
+        acc.ambiguous |= !matches!(&raw_bytes[after_xref..r.offset()], b"\r" | b"\n" | b"\r\n");
+    }
     loop {
+        let separator = r.offset();
         skip_ws_and_comments_budgeted(&mut r, parse_budget)?;
+        if let Some(acc) = accum.as_deref_mut() {
+            acc.ambiguous |= separator != r.offset();
+        }
         if r.forward_tag(b"trailer").is_some() {
+            let after_trailer = r.offset();
             skip_ws_and_comments_budgeted(&mut r, parse_budget)?;
             let dict_pos = r.offset();
+            if let Some(acc) = accum.as_deref_mut() {
+                acc.ambiguous |= raw_bytes[after_trailer..dict_pos].contains(&b'%')
+                    || acc.section_ids.is_empty();
+            }
             let Some((dict, after_dict)) =
                 read_dict_budgeted(raw_bytes, dict_pos, ctx, max_depth, parse_budget)?
             else {
@@ -1133,16 +1147,28 @@ fn read_trailer_section_at<'a>(
             }
             return Ok(Some((dict, None)));
         }
-        // Parse subsection header: `<first_obj_num> <entry_count>`.
+        let start = r.offset();
         let Some(start_obj) = read_u32_budgeted(&mut r, parse_budget)? else {
             return Ok(None);
         };
+        let end = r.offset();
         skip_ws_and_comments_budgeted(&mut r, parse_budget)?;
+        let count_start = r.offset();
         let Some(num_entries_u32) = read_u32_budgeted(&mut r, parse_budget)? else {
             return Ok(None);
         };
+        let count_end = r.offset();
         let num_entries = num_entries_u32 as usize;
         skip_ws_and_comments_budgeted(&mut r, parse_budget)?;
+        if let Some(acc) = accum.as_deref_mut() {
+            acc.ambiguous |= num_entries == 0
+                || !raw_bytes[start..end].iter().all(u8::is_ascii_digit)
+                || &raw_bytes[end..count_start] != b" "
+                || !raw_bytes[count_start..count_end]
+                    .iter()
+                    .all(u8::is_ascii_digit)
+                || !matches!(&raw_bytes[count_end..r.offset()], b"\r" | b"\n" | b"\r\n");
+        }
 
         // Advance past `num_entries` xref rows line-by-line (handles standard 20-byte
         // ` \n` / `\r\n` / ` \r` rows as well as 19-byte LF and 21-byte ` \r\n` rows).
@@ -1182,6 +1208,10 @@ fn read_trailer_section_at<'a>(
                     let obj_off = std::str::from_utf8(&row[0..10])
                         .ok()
                         .and_then(|s| s.parse::<usize>().ok());
+                    if let Some(acc) = accum.as_deref_mut() {
+                        // Hayro decodes even a free-list offset as a u32.
+                        acc.ambiguous |= obj_off.is_none_or(|off| u32::try_from(off).is_err());
+                    }
                     let gen_u16 = std::str::from_utf8(&row[11..16])
                         .ok()
                         .and_then(|s| s.parse::<u16>().ok());
@@ -1227,13 +1257,21 @@ fn read_trailer_section_at<'a>(
             *total_xref_entries = total_xref_entries.saturating_add(1);
             if r.peek_byte() == Some(b'\r') {
                 r.forward();
-                if r.peek_byte() == Some(b'\n') {
+                if r.peek_byte() == Some(b'\n') || (row.len() == 18 && r.peek_byte() == Some(b' '))
+                {
                     r.forward();
                 }
             } else if r.peek_byte() == Some(b'\n') {
                 r.forward();
             } else {
                 return Ok(None);
+            }
+            if let Some(acc) = accum.as_deref_mut() {
+                acc.ambiguous |= r.offset() - row_start != 20
+                    || !matches!(
+                        &raw_bytes[row_start + 18..r.offset()],
+                        b"\r\n" | b" \n" | b"\r "
+                    );
             }
         }
     }
