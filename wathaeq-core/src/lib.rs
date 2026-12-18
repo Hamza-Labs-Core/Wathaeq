@@ -15,7 +15,7 @@ pub mod error;
 pub mod export;
 pub mod image_io;
 pub mod limits;
-#[cfg(feature = "logging")]
+#[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
 pub mod logging;
 pub mod outline;
 pub mod overlay;
@@ -58,6 +58,6 @@ pub use security::{
     BlockedActionKind, EncryptionInfo, LinkClass, LinkTarget, SecurityReport, SignatureSummary,
 };
 pub use text::{Caret, GlyphBox, PageText};
-pub use writer::{
-    write_atomic, write_atomic_stream, PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions,
-};
+#[cfg(not(target_arch = "wasm32"))]
+pub use writer::{write_atomic, write_atomic_stream};
+pub use writer::{PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions};

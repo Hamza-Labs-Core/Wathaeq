@@ -108,7 +108,8 @@ pub struct HeaderFooterConfig {
     pub start_page_num: usize,
     /// Document filename substituted for `<<Filename>>`.
     pub filename: String,
-    /// Explicit Gregorian `(year, month, day)` for `<<Date>>` and `<<HijriDate>>` (`None` uses current UTC date).
+    /// Explicit Gregorian `(year, month, day)` for `<<Date>>` and `<<HijriDate>>`.
+    /// With `None`, native builds use the current UTC date and wasm32 leaves both tokens intact.
     pub date_ymd: Option<(i32, u32, u32)>,
     /// Scale existing page content inward by the measured header/footer band height so body text never overlaps.
     pub shrink_to_avoid_overlap: bool,
@@ -336,6 +337,7 @@ pub fn gregorian_to_hijri(year: i32, month: u32, day: u32) -> (i32, u32, u32) {
 }
 
 /// Convert Unix epoch seconds to UTC `(year, month, day)` using Howard Hinnant's civil algorithm.
+#[cfg(not(target_arch = "wasm32"))]
 fn current_utc_ymd() -> (i32, u32, u32) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -355,6 +357,7 @@ fn current_utc_ymd() -> (i32, u32, u32) {
 }
 
 /// Expand dynamic tokens `<<Page>>`, `<<TotalPages>>`, `<<Date>>`, `<<HijriDate>>`, `<<Filename>>`.
+/// On wasm32, supply `date_ymd` to expand date tokens. Other targets default to the current UTC date.
 pub fn expand_overlay_tokens(
     template: &str,
     page_num: usize,
@@ -363,9 +366,6 @@ pub fn expand_overlay_tokens(
     date_ymd: Option<(i32, u32, u32)>,
     arabic_digits: bool,
 ) -> String {
-    let (y, m, d) = date_ymd.unwrap_or_else(current_utc_ymd);
-    let (hy, hm, hd) = gregorian_to_hijri(y, m, d);
-
     let page_s = if arabic_digits {
         to_arabic_indic(page_num as u32)
     } else {
@@ -376,15 +376,18 @@ pub fn expand_overlay_tokens(
     } else {
         total_pages.to_string()
     };
-    let date_s = format!("{y:04}-{m:02}-{d:02}");
-    let hijri_s = format!("{hy:04}-{hm:02}-{hd:02} H");
-
-    template
+    let mut text = template
         .replace("<<Page>>", &page_s)
-        .replace("<<TotalPages>>", &total_s)
-        .replace("<<Date>>", &date_s)
-        .replace("<<HijriDate>>", &hijri_s)
-        .replace("<<Filename>>", filename)
+        .replace("<<TotalPages>>", &total_s);
+    #[cfg(not(target_arch = "wasm32"))]
+    let date_ymd = date_ymd.or_else(|| Some(current_utc_ymd()));
+    if let Some((y, m, d)) = date_ymd {
+        let (hy, hm, hd) = gregorian_to_hijri(y, m, d);
+        text = text
+            .replace("<<Date>>", &format!("{y:04}-{m:02}-{d:02}"))
+            .replace("<<HijriDate>>", &format!("{hy:04}-{hm:02}-{hd:02} H"));
+    }
+    text.replace("<<Filename>>", filename)
 }
 
 // ============================================================================
@@ -4252,6 +4255,26 @@ mod tests {
                 .pair(Name(b"F1"), font_id);
         }
         pdf.finish()
+    }
+
+    #[test]
+    fn overlay_tokens_without_an_explicit_date_use_only_the_available_clock() {
+        let expanded = expand_overlay_tokens(
+            "<<Page>>/<<TotalPages>> <<Date>> <<HijriDate>> <<Filename>>",
+            2,
+            3,
+            "File.pdf",
+            None,
+            false,
+        );
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(expanded, "2/3 <<Date>> <<HijriDate>> File.pdf");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert!(expanded.starts_with("2/3 "));
+            assert!(expanded.ends_with(" H File.pdf"));
+            assert!(!expanded.contains("<<"));
+        }
     }
 
     #[test]

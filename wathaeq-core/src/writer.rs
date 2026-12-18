@@ -10,7 +10,7 @@
 //!   verbatim (required for signed PDFs).
 //! - **`SaveMode::Compact`**: BFS reachability garbage-collection from `/Catalog` (and `/Info`),
 //!   cleanly renumbering surviving objects `1..=N` and dropping deleted unreachable objects.
-//! - Atomic write-to-sibling-temp + `sync_all()` + `rename()` (`write_atomic`).
+//! - Native atomic write-to-sibling-temp + `sync_all()` + `rename()` (`write_atomic`).
 
 use crate::error::{Error, Result};
 use crate::image_io::{DecodedImage, ImageColor};
@@ -24,9 +24,12 @@ use hayro_syntax::page::Rotation;
 use hayro_syntax::xref::XRef;
 use hayro_syntax::Pdf;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 /// Serialization strategy when saving a modified PDF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1587,6 +1590,7 @@ fn write_val(out: &mut Vec<u8>, val: &PdfVal) {
 
 /// Atomically stream bytes to `out_path` via an exclusively created (`create_new(true)`) sibling
 /// temporary file + `sync_all()` + `rename()`, cleaning up the temporary file on any error.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic_stream<T, E, F>(out_path: &Path, write_fn: F) -> std::result::Result<T, E>
 where
     E: From<std::io::Error>,
@@ -1662,6 +1666,7 @@ where
 
 /// Atomically write `bytes` to `out_path` via a unique sibling temporary file + `sync_all()` +
 /// `rename()`, so an existing file is never truncated or half-written if a write fails.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_stream(out_path, |w| w.write_all(bytes))
 }

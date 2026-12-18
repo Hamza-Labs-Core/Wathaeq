@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-wathaeq-core.workspace = true
+wathaeq-core = { workspace = true, default-features = true }
 wathaeq-render.workspace = true
 wathaeq-slint.workspace = true
 tracing.workspace = true
