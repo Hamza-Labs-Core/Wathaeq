@@ -290,14 +290,14 @@ pub fn prepare(
 
 // A CMS ContentInfo is a SEQUENCE. These reservations can never require more
 // than two length octets. Forbid indefinite, non-minimal and trailing encodings.
-fn der_sequence(der: &[u8]) -> bool {
+pub(super) fn der_length(der: &[u8]) -> Option<usize> {
     let (header, len) = match der {
         [0x30, n @ 1..=127, ..] => (2, usize::from(*n)),
         [0x30, 0x81, n @ 128..=255, ..] => (3, usize::from(*n)),
         [0x30, 0x82, hi, lo, ..] if *hi != 0 => (4, usize::from(u16::from_be_bytes([*hi, *lo]))),
-        _ => return false,
+        _ => return None,
     };
-    header + len == der.len()
+    Some(header + len)
 }
 
 /// Consume the reservation. Failure returns no partially embedded bytes.
@@ -307,7 +307,7 @@ pub fn embed(mut prepared: PreparedRevision, cms_der: &[u8]) -> Result<SignedRev
         tracing::Span::current().record("outcome", "overflow");
         return Err(budget("CMS exceeds signature reservation"));
     }
-    if !der_sequence(cms_der) {
+    if der_length(cms_der) != Some(cms_der.len()) {
         return Err(invalid("expected one nonempty DER sequence"));
     }
     prepared.check_digest()?;

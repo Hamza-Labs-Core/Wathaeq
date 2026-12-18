@@ -66,8 +66,7 @@ pub struct EncryptionInfo {
 
 /// Summary of a cryptographic signature field found in the document.
 ///
-/// Phase 1 extracts structure and `/ByteRange` coverage only; cryptographic PAdES
-/// verification is tracked separately, so `verified` is always `false` until verified.
+/// Structural metadata only. Use [crate::verify_signatures] for trust decisions.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SignatureSummary {
     /// Signature field name (`/T`), if present.
@@ -80,7 +79,7 @@ pub struct SignatureSummary {
     pub signing_time: Option<String>,
     /// SubFilter (e.g., `adbe.pkcs7.detached`, `ETSI.CAdES.detached`).
     pub sub_filter: Option<String>,
-    /// Whether cryptographic verification succeeded (always `false` in Phase 1).
+    /// Always false on open. File coverage alone cannot establish trust.
     pub verified: bool,
     /// Whether `/ByteRange` is structurally valid, covers the entire file, and its gap matches `/Contents`.
     pub covers_whole_document: bool,
@@ -776,6 +775,7 @@ struct TrailerStreamBody<'a> {
 /// `/XRefStm` / `/Prev` chain without raw substring heuristics.
 #[derive(Debug, Clone)]
 pub(crate) struct BaseXrefInfo {
+    pub decoded_xref_bytes: usize,
     /// Byte offset of the newest xref table or XRef stream (`startxref`).
     pub startxref_offset: usize,
     /// True if the newest xref section is an XRef stream (`/Type /XRef`) rather than classic `xref`.
@@ -1813,6 +1813,7 @@ pub(crate) fn inspect_base_xref(raw_bytes: &[u8], limits: Limits) -> Result<Base
     )?;
 
     Ok(BaseXrefInfo {
+        decoded_xref_bytes: total_decoded,
         startxref_offset,
         uses_xref_stream: accum.uses_xref_stream,
         max_obj_id: accum.max_obj_id,
@@ -4042,10 +4043,10 @@ fn inspect_dict_security(
             report.record_blocked(BlockedActionKind::ActiveMedia);
         }
     }
-    // Detect standalone signature dictionaries (/Type /Sig) deduplicated by ObjectIdentifier.
+    // Detect standalone signatures and document timestamps deduplicated by ObjectIdentifier.
     if dict
         .get::<Name<'_>>(b"Type")
-        .is_some_and(|n| n.as_str() == "Sig")
+        .is_some_and(|n| matches!(n.as_str(), "Sig" | "DocTimeStamp"))
         && dict.contains_key(b"ByteRange")
     {
         let should_push = match dict.obj_id() {
@@ -4191,40 +4192,16 @@ fn parse_sig_dict(
         .map(|s| s.as_bytes().to_vec());
     let contents_len = contents_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
 
-    let file_len = raw_bytes.len();
-    let covers_whole_document = v
-        .get::<Array<'_>>(b"ByteRange")
-        .map(|arr| {
-            // Require strictly 4 integer items (do not silently skip non-integer entries).
-            let raw_count = arr.raw_iter().count();
-            let nums: Vec<i64> = arr.iter::<i64>().collect();
-            if raw_count != 4 || nums.len() != 4 || nums.iter().any(|&n| n < 0) {
-                return false;
-            }
-            let (a0, l0, a1, l1) = (
-                nums[0] as usize,
-                nums[1] as usize,
-                nums[2] as usize,
-                nums[3] as usize,
-            );
-            let Some(gap_start) = a0.checked_add(l0) else {
-                return false;
-            };
-            let Some(end) = a1.checked_add(l1) else {
-                return false;
-            };
-            if a0 != 0 || l0 == 0 || gap_start > a1 || end != file_len {
-                return false;
-            }
-            let gap = &raw_bytes[gap_start..a1];
-            let Some(expected_contents) = contents_bytes.as_deref() else {
-                return false;
-            };
-            // Verify the excluded ByteRange gap is a PDF hex string `<...>` whose decoded bytes
-            // match this signature dictionary's `/Contents` payload.
-            decode_pdf_hex_gap(gap).is_some_and(|decoded| decoded == expected_contents)
-        })
-        .unwrap_or(false);
+    let covers_whole_document = signature_range(v).is_some_and(|[start, a, b, c]| {
+        start == 0
+            && a > 0
+            && a < b
+            && c > 0
+            && b.checked_add(c) == Some(raw_bytes.len())
+            && contents_bytes.as_ref().is_some_and(|contents| {
+                decode_pdf_hex_gap(&raw_bytes[a..b]).as_ref() == Some(contents)
+            })
+    });
 
     SignatureSummary {
         field_name: field_name.to_string(),
@@ -4236,6 +4213,43 @@ fn parse_sig_dict(
         covers_whole_document,
         contents_len,
     }
+}
+
+// Read original integer tokens. Numeric conversions can round fractions or
+// truncate oversized offsets on 32-bit targets.
+pub(crate) fn signature_range(dict: &Dict<'_>) -> Option<[usize; 4]> {
+    let mut result = None;
+    visit_dict_tokens(dict.data(), |key, span| {
+        if key == b"ByteRange" {
+            if result.is_some() {
+                return None;
+            }
+            let data = dict.data()[span].strip_prefix(b"[")?.strip_suffix(b"]")?;
+            let mut reader = Reader::new(data);
+            let mut numbers = [0; 4];
+            for (i, number) in numbers.iter_mut().enumerate() {
+                let before = reader.offset();
+                reader.skip_white_spaces_and_comments();
+                if i != 0 && reader.offset() == before {
+                    return None;
+                }
+                let _ = reader.forward_tag(b"+");
+                let start = reader.offset();
+                reader.forward_while(|b| b.is_ascii_digit());
+                *number = std::str::from_utf8(&data[start..reader.offset()])
+                    .ok()?
+                    .parse()
+                    .ok()?;
+            }
+            reader.skip_white_spaces_and_comments();
+            if !reader.at_end() {
+                return None;
+            }
+            result = Some(numbers);
+        }
+        Some(())
+    })?;
+    result
 }
 
 pub(crate) fn decode_pdf_hex_gap(gap: &[u8]) -> Option<Vec<u8>> {

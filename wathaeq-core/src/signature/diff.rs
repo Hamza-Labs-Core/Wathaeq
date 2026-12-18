@@ -1,0 +1,809 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Replay xref rows oldest first. Every changed definition, even an unreachable
+//! one, must be accounted for by a permitted edit in that specific revision.
+use super::{
+    budget,
+    dss::{EvidenceSet, Streams},
+    history::{Entry, History, Index},
+    invalid,
+    locks::{array, name, named, same_widget_value},
+    report::Candidate,
+    ChangeClassification as Change, DssEvidence, SignatureKind as Kind,
+};
+use crate::{
+    security::{BaseXrefInfo, XrefRevision, XrefRow},
+    Limits, PdfVal as V, Result,
+};
+use std::collections::{HashMap, HashSet};
+
+pub(super) struct Analysis {
+    pub candidates: Vec<Candidate>,
+    pub dss_history: Vec<(usize, DssEvidence)>,
+}
+
+struct Field {
+    name: String,
+    kind: Vec<u8>,
+}
+
+pub(super) struct Snapshot<'a> {
+    rev: &'a XrefRevision,
+    root: u32,
+    objects: HashMap<u32, &'a Entry>,
+    fields: HashMap<u32, Field>,
+    cert: Option<u32>,
+    evidence: EvidenceSet,
+}
+
+impl<'a> Snapshot<'a> {
+    fn new(
+        rev: &'a XrefRevision,
+        rows: &HashMap<u32, XrefRow>,
+        index: &'a Index,
+        limits: Limits,
+    ) -> Result<Self> {
+        let mut objects = HashMap::new();
+        for (&id, row) in rows {
+            let key = match *row {
+                XrefRow::Free(_) => continue,
+                XrefRow::InUse { offset, .. } => (offset, 0),
+                XrefRow::Compressed { stream, .. } => (
+                    rows[&stream]
+                        .offset()
+                        .ok_or_else(|| invalid("missing ObjStm"))?,
+                    id,
+                ),
+            };
+            objects.insert(
+                id,
+                index
+                    .objects
+                    .get(&key)
+                    .ok_or_else(|| invalid("missing historical object"))?,
+            );
+        }
+        let root = rev.root.ok_or_else(|| invalid("missing root"))?.obj_number;
+        let mut snap = Self {
+            rev,
+            root,
+            objects,
+            fields: HashMap::new(),
+            cert: None,
+            evidence: EvidenceSet::default(),
+        };
+        if snap.entry(root)?.stream.is_some()
+            || !named(&snap.entry(root)?.value, b"Type", b"Catalog")
+        {
+            return Err(invalid("invalid catalog"));
+        }
+        if let Some(perms) = snap.catalog().dict_get(b"Perms") {
+            let perms = snap.resolve(perms)?;
+            snap.cert = Some(
+                perms
+                    .dict_get(b"DocMDP")
+                    .and_then(V::as_ref_num)
+                    .ok_or_else(|| invalid("unknown permissions"))?,
+            );
+            if perms.dict_entries().is_none_or(|d| d.len() != 1) {
+                return Err(invalid("unknown permissions"));
+            }
+        }
+        snap.fields = snap.read_fields(limits)?;
+        if snap
+            .cert
+            .is_some_and(|id| !named(&snap.objects[&id].value, b"Type", b"Sig"))
+        {
+            return Err(invalid("missing certification signature"));
+        }
+        for (&id, field) in &snap.fields {
+            if field.kind != b"Sig" {
+                continue;
+            }
+            if let Some(v) = snap.objects[&id].value.dict_get(b"V") {
+                let sig = snap.resolve(v)?;
+                if !(matches!(v, V::Ref(..))
+                    && (named(sig, b"Type", b"Sig")
+                        || named(sig, b"Type", b"DocTimeStamp")
+                        || sig.dict_get(b"ByteRange").is_some()))
+                {
+                    return Err(invalid("unrecognized signature value"));
+                }
+            }
+        }
+        Ok(snap)
+    }
+
+    pub fn entry(&self, id: u32) -> Result<&'a Entry> {
+        self.objects
+            .get(&id)
+            .copied()
+            .ok_or_else(|| invalid("missing live object"))
+    }
+
+    pub fn catalog(&self) -> &'a V {
+        &self.objects[&self.root].value
+    }
+
+    pub fn resolve(&self, v: &'a V) -> Result<&'a V> {
+        if let V::Ref(id, _) = v {
+            let entry = self.entry(*id)?;
+            if entry.stream.is_some() {
+                return Err(invalid("unexpected stream in dictionary or array"));
+            }
+            Ok(&entry.value)
+        } else {
+            Ok(v)
+        }
+    }
+
+    fn form(&self) -> Result<Option<&'a V>> {
+        self.catalog()
+            .dict_get(b"AcroForm")
+            .map(|v| self.resolve(v))
+            .transpose()
+    }
+
+    fn read_fields(&self, limits: Limits) -> Result<HashMap<u32, Field>> {
+        let mut fields = HashMap::new();
+        let mut names = HashSet::new();
+        let Some(form) = self.form()? else {
+            return Ok(fields);
+        };
+        if form.dict_get(b"XFA").is_some()
+            || form.dict_get(b"NeedAppearances") == Some(&V::Bool(true))
+        {
+            return Err(invalid("dynamic forms cannot be verified"));
+        }
+        let Some(top) = form.dict_get(b"Fields") else {
+            return Ok(fields);
+        };
+        let mut stack = vec![(self.resolve(top)?, String::new(), Vec::<u8>::new(), 1usize)];
+        while let Some((items, parent, inherited, depth)) = stack.pop() {
+            if depth > limits.max_depth {
+                return Err(budget("field depth"));
+            }
+            for item in array(Some(items))? {
+                if fields.len() >= limits.max_objects.min(4096) {
+                    return Err(budget("field count"));
+                }
+                let id = item
+                    .as_ref_num()
+                    .ok_or_else(|| invalid("indirect field required"))?;
+                let field = self.resolve(item)?;
+                let key = match field.dict_get(b"T") {
+                    Some(t) if parent.is_empty() => name(t)?,
+                    Some(t) => format!("{parent}.{}", name(t)?),
+                    None if !parent.is_empty() && named(field, b"Subtype", b"Widget") => {
+                        parent.clone()
+                    }
+                    _ => return Err(invalid("unnamed field")),
+                };
+                if key.len() > limits.max_string_bytes
+                    || (field.dict_get(b"T").is_some() && !names.insert(key.clone()))
+                {
+                    return Err(invalid("ambiguous or oversized field name"));
+                }
+                let kind = match field.dict_get(b"FT") {
+                    Some(V::Name(k)) if k.len() <= 128 => k.clone(),
+                    None => inherited.clone(),
+                    _ => return Err(invalid("invalid field type")),
+                };
+                if let Some(kids) = field.dict_get(b"Kids") {
+                    stack.push((self.resolve(kids)?, key.clone(), kind.clone(), depth + 1));
+                }
+                if fields.insert(id, Field { name: key, kind }).is_some() {
+                    return Err(invalid("cyclic field tree"));
+                }
+            }
+        }
+        Ok(fields)
+    }
+
+    fn signing_field(&self, sig: u32) -> Result<Option<u32>> {
+        let mut found = None;
+        for (&id, field) in &self.fields {
+            if field.kind == b"Sig"
+                && self.objects[&id]
+                    .value
+                    .dict_get(b"V")
+                    .and_then(V::as_ref_num)
+                    == Some(sig)
+                && found.replace(id).is_some()
+            {
+                return Err(invalid("ambiguous signing field"));
+            }
+        }
+        Ok(found)
+    }
+}
+
+#[derive(Default)]
+struct Policy {
+    frozen: bool,
+    locked: HashSet<String>,
+}
+
+impl Policy {
+    fn permits(&self, key: &str) -> bool {
+        !self.frozen && !self.locked.contains(key)
+    }
+
+    fn accumulate(
+        &mut self,
+        snap: &Snapshot<'_>,
+        sig: &V,
+        field: Option<u32>,
+        kind: Kind,
+    ) -> Result<()> {
+        let mut doc_mdp = false;
+        let mut field_mdp = None;
+        if let Some(reference) = sig.dict_get(b"Reference") {
+            let transforms = array(Some(snap.resolve(reference)?))?;
+            if transforms.len() > 2 {
+                return Err(invalid("too many signature transforms"));
+            }
+            for transform in transforms {
+                let transform = snap.resolve(transform)?;
+                let params = snap.resolve(
+                    transform
+                        .dict_get(b"TransformParams")
+                        .ok_or_else(|| invalid("missing transform parameters"))?,
+                )?;
+                if (params.dict_get(b"V").is_some() && !named(params, b"V", b"1.2"))
+                    || transform
+                        .dict_get(b"Data")
+                        .is_some_and(|v| v.as_ref_num() != Some(snap.root))
+                {
+                    return Err(invalid("unsupported transform target or version"));
+                }
+                if named(transform, b"TransformMethod", b"DocMDP") && !doc_mdp {
+                    doc_mdp = true;
+                    match params.dict_get(b"P") {
+                        Some(V::Int(1)) => self.frozen = true,
+                        Some(V::Int(2 | 3)) => {}
+                        _ => return Err(invalid("unknown DocMDP permission")),
+                    }
+                } else if named(transform, b"TransformMethod", b"FieldMDP") && field_mdp.is_none() {
+                    field_mdp = Some(params);
+                } else {
+                    return Err(invalid("unsupported or duplicate signature transform"));
+                }
+            }
+        }
+        if doc_mdp != (kind == Kind::Certification) {
+            return Err(invalid("inconsistent certification"));
+        }
+        if let Some(id) = field {
+            self.locked.insert(snap.fields[&id].name.clone());
+            if let Some(lock) = snap.objects[&id].value.dict_get(b"Lock") {
+                let lock = snap.resolve(lock)?;
+                if field_mdp.is_none_or(|params| {
+                    [b"Action".as_slice(), b"Fields"]
+                        .iter()
+                        .any(|k| lock.dict_get(k) != params.dict_get(k))
+                }) {
+                    return Err(invalid("inconsistent widget lock"));
+                }
+            }
+        }
+        let Some(params) = field_mdp else {
+            return Ok(());
+        };
+        let all = named(params, b"Action", b"All");
+        let exclude = named(params, b"Action", b"Exclude");
+        if !all && !exclude && !named(params, b"Action", b"Include") {
+            return Err(invalid("unsupported field lock"));
+        }
+        let mut selected = HashSet::new();
+        if !all {
+            let items = array(params.dict_get(b"Fields"))?;
+            if items.len() > 4096 {
+                return Err(budget("field locks"));
+            }
+            for item in items {
+                selected.insert(name(item)?);
+            }
+        }
+        for field in snap.fields.values() {
+            let key = &field.name;
+            let listed = selected.contains(key)
+                || key
+                    .match_indices('.')
+                    .any(|(i, _)| selected.contains(&key[..i]));
+            if all || listed != exclude {
+                self.locked.insert(key.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn same_except(left: &V, right: &V, keys: &[&[u8]]) -> bool {
+    let (Some(a), Some(b)) = (left.dict_entries(), right.dict_entries()) else {
+        return false;
+    };
+    let mut entries = HashMap::new();
+    for (k, v) in a {
+        if !keys.contains(&k.as_slice()) {
+            entries.insert(k.as_slice(), v);
+        }
+    }
+    for (k, v) in b {
+        if !keys.contains(&k.as_slice())
+            && entries
+                .remove(k.as_slice())
+                .is_none_or(|prior| !same_widget_value(prior, v))
+        {
+            return false;
+        }
+    }
+    entries.is_empty()
+}
+
+fn passive(v: &V) -> bool {
+    match v {
+        V::Dict(entries) => entries.iter().all(|(k, item)| {
+            !matches!(
+                k.as_slice(),
+                b"A" | b"AA"
+                    | b"OpenAction"
+                    | b"Next"
+                    | b"JS"
+                    | b"JavaScript"
+                    | b"Launch"
+                    | b"RichMediaContent"
+                    | b"Outlines"
+                    | b"OC"
+                    | b"XFA"
+            ) && passive(item)
+        }),
+        V::Array(items) => items.iter().all(passive),
+        _ => true,
+    }
+}
+
+fn references(v: &V, out: &mut Vec<u32>) {
+    match v {
+        V::Ref(n, _) => out.push(*n),
+        V::Dict(items) => {
+            for (_, x) in items {
+                references(x, out);
+            }
+        }
+        V::Array(items) => {
+            for x in items {
+                references(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+// A field or DSS dictionary cannot double as a page resource, appearance,
+// action target or arbitrary object elsewhere in the signed graph.
+fn protected(snap: &Snapshot<'_>) -> Result<HashSet<u32>> {
+    let mut refs = Vec::new();
+    let form = snap.form()?;
+    for (&id, entry) in &snap.objects {
+        let value = &entry.value;
+        let Some(entries) = value.dict_entries() else {
+            references(value, &mut refs);
+            continue;
+        };
+        let page = named(value, b"Type", b"Page");
+        for (k, v) in entries {
+            let normal = (id == snap.root && matches!(k.as_slice(), b"DSS" | b"AcroForm"))
+                || (form.is_some_and(|f| std::ptr::eq(f, value)) && k == b"Fields")
+                || (snap.fields.contains_key(&id) && k == b"Kids")
+                || (page && k == b"Annots");
+            if !normal {
+                references(v, &mut refs);
+            }
+        }
+    }
+    Ok(refs.into_iter().collect())
+}
+
+// Admit only fresh, passive appearance resources. An alias to an old stream
+// would otherwise allow a widget edit to replace shared page graphics.
+fn fresh_graph(
+    old: &Snapshot<'_>,
+    new: &Snapshot<'_>,
+    root: &V,
+    allowed: &mut HashSet<u32>,
+) -> Result<()> {
+    let mut pending = Vec::new();
+    references(root, &mut pending);
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let v = &new.entry(id)?.value;
+        if id < old.rev.size
+            || !passive(v)
+            || named(v, b"Type", b"Page")
+            || named(v, b"Type", b"Catalog")
+            || v.dict_get(b"ByteRange").is_some()
+        {
+            return Err(invalid("non-isolated resource"));
+        }
+        allowed.insert(id);
+        references(v, &mut pending);
+    }
+    Ok(())
+}
+
+fn field_edit(
+    old: &Snapshot<'_>,
+    new: &Snapshot<'_>,
+    id: u32,
+    signature: Option<(u32, Kind)>,
+    allowed: &mut HashSet<u32>,
+) -> Result<bool> {
+    let before = &old.entry(id)?.value;
+    let after = &new.entry(id)?.value;
+    let field = &old.fields[&id];
+    if new.entry(id)?.stream.is_some()
+        || !passive(after)
+        || before
+            .dict_get(b"Ff")
+            .is_some_and(|v| v.as_i64().is_none_or(|f| f & 1 != 0))
+    {
+        return Err(invalid("active or read-only field"));
+    }
+    let value = after
+        .dict_get(b"V")
+        .ok_or_else(|| invalid("missing form value"))?;
+    if field.kind == b"Sig" {
+        let (sig, kind) = signature.ok_or_else(|| invalid("missing new signature"))?;
+        if value.as_ref_num() != Some(sig)
+            || before.dict_get(b"V").is_some()
+            || before.dict_get(b"AP").is_some()
+            || before.dict_get(b"SV").is_some()
+            || (kind == Kind::DocTimeStamp && after.dict_get(b"AP").is_some())
+            || !same_except(before, after, &[b"V", b"AP", b"Lock"])
+            || before
+                .dict_get(b"Lock")
+                .is_some_and(|lock| Some(lock) != after.dict_get(b"Lock"))
+        {
+            return Err(invalid("signature slot changed"));
+        }
+        if let Some(ap) = after.dict_get(b"AP") {
+            let normal = ap
+                .dict_get(b"N")
+                .ok_or_else(|| invalid("missing normal appearance"))?;
+            let xobject = new.entry(
+                normal
+                    .as_ref_num()
+                    .ok_or_else(|| invalid("indirect appearance required"))?,
+            )?;
+            if ap.dict_entries().is_none_or(|d| d.len() != 1)
+                || xobject.stream.is_none()
+                || !named(&xobject.value, b"Subtype", b"Form")
+            {
+                return Err(invalid("unsupported appearance"));
+            }
+            fresh_graph(old, new, ap, allowed)?;
+        }
+        allowed.insert(sig);
+        Ok(kind == Kind::DocTimeStamp)
+    } else if matches!(field.kind.as_slice(), b"Tx" | b"Ch")
+        && matches!(value, V::Str(_))
+        && before.dict_get(b"V") != Some(value)
+        && same_except(before, after, &[b"V"])
+    {
+        Ok(false)
+    } else {
+        Err(invalid("unsupported field modification"))
+    }
+}
+
+// A timestamp may append an invisible signature field. No page annotation,
+// appearance or unrelated form property may be introduced by this exception.
+fn timestamp_field(
+    old: &Snapshot<'_>,
+    new: &Snapshot<'_>,
+    sig: u32,
+    allowed: &mut HashSet<u32>,
+) -> Result<bool> {
+    let Some(field) = new.signing_field(sig)? else {
+        return Ok(false);
+    };
+    if old.fields.contains_key(&field) {
+        return Ok(false);
+    }
+    let widget = &new.entry(field)?.value;
+    if field < old.rev.size
+        || !passive(widget)
+        || !named(widget, b"FT", b"Sig")
+        || widget.dict_entries().is_none_or(|d| {
+            d.iter().any(|(k, _)| {
+                !matches!(
+                    k.as_slice(),
+                    b"Type" | b"Subtype" | b"FT" | b"T" | b"V" | b"F" | b"Rect"
+                )
+            })
+        })
+        || widget.dict_get(b"Rect").is_some_and(
+            |v| !matches!(v,V::Array(a) if a.len()==4 && a.iter().all(|n|n.as_f64()==Some(0.0))),
+        )
+    {
+        return Err(invalid("visible or active timestamp field"));
+    }
+    let form = new
+        .form()?
+        .ok_or_else(|| invalid("missing timestamp form"))?;
+    let prior = old.form()?;
+    let fields = array(form.dict_get(b"Fields"))?;
+    let before: &[V] = match prior {
+        Some(f) if same_except(f, form, &[b"Fields"]) => array(f.dict_get(b"Fields"))?,
+        None if form.dict_entries().is_some_and(|d| {
+            d.iter()
+                .all(|(k, _)| matches!(k.as_slice(), b"Fields" | b"SigFlags"))
+        }) =>
+        {
+            &[]
+        }
+        _ => return Err(invalid("timestamp altered AcroForm")),
+    };
+    if fields.len() != before.len() + 1
+        || !fields.starts_with(before)
+        || fields.last().and_then(V::as_ref_num) != Some(field)
+    {
+        return Err(invalid("timestamp replaced existing fields"));
+    }
+    allowed.insert(field);
+    if let Some(id) = new.catalog().dict_get(b"AcroForm").and_then(V::as_ref_num) {
+        if id < old.rev.size
+            && old.catalog().dict_get(b"AcroForm").and_then(V::as_ref_num) != Some(id)
+        {
+            return Err(invalid("reused timestamp form"));
+        }
+        allowed.insert(id);
+    }
+    Ok(true)
+}
+
+fn compare(
+    old: &Snapshot<'_>,
+    new: &Snapshot<'_>,
+    policy: &Policy,
+    signature: Option<(u32, Kind)>,
+) -> Result<Change> {
+    if old.rev.root != new.rev.root
+        || old.rev.info != new.rev.info
+        || old.cert != new.cert
+        || old.objects.keys().any(|id| !new.objects.contains_key(id))
+        || !old.evidence.hashes.is_subset(&new.evidence.hashes)
+        || (old.catalog().dict_get(b"DSS").is_some() && new.catalog().dict_get(b"DSS").is_none())
+    {
+        return Err(invalid("removed or redirected signed objects"));
+    }
+    let mut allowed = HashSet::new();
+    let mut evidence = false;
+    let mut form = false;
+    let protected = protected(old)?;
+    if new
+        .rev
+        .changes
+        .iter()
+        .any(|&(id, row)| id != 0 && matches!(row, XrefRow::Free(_)))
+    {
+        return Err(invalid("free object transition after signing"));
+    }
+    let mut appended = false;
+    if let Some((sig, kind)) = signature {
+        if sig < old.rev.size || !passive(&new.entry(sig)?.value) {
+            return Err(invalid("reused or active signature"));
+        }
+        match kind {
+            Kind::DocTimeStamp => {
+                evidence = true;
+                allowed.insert(sig);
+                appended = timestamp_field(old, new, sig, &mut allowed)?;
+                if appended && allowed.iter().any(|id| protected.contains(id)) {
+                    return Err(invalid("shared timestamp form"));
+                }
+            }
+            Kind::Certification => return Err(invalid("late certification")),
+            Kind::Approval => {}
+        }
+    }
+    let catalog_keys: &[&[u8]] = if appended {
+        &[b"DSS", b"AcroForm"]
+    } else {
+        &[b"DSS"]
+    };
+    if !same_except(old.catalog(), new.catalog(), catalog_keys) {
+        return Err(invalid("catalog changed"));
+    }
+    let old_dss = old.catalog().dict_get(b"DSS");
+    let new_dss = new.catalog().dict_get(b"DSS");
+    if let Some(root) = new_dss {
+        let dict = new.resolve(root)?;
+        if !passive(dict) {
+            return Err(invalid("active DSS"));
+        }
+        evidence |= new_dss != old_dss;
+        for &id in &new.evidence.objects {
+            if id >= old.rev.size {
+                allowed.insert(id);
+                evidence = true;
+            } else if root.as_ref_num() == Some(id)
+                && old_dss == new_dss
+                && !protected.contains(&id)
+                && !std::ptr::eq(old.entry(id)?, new.entry(id)?)
+            {
+                allowed.insert(id);
+                evidence = true;
+            }
+        }
+        if let Some(vri) = dict.dict_get(b"VRI") {
+            let previous = old_dss
+                .map(|v| old.resolve(v))
+                .transpose()?
+                .and_then(|v| v.dict_get(b"VRI"));
+            if previous != Some(vri) {
+                fresh_graph(old, new, vri, &mut allowed)?;
+            }
+        }
+    }
+    if evidence {
+        allowed.insert(new.root);
+    }
+    for (&id, field) in &old.fields {
+        if std::ptr::eq(old.entry(id)?, new.entry(id)?) {
+            continue;
+        }
+        if !policy.permits(&field.name) || protected.contains(&id) {
+            return Err(invalid("locked or shared field"));
+        }
+        let stamp = field_edit(old, new, id, signature, &mut allowed)?;
+        form |= !stamp;
+        allowed.insert(id);
+    }
+    if form && evidence {
+        return Err(invalid(
+            "form edits must be isolated from validation updates",
+        ));
+    }
+    if policy.frozen && (form || evidence) {
+        return Err(invalid("DocMDP forbids edits"));
+    }
+    let xref = new.rev.changes.iter().find_map(|&(id, row)| {
+        (row.offset() == Some(new.rev.offset) && id >= old.rev.size).then_some(id)
+    });
+    for (&id, entry) in &new.objects {
+        if old
+            .objects
+            .get(&id)
+            .is_some_and(|prior| std::ptr::eq(*prior, entry))
+        {
+            continue;
+        }
+        if Some(id) != xref && !allowed.contains(&id) {
+            return Err(invalid("unaccounted object changed"));
+        }
+    }
+    Ok(if form {
+        Change::AllowedFormOrSignature
+    } else if evidence {
+        Change::AllowedDssOrTimestamp
+    } else {
+        Change::NoChanges
+    })
+}
+
+fn signature_in(
+    rev: &XrefRevision,
+    history: &History,
+    seen: &mut HashSet<usize>,
+) -> Result<Option<(u32, usize)>> {
+    let mut found = None;
+    for &(id, row) in &rev.changes {
+        let Some(off) = row
+            .offset()
+            .filter(|off| history.signatures.contains_key(off) && seen.insert(*off))
+        else {
+            continue;
+        };
+        if found.replace((id, off)).is_some() {
+            return Err(invalid("multiple signature gaps in one revision"));
+        }
+    }
+    Ok(found)
+}
+
+pub(super) fn analyze(
+    bytes: &[u8],
+    info: &BaseXrefInfo,
+    history: &History,
+    index: &Index,
+    limits: Limits,
+) -> Result<Analysis> {
+    let mut rows = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut previous: Option<Snapshot<'_>> = None;
+    let mut policy = Policy::default();
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut streams = Streams::new(bytes, limits, index);
+    let mut dss_history = Vec::new();
+    for (revision, rev) in info.revisions.iter().rev().enumerate() {
+        rows.extend(rev.changes.iter().copied());
+        let mut current = Snapshot::new(rev, &rows, index, limits)?;
+        current.evidence = streams.inspect(revision, &current, &mut dss_history)?;
+        let signature = signature_in(rev, history, &mut seen)?.map(|(id, off)| {
+            let v = &current.objects[&id].value;
+            let kind = if named(v, b"Type", b"DocTimeStamp") {
+                Kind::DocTimeStamp
+            } else if current.cert == Some(id) {
+                Kind::Certification
+            } else {
+                Kind::Approval
+            };
+            (id, off, kind)
+        });
+        if let Some(old) = previous.as_ref().filter(|_| !candidates.is_empty()) {
+            let change = compare(
+                old,
+                &current,
+                &policy,
+                signature.map(|(id, _, kind)| (id, kind)),
+            )
+            .unwrap_or_else(|error| Change::DisallowedModification(error.to_string()));
+            for candidate in &mut candidates {
+                candidate.changes.merge(&change);
+            }
+        }
+        if let Some((id, off, kind)) = signature {
+            let entry = current.entry(id)?;
+            let sig = &entry.value;
+            let field = current.signing_field(id)?;
+            let field_name = field
+                .filter(|_| kind != Kind::DocTimeStamp)
+                .map(|id| current.fields[&id].name.clone());
+            let supported = match kind {
+                Kind::DocTimeStamp => named(sig, b"SubFilter", b"ETSI.RFC3161"),
+                _ => {
+                    named(sig, b"Type", b"Sig")
+                        && (named(sig, b"SubFilter", b"ETSI.CAdES.detached")
+                            || named(sig, b"SubFilter", b"adbe.pkcs7.detached"))
+                }
+            };
+            let mut changes = Change::NoChanges;
+            if (kind == Kind::Certification && !candidates.is_empty())
+                || (kind == Kind::Approval && field.is_none())
+                || (kind == Kind::DocTimeStamp && sig.dict_get(b"Reference").is_some())
+                || policy.accumulate(&current, sig, field, kind).is_err()
+            {
+                policy.frozen = true;
+                changes =
+                    Change::Unverifiable("unknown or inconsistent signature permissions".into());
+                for candidate in &mut candidates {
+                    candidate.changes.merge(&changes);
+                }
+            }
+            candidates.push(Candidate {
+                revision,
+                token: entry.token.clone(),
+                gap: history.signatures[&off].clone(),
+                end: if rev.offset == info.startxref_offset {
+                    bytes.len()..=bytes.len()
+                } else {
+                    history.ends[&rev.offset].clone()
+                },
+                kind,
+                field_name,
+                changes,
+                supported,
+            });
+        }
+        previous = Some(current);
+    }
+    streams.finish(index, info)?;
+    Ok(Analysis {
+        candidates,
+        dss_history,
+    })
+}

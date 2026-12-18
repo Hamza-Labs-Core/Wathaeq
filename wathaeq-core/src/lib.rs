@@ -58,6 +58,11 @@ pub use security::{
     classify_link, decode_pdf_string, decode_pdf_string_bounded, sanitize_external_url,
     BlockedActionKind, EncryptionInfo, LinkClass, LinkTarget, SecurityReport, SignatureSummary,
 };
+pub use signature::{
+    inspect_signatures, verify_signatures, ChangeClassification, CryptoCheckOutcome,
+    DocumentVerificationReport, DssEvidence, EvidenceVerifier, PadesProfile,
+    RevisionSignatureReport, SignatureKind, SignedSlices, VerificationStatus,
+};
 pub use text::{Caret, GlyphBox, PageText};
 #[cfg(not(target_arch = "wasm32"))]
 pub use writer::{write_atomic, write_atomic_stream};

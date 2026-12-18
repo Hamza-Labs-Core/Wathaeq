@@ -334,6 +334,8 @@ impl Document {
     }
 
     /// Security report produced on open (active content neutralized, signatures, encryption).
+    /// Signature summaries describe the current file. For historical and cryptographic
+    /// checks, call [crate::verify_signatures] separately.
     pub fn security_report(&self) -> &SecurityReport {
         &self.security
     }
@@ -355,13 +357,10 @@ impl Document {
 
     /// Lazily extract and cache logical text & glyph geometry for `page`.
     pub fn page_text(&self, page: usize) -> Result<&PageText> {
-        let slot = self
-            .text_cache
-            .get(page)
-            .ok_or(Error::PageOutOfBounds {
-                page,
-                count: self.pages.len(),
-            })?;
+        let slot = self.text_cache.get(page).ok_or(Error::PageOutOfBounds {
+            page,
+            count: self.pages.len(),
+        })?;
         Ok(slot.get_or_init(|| {
             let raw_page = &self.pdf.pages()[page];
             extract_page_text(raw_page, self.limits, None)
@@ -370,13 +369,10 @@ impl Document {
 
     /// Extract text for `page` cooperatively checking `cancel` without cloning cached `PageText`.
     pub fn page_text_cancellable(&self, page: usize, cancel: &AtomicBool) -> Result<&PageText> {
-        let slot = self
-            .text_cache
-            .get(page)
-            .ok_or(Error::PageOutOfBounds {
-                page,
-                count: self.pages.len(),
-            })?;
+        let slot = self.text_cache.get(page).ok_or(Error::PageOutOfBounds {
+            page,
+            count: self.pages.len(),
+        })?;
         if let Some(cached) = slot.get() {
             return Ok(cached);
         }
@@ -393,13 +389,10 @@ impl Document {
 
     /// Lazily extract and cache link annotations for `page`.
     pub fn page_links(&self, page: usize) -> Result<&[PageLink]> {
-        let slot = self
-            .links_cache
-            .get(page)
-            .ok_or(Error::PageOutOfBounds {
-                page,
-                count: self.pages.len(),
-            })?;
+        let slot = self.links_cache.get(page).ok_or(Error::PageOutOfBounds {
+            page,
+            count: self.pages.len(),
+        })?;
         Ok(slot
             .get_or_init(|| {
                 let raw_page = &self.pdf.pages()[page];

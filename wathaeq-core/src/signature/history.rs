@@ -5,7 +5,8 @@ use super::{budget, invalid};
 use crate::{
     preflight::decode_raw_bytes_bounded,
     security::{strict_dictionary_numbers, visit_dict_tokens, BaseXrefInfo, XrefRevision, XrefRow},
-    Limits, Result,
+    writer::convert_maybe_ref_preserving,
+    Limits, PdfVal, Result,
 };
 use hayro_syntax::{
     object::{Dict, MaybeRef, Name, Object, ObjectIdentifier, String as PdfString},
@@ -24,6 +25,26 @@ pub(super) struct History {
     // never a byte of the next revision.
     pub ends: HashMap<usize, std::ops::RangeInclusive<usize>>,
     pub first_allocation: HashMap<u32, usize>,
+}
+
+// Verification stores one representation per physical definition. Incremental
+// preparation keeps using the lighter history without materializing this index.
+#[derive(Default)]
+pub(super) struct Index {
+    pub objects: HashMap<(usize, u32), Entry>,
+    pub remaining: usize,
+}
+
+pub(super) struct Entry {
+    pub value: PdfVal,
+    pub token: Range<usize>,
+    pub stream: Option<Range<usize>>,
+}
+
+struct Scan<'a> {
+    remaining: usize,
+    references: References,
+    index: Option<&'a mut Index>,
 }
 
 type Rows = HashMap<u32, XrefRow>;
@@ -181,12 +202,12 @@ fn contents(dict: &Dict<'_>, pos: usize) -> Result<Range<usize>> {
     .ok_or_else(|| invalid("ambiguous or indirect signature Contents"))
 }
 
-fn stream_body<'a>(
-    r: &mut Reader<'a>,
+fn stream_body(
+    r: &mut Reader<'_>,
     dict: &Dict<'_>,
     bytes: &[u8],
     rows: &Rows,
-) -> Result<&'a [u8]> {
+) -> Result<Range<usize>> {
     tag(r, b"stream")?;
     r.forward_while(|b| matches!(b, b' ' | b'\t'));
     r.read_eol().ok_or_else(|| invalid("missing stream EOL"))?;
@@ -209,12 +230,12 @@ fn stream_body<'a>(
         dict.get::<usize>(b"Length")
             .ok_or_else(|| invalid("missing stream length"))?
     };
-    let body = r
-        .read_bytes(len)
+    let start = r.offset();
+    r.read_bytes(len)
         .ok_or_else(|| invalid("invalid stream length"))?;
     let _ = r.read_eol();
     tag(r, b"endstream")?;
-    Ok(body)
+    Ok(start..start + len)
 }
 
 fn object_stream(
@@ -222,9 +243,8 @@ fn object_stream(
     raw: &[u8],
     size: u32,
     limits: Limits,
-    remaining: &mut usize,
     offset: usize,
-    references: &mut References,
+    scan: &mut Scan<'_>,
 ) -> Result<Vec<u32>> {
     if !strict_dictionary_numbers(dict, &[b"N", b"First"]) {
         return Err(invalid("ambiguous ObjStm metadata"));
@@ -233,16 +253,24 @@ fn object_stream(
         .get::<usize>(b"N")
         .filter(|&n| n > 0 && n <= limits.max_objects)
         .ok_or_else(|| invalid("invalid ObjStm member count"))?;
+    if scan
+        .index
+        .as_ref()
+        .is_some_and(|i| i.objects.len().saturating_add(n) > limits.max_objects)
+    {
+        return Err(budget("historical object limit"));
+    }
     let first = dict
         .get::<usize>(b"First")
         .ok_or_else(|| invalid("missing ObjStm First"))?;
     let (Some(data), used) =
-        decode_raw_bytes_bounded(raw, dict, limits, *remaining, None, true, None)
+        decode_raw_bytes_bounded(raw, dict, limits, scan.remaining, None, true, None)
             .map_err(|_| invalid("cannot safely decode ObjStm"))?
     else {
         return Err(invalid("unreadable ObjStm"));
     };
-    *remaining = remaining
+    scan.remaining = scan
+        .remaining
         .checked_sub(used)
         .ok_or_else(|| budget("object streams exceed budget"))?;
     let mut header = Reader::new(
@@ -284,7 +312,17 @@ fn object_stream(
         let mut refs = Vec::new();
         check_value(&val, size, limits.max_depth, false, &mut refs)?;
         if !refs.is_empty() {
-            references.insert((offset, number), refs);
+            scan.references.insert((offset, number), refs);
+        }
+        if let Some(index) = &mut scan.index {
+            index.objects.insert(
+                (offset, number),
+                Entry {
+                    value: convert_maybe_ref_preserving(val, 0, limits.max_depth)?,
+                    token: 0..0,
+                    stream: None,
+                },
+            );
         }
         member.skip_white_spaces_and_comments();
         if !member.at_end() {
@@ -311,11 +349,32 @@ fn footer(r: &mut Reader<'_>, rev: &XrefRevision) -> Result<()> {
 }
 
 pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Result<History> {
+    walk(bytes, info, limits, None)
+}
+
+pub(super) fn index(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Result<(History, Index)> {
+    let mut index = Index::default();
+    let history = walk(bytes, info, limits, Some(&mut index))?;
+    Ok((history, index))
+}
+
+fn walk(
+    bytes: &[u8],
+    info: &BaseXrefInfo,
+    limits: Limits,
+    index: Option<&mut Index>,
+) -> Result<History> {
     let mut history = History::default();
     let mut rows = Rows::new();
     let mut members = HashMap::new();
-    let mut references = References::new();
-    let mut remaining = limits.max_total_decompressed_bytes;
+    let mut scan = Scan {
+        remaining: limits
+            .max_total_decompressed_bytes
+            .saturating_sub(info.decoded_xref_bytes),
+        references: References::new(),
+        index,
+    };
+    let mut work = limits.max_objects.saturating_mul(16);
     let mut size = 0;
     let mut permanent_id = None;
     let mut r = Reader::new(bytes);
@@ -360,6 +419,11 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
                 }
             }
         }
+        if scan.index.is_some() {
+            work = work
+                .checked_sub(rows.len())
+                .ok_or_else(|| budget("revision traversal budget"))?;
+        }
         // Every byte between consecutive trailers must belong to an indexed
         // object or PDF trivia. This also rules out an unlinked intermediate xref.
         objects.sort_unstable();
@@ -381,31 +445,32 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
                 trailer_refs.clone_from(&refs);
             }
             if !refs.is_empty() {
-                references.insert((off, 0), refs);
+                scan.references.insert((off, 0), refs);
             }
+            let token = pos..r.offset();
+            let mut stream = None;
             r.skip_white_spaces_and_comments();
-            if let MaybeRef::NotRef(Object::Dict(dict)) = value {
-                if is_signature(&dict) {
+            if let MaybeRef::NotRef(Object::Dict(dict)) = &value {
+                if is_signature(dict) {
                     if r.peek_bytes(6) == Some(b"stream") {
                         return Err(invalid("signature dictionary cannot be a stream"));
                     }
-                    history.signatures.insert(off, contents(&dict, pos)?);
+                    let gap = match contents(dict, pos) {
+                        Ok(gap) => gap,
+                        Err(_) if scan.index.is_some() => 0..0,
+                        Err(err) => return Err(err),
+                    };
+                    history.signatures.insert(off, gap);
                 }
                 if r.peek_bytes(6) == Some(b"stream") {
-                    let raw = stream_body(&mut r, &dict, bytes, &rows)?;
+                    let body = stream_body(&mut r, dict, bytes, &rows)?;
+                    let raw = &bytes[body.clone()];
+                    stream = Some(body);
                     if dict
                         .get::<Name<'_>>(b"Type")
                         .is_some_and(|n| n.as_str() == "ObjStm")
                     {
-                        let ids = object_stream(
-                            &dict,
-                            raw,
-                            size,
-                            limits,
-                            &mut remaining,
-                            off,
-                            &mut references,
-                        )?;
+                        let ids = object_stream(dict, raw, size, limits, off, &mut scan)?;
                         members.insert(off, ids);
                     }
                     stream_xref = off == rev.offset && pos == rev.trailer.start;
@@ -413,6 +478,19 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
                 }
             }
             tag(&mut r, b"endobj")?;
+            if let Some(index) = &mut scan.index {
+                if index.objects.len() >= limits.max_objects {
+                    return Err(budget("historical object limit"));
+                }
+                index.objects.insert(
+                    (off, 0),
+                    Entry {
+                        value: convert_maybe_ref_preserving(value, 0, limits.max_depth)?,
+                        token,
+                        stream,
+                    },
+                );
+            }
         }
         for (&number, &row) in &rows {
             if let XrefRow::Compressed { stream, index } = row {
@@ -451,7 +529,7 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
                 &mut trailer_refs,
             )?;
         }
-        validate_reachable(&rows, &references, &trailer_refs)?;
+        validate_reachable(&rows, &scan.references, &trailer_refs)?;
         footer(&mut r, rev)?;
         let eof = r.offset();
         r.skip_white_spaces();
@@ -459,6 +537,9 @@ pub(super) fn verify(bytes: &[u8], info: &BaseXrefInfo, limits: Limits) -> Resul
     }
     if !r.at_end() {
         return Err(invalid("unexplained data after last revision"));
+    }
+    if let Some(index) = scan.index {
+        index.remaining = scan.remaining;
     }
     Ok(history)
 }
