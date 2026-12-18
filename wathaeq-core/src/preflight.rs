@@ -42,6 +42,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Floor below which small compressed streams are not rejected for high expansion ratios.
 const EXPANSION_RATIO_FLOOR_BYTES: usize = 64 * 1024;
+
+/// Shared by the bounded decoder and the signature image encoder.
+pub(crate) fn expansion_limit(raw_len: usize, limits: Limits) -> usize {
+    raw_len
+        .max(1)
+        .saturating_mul(limits.max_stream_expansion_ratio)
+        .max(EXPANSION_RATIO_FLOOR_BYTES)
+}
+
 /// Fixed 32 KiB window / ring buffer size for FlateDecode.
 const WINDOW_SIZE: usize = 32 * 1024;
 /// Maximum additional `save_state()` pushes above `StateStack::new`'s initial root frame
@@ -144,7 +153,12 @@ impl FormInvocationMode {
 }
 
 /// Identity key for a memoized Form XObject invocation.
-type FormMemoKey = (ObjectIdentifier, ResourcesKey, Option<DictId>, FormInvocationMode);
+type FormMemoKey = (
+    ObjectIdentifier,
+    ResourcesKey,
+    Option<DictId>,
+    FormInvocationMode,
+);
 
 fn resources_key(res: &Resources<'_>) -> ResourcesKey {
     [
@@ -250,8 +264,7 @@ impl<'c> PreflightCtx<'c> {
 
     /// Charge `bytes` decoded for a stream invocation against the page's cumulative decode budget.
     fn charge_decoded_bytes(&mut self, bytes: usize) -> bool {
-        self.report.total_decoded_bytes =
-            self.report.total_decoded_bytes.saturating_add(bytes);
+        self.report.total_decoded_bytes = self.report.total_decoded_bytes.saturating_add(bytes);
         if self.report.total_decoded_bytes > self.limits.max_total_decompressed_bytes {
             self.report.record(PreflightViolation::DecodeBudget);
             return false;
@@ -472,16 +485,17 @@ fn inspect_page_annotations<'a>(
         if flags & (ANNOTATION_HIDDEN | ANNOTATION_NO_VIEW) != 0 {
             continue;
         }
-        let ap_stream = annot.get::<Dict<'_>>(b"AP").and_then(|ap| {
-            match ap.get::<Object<'_>>(b"N")? {
-                Object::Stream(s) => Some(s),
-                Object::Dict(states) => annot
-                    .get::<Name<'_>>(b"AS")
-                    .and_then(|st| states.get::<Stream<'_>>(st))
-                    .or_else(|| states.get::<Stream<'_>>(b"Off")),
-                _ => None,
-            }
-        });
+        let ap_stream =
+            annot
+                .get::<Dict<'_>>(b"AP")
+                .and_then(|ap| match ap.get::<Object<'_>>(b"N")? {
+                    Object::Stream(s) => Some(s),
+                    Object::Dict(states) => annot
+                        .get::<Name<'_>>(b"AS")
+                        .and_then(|st| states.get::<Stream<'_>>(st))
+                        .or_else(|| states.get::<Stream<'_>>(b"Off")),
+                    _ => None,
+                });
         if let Some(stream) = ap_stream {
             let _ = inspect_form_stream(
                 &stream,
@@ -1002,10 +1016,7 @@ fn inspect_function_or_array(
             // Type 0 (sampled) or Type 4 (PostScript calculator) stream, or stream-backed Type 3.
             let bytes_before = ctx.report.total_decoded_bytes;
             ctx.verify_aux_stream(stream)?;
-            expanded_decoded_bytes = ctx
-                .report
-                .total_decoded_bytes
-                .saturating_sub(bytes_before);
+            expanded_decoded_bytes = ctx.report.total_decoded_bytes.saturating_sub(bytes_before);
         }
         let mut max_child_height = 0usize;
         let mut expanded_visits = 1usize;
@@ -1108,7 +1119,11 @@ fn inspect_function_or_array(
     }
 }
 
-fn inspect_cmap_stream(stream: &Stream<'_>, depth: usize, ctx: &mut PreflightCtx<'_>) -> Result<()> {
+fn inspect_cmap_stream(
+    stream: &Stream<'_>,
+    depth: usize,
+    ctx: &mut PreflightCtx<'_>,
+) -> Result<()> {
     ctx.check_cancel()?;
     if depth >= ctx.limits.max_depth {
         ctx.report.record(PreflightViolation::XObjectDepth);
@@ -1486,14 +1501,13 @@ fn inspect_form_stream<'a>(
     } else {
         ctx.stack_depth.saturating_add(form_frame_overhead)
     };
-    let (ops, _child_bytes, subtree_height, inner_stack_delta) = if ctx.stack_depth
-        > MAX_GRAPHICS_STATE_STACK
-    {
-        ctx.report.record(PreflightViolation::XObjectDepth);
-        (0, 0, 0, 0)
-    } else {
-        inspect_content_bytes(&decoded, effective_res, depth, inherited_type3, ctx)?
-    };
+    let (ops, _child_bytes, subtree_height, inner_stack_delta) =
+        if ctx.stack_depth > MAX_GRAPHICS_STATE_STACK {
+            ctx.report.record(PreflightViolation::XObjectDepth);
+            (0, 0, 0, 0)
+        } else {
+            inspect_content_bytes(&decoded, effective_res, depth, inherited_type3, ctx)?
+        };
     ctx.stack_depth = saved_stack;
     let max_stack_delta = form_frame_overhead.saturating_add(inner_stack_delta);
 
@@ -1948,10 +1962,7 @@ fn decode_raw_bytes_bounded_inner(
     }
 
     let raw_len = raw.len();
-    let ratio_cap = raw_len
-        .max(1)
-        .saturating_mul(limits.max_stream_expansion_ratio)
-        .max(EXPANSION_RATIO_FLOOR_BYTES);
+    let ratio_cap = expansion_limit(raw_len, limits);
     let hard_cap = limits.max_stream_bytes.min(remaining_total).min(ratio_cap);
 
     let filters_and_params = extract_filters_and_params(dict);
@@ -1984,7 +1995,14 @@ fn decode_raw_bytes_bounded_inner(
                     let unpredicted =
                         apply_predictor_bounded(data, params).ok_or(StreamDecodeErr::Malformed)?;
                     let l = unpredicted.len();
-                    (if keep_output || !is_last { Some(unpredicted) } else { None }, l)
+                    (
+                        if keep_output || !is_last {
+                            Some(unpredicted)
+                        } else {
+                            None
+                        },
+                        l,
+                    )
                 } else {
                     (buf, len)
                 };
@@ -2005,7 +2023,14 @@ fn decode_raw_bytes_bounded_inner(
                     let unpredicted =
                         apply_predictor_bounded(data, params).ok_or(StreamDecodeErr::Malformed)?;
                     let l = unpredicted.len();
-                    (if keep_output || !is_last { Some(unpredicted) } else { None }, l)
+                    (
+                        if keep_output || !is_last {
+                            Some(unpredicted)
+                        } else {
+                            None
+                        },
+                        l,
+                    )
                 } else {
                     (buf, len)
                 };
@@ -2078,8 +2103,7 @@ fn decode_raw_bytes_bounded_inner(
                         return Err(StreamDecodeErr::BudgetExceeded);
                     }
                 }
-                let (w, h) =
-                    parse_jbig2_dimensions(input).ok_or(StreamDecodeErr::ImageTooLarge)?;
+                let (w, h) = parse_jbig2_dimensions(input).ok_or(StreamDecodeErr::ImageTooLarge)?;
                 if (w as u64).saturating_mul(h as u64) > limits.max_image_pixels as u64 {
                     return Err(StreamDecodeErr::ImageTooLarge);
                 }
@@ -2316,7 +2340,9 @@ fn unpredict_tiff(
                 let per_byte = 8 / bpc;
                 let mask = (1u8 << bpc) - 1;
                 let shift = |k: usize| 8 - bpc * (k % per_byte + 1);
-                let num_comp = columns.saturating_mul(colors).min(row.len().saturating_mul(per_byte));
+                let num_comp = columns
+                    .saturating_mul(colors)
+                    .min(row.len().saturating_mul(per_byte));
                 for k in colors..num_comp {
                     let left = row[(k - colors) / per_byte] >> shift(k - colors);
                     let byte = &mut row[k / per_byte];
@@ -2421,7 +2447,8 @@ fn parse_jpx_dimensions(data: &[u8]) -> Option<(u32, u32, u16)> {
             return None;
         }
         boxes += 1;
-        let lbox = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let lbox =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let tbox = &data[pos + 4..pos + 8];
         let (hdr_len, box_end) = if lbox == 0 {
             (8usize, data.len())
@@ -2587,12 +2614,7 @@ fn parse_j2k_codestream_siz(data: &[u8]) -> Option<(u32, u32, u16)> {
     // SOC (FF 4F) followed by SIZ (FF 51), Lsiz (2), Rsiz (2),
     // Xsiz (4), Ysiz (4), XOsiz (4), YOsiz (4), XTsiz (4), YTsiz (4),
     // XTOsiz (4), YTOsiz (4), Csiz (2).
-    if data.len() < 42
-        || data[0] != 0xFF
-        || data[1] != 0x4F
-        || data[2] != 0xFF
-        || data[3] != 0x51
-    {
+    if data.len() < 42 || data[0] != 0xFF || data[1] != 0x4F || data[2] != 0xFF || data[3] != 0x51 {
         return None;
     }
     let xsiz = u32::from_be_bytes(data[8..12].try_into().ok()?);
@@ -2638,7 +2660,8 @@ fn parse_jbig2_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         let (ref_count, ref_hdr_bytes) = if short_count <= 4 {
             (short_count, 1usize)
         } else if short_count == 7 {
-            let long_count = u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?) & 0x1FFF_FFFF;
+            let long_count =
+                u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?) & 0x1FFF_FFFF;
             let retention_bytes = (long_count as usize + 1).div_ceil(8);
             (long_count as usize, 4 + retention_bytes)
         } else {
@@ -3039,7 +3062,9 @@ mod preflight_unit_tests {
         let doc = Document::open(pdf.finish(), Limits::attachment()).unwrap();
         let report = preflight_page(&doc.raw_pdf().pages()[0], doc.limits(), None).unwrap();
         assert!(
-            report.violations.contains(&PreflightViolation::DecodeBudget),
+            report
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
             "single-stream Flate bomb must trigger DecodeBudget: {report:?}"
         );
 
@@ -3065,7 +3090,9 @@ mod preflight_unit_tests {
         let doc2 = Document::open(pdf2.finish(), Limits::attachment()).unwrap();
         let report2 = preflight_page(&doc2.raw_pdf().pages()[0], doc2.limits(), None).unwrap();
         assert!(
-            report2.violations.contains(&PreflightViolation::DecodeBudget),
+            report2
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
             "multi-stream /Contents Flate bomb must trigger DecodeBudget: {report2:?}"
         );
 
@@ -3099,9 +3126,12 @@ mod preflight_unit_tests {
             img.pair(WName(b"SMask"), next_mask);
         }
         let doc_cyc = Document::open(cyc.finish(), Limits::attachment()).unwrap();
-        let rep_cyc = preflight_page(&doc_cyc.raw_pdf().pages()[0], doc_cyc.limits(), None).unwrap();
+        let rep_cyc =
+            preflight_page(&doc_cyc.raw_pdf().pages()[0], doc_cyc.limits(), None).unwrap();
         assert!(
-            rep_cyc.violations.contains(&PreflightViolation::XObjectDepth),
+            rep_cyc
+                .violations
+                .contains(&PreflightViolation::XObjectDepth),
             "2-node /SMask cycle must trigger XObjectDepth: {rep_cyc:?}"
         );
 
@@ -3128,7 +3158,8 @@ mod preflight_unit_tests {
         let mut ann_lim = Limits::attachment();
         ann_lim.max_page_annotations = 3;
         let doc_ann = Document::open(ann.finish(), ann_lim).unwrap();
-        let rep_ann = preflight_page(&doc_ann.raw_pdf().pages()[0], doc_ann.limits(), None).unwrap();
+        let rep_ann =
+            preflight_page(&doc_ann.raw_pdf().pages()[0], doc_ann.limits(), None).unwrap();
         assert!(rep_ann.violations.contains(&PreflightViolation::OpBudget));
 
         // 3. Flate bomb inside /ICCBased color space stream is caught via cs operator!
@@ -3155,9 +3186,12 @@ mod preflight_unit_tests {
             s.filter(pdf_writer::Filter::FlateDecode);
         }
         let doc_icc = Document::open(icc_pdf.finish(), Limits::attachment()).unwrap();
-        let rep_icc = preflight_page(&doc_icc.raw_pdf().pages()[0], doc_icc.limits(), None).unwrap();
+        let rep_icc =
+            preflight_page(&doc_icc.raw_pdf().pages()[0], doc_icc.limits(), None).unwrap();
         assert!(
-            rep_icc.violations.contains(&PreflightViolation::DecodeBudget),
+            rep_icc
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
             "ICC profile Flate bomb must trigger DecodeBudget: {rep_icc:?}"
         );
 
@@ -3165,13 +3199,13 @@ mod preflight_unit_tests {
         let mut j2k = vec![0xFF, 0x4F, 0xFF, 0x51, 0x00, 0x2F, 0x00, 0x00];
         j2k.extend_from_slice(&20_000u32.to_be_bytes()); // Xsiz
         j2k.extend_from_slice(&20_000u32.to_be_bytes()); // Ysiz
-        j2k.extend_from_slice(&0u32.to_be_bytes());      // XOsiz
-        j2k.extend_from_slice(&0u32.to_be_bytes());      // YOsiz
+        j2k.extend_from_slice(&0u32.to_be_bytes()); // XOsiz
+        j2k.extend_from_slice(&0u32.to_be_bytes()); // YOsiz
         j2k.extend_from_slice(&20_000u32.to_be_bytes()); // XTsiz
         j2k.extend_from_slice(&20_000u32.to_be_bytes()); // YTsiz
-        j2k.extend_from_slice(&0u32.to_be_bytes());      // XTOsiz
-        j2k.extend_from_slice(&0u32.to_be_bytes());      // YTOsiz
-        j2k.extend_from_slice(&3u16.to_be_bytes());      // Csiz (3 channels)
+        j2k.extend_from_slice(&0u32.to_be_bytes()); // XTOsiz
+        j2k.extend_from_slice(&0u32.to_be_bytes()); // YTOsiz
+        j2k.extend_from_slice(&3u16.to_be_bytes()); // Csiz (3 channels)
         assert_eq!(parse_jpx_dimensions(&j2k), Some((20_000, 20_000, 3)));
 
         let mut jpx_pdf = WPdf::new();
@@ -3194,9 +3228,12 @@ mod preflight_unit_tests {
             img.filter(pdf_writer::Filter::JpxDecode);
         }
         let doc_jpx = Document::open(jpx_pdf.finish(), Limits::attachment()).unwrap();
-        let rep_jpx = preflight_page(&doc_jpx.raw_pdf().pages()[0], doc_jpx.limits(), None).unwrap();
+        let rep_jpx =
+            preflight_page(&doc_jpx.raw_pdf().pages()[0], doc_jpx.limits(), None).unwrap();
         assert!(
-            rep_jpx.violations.contains(&PreflightViolation::ImageTooLarge),
+            rep_jpx
+                .violations
+                .contains(&PreflightViolation::ImageTooLarge),
             "JPX real SIZ dimensions must override spoofed /Width 1 /Height 1: {rep_jpx:?}"
         );
 
@@ -3245,7 +3282,9 @@ mod preflight_unit_tests {
         assert_eq!(buf.unwrap(), vec![0, 0, 0, 0, 0]);
 
         // PNG Sub predictor (Predictor 12, Columns 3, Colors 1, BPC 8): row `[1, 10, 5, 2]` -> `[10, 15, 17]`.
-        let mut r = hayro_syntax::reader::Reader::new(b"<< /Predictor 12 /Columns 3 /Colors 1 /BitsPerComponent 8 >>");
+        let mut r = hayro_syntax::reader::Reader::new(
+            b"<< /Predictor 12 /Columns 3 /Colors 1 /BitsPerComponent 8 >>",
+        );
         use hayro_syntax::reader::ReaderExt;
         let dict = r
             .read_with_context::<Dict<'_>>(&hayro_syntax::reader::ReaderContext::dummy())
@@ -3282,16 +3321,18 @@ mod preflight_unit_tests {
         let rep_rep =
             preflight_page(&doc_rep.raw_pdf().pages()[0], doc_rep.limits(), None).unwrap();
         assert!(
-            rep_rep.violations.contains(&PreflightViolation::DecodeBudget),
+            rep_rep
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
             "repeated Form Do calls must charge decoded bytes per invocation: {rep_rep:?}"
         );
 
         // JBIG2 Page Information segment (type 48) reporting 20000x20000 overrides spoofed /Width 1.
         let mut jbig2 = Vec::new();
         jbig2.extend_from_slice(&0u32.to_be_bytes()); // segment 0
-        jbig2.push(48);                               // flags: type 48 (Page Information), 1B page assoc
-        jbig2.push(0);                                // 0 referred-to segments
-        jbig2.push(1);                                // page association = 1
+        jbig2.push(48); // flags: type 48 (Page Information), 1B page assoc
+        jbig2.push(0); // 0 referred-to segments
+        jbig2.push(1); // page association = 1
         jbig2.extend_from_slice(&19u32.to_be_bytes()); // data length = 19 bytes
         jbig2.extend_from_slice(&20_000u32.to_be_bytes()); // width
         jbig2.extend_from_slice(&20_000u32.to_be_bytes()); // height
@@ -3334,7 +3375,9 @@ mod preflight_unit_tests {
         let doc_gs = Document::open(gs_pdf.finish(), Limits::attachment()).unwrap();
         let rep_gs = preflight_page(&doc_gs.raw_pdf().pages()[0], doc_gs.limits(), None).unwrap();
         assert!(
-            rep_gs.violations.contains(&PreflightViolation::DecodeBudget),
+            rep_gs
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
             "/ExtGState /Font /ToUnicode Flate bomb must trigger DecodeBudget: {rep_gs:?}"
         );
     }
@@ -3393,7 +3436,9 @@ mod preflight_unit_tests {
         }
         let doc_wh = Document::open(wh_pdf.finish(), Limits::attachment()).unwrap();
         let rep_wh = preflight_page(&doc_wh.raw_pdf().pages()[0], doc_wh.limits(), None).unwrap();
-        assert!(rep_wh.violations.contains(&PreflightViolation::ImageTooLarge));
+        assert!(rep_wh
+            .violations
+            .contains(&PreflightViolation::ImageTooLarge));
 
         // 2. Image XObject with named `/CS /CSBomb` resolving through resources to an ICC Flate bomb.
         let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b'A'; 200 * 1024], 6);
@@ -3431,7 +3476,9 @@ mod preflight_unit_tests {
         let doc_ncs = Document::open(ncs_pdf.finish(), Limits::attachment()).unwrap();
         let rep_ncs =
             preflight_page(&doc_ncs.raw_pdf().pages()[0], doc_ncs.limits(), None).unwrap();
-        assert!(rep_ncs.violations.contains(&PreflightViolation::DecodeBudget));
+        assert!(rep_ncs
+            .violations
+            .contains(&PreflightViolation::DecodeBudget));
 
         // 3. CCITT `/Columns 100000` with `/Width 1 /Height 1000000` -> ImageTooLarge.
         let mut cc_pdf = WPdf::new();
@@ -3460,7 +3507,9 @@ mod preflight_unit_tests {
         }
         let doc_cc = Document::open(cc_pdf.finish(), Limits::attachment()).unwrap();
         let rep_cc = preflight_page(&doc_cc.raw_pdf().pages()[0], doc_cc.limits(), None).unwrap();
-        assert!(rep_cc.violations.contains(&PreflightViolation::ImageTooLarge));
+        assert!(rep_cc
+            .violations
+            .contains(&PreflightViolation::ImageTooLarge));
 
         // 4. JP2 container with small first `jp2c` (1x1) and giant final `jp2c` (20000x20000).
         let small_cs = make_j2k_siz(1, 1, 3);
@@ -3534,7 +3583,9 @@ mod preflight_unit_tests {
         }
         let doc_tr = Document::open(tr_pdf.finish(), Limits::attachment()).unwrap();
         let rep_tr = preflight_page(&doc_tr.raw_pdf().pages()[0], doc_tr.limits(), None).unwrap();
-        assert!(rep_tr.violations.contains(&PreflightViolation::DecodeBudget));
+        assert!(rep_tr
+            .violations
+            .contains(&PreflightViolation::DecodeBudget));
     }
 
     #[test]
@@ -3580,7 +3631,9 @@ mod preflight_unit_tests {
         let doc_cid = Document::open(cid_pdf.finish(), Limits::attachment()).unwrap();
         let rep_cid =
             preflight_page(&doc_cid.raw_pdf().pages()[0], doc_cid.limits(), None).unwrap();
-        assert!(rep_cid.violations.contains(&PreflightViolation::DecodeBudget));
+        assert!(rep_cid
+            .violations
+            .contains(&PreflightViolation::DecodeBudget));
 
         // 2. Type3 font inherited into a Form XObject + deep q/Q (>64) + invalid `/ExtGState /Font` size.
         let mut inh_pdf = WPdf::new();
@@ -3702,7 +3755,10 @@ mod preflight_unit_tests {
             let mut child = r7_pdf.stream(WRef::new(7), b"/CS1 cs");
             child.pair(WName(b"Type"), WName(b"XObject"));
             child.pair(WName(b"Subtype"), WName(b"Form"));
-            child.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+            child
+                .insert(WName(b"BBox"))
+                .array()
+                .items([0i32, 0, 10, 10]);
         }
         {
             let mut icc = r7_pdf.stream(WRef::new(8), &bomb);
@@ -3712,7 +3768,9 @@ mod preflight_unit_tests {
         let doc_r7 = Document::open(r7_pdf.finish(), Limits::attachment()).unwrap();
         let rep_r7 = preflight_page(&doc_r7.raw_pdf().pages()[0], doc_r7.limits(), None).unwrap();
         assert!(
-            rep_r7.violations.contains(&PreflightViolation::DecodeBudget),
+            rep_r7
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
             "7-dict ResourcesKey must distinguish ColorSpace dicts for memoized Form: {rep_r7:?}"
         );
 
@@ -3797,7 +3855,9 @@ mod preflight_unit_tests {
         let doc_cid = Document::open(cid_only.finish(), Limits::attachment()).unwrap();
         let rep_cid =
             preflight_page(&doc_cid.raw_pdf().pages()[0], doc_cid.limits(), None).unwrap();
-        assert!(rep_cid.violations.contains(&PreflightViolation::DecodeBudget));
+        assert!(rep_cid
+            .violations
+            .contains(&PreflightViolation::DecodeBudget));
 
         // 2. Isolated 7-dict ResourcesKey: Parent A and Parent B share the EXACT SAME indirect
         //    `/XObject` dict (`WRef::new(9)`), differing ONLY in `/ColorSpace`.
@@ -3848,7 +3908,10 @@ mod preflight_unit_tests {
             let mut child = r7_iso.stream(WRef::new(7), b"/CS1 cs");
             child.pair(WName(b"Type"), WName(b"XObject"));
             child.pair(WName(b"Subtype"), WName(b"Form"));
-            child.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+            child
+                .insert(WName(b"BBox"))
+                .array()
+                .items([0i32, 0, 10, 10]);
         }
         {
             let mut icc = r7_iso.stream(WRef::new(8), &bomb);
@@ -3857,7 +3920,9 @@ mod preflight_unit_tests {
         }
         let doc_r7 = Document::open(r7_iso.finish(), Limits::attachment()).unwrap();
         let rep_r7 = preflight_page(&doc_r7.raw_pdf().pages()[0], doc_r7.limits(), None).unwrap();
-        assert!(rep_r7.violations.contains(&PreflightViolation::DecodeBudget));
+        assert!(rep_r7
+            .violations
+            .contains(&PreflightViolation::DecodeBudget));
 
         // 3. Inherited Type3 font entering a Form with DIFFERENT `/Resources`: page's `/Sub` is
         //    tiny, while Form `Fm`'s `/Sub` is a Flate bomb; showing glyphs in `Fm` must re-evaluate
@@ -3890,7 +3955,10 @@ mod preflight_unit_tests {
             let mut ok_sub = t3_ctx.stream(WRef::new(7), b"0 0 m S");
             ok_sub.pair(WName(b"Type"), WName(b"XObject"));
             ok_sub.pair(WName(b"Subtype"), WName(b"Form"));
-            ok_sub.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+            ok_sub
+                .insert(WName(b"BBox"))
+                .array()
+                .items([0i32, 0, 10, 10]);
         }
         {
             let mut fm = t3_ctx.stream(WRef::new(8), b"(a) Tj");
@@ -3907,14 +3975,19 @@ mod preflight_unit_tests {
             let mut bomb_sub = t3_ctx.stream(WRef::new(9), &bomb);
             bomb_sub.pair(WName(b"Type"), WName(b"XObject"));
             bomb_sub.pair(WName(b"Subtype"), WName(b"Form"));
-            bomb_sub.insert(WName(b"BBox")).array().items([0i32, 0, 10, 10]);
+            bomb_sub
+                .insert(WName(b"BBox"))
+                .array()
+                .items([0i32, 0, 10, 10]);
             bomb_sub.filter(pdf_writer::Filter::FlateDecode);
         }
         let doc_t3c = Document::open(t3_ctx.finish(), Limits::attachment()).unwrap();
         let rep_t3c =
             preflight_page(&doc_t3c.raw_pdf().pages()[0], doc_t3c.limits(), None).unwrap();
         assert!(
-            rep_t3c.violations.contains(&PreflightViolation::DecodeBudget),
+            rep_t3c
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
             "inherited Type3 font must re-evaluate in Form's /Resources: {rep_t3c:?}"
         );
 
@@ -3959,7 +4032,9 @@ mod preflight_unit_tests {
             let rep_jp =
                 preflight_page(&doc_jp.raw_pdf().pages()[0], doc_jp.limits(), None).unwrap();
             assert!(
-                rep_jp.violations.contains(&PreflightViolation::ImageTooLarge),
+                rep_jp
+                    .violations
+                    .contains(&PreflightViolation::ImageTooLarge),
                 "high-channel / pclr JPX must trigger ImageTooLarge end-to-end: {rep_jp:?}"
             );
         }
@@ -3970,7 +4045,10 @@ mod preflight_unit_tests {
         jpeg_sof.extend_from_slice(&16_384u16.to_be_bytes()); // width
         jpeg_sof.push(4); // 4 components (CMYK)
         jpeg_sof.extend_from_slice(&[0x01, 0x11, 0x00, 0xFF, 0xD9]);
-        assert_eq!(parse_jpeg_sof_dimensions(&jpeg_sof), Some((16_384, 16_384, 4)));
+        assert_eq!(
+            parse_jpeg_sof_dimensions(&jpeg_sof),
+            Some((16_384, 16_384, 4))
+        );
 
         let mut dct_pdf = WPdf::new();
         dct_pdf.catalog(WRef::new(1)).pages(WRef::new(2));
@@ -4115,12 +4193,8 @@ mod preflight_unit_tests {
             tight_lim,
         )
         .unwrap();
-        let rep_tight = preflight_page(
-            &doc_tight.raw_pdf().pages()[0],
-            doc_tight.limits(),
-            None,
-        )
-        .unwrap();
+        let rep_tight =
+            preflight_page(&doc_tight.raw_pdf().pages()[0], doc_tight.limits(), None).unwrap();
         assert!(
             rep_tight.violations.contains(&PreflightViolation::DecodeBudget),
             "Type0 composite font must not double-subtract from FormSummary::decoded_bytes: {rep_tight:?}"
@@ -4177,7 +4251,9 @@ mod preflight_unit_tests {
         let doc_jg = Document::open(jg_pdf.finish(), Limits::attachment()).unwrap();
         let rep_jg = preflight_page(&doc_jg.raw_pdf().pages()[0], doc_jg.limits(), None).unwrap();
         assert!(
-            rep_jg.violations.contains(&PreflightViolation::DecodeBudget),
+            rep_jg
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
             "nested JBIG2Decode inside /JBIG2Globals must be rejected: {rep_jg:?}"
         );
 
@@ -4224,7 +4300,9 @@ mod preflight_unit_tests {
         let rep_chain =
             preflight_page(&doc_chain.raw_pdf().pages()[0], doc_chain.limits(), None).unwrap();
         assert!(
-            rep_chain.violations.contains(&PreflightViolation::XObjectDepth),
+            rep_chain
+                .violations
+                .contains(&PreflightViolation::XObjectDepth),
             "cumulative nested Form q stack > 65536 must trigger XObjectDepth: {rep_chain:?}"
         );
 
@@ -4298,10 +4376,11 @@ mod preflight_unit_tests {
             }
         }
         let doc_fc = Document::open(fchain.finish(), depth_lim).unwrap();
-        let rep_fc =
-            preflight_page(&doc_fc.raw_pdf().pages()[0], doc_fc.limits(), None).unwrap();
+        let rep_fc = preflight_page(&doc_fc.raw_pdf().pages()[0], doc_fc.limits(), None).unwrap();
         assert!(
-            rep_fc.violations.contains(&PreflightViolation::XObjectDepth),
+            rep_fc
+                .violations
+                .contains(&PreflightViolation::XObjectDepth),
             "deep /DescendantFonts chain > max_depth must trigger XObjectDepth: {rep_fc:?}"
         );
 
@@ -4366,7 +4445,9 @@ mod preflight_unit_tests {
                 let mut sh = tp.indirect(WRef::new(6)).dict();
                 sh.pair(WName(b"ShadingType"), 2i32);
                 sh.pair(WName(b"ColorSpace"), WName(b"DeviceRGB"));
-                sh.insert(WName(b"Coords")).array().items([0.0f32, 0.0, 100.0, 100.0]);
+                sh.insert(WName(b"Coords"))
+                    .array()
+                    .items([0.0f32, 0.0, 100.0, 100.0]);
                 let mut func = sh.insert(WName(b"Function")).dict();
                 func.pair(WName(b"FunctionType"), 2i32);
                 func.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
@@ -4378,7 +4459,9 @@ mod preflight_unit_tests {
             let rep_tp =
                 preflight_page(&doc_tp.raw_pdf().pages()[0], doc_tp.limits(), None).unwrap();
             assert_eq!(
-                rep_tp.violations.contains(&PreflightViolation::XObjectDepth),
+                rep_tp
+                    .violations
+                    .contains(&PreflightViolation::XObjectDepth),
                 expect_overflow,
                 "temp save around `{op_tail}` with {q_count} q ops mismatch: {rep_tp:?}"
             );
@@ -4468,7 +4551,9 @@ mod preflight_unit_tests {
         let rep_rev =
             preflight_page(&doc_rev.raw_pdf().pages()[0], doc_rev.limits(), None).unwrap();
         assert!(
-            rep_rev.violations.contains(&PreflightViolation::XObjectDepth),
+            rep_rev
+                .violations
+                .contains(&PreflightViolation::XObjectDepth),
             "reverse-order font traversal must also trigger XObjectDepth: {rep_rev:?}"
         );
 
@@ -4570,8 +4655,8 @@ mod preflight_unit_tests {
         };
 
         for stream_backed in [false, true] {
-            let doc_big = Document::open(build_dag_pdf(24, stream_backed), Limits::attachment())
-                .unwrap();
+            let doc_big =
+                Document::open(build_dag_pdf(24, stream_backed), Limits::attachment()).unwrap();
             let rep_big =
                 preflight_page(&doc_big.raw_pdf().pages()[0], doc_big.limits(), None).unwrap();
             assert!(
@@ -4580,8 +4665,8 @@ mod preflight_unit_tests {
             );
 
             // 1b. Small shared DAG (4 levels = 31 expanded visits) passes cleanly.
-            let doc_small = Document::open(build_dag_pdf(4, stream_backed), Limits::attachment())
-                .unwrap();
+            let doc_small =
+                Document::open(build_dag_pdf(4, stream_backed), Limits::attachment()).unwrap();
             let rep_small =
                 preflight_page(&doc_small.raw_pdf().pages()[0], doc_small.limits(), None).unwrap();
             assert!(
@@ -4635,8 +4720,7 @@ mod preflight_unit_tests {
                 }
             }
             let doc_r = Document::open(reuse.finish(), depth_lim).unwrap();
-            let rep_r =
-                preflight_page(&doc_r.raw_pdf().pages()[0], doc_r.limits(), None).unwrap();
+            let rep_r = preflight_page(&doc_r.raw_pdf().pages()[0], doc_r.limits(), None).unwrap();
             assert!(
                 rep_r.violations.contains(&PreflightViolation::XObjectDepth),
                 "shared function subtree depth reuse must trigger XObjectDepth for {ops:?}: {rep_r:?}"
@@ -4746,7 +4830,9 @@ mod preflight_unit_tests {
         let rep_fdag =
             preflight_page(&doc_fdag.raw_pdf().pages()[0], doc_fdag.limits(), None).unwrap();
         assert!(
-            rep_fdag.violations.contains(&PreflightViolation::DecodeBudget),
+            rep_fdag
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
             "cached function reuse must charge expanded decoded bytes: {rep_fdag:?}"
         );
 
@@ -4876,9 +4962,9 @@ mod preflight_unit_tests {
                 let mut tr = t3_fn.indirect(WRef::new(8)).dict();
                 tr.pair(WName(b"FunctionType"), 3i32);
                 tr.insert(WName(b"Domain")).array().items([0.0f32, 1.0]);
-                tr.insert(WName(b"Bounds")).array().items([
-                    0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9,
-                ]);
+                tr.insert(WName(b"Bounds"))
+                    .array()
+                    .items([0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]);
                 tr.insert(WName(b"Encode")).array().items([
                     0.0f32, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
                     1.0, 0.0, 1.0, 0.0, 1.0,
@@ -5023,7 +5109,9 @@ mod preflight_unit_tests {
         let rep_pcs =
             preflight_page(&doc_pcs.raw_pdf().pages()[0], doc_pcs.limits(), None).unwrap();
         assert!(
-            rep_pcs.violations.contains(&PreflightViolation::DecodeBudget),
+            rep_pcs
+                .violations
+                .contains(&PreflightViolation::DecodeBudget),
             "Pattern base color space ICC bomb must trigger DecodeBudget: {rep_pcs:?}"
         );
 
@@ -5039,7 +5127,9 @@ mod preflight_unit_tests {
                 p.media_box(WRect::new(0.0, 0.0, 100.0, 100.0));
                 p.parent(WRef::new(2));
                 p.contents(WRef::new(4));
-                p.resources().ext_g_states().pair(WName(b"GS1"), WRef::new(5));
+                p.resources()
+                    .ext_g_states()
+                    .pair(WName(b"GS1"), WRef::new(5));
             }
             sm_cs_pdf.stream(WRef::new(4), b"/GS1 gs");
             {
