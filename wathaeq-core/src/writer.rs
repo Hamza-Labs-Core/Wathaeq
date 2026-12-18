@@ -1143,7 +1143,46 @@ pub fn convert_dict_preserving_refs(
     max_depth: usize,
     skip_keys: &[&[u8]],
 ) -> Result<PdfVal> {
-    convert_dict_preserving_refs_inner(dict, 0, max_depth, skip_keys)
+    convert_dict_preserving_refs_inner(
+        dict,
+        0,
+        max_depth,
+        skip_keys,
+        &mut MaterializationBudget(usize::MAX),
+    )
+}
+
+/// Shared by all physical definitions in a historical index. Charge vector
+/// capacity before growth, including slack, and byte payloads before copying.
+pub(crate) struct MaterializationBudget(pub(crate) usize);
+
+impl MaterializationBudget {
+    pub(crate) fn charge(&mut self, bytes: usize) -> Result<()> {
+        if self.0 == usize::MAX {
+            return Ok(());
+        }
+        self.0 = self
+            .0
+            .checked_sub(bytes)
+            .ok_or_else(|| Error::BudgetExceeded("PDF value materialization limit".into()))?;
+        Ok(())
+    }
+
+    pub(crate) fn reserve_slot<T>(&mut self, items: &mut Vec<T>) -> Result<()> {
+        if self.0 != usize::MAX && items.len() == items.capacity() {
+            let additional = items.len().max(4);
+            self.charge(additional.saturating_mul(std::mem::size_of::<T>()))?;
+            items
+                .try_reserve_exact(additional)
+                .map_err(|_| Error::BudgetExceeded("PDF value allocation failed".into()))?;
+        }
+        Ok(())
+    }
+
+    fn copy(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
+        self.charge(bytes.len())?;
+        Ok(bytes.to_vec())
+    }
 }
 
 fn convert_dict_preserving_refs_inner(
@@ -1151,6 +1190,7 @@ fn convert_dict_preserving_refs_inner(
     depth: usize,
     max_depth: usize,
     skip_keys: &[&[u8]],
+    budget: &mut MaterializationBudget,
 ) -> Result<PdfVal> {
     if depth > max_depth {
         return Err(Error::BudgetExceeded(
@@ -1163,8 +1203,10 @@ fn convert_dict_preserving_refs_inner(
         if skip_keys.contains(&k) {
             continue;
         }
-        let converted = convert_maybe_ref_preserving(val, depth + 1, max_depth)?;
-        entries.push((k.to_vec(), converted));
+        budget.reserve_slot(&mut entries)?;
+        let key = budget.copy(k)?;
+        let converted = convert_bounded(val, depth + 1, max_depth, budget)?;
+        entries.push((key, converted));
     }
     Ok(PdfVal::Dict(entries))
 }
@@ -1184,6 +1226,20 @@ pub(crate) fn convert_maybe_ref_preserving(
     depth: usize,
     max_depth: usize,
 ) -> Result<PdfVal> {
+    convert_bounded(
+        item,
+        depth,
+        max_depth,
+        &mut MaterializationBudget(usize::MAX),
+    )
+}
+
+pub(crate) fn convert_bounded(
+    item: MaybeRef<HObject<'_>>,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut MaterializationBudget,
+) -> Result<PdfVal> {
     if depth > max_depth {
         return Err(Error::BudgetExceeded(
             "object nesting exceeded max_depth".to_string(),
@@ -1194,11 +1250,16 @@ pub(crate) fn convert_maybe_ref_preserving(
             let gen = checked_pdf_gen(r.gen_number)?;
             Ok(PdfVal::Ref(r.obj_number, gen))
         }
-        MaybeRef::NotRef(obj) => convert_object_preserving(&obj, depth + 1, max_depth),
+        MaybeRef::NotRef(obj) => convert_object_preserving(&obj, depth + 1, max_depth, budget),
     }
 }
 
-fn convert_object_preserving(obj: &HObject<'_>, depth: usize, max_depth: usize) -> Result<PdfVal> {
+fn convert_object_preserving(
+    obj: &HObject<'_>,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut MaterializationBudget,
+) -> Result<PdfVal> {
     if depth > max_depth {
         return Err(Error::BudgetExceeded(
             "object nesting exceeded max_depth".to_string(),
@@ -1218,25 +1279,35 @@ fn convert_object_preserving(obj: &HObject<'_>, depth: usize, max_depth: usize) 
                 Ok(PdfVal::Int(0))
             }
         }
-        HObject::String(s) => Ok(PdfVal::Str(s.as_bytes().to_vec())),
-        HObject::Name(n) => Ok(PdfVal::Name(n.as_ref().to_vec())),
+        HObject::String(s) => Ok(PdfVal::Str(budget.copy(s.as_bytes())?)),
+        HObject::Name(n) => Ok(PdfVal::Name(budget.copy(n.as_ref())?)),
         HObject::Array(arr) => {
             let mut items = Vec::new();
             for elem in arr.raw_iter() {
-                items.push(convert_maybe_ref_preserving(elem, depth + 1, max_depth)?);
+                budget.reserve_slot(&mut items)?;
+                items.push(convert_bounded(elem, depth + 1, max_depth, budget)?);
             }
             Ok(PdfVal::Array(items))
         }
-        HObject::Dict(d) => convert_dict_preserving_refs_inner(d, depth + 1, max_depth, &[]),
+        HObject::Dict(d) => {
+            convert_dict_preserving_refs_inner(d, depth + 1, max_depth, &[], budget)
+        }
         HObject::Stream(s) => {
-            let PdfVal::Dict(dict) =
-                convert_dict_preserving_refs_inner(s.dict(), depth + 1, max_depth, &[b"Length"])?
+            let PdfVal::Dict(dict) = convert_dict_preserving_refs_inner(
+                s.dict(),
+                depth + 1,
+                max_depth,
+                &[b"Length"],
+                budget,
+            )?
             else {
                 unreachable!()
             };
+            let data = s.raw_data();
+            budget.charge(data.len())?;
             Ok(PdfVal::Stream {
                 dict,
-                data: s.raw_data().into_owned(),
+                data: data.into_owned(),
             })
         }
     }

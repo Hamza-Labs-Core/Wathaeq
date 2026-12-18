@@ -3,19 +3,23 @@
 //!
 //! Prepare once, authorize the returned range digest externally, then consume the
 //! reservation with [embed]. This layer checks PDF structure and the outer DER
-//! envelope only. It makes no certificate, signature validity or trust decision.
+//! envelope. [verify_signatures] delegates cryptographic checks to [EvidenceVerifier].
 //! The supported profile uses flat, uniquely named signature widgets. Reserve
 //! future widgets before the first signature. Unknown transforms fail closed.
 #![forbid(unsafe_code)]
 
 mod appearance;
+mod diff;
+mod dss;
 mod history;
 mod locks;
 mod prepare;
+mod report;
 mod sha256;
 
 pub use appearance::Appearance;
 pub use prepare::{embed, prepare, PreparedRevision, SignedRevisionCandidate, VerifiedBase};
+pub use report::*;
 pub use sha256::sha256;
 
 use crate::{Error, Rect};

@@ -55,13 +55,13 @@ fn resolve_dict(doc: &Document, info: &BaseXrefInfo, value: &V, limits: Limits) 
     }
 }
 
-fn array(value: Option<&V>) -> Result<&[V]> {
+pub(super) fn array(value: Option<&V>) -> Result<&[V]> {
     match value {
         Some(V::Array(a)) => Ok(a),
         _ => Err(invalid("expected a direct array")),
     }
 }
-fn name(value: &V) -> Result<String> {
+pub(super) fn name(value: &V) -> Result<String> {
     let V::Str(raw) = value else {
         return Err(invalid("invalid field name"));
     };
@@ -80,7 +80,7 @@ fn check_name(s: &str) -> Result<()> {
     }
     Ok(())
 }
-fn named(value: &V, key: &[u8], expected: &[u8]) -> bool {
+pub(super) fn named(value: &V, key: &[u8], expected: &[u8]) -> bool {
     matches!(value.dict_get(key),Some(V::Name(n)) if n==expected)
 }
 
@@ -180,7 +180,7 @@ fn prior(
 
 // Serialization can turn integral real numbers into integer tokens. Keep
 // keys, references, strings, and all non-numeric values exact.
-fn same_widget_value(a: &V, b: &V) -> bool {
+pub(super) fn same_widget_value(a: &V, b: &V) -> bool {
     match (a, b) {
         (V::Int(n), V::Real(r)) | (V::Real(r), V::Int(n)) => {
             // Casting the integer first loses bits above 2^53. The upper
