@@ -43,6 +43,10 @@ slint::slint! {
         SignatureEntry,
         WathaeqViewer,
     } from "ui/viewer.slint";
+    import { CommandPalette, PaletteCommand, SuiteSwitcher, TitleBar } from "ui/titlebar.slint";
+    import { Tokens } from "ui/tokens.slint";
+
+    export { PaletteCommand }
 
     export component ViewerWindow inherits Window {
         title: "وثائق  ·  Wathaeq";
@@ -51,6 +55,46 @@ slint::slint! {
         default-font-family: "Alexandria";
         preferred-width: 1120px;
         preferred-height: 820px;
+        min-width: 640px;
+        min-height: 420px;
+        background: Tokens.canvas;
+
+        // The Maktab title bar replaces the system frame. Hosts that keep the system frame turn
+        // this off.
+        in property <bool> custom-chrome: true;
+        no-frame: root.custom-chrome;
+        // Whether a save destination is wired (shows the quick-save button).
+        in property <bool> can-save: false;
+        // Whether the open document is a file on this device (shows "Saved on this device"
+        // while there are no unsaved changes).
+        in property <bool> on-device: false;
+        in-out property <bool> is-maximized: false;
+        // Installed flags in suite order: Maktab, Nosos, Jadawel, Shara2e7, Wathaeq, Rosoom, Bareed.
+        in property <[bool]> suite-installed: [false, false, false, false, true, false, false];
+        in property <[PaletteCommand]> palette-items;
+        in-out property <bool> palette-open: false;
+        in-out property <bool> switcher-open: false;
+        callback palette-query(string);
+        callback minimize-window();
+        callback toggle-maximize-window();
+        callback close-window();
+        callback drag-window();
+        // 0 = north, 1 = south, 2 = east, 3 = west, 4 = north-east, 5 = north-west,
+        // 6 = south-east, 7 = south-west.
+        callback resize-window(int);
+        callback launch-app(int);
+        callback open-suite-site();
+
+        public function show-palette() {
+            root.switcher-open = false;
+            root.palette-open = true;
+            palette.open();
+        }
+
+        function hide-palette() {
+            root.palette-open = false;
+            view.focus();
+        }
 
         in property <string> doc-title <=> view.doc-title;
         in property <int> pages <=> view.pages;
@@ -179,10 +223,129 @@ slint::slint! {
 
         forward-focus: view;
 
+        // Explicit geometry rather than a layout, so the viewer's own minimum sizes never
+        // constrain the window.
+        if root.custom-chrome: TitleBar {
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            rtl: root.rtl;
+            app-icon: @image-url("../assets/logo.png");
+            app-name: root.rtl ? "وثائق" : "Wathaeq";
+            doc-title: root.doc-title;
+            can-save: root.can-save;
+            dirty: root.dirty;
+            saved: root.on-device && !root.dirty && !root.password-required;
+            maximized: root.is-maximized;
+            save => { root.organize-save(root.save-compact, root.allow-decrypt-save); }
+            toggle-theme => { root.dark = !root.dark; }
+            toggle-language => { root.rtl = !root.rtl; }
+            minimize => { root.minimize-window(); }
+            toggle-maximize => { root.toggle-maximize-window(); }
+            close => { root.close-window(); }
+            drag => {
+                root.switcher-open = false;
+                root.drag-window();
+            }
+            open-palette => { root.show-palette(); }
+            open-switcher => {
+                root.palette-open = false;
+                root.switcher-open = !root.switcher-open;
+            }
+        }
         view := WathaeqViewer {
-            width: 100%;
-            height: 100%;
+            x: 0px;
+            y: root.custom-chrome ? Tokens.titlebar-height : 0px;
+            width: root.width;
+            height: root.height - self.y;
+            hosted-chrome: root.custom-chrome;
             about => { about-popup.show(); }
+            open-palette => { root.show-palette(); }
+        }
+
+        // Suite switcher: a click outside closes it.
+        if root.switcher-open: TouchArea {
+            clicked => { root.switcher-open = false; }
+        }
+        if root.switcher-open: SuiteSwitcher {
+            x: root.rtl ? root.width - self.width - 10px : 10px;
+            y: Tokens.titlebar-height + 4px;
+            rtl: root.rtl;
+            installed: root.suite-installed;
+            launch(i) => {
+                root.switcher-open = false;
+                root.launch-app(i);
+            }
+            open-site => {
+                root.switcher-open = false;
+                root.open-suite-site();
+            }
+            dismiss => { root.switcher-open = false; }
+        }
+
+        palette := CommandPalette {
+            y: root.custom-chrome ? Tokens.titlebar-height : 0px;
+            width: root.width;
+            height: root.height - self.y;
+            visible: root.palette-open;
+            rtl: root.rtl;
+            items: root.palette-items;
+            query-changed(q) => { root.palette-query(q); }
+            dismiss => { root.hide-palette(); }
+            run(id) => {
+                root.hide-palette();
+                if id == "find-query" {
+                    view.find-text(palette.query, false);
+                } else {
+                    view.run-command(id);
+                }
+            }
+        }
+
+        // Resize from every edge and corner of the frameless window.
+        if root.custom-chrome && !root.is-maximized: Rectangle {
+            border-width: 1px;
+            border-color: Tokens.border-stage;
+        }
+        if root.custom-chrome && !root.is-maximized: TouchArea {
+            y: 0px; x: 8px; width: root.width - 16px; height: 4px;
+            mouse-cursor: ns-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize-window(0); } }
+        }
+        if root.custom-chrome && !root.is-maximized: TouchArea {
+            y: root.height - 5px; x: 8px; width: root.width - 16px; height: 5px;
+            mouse-cursor: ns-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize-window(1); } }
+        }
+        if root.custom-chrome && !root.is-maximized: TouchArea {
+            x: root.width - 5px; y: 8px; width: 5px; height: root.height - 16px;
+            mouse-cursor: ew-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize-window(2); } }
+        }
+        if root.custom-chrome && !root.is-maximized: TouchArea {
+            x: 0px; y: 8px; width: 5px; height: root.height - 16px;
+            mouse-cursor: ew-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize-window(3); } }
+        }
+        if root.custom-chrome && !root.is-maximized: TouchArea {
+            x: root.width - 8px; y: 0px; width: 8px; height: 8px;
+            mouse-cursor: nesw-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize-window(4); } }
+        }
+        if root.custom-chrome && !root.is-maximized: TouchArea {
+            x: 0px; y: 0px; width: 8px; height: 8px;
+            mouse-cursor: nwse-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize-window(5); } }
+        }
+        if root.custom-chrome && !root.is-maximized: TouchArea {
+            x: root.width - 8px; y: root.height - 8px; width: 8px; height: 8px;
+            mouse-cursor: nwse-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize-window(6); } }
+        }
+        if root.custom-chrome && !root.is-maximized: TouchArea {
+            x: 0px; y: root.height - 8px; width: 8px; height: 8px;
+            mouse-cursor: nesw-resize;
+            pointer-event(e) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize-window(7); } }
         }
 
         about-popup := PopupWindow {
@@ -191,10 +354,10 @@ slint::slint! {
             x: (root.width - self.width) / 2;
             y: (root.height - self.height) / 2;
             Rectangle {
-                background: white;
+                background: Tokens.popover;
                 border-radius: 8px;
                 border-width: 1px;
-                border-color: #dedbd6;
+                border-color: Tokens.border-control;
                 VerticalLayout {
                     padding: 14px;
                     spacing: 8px;
@@ -202,7 +365,7 @@ slint::slint! {
                         text: "وثائق · Wathaeq";
                         font-weight: 700;
                         horizontal-alignment: center;
-                        color: #191d1b;
+                        color: Tokens.ink-primary;
                     }
                     AboutSlint {}
                     Button {
@@ -1951,9 +2114,252 @@ fn rendered_to_pixels(r: &Rendered) -> Pixels {
     SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&r.rgba, r.width, r.height)
 }
 
+/// The command palette's rows: the viewer's existing commands whose Arabic or English label
+/// contains `query` (case-insensitive), led by an in-document search for `query` when it is not
+/// empty. `organize` adds the page-organizer commands; `can_save` adds Save.
+pub fn palette_commands(
+    query: &str,
+    rtl: bool,
+    organize: bool,
+    can_save: bool,
+) -> Vec<PaletteCommand> {
+    // (id, English, Arabic, shortcut, organize-only)
+    const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
+        (
+            "find",
+            "Find in document",
+            "بحث في المستند",
+            "Ctrl+F",
+            false,
+        ),
+        ("find-next", "Next match", "النتيجة التالية", "", false),
+        (
+            "find-previous",
+            "Previous match",
+            "النتيجة السابقة",
+            "",
+            false,
+        ),
+        (
+            "copy",
+            "Copy selected text",
+            "نسخ النص المحدد",
+            "Ctrl+C",
+            false,
+        ),
+        ("select-all", "Select all", "تحديد الكل", "Ctrl+A", false),
+        ("next-page", "Next page", "الصفحة التالية", "PgDn", false),
+        (
+            "previous-page",
+            "Previous page",
+            "الصفحة السابقة",
+            "PgUp",
+            false,
+        ),
+        ("first-page", "First page", "الصفحة الأولى", "Home", false),
+        ("last-page", "Last page", "الصفحة الأخيرة", "End", false),
+        ("zoom-in", "Zoom in", "تكبير", "Ctrl+=", false),
+        ("zoom-out", "Zoom out", "تصغير", "Ctrl+-", false),
+        ("fit-width", "Fit width", "ملاءمة العرض", "Ctrl+0", false),
+        (
+            "rotate-cw",
+            "Rotate view clockwise",
+            "تدوير العرض مع عقارب الساعة",
+            "Ctrl+R",
+            false,
+        ),
+        (
+            "rotate-ccw",
+            "Rotate view counter-clockwise",
+            "تدوير العرض عكس عقارب الساعة",
+            "Ctrl+Shift+R",
+            false,
+        ),
+        (
+            "single-page",
+            "Single page / continuous scroll",
+            "صفحة واحدة / تمرير متواصل",
+            "",
+            false,
+        ),
+        (
+            "sidebar",
+            "Show or hide the sidebar",
+            "إظهار الشريط الجانبي أو إخفاؤه",
+            "",
+            false,
+        ),
+        ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
+        ("outline", "Outline", "الفهرس", "", false),
+        ("attachments", "Attachments", "المرفقات", "", false),
+        ("signatures", "Signatures", "التواقيع", "", false),
+        ("reader", "Reader view", "عرض القراءة", "", false),
+        ("organize", "Organize pages", "تنظيم الصفحات", "", false),
+        (
+            "security",
+            "Document protection details",
+            "تفاصيل حماية المستند",
+            "",
+            false,
+        ),
+        ("night-paper", "Night paper", "ورق ليلي", "", false),
+        (
+            "theme",
+            "Switch dark / light theme",
+            "تبديل المظهر الداكن / الفاتح",
+            "",
+            false,
+        ),
+        (
+            "language",
+            "التبديل إلى العربية",
+            "Switch to English",
+            "",
+            false,
+        ),
+        ("save", "Save", "حفظ", "Ctrl+S", false),
+        ("undo", "Undo", "تراجع", "Ctrl+Z", false),
+        ("redo", "Redo", "إعادة", "Ctrl+Y", false),
+        (
+            "inspector",
+            "Show or hide the inspector",
+            "إظهار الخصائص أو إخفاؤها",
+            "",
+            true,
+        ),
+        (
+            "save-mode",
+            "Switch incremental / compact save",
+            "تبديل وضع الحفظ (تراكمي / مضغوط)",
+            "",
+            true,
+        ),
+        (
+            "rotate-pages-cw",
+            "Rotate selected pages 90° clockwise",
+            "تدوير الصفحات المحددة يميناً 90°",
+            "",
+            true,
+        ),
+        (
+            "rotate-pages-ccw",
+            "Rotate selected pages 90° counter-clockwise",
+            "تدوير الصفحات المحددة يساراً 90°",
+            "",
+            true,
+        ),
+        (
+            "move-earlier",
+            "Move selected pages earlier",
+            "تحريك الصفحات المحددة للخلف",
+            "",
+            true,
+        ),
+        (
+            "move-later",
+            "Move selected pages later",
+            "تحريك الصفحات المحددة للأمام",
+            "",
+            true,
+        ),
+        (
+            "insert-blank",
+            "Insert a blank page",
+            "إدراج صفحة فارغة",
+            "",
+            true,
+        ),
+        (
+            "delete-pages",
+            "Delete selected pages",
+            "حذف الصفحات المحددة",
+            "",
+            true,
+        ),
+        ("about", "About Wathaeq", "عن وثائق", "", false),
+    ];
+    let needle = query.trim().to_lowercase();
+    let mut out = Vec::new();
+    if !needle.is_empty() {
+        let q = query.trim();
+        out.push(PaletteCommand {
+            id: "find-query".into(),
+            label: if rtl {
+                format!("بحث في المستند عن «\u{2068}{q}\u{2069}»")
+            } else {
+                format!("Find “\u{2068}{q}\u{2069}” in the document")
+            }
+            .into(),
+            shortcut: "Enter".into(),
+        });
+    }
+    for &(id, en, ar, shortcut, organize_only) in COMMANDS {
+        if (organize_only && !organize) || (id == "save" && !can_save) {
+            continue;
+        }
+        if !needle.is_empty()
+            && !en.to_lowercase().contains(&needle)
+            && !ar.contains(needle.as_str())
+        {
+            continue;
+        }
+        out.push(PaletteCommand {
+            id: id.into(),
+            label: if rtl { ar } else { en }.into(),
+            shortcut: shortcut.into(),
+        });
+    }
+    out
+}
+
+/// Create an empty `ViewerWindow` with its title bar wired: window buttons, command palette.
+/// The `window*` constructors start from this.
+///
+/// Moving and resizing the frameless window, and launching sibling apps, need the desktop
+/// windowing backend and are wired by the host (`drag-window`, `resize-window`, `launch-app`,
+/// `open-suite-site`).
+pub fn new_window() -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    let win = ViewerWindow::new()?;
+    let weak = win.as_weak();
+    win.on_minimize_window(move || {
+        if let Some(w) = weak.upgrade() {
+            w.window().set_minimized(true);
+        }
+    });
+    let weak = win.as_weak();
+    win.on_toggle_maximize_window(move || {
+        if let Some(w) = weak.upgrade() {
+            let maximize = !w.window().is_maximized();
+            w.window().set_maximized(maximize);
+            w.set_is_maximized(maximize);
+        }
+    });
+    let weak = win.as_weak();
+    win.on_close_window(move || {
+        if let Some(w) = weak.upgrade() {
+            // Same path as the system close button, so close-requested handlers still run.
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        }
+    });
+    let weak = win.as_weak();
+    win.on_palette_query(move |query| {
+        if let Some(w) = weak.upgrade() {
+            let items = palette_commands(
+                query.as_str(),
+                w.get_rtl(),
+                w.get_organize_mode(),
+                w.get_can_save(),
+            );
+            w.set_palette_items(Rc::new(VecModel::from(items)).into());
+        }
+    });
+    Ok(win)
+}
+
 /// Build and wire a standalone `ViewerWindow` with background worker rendering and search.
 pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, slint::PlatformError> {
-    let win = ViewerWindow::new()?;
+    let win = new_window()?;
     bind_session_inner(&win, session, rtl, None, None)?;
     Ok(win)
 }
@@ -1974,7 +2380,8 @@ pub fn window_editable(
         + Sync
         + 'static,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
-    let win = ViewerWindow::new()?;
+    let win = new_window()?;
+    win.set_can_save(true);
     bind_session_inner(
         &win,
         session,
@@ -2026,7 +2433,8 @@ fn window_locked_inner(
     save_sink: Option<SaveSink>,
     export_sink: Option<ExportPageSink>,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
-    let win = ViewerWindow::new()?;
+    let win = new_window()?;
+    win.set_can_save(save_sink.is_some());
     win.set_rtl(rtl);
     win.set_doc_title(filename.clone().into());
     win.set_password_required(true);

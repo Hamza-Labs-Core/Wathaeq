@@ -5,7 +5,7 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.95"
 license = "MPL-2.0"
@@ -26,6 +26,6 @@ arboard = { version = "3", default-features = false }
 url = "2.5"
 pdf-writer = "0.16.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
-wathaeq-core = { version = "0.1.0", path = "wathaeq-core", default-features = false }
-wathaeq-render = { version = "0.1.0", path = "wathaeq-render" }
-wathaeq-slint = { version = "0.1.0", path = "wathaeq-slint" }
+wathaeq-core = { version = "0.1.1", path = "wathaeq-core", default-features = false }
+wathaeq-render = { version = "0.1.1", path = "wathaeq-render" }
+wathaeq-slint = { version = "0.1.1", path = "wathaeq-slint" }

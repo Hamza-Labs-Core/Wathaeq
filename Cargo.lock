@@ -4114,6 +4114,7 @@ dependencies = [
  "const-field-offset",
  "i-slint-backend-linuxkms",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-common",
  "i-slint-core",
  "i-slint-core-macros",
@@ -5034,7 +5035,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "slint",
  "tracing",
@@ -5045,7 +5046,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hayro-interpret",
  "hayro-syntax",
@@ -5062,7 +5063,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hayro",
  "image",
@@ -5073,7 +5074,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "pdf-writer",

@@ -25,6 +25,8 @@
 
 #![forbid(unsafe_code)]
 
+mod chrome;
+
 use slint::ComponentHandle;
 use std::fmt;
 use std::fs::File;
@@ -1814,6 +1816,8 @@ fn run() -> ExitCode {
     win.on_link(|target| {
         open_external_link_safely(target.as_str());
     });
+    win.set_on_device(true);
+    chrome::wire(&win, open_external_link_safely);
 
     if let Err(err) = win.run() {
         tracing::error!(%err, "viewer exited with error");
