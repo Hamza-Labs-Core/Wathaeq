@@ -5,13 +5,17 @@
 #
 # - Push a tag vX.Y.Z (matching Cargo.toml, on main, with
 #   packaging/notes/vX.Y.Z.md) to build, sign and publish.
-# - Run it by hand on any branch with "publish" off for a dry run: it builds
+# - Run it by hand on any branch with "publish" off, or push a dry-run/*
+#   branch, for a dry run: it builds
 #   and signs, tests the setup on the runner, and keeps the files as
 #   workflow artifacts without releasing anything.
 name: Release
 on:
   push:
     tags: ['v*']
+    # A dry run, while this workflow is not on main yet (GitHub runs only
+    # workflows on the default branch by hand). Never publishes.
+    branches: ['dry-run/**']
   workflow_dispatch:
     inputs:
       publish:
@@ -35,5 +39,5 @@ jobs:
       logo: assets/logo.png
       accent: '#e11d48'
       linux-packages: libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev fonts-dejavu-core
-      publish: ${{ github.event_name == 'push' || inputs.publish }}
+      publish: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish) }}
     secrets: inherit
