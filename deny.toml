@@ -46,3 +46,5 @@ deny = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# The shared Maktab chrome (Hamza Labs), pinned to a release tag.
+allow-git = ["https://github.com/Hamza-Labs-Core/Maktab-Kit"]

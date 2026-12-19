@@ -2,14 +2,14 @@
 // Wathaeq (وثائق) embeddable read-only PDF viewer component.
 // Built from the Wathaeq warm paper-and-ink design system (light & dark, EN LTR & AR RTL).
 
-import { LineEdit, ListView, ScrollView, Slider } from "std-widgets.slint";
+import { LineEdit, ListView, Palette, ScrollView, Slider } from "std-widgets.slint";
 
-// Alexandria (SIL OFL 1.1, see fonts/Alexandria-OFL.txt) is the Hamza Labs UI typeface for both
-// Arabic and English. Importing it here embeds and registers it with every host that compiles this
-// file, so the chrome never depends on fonts installed on the user's machine. Glyphs Alexandria
-// lacks (emoji, symbols) still fall back to the system fonts. Rendered PDF page content is
-// unaffected: pages are rasterised by wathaeq-render with the document's own fonts.
-import "fonts/Alexandria.ttf";
+// The chrome colours come from the Maktab design tokens in Maktab-Kit, which every suite app
+// shares: a host compiles this file with the kit as its `maktab-kit` library (see the README).
+// Importing the kit also registers its Alexandria UI font, so the chrome never depends on fonts
+// installed on the user's machine. Rendered PDF page content is unaffected: pages are rasterised
+// by wathaeq-render with the document's own fonts.
+import { Tokens, Accents } from "@maktab-kit/kit.slint";
 
 export struct PageMetrics {
     w: float,
@@ -59,8 +59,11 @@ component ToolBtn inherits Rectangle {
     in property <string> label;
     in property <bool> dark: false;
     in property <bool> active: false;
-    in property <color> accent: #1676b6;
+    in property <color> accent: Accents.wathaeq;
     in property <string> tip: "";
+    // Optional 14×14 vector icon (SVG path commands), drawn instead of `label` so the button never
+    // depends on a symbol glyph being present in the UI font.
+    in property <string> icon: "";
     callback clicked();
 
     height: 30px;
@@ -69,20 +72,31 @@ component ToolBtn inherits Rectangle {
     border-width: focus-scope.has-focus ? 1.5px : 0px;
     border-color: root.accent;
     background: active
-        ? (dark ? #303330 : #f0f0ed)
-        : (touch.has-hover ? (dark ? #2d302e : #f0f0ed) : transparent);
+        ? Tokens.control
+        : (touch.has-hover ? Tokens.surface : transparent);
 
     HorizontalLayout {
         padding-left: 8px;
         padding-right: 8px;
         alignment: center;
-        Text {
+        if root.icon != "": Path {
+            y: (parent.height - self.height) / 2;
+            width: 14px;
+            height: 14px;
+            viewbox-width: 14;
+            viewbox-height: 14;
+            stroke: root.active ? root.accent : Tokens.ink;
+            stroke-width: 1.3px;
+            fill: transparent;
+            commands: root.icon;
+        }
+        if root.icon == "": Text {
             text: root.label;
             font-size: 12px;
             font-weight: 500;
             color: root.active
                 ? root.accent
-                : (root.dark ? #e8e7e3 : #191d1b);
+                : Tokens.ink;
             vertical-alignment: center;
             horizontal-alignment: center;
         }
@@ -167,6 +181,9 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <bool> sidebar-open: true;
     in-out property <int> sidebar-tab: 0; // 0=Thumbs, 1=Outline, 2=Attachments, 3=Signatures
     in-out property <bool> security-popover-open: false;
+    // True when a host window draws the Maktab title bar above this viewer. The app name,
+    // document title, saved state, theme and language toggles then live in that title bar.
+    in property <bool> hosted-chrome: false;
 
     // Password unlock & safe link confirmation states
     in-out property <bool> password-required: false;
@@ -215,6 +232,8 @@ export component WathaeqViewer inherits Rectangle {
     callback unlock-password(string);
     callback confirm-link(string);
     callback about();
+    // Ctrl+K: the host opens its command palette.
+    callback open-palette();
 
     // Phase 2 Organizer, Overlays, Save & Export callbacks
     callback toggle-page-select(int, bool, bool);
@@ -242,27 +261,30 @@ export component WathaeqViewer inherits Rectangle {
     callback organize-save(bool, bool);
     callback organize-export-images(int, int, bool, bool);
 
-    // Design tokens (from Wathaeq design direction)
-    private property <color> bg-paper: root.dark ? #1c1e1d : #f5f4f0;
-    private property <color> bg-toolbar: root.dark ? #232624 : #faf9f7;
-    private property <color> bg-sidebar: root.dark ? #202321 : #fbfbfb;
-    private property <color> bg-surface: root.dark ? #2a2d2b : #ffffff;
-    private property <color> bg-chip: root.dark ? #2d302e : #f2f1ed;
-    private property <color> bg-thumb: root.dark ? #2b2e2c : #efeeea;
-    private property <color> bg-shield: root.dark ? #252c29 : #f3f2ed;
-    private property <color> ink-primary: root.dark ? #f1f0ec : #191d1b;
-    private property <color> ink-secondary: root.dark ? #a8ada9 : #646966;
-    private property <color> ink-muted: root.dark ? #8a8f8b : #888888;
-    private property <color> border-hairline: root.dark ? #343835 : #dedbd6;
-    private property <color> border-thumb: root.dark ? #3a3e3b : #e3e2dd;
-    private property <color> border-shield: root.dark ? #2f4039 : #dedbd5;
-    private property <color> accent-blue: #1676b6;
-    private property <color> accent-green: #16a38d;
-    private property <color> accent-amber: #b98900;
-    private property <color> accent-coral: #d97758;
-    private property <color> accent-charcoal: root.dark ? #f1f0ec : #171e1c;
-    private property <color> accent-charcoal-ink: root.dark ? #171e1c : #f5f4f0;
-    private property <color> accent-blue-soft: root.dark ? #1676b638 : #1676b61a;
+    // Chrome colours come from the shared Maktab design tokens (`tokens.slint`). PDF pages are
+    // rasterised from the document and never use these.
+    private property <color> bg-paper: Tokens.canvas;
+    private property <color> bg-toolbar: Tokens.base;
+    private property <color> bg-sidebar: Tokens.panel;
+    private property <color> bg-surface: Tokens.popover;
+    private property <color> bg-chip: Tokens.surface;
+    private property <color> bg-thumb: Tokens.surface;
+    private property <color> bg-shield: Tokens.surface;
+    private property <color> ink-primary: Tokens.ink;
+    private property <color> ink-secondary: Tokens.ink-body;
+    private property <color> ink-muted: Tokens.ink-muted;
+    private property <color> border-hairline: Tokens.border-card;
+    private property <color> border-thumb: Tokens.border-control;
+    private property <color> border-shield: Tokens.border-card;
+    // Wathaeq's own accent, also inside a host app with another accent (Bareed), so the viewer
+    // looks the same wherever it is embedded.
+    private property <color> accent-blue: Accents.wathaeq;
+    private property <color> accent-green: Tokens.valid-ink;
+    private property <color> accent-amber: Tokens.warn-ink;
+    private property <color> accent-coral: Tokens.err-ink;
+    private property <color> accent-charcoal: Accents.wathaeq;
+    private property <color> accent-charcoal-ink: #ffffff;
+    private property <color> accent-blue-soft: Accents.wathaeq.with-alpha(Tokens.dark ? 0.18 : 0.1);
 
     private property <bool> compact: root.width < 760px;
     private property <length> gap: 18px;
@@ -311,6 +333,68 @@ export component WathaeqViewer inherits Rectangle {
     }
     changed invert-paper => {
         root.invert-changed(root.invert-paper);
+    }
+    // The viewer's colours come from `Tokens.dark`. A change of `dark` (the viewer's own theme
+    // button, the command field, or the host) switches the tokens, and the standard fields and
+    // sliders, with it. The viewer never writes them on creation, so a host's theme stays as the
+    // host set it; hosts keep `dark` in step with their own theme.
+    changed dark => {
+        Tokens.dark = root.dark;
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    // Finds `text` in the document (the command palette's in-document search).
+    public function find-text(text: string, back: bool) {
+        query.text = text;
+        root.search(back);
+    }
+
+    // Runs one of the viewer's existing commands by id (used by the command palette).
+    public function run-command(id: string) {
+        if id == "find" { query.focus(); }
+        else if id == "find-next" { root.search(false); }
+        else if id == "find-previous" { root.search(true); }
+        else if id == "copy" { root.copy(); }
+        else if id == "select-all" {
+            if root.organize-mode {
+                root.select-range("all");
+            } else {
+                root.select-all(max(0, root.current-page - 1));
+            }
+        }
+        else if id == "next-page" { root.jump(min(root.pages - 1, root.current-page), 0); }
+        else if id == "previous-page" { root.jump(max(0, root.current-page - 2), 0); }
+        else if id == "first-page" { root.jump(0, 0); }
+        else if id == "last-page" { root.jump(max(0, root.pages - 1), 0); }
+        else if id == "zoom-in" { root.zoom = min(8.0, root.scale * 1.2); }
+        else if id == "zoom-out" { root.zoom = max(0.25, root.scale / 1.2); }
+        else if id == "fit-width" { root.zoom = 0; }
+        else if id == "rotate-cw" { root.step-rotation(false); }
+        else if id == "rotate-ccw" { root.step-rotation(true); }
+        else if id == "single-page" { root.single-page-mode = !root.single-page-mode; }
+        else if id == "sidebar" { root.sidebar-open = !root.sidebar-open; }
+        else if id == "thumbnails" { root.sidebar-open = true; root.sidebar-tab = 0; }
+        else if id == "outline" { root.sidebar-open = true; root.sidebar-tab = 1; }
+        else if id == "attachments" { root.sidebar-open = true; root.sidebar-tab = 2; }
+        else if id == "signatures" { root.sidebar-open = true; root.sidebar-tab = 3; }
+        else if id == "reader" { root.organize-mode = false; }
+        else if id == "organize" { root.organize-mode = true; }
+        else if id == "security" { root.security-popover-open = !root.security-popover-open; }
+        else if id == "night-paper" { root.invert-paper = !root.invert-paper; }
+        else if id == "theme" { root.dark = !root.dark; }
+        else if id == "language" { root.rtl = !root.rtl; }
+        else if id == "about" { root.about(); }
+        else if id == "save" { root.organize-save(root.save-compact, root.allow-decrypt-save); }
+        else if id == "undo" { root.organize-undo(); }
+        else if id == "redo" { root.organize-redo(); }
+        else if id == "inspector" { root.organize-mode = true; root.inspector-open = !root.inspector-open; }
+        else if id == "save-mode" { root.save-compact = !root.save-compact; }
+        else if id == "insert-blank" { root.organize-insert-blank(); }
+        else if id == "delete-pages" { root.organize-delete(); }
+        else if id == "rotate-pages-cw" { root.organize-rotate(90); }
+        else if id == "rotate-pages-ccw" { root.organize-rotate(-90); }
+        else if id == "move-earlier" { root.organize-move(-1); }
+        else if id == "move-later" { root.organize-move(1); }
     }
 
     public function jump(page: int, y: float) {
@@ -362,6 +446,10 @@ export component WathaeqViewer inherits Rectangle {
         key-pressed(e) => {
             root.shift-held = e.modifiers.shift;
             root.ctrl-held = e.modifiers.control || e.modifiers.meta;
+            if e.modifiers.control && (e.text == "k" || e.text == "K" || e.text == "ن") {
+                root.open-palette();
+                return accept;
+            }
             if e.modifiers.control && (e.text == "f" || e.text == "F" || e.text == "ب") {
                 query.focus();
                 return accept;
@@ -461,6 +549,8 @@ export component WathaeqViewer inherits Rectangle {
                 height: parent.height;
                 padding-left: 10px;
                 padding-right: 10px;
+                padding-top: 9px;
+                padding-bottom: 9px;
                 spacing: 6px;
                 alignment: space-between;
 
@@ -471,13 +561,14 @@ export component WathaeqViewer inherits Rectangle {
 
                     ToolBtn {
                         label: "☰";
+                        icon: "M 2 3.5 L 12 3.5 M 2 7 L 12 7 M 2 10.5 L 12 10.5";
                         dark: root.dark;
                         active: root.sidebar-open;
                         tip: root.rtl ? "الشريط الجانبي" : "Toggle sidebar";
                         clicked => { root.sidebar-open = !root.sidebar-open; }
                     }
 
-                    Text {
+                    if !root.hosted-chrome: Text {
                         text: root.rtl ? "وثائق" : "Wathaeq";
                         font-size: 14px;
                         font-weight: 700;
@@ -485,7 +576,7 @@ export component WathaeqViewer inherits Rectangle {
                         vertical-alignment: center;
                     }
 
-                    if !root.compact && root.doc-title != "": Text {
+                    if !root.hosted-chrome && !root.compact && root.doc-title != "": Text {
                         text: "· " + root.doc-title;
                         font-size: 12px;
                         font-weight: 500;
@@ -496,7 +587,7 @@ export component WathaeqViewer inherits Rectangle {
                     }
 
                     // Coral dirty indicator when unsaved edits exist
-                    if root.dirty: Rectangle {
+                    if !root.hosted-chrome && root.dirty: Rectangle {
                         width: 7px;
                         height: 7px;
                         y: (parent.height - self.height) / 2;
@@ -623,7 +714,7 @@ export component WathaeqViewer inherits Rectangle {
                                 width: 48px;
                                 height: 30px;
                                 border-radius: 5px;
-                                background: zoom-reset-touch.has-hover ? (root.dark ? #2d302e : #f0f0ed) : transparent;
+                                background: zoom-reset-touch.has-hover ? Tokens.surface : transparent;
                                 Text {
                                     x: 0px;
                                     y: 0px;
@@ -655,6 +746,7 @@ export component WathaeqViewer inherits Rectangle {
 
                     ToolBtn {
                         label: root.single-page-mode ? "▯" : "☰";
+                        icon: root.single-page-mode ? "M 4 1.5 L 10 1.5 L 10 12.5 L 4 12.5 Z" : "M 4 1 L 10 1 L 10 6 L 4 6 Z M 4 8 L 10 8 L 10 13 L 4 13 Z";
                         dark: root.dark;
                         active: root.single-page-mode;
                         tip: root.rtl ? "صفحة واحدة / تمرير متواصل" : "Toggle single-page mode";
@@ -663,6 +755,7 @@ export component WathaeqViewer inherits Rectangle {
 
                     ToolBtn {
                         label: "↻";
+                        icon: "M 11.5 7 A 4.5 4.5 0 1 1 9.8 3.4 M 10.2 0.8 L 10 3.6 L 7.2 3.4";
                         dark: root.dark;
                         tip: root.rtl ? "تدوير العرض" : "Rotate view";
                         clicked => { root.step-rotation(false); }
@@ -670,9 +763,9 @@ export component WathaeqViewer inherits Rectangle {
 
                     query := LineEdit {
                         // Flexible so the wider Alexandria UI labels never push the trailing toolbar
-                        // buttons off-screen: the field yields width down to its compact size.
-                        min-width: 110px;
-                        preferred-width: root.compact ? 110px : 165px;
+                        // buttons off-screen, but never narrower than its whole placeholder.
+                        min-width: root.compact ? 120px : 150px;
+                        preferred-width: root.compact ? 120px : 200px;
                         horizontal-stretch: 0;
                         height: 30px;
                         placeholder-text: root.rtl ? "بحث في المستند" : "Find in document";
@@ -750,7 +843,7 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.copy(); }
                     }
 
-                    ToolBtn {
+                    if !root.hosted-chrome: ToolBtn {
                         label: root.dark ? "☀" : "☾";
                         dark: root.dark;
                         tip: root.rtl ? "المظهر" : "Toggle dark theme";
@@ -765,7 +858,7 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.invert-paper = !root.invert-paper; }
                     }
 
-                    ToolBtn {
+                    if !root.hosted-chrome: ToolBtn {
                         label: root.rtl ? "EN" : "ع";
                         dark: root.dark;
                         tip: root.rtl ? "Switch to English" : "التبديل إلى العربية";
@@ -843,6 +936,7 @@ export component WathaeqViewer inherits Rectangle {
 
                     ToolBtn {
                         label: "↶";
+                        icon: "M 4 5 L 9 5 A 3 3 0 0 1 9 11 L 5 11 M 6.2 2.6 L 3.8 5 L 6.2 7.4";
                         dark: root.dark;
                         active: root.can-undo;
                         tip: root.rtl ? "تراجع" : "Undo (Ctrl+Z)";
@@ -850,6 +944,7 @@ export component WathaeqViewer inherits Rectangle {
                     }
                     ToolBtn {
                         label: "↷";
+                        icon: "M 10 5 L 5 5 A 3 3 0 0 0 5 11 L 9 11 M 7.8 2.6 L 10.2 5 L 7.8 7.4";
                         dark: root.dark;
                         active: root.can-redo;
                         tip: root.rtl ? "إعادة" : "Redo (Ctrl+Y)";
@@ -857,12 +952,14 @@ export component WathaeqViewer inherits Rectangle {
                     }
                     ToolBtn {
                         label: "↺";
+                        icon: "M 2.5 7 A 4.5 4.5 0 1 0 4.2 3.4 M 3.8 0.8 L 4 3.6 L 6.8 3.4";
                         dark: root.dark;
                         tip: root.rtl ? "تدوير يسار 90°" : "Rotate 90° CCW";
                         clicked => { root.organize-rotate(-90); }
                     }
                     ToolBtn {
                         label: "↻";
+                        icon: "M 11.5 7 A 4.5 4.5 0 1 1 9.8 3.4 M 10.2 0.8 L 10 3.6 L 7.2 3.4";
                         dark: root.dark;
                         tip: root.rtl ? "تدوير يمين 90°" : "Rotate 90° CW";
                         clicked => { root.organize-rotate(90); }
@@ -955,7 +1052,7 @@ export component WathaeqViewer inherits Rectangle {
 
         // Persistent truncation notice banner (non-dismissible when document hit max_pages/budget)
         if root.truncation-notice != "": Rectangle {
-            background: root.dark ? #3a3118 : #fff6d6;
+            background: Tokens.warn-bg;
             border-width: 1px;
             border-color: root.accent-amber;
             HorizontalLayout {
@@ -964,7 +1061,7 @@ export component WathaeqViewer inherits Rectangle {
                 padding-right: 12px;
                 Text {
                     text: "⚠ " + root.truncation-notice;
-                    color: root.dark ? #fde69a : #523b00;
+                    color: Tokens.ink;
                     font-size: 12px;
                     font-weight: 500;
                     wrap: word-wrap;
@@ -976,8 +1073,8 @@ export component WathaeqViewer inherits Rectangle {
         // Safe link confirmation bar (when user clicks an external link in standalone mode)
         if root.pending-link-url != "": Rectangle {
             background: root.pending-link-warning
-                ? (root.dark ? #3d2222 : #fdecec)
-                : (root.dark ? #1e2d38 : #eaf4fc);
+                ? Tokens.err-bg
+                : Tokens.focus.with-alpha(Tokens.dark ? 0.14 : 0.1);
             border-width: 1px;
             border-color: root.pending-link-warning ? root.accent-coral : root.accent-blue;
             HorizontalLayout {
@@ -1019,7 +1116,7 @@ export component WathaeqViewer inherits Rectangle {
 
         // Error banner (when opening or rendering fails)
         if root.error-text != "": Rectangle {
-            background: root.dark ? #3d2222 : #fdecec;
+            background: Tokens.err-bg;
             border-width: 1px;
             border-color: root.accent-coral;
             HorizontalLayout {
@@ -1028,7 +1125,7 @@ export component WathaeqViewer inherits Rectangle {
                 padding-right: 12px;
                 Text {
                     text: root.error-text;
-                    color: root.dark ? #ffc5c5 : #9b1b1b;
+                    color: Tokens.err-ink;
                     font-size: 12px;
                     wrap: word-wrap;
                 }
@@ -1242,14 +1339,14 @@ export component WathaeqViewer inherits Rectangle {
                                         width: 18px;
                                         height: 18px;
                                         border-radius: 9px;
-                                        background: #fff1c2;
+                                        background: Tokens.popover;
                                         border-width: 1px;
-                                        border-color: #b98900;
+                                        border-color: Tokens.warn-ink;
                                         Text {
                                             text: "!";
                                             font-size: 11px;
                                             font-weight: 700;
-                                            color: #4a3500;
+                                            color: Tokens.warn-ink;
                                             horizontal-alignment: center;
                                             vertical-alignment: center;
                                             accessible-label: root.incomplete-text(i);
@@ -1510,14 +1607,14 @@ export component WathaeqViewer inherits Rectangle {
                             width: 20px;
                             height: 20px;
                             border-radius: 5px;
-                            background: card.selected ? root.accent-blue : (root.dark ? #232624e8 : #ffffffe8);
+                            background: card.selected ? root.accent-blue : Tokens.popover;
                             border-width: 1.5px;
                             border-color: card.selected ? root.accent-blue : root.border-hairline;
                             Text {
                                 text: card.selected ? "✓" : "";
                                 font-size: 11px;
                                 font-weight: 700;
-                                color: #ffffff;
+                                color: root.accent-charcoal-ink;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
@@ -1534,7 +1631,7 @@ export component WathaeqViewer inherits Rectangle {
                             width: 90px;
                             height: 26px;
                             border-radius: 6px;
-                            background: root.dark ? #232624f0 : #faf9f7f0;
+                            background: Tokens.popover;
                             border-width: 1px;
                             border-color: root.border-hairline;
                             HorizontalLayout {
@@ -1543,11 +1640,13 @@ export component WathaeqViewer inherits Rectangle {
                                 alignment: center;
                                 ToolBtn {
                                     label: "↺";
+                        icon: "M 2.5 7 A 4.5 4.5 0 1 0 4.2 3.4 M 3.8 0.8 L 4 3.6 L 6.8 3.4";
                                     dark: root.dark;
                                     clicked => { root.organize-rotate-page(card.page-index, -90); }
                                 }
                                 ToolBtn {
                                     label: "↻";
+                        icon: "M 11.5 7 A 4.5 4.5 0 1 1 9.8 3.4 M 10.2 0.8 L 10 3.6 L 7.2 3.4";
                                     dark: root.dark;
                                     clicked => { root.organize-rotate-page(card.page-index, 90); }
                                 }
@@ -1582,7 +1681,7 @@ export component WathaeqViewer inherits Rectangle {
                                     text: card.label;
                                     font-size: 11px;
                                     font-weight: 600;
-                                    color: card.selected ? #ffffff : root.ink-primary;
+                                    color: card.selected ? root.accent-charcoal-ink : root.ink-primary;
                                     vertical-alignment: center;
                                 }
                             }
@@ -2247,7 +2346,7 @@ export component WathaeqViewer inherits Rectangle {
                                     text: root.rtl ? "تصدير الصور" : "Export Images";
                                     font-size: 12px;
                                     font-weight: 600;
-                                    color: #ffffff;
+                                    color: root.accent-charcoal-ink;
                                     vertical-alignment: center;
                                 }
                             }
@@ -2271,7 +2370,7 @@ export component WathaeqViewer inherits Rectangle {
             if root.password-required: Rectangle {
                 width: parent.width;
                 height: parent.height;
-                background: root.dark ? #141615e6 : #f5f4f0e6;
+                background: Tokens.scrim;
 
                 Rectangle {
                     width: 340px;
@@ -2326,9 +2425,9 @@ export component WathaeqViewer inherits Rectangle {
                 width: max(0px, min(book.width - 24px, 420px));
                 height: 30px;
                 border-radius: 6px;
-                background: #fff1c2;
+                background: Tokens.popover;
                 border-width: 1px;
-                border-color: #b98900;
+                border-color: Tokens.warn-ink;
                 drop-shadow-blur: 10px;
                 drop-shadow-offset-y: 3px;
                 drop-shadow-color: #00000022;
@@ -2339,7 +2438,7 @@ export component WathaeqViewer inherits Rectangle {
                     alignment: center;
                     Text {
                         text: root.partial-text;
-                        color: #4a3500;
+                        color: Tokens.ink;
                         font-size: 12px;
                         font-weight: 500;
                         horizontal-alignment: center;
@@ -2355,9 +2454,9 @@ export component WathaeqViewer inherits Rectangle {
                 y: 8px;
                 width: 272px;
                 border-radius: 10px;
-                background: root.dark ? #262927 : #f1f0ed;
+                background: Tokens.popover;
                 border-width: 1px;
-                border-color: root.dark ? #3d413e : #dedbd3;
+                border-color: Tokens.border-control;
                 drop-shadow-blur: 20px;
                 drop-shadow-offset-y: 8px;
                 drop-shadow-color: #00000033;

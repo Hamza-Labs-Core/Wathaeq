@@ -2,7 +2,10 @@
 //! Embeddable Slint 1.19.1 component and background-rendered `Session` for Wathaeq.
 //!
 //! No desktop `winit` dependency is forced here, so both **Bareed Desktop** and
-//! **Bareed Mobile** can embed `WathaeqViewer` cleanly.
+//! **Bareed Mobile** can embed `WathaeqViewer` cleanly. The viewer's chrome uses the shared Maktab
+//! design tokens from Maktab-Kit, so a host compiles `ui/viewer.slint` with the kit as its
+//! `maktab-kit` library; the standalone `ViewerWindow` (`ui/app.slint`, compiled by `build.rs`)
+//! adds the kit's title bar.
 //!
 //! `#![deny(unsafe_code)]` is used instead of `forbid` solely because the generated
 //! `slint::slint!` macro emits `#[allow(unsafe_code)]` inside its internal VTable glue.
@@ -31,189 +34,7 @@ use wathaeq_render::{
 
 pub use wathaeq_render::{PARTIAL_NOTICE, PARTIAL_NOTICE_AR};
 
-slint::slint! {
-    #[edition = "1.19"]
-    import { AboutSlint, Button } from "std-widgets.slint";
-    import {
-        AttachmentEntry,
-        HighlightBox,
-        OrganizerCard,
-        OutlineEntry,
-        PageMetrics,
-        SignatureEntry,
-        WathaeqViewer,
-    } from "ui/viewer.slint";
-
-    export component ViewerWindow inherits Window {
-        title: "وثائق  ·  Wathaeq";
-        icon: @image-url("../assets/logo.png");
-        // Embedded via `ui/viewer.slint`; UI chrome only, never PDF page content.
-        default-font-family: "Alexandria";
-        preferred-width: 1120px;
-        preferred-height: 820px;
-
-        in property <string> doc-title <=> view.doc-title;
-        in property <int> pages <=> view.pages;
-        in property <float> paper-width <=> view.paper-width;
-        in property <float> paper-height <=> view.paper-height;
-        in property <float> max-paper-width <=> view.max-paper-width;
-        in property <[PageMetrics]> sizes <=> view.sizes;
-        in property <[int]> versions <=> view.versions;
-        in property <[int]> marks <=> view.marks;
-        in property <[OutlineEntry]> outline <=> view.outline;
-        in property <[AttachmentEntry]> attachments <=> view.attachments;
-        in property <[SignatureEntry]> signatures <=> view.signatures;
-        in property <[OrganizerCard]> organizer-cards <=> view.organizer-cards;
-        in-out property <bool> organize-mode <=> view.organize-mode;
-        in-out property <bool> inspector-open <=> view.inspector-open;
-        in property <int> selected-count <=> view.selected-count;
-        in property <bool> dirty <=> view.dirty;
-        in property <bool> doc-encrypted <=> view.doc-encrypted;
-        in property <bool> can-undo <=> view.can-undo;
-        in property <bool> can-redo <=> view.can-redo;
-        in-out property <bool> save-compact <=> view.save-compact;
-        in-out property <bool> allow-decrypt-save <=> view.allow-decrypt-save;
-        in-out property <string> watermark-text <=> view.watermark-text;
-        in-out property <float> watermark-opacity <=> view.watermark-opacity;
-        in-out property <int> watermark-angle <=> view.watermark-angle;
-        in-out property <bool> watermark-behind <=> view.watermark-behind;
-        in-out property <bool> watermark-tile <=> view.watermark-tile;
-        in-out property <string> bates-prefix <=> view.bates-prefix;
-        in-out property <int> bates-start <=> view.bates-start;
-        in-out property <int> export-format <=> view.export-format;
-        in-out property <int> export-dpi <=> view.export-dpi;
-        in-out property <bool> export-transparent <=> view.export-transparent;
-        in-out property <bool> export-grayscale <=> view.export-grayscale;
-        in-out property <float> crop-margin-pt <=> view.crop-margin-pt;
-        in-out property <float> crop-left <=> view.crop-left;
-        in-out property <float> crop-top <=> view.crop-top;
-        in-out property <float> crop-right <=> view.crop-right;
-        in-out property <float> crop-bottom <=> view.crop-bottom;
-        in property <int> preview-page-index <=> view.preview-page-index;
-        in property <[string]> merge-sources <=> view.merge-sources;
-        in-out property <string> insert-source-path <=> view.insert-source-path;
-        in-out property <string> insert-page-range <=> view.insert-page-range;
-        in-out property <int> label-style <=> view.label-style;
-        in-out property <string> label-prefix <=> view.label-prefix;
-        in-out property <bool> dark <=> view.dark;
-        in-out property <bool> invert-paper <=> view.invert-paper;
-        in-out property <bool> rtl <=> view.rtl;
-        in-out property <float> zoom <=> view.zoom;
-        in-out property <int> rotation <=> view.rotation;
-        in-out property <int> current-page <=> view.current-page;
-        in-out property <bool> single-page-mode <=> view.single-page-mode;
-        in-out property <bool> sidebar-open <=> view.sidebar-open;
-        in-out property <bool> password-required <=> view.password-required;
-        in property <string> password-error <=> view.password-error;
-        in-out property <string> pending-link-url <=> view.pending-link-url;
-        in property <string> pending-link-host <=> view.pending-link-host;
-        in property <bool> pending-link-warning <=> view.pending-link-warning;
-        in property <string> status <=> view.status;
-        in property <string> footer-meta <=> view.footer-meta;
-        in property <string> error-text <=> view.error-text;
-        in property <string> truncation-notice <=> view.truncation-notice;
-        in property <float> match-y <=> view.match-y;
-        in property <bool> partial-notice <=> view.partial-notice;
-        in property <bool> security-alert <=> view.security-alert;
-        in property <int> security-state <=> view.security-state;
-        in property <string> security-label <=> view.security-label;
-        in property <string> security-summary <=> view.security-summary;
-        out property <string> partial-text: view.partial-text;
-
-        public pure function incomplete-text(page: int) -> string {
-            return view.incomplete-text(page);
-        }
-
-        public function jump(page: int, y: float) {
-            view.jump(page, y);
-        }
-
-        callback drain();
-        callback drain-search();
-        callback drain-export();
-        pure callback raster <=> view.raster;
-        pure callback partial <=> view.partial;
-        pure callback highlights <=> view.highlights;
-        callback scrolled <=> view.scrolled;
-        callback select <=> view.select;
-        callback select-all <=> view.select-all;
-        callback copy <=> view.copy;
-        callback copy-text(string);
-        callback find <=> view.find;
-        callback activate <=> view.activate;
-        callback rotate-changed <=> view.rotate-changed;
-        callback invert-changed <=> view.invert-changed;
-        callback rtl-changed <=> view.rtl-changed;
-        callback toggle-outline <=> view.toggle-outline;
-        callback unlock-password <=> view.unlock-password;
-        callback confirm-link <=> view.confirm-link;
-        callback link(string);
-        callback toggle-page-select <=> view.toggle-page-select;
-        callback select-range <=> view.select-range;
-        callback organize-rotate <=> view.organize-rotate;
-        callback organize-rotate-page <=> view.organize-rotate-page;
-        callback organize-move <=> view.organize-move;
-        callback organize-drag-move <=> view.organize-drag-move;
-        callback organize-delete <=> view.organize-delete;
-        callback organize-delete-page <=> view.organize-delete-page;
-        callback organize-insert-blank <=> view.organize-insert-blank;
-        callback organize-insert-from-file <=> view.organize-insert-from-file;
-        callback organize-merge-add <=> view.organize-merge-add;
-        callback organize-merge-move <=> view.organize-merge-move;
-        callback organize-merge-remove <=> view.organize-merge-remove;
-        callback organize-merge-apply <=> view.organize-merge-apply;
-        callback organize-crop-margins <=> view.organize-crop-margins;
-        callback organize-crop-rect <=> view.organize-crop-rect;
-        callback organize-set-labels <=> view.organize-set-labels;
-        callback organize-undo <=> view.organize-undo;
-        callback organize-redo <=> view.organize-redo;
-        callback organize-apply-watermark <=> view.organize-apply-watermark;
-        callback organize-apply-bates <=> view.organize-apply-bates;
-        callback organize-strip-overlays <=> view.organize-strip-overlays;
-        callback organize-save <=> view.organize-save;
-        callback organize-export-images <=> view.organize-export-images;
-        // Host hook invoked when the user clicks Save (passes `compact: bool` mode).
-        callback save-requested(bool);
-        // Host hook invoked when the user clicks Export Images `(format, dpi, transparent, grayscale)`.
-        callback export-images-requested(int, int, bool, bool);
-
-        forward-focus: view;
-
-        view := WathaeqViewer {
-            width: 100%;
-            height: 100%;
-            about => { about-popup.show(); }
-        }
-
-        about-popup := PopupWindow {
-            width: 360px;
-            height: 220px;
-            x: (root.width - self.width) / 2;
-            y: (root.height - self.height) / 2;
-            Rectangle {
-                background: white;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: #dedbd6;
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 8px;
-                    Text {
-                        text: "وثائق · Wathaeq";
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        color: #191d1b;
-                    }
-                    AboutSlint {}
-                    Button {
-                        text: root.rtl ? "إغلاق" : "Close";
-                        clicked => { about-popup.close(); }
-                    }
-                }
-            }
-        }
-    }
-}
+slint::include_modules!();
 
 /// Page cache cap (96 MiB, matching `Nosos`).
 const PAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
@@ -1951,9 +1772,298 @@ fn rendered_to_pixels(r: &Rendered) -> Pixels {
     SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&r.rgba, r.width, r.height)
 }
 
+/// The viewer's existing commands, as the command field lists them:
+/// (name for `WathaeqViewer.run-command`, English, Arabic, shortcut, organize-only).
+/// A command's id in the command field is its index here.
+const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
+    (
+        "find",
+        "Find in document",
+        "بحث في المستند",
+        "Ctrl+F",
+        false,
+    ),
+    ("find-next", "Next match", "النتيجة التالية", "", false),
+    (
+        "find-previous",
+        "Previous match",
+        "النتيجة السابقة",
+        "",
+        false,
+    ),
+    (
+        "copy",
+        "Copy selected text",
+        "نسخ النص المحدد",
+        "Ctrl+C",
+        false,
+    ),
+    ("select-all", "Select all", "تحديد الكل", "Ctrl+A", false),
+    ("next-page", "Next page", "الصفحة التالية", "PgDn", false),
+    (
+        "previous-page",
+        "Previous page",
+        "الصفحة السابقة",
+        "PgUp",
+        false,
+    ),
+    ("first-page", "First page", "الصفحة الأولى", "Home", false),
+    ("last-page", "Last page", "الصفحة الأخيرة", "End", false),
+    ("zoom-in", "Zoom in", "تكبير", "Ctrl+=", false),
+    ("zoom-out", "Zoom out", "تصغير", "Ctrl+-", false),
+    ("fit-width", "Fit width", "ملاءمة العرض", "Ctrl+0", false),
+    (
+        "rotate-cw",
+        "Rotate view clockwise",
+        "تدوير العرض مع عقارب الساعة",
+        "Ctrl+R",
+        false,
+    ),
+    (
+        "rotate-ccw",
+        "Rotate view counter-clockwise",
+        "تدوير العرض عكس عقارب الساعة",
+        "Ctrl+Shift+R",
+        false,
+    ),
+    (
+        "single-page",
+        "Single page / continuous scroll",
+        "صفحة واحدة / تمرير متواصل",
+        "",
+        false,
+    ),
+    (
+        "sidebar",
+        "Show or hide the sidebar",
+        "إظهار الشريط الجانبي أو إخفاؤه",
+        "",
+        false,
+    ),
+    ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
+    ("outline", "Outline", "الفهرس", "", false),
+    ("attachments", "Attachments", "المرفقات", "", false),
+    ("signatures", "Signatures", "التواقيع", "", false),
+    ("reader", "Reader view", "عرض القراءة", "", false),
+    ("organize", "Organize pages", "تنظيم الصفحات", "", false),
+    (
+        "security",
+        "Document protection details",
+        "تفاصيل حماية المستند",
+        "",
+        false,
+    ),
+    ("night-paper", "Night paper", "ورق ليلي", "", false),
+    (
+        "theme",
+        "Switch dark / light theme",
+        "تبديل المظهر الداكن / الفاتح",
+        "",
+        false,
+    ),
+    (
+        "language",
+        "التبديل إلى العربية",
+        "Switch to English",
+        "",
+        false,
+    ),
+    ("save", "Save", "حفظ", "Ctrl+S", false),
+    ("undo", "Undo", "تراجع", "Ctrl+Z", false),
+    ("redo", "Redo", "إعادة", "Ctrl+Y", false),
+    (
+        "inspector",
+        "Show or hide the inspector",
+        "إظهار الخصائص أو إخفاؤها",
+        "",
+        true,
+    ),
+    (
+        "save-mode",
+        "Switch incremental / compact save",
+        "تبديل وضع الحفظ (تراكمي / مضغوط)",
+        "",
+        true,
+    ),
+    (
+        "rotate-pages-cw",
+        "Rotate selected pages 90° clockwise",
+        "تدوير الصفحات المحددة يميناً 90°",
+        "",
+        true,
+    ),
+    (
+        "rotate-pages-ccw",
+        "Rotate selected pages 90° counter-clockwise",
+        "تدوير الصفحات المحددة يساراً 90°",
+        "",
+        true,
+    ),
+    (
+        "move-earlier",
+        "Move selected pages earlier",
+        "تحريك الصفحات المحددة للخلف",
+        "",
+        true,
+    ),
+    (
+        "move-later",
+        "Move selected pages later",
+        "تحريك الصفحات المحددة للأمام",
+        "",
+        true,
+    ),
+    (
+        "insert-blank",
+        "Insert a blank page",
+        "إدراج صفحة فارغة",
+        "",
+        true,
+    ),
+    (
+        "delete-pages",
+        "Delete selected pages",
+        "حذف الصفحات المحددة",
+        "",
+        true,
+    ),
+    ("about", "About Wathaeq", "عن وثائق", "", false),
+];
+
+/// This app in the Maktab suite.
+const APP: maktab_kit::App = maktab_kit::App::Wathaeq;
+
+/// The command field's id of its first row: find the typed text in the document.
+pub const FIND_QUERY: i32 = -1;
+
+/// The viewer's existing commands for the command field (the window's `commands`).
+pub fn palette_items() -> Vec<PaletteItem> {
+    COMMANDS
+        .iter()
+        .zip(0..)
+        .map(|(&(_, en, ar, keys, _), id)| PaletteItem {
+            id,
+            ar: ar.into(),
+            en: en.into(),
+            keys: keys.into(),
+        })
+        .collect()
+}
+
+/// The name `WathaeqViewer.run-command` takes for the command field's `id`.
+pub fn command_name(id: i32) -> Option<&'static str> {
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| COMMANDS.get(i))
+        .map(|c| c.0)
+}
+
+/// The command field's rows for `query` out of `items`: an in-document search for `query` when
+/// it is not empty, then the commands whose Arabic, English or shortcut text contains it.
+/// Page-organizer commands only apply while `organize`, and Save only when `can_save`.
+pub fn palette_rows(
+    items: impl IntoIterator<Item = PaletteItem>,
+    query: &str,
+    organize: bool,
+    can_save: bool,
+) -> Vec<PaletteItem> {
+    let mut out = Vec::new();
+    let q = query.trim();
+    if !q.is_empty() {
+        out.push(PaletteItem {
+            id: FIND_QUERY,
+            ar: format!("بحث في المستند عن «\u{2068}{q}\u{2069}»").into(),
+            en: format!("Find “\u{2068}{q}\u{2069}” in the document").into(),
+            keys: "Enter".into(),
+        });
+    }
+    out.extend(items.into_iter().filter(|item| {
+        let Some(&(name, _, _, _, organize_only)) =
+            usize::try_from(item.id).ok().and_then(|i| COMMANDS.get(i))
+        else {
+            return false;
+        };
+        (organize || !organize_only)
+            && (can_save || name != "save")
+            && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
+    }));
+    out
+}
+
+/// [`palette_rows`] over all of the viewer's commands.
+pub fn palette_commands(query: &str, organize: bool, can_save: bool) -> Vec<PaletteItem> {
+    palette_rows(palette_items(), query, organize, can_save)
+}
+
+/// Create an empty `ViewerWindow` with the Maktab title bar wired through Maktab-Kit: window
+/// buttons, moving and resizing, Snap Layouts on Windows, the suite switcher and the command
+/// field with the viewer's commands. The `window*` constructors start from this.
+pub fn new_window() -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    use maktab_kit::{snap, suite, window};
+
+    let win = ViewerWindow::new()?;
+    win.global::<Tokens>().set_accent(APP.accent());
+    win.set_commands(Rc::new(VecModel::from(palette_items())).into());
+    win.set_installed(suite::installed_model(APP));
+
+    let weak = win.as_weak();
+    win.on_chrome(move |action| {
+        if let Some(w) = weak.upgrade() {
+            window::act(&w, &action);
+        }
+    });
+    win.on_launch(|index| suite::launch(APP, index));
+
+    // The query the rows were last filtered for: the in-document search row finds it.
+    let query = Rc::new(RefCell::new(slint::SharedString::new()));
+    let last = Rc::clone(&query);
+    win.on_filter_commands(move |items, text, organize, can_save| {
+        *last.borrow_mut() = text.clone();
+        Rc::new(VecModel::from(palette_rows(
+            items.iter(),
+            &text,
+            organize,
+            can_save,
+        )))
+        .into()
+    });
+    let weak = win.as_weak();
+    win.on_command(move |id| {
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        if id == FIND_QUERY {
+            let text = query.borrow().trim().to_string();
+            w.invoke_find_text(text.into());
+        } else if let Some(name) = command_name(id) {
+            w.invoke_run_command(name.into());
+        }
+    });
+
+    snap::install(
+        &win,
+        snap::Hooks {
+            rect: |w: &ViewerWindow| snap::ButtonRect {
+                x: w.get_maximize_x(),
+                y: w.get_maximize_y(),
+                width: w.get_maximize_width(),
+                height: w.get_maximize_height(),
+            },
+            state: |w: &ViewerWindow, hovered, pressed| {
+                w.set_maximize_hovered(hovered);
+                w.set_maximize_pressed(pressed);
+            },
+            toggle: |w: &ViewerWindow| w.invoke_chrome("maximize".into()),
+            // Without the custom title bar the system frame owns maximize.
+            covered: |w: &ViewerWindow| !w.get_custom_chrome(),
+        },
+    );
+    Ok(win)
+}
+
 /// Build and wire a standalone `ViewerWindow` with background worker rendering and search.
 pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, slint::PlatformError> {
-    let win = ViewerWindow::new()?;
+    let win = new_window()?;
     bind_session_inner(&win, session, rtl, None, None)?;
     Ok(win)
 }
@@ -1974,7 +2084,8 @@ pub fn window_editable(
         + Sync
         + 'static,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
-    let win = ViewerWindow::new()?;
+    let win = new_window()?;
+    win.set_can_save(true);
     bind_session_inner(
         &win,
         session,
@@ -2026,7 +2137,8 @@ fn window_locked_inner(
     save_sink: Option<SaveSink>,
     export_sink: Option<ExportPageSink>,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
-    let win = ViewerWindow::new()?;
+    let win = new_window()?;
+    win.set_can_save(save_sink.is_some());
     win.set_rtl(rtl);
     win.set_doc_title(filename.clone().into());
     win.set_password_required(true);

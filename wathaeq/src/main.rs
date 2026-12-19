@@ -1814,6 +1814,7 @@ fn run() -> ExitCode {
     win.on_link(|target| {
         open_external_link_safely(target.as_str());
     });
+    win.set_on_device(true);
 
     if let Err(err) = win.run() {
         tracing::error!(%err, "viewer exited with error");

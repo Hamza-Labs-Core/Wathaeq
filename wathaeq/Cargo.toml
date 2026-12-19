@@ -11,8 +11,12 @@ wathaeq-core = { workspace = true, default-features = true }
 wathaeq-render.workspace = true
 wathaeq-slint.workspace = true
 tracing.workspace = true
+# Native move, resize and Snap Layouts for the frameless title bar.
+maktab-kit = { workspace = true, features = ["winit"] }
 # `accessibility` exposes viewer controls to OS screen readers (AccessKit).
 slint = { workspace = true, features = ["backend-winit", "renderer-software", "accessibility"] }
 
 [dev-dependencies]
 wathaeq-slint = { workspace = true, features = ["test-probe"] }
+# Finds title-bar controls by their accessible names and drives them with window events.
+i-slint-backend-testing = "=1.19.1"
