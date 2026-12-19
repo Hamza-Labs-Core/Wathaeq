@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MPL-2.0
+// The standalone Wathaeq window: the Maktab title bar from Maktab-Kit above the embeddable
+// `WathaeqViewer`. Hosts that embed the viewer (Bareed) import `viewer.slint` directly.
+import { AboutSlint, Button, Palette } from "std-widgets.slint";
+import {
+    AttachmentEntry,
+    HighlightBox,
+    OrganizerCard,
+    OutlineEntry,
+    PageMetrics,
+    SignatureEntry,
+    WathaeqViewer,
+} from "viewer.slint";
+import { TitleBar, ChromeKeys, ResizeFrame, Tokens, Accents, KitText, PaletteItem } from "@maktab-kit/kit.slint";
+
+// The globals the app sets from Rust (and the chrome strings, which tests look controls up by).
+export { Tokens, Accents, KitText, PaletteItem }
+
+export component ViewerWindow inherits Window {
+    title: "وثائق  ·  Wathaeq";
+    icon: @image-url("../../assets/logo.png");
+    // UI chrome only, never PDF page content.
+    default-font-family: Tokens.font;
+    preferred-width: 1120px;
+    preferred-height: 820px;
+    min-width: 640px;
+    min-height: 420px;
+    background: Tokens.canvas;
+
+    // The Maktab title bar replaces the system frame. Hosts that keep the system frame turn
+    // this off.
+    in property <bool> custom-chrome: true;
+    no-frame: root.custom-chrome;
+    // Whether a save destination is wired (shows the quick-save button).
+    in property <bool> can-save: false;
+    // Whether the open document is a file on this device (shows "Saved on this device"
+    // while there are no unsaved changes).
+    in property <bool> on-device: false;
+    // The viewer's existing commands, listed by the command field (see `palette_commands`).
+    in property <[PaletteItem]> commands;
+    // Which suite apps were found on this device, in switcher order.
+    in property <[bool]> installed: [false, false, false, false, true, false, false];
+    // Hover and press of the maximize button, from the native Snap Layouts handler.
+    in-out property <bool> maximize-hovered;
+    in-out property <bool> maximize-pressed;
+    out property <length> maximize-x: bar.maximize-x;
+    out property <length> maximize-y: bar.maximize-y;
+    out property <length> maximize-width: bar.maximize-width;
+    out property <length> maximize-height: bar.maximize-height;
+    // A window action for `maktab_kit::window::act`.
+    callback chrome(string);
+    // Run the command with this id (an index into `palette_commands`).
+    callback command(int);
+    callback launch(int);
+    // The command field's filter; `organize` and `can-save` decide which commands apply.
+    pure callback filter-commands([PaletteItem], string, bool, bool) -> [PaletteItem];
+
+    // Open the command field (also Ctrl+K).
+    public function show-palette() {
+        bar.open-palette();
+    }
+
+    // Run one of the viewer's existing commands by its name (see `WathaeqViewer.run-command`).
+    public function run-command(id: string) {
+        view.run-command(id);
+    }
+
+    // Find `text` in the document (the command field's in-document search).
+    public function find-text(text: string) {
+        view.find-text(text, false);
+    }
+
+    // The kit's chrome follows the viewer's theme and language.
+    init => {
+        Tokens.dark = root.dark;
+        Tokens.rtl = root.rtl;
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    changed rtl => {
+        Tokens.rtl = root.rtl;
+    }
+
+    in property <string> doc-title <=> view.doc-title;
+    in property <int> pages <=> view.pages;
+    in property <float> paper-width <=> view.paper-width;
+    in property <float> paper-height <=> view.paper-height;
+    in property <float> max-paper-width <=> view.max-paper-width;
+    in property <[PageMetrics]> sizes <=> view.sizes;
+    in property <[int]> versions <=> view.versions;
+    in property <[int]> marks <=> view.marks;
+    in property <[OutlineEntry]> outline <=> view.outline;
+    in property <[AttachmentEntry]> attachments <=> view.attachments;
+    in property <[SignatureEntry]> signatures <=> view.signatures;
+    in property <[OrganizerCard]> organizer-cards <=> view.organizer-cards;
+    in-out property <bool> organize-mode <=> view.organize-mode;
+    in-out property <bool> inspector-open <=> view.inspector-open;
+    in property <int> selected-count <=> view.selected-count;
+    in property <bool> dirty <=> view.dirty;
+    in property <bool> doc-encrypted <=> view.doc-encrypted;
+    in property <bool> can-undo <=> view.can-undo;
+    in property <bool> can-redo <=> view.can-redo;
+    in-out property <bool> save-compact <=> view.save-compact;
+    in-out property <bool> allow-decrypt-save <=> view.allow-decrypt-save;
+    in-out property <string> watermark-text <=> view.watermark-text;
+    in-out property <float> watermark-opacity <=> view.watermark-opacity;
+    in-out property <int> watermark-angle <=> view.watermark-angle;
+    in-out property <bool> watermark-behind <=> view.watermark-behind;
+    in-out property <bool> watermark-tile <=> view.watermark-tile;
+    in-out property <string> bates-prefix <=> view.bates-prefix;
+    in-out property <int> bates-start <=> view.bates-start;
+    in-out property <int> export-format <=> view.export-format;
+    in-out property <int> export-dpi <=> view.export-dpi;
+    in-out property <bool> export-transparent <=> view.export-transparent;
+    in-out property <bool> export-grayscale <=> view.export-grayscale;
+    in-out property <float> crop-margin-pt <=> view.crop-margin-pt;
+    in-out property <float> crop-left <=> view.crop-left;
+    in-out property <float> crop-top <=> view.crop-top;
+    in-out property <float> crop-right <=> view.crop-right;
+    in-out property <float> crop-bottom <=> view.crop-bottom;
+    in property <int> preview-page-index <=> view.preview-page-index;
+    in property <[string]> merge-sources <=> view.merge-sources;
+    in-out property <string> insert-source-path <=> view.insert-source-path;
+    in-out property <string> insert-page-range <=> view.insert-page-range;
+    in-out property <int> label-style <=> view.label-style;
+    in-out property <string> label-prefix <=> view.label-prefix;
+    in-out property <bool> dark <=> view.dark;
+    in-out property <bool> invert-paper <=> view.invert-paper;
+    in-out property <bool> rtl <=> view.rtl;
+    in-out property <float> zoom <=> view.zoom;
+    in-out property <int> rotation <=> view.rotation;
+    in-out property <int> current-page <=> view.current-page;
+    in-out property <bool> single-page-mode <=> view.single-page-mode;
+    in-out property <bool> sidebar-open <=> view.sidebar-open;
+    in-out property <bool> password-required <=> view.password-required;
+    in property <string> password-error <=> view.password-error;
+    in-out property <string> pending-link-url <=> view.pending-link-url;
+    in property <string> pending-link-host <=> view.pending-link-host;
+    in property <bool> pending-link-warning <=> view.pending-link-warning;
+    in property <string> status <=> view.status;
+    in property <string> footer-meta <=> view.footer-meta;
+    in property <string> error-text <=> view.error-text;
+    in property <string> truncation-notice <=> view.truncation-notice;
+    in property <float> match-y <=> view.match-y;
+    in property <bool> partial-notice <=> view.partial-notice;
+    in property <bool> security-alert <=> view.security-alert;
+    in property <int> security-state <=> view.security-state;
+    in property <string> security-label <=> view.security-label;
+    in property <string> security-summary <=> view.security-summary;
+    out property <string> partial-text: view.partial-text;
+
+    public pure function incomplete-text(page: int) -> string {
+        return view.incomplete-text(page);
+    }
+
+    public function jump(page: int, y: float) {
+        view.jump(page, y);
+    }
+
+    callback drain();
+    callback drain-search();
+    callback drain-export();
+    pure callback raster <=> view.raster;
+    pure callback partial <=> view.partial;
+    pure callback highlights <=> view.highlights;
+    callback scrolled <=> view.scrolled;
+    callback select <=> view.select;
+    callback select-all <=> view.select-all;
+    callback copy <=> view.copy;
+    callback copy-text(string);
+    callback find <=> view.find;
+    callback activate <=> view.activate;
+    callback rotate-changed <=> view.rotate-changed;
+    callback invert-changed <=> view.invert-changed;
+    callback rtl-changed <=> view.rtl-changed;
+    callback toggle-outline <=> view.toggle-outline;
+    callback unlock-password <=> view.unlock-password;
+    callback confirm-link <=> view.confirm-link;
+    callback link(string);
+    callback toggle-page-select <=> view.toggle-page-select;
+    callback select-range <=> view.select-range;
+    callback organize-rotate <=> view.organize-rotate;
+    callback organize-rotate-page <=> view.organize-rotate-page;
+    callback organize-move <=> view.organize-move;
+    callback organize-drag-move <=> view.organize-drag-move;
+    callback organize-delete <=> view.organize-delete;
+    callback organize-delete-page <=> view.organize-delete-page;
+    callback organize-insert-blank <=> view.organize-insert-blank;
+    callback organize-insert-from-file <=> view.organize-insert-from-file;
+    callback organize-merge-add <=> view.organize-merge-add;
+    callback organize-merge-move <=> view.organize-merge-move;
+    callback organize-merge-remove <=> view.organize-merge-remove;
+    callback organize-merge-apply <=> view.organize-merge-apply;
+    callback organize-crop-margins <=> view.organize-crop-margins;
+    callback organize-crop-rect <=> view.organize-crop-rect;
+    callback organize-set-labels <=> view.organize-set-labels;
+    callback organize-undo <=> view.organize-undo;
+    callback organize-redo <=> view.organize-redo;
+    callback organize-apply-watermark <=> view.organize-apply-watermark;
+    callback organize-apply-bates <=> view.organize-apply-bates;
+    callback organize-strip-overlays <=> view.organize-strip-overlays;
+    callback organize-save <=> view.organize-save;
+    callback organize-export-images <=> view.organize-export-images;
+    // Host hook invoked when the user clicks Save (passes `compact: bool` mode).
+    callback save-requested(bool);
+    // Host hook invoked when the user clicks Export Images `(format, dpi, transparent, grayscale)`.
+    callback export-images-requested(int, int, bool, bool);
+
+    forward-focus: view;
+
+    // Explicit geometry rather than a layout, so the viewer's own minimum sizes never
+    // constrain the window. Ctrl+K opens the command field wherever focus is.
+    keys := ChromeKeys {
+        open-palette => { bar.open-palette(); }
+
+        bar := TitleBar {
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            visible: root.custom-chrome;
+            app: 4;
+            document: root.doc-title;
+            saved: root.on-device && !root.dirty && !root.password-required;
+            unsaved: root.dirty;
+            show-save: root.can-save;
+            show-language: true;
+            can-rename: false;
+            maximized: root.maximized;
+            commands: root.commands;
+            installed: root.installed;
+            maximize-hovered: root.maximize-hovered;
+            maximize-pressed: root.maximize-pressed;
+            chrome(action) => { root.chrome(action); }
+            command(id) => {
+                root.command(id);
+                view.focus();
+            }
+            launch(index) => { root.launch(index); }
+            filter(items, query) => {
+                return root.filter-commands(items, query, root.organize-mode, root.can-save);
+            }
+            save => { root.organize-save(root.save-compact, root.allow-decrypt-save); }
+            toggle-theme => {
+                root.dark = !root.dark;
+                Tokens.dark = root.dark;
+            }
+            toggle-language => {
+                root.rtl = !root.rtl;
+                Tokens.rtl = root.rtl;
+            }
+        }
+        view := WathaeqViewer {
+            x: 0px;
+            y: root.custom-chrome ? Tokens.titlebar-height : 0px;
+            width: root.width;
+            height: root.height - self.y;
+            hosted-chrome: root.custom-chrome;
+            about => { about-popup.show(); }
+            open-palette => { bar.open-palette(); }
+        }
+    }
+
+    // Last, so the edges lie above the content.
+    if root.custom-chrome && !root.maximized: Rectangle {
+        border-width: 1px;
+        border-color: Tokens.border-stage;
+    }
+    ResizeFrame {
+        enabled: root.custom-chrome && !root.maximized;
+        chrome(action) => { root.chrome(action); }
+    }
+
+
+    about-popup := PopupWindow {
+        width: 360px;
+        height: 220px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        Rectangle {
+            background: Tokens.popover;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Tokens.border-control;
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+                Text {
+                    text: "وثائق · Wathaeq";
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    color: Tokens.ink;
+                }
+                AboutSlint {}
+                Button {
+                    text: root.rtl ? "إغلاق" : "Close";
+                    clicked => { about-popup.close(); }
+                }
+            }
+        }
+    }
+}

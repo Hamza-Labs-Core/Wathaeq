@@ -16,6 +16,9 @@ hayro-interpret = "0.10.0"
 hayro-syntax = "0.10.0"
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2"] }
+slint-build = "=1.19.1"
+# The shared Maktab chrome. Desktop UI crates only: never in the wasm32 core and render crates.
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.1.0", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"

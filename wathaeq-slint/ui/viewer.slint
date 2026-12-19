@@ -4,13 +4,12 @@
 
 import { LineEdit, ListView, Palette, ScrollView, Slider } from "std-widgets.slint";
 
-// Alexandria (SIL OFL 1.1, see fonts/Alexandria-OFL.txt) is the Hamza Labs UI typeface for both
-// Arabic and English. Importing it here embeds and registers it with every host that compiles this
-// file, so the chrome never depends on fonts installed on the user's machine. Glyphs Alexandria
-// lacks (emoji, symbols) still fall back to the system fonts. Rendered PDF page content is
-// unaffected: pages are rasterised by wathaeq-render with the document's own fonts.
-import "fonts/Alexandria.ttf";
-import { Tokens } from "tokens.slint";
+// The chrome colours come from the Maktab design tokens in Maktab-Kit, which every suite app
+// shares: a host compiles this file with the kit as its `maktab-kit` library (see the README).
+// Importing the kit also registers its Alexandria UI font, so the chrome never depends on fonts
+// installed on the user's machine. Rendered PDF page content is unaffected: pages are rasterised
+// by wathaeq-render with the document's own fonts.
+import { Tokens, Accents } from "@maktab-kit/kit.slint";
 
 export struct PageMetrics {
     w: float,
@@ -60,7 +59,7 @@ component ToolBtn inherits Rectangle {
     in property <string> label;
     in property <bool> dark: false;
     in property <bool> active: false;
-    in property <color> accent: Tokens.accent;
+    in property <color> accent: Accents.wathaeq;
     in property <string> tip: "";
     // Optional 14×14 vector icon (SVG path commands), drawn instead of `label` so the button never
     // depends on a symbol glyph being present in the UI font.
@@ -86,7 +85,7 @@ component ToolBtn inherits Rectangle {
             height: 14px;
             viewbox-width: 14;
             viewbox-height: 14;
-            stroke: root.active ? root.accent : Tokens.ink-primary;
+            stroke: root.active ? root.accent : Tokens.ink;
             stroke-width: 1.3px;
             fill: transparent;
             commands: root.icon;
@@ -97,7 +96,7 @@ component ToolBtn inherits Rectangle {
             font-weight: 500;
             color: root.active
                 ? root.accent
-                : Tokens.ink-primary;
+                : Tokens.ink;
             vertical-alignment: center;
             horizontal-alignment: center;
         }
@@ -271,19 +270,21 @@ export component WathaeqViewer inherits Rectangle {
     private property <color> bg-chip: Tokens.surface;
     private property <color> bg-thumb: Tokens.surface;
     private property <color> bg-shield: Tokens.surface;
-    private property <color> ink-primary: Tokens.ink-primary;
+    private property <color> ink-primary: Tokens.ink;
     private property <color> ink-secondary: Tokens.ink-body;
     private property <color> ink-muted: Tokens.ink-muted;
     private property <color> border-hairline: Tokens.border-card;
     private property <color> border-thumb: Tokens.border-control;
     private property <color> border-shield: Tokens.border-card;
-    private property <color> accent-blue: Tokens.accent;
+    // Wathaeq's own accent, also inside a host app with another accent (Bareed), so the viewer
+    // looks the same wherever it is embedded.
+    private property <color> accent-blue: Accents.wathaeq;
     private property <color> accent-green: Tokens.valid-ink;
     private property <color> accent-amber: Tokens.warn-ink;
     private property <color> accent-coral: Tokens.err-ink;
-    private property <color> accent-charcoal: Tokens.accent;
-    private property <color> accent-charcoal-ink: Tokens.on-accent;
-    private property <color> accent-blue-soft: Tokens.accent-soft;
+    private property <color> accent-charcoal: Accents.wathaeq;
+    private property <color> accent-charcoal-ink: #ffffff;
+    private property <color> accent-blue-soft: Accents.wathaeq.with-alpha(Tokens.dark ? 0.18 : 0.1);
 
     private property <bool> compact: root.width < 760px;
     private property <length> gap: 18px;
@@ -333,12 +334,10 @@ export component WathaeqViewer inherits Rectangle {
     changed invert-paper => {
         root.invert-changed(root.invert-paper);
     }
-    // The shared chrome tokens follow this viewer's theme.
-    // The standard fields and sliders follow it too, whatever the system theme is.
-    init => {
-        Tokens.dark = root.dark;
-        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
-    }
+    // The viewer's colours come from `Tokens.dark`. A change of `dark` (the viewer's own theme
+    // button, the command field, or the host) switches the tokens, and the standard fields and
+    // sliders, with it. The viewer never writes them on creation, so a host's theme stays as the
+    // host set it; hosts keep `dark` in step with their own theme.
     changed dark => {
         Tokens.dark = root.dark;
         Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
@@ -1062,7 +1061,7 @@ export component WathaeqViewer inherits Rectangle {
                 padding-right: 12px;
                 Text {
                     text: "⚠ " + root.truncation-notice;
-                    color: Tokens.ink-primary;
+                    color: Tokens.ink;
                     font-size: 12px;
                     font-weight: 500;
                     wrap: word-wrap;
@@ -1075,7 +1074,7 @@ export component WathaeqViewer inherits Rectangle {
         if root.pending-link-url != "": Rectangle {
             background: root.pending-link-warning
                 ? Tokens.err-bg
-                : Tokens.info-bg;
+                : Tokens.focus.with-alpha(Tokens.dark ? 0.14 : 0.1);
             border-width: 1px;
             border-color: root.pending-link-warning ? root.accent-coral : root.accent-blue;
             HorizontalLayout {
@@ -1615,7 +1614,7 @@ export component WathaeqViewer inherits Rectangle {
                                 text: card.selected ? "✓" : "";
                                 font-size: 11px;
                                 font-weight: 700;
-                                color: Tokens.on-accent;
+                                color: root.accent-charcoal-ink;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
@@ -1682,7 +1681,7 @@ export component WathaeqViewer inherits Rectangle {
                                     text: card.label;
                                     font-size: 11px;
                                     font-weight: 600;
-                                    color: card.selected ? Tokens.on-accent : root.ink-primary;
+                                    color: card.selected ? root.accent-charcoal-ink : root.ink-primary;
                                     vertical-alignment: center;
                                 }
                             }
@@ -2347,7 +2346,7 @@ export component WathaeqViewer inherits Rectangle {
                                     text: root.rtl ? "تصدير الصور" : "Export Images";
                                     font-size: 12px;
                                     font-weight: 600;
-                                    color: Tokens.on-accent;
+                                    color: root.accent-charcoal-ink;
                                     vertical-alignment: center;
                                 }
                             }
@@ -2439,7 +2438,7 @@ export component WathaeqViewer inherits Rectangle {
                     alignment: center;
                     Text {
                         text: root.partial-text;
-                        color: Tokens.ink-primary;
+                        color: Tokens.ink;
                         font-size: 12px;
                         font-weight: 500;
                         horizontal-alignment: center;

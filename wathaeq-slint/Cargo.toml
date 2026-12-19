@@ -18,7 +18,13 @@ wathaeq-core = { workspace = true, default-features = true }
 wathaeq-render.workspace = true
 slint.workspace = true
 arboard = { workspace = true, optional = true }
+# Tokens, title bar and window behaviour. Without its `winit` feature, so embedding the viewer
+# never forces a desktop backend; the standalone app turns it on.
+maktab-kit.workspace = true
 tracing.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
 
 [dev-dependencies]
 pdf-writer.workspace = true
