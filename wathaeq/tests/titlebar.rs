@@ -239,6 +239,15 @@ fn title_bar_reaches_existing_commands() {
         assert!(bed.present(&t.get_unsaved()));
         bed.ui.set_dirty(false);
 
+        // Since Maktab-Kit 0.3, save, theme and language are icons: no visible word for them
+        // is left in the title bar, only the icon buttons named by their tooltips.
+        for word in [t.get_save(), t.get_theme(), t.get_language()] {
+            let in_bar = ElementHandle::find_by_accessible_label(&bed.ui, &word)
+                .filter(|e| e.absolute_position().y < 40.)
+                .count();
+            assert_eq!(in_bar, 0, "no {word:?} label in the title bar, rtl={rtl}");
+        }
+
         // The theme pill switches the viewer and the chrome together.
         let dark = bed.ui.get_dark();
         bed.click(&t.get_theme_hint());

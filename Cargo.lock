@@ -2634,8 +2634,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.2.0"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.2.0#651e567302242a04d11e4a99f76ea8a668b22737"
+version = "0.3.1"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?branch=fix%2Ffilename-direction#248c5e24da88390751921effc02cf7a175a89c3b"
 dependencies = [
  "slint",
  "windows-sys 0.61.2",
@@ -4448,7 +4448,7 @@ version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6f621388fa1ef631c2d6e6349da3c850ef3a06df6b8c883b4ae7073046cde8e"
 dependencies = [
- "skrifa 0.49.0",
+ "skrifa 0.50.0",
  "yazi",
  "zeno",
 ]
@@ -5143,7 +5143,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -5156,7 +5156,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "hayro-interpret",
  "hayro-syntax",
@@ -5173,7 +5173,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "hayro",
  "image",
@@ -5184,7 +5184,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "arboard",
  "maktab-kit",
