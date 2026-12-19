@@ -40,4 +40,6 @@ jobs:
       accent: '#e11d48'
       linux-packages: libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev fonts-dejavu-core
       publish: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish) }}
-    secrets: inherit
+    secrets:
+      CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+      CERTUM_TOTP_SECRET: ${{ secrets.CERTUM_TOTP_SECRET }}
