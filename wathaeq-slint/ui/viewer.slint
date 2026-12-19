@@ -4,6 +4,13 @@
 
 import { LineEdit, ListView, ScrollView, Slider } from "std-widgets.slint";
 
+// Alexandria (SIL OFL 1.1, see fonts/Alexandria-OFL.txt) is the Hamza Labs UI typeface for both
+// Arabic and English. Importing it here embeds and registers it with every host that compiles this
+// file, so the chrome never depends on fonts installed on the user's machine. Glyphs Alexandria
+// lacks (emoji, symbols) still fall back to the system fonts. Rendered PDF page content is
+// unaffected: pages are rasterised by wathaeq-render with the document's own fonts.
+import "fonts/Alexandria.ttf";
+
 export struct PageMetrics {
     w: float,
     h: float,
@@ -662,7 +669,11 @@ export component WathaeqViewer inherits Rectangle {
                     }
 
                     query := LineEdit {
-                        width: root.compact ? 110px : 165px;
+                        // Flexible so the wider Alexandria UI labels never push the trailing toolbar
+                        // buttons off-screen: the field yields width down to its compact size.
+                        min-width: 110px;
+                        preferred-width: root.compact ? 110px : 165px;
+                        horizontal-stretch: 0;
                         height: 30px;
                         placeholder-text: root.rtl ? "بحث في المستند" : "Find in document";
                         accepted => { root.search(false); }

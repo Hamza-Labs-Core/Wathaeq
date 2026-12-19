@@ -47,6 +47,8 @@ slint::slint! {
     export component ViewerWindow inherits Window {
         title: "وثائق  ·  Wathaeq";
         icon: @image-url("../assets/logo.png");
+        // Embedded via `ui/viewer.slint`; UI chrome only, never PDF page content.
+        default-font-family: "Alexandria";
         preferred-width: 1120px;
         preferred-height: 820px;
 
