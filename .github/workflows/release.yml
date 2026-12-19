@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: MPL-2.0
+# Release Wathaeq with the suite's shared release workflow in Maktab-Kit:
+# a signed per-user Windows setup, macOS and Linux archives, SHA256SUMS.txt
+# and the GitHub release. See Maktab-Kit's docs/RELEASING.md.
+#
+# - Push a tag vX.Y.Z (matching Cargo.toml, on main, with
+#   packaging/notes/vX.Y.Z.md) to build, sign and publish.
+# - Run it by hand on any branch with "publish" off, or push a dry-run/*
+#   branch, for a dry run: it builds
+#   and signs, tests the setup on the runner, and keeps the files as
+#   workflow artifacts without releasing anything.
+name: Release
+on:
+  push:
+    tags: ['v*']
+    # A dry run, while this workflow is not on main yet (GitHub runs only
+    # workflows on the default branch by hand). Never publishes.
+    branches: ['dry-run/**']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release (only from a v* tag); leave off for a dry run
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  release:
+    # TODO: pin @v0.4.0 and drop kit-ref once Maktab-Kit v0.4.0 is tagged.
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@feat/release-workflow
+    permissions:
+      contents: write
+    with:
+      kit-ref: feat/release-workflow
+      app-name: Wathaeq
+      app-name-ar: وثائق
+      package: wathaeq
+      icon: assets/wathaeq.ico
+      logo: assets/logo.png
+      accent: '#e11d48'
+      linux-packages: libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev fonts-dejavu-core
+      publish: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish) }}
+    secrets:
+      CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+      CERTUM_TOTP_SECRET: ${{ secrets.CERTUM_TOTP_SECRET }}
