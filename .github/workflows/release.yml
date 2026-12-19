@@ -26,12 +26,12 @@ permissions:
   contents: read
 jobs:
   release:
-    # TODO: pin @v0.4.0 and drop kit-ref once Maktab-Kit v0.4.0 is tagged.
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@feat/release-workflow
+    # kit-ref must name the same Maktab-Kit ref as `uses:`.
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.6.0
     permissions:
       contents: write
     with:
-      kit-ref: feat/release-workflow
+      kit-ref: v0.6.0
       app-name: Wathaeq
       app-name-ar: وثائق
       package: wathaeq
