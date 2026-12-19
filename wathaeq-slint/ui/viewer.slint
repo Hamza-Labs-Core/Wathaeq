@@ -11,10 +11,8 @@ import { LineEdit, ListView, Palette, ScrollView, Slider } from "std-widgets.sli
 // by wathaeq-render with the document's own fonts.
 import {
     Tokens, Accents, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, Tooltip,
-    AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons,
+    AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
 } from "@maktab-kit/kit.slint";
-// The viewer's own icons, for actions the kit has no icon for.
-import { WathaeqIcons } from "icons.slint";
 
 export struct PageMetrics {
     w: float,
@@ -645,7 +643,7 @@ export component WathaeqViewer inherits Rectangle {
                     alignment: start;
 
                     IconButton {
-                        icon: WathaeqIcons.sidebar;
+                        icon: AppIcons.sidebar;
                         directional: true;
                         text: root.rtl ? "الشريط الجانبي" : "Sidebar";
                         checkable: true;
@@ -688,13 +686,13 @@ export component WathaeqViewer inherits Rectangle {
                             padding: 1px;
                             spacing: 2px;
                             IconButton {
-                                icon: WathaeqIcons.reader;
+                                icon: AppIcons.reader;
                                 text: root.rtl ? "وضع القراءة" : "Reader mode";
                                 checked: !root.organize-mode;
                                 clicked => { root.organize-mode = false; }
                             }
                             IconButton {
-                                icon: WathaeqIcons.organize;
+                                icon: AppIcons.organize;
                                 text: root.rtl ? "وضع التنظيم" : "Organize mode";
                                 checked: root.organize-mode;
                                 clicked => { root.organize-mode = true; }
@@ -829,14 +827,14 @@ export component WathaeqViewer inherits Rectangle {
                     }
 
                     IconButton {
-                        icon: WathaeqIcons.single-page;
+                        icon: NavIcons.single-page;
                         text: root.rtl ? "صفحة واحدة / تمرير متواصل" : "Single page / continuous scroll";
                         checkable: true;
                         checked <=> root.single-page-mode;
                     }
 
                     IconButton {
-                        icon: WathaeqIcons.rotate-cw;
+                        icon: EditIcons.rotate-cw;
                         text: root.rtl ? "تدوير العرض" : "Rotate view";
                         shortcut: "Ctrl+R";
                         clicked => { root.step-rotation(false); }
@@ -855,12 +853,12 @@ export component WathaeqViewer inherits Rectangle {
                     }
 
                     IconButton {
-                        icon: WathaeqIcons.arrow-up;
+                        icon: EditIcons.move-up;
                         text: root.rtl ? "النتيجة السابقة" : "Previous match";
                         clicked => { root.search(true); }
                     }
                     IconButton {
-                        icon: WathaeqIcons.arrow-down;
+                        icon: EditIcons.move-down;
                         text: root.rtl ? "النتيجة التالية" : "Next match";
                         shortcut: "Enter";
                         clicked => { root.search(false); }
@@ -876,8 +874,8 @@ export component WathaeqViewer inherits Rectangle {
                     // tooltip says what was found; a press opens the details.
                     StateButton {
                         icon: root.security-danger
-                            ? WathaeqIcons.shield-alert
-                            : (root.security-state == 1 ? WathaeqIcons.shield-unverified : WathaeqIcons.shield-check);
+                            ? StateIcons.shield-alert
+                            : (root.security-state == 1 ? StateIcons.shield-unverified : StateIcons.shield-check);
                         ink: root.security-danger
                             ? root.accent-coral
                             : (root.security-state == 1 ? root.accent-amber : root.accent-green);
@@ -886,27 +884,27 @@ export component WathaeqViewer inherits Rectangle {
                     }
 
                     IconButton {
-                        icon: WathaeqIcons.copy;
+                        icon: EditIcons.copy;
                         text: root.rtl ? "نسخ" : "Copy";
                         shortcut: "Ctrl+C";
                         clicked => { root.copy(); }
                     }
 
                     if !root.hosted-chrome: IconButton {
-                        icon: root.dark ? WathaeqIcons.sun : WathaeqIcons.moon;
+                        icon: root.dark ? AppIcons.sun : AppIcons.moon;
                         text: root.rtl ? "المظهر" : "Toggle dark theme";
                         clicked => { root.dark = !root.dark; }
                     }
 
                     IconButton {
-                        icon: WathaeqIcons.night-paper;
+                        icon: AppIcons.night-paper;
                         text: root.rtl ? "ورق ليلي" : "Night paper contrast";
                         checkable: true;
                         checked <=> root.invert-paper;
                     }
 
                     if !root.hosted-chrome: IconButton {
-                        icon: WathaeqIcons.language;
+                        icon: AppIcons.language;
                         text: root.rtl ? "Switch to English" : "التبديل إلى العربية";
                         clicked => { root.rtl = !root.rtl; }
                     }
@@ -983,7 +981,7 @@ export component WathaeqViewer inherits Rectangle {
                     alignment: center;
 
                     IconButton {
-                        icon: WathaeqIcons.undo;
+                        icon: EditIcons.undo;
                         directional: true;
                         enabled: root.can-undo;
                         text: root.rtl ? "تراجع" : "Undo";
@@ -991,7 +989,7 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.organize-undo(); }
                     }
                     IconButton {
-                        icon: WathaeqIcons.redo;
+                        icon: EditIcons.redo;
                         directional: true;
                         enabled: root.can-redo;
                         text: root.rtl ? "إعادة" : "Redo";
@@ -999,12 +997,12 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.organize-redo(); }
                     }
                     IconButton {
-                        icon: WathaeqIcons.rotate-ccw;
+                        icon: EditIcons.rotate-ccw;
                         text: root.rtl ? "تدوير يسار 90°" : "Rotate 90° CCW";
                         clicked => { root.organize-rotate(-90); }
                     }
                     IconButton {
-                        icon: WathaeqIcons.rotate-cw;
+                        icon: EditIcons.rotate-cw;
                         text: root.rtl ? "تدوير يمين 90°" : "Rotate 90° CW";
                         clicked => { root.organize-rotate(90); }
                     }
@@ -1021,7 +1019,7 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.organize-move(1); }
                     }
                     IconButton {
-                        icon: WathaeqIcons.blank-page;
+                        icon: InsertIcons.blank-page;
                         text: root.rtl ? "إدراج صفحة فارغة" : "Insert blank page";
                         clicked => { root.organize-insert-blank(); }
                     }
@@ -1039,20 +1037,20 @@ export component WathaeqViewer inherits Rectangle {
                     alignment: end;
 
                     IconButton {
-                        icon: WathaeqIcons.inspector;
+                        icon: AppIcons.inspector;
                         text: root.rtl ? "خصائص: العلامة المائية والترقيم والتصدير" : "Inspector: overlays and export";
                         checkable: true;
                         checked <=> root.inspector-open;
                     }
                     IconButton {
-                        icon: root.save-compact ? WathaeqIcons.save-compact : WathaeqIcons.save-incremental;
+                        icon: root.save-compact ? AppIcons.save-compact : AppIcons.save-incremental;
                         text: root.save-compact
                             ? (root.rtl ? "وضع الحفظ: مضغوط (التبديل إلى تراكمي)" : "Save mode: Compact (switch to Incremental)")
                             : (root.rtl ? "وضع الحفظ: تراكمي (التبديل إلى مضغوط)" : "Save mode: Incremental (switch to Compact)");
                         clicked => { root.save-compact = !root.save-compact; }
                     }
                     if root.doc-encrypted: IconButton {
-                        icon: root.allow-decrypt-save ? WathaeqIcons.unlock : AppIcons.lock;
+                        icon: root.allow-decrypt-save ? AppIcons.unlock : AppIcons.lock;
                         text: root.rtl ? "تأكيد حفظ نسخة غير مشفرة بوضع مضغوط" : "Confirm saving an unencrypted Compact copy";
                         checkable: true;
                         checked <=> root.allow-decrypt-save;
@@ -1064,7 +1062,7 @@ export component WathaeqViewer inherits Rectangle {
                     }
                     // The view's primary action keeps its label.
                     IconLabelButton {
-                        icon: WathaeqIcons.save;
+                        icon: AppIcons.save;
                         label: root.rtl ? "حفظ" : "Save";
                         shortcut: "Ctrl+S";
                         primary: true;
@@ -1145,7 +1143,7 @@ export component WathaeqViewer inherits Rectangle {
                         }
                     }
                     IconButton {
-                        icon: WathaeqIcons.close;
+                        icon: AppIcons.close;
                         text: root.rtl ? "إلغاء" : "Cancel";
                         shortcut: "Esc";
                         clicked => { root.pending-link-url = ""; }
@@ -1299,7 +1297,7 @@ export component WathaeqViewer inherits Rectangle {
                             spacing: 2px;
                             alignment: start;
                             IconButton {
-                                icon: WathaeqIcons.thumbnails;
+                                icon: NavIcons.thumbnails;
                                 text: root.rtl ? "مصغرات الصفحات" : "Page thumbnails";
                                 checked: root.sidebar-tab == 0;
                                 clicked => { root.sidebar-tab = 0; }
@@ -1503,7 +1501,7 @@ export component WathaeqViewer inherits Rectangle {
                                     // Never a check for a signature that was not verified.
                                     StateIcon {
                                         state: sig.verified ? StateKind.signed : StateKind.custom;
-                                        icon: sig.verified ? AppIcons.check : (sig.whole-doc ? WathaeqIcons.shield-unverified : AppIcons.warning);
+                                        icon: sig.verified ? AppIcons.check : (sig.whole-doc ? StateIcons.shield-unverified : AppIcons.warning);
                                         color: sig.verified
                                             ? root.accent-green
                                             : (sig.whole-doc ? root.accent-amber : root.accent-coral);
@@ -1699,12 +1697,12 @@ export component WathaeqViewer inherits Rectangle {
                                 spacing: 2px;
                                 alignment: center;
                                 IconButton {
-                                    icon: WathaeqIcons.rotate-ccw;
+                                    icon: EditIcons.rotate-ccw;
                                     text: root.rtl ? ("تدوير الصفحة " + (card.page-index + 1) + " يسار 90°") : ("Rotate page " + (card.page-index + 1) + " 90° CCW");
                                     clicked => { root.organize-rotate-page(card.page-index, -90); }
                                 }
                                 IconButton {
-                                    icon: WathaeqIcons.rotate-cw;
+                                    icon: EditIcons.rotate-cw;
                                     text: root.rtl ? ("تدوير الصفحة " + (card.page-index + 1) + " يمين 90°") : ("Rotate page " + (card.page-index + 1) + " 90° CW");
                                     clicked => { root.organize-rotate-page(card.page-index, 90); }
                                 }
@@ -1835,13 +1833,13 @@ export component WathaeqViewer inherits Rectangle {
                                 clicked => { root.watermark-angle = 45; }
                             }
                             IconButton {
-                                icon: WathaeqIcons.behind;
+                                icon: FormatIcons.behind;
                                 text: root.rtl ? "خلف المحتوى" : "Behind content";
                                 checkable: true;
                                 checked <=> root.watermark-behind;
                             }
                             IconButton {
-                                icon: WathaeqIcons.tile;
+                                icon: FormatIcons.tile;
                                 text: root.rtl ? "تكرار على الصفحة" : "Tile across the page";
                                 checkable: true;
                                 checked <=> root.watermark-tile;
@@ -1850,7 +1848,7 @@ export component WathaeqViewer inherits Rectangle {
                         HorizontalLayout {
                             spacing: 6px;
                             IconLabelButton {
-                                icon: WathaeqIcons.stamp;
+                                icon: InsertIcons.stamp;
                                 label: root.rtl ? "تطبيق العلامة" : "Apply Watermark";
                                 clicked => {
                                     root.organize-apply-watermark(
@@ -1885,7 +1883,7 @@ export component WathaeqViewer inherits Rectangle {
                             placeholder-text: "DOC-";
                         }
                         IconLabelButton {
-                            icon: WathaeqIcons.numbering;
+                            icon: InsertIcons.page-numbers;
                             label: root.rtl ? "تطبيق ترقيم بيتس" : "Apply Bates Stamp";
                             clicked => { root.organize-apply-bates(root.bates-prefix, root.bates-start); }
                         }
@@ -2119,7 +2117,7 @@ export component WathaeqViewer inherits Rectangle {
                         HorizontalLayout {
                             spacing: 6px;
                             IconLabelButton {
-                                icon: WathaeqIcons.crop;
+                                icon: EditIcons.crop;
                                 label: root.rtl ? "تطبيق القص البصري" : "Apply Visual Crop";
                                 clicked => {
                                     root.organize-crop-rect(
@@ -2161,7 +2159,7 @@ export component WathaeqViewer inherits Rectangle {
                             value <=> root.crop-margin-pt;
                         }
                         IconLabelButton {
-                            icon: WathaeqIcons.margins;
+                            icon: FormatIcons.margins;
                             label: root.rtl ? "قص بالهامش الموحّد" : "Apply Uniform Margin";
                             clicked => { root.organize-crop-margins(root.crop-margin-pt); }
                         }
@@ -2241,7 +2239,7 @@ export component WathaeqViewer inherits Rectangle {
                                         y: (parent.height - self.height) / 2;
                                         width: 14px;
                                         height: 14px;
-                                        icon: WathaeqIcons.grip;
+                                        icon: EditIcons.grip;
                                         color: root.ink-muted;
                                     }
                                     Text {
@@ -2268,7 +2266,7 @@ export component WathaeqViewer inherits Rectangle {
                                         clicked => { root.organize-merge-move(mi, 1); }
                                     }
                                     IconButton {
-                                        icon: WathaeqIcons.close;
+                                        icon: AppIcons.close;
                                         destructive: true;
                                         text: root.rtl ? "إزالة من قائمة الدمج" : "Remove from the merge queue";
                                         clicked => { root.organize-merge-remove(mi); }
@@ -2277,7 +2275,7 @@ export component WathaeqViewer inherits Rectangle {
                             }
                         }
                         if root.merge-sources.length > 0: IconLabelButton {
-                            icon: WathaeqIcons.merge;
+                            icon: EditIcons.merge;
                             label: root.rtl ? "دمج الملفات بالترتيب" : "Merge Queued In Order";
                             clicked => { root.organize-merge-apply(); }
                         }
@@ -2324,7 +2322,7 @@ export component WathaeqViewer inherits Rectangle {
                             placeholder-text: root.rtl ? "بادئة اختيارية (مثال: ص-)" : "Optional prefix (e.g. A-)";
                         }
                         IconLabelButton {
-                            icon: WathaeqIcons.label;
+                            icon: InsertIcons.label;
                             label: root.rtl ? "تطبيق التسميات" : "Apply Page Labels";
                             clicked => { root.organize-set-labels(root.label-style, root.label-prefix); }
                         }
@@ -2389,13 +2387,13 @@ export component WathaeqViewer inherits Rectangle {
                         HorizontalLayout {
                             spacing: 6px;
                             IconButton {
-                                icon: WathaeqIcons.transparent;
+                                icon: FormatIcons.transparent;
                                 text: root.rtl ? "خلفية شفافة" : "Transparent background";
                                 checkable: true;
                                 checked <=> root.export-transparent;
                             }
                             IconButton {
-                                icon: WathaeqIcons.grayscale;
+                                icon: FormatIcons.grayscale;
                                 text: root.rtl ? "رمادي" : "Grayscale";
                                 checkable: true;
                                 checked <=> root.export-grayscale;
@@ -2462,7 +2460,7 @@ export component WathaeqViewer inherits Rectangle {
                             spacing: 6px;
                             // The dialog's primary action keeps its label.
                             IconLabelButton {
-                                icon: WathaeqIcons.unlock;
+                                icon: AppIcons.unlock;
                                 label: root.rtl ? "فتح" : "Unlock";
                                 primary: true;
                                 clicked => { root.unlock-password(pw-input.text); }
@@ -2529,7 +2527,7 @@ export component WathaeqViewer inherits Rectangle {
                             vertical-alignment: center;
                         }
                         IconButton {
-                            icon: WathaeqIcons.close;
+                            icon: AppIcons.close;
                             text: root.rtl ? "إغلاق" : "Close";
                             shortcut: "Esc";
                             clicked => { root.security-popover-open = false; }
@@ -2577,7 +2575,7 @@ export component WathaeqViewer inherits Rectangle {
                     StateIcon {
                         y: (parent.height - self.height) / 2;
                         state: StateKind.custom;
-                        icon: WathaeqIcons.read-only;
+                        icon: StateIcons.read-only;
                         color: root.ink-muted;
                         text: root.rtl ? "وثائق · قراءة آمنة" : "Wathaeq · Read-only safe mode";
                     }
