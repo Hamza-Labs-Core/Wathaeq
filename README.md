@@ -72,3 +72,5 @@ Start at [`docs/SPEC.md`](docs/SPEC.md) for the full specification suite:
 Wathaeq code is distributed under [MPL-2.0](LICENSE). All crate dependencies are enforced by [`deny.toml`](deny.toml) to be MPL-2.0 or permissive (MIT, Apache-2.0, BSD, Zlib, ISC, Unicode-3.0, OFL)—zero GPL or AGPL dependencies.
 
 Slint is used under its royalty-free license (`LicenseRef-Slint-Royalty-free-2.0`). The standalone viewer includes the `AboutSlint` widget in its About dialog; applications embedding `wathaeq-slint` must meet [Slint's license terms](https://slint.dev/pricing.html).
+
+The viewer's toolbar buttons and states are icons with tooltips from Maktab-Kit 0.2.0 (`IconButton`, `StateIcon`). A host that embeds `WathaeqViewer` compiles it with Maktab-Kit v0.2.0 as its `maktab-kit` library and places one `TooltipLayer { width: 100%; height: 100%; }` last in its window, so the tooltips show; the standalone window already does. The kit's controls need no desktop backend.

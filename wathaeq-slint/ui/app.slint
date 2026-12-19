@@ -11,10 +11,11 @@ import {
     SignatureEntry,
     WathaeqViewer,
 } from "viewer.slint";
-import { TitleBar, ChromeKeys, ResizeFrame, Tokens, Accents, KitText, PaletteItem } from "@maktab-kit/kit.slint";
+import { TitleBar, ChromeKeys, ResizeFrame, Tokens, Accents, KitText, PaletteItem, TooltipLayer, TooltipState } from "@maktab-kit/kit.slint";
 
-// The globals the app sets from Rust (and the chrome strings, which tests look controls up by).
-export { Tokens, Accents, KitText, PaletteItem }
+// The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
+// the tooltip state, which tests read the shown tooltip from).
+export { Tokens, Accents, KitText, PaletteItem, TooltipState }
 
 export component ViewerWindow inherits Window {
     title: "وثائق  ·  Wathaeq";
@@ -267,6 +268,11 @@ export component ViewerWindow inherits Window {
     ResizeFrame {
         enabled: root.custom-chrome && !root.maximized;
         chrome(action) => { root.chrome(action); }
+    }
+    // The window's one tooltip bubble, for every icon button and state icon, above everything.
+    TooltipLayer {
+        width: 100%;
+        height: 100%;
     }
 
 
