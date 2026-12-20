@@ -2635,7 +2635,7 @@ dependencies = [
 [[package]]
 name = "maktab-kit"
 version = "0.7.0"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?branch=console-and-sign-retry#4ba9aef600f2f06d88f38e315a777e42195b7527"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?branch=console-and-sign-retry#07432fcbf0cf8c17f4b0fbbea9614241b1c41e1e"
 dependencies = [
  "slint",
  "windows-sys 0.61.2",
