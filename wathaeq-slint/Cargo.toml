@@ -20,7 +20,7 @@ slint.workspace = true
 arboard = { workspace = true, optional = true }
 # Tokens, title bar and window behaviour. Without its `winit` feature, so embedding the viewer
 # never forces a desktop backend; the standalone app turns it on.
-maktab-kit.workspace = true
+maktab-kit = { workspace = true, features = ["slint"] }
 tracing.workspace = true
 
 [build-dependencies]
