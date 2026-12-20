@@ -514,6 +514,7 @@ pub(crate) fn scan_security(pdf: &Pdf, raw_bytes: &[u8], limits: Limits) -> Secu
     }
 
     tracing::info!(
+        name: "wathaeq.security_scan",
         js = report.javascript_count,
         xfa = report.has_xfa,
         blocked = report.blocked_actions.len(),
