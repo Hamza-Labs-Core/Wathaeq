@@ -28,6 +28,27 @@ pub const PARTIAL_NOTICE: &str = "Part of a page in view couldn't be shown";
 /// Arabic partial-render banner text (matching `Nosos`).
 pub const PARTIAL_NOTICE_AR: &str = "تعذّر عرض جزء من إحدى الصفحات الظاهرة";
 
+/// Maximum per-edge bleed pixels accepted by [`render_region_checked`].
+pub const MAX_REGION_BLEED_PX: u8 = 16;
+
+/// Maximum full-page device-pixel axis computed as checked geometry for region tiling.
+pub const MAX_REGION_PAGE_AXIS_PX: u32 = 32_768;
+
+/// Bounded device-pixel region on a rotated page for tiled rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RegionPx {
+    /// Left X origin of the interior tile in full rotated page device pixels.
+    pub left: u32,
+    /// Top Y origin of the interior tile in full rotated page device pixels.
+    pub top: u32,
+    /// Interior tile width in device pixels (must be `>= 1`).
+    pub width: u32,
+    /// Interior tile height in device pixels (must be `>= 1`).
+    pub height: u32,
+    /// Per-edge bleed pixels rendered around the interior and clipped back before returning.
+    pub bleed: u8,
+}
+
 /// Options controlling how a page is rasterized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RenderOptions {
@@ -345,6 +366,71 @@ fn compute_bounded_dimensions(
     Ok((width as u16, height as u16, final_scale, clamped))
 }
 
+/// Compute checked full rotated page geometry `(full_w, full_h, final_scale, clamped)` for
+/// bounded region tiling without allocating a page-sized backing surface.
+fn compute_region_page_dimensions(
+    base_w: f64,
+    base_h: f64,
+    requested_scale: f64,
+    max_scale: f64,
+) -> Result<(u32, u32, f64, bool)> {
+    if !base_w.is_finite() || !base_h.is_finite() || base_w <= 0.0 || base_h <= 0.0 {
+        return Err(Error::InvalidPdf(
+            "page has non-finite or non-positive dimensions".to_string(),
+        ));
+    }
+    if !requested_scale.is_finite() || requested_scale <= 0.0 {
+        return Err(Error::InvalidPdf(
+            "render scale must be finite and positive".to_string(),
+        ));
+    }
+
+    let max_axis = f64::from(MAX_REGION_PAGE_AXIS_PX);
+    let mut eff_scale = requested_scale.min(max_scale);
+    let mut clamped = requested_scale > max_scale + 1e-6;
+
+    let max_axis_scale = (max_axis / base_w).min(max_axis / base_h);
+    if eff_scale > max_axis_scale {
+        eff_scale = max_axis_scale;
+        clamped = true;
+    }
+
+    let width = if clamped {
+        (base_w * eff_scale).floor()
+    } else {
+        (base_w * eff_scale).round()
+    }
+    .clamp(1.0, max_axis) as u32;
+
+    let height = if clamped {
+        (base_h * eff_scale).floor()
+    } else {
+        (base_h * eff_scale).round()
+    }
+    .clamp(1.0, max_axis) as u32;
+
+    let final_scale = (f64::from(width) / base_w).min(f64::from(height) / base_h);
+    Ok((width, height, final_scale, clamped))
+}
+
+/// Compute checked full rotated page dimensions `(width_px, height_px, resolution_clamped)`
+/// for region tiling without allocating a page-sized backing surface.
+pub fn region_page_dimensions(
+    doc: &Document,
+    page: usize,
+    scale: f32,
+    rotation: u16,
+) -> Result<(u32, u32, bool)> {
+    let info = doc.page_info(page)?;
+    let norm_rot = rotation % 360;
+    let swap_axes = matches!(norm_rot, 90 | 270);
+    let base_w = if swap_axes { info.height } else { info.width } as f64;
+    let base_h = if swap_axes { info.width } else { info.height } as f64;
+    let (w, h, _, clamped) =
+        compute_region_page_dimensions(base_w, base_h, f64::from(scale), 32.0)?;
+    Ok((w, h, clamped))
+}
+
 fn push_unique(vec: &mut Vec<PartialReason>, reason: PartialReason) {
     if !vec.contains(&reason) {
         vec.push(reason);
@@ -556,6 +642,296 @@ fn render_checked_with_cache_max_scale<'a>(
     Ok(Rendered {
         width: u32::from(width),
         height: u32::from(height),
+        rgba,
+        partial,
+        resolution_clamped,
+        reasons,
+    })
+}
+
+/// Render a bounded device-pixel region of `page` at `scale` pixels-per-point under
+/// `doc.limits()`, checking `cancel`.
+///
+/// Allocates only `tile_w + 2 * bleed` by `tile_h + 2 * bleed` pixels, translates the page
+/// transform by the negative expanded tile origin, and clips back to the requested interior.
+#[tracing::instrument(
+    level = "debug",
+    skip(doc, cancel),
+    fields(
+        page,
+        scale,
+        rot = options.rotation,
+        left = region.left,
+        top = region.top,
+        w = region.width,
+        h = region.height,
+        bleed = region.bleed
+    )
+)]
+pub fn render_region_checked(
+    doc: &Document,
+    page: usize,
+    scale: f32,
+    options: RenderOptions,
+    region: RegionPx,
+    cancel: &AtomicBool,
+) -> Result<Rendered> {
+    let cache = RenderCache::new();
+    render_region_checked_with_cache(doc, page, scale, options, region, cancel, &cache)
+}
+
+/// Render a bounded device-pixel region of `page` reusing a shared [`RenderCache`].
+///
+/// Full rotated page bounds are computed strictly as checked geometry. The render context
+/// and pixmap are sized only to `(clip_w + 2 * bleed) * (clip_h + 2 * bleed)` and checked
+/// against `doc.limits().max_render_pixels`. Preflight op, XObject-depth, image-pixel and
+/// stream budgets are enforced identically to [`render_checked_with_cache`].
+pub fn render_region_checked_with_cache<'a>(
+    doc: &'a Document,
+    page: usize,
+    scale: f32,
+    options: RenderOptions,
+    region: RegionPx,
+    cancel: &AtomicBool,
+    cache: &RenderCache<'a>,
+) -> Result<Rendered> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    if region.width == 0 || region.height == 0 {
+        return Err(Error::InvalidPdf(
+            "render region width and height must be positive".to_string(),
+        ));
+    }
+    if region.bleed > MAX_REGION_BLEED_PX {
+        return Err(Error::InvalidPdf(format!(
+            "render region bleed {} exceeds maximum {}",
+            region.bleed, MAX_REGION_BLEED_PX
+        )));
+    }
+    region
+        .left
+        .checked_add(region.width)
+        .ok_or_else(|| Error::InvalidPdf("render region left + width overflow".to_string()))?;
+    region
+        .top
+        .checked_add(region.height)
+        .ok_or_else(|| Error::InvalidPdf("render region top + height overflow".to_string()))?;
+
+    let info = doc.page_info(page)?;
+    let raw_page = &doc.raw_pdf().pages()[page];
+
+    let norm_rot = options.rotation % 360;
+    let swap_axes = matches!(norm_rot, 90 | 270);
+    let base_w = if swap_axes { info.height } else { info.width } as f64;
+    let base_h = if swap_axes { info.width } else { info.height } as f64;
+
+    let (full_w, full_h, eff_scale, resolution_clamped) =
+        compute_region_page_dimensions(base_w, base_h, f64::from(scale), 32.0)?;
+
+    if region.left >= full_w || region.top >= full_h {
+        return Err(Error::InvalidPdf(
+            "render region origin lies outside rotated page bounds".to_string(),
+        ));
+    }
+
+    let clip_w = region.width.min(full_w - region.left);
+    let clip_h = region.height.min(full_h - region.top);
+    let bleed_u32 = u32::from(region.bleed);
+    let pad = bleed_u32
+        .checked_mul(2)
+        .ok_or_else(|| Error::BudgetExceeded("render region bleed overflow".to_string()))?;
+    let exp_w_u32 = clip_w
+        .checked_add(pad)
+        .ok_or_else(|| Error::BudgetExceeded("render region width overflow".to_string()))?;
+    let exp_h_u32 = clip_h
+        .checked_add(pad)
+        .ok_or_else(|| Error::BudgetExceeded("render region height overflow".to_string()))?;
+
+    let exp_w = u16::try_from(exp_w_u32)
+        .map_err(|_| Error::BudgetExceeded("render region width exceeds u16::MAX".to_string()))?;
+    let exp_h = u16::try_from(exp_h_u32)
+        .map_err(|_| Error::BudgetExceeded("render region height exceeds u16::MAX".to_string()))?;
+
+    let exp_pixels = u64::from(exp_w_u32)
+        .checked_mul(u64::from(exp_h_u32))
+        .ok_or_else(|| Error::BudgetExceeded("render region pixel count overflow".to_string()))?;
+    let max_pixels = doc.limits().max_render_pixels.max(1) as u64;
+    if exp_pixels > max_pixels {
+        return Err(Error::BudgetExceeded(format!(
+            "render region ({exp_w}x{exp_h} = {exp_pixels} px) exceeds max_render_pixels ({max_pixels})"
+        )));
+    }
+    let _exp_bytes = usize::try_from(exp_pixels)
+        .ok()
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| Error::BudgetExceeded("render region byte size overflow".to_string()))?;
+
+    let mut reasons = Vec::new();
+    if resolution_clamped {
+        push_unique(&mut reasons, PartialReason::PixelBudgetClamped);
+        tracing::warn!(
+            page,
+            requested_scale = scale,
+            clamped_scale = eff_scale,
+            full_w,
+            full_h,
+            "clamped region page resolution to axis ceiling"
+        );
+    }
+
+    let preflight = preflight_page(raw_page, doc.limits(), Some(cancel))?;
+    for v in &preflight.violations {
+        let reason = match v {
+            PreflightViolation::DecodeBudget => PartialReason::DecodeBudget,
+            PreflightViolation::ImageTooLarge => PartialReason::ImageTooLarge,
+            PreflightViolation::OpBudget => PartialReason::OpBudget,
+            PreflightViolation::XObjectDepth => PartialReason::XObjectDepth,
+        };
+        push_unique(&mut reasons, reason);
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+
+    let skip_interpret = preflight.has_render_violation();
+
+    let mut ctx = RenderContext::new(exp_w, exp_h);
+    let warning_reasons: Arc<Mutex<Vec<PartialReason>>> = Arc::new(Mutex::new(Vec::new()));
+
+    if !skip_interpret {
+        let sink_ref = Arc::clone(&warning_reasons);
+        let interpreter_settings = InterpreterSettings {
+            warning_sink: Arc::new(move |warn| {
+                let reason = match warn {
+                    InterpreterWarning::UnsupportedFont => PartialReason::UnsupportedFont,
+                    InterpreterWarning::ImageDecodeFailure => PartialReason::ImageDecodeFailure,
+                    InterpreterWarning::UnresolvedAnnotationAppearance => {
+                        PartialReason::UnresolvedAnnotationAppearance
+                    }
+                    _ => PartialReason::UnknownWarning,
+                };
+                if let Ok(mut guard) = sink_ref.lock() {
+                    if !guard.contains(&reason) {
+                        guard.push(reason);
+                    }
+                }
+            }),
+            ..InterpreterSettings::default()
+        };
+
+        let view_rot_transform = match norm_rot {
+            90 => {
+                Affine::translate((f64::from(full_w), 0.0))
+                    * Affine::rotate(std::f64::consts::FRAC_PI_2)
+            }
+            180 => {
+                Affine::translate((f64::from(full_w), f64::from(full_h)))
+                    * Affine::rotate(std::f64::consts::PI)
+            }
+            270 => {
+                Affine::translate((0.0, f64::from(full_h)))
+                    * Affine::rotate(-std::f64::consts::FRAC_PI_2)
+            }
+            _ => Affine::IDENTITY,
+        };
+
+        let page_transform = view_rot_transform
+            * Affine::scale_non_uniform(eff_scale, eff_scale)
+            * raw_page.initial_transform(true).to_kurbo();
+
+        let exp_left = i64::from(region.left) - i64::from(bleed_u32);
+        let exp_top = i64::from(region.top) - i64::from(bleed_u32);
+        let tile_transform =
+            Affine::translate((-(exp_left as f64), -(exp_top as f64))) * page_transform;
+
+        let render_settings = RenderSettings::default();
+        render_into(
+            raw_page,
+            cache,
+            &interpreter_settings,
+            &render_settings,
+            &mut ctx,
+            tile_transform,
+        );
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+
+    ctx.flush();
+    let mut pixmap = Pixmap::new(exp_w, exp_h);
+    let mut resources = Resources::default();
+    let target_bg = if options.transparent_bg {
+        TRANSPARENT
+    } else {
+        WHITE
+    };
+    ctx.render_with(
+        &mut pixmap,
+        &mut resources,
+        RasterizerSettings {
+            target_init: TargetInit::Clear(target_bg),
+            ..Default::default()
+        },
+    );
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+
+    let interior_bytes = (clip_w as usize)
+        .checked_mul(clip_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| Error::BudgetExceeded("tile interior byte size overflow".to_string()))?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(interior_bytes)
+        .map_err(|_| Error::BudgetExceeded("tile interior allocation failed".to_string()))?;
+
+    let src = pixmap.data_as_u8_slice();
+    let src_stride = (exp_w as usize) * 4;
+    let dst_stride = (clip_w as usize) * 4;
+    let bleed_px = region.bleed as usize;
+    let x_off = bleed_px * 4;
+    for row in 0..(clip_h as usize) {
+        let start = (row + bleed_px) * src_stride + x_off;
+        rgba.extend_from_slice(&src[start..start + dst_stride]);
+    }
+
+    if options.transparent_bg {
+        unpremultiply_rgba(&mut rgba);
+    }
+    if options.invert_paper && !options.transparent_bg {
+        apply_smart_invert(&mut rgba);
+    }
+    if options.grayscale {
+        apply_grayscale(&mut rgba);
+    }
+
+    if let Ok(guard) = warning_reasons.lock() {
+        for &r in guard.iter() {
+            push_unique(&mut reasons, r);
+        }
+    }
+    let partial = reasons.iter().any(|r| r.omits_content());
+
+    tracing::debug!(
+        page,
+        left = region.left,
+        top = region.top,
+        width = clip_w,
+        height = clip_h,
+        bleed = region.bleed,
+        partial,
+        resolution_clamped,
+        "page region render completed"
+    );
+
+    Ok(Rendered {
+        width: clip_w,
+        height: clip_h,
         rgba,
         partial,
         resolution_clamped,
@@ -907,5 +1283,339 @@ mod export_tests {
             export_pages_to_images(&trunc_doc, None, ImageExportOptions::default(), &cancel),
             Err(Error::BudgetExceeded(_))
         ));
+    }
+
+    fn make_cropped_rotated_vector_pdf() -> Vec<u8> {
+        let mut b = PdfBuilder::new();
+        let cat = b.alloc_id();
+        let pages = b.alloc_id();
+        let page = b.alloc_id();
+        let content = b.add_object(PdfVal::Stream {
+            dict: Vec::new(),
+            data: concat!(
+                "0.12 0.35 0.78 rg 30 40 160 110 re f ",
+                "0.85 0.2 0.15 RG 4 w 50 60 140 130 re S ",
+                "0.2 0.65 0.3 rg 110 95 70 80 re f"
+            )
+            .as_bytes()
+            .to_vec(),
+        });
+        b.set_object(
+            page,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 260.0, 300.0)),
+                (b"CropBox".to_vec(), PdfVal::rect(20.0, 30.0, 240.0, 270.0)),
+                (b"Rotate".to_vec(), PdfVal::Int(90)),
+                (b"Contents".to_vec(), PdfVal::obj_ref(content)),
+            ]),
+        );
+        b.set_object(
+            pages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(page)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        b.set_object(
+            cat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+            ]),
+        );
+        b.set_catalog_id(cat);
+        b.finish_compact(Limits::standalone()).unwrap()
+    }
+
+    #[test]
+    fn region_tiles_stitch_to_whole_page_across_rotations_crop_and_zoom() {
+        let raw = make_cropped_rotated_vector_pdf();
+        let doc = Document::open(raw, Limits::standalone()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let cache = RenderCache::new();
+
+        for rotation in [0u16, 90, 180, 270] {
+            for scale in [1.0f32, 1.25] {
+                let opts = RenderOptions {
+                    rotation,
+                    ..Default::default()
+                };
+                let whole =
+                    render_checked_with_cache(&doc, 0, scale, opts, &cancel, &cache).unwrap();
+                let (full_w, full_h, clamped) =
+                    region_page_dimensions(&doc, 0, scale, rotation).unwrap();
+                assert!(!clamped);
+                assert_eq!((full_w, full_h), (whole.width, whole.height));
+
+                let mut stitched = vec![0u8; whole.rgba.len()];
+                let tile_sz = 64u32;
+                let mut top = 0u32;
+                while top < full_h {
+                    let h = tile_sz.min(full_h - top);
+                    let mut left = 0u32;
+                    while left < full_w {
+                        let w = tile_sz.min(full_w - left);
+                        let tile = render_region_checked_with_cache(
+                            &doc,
+                            0,
+                            scale,
+                            opts,
+                            RegionPx {
+                                left,
+                                top,
+                                width: w,
+                                height: h,
+                                bleed: 1,
+                            },
+                            &cancel,
+                            &cache,
+                        )
+                        .unwrap();
+                        assert_eq!((tile.width, tile.height), (w, h));
+                        assert!(!tile.partial);
+                        for row in 0..h as usize {
+                            let dst =
+                                ((top as usize + row) * full_w as usize + left as usize) * 4;
+                            let src = row * w as usize * 4;
+                            stitched[dst..dst + w as usize * 4]
+                                .copy_from_slice(&tile.rgba[src..src + w as usize * 4]);
+                        }
+                        left += w;
+                    }
+                    top += h;
+                }
+
+                let mut max_diff = 0u8;
+                for (&a, &b) in stitched.iter().zip(&whole.rgba) {
+                    max_diff = max_diff.max(a.abs_diff(b));
+                }
+                assert!(
+                    max_diff <= 2,
+                    "stitched tiles diverged from whole-page reference (rot={rotation}, scale={scale}, max_diff={max_diff})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn region_renders_32mp_page_inside_tile_budget_and_enforces_bounds_cancel_and_preflight() {
+        // 8000 x 4000 pt = 32 MP at 1x zoom (128 MP at 2x zoom), rendered under a strict
+        // per-tile pixel budget (514 * 514) that would reject any page-sized backing surface.
+        let mut b = PdfBuilder::new();
+        let cat = b.alloc_id();
+        let pages = b.alloc_id();
+        let page = b.alloc_id();
+        let content = b.add_object(PdfVal::Stream {
+            dict: Vec::new(),
+            data: b"0.15 0.35 0.75 rg 100 100 7800 3800 re f".to_vec(),
+        });
+        b.set_object(
+            page,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 8000.0, 4000.0)),
+                (b"Contents".to_vec(), PdfVal::obj_ref(content)),
+            ]),
+        );
+        b.set_object(
+            pages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(page)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        b.set_object(
+            cat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+            ]),
+        );
+        b.set_catalog_id(cat);
+        let raw = b.finish_compact(Limits::standalone()).unwrap();
+
+        let mut limits = Limits::standalone();
+        limits.max_render_pixels = 514 * 514;
+        let doc = Document::open(raw, limits).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let (fw, fh, clamped) = region_page_dimensions(&doc, 0, 2.0, 0).unwrap();
+        assert_eq!((fw, fh), (16_000, 8_000));
+        assert!(!clamped);
+
+        let tile = render_region_checked(
+            &doc,
+            0,
+            2.0,
+            RenderOptions::default(),
+            RegionPx {
+                left: 4096,
+                top: 2048,
+                width: 512,
+                height: 512,
+                bleed: 1,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!((tile.width, tile.height), (512, 512));
+        assert_eq!(tile.rgba.len(), 512 * 512 * 4);
+        assert!(!tile.partial);
+        assert!(!tile.resolution_clamped);
+        // Interior pixel must carry the blue fill, not blank white paper.
+        assert!(tile.rgba[0] < 80 && tile.rgba[2] > 150 && tile.rgba[3] == 255);
+
+        // Bounds, overflow and budget rejections.
+        for bad in [
+            RegionPx {
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 64,
+                bleed: 0,
+            },
+            RegionPx {
+                left: 0,
+                top: 0,
+                width: 64,
+                height: 64,
+                bleed: MAX_REGION_BLEED_PX + 1,
+            },
+            RegionPx {
+                left: u32::MAX,
+                top: 0,
+                width: 64,
+                height: 64,
+                bleed: 1,
+            },
+            RegionPx {
+                left: 20_000,
+                top: 0,
+                width: 64,
+                height: 64,
+                bleed: 0,
+            },
+        ] {
+            assert!(
+                render_region_checked(&doc, 0, 2.0, RenderOptions::default(), bad, &cancel)
+                    .is_err()
+            );
+        }
+        // Region exceeding max_render_pixels (514*514) is rejected with BudgetExceeded.
+        assert!(matches!(
+            render_region_checked(
+                &doc,
+                0,
+                2.0,
+                RenderOptions::default(),
+                RegionPx {
+                    left: 0,
+                    top: 0,
+                    width: 600,
+                    height: 600,
+                    bleed: 1,
+                },
+                &cancel,
+            ),
+            Err(Error::BudgetExceeded(_))
+        ));
+
+        // Cancellation returns Error::Cancelled.
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            render_region_checked(
+                &doc,
+                0,
+                1.0,
+                RenderOptions::default(),
+                RegionPx {
+                    left: 0,
+                    top: 0,
+                    width: 64,
+                    height: 64,
+                    bleed: 1,
+                },
+                &cancel,
+            ),
+            Err(Error::Cancelled)
+        ));
+
+        // Preflight violation (recursive Form XObject) surfaces PartialReason::XObjectDepth.
+        let mut rb = PdfBuilder::new();
+        let rcat = rb.alloc_id();
+        let rpages = rb.alloc_id();
+        let rpage = rb.alloc_id();
+        let form = rb.alloc_id();
+        let rres = rb.add_object(PdfVal::Dict(vec![(
+            b"XObject".to_vec(),
+            PdfVal::Dict(vec![(b"Fm0".to_vec(), PdfVal::obj_ref(form))]),
+        )]));
+        rb.set_object(
+            form,
+            PdfVal::Stream {
+                dict: vec![
+                    (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                    (b"Subtype".to_vec(), PdfVal::name(b"Form")),
+                    (b"BBox".to_vec(), PdfVal::rect(0.0, 0.0, 100.0, 100.0)),
+                    (b"Resources".to_vec(), PdfVal::obj_ref(rres)),
+                ],
+                data: b"/Fm0 Do".to_vec(),
+            },
+        );
+        let rcontent = rb.add_object(PdfVal::Stream {
+            dict: Vec::new(),
+            data: b"/Fm0 Do".to_vec(),
+        });
+        rb.set_object(
+            rpage,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(rpages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 200.0, 200.0)),
+                (b"Resources".to_vec(), PdfVal::obj_ref(rres)),
+                (b"Contents".to_vec(), PdfVal::obj_ref(rcontent)),
+            ]),
+        );
+        rb.set_object(
+            rpages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(rpage)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        rb.set_object(
+            rcat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(rpages)),
+            ]),
+        );
+        rb.set_catalog_id(rcat);
+        let rec_raw = rb.finish_compact(Limits::standalone()).unwrap();
+        let rec_doc = Document::open(rec_raw, Limits::standalone()).unwrap();
+        cancel.store(false, Ordering::Relaxed);
+        let rec_tile = render_region_checked(
+            &rec_doc,
+            0,
+            1.0,
+            RenderOptions::default(),
+            RegionPx {
+                left: 0,
+                top: 0,
+                width: 64,
+                height: 64,
+                bleed: 1,
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert!(rec_tile.partial);
+        assert!(rec_tile.reasons.contains(&PartialReason::XObjectDepth));
     }
 }
