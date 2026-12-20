@@ -5149,10 +5149,15 @@ dependencies = [
  "maktab-kit",
  "slint",
  "tracing",
+ "wathaeq-console",
  "wathaeq-core",
  "wathaeq-render",
  "wathaeq-slint",
 ]
+
+[[package]]
+name = "wathaeq-console"
+version = "0.1.4"
 
 [[package]]
 name = "wathaeq-core"

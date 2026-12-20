@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 [workspace]
-members = ["wathaeq-core", "wathaeq-render", "wathaeq-slint", "wathaeq"]
+members = ["wathaeq-core", "wathaeq-render", "wathaeq-slint", "wathaeq-console", "wathaeq"]
 exclude = ["fuzz"]
 resolver = "2"
 
@@ -32,3 +32,4 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 wathaeq-core = { version = "0.1.2", path = "wathaeq-core", default-features = false }
 wathaeq-render = { version = "0.1.2", path = "wathaeq-render" }
 wathaeq-slint = { version = "0.1.2", path = "wathaeq-slint" }
+wathaeq-console = { version = "0.1.4", path = "wathaeq-console" }

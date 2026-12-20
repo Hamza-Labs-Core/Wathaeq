@@ -24,6 +24,9 @@
 //!   wathaeq impose [--booklet] [--n-up <1|2|4|6|9>] [--scale fit|actual|shrink] [--margin <pt>] [--no-annotations] [--grayscale] [--rtl] [--paper a4|letter|legal] [--landscape] -o <out.pdf> <in.pdf>
 
 #![forbid(unsafe_code)]
+// A GUI program on Windows: starting it from the Start menu opens no console
+// window. `wathaeq_console` keeps the command line and the errors working.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 use slint::ComponentHandle;
 use std::fmt;
@@ -48,6 +51,15 @@ use wathaeq_render::{
     export_pages_to_images_with, render_checked, ImageExportOptions, RenderOptions,
 };
 use wathaeq_slint::{window_editable, window_locked_editable, Session};
+
+/// The name of the app, for the title of a message box.
+const APP: &str = "Wathaeq · وثائق";
+
+/// What the app says when it is started with no document, as from the Start
+/// menu: it has no window to show without one.
+const NO_DOCUMENT: &str = "Wathaeq opens PDF files. Open a PDF with it: right-click the file and choose Open with, or drop the file on the Wathaeq icon.
+
+وثائق يفتح ملفات PDF. افتح ملف PDF به: انقر الملف بالزر الأيمن واختر «فتح باستخدام»، أو أفلت الملف على أيقونة وثائق.";
 
 const USAGE: &str = "Usage:
   wathaeq [--lang=ar|en] [--password <pw>] [--render-png out.png --page 1 --scale 2.0] <file.pdf>
@@ -1631,10 +1643,27 @@ fn run() -> ExitCode {
         }
     }
 
+    if raw_args.is_empty() {
+        wathaeq_console::fail(APP, NO_DOCUMENT);
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    // Rendering a page to a file opens no window: its errors go to standard
+    // error alone. The errors of a start of the window may need a message
+    // box, when there is no terminal to read them in.
+    let terminal = raw_args.iter().any(|arg| arg.starts_with("--render-png"));
+    let report = |message: &str| {
+        if terminal {
+            eprintln!("{message}");
+        } else {
+            wathaeq_console::fail(APP, message);
+        }
+    };
+
     let cli = match parse_args_from(raw_args) {
         Ok(c) => c,
         Err(msg) => {
-            eprintln!("{msg}");
+            report(&msg);
             return ExitCode::from(2);
         }
     };
@@ -1644,7 +1673,7 @@ fn run() -> ExitCode {
         Ok(b) => b,
         Err(err) => {
             tracing::error!(error_kind = %err, "failed to read input PDF");
-            eprintln!("Failed to read input PDF: {err}");
+            report(&format!("Failed to read input PDF: {err}"));
             return ExitCode::from(1);
         }
     };
@@ -1776,7 +1805,7 @@ fn run() -> ExitCode {
             Ok(w) => w,
             Err(err) => {
                 tracing::error!(%err, "failed to create viewer window");
-                eprintln!("Failed to create viewer window: {err}");
+                report(&format!("Failed to create viewer window: {err}"));
                 return ExitCode::from(1);
             }
         },
@@ -1784,7 +1813,7 @@ fn run() -> ExitCode {
             let locked_bytes = match read_bounded(&cli.file, limits.max_input_bytes) {
                 Ok(b) => b,
                 Err(err) => {
-                    eprintln!("Failed to re-read encrypted PDF: {err}");
+                    report(&format!("Failed to re-read encrypted PDF: {err}"));
                     return ExitCode::from(1);
                 }
             };
@@ -1799,14 +1828,14 @@ fn run() -> ExitCode {
                 Ok(w) => w,
                 Err(err) => {
                     tracing::error!(%err, "failed to create password unlock window");
-                    eprintln!("Failed to create viewer window: {err}");
+                    report(&format!("Failed to create viewer window: {err}"));
                     return ExitCode::from(1);
                 }
             }
         }
         Err(err) => {
             tracing::error!(%err, "failed to open PDF");
-            eprintln!("Failed to open PDF: {err}");
+            report(&format!("Failed to open PDF: {err}"));
             return ExitCode::from(1);
         }
     };
@@ -1818,7 +1847,7 @@ fn run() -> ExitCode {
 
     if let Err(err) = win.run() {
         tracing::error!(%err, "viewer exited with error");
-        eprintln!("Viewer exited with error: {err}");
+        report(&format!("Viewer exited with error: {err}"));
         return ExitCode::from(1);
     }
 
@@ -1826,6 +1855,7 @@ fn run() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    wathaeq_console::attach();
     let _log_guard = init_file_logging(default_log_dir("Wathaeq"), "wathaeq.log")
         .ok()
         .flatten();
