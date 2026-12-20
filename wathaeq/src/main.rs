@@ -1644,7 +1644,8 @@ fn run() -> ExitCode {
     }
 
     if raw_args.is_empty() {
-        wathaeq_console::fail(APP, NO_DOCUMENT);
+        // Help, not an error: the box has the information icon.
+        wathaeq_console::inform(APP, NO_DOCUMENT);
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
@@ -1844,6 +1845,9 @@ fn run() -> ExitCode {
         open_external_link_safely(target.as_str());
     });
     win.set_on_device(true);
+
+    // The window outlives the terminal the app was started from.
+    wathaeq_console::detach();
 
     if let Err(err) = win.run() {
         tracing::error!(%err, "viewer exited with error");
