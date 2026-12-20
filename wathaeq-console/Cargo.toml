@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "wathaeq-console"
+description = "The terminal and the error box of the Wathaeq desktop app, a GUI program on Windows."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true

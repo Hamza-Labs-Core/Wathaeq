@@ -10,6 +10,9 @@ license.workspace = true
 wathaeq-core = { workspace = true, default-features = true }
 wathaeq-render.workspace = true
 wathaeq-slint.workspace = true
+# The console and the error box of a GUI program on Windows: the only
+# `unsafe` code of the app, kept out of this crate, which forbids it.
+wathaeq-console.workspace = true
 tracing.workspace = true
 # Native move, resize and Snap Layouts for the frameless title bar.
 maktab-kit = { workspace = true, features = ["winit"] }
