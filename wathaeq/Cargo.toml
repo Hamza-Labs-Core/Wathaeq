@@ -10,12 +10,10 @@ license.workspace = true
 wathaeq-core = { workspace = true, default-features = true }
 wathaeq-render.workspace = true
 wathaeq-slint.workspace = true
-# The console and the error box of a GUI program on Windows: the only
-# `unsafe` code of the app, kept out of this crate, which forbids it.
-wathaeq-console.workspace = true
 tracing.workspace = true
-# Native move, resize and Snap Layouts for the frameless title bar.
-maktab-kit = { workspace = true, features = ["winit"] }
+# Native move, resize, Snap Layouts and the Windows GUI-subsystem console helper
+# (the `unsafe` FFI stays in Maktab-Kit, outside this crate which forbids it).
+maktab-kit = { workspace = true, features = ["winit", "console"] }
 # `accessibility` exposes viewer controls to OS screen readers (AccessKit).
 slint = { workspace = true, features = ["backend-winit", "renderer-software", "accessibility"] }
 

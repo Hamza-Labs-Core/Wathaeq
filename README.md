@@ -42,8 +42,6 @@ Wathaeq/
 │                    # tiled/HiDPI rendering, and golden PNG verification.
 ├── wathaeq-slint/   # Embeddable Slint 1.19.1 WathaeqViewer component & coalescing
 │                    # background Session matching Bareed's light/dark theme & RTL UI.
-├── wathaeq-console/ # The terminal and the error box of the desktop app, a GUI program
-│                    # on Windows (no console window): the app's only `unsafe` code.
 ├── wathaeq/         # Standalone desktop application (winit software renderer + CLI).
 ├── fuzz/            # cargo-fuzz targets for untrusted PDF attachments.
 ├── deny.toml        # cargo-deny license policy (MPL-2.0 + permissive only).

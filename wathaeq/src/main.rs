@@ -25,7 +25,7 @@
 
 #![forbid(unsafe_code)]
 // A GUI program on Windows: starting it from the Start menu opens no console
-// window. `wathaeq_console` keeps the command line and the errors working.
+// window. `maktab_kit::console` keeps the command line and the errors working.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 use slint::ComponentHandle;
@@ -1645,7 +1645,7 @@ fn run() -> ExitCode {
 
     if raw_args.is_empty() {
         // Help, not an error: the box has the information icon.
-        wathaeq_console::inform(APP, NO_DOCUMENT);
+        maktab_kit::console::inform(APP, NO_DOCUMENT);
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
@@ -1657,7 +1657,7 @@ fn run() -> ExitCode {
         if terminal {
             eprintln!("{message}");
         } else {
-            wathaeq_console::fail(APP, message);
+            maktab_kit::console::fail(APP, message);
         }
     };
 
@@ -1847,7 +1847,7 @@ fn run() -> ExitCode {
     win.set_on_device(true);
 
     // The window outlives the terminal the app was started from.
-    wathaeq_console::detach();
+    maktab_kit::console::detach();
 
     if let Err(err) = win.run() {
         tracing::error!(%err, "viewer exited with error");
@@ -1859,7 +1859,7 @@ fn run() -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    wathaeq_console::attach();
+    maktab_kit::console::attach();
     let _log_guard = init_file_logging(default_log_dir("Wathaeq"), "wathaeq.log")
         .ok()
         .flatten();
