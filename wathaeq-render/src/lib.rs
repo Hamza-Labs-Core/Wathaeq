@@ -18,10 +18,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wathaeq_core::{
     encode_jpeg, encode_png, encode_webp_lossless, preflight_page, Document, Error, ImageFormat,
-    PreflightViolation, Result,
+    PreflightReport, PreflightViolation, Result,
 };
 
 pub use hayro::RenderCache;
+pub use wathaeq_core::PreflightReport as RegionPreflightReport;
 
 /// English partial-render banner text (matching `Nosos`).
 pub const PARTIAL_NOTICE: &str = "Part of a page in view couldn't be shown";
@@ -33,6 +34,14 @@ pub const MAX_REGION_BLEED_PX: u8 = 16;
 
 /// Maximum full-page device-pixel axis computed as checked geometry for region tiling.
 pub const MAX_REGION_PAGE_AXIS_PX: u32 = 32_768;
+
+/// Maximum pixels-per-point scale accepted by region tiling (`render_region_checked*`).
+///
+/// Unlike whole-page [`render_checked`], which caps scale at `8.0` because it allocates an
+/// entire page bitmap inside `Limits::max_render_pixels`, region tiling computes full rotated
+/// page bounds strictly as checked geometry (up to [`MAX_REGION_PAGE_AXIS_PX`] per axis) and
+/// allocates only the requested tile plus bleed, so deep zoom up to `32.0` stays bounded.
+pub const MAX_REGION_SCALE: f64 = 32.0;
 
 /// Bounded device-pixel region on a rotated page for tiled rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -427,7 +436,7 @@ pub fn region_page_dimensions(
     let base_w = if swap_axes { info.height } else { info.width } as f64;
     let base_h = if swap_axes { info.width } else { info.height } as f64;
     let (w, h, _, clamped) =
-        compute_region_page_dimensions(base_w, base_h, f64::from(scale), 32.0)?;
+        compute_region_page_dimensions(base_w, base_h, f64::from(scale), MAX_REGION_SCALE)?;
     Ok((w, h, clamped))
 }
 
@@ -649,11 +658,29 @@ fn render_checked_with_cache_max_scale<'a>(
     })
 }
 
+/// Run the page preflight budget checks once for `page`, returning a [`PreflightReport`]
+/// that can be reused across all tiles of that page via
+/// [`render_region_checked_with_preflight`].
+pub fn region_preflight(
+    doc: &Document,
+    page: usize,
+    cancel: &AtomicBool,
+) -> Result<PreflightReport> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    let _ = doc.page_info(page)?;
+    let raw_page = &doc.raw_pdf().pages()[page];
+    preflight_page(raw_page, doc.limits(), Some(cancel))
+}
+
 /// Render a bounded device-pixel region of `page` at `scale` pixels-per-point under
 /// `doc.limits()`, checking `cancel`.
 ///
 /// Allocates only `tile_w + 2 * bleed` by `tile_h + 2 * bleed` pixels, translates the page
 /// transform by the negative expanded tile origin, and clips back to the requested interior.
+/// For multi-tile rendering of the same page, prefer [`region_preflight`] once per page
+/// followed by [`render_region_checked_with_preflight`] with a shared [`RenderCache`].
 #[tracing::instrument(
     level = "debug",
     skip(doc, cancel),
@@ -682,16 +709,50 @@ pub fn render_region_checked(
 
 /// Render a bounded device-pixel region of `page` reusing a shared [`RenderCache`].
 ///
-/// Full rotated page bounds are computed strictly as checked geometry. The render context
-/// and pixmap are sized only to `(clip_w + 2 * bleed) * (clip_h + 2 * bleed)` and checked
-/// against `doc.limits().max_render_pixels`. Preflight op, XObject-depth, image-pixel and
-/// stream budgets are enforced identically to [`render_checked_with_cache`].
+/// Runs [`region_preflight`] for this call and delegates to
+/// [`render_region_checked_with_preflight`]. When rendering multiple tiles on the same page,
+/// call [`region_preflight`] once per page and pass the report to
+/// [`render_region_checked_with_preflight`] instead.
+///
+/// **Caching guidance:** keep one [`RenderCache`] per page and zoom level so adjacent tiles
+/// reuse decoded fonts and XObjects without unbounded growth. External tile caches must key
+/// entries on `(document revision, page, scale.to_bits(), rotation, all RenderOptions fields,
+/// region including bleed)`.
 pub fn render_region_checked_with_cache<'a>(
     doc: &'a Document,
     page: usize,
     scale: f32,
     options: RenderOptions,
     region: RegionPx,
+    cancel: &AtomicBool,
+    cache: &RenderCache<'a>,
+) -> Result<Rendered> {
+    let preflight = region_preflight(doc, page, cancel)?;
+    render_region_checked_with_preflight(
+        doc, page, scale, options, region, &preflight, cancel, cache,
+    )
+}
+
+/// Render a bounded device-pixel region of `page` reusing both a caller-supplied
+/// [`PreflightReport`] (from [`region_preflight`]) and a shared [`RenderCache`].
+///
+/// Full rotated page bounds are computed strictly as checked geometry up to
+/// [`MAX_REGION_SCALE`] and [`MAX_REGION_PAGE_AXIS_PX`]. The render context and pixmap are
+/// sized only to `(clip_w + 2 * bleed) * (clip_h + 2 * bleed)` and checked against
+/// `doc.limits().max_render_pixels`. Preflight op, XObject-depth, image-pixel and stream
+/// budgets are enforced identically to [`render_checked_with_cache`].
+///
+/// **Caching guidance:** reuse one [`RenderCache`] per page and zoom level across tiles of
+/// that page. Callers caching rendered tiles must key entries on `(document revision, page,
+/// scale.to_bits(), rotation, all RenderOptions fields, region including bleed)`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_region_checked_with_preflight<'a>(
+    doc: &'a Document,
+    page: usize,
+    scale: f32,
+    options: RenderOptions,
+    region: RegionPx,
+    preflight: &PreflightReport,
     cancel: &AtomicBool,
     cache: &RenderCache<'a>,
 ) -> Result<Rendered> {
@@ -727,7 +788,7 @@ pub fn render_region_checked_with_cache<'a>(
     let base_h = if swap_axes { info.width } else { info.height } as f64;
 
     let (full_w, full_h, eff_scale, resolution_clamped) =
-        compute_region_page_dimensions(base_w, base_h, f64::from(scale), 32.0)?;
+        compute_region_page_dimensions(base_w, base_h, f64::from(scale), MAX_REGION_SCALE)?;
 
     if region.left >= full_w || region.top >= full_h {
         return Err(Error::InvalidPdf(
@@ -762,10 +823,15 @@ pub fn render_region_checked_with_cache<'a>(
             "render region ({exp_w}x{exp_h} = {exp_pixels} px) exceeds max_render_pixels ({max_pixels})"
         )));
     }
-    let _exp_bytes = usize::try_from(exp_pixels)
+    if usize::try_from(exp_pixels)
         .ok()
         .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| Error::BudgetExceeded("render region byte size overflow".to_string()))?;
+        .is_none()
+    {
+        return Err(Error::BudgetExceeded(
+            "render region byte size overflow".to_string(),
+        ));
+    }
 
     let mut reasons = Vec::new();
     if resolution_clamped {
@@ -780,7 +846,6 @@ pub fn render_region_checked_with_cache<'a>(
         );
     }
 
-    let preflight = preflight_page(raw_page, doc.limits(), Some(cancel))?;
     for v in &preflight.violations {
         let reason = match v {
             PreflightViolation::DecodeBudget => PartialReason::DecodeBudget,
@@ -1617,5 +1682,128 @@ mod export_tests {
         .unwrap();
         assert!(rec_tile.partial);
         assert!(rec_tile.reasons.contains(&PartialReason::XObjectDepth));
+    }
+
+    #[test]
+    fn render_region_clamps_edges_matches_across_bleeds_clamps_scale_and_reuses_preflight() {
+        let mut b = PdfBuilder::new();
+        let cat = b.alloc_id();
+        let pages = b.alloc_id();
+        let page = b.alloc_id();
+        let content = b.add_object(PdfVal::Stream {
+            dict: Vec::new(),
+            data: b"0.2 0.4 0.8 rg 10 10 180 280 re f 0.9 0.1 0.1 RG 3 w 20 20 160 260 re S"
+                .to_vec(),
+        });
+        b.set_object(
+            page,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Page")),
+                (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+                (b"MediaBox".to_vec(), PdfVal::rect(0.0, 0.0, 200.0, 300.0)),
+                (b"Contents".to_vec(), PdfVal::obj_ref(content)),
+            ]),
+        );
+        b.set_object(
+            pages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(page)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        b.set_object(
+            cat,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+                (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+            ]),
+        );
+        b.set_catalog_id(cat);
+        let raw = b.finish_compact(Limits::standalone()).unwrap();
+        let doc = Document::open(raw, Limits::standalone()).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // Reuse one PreflightReport and one RenderCache across multiple tiles.
+        let preflight = region_preflight(&doc, 0, &cancel).unwrap();
+        assert!(!preflight.has_render_violation());
+        let cache = RenderCache::new();
+
+        // 1. Region extending past right and bottom edges clamps width and height cleanly.
+        let (full_w, full_h, clamped_1x) = region_page_dimensions(&doc, 0, 1.0, 0).unwrap();
+        assert_eq!((full_w, full_h, clamped_1x), (200, 300, false));
+        let edge_tile = render_region_checked_with_preflight(
+            &doc,
+            0,
+            1.0,
+            RenderOptions::default(),
+            RegionPx {
+                left: full_w - 37,
+                top: full_h - 29,
+                width: 128,
+                height: 128,
+                bleed: 1,
+            },
+            &preflight,
+            &cancel,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!((edge_tile.width, edge_tile.height), (37, 29));
+        assert_eq!(edge_tile.rgba.len(), 37 * 29 * 4);
+
+        // 2. Bleed 0 and bleed 16 (MAX_REGION_BLEED_PX) produce identical interior pixels to bleed 1.
+        let tile_bleed = |bleed: u8| {
+            render_region_checked_with_preflight(
+                &doc,
+                0,
+                1.0,
+                RenderOptions::default(),
+                RegionPx {
+                    left: 32,
+                    top: 40,
+                    width: 96,
+                    height: 96,
+                    bleed,
+                },
+                &preflight,
+                &cancel,
+                &cache,
+            )
+            .unwrap()
+        };
+        let b0 = tile_bleed(0);
+        let b1 = tile_bleed(1);
+        let b16 = tile_bleed(MAX_REGION_BLEED_PX);
+        assert_eq!(b0.rgba, b1.rgba, "bleed 0 differed from bleed 1");
+        assert_eq!(b16.rgba, b1.rgba, "bleed 16 differed from bleed 1");
+
+        // 3. Scale 40.0 (> MAX_REGION_SCALE) sets resolution_clamped and matches region_page_dimensions.
+        let (clamped_w, clamped_h, is_clamped) = region_page_dimensions(&doc, 0, 40.0, 0).unwrap();
+        assert!(is_clamped);
+        let expected_w = (200.0 * MAX_REGION_SCALE).floor() as u32;
+        let expected_h = (300.0 * MAX_REGION_SCALE).floor() as u32;
+        assert_eq!((clamped_w, clamped_h), (expected_w, expected_h));
+        let zoom_cache = RenderCache::new();
+        let zoom_edge = render_region_checked_with_preflight(
+            &doc,
+            0,
+            40.0,
+            RenderOptions::default(),
+            RegionPx {
+                left: clamped_w - 40,
+                top: clamped_h - 50,
+                width: 100,
+                height: 100,
+                bleed: 1,
+            },
+            &preflight,
+            &cancel,
+            &zoom_cache,
+        )
+        .unwrap();
+        assert!(zoom_edge.resolution_clamped);
+        assert!(zoom_edge.reasons.contains(&PartialReason::PixelBudgetClamped));
+        assert_eq!((zoom_edge.width, zoom_edge.height), (40, 50));
     }
 }
