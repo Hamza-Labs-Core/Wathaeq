@@ -1873,6 +1873,89 @@ pub fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_stream(out_path, |w| w.write_all(bytes))
 }
 
+/// Atomically publish `bytes` to a brand-new `out_path` WITHOUT replacing any existing file.
+///
+/// Writes to an exclusively created (`create_new(true)`) sibling temporary file, calls
+/// `sync_all()`, and publishes atomically via `std::fs::hard_link` (strictly no-replace on both
+/// Unix and Windows, returning `ErrorKind::AlreadyExists` if `out_path` already exists) before
+/// unlinking the temp file. If atomic publication fails for any reason (including `AlreadyExists`
+/// or a filesystem that does not support hard links), the temp file is removed and the error is
+/// returned — never falling back to a non-atomic direct write to `out_path`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_atomic_create_new(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_create_new_with(out_path, bytes, |src, dst| std::fs::hard_link(src, dst))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_atomic_create_new_with<F>(
+    out_path: &Path,
+    bytes: &[u8],
+    publish: F,
+) -> std::io::Result<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wathaeq");
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+
+    let mut created: Option<(PathBuf, File)> = None;
+    for attempt in 0u32..64 {
+        let candidate =
+            parent.join(format!(".{stem}.wathaeq-new-{pid}-{seq}-{nanos}-{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                created = Some((candidate, f));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary file",
+        )
+    })?;
+
+    if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp_file);
+
+    match publish(&tmp_path, out_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2346,5 +2429,55 @@ mod tests {
         )
         .expect("new object id > prev_max_id must succeed with gen 0");
         assert!(String::from_utf8_lossy(&ok[raw.len()..]).contains(&format!("{new_id} 0 obj")));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn write_atomic_create_new_publishes_retries_collisions_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "wathaeq-atomic-create-new-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("export.pdf");
+        write_atomic_create_new(&target, b"%PDF-1.7\nfirst").expect("initial atomic publish");
+        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7\nfirst");
+
+        // Existing destination MUST return AlreadyExists without clobbering or leaking temps.
+        let collision = write_atomic_create_new(&target, b"%PDF-1.7\nsecond")
+            .expect_err("existing destination must fail with AlreadyExists");
+        assert_eq!(collision.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-1.7\nfirst");
+
+        // Non-AlreadyExists hard_link failure MUST fail closed (NO non-atomic direct write to
+        // destination and NO leftover temporary file).
+        let unlinked_target = dir.join("unsupported-fs.pdf");
+        let err = write_atomic_create_new_with(&unlinked_target, b"%PDF-1.7\natomic", |_s, _d| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "hard links unsupported on target filesystem",
+            ))
+        })
+        .expect_err("non-AlreadyExists publish failure must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            !unlinked_target.exists(),
+            "must NEVER fall back to non-atomic direct write to destination"
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["export.pdf".to_string()],
+            "no temporary sibling files may remain after success, collision, or publish failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

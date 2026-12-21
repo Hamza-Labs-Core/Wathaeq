@@ -27,6 +27,7 @@ allow = [
     "Unlicense",
     "Zlib",
     "0BSD",
+    "CDLA-Permissive-2.0",
     "LicenseRef-Slint-Royalty-free-2.0",
 ]
 

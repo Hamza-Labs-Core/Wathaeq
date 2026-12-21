@@ -11,11 +11,14 @@ import {
     SignatureEntry,
     WathaeqViewer,
 } from "viewer.slint";
-import { TitleBar, ChromeKeys, ResizeFrame, Tokens, Accents, KitText, PaletteItem, TooltipLayer, TooltipState } from "@maktab-kit/kit.slint";
+import {
+    TitleBar, ChromeKeys, ResizeFrame, Tokens, Accents, KitText, PaletteItem,
+    TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons,
+} from "@maktab-kit/kit.slint";
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { Tokens, Accents, KitText, PaletteItem, TooltipState }
+export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
 
 export component ViewerWindow inherits Window {
     title: "وثائق  ·  Wathaeq";
@@ -56,6 +59,68 @@ export component ViewerWindow inherits Window {
     // The command field's filter; `organize` and `can-save` decide which commands apply.
     pure callback filter-commands([PaletteItem], string, bool, bool) -> [PaletteItem];
 
+    // In-app signed self-update banner state and callbacks (powered by Maktab-Kit).
+    in property <UpdatePhase> update-phase: UpdatePhase.idle;
+    in property <string> update-message;
+    in property <string> update-version;
+    in property <bool> update-busy: false;
+    in property <bool> update-installing: false;
+    out property <bool> viewer-has-focus: view.viewer-has-focus;
+    out property <bool> update-banner-has-focus: banner-scope.has-focus;
+    out property <bool> inline-editor-focused: view.inline-editor-focused;
+    out property <bool> inline-edit-dirty: view.inline-edit-dirty;
+    out property <bool> range-edit-dirty: view.range-edit-dirty;
+    out property <bool> has-unresolved-inline-edits: view.has-unresolved-inline-edits;
+    callback check-updates();
+    callback retry-update();
+    callback install-update();
+    callback dismiss-update();
+    callback update-lang-changed(bool);
+
+    // Focus the update banner directly (F6 / Alt+U) without synthetic Tab timers.
+    // Never transfer focus while any text input / inline editor has keyboard focus
+    // (or active IME composition), because Slint 1.19.1 focus transfer drops
+    // uncommitted desktop IME preedit instead of committing it.
+    public function focus-update-banner() -> bool {
+        if !update-banner.shown
+            || root.update-installing
+            || root.inline-editor-focused
+            || TextInputInterface.text-input-focused
+        {
+            return false;
+        }
+        banner-scope.focus();
+        return true;
+    }
+
+    // Restore keyboard focus to the document viewer unless an update install is freezing edits.
+    public function focus-viewer() {
+        if root.update-installing { return; }
+        view.focus();
+    }
+
+    // Flush any active inline LineEdit / IME composition before checking clean state for update handoff.
+    public function flush-inline-edits() -> bool {
+        return view.flush-inline-edits();
+    }
+
+    // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
+    public function mark-insert-inline-applied(path: string, range: string) {
+        view.mark-insert-inline-applied(path, range);
+    }
+    public function mark-watermark-inline-applied(text: string) {
+        view.mark-watermark-inline-applied(text);
+    }
+    public function mark-bates-inline-applied(prefix: string) {
+        view.mark-bates-inline-applied(prefix);
+    }
+    public function mark-label-inline-applied(prefix: string) {
+        view.mark-label-inline-applied(prefix);
+    }
+    public function mark-range-inline-applied(spec: string) {
+        view.mark-range-inline-applied(spec);
+    }
+
     // Open the command field (also Ctrl+K).
     public function show-palette() {
         bar.open-palette();
@@ -79,6 +144,13 @@ export component ViewerWindow inherits Window {
     }
     changed rtl => {
         Tokens.rtl = root.rtl;
+        root.update-lang-changed(root.rtl);
+    }
+    changed update-installing => {
+        if self.update-installing {
+            view.clear-editing-focus();
+            banner-scope.clear-focus();
+        }
     }
 
     in property <string> doc-title <=> view.doc-title;
@@ -124,6 +196,7 @@ export component ViewerWindow inherits Window {
     in-out property <string> insert-page-range <=> view.insert-page-range;
     in-out property <int> label-style <=> view.label-style;
     in-out property <string> label-prefix <=> view.label-prefix;
+    in-out property <string> select-range-text <=> view.select-range-text;
     in-out property <bool> dark <=> view.dark;
     in-out property <bool> invert-paper <=> view.invert-paper;
     in-out property <bool> rtl <=> view.rtl;
@@ -175,6 +248,7 @@ export component ViewerWindow inherits Window {
     callback rtl-changed <=> view.rtl-changed;
     callback toggle-outline <=> view.toggle-outline;
     callback unlock-password <=> view.unlock-password;
+    callback open-document <=> view.open-document;
     callback confirm-link <=> view.confirm-link;
     callback link(string);
     callback toggle-page-select <=> view.toggle-page-select;
@@ -230,16 +304,30 @@ export component ViewerWindow inherits Window {
             installed: root.installed;
             maximize-hovered: root.maximize-hovered;
             maximize-pressed: root.maximize-pressed;
-            chrome(action) => { root.chrome(action); }
+            chrome(action) => {
+                if !root.update-installing || action == "minimize" || action == "maximize" {
+                    root.chrome(action);
+                }
+            }
             command(id) => {
                 root.command(id);
-                view.focus();
+                if !root.update-installing {
+                    view.focus();
+                }
             }
-            launch(index) => { root.launch(index); }
+            launch(index) => {
+                if !root.update-installing {
+                    root.launch(index);
+                }
+            }
             filter(items, query) => {
                 return root.filter-commands(items, query, root.organize-mode, root.can-save);
             }
-            save => { root.organize-save(root.save-compact, root.allow-decrypt-save); }
+            save => {
+                if !root.update-installing {
+                    root.organize-save(root.save-compact, root.allow-decrypt-save);
+                }
+            }
             toggle-theme => {
                 root.dark = !root.dark;
                 Tokens.dark = root.dark;
@@ -249,14 +337,114 @@ export component ViewerWindow inherits Window {
                 Tokens.rtl = root.rtl;
             }
         }
-        view := WathaeqViewer {
+        banner-scope := FocusScope {
             x: 0px;
             y: root.custom-chrome ? Tokens.titlebar-height : 0px;
             width: root.width;
-            height: root.height - self.y;
-            hosted-chrome: root.custom-chrome;
-            about => { about-popup.show(); }
-            open-palette => { bar.open-palette(); }
+            height: update-banner.height;
+            enabled: update-banner.shown && !root.update-installing;
+            focus-on-click: false;
+            accessible-role: groupbox;
+            accessible-label: update-banner.display-message;
+            capture-key-pressed(e) => {
+                if e.text == Key.F6 {
+                    TooltipState.hide();
+                    root.focus-viewer();
+                    return accept;
+                }
+                if e.text == Key.Escape {
+                    TooltipState.hide();
+                    if (root.update-phase == UpdatePhase.checking || root.update-phase == UpdatePhase.downloading)
+                        && !root.update-installing
+                    {
+                        root.dismiss-update();
+                    }
+                    root.focus-viewer();
+                    return accept;
+                }
+                return reject;
+            }
+            key-pressed(e) => {
+                if (e.text == Key.Return || e.text == " ") && self.has-focus && !root.update-busy {
+                    if root.update-phase == UpdatePhase.available {
+                        root.install-update();
+                        return accept;
+                    }
+                    if root.update-phase == UpdatePhase.paused || root.update-phase == UpdatePhase.blocked
+                        || root.update-phase == UpdatePhase.failed || root.update-phase == UpdatePhase.relaunch-failed
+                    {
+                        root.retry-update();
+                        return accept;
+                    }
+                    if root.update-phase == UpdatePhase.latest {
+                        root.dismiss-update();
+                        root.focus-viewer();
+                        return accept;
+                    }
+                }
+                return reject;
+            }
+            update-banner := UpdateBanner {
+                width: parent.width;
+                phase: root.update-phase;
+                message: root.update-message;
+                available-version: root.update-version;
+                busy: root.update-busy;
+                check-updates => { root.retry-update(); }
+                install-update => { root.install-update(); }
+                dismiss => {
+                    root.dismiss-update();
+                    root.focus-viewer();
+                }
+            }
+            // User-reachable cancellation affordance during active check/download phases.
+            if (root.update-phase == UpdatePhase.checking || root.update-phase == UpdatePhase.downloading)
+                && !root.update-installing: IconButton {
+                x: Tokens.rtl ? 12px : parent.width - self.width - 12px;
+                y: (parent.height - self.height) / 2;
+                icon: AppIcons.close;
+                text: root.rtl ? "إلغاء التحقق من التحديثات" : "Cancel update check";
+                clicked => {
+                    root.dismiss-update();
+                    root.focus-viewer();
+                }
+            }
+            if self.has-focus && update-banner.shown: Rectangle {
+                border-width: 2px;
+                border-color: Tokens.focus;
+                background: transparent;
+            }
+        }
+        view-scope := FocusScope {
+            x: 0px;
+            y: (root.custom-chrome ? Tokens.titlebar-height : 0px) + update-banner.height;
+            width: root.width;
+            height: max(0px, root.height - self.y);
+            forward-focus: view;
+            capture-key-pressed(e) => {
+                if root.inline-editor-focused || TextInputInterface.text-input-focused {
+                    return reject;
+                }
+                if e.text == Key.F6 && root.focus-update-banner() {
+                    return accept;
+                }
+                if e.modifiers.alt && !e.modifiers.control && !e.modifiers.meta
+                    && (e.text == "u" || e.text == "U" || e.text == "ع")
+                    && root.focus-update-banner()
+                {
+                    return accept;
+                }
+                return reject;
+            }
+            view := WathaeqViewer {
+                width: 100%;
+                height: 100%;
+                hosted-chrome: root.custom-chrome;
+                update-installing: root.update-installing;
+                about => { about-popup.show(); }
+                open-palette => { bar.open-palette(); }
+                check-updates => { root.check-updates(); }
+            }
         }
     }
 
@@ -277,8 +465,8 @@ export component ViewerWindow inherits Window {
 
 
     about-popup := PopupWindow {
-        width: 360px;
-        height: 220px;
+        width: 380px;
+        height: 256px;
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
         Rectangle {
@@ -296,9 +484,21 @@ export component ViewerWindow inherits Window {
                     color: Tokens.ink;
                 }
                 AboutSlint {}
-                Button {
-                    text: root.rtl ? "إغلاق" : "Close";
-                    clicked => { about-popup.close(); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: center;
+                    Button {
+                        text: KitText.check-for-updates;
+                        enabled: !root.update-installing;
+                        clicked => {
+                            about-popup.close();
+                            root.check-updates();
+                        }
+                    }
+                    Button {
+                        text: root.rtl ? "إغلاق" : "Close";
+                        clicked => { about-popup.close(); }
+                    }
                 }
             }
         }

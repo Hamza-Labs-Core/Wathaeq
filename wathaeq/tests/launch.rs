@@ -72,13 +72,39 @@ fn an_error_reaches_standard_error_and_ends_the_app() {
     assert!(stderr(&failed).contains("Failed to read input PDF"));
 }
 
-/// Started with no document, as from the Start menu, the app says how to
-/// open one instead of ending without a word.
+/// Started with no arguments (e.g. from the Start menu or `maktab-setup --relaunch`),
+/// Wathaeq opens an empty viewer window instead of printing help and exiting with code 2.
 #[test]
-fn no_document_is_explained() {
-    let bare = run::<[&str; 0], &str>([]);
-    assert_eq!(bare.status.code(), Some(2));
-    let said = stderr(&bare);
-    assert!(said.contains("Wathaeq opens PDF files"), "{said}");
-    assert!(said.contains("Usage:"), "{said}");
+fn empty_args_launches_viewer_instead_of_exiting_with_code_2() {
+    let mut child = Command::new(EXE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let exited = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if started.elapsed() >= Duration::from_millis(750) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    if let Some(status) = exited {
+        let output = child.wait_with_output().unwrap();
+        let said = stderr(&output);
+        assert_ne!(
+            status.code(),
+            Some(2),
+            "empty args must not exit with usage code 2 (stderr: {said})"
+        );
+        assert!(
+            !said.contains("Usage:"),
+            "empty args must not dump CLI usage and exit (stderr: {said})"
+        );
+    }
 }
