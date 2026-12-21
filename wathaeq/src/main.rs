@@ -50,7 +50,10 @@ use wathaeq_core::{
 use wathaeq_render::{
     export_pages_to_images_with, render_checked, ImageExportOptions, RenderOptions,
 };
-use wathaeq_slint::{window_editable, window_locked_editable, Session};
+use wathaeq_slint::update::{
+    default_managed_install_dir, safe_default_output_dir, validate_output_path_outside_install_dir,
+};
+use wathaeq_slint::{window_editable_for_file, window_locked_editable_for_file, Session};
 
 /// The name of the app, for the title of a message box.
 const APP: &str = "Wathaeq · وثائق";
@@ -98,19 +101,33 @@ fn looks_like_negative_number(s: &str) -> bool {
 }
 
 /// Resolve a non-colliding edited output path next to `base_path`, verifying the chosen path
-/// never aliases `base_path` or any contributing imported/merged source file in `extra_inputs`.
+/// never aliases `base_path` or any contributing imported/merged source file in `extra_inputs`,
+/// and never defaults inside the managed Wathaeq installation directory.
+#[cfg(test)]
 fn resolve_safe_edited_output_path(
     base_path: &Path,
     extra_inputs: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let install_dir = default_managed_install_dir();
+    resolve_safe_edited_output_path_with_install_dir(
+        base_path,
+        extra_inputs,
+        install_dir.as_deref(),
+        false,
+    )
+}
+
+fn resolve_safe_edited_output_path_with_install_dir(
+    base_path: &Path,
+    extra_inputs: &[PathBuf],
+    install_dir: Option<&Path>,
+    rtl: bool,
 ) -> Result<PathBuf, String> {
     let stem = base_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("document");
-    let parent = base_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = safe_default_output_dir(base_path, install_dir);
 
     let collides = |candidate: &Path| -> bool {
         same_file_target(base_path, candidate)
@@ -119,11 +136,17 @@ fn resolve_safe_edited_output_path(
 
     let first = parent.join(format!("{stem}-edited.pdf"));
     if !collides(&first) {
+        if let Some(managed) = install_dir {
+            validate_output_path_outside_install_dir(&first, managed, rtl)?;
+        }
         return Ok(first);
     }
     for n in 2usize..=10_000 {
         let candidate = parent.join(format!("{stem}-edited-{n}.pdf"));
         if !collides(&candidate) && !candidate.exists() {
+            if let Some(managed) = install_dir {
+                validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
+            }
             return Ok(candidate);
         }
     }
@@ -132,21 +155,39 @@ fn resolve_safe_edited_output_path(
 
 /// Resolve a non-colliding page-image export path next to `base_path`, verifying the chosen path
 /// never aliases `base_path` or any contributing imported/merged source file (e.g., an imported
-/// `report-page-0001.png`), and never clobbers unrelated pre-existing files on collision fallback.
+/// `report-page-0001.png`), never clobbers unrelated pre-existing files on collision fallback,
+/// and never defaults inside the managed Wathaeq installation directory.
+#[cfg(test)]
 fn resolve_safe_export_page_path(
     base_path: &Path,
     page: usize,
     ext: &str,
     extra_inputs: &[PathBuf],
 ) -> Result<PathBuf, String> {
+    let install_dir = default_managed_install_dir();
+    resolve_safe_export_page_path_with_install_dir(
+        base_path,
+        page,
+        ext,
+        extra_inputs,
+        install_dir.as_deref(),
+        false,
+    )
+}
+
+fn resolve_safe_export_page_path_with_install_dir(
+    base_path: &Path,
+    page: usize,
+    ext: &str,
+    extra_inputs: &[PathBuf],
+    install_dir: Option<&Path>,
+    rtl: bool,
+) -> Result<PathBuf, String> {
     let stem = base_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("document");
-    let parent = base_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = safe_default_output_dir(base_path, install_dir);
 
     let collides = |candidate: &Path| -> bool {
         same_file_target(base_path, candidate)
@@ -155,11 +196,17 @@ fn resolve_safe_export_page_path(
 
     let first = parent.join(format!("{stem}-page-{:04}.{ext}", page + 1));
     if !collides(&first) {
+        if let Some(managed) = install_dir {
+            validate_output_path_outside_install_dir(&first, managed, rtl)?;
+        }
         return Ok(first);
     }
     for n in 2usize..=10_000 {
         let candidate = parent.join(format!("{stem}-page-{:04}-{n}.{ext}", page + 1));
         if !collides(&candidate) && !candidate.exists() {
+            if let Some(managed) = install_dir {
+                validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
+            }
             return Ok(candidate);
         }
     }
@@ -438,7 +485,15 @@ fn parse_paper_size(val: &str) -> Result<PageSize, String> {
     }
 }
 
+fn check_output_not_in_install_dir(output: &Path) -> Result<(), String> {
+    if let Some(install_dir) = default_managed_install_dir() {
+        validate_output_path_outside_install_dir(output, &install_dir, false)?;
+    }
+    Ok(())
+}
+
 fn check_output_not_input(inputs: &[PathBuf], output: &Path) -> Result<(), String> {
+    check_output_not_in_install_dir(output)?;
     for inp in inputs {
         if same_file_target(inp, output) {
             return Err(
@@ -1682,6 +1737,11 @@ fn run() -> ExitCode {
     let password = cli.password.as_deref().unwrap_or("");
 
     if let Some(out_png) = cli.render_png {
+        if let Err(err) = check_output_not_in_install_dir(&out_png) {
+            tracing::warn!("refused --render-png inside managed install directory");
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
         if same_file_target(&cli.file, &out_png) {
             tracing::warn!("refused --render-png overwrite of source PDF");
             eprintln!("Refusing to overwrite input PDF with PNG output");
@@ -1759,10 +1819,20 @@ fn run() -> ExitCode {
 
     let save_base_path = cli.file.clone();
     let export_base_path = cli.file.clone();
+    let active_doc_path = Some(cli.file.clone());
 
     let make_save_sink = |base_path: PathBuf, rtl: bool| {
         move |pdf_bytes: Vec<u8>, compact: bool, extra_inputs: &[PathBuf]| {
-            let out = resolve_safe_edited_output_path(&base_path, extra_inputs)?;
+            let install_dir = default_managed_install_dir();
+            let out = resolve_safe_edited_output_path_with_install_dir(
+                &base_path,
+                extra_inputs,
+                install_dir.as_deref(),
+                rtl,
+            )?;
+            if let Some(managed) = install_dir.as_deref() {
+                validate_output_path_outside_install_dir(&out, managed, rtl)?;
+            }
             write_atomic(&out, &pdf_bytes)
                 .map_err(|e| format!("Save failed ({:?})", e.kind()))?;
             let mode_tag = if compact { "compact" } else { "incremental" };
@@ -1778,16 +1848,22 @@ fn run() -> ExitCode {
             })
         }
     };
-    let make_export_sink = |base_path: PathBuf| {
+    let make_export_sink = |base_path: PathBuf, rtl: bool| {
         move |img: wathaeq_render::ExportedPageImage,
               extra_inputs: &[PathBuf]|
               -> std::result::Result<(), String> {
-            let out = resolve_safe_export_page_path(
+            let install_dir = default_managed_install_dir();
+            let out = resolve_safe_export_page_path_with_install_dir(
                 &base_path,
                 img.page,
                 img.format.extension(),
                 extra_inputs,
+                install_dir.as_deref(),
+                rtl,
             )?;
+            if let Some(managed) = install_dir.as_deref() {
+                validate_output_path_outside_install_dir(&out, managed, rtl)?;
+            }
             write_atomic(&out, &img.bytes)
                 .map_err(|e| format!("Export failed ({:?})", e.kind()))?;
             tracing::debug!(page = img.page, "exported page image atomically");
@@ -1797,11 +1873,12 @@ fn run() -> ExitCode {
 
     // Open once; only retain raw bytes for interactive unlock if PasswordRequired occurs.
     let win = match Session::open_with_password(bytes, password, limits, filename.clone()) {
-        Ok(session) => match window_editable(
+        Ok(session) => match window_editable_for_file(
             session,
             rtl,
+            active_doc_path,
             make_save_sink(save_base_path, rtl),
-            make_export_sink(export_base_path),
+            make_export_sink(export_base_path, rtl),
         ) {
             Ok(w) => w,
             Err(err) => {
@@ -1818,13 +1895,14 @@ fn run() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            match window_locked_editable(
+            match window_locked_editable_for_file(
                 locked_bytes,
                 limits,
                 filename,
                 rtl,
+                active_doc_path,
                 make_save_sink(save_base_path, rtl),
-                make_export_sink(export_base_path),
+                make_export_sink(export_base_path, rtl),
             ) {
                 Ok(w) => w,
                 Err(err) => {
@@ -2377,6 +2455,39 @@ mod cli_tests {
         assert!(!e_pages.contains(sentinel), "page-range error echoed raw value: {e_pages}");
         let e_unk = parse(&[&format!("--{sentinel}"), "doc.pdf"]).unwrap_err();
         assert!(!e_unk.contains(sentinel), "unknown option echoed raw value: {e_unk}");
+
+        // 14. In-app update install-directory protection: default save/export paths NEVER resolve
+        //     inside the managed install directory!
+        let managed_install = dir.join("Programs").join("Wathaeq");
+        std::fs::create_dir_all(&managed_install).unwrap();
+        let inside_pdf = managed_install.join("inside.pdf");
+        std::fs::copy(&src_pdf, &inside_pdf).unwrap();
+        let guarded_edit = resolve_safe_edited_output_path_with_install_dir(
+            &inside_pdf,
+            &[],
+            Some(&managed_install),
+            false,
+        )
+        .unwrap();
+        assert!(
+            !wathaeq_slint::update::is_path_inside_dir(&guarded_edit, &managed_install),
+            "default edited save path must never land inside managed install dir: {}",
+            guarded_edit.display()
+        );
+        let guarded_export = resolve_safe_export_page_path_with_install_dir(
+            &inside_pdf,
+            0,
+            "png",
+            &[],
+            Some(&managed_install),
+            false,
+        )
+        .unwrap();
+        assert!(
+            !wathaeq_slint::update::is_path_inside_dir(&guarded_export, &managed_install),
+            "default image export path must never land inside managed install dir: {}",
+            guarded_export.display()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

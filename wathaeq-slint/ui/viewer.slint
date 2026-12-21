@@ -65,6 +65,7 @@ export struct OrganizerCard {
 component ToolBtn inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
+    in property <bool> enabled: true;
     in property <color> accent: Accents.wathaeq;
     in property <string> tip: "";
     callback clicked();
@@ -72,9 +73,10 @@ component ToolBtn inherits Rectangle {
     height: 28px;
     min-width: 28px;
     border-radius: 5px;
+    opacity: root.enabled ? 1.0 : 0.45;
     background: active
         ? Tokens.control
-        : (touch.has-hover ? Tokens.surface : transparent);
+        : (root.enabled && touch.has-hover ? Tokens.surface : transparent);
 
     HorizontalLayout {
         padding-left: 8px;
@@ -94,9 +96,10 @@ component ToolBtn inherits Rectangle {
     }
 
     focus-scope := FocusScope {
+        enabled: root.enabled;
         focus-on-click: false;
         key-pressed(e) => {
-            if e.text == " " || e.text == Key.Return {
+            if root.enabled && (e.text == " " || e.text == Key.Return) {
                 root.clicked();
                 return accept;
             }
@@ -106,11 +109,14 @@ component ToolBtn inherits Rectangle {
     }
 
     touch := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         pointer-event(e) => {
             if e.kind == PointerEventKind.down { tip.hide(); }
         }
-        clicked => { root.clicked(); }
+        clicked => {
+            if root.enabled { root.clicked(); }
+        }
     }
 
     tip := Tooltip {
@@ -130,7 +136,9 @@ component ToolBtn inherits Rectangle {
     accessible-label: root.tip != "" ? root.tip : root.label;
     accessible-checkable: true;
     accessible-checked: root.active;
-    accessible-action-default => { root.clicked(); }
+    accessible-action-default => {
+        if root.enabled { root.clicked(); }
+    }
 }
 
 // A state that opens its details: a coloured icon with a tooltip, pressed like a button (the
@@ -250,6 +258,9 @@ export component WathaeqViewer inherits Rectangle {
     // True when a host window draws the Maktab title bar above this viewer. The app name,
     // document title, saved state, theme and language toggles then live in that title bar.
     in property <bool> hosted-chrome: false;
+    // True while an in-app update handoff is closing the app: freezes all PDF/organizer mutations.
+    in property <bool> update-installing: false;
+    out property <bool> viewer-has-focus: keys.has-focus;
 
     // Password unlock & safe link confirmation states
     in-out property <bool> password-required: false;
@@ -315,6 +326,8 @@ export component WathaeqViewer inherits Rectangle {
     callback about();
     // Ctrl+K: the host opens its command palette.
     callback open-palette();
+    // Host-wired manual update check (command palette / About).
+    callback check-updates();
 
     // Phase 2 Organizer, Overlays, Save & Export callbacks
     callback toggle-page-select(int, bool, bool);
@@ -432,15 +445,40 @@ export component WathaeqViewer inherits Rectangle {
         root.search(back);
     }
 
+    // Move focus out of any active inline LineEdit so native IME composition flushes cleanly.
+    public function flush-inline-edits() -> bool {
+        if root.update-installing { return false; }
+        keys.focus();
+        return true;
+    }
+
+    // Drop focus from all inline editors and the viewer keyboard scope while installing an update.
+    public function clear-editing-focus() {
+        keys.focus();
+        keys.clear-focus();
+    }
+
     // Runs one of the viewer's existing commands by id (used by the command palette).
     public function run-command(id: string) {
+        if id == "check-updates" { root.check-updates(); return; }
+        if root.update-installing {
+            if id == "save" || id == "undo" || id == "redo" || id == "save-mode"
+                || id == "insert-blank" || id == "delete-pages"
+                || id == "rotate-pages-cw" || id == "rotate-pages-ccw"
+                || id == "move-earlier" || id == "move-later"
+            {
+                return;
+            }
+        }
         if id == "find" { query.focus(); }
         else if id == "find-next" { root.search(false); }
         else if id == "find-previous" { root.search(true); }
         else if id == "copy" { root.copy(); }
         else if id == "select-all" {
             if root.organize-mode {
-                root.select-range("all");
+                if !root.update-installing {
+                    root.select-range("all");
+                }
             } else {
                 root.select-all(max(0, root.current-page - 1));
             }
@@ -543,7 +581,9 @@ export component WathaeqViewer inherits Rectangle {
             }
             if e.modifiers.control && (e.text == "a" || e.text == "A" || e.text == "ش") {
                 if root.organize-mode {
-                    root.select-range("all");
+                    if !root.update-installing {
+                        root.select-range("all");
+                    }
                 } else {
                     root.select-all(max(0, root.current-page - 1));
                 }
@@ -566,19 +606,25 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.modifiers.control && (e.text == "z" || e.text == "Z") {
-                if e.modifiers.shift {
-                    root.organize-redo();
-                } else {
-                    root.organize-undo();
+                if !root.update-installing {
+                    if e.modifiers.shift {
+                        root.organize-redo();
+                    } else {
+                        root.organize-undo();
+                    }
                 }
                 return accept;
             }
             if e.modifiers.control && (e.text == "y" || e.text == "Y") {
-                root.organize-redo();
+                if !root.update-installing {
+                    root.organize-redo();
+                }
                 return accept;
             }
             if e.modifiers.control && (e.text == "s" || e.text == "S") {
-                root.organize-save(root.save-compact, root.allow-decrypt-save);
+                if !root.update-installing {
+                    root.organize-save(root.save-compact, root.allow-decrypt-save);
+                }
                 return accept;
             }
             if e.modifiers.control && (e.text == "0") {
@@ -949,28 +995,37 @@ export component WathaeqViewer inherits Rectangle {
                     range-input := LineEdit {
                         width: root.compact ? 84px : 112px;
                         height: 28px;
+                        enabled: !root.update-installing;
                         placeholder-text: root.rtl ? "١-٣، ٥" : "1-3, 5";
                         accessible-label: root.rtl ? "تحديد صفحات" : "Select pages";
-                        accepted => { root.select-range(self.text); }
+                        accepted => {
+                            if !root.update-installing {
+                                root.select-range(self.text);
+                            }
+                        }
                     }
                     ToolBtn {
                         label: root.rtl ? "الكل" : "All";
                         tip: root.rtl ? "تحديد كل الصفحات (Ctrl+A)" : "Select all pages (Ctrl+A)";
+                        enabled: !root.update-installing;
                         clicked => { root.select-range("all"); }
                     }
                     ToolBtn {
                         label: root.rtl ? "زوجي" : "Even";
                         tip: root.rtl ? "تحديد الصفحات الزوجية" : "Select even pages";
+                        enabled: !root.update-installing;
                         clicked => { root.select-range("even"); }
                     }
                     ToolBtn {
                         label: root.rtl ? "فردي" : "Odd";
                         tip: root.rtl ? "تحديد الصفحات الفردية" : "Select odd pages";
+                        enabled: !root.update-installing;
                         clicked => { root.select-range("odd"); }
                     }
                     ToolBtn {
                         label: root.rtl ? "بلا" : "None";
                         tip: root.rtl ? "إلغاء التحديد" : "Select no pages";
+                        enabled: !root.update-installing;
                         clicked => { root.select-range(""); }
                     }
                 }
@@ -983,7 +1038,7 @@ export component WathaeqViewer inherits Rectangle {
                     IconButton {
                         icon: EditIcons.undo;
                         directional: true;
-                        enabled: root.can-undo;
+                        enabled: root.can-undo && !root.update-installing;
                         text: root.rtl ? "تراجع" : "Undo";
                         shortcut: "Ctrl+Z";
                         clicked => { root.organize-undo(); }
@@ -991,41 +1046,47 @@ export component WathaeqViewer inherits Rectangle {
                     IconButton {
                         icon: EditIcons.redo;
                         directional: true;
-                        enabled: root.can-redo;
+                        enabled: root.can-redo && !root.update-installing;
                         text: root.rtl ? "إعادة" : "Redo";
                         shortcut: "Ctrl+Y";
                         clicked => { root.organize-redo(); }
                     }
                     IconButton {
                         icon: EditIcons.rotate-ccw;
+                        enabled: !root.update-installing;
                         text: root.rtl ? "تدوير يسار 90°" : "Rotate 90° CCW";
                         clicked => { root.organize-rotate(-90); }
                     }
                     IconButton {
                         icon: EditIcons.rotate-cw;
+                        enabled: !root.update-installing;
                         text: root.rtl ? "تدوير يمين 90°" : "Rotate 90° CW";
                         clicked => { root.organize-rotate(90); }
                     }
                     IconButton {
                         icon: NavIcons.previous;
                         directional: true;
+                        enabled: !root.update-installing;
                         text: root.rtl ? "تحريك للخلف" : "Move earlier";
                         clicked => { root.organize-move(-1); }
                     }
                     IconButton {
                         icon: NavIcons.next;
                         directional: true;
+                        enabled: !root.update-installing;
                         text: root.rtl ? "تحريك للأمام" : "Move later";
                         clicked => { root.organize-move(1); }
                     }
                     IconButton {
                         icon: InsertIcons.blank-page;
+                        enabled: !root.update-installing;
                         text: root.rtl ? "إدراج صفحة فارغة" : "Insert blank page";
                         clicked => { root.organize-insert-blank(); }
                     }
                     IconButton {
                         icon: EditIcons.delete;
                         destructive: true;
+                        enabled: !root.update-installing;
                         text: root.rtl ? "حذف الصفحات المحددة" : "Delete selected pages";
                         clicked => { root.organize-delete(); }
                     }
@@ -1044,6 +1105,7 @@ export component WathaeqViewer inherits Rectangle {
                     }
                     IconButton {
                         icon: root.save-compact ? AppIcons.save-compact : AppIcons.save-incremental;
+                        enabled: !root.update-installing;
                         text: root.save-compact
                             ? (root.rtl ? "وضع الحفظ: مضغوط (التبديل إلى تراكمي)" : "Save mode: Compact (switch to Incremental)")
                             : (root.rtl ? "وضع الحفظ: تراكمي (التبديل إلى مضغوط)" : "Save mode: Incremental (switch to Compact)");
@@ -1051,6 +1113,7 @@ export component WathaeqViewer inherits Rectangle {
                     }
                     if root.doc-encrypted: IconButton {
                         icon: root.allow-decrypt-save ? AppIcons.unlock : AppIcons.lock;
+                        enabled: !root.update-installing;
                         text: root.rtl ? "تأكيد حفظ نسخة غير مشفرة بوضع مضغوط" : "Confirm saving an unencrypted Compact copy";
                         checkable: true;
                         checked <=> root.allow-decrypt-save;
@@ -1066,6 +1129,7 @@ export component WathaeqViewer inherits Rectangle {
                         label: root.rtl ? "حفظ" : "Save";
                         shortcut: "Ctrl+S";
                         primary: true;
+                        enabled: !root.update-installing;
                         clicked => { root.organize-save(root.save-compact, root.allow-decrypt-save); }
                     }
                 }
@@ -1626,13 +1690,15 @@ export component WathaeqViewer inherits Rectangle {
                         // Card click (Shift-range / Ctrl-toggle / single) & drag-to-reorder
                         card-touch := TouchArea {
                             property <bool> dragging: false;
+                            enabled: !root.update-installing;
                             mouse-cursor: self.dragging ? grabbing : pointer;
                             moved => {
-                                if self.pressed && (abs(self.mouse-x - self.pressed-x) > 18px || abs(self.mouse-y - self.pressed-y) > 18px) {
+                                if !root.update-installing && self.pressed && (abs(self.mouse-x - self.pressed-x) > 18px || abs(self.mouse-y - self.pressed-y) > 18px) {
                                     self.dragging = true;
                                 }
                             }
                             pointer-event(e) => {
+                                if root.update-installing { return; }
                                 if e.kind == PointerEventKind.down {
                                     self.dragging = false;
                                 } else if e.kind == PointerEventKind.up {
@@ -1672,14 +1738,15 @@ export component WathaeqViewer inherits Rectangle {
                                 color: root.accent-charcoal-ink;
                             }
                             TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.toggle-page-select(card.page-index, true, false); }
+                                enabled: !root.update-installing;
+                                mouse-cursor: root.update-installing ? default : pointer;
+                                clicked => { if !root.update-installing { root.toggle-page-select(card.page-index, true, false); } }
                             }
                             accessible-role: checkbox;
                             accessible-label: root.rtl ? ("تحديد الصفحة " + (card.page-index + 1)) : ("Select page " + (card.page-index + 1));
                             accessible-checkable: true;
                             accessible-checked: card.selected;
-                            accessible-action-default => { root.toggle-page-select(card.page-index, true, false); }
+                            accessible-action-default => { if !root.update-installing { root.toggle-page-select(card.page-index, true, false); } }
                         }
 
                         // Quick bottom action strip (Rotate CCW / Rotate CW / Delete)
@@ -1698,17 +1765,20 @@ export component WathaeqViewer inherits Rectangle {
                                 alignment: center;
                                 IconButton {
                                     icon: EditIcons.rotate-ccw;
+                                    enabled: !root.update-installing;
                                     text: root.rtl ? ("تدوير الصفحة " + (card.page-index + 1) + " يسار 90°") : ("Rotate page " + (card.page-index + 1) + " 90° CCW");
                                     clicked => { root.organize-rotate-page(card.page-index, -90); }
                                 }
                                 IconButton {
                                     icon: EditIcons.rotate-cw;
+                                    enabled: !root.update-installing;
                                     text: root.rtl ? ("تدوير الصفحة " + (card.page-index + 1) + " يمين 90°") : ("Rotate page " + (card.page-index + 1) + " 90° CW");
                                     clicked => { root.organize-rotate-page(card.page-index, 90); }
                                 }
                                 IconButton {
                                     icon: EditIcons.delete;
                                     destructive: true;
+                                    enabled: !root.update-installing;
                                     text: root.rtl ? ("حذف الصفحة " + (card.page-index + 1)) : ("Delete page " + (card.page-index + 1));
                                     clicked => { root.organize-delete-page(card.page-index); }
                                 }
@@ -1790,6 +1860,7 @@ export component WathaeqViewer inherits Rectangle {
                         }
                         LineEdit {
                             height: 30px;
+                            enabled: !root.update-installing;
                             text <=> root.watermark-text;
                             placeholder-text: root.rtl ? "نص العلامة المائية" : "Watermark text";
                         }
@@ -1849,6 +1920,7 @@ export component WathaeqViewer inherits Rectangle {
                             spacing: 6px;
                             IconLabelButton {
                                 icon: InsertIcons.stamp;
+                                enabled: !root.update-installing;
                                 label: root.rtl ? "تطبيق العلامة" : "Apply Watermark";
                                 clicked => {
                                     root.organize-apply-watermark(
@@ -1863,6 +1935,7 @@ export component WathaeqViewer inherits Rectangle {
                             IconButton {
                                 icon: EditIcons.delete;
                                 destructive: true;
+                                enabled: !root.update-installing;
                                 text: root.rtl ? "إزالة كل العلامات المضافة" : "Clear all added overlays";
                                 clicked => { root.organize-strip-overlays(); }
                             }
@@ -1879,11 +1952,13 @@ export component WathaeqViewer inherits Rectangle {
                         }
                         LineEdit {
                             height: 30px;
+                            enabled: !root.update-installing;
                             text <=> root.bates-prefix;
                             placeholder-text: "DOC-";
                         }
                         IconLabelButton {
                             icon: InsertIcons.page-numbers;
+                            enabled: !root.update-installing;
                             label: root.rtl ? "تطبيق ترقيم بيتس" : "Apply Bates Stamp";
                             clicked => { root.organize-apply-bates(root.bates-prefix, root.bates-start); }
                         }
@@ -2118,6 +2193,7 @@ export component WathaeqViewer inherits Rectangle {
                             spacing: 6px;
                             IconLabelButton {
                                 icon: EditIcons.crop;
+                                enabled: !root.update-installing;
                                 label: root.rtl ? "تطبيق القص البصري" : "Apply Visual Crop";
                                 clicked => {
                                     root.organize-crop-rect(
@@ -2130,6 +2206,7 @@ export component WathaeqViewer inherits Rectangle {
                             }
                             IconButton {
                                 icon: EditIcons.refresh;
+                                enabled: !root.update-installing;
                                 text: root.rtl ? "إعادة ضبط القص" : "Reset crop";
                                 clicked => {
                                     root.crop-left = 0.05;
@@ -2156,10 +2233,12 @@ export component WathaeqViewer inherits Rectangle {
                         Slider {
                             minimum: 0.0;
                             maximum: 144.0;
+                            enabled: !root.update-installing;
                             value <=> root.crop-margin-pt;
                         }
                         IconLabelButton {
                             icon: FormatIcons.margins;
+                            enabled: !root.update-installing;
                             label: root.rtl ? "قص بالهامش الموحّد" : "Apply Uniform Margin";
                             clicked => { root.organize-crop-margins(root.crop-margin-pt); }
                         }
@@ -2175,11 +2254,13 @@ export component WathaeqViewer inherits Rectangle {
                         }
                         LineEdit {
                             height: 30px;
+                            enabled: !root.update-installing;
                             text <=> root.insert-source-path;
                             placeholder-text: root.rtl ? "مسار PDF أو صورة (PNG/JPEG/WebP/TIFF)" : "PDF or image file path…";
                         }
                         LineEdit {
                             height: 28px;
+                            enabled: !root.update-installing;
                             text <=> root.insert-page-range;
                             placeholder-text: root.rtl ? "نطاق صفحات اختياري (مثال: ١-٣)" : "Optional page range (e.g. 1-3)";
                         }
@@ -2187,6 +2268,7 @@ export component WathaeqViewer inherits Rectangle {
                             spacing: 6px;
                             IconLabelButton {
                                 icon: AppIcons.import;
+                                enabled: !root.update-installing;
                                 label: root.rtl ? "إدراج هنا" : "Insert Here";
                                 clicked => {
                                     root.organize-insert-from-file(
@@ -2198,6 +2280,7 @@ export component WathaeqViewer inherits Rectangle {
                             }
                             IconButton {
                                 icon: EditIcons.new;
+                                enabled: !root.update-installing;
                                 text: root.rtl ? "إضافة إلى قائمة الدمج" : "Add to the merge queue";
                                 clicked => { root.organize-merge-add(root.insert-source-path, root.insert-page-range); }
                             }
@@ -2216,13 +2299,15 @@ export component WathaeqViewer inherits Rectangle {
                                     horizontal-stretch: 1;
                                     row-drag := TouchArea {
                                         property <bool> dragging: false;
+                                        enabled: !root.update-installing;
                                         mouse-cursor: self.dragging ? grabbing : grab;
                                         moved => {
-                                            if self.pressed && abs(self.mouse-y - self.pressed-y) > 8px {
+                                            if !root.update-installing && self.pressed && abs(self.mouse-y - self.pressed-y) > 8px {
                                                 self.dragging = true;
                                             }
                                         }
                                         pointer-event(e) => {
+                                            if root.update-installing { return; }
                                             if e.kind == PointerEventKind.down {
                                                 self.dragging = false;
                                             } else if e.kind == PointerEventKind.up && self.dragging {
@@ -2257,17 +2342,20 @@ export component WathaeqViewer inherits Rectangle {
                                     spacing: 2px;
                                     IconButton {
                                         icon: EditIcons.move-up;
+                                        enabled: !root.update-installing;
                                         text: root.rtl ? "تحريك لأعلى" : "Move up";
                                         clicked => { root.organize-merge-move(mi, -1); }
                                     }
                                     IconButton {
                                         icon: EditIcons.move-down;
+                                        enabled: !root.update-installing;
                                         text: root.rtl ? "تحريك لأسفل" : "Move down";
                                         clicked => { root.organize-merge-move(mi, 1); }
                                     }
                                     IconButton {
                                         icon: AppIcons.close;
                                         destructive: true;
+                                        enabled: !root.update-installing;
                                         text: root.rtl ? "إزالة من قائمة الدمج" : "Remove from the merge queue";
                                         clicked => { root.organize-merge-remove(mi); }
                                     }
@@ -2276,6 +2364,7 @@ export component WathaeqViewer inherits Rectangle {
                         }
                         if root.merge-sources.length > 0: IconLabelButton {
                             icon: EditIcons.merge;
+                            enabled: !root.update-installing;
                             label: root.rtl ? "دمج الملفات بالترتيب" : "Merge Queued In Order";
                             clicked => { root.organize-merge-apply(); }
                         }
@@ -2295,34 +2384,40 @@ export component WathaeqViewer inherits Rectangle {
                                 label: "1,2";
                                 tip: root.rtl ? "أرقام ١، ٢، ٣" : "Numbers 1, 2, 3";
                                 active: root.label-style == 0;
+                                enabled: !root.update-installing;
                                 clicked => { root.label-style = 0; }
                             }
                             ToolBtn {
                                 label: "i,ii";
                                 tip: root.rtl ? "أرقام رومانية i، ii" : "Roman numerals i, ii";
                                 active: root.label-style == 1;
+                                enabled: !root.update-installing;
                                 clicked => { root.label-style = 1; }
                             }
                             ToolBtn {
                                 label: "١،٢";
                                 tip: root.rtl ? "أرقام عربية ١، ٢" : "Arabic-Indic numerals ١, ٢";
                                 active: root.label-style == 2;
+                                enabled: !root.update-installing;
                                 clicked => { root.label-style = 2; }
                             }
                             ToolBtn {
                                 label: root.rtl ? "مسح" : "Clear";
                                 tip: root.rtl ? "مسح التسميات" : "Clear page labels";
                                 active: root.label-style == 3;
+                                enabled: !root.update-installing;
                                 clicked => { root.label-style = 3; }
                             }
                         }
                         LineEdit {
                             height: 30px;
+                            enabled: !root.update-installing;
                             text <=> root.label-prefix;
                             placeholder-text: root.rtl ? "بادئة اختيارية (مثال: ص-)" : "Optional prefix (e.g. A-)";
                         }
                         IconLabelButton {
                             icon: InsertIcons.label;
+                            enabled: !root.update-installing;
                             label: root.rtl ? "تطبيق التسميات" : "Apply Page Labels";
                             clicked => { root.organize-set-labels(root.label-style, root.label-prefix); }
                         }
@@ -2403,6 +2498,7 @@ export component WathaeqViewer inherits Rectangle {
                             icon: AppIcons.export;
                             label: root.rtl ? "تصدير الصور" : "Export Images";
                             primary: true;
+                            enabled: !root.update-installing;
                             size: 32px;
                             clicked => {
                                 root.organize-export-images(
@@ -2446,8 +2542,13 @@ export component WathaeqViewer inherits Rectangle {
                         }
                         pw-input := LineEdit {
                             input-type: InputType.password;
+                            enabled: !root.update-installing;
                             placeholder-text: root.rtl ? "أدخل كلمة المرور" : "Enter document password";
-                            accepted => { root.unlock-password(self.text); }
+                            accepted => {
+                                if !root.update-installing {
+                                    root.unlock-password(self.text);
+                                }
+                            }
                         }
                         if root.password-error != "": Text {
                             text: root.password-error;
@@ -2463,6 +2564,7 @@ export component WathaeqViewer inherits Rectangle {
                                 icon: AppIcons.unlock;
                                 label: root.rtl ? "فتح" : "Unlock";
                                 primary: true;
+                                enabled: !root.update-installing;
                                 clicked => { root.unlock-password(pw-input.text); }
                             }
                         }

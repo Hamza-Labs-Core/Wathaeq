@@ -12,13 +12,15 @@
 
 #![deny(unsafe_code)]
 
+pub mod update;
+
 use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use wathaeq_core::{
     classify_link, parse_page_list_ordered, parse_page_selection, AtomicInsertSource, BatesConfig,
@@ -1927,6 +1929,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         true,
     ),
+    (
+        "check-updates",
+        "Check for updates",
+        "التحقق من وجود تحديثات",
+        "",
+        false,
+    ),
     ("about", "About Wathaeq", "عن وثائق", "", false),
 ];
 
@@ -1996,9 +2005,35 @@ pub fn palette_commands(query: &str, organize: bool, can_save: bool) -> Vec<Pale
 }
 
 /// Create an empty `ViewerWindow` with the Maktab title bar wired through Maktab-Kit: window
-/// buttons, moving and resizing, Snap Layouts on Windows, the suite switcher and the command
-/// field with the viewer's commands. The `window*` constructors start from this.
+/// buttons, moving and resizing, Snap Layouts on Windows, the suite switcher, the command
+/// field with the viewer's commands, and the signed in-app self-updater.
 pub fn new_window() -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    let (win, _binding) = new_window_inner(update::UpdaterSetup::Production {
+        active_doc_path: None,
+    })?;
+    Ok(win)
+}
+
+/// Create an empty `ViewerWindow` wired through the single production binding path using a
+/// custom [`update::UpdateBackend`] for deterministic integration testing.
+pub fn new_window_with_update_backend(
+    config: maktab_kit::update::UpdateConfig,
+    installed: bool,
+    active_doc_path: Option<PathBuf>,
+    backend: Arc<dyn update::UpdateBackend>,
+) -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    let (win, _binding) = new_window_inner(update::UpdaterSetup::Custom {
+        config: Box::new(config),
+        installed,
+        active_doc_path,
+        backend,
+    })?;
+    Ok(win)
+}
+
+fn new_window_inner(
+    updater_setup: update::UpdaterSetup,
+) -> std::result::Result<(ViewerWindow, Rc<update::WindowUpdaterBinding>), slint::PlatformError> {
     use maktab_kit::{snap, suite, window};
 
     let win = ViewerWindow::new()?;
@@ -2006,13 +2041,28 @@ pub fn new_window() -> std::result::Result<ViewerWindow, slint::PlatformError> {
     win.set_commands(Rc::new(VecModel::from(palette_items())).into());
     win.set_installed(suite::installed_model(APP));
 
+    let binding = Rc::new(update::bind_window_updater(&win, updater_setup));
+
     let weak = win.as_weak();
+    let chrome_installing = Arc::clone(&binding.installing_flag);
     win.on_chrome(move |action| {
+        if chrome_installing.load(Ordering::SeqCst)
+            && action != "minimize"
+            && action != "maximize"
+        {
+            return;
+        }
         if let Some(w) = weak.upgrade() {
             window::act(&w, &action);
         }
     });
-    win.on_launch(|index| suite::launch(APP, index));
+    let launch_installing = Arc::clone(&binding.installing_flag);
+    win.on_launch(move |index| {
+        if launch_installing.load(Ordering::SeqCst) {
+            return;
+        }
+        suite::launch(APP, index);
+    });
 
     // The query the rows were last filtered for: the in-document search row finds it.
     let query = Rc::new(RefCell::new(slint::SharedString::new()));
@@ -2058,13 +2108,15 @@ pub fn new_window() -> std::result::Result<ViewerWindow, slint::PlatformError> {
             covered: |w: &ViewerWindow| !w.get_custom_chrome(),
         },
     );
-    Ok(win)
+    Ok((win, binding))
 }
 
 /// Build and wire a standalone `ViewerWindow` with background worker rendering and search.
 pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, slint::PlatformError> {
-    let win = new_window()?;
-    bind_session_inner(&win, session, rtl, None, None)?;
+    let (win, binding) = new_window_inner(update::UpdaterSetup::Production {
+        active_doc_path: None,
+    })?;
+    bind_session_inner(&win, session, rtl, None, None, binding)?;
     Ok(win)
 }
 
@@ -2084,7 +2136,22 @@ pub fn window_editable(
         + Sync
         + 'static,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
-    let win = new_window()?;
+    window_editable_for_file(session, rtl, None, on_save, on_export_page)
+}
+
+/// Build and wire a standalone editable `ViewerWindow`, recording `active_doc_path` with the
+/// in-app updater so updates are blocked if the open PDF resides inside the managed install folder.
+pub fn window_editable_for_file(
+    session: Session,
+    rtl: bool,
+    active_doc_path: Option<PathBuf>,
+    on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+) -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    let (win, binding) = new_window_inner(update::UpdaterSetup::Production { active_doc_path })?;
     win.set_can_save(true);
     bind_session_inner(
         &win,
@@ -2092,6 +2159,41 @@ pub fn window_editable(
         rtl,
         Some(Box::new(on_save)),
         Some(Arc::new(on_export_page)),
+        binding,
+    )?;
+    Ok(win)
+}
+
+/// Build and wire an editable `ViewerWindow` through the single production binding path with a
+/// custom [`update::UpdateBackend`] for deterministic integration tests.
+#[allow(clippy::too_many_arguments)]
+pub fn window_editable_with_update_backend(
+    session: Session,
+    rtl: bool,
+    active_doc_path: Option<PathBuf>,
+    on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+    config: maktab_kit::update::UpdateConfig,
+    installed: bool,
+    backend: Arc<dyn update::UpdateBackend>,
+) -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    let (win, binding) = new_window_inner(update::UpdaterSetup::Custom {
+        config: Box::new(config),
+        installed,
+        active_doc_path,
+        backend,
+    })?;
+    win.set_can_save(true);
+    bind_session_inner(
+        &win,
+        session,
+        rtl,
+        Some(Box::new(on_save)),
+        Some(Arc::new(on_export_page)),
+        binding,
     )?;
     Ok(win)
 }
@@ -2103,7 +2205,17 @@ pub fn window_locked(
     filename: String,
     rtl: bool,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
-    window_locked_inner(bytes, limits, filename, rtl, None, None)
+    window_locked_inner(
+        bytes,
+        limits,
+        filename,
+        rtl,
+        None,
+        None,
+        update::UpdaterSetup::Production {
+            active_doc_path: None,
+        },
+    )
 }
 
 /// Build an editable `ViewerWindow` prompting for a password before unlocking `bytes`,
@@ -2119,6 +2231,23 @@ pub fn window_locked_editable(
         + Sync
         + 'static,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    window_locked_editable_for_file(bytes, limits, filename, rtl, None, on_save, on_export_page)
+}
+
+/// Build a password-locked editable `ViewerWindow`, recording `active_doc_path` with the
+/// in-app updater so updates are blocked if the open PDF resides inside the managed install folder.
+pub fn window_locked_editable_for_file(
+    bytes: Vec<u8>,
+    limits: Limits,
+    filename: String,
+    rtl: bool,
+    active_doc_path: Option<PathBuf>,
+    on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+) -> std::result::Result<ViewerWindow, slint::PlatformError> {
     window_locked_inner(
         bytes,
         limits,
@@ -2126,6 +2255,41 @@ pub fn window_locked_editable(
         rtl,
         Some(Box::new(on_save)),
         Some(Arc::new(on_export_page)),
+        update::UpdaterSetup::Production { active_doc_path },
+    )
+}
+
+/// Build a password-locked editable `ViewerWindow` through the single production binding path
+/// with a custom [`update::UpdateBackend`] for deterministic integration tests.
+#[allow(clippy::too_many_arguments)]
+pub fn window_locked_editable_with_update_backend(
+    bytes: Vec<u8>,
+    limits: Limits,
+    filename: String,
+    rtl: bool,
+    active_doc_path: Option<PathBuf>,
+    on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+    config: maktab_kit::update::UpdateConfig,
+    installed: bool,
+    backend: Arc<dyn update::UpdateBackend>,
+) -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    window_locked_inner(
+        bytes,
+        limits,
+        filename,
+        rtl,
+        Some(Box::new(on_save)),
+        Some(Arc::new(on_export_page)),
+        update::UpdaterSetup::Custom {
+            config: Box::new(config),
+            installed,
+            active_doc_path,
+            backend,
+        },
     )
 }
 
@@ -2136,8 +2300,9 @@ fn window_locked_inner(
     rtl: bool,
     save_sink: Option<SaveSink>,
     export_sink: Option<ExportPageSink>,
+    updater_setup: update::UpdaterSetup,
 ) -> std::result::Result<ViewerWindow, slint::PlatformError> {
-    let win = new_window()?;
+    let (win, binding) = new_window_inner(updater_setup)?;
     win.set_can_save(save_sink.is_some());
     win.set_rtl(rtl);
     win.set_doc_title(filename.clone().into());
@@ -2147,7 +2312,11 @@ fn window_locked_inner(
     let bytes = Rc::new(RefCell::new(Some(bytes)));
     let save_sink = Rc::new(RefCell::new(save_sink));
     let export_sink = Rc::new(RefCell::new(export_sink));
+    let installing_flag = Arc::clone(&binding.installing_flag);
     win.on_unlock_password(move |pw| {
+        if installing_flag.load(Ordering::SeqCst) {
+            return;
+        }
         let Some(w) = weak.upgrade() else {
             return;
         };
@@ -2163,7 +2332,9 @@ fn window_locked_inner(
                 w.set_password_required(false);
                 let s_sink = save_sink.borrow_mut().take();
                 let e_sink = export_sink.borrow_mut().take();
-                if let Err(err) = bind_session_inner(&w, session, rtl_now, s_sink, e_sink) {
+                if let Err(err) =
+                    bind_session_inner(&w, session, rtl_now, s_sink, e_sink, Rc::clone(&binding))
+                {
                     w.set_error_text(format!("Viewer setup error: {err}").into());
                 }
             }
@@ -2186,6 +2357,19 @@ fn window_locked_inner(
     Ok(win)
 }
 
+struct ExportFlightGuard {
+    active_count: Arc<AtomicUsize>,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for ExportFlightGuard {
+    fn drop(&mut self) {
+        if self.active_count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Populate `win` properties and wire all background render/search/interaction callbacks for `session`.
 fn bind_session_inner(
     win: &ViewerWindow,
@@ -2193,7 +2377,11 @@ fn bind_session_inner(
     rtl: bool,
     save_sink: Option<SaveSink>,
     export_sink: Option<ExportPageSink>,
+    updater_binding: Rc<update::WindowUpdaterBinding>,
 ) -> std::result::Result<(), slint::PlatformError> {
+    let installing_flag = Arc::clone(&updater_binding.installing_flag);
+    let export_in_flight = Arc::clone(&updater_binding.export_in_flight);
+    let active_exports = Arc::new(AtomicUsize::new(0));
     win.set_rtl(rtl);
 
     let page_count = session.document().page_count();
@@ -3022,10 +3210,15 @@ fn bind_session_inner(
     };
 
     // Wire Phase 2 Page Organizer, Overlays, Undo/Redo, Save & Export callbacks
+    // (all mutations strictly frozen while an in-app update handoff is active).
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_toggle_page_select(move |idx, additive, range_shift| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             s.toggle_organizer_page(idx.max(0) as usize, additive, range_shift);
             if let Some(w) = weak.upgrade() {
@@ -3036,7 +3229,11 @@ fn bind_session_inner(
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_select_range(move |spec| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.select_organizer_range(spec.as_str());
             if let Some(w) = weak.upgrade() {
@@ -3063,7 +3260,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_rotate(move |deg| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_rotate(deg);
             if let Some(w) = weak.upgrade() {
@@ -3081,7 +3282,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_rotate_page(move |idx, deg| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.edit.rotate_pages(&[idx.max(0) as usize], deg);
             if let Some(w) = weak.upgrade() {
@@ -3099,7 +3304,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_move(move |delta| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_move(delta);
             if let Some(w) = weak.upgrade() {
@@ -3117,7 +3326,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_drag_move(move |from, to| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_drag_move(from.max(0) as usize, to.max(0) as usize);
             if let Some(w) = weak.upgrade() {
@@ -3135,7 +3348,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_delete(move || {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_delete();
             if let Some(w) = weak.upgrade() {
@@ -3153,7 +3370,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_delete_page(move |idx| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let p = idx.max(0) as usize;
             let res = s.organize_delete_single(p);
@@ -3172,7 +3393,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_insert_blank(move || {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_insert_blank();
             if let Some(w) = weak.upgrade() {
@@ -3190,7 +3415,12 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        let updater_binding = Rc::clone(&updater_binding);
         win.on_organize_insert_from_file(move |path_str, range_str, at_idx| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let trimmed = path_str.as_str().trim();
             if trimmed.is_empty() {
                 return;
@@ -3217,7 +3447,9 @@ fn bind_session_inner(
             if let Some(w) = weak.upgrade() {
                 match res {
                     Ok(n) => {
-                        s.record_contributing_path(PathBuf::from(trimmed));
+                        let p = PathBuf::from(trimmed);
+                        s.record_contributing_path(p.clone());
+                        updater_binding.record_protected_path(p);
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
                         let rtl_now = w.get_rtl();
@@ -3241,7 +3473,11 @@ fn bind_session_inner(
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_merge_add(move |path_str, range_str| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let trimmed = path_str.as_str().trim();
             if trimmed.is_empty() {
                 return;
@@ -3287,7 +3523,11 @@ fn bind_session_inner(
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_merge_move(move |idx, delta| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             if s.merge_queue_move(idx.max(0) as usize, delta) {
                 if let Some(w) = weak.upgrade() {
@@ -3299,7 +3539,11 @@ fn bind_session_inner(
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_merge_remove(move |idx| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             if s.merge_queue_remove(idx.max(0) as usize) {
                 if let Some(w) = weak.upgrade() {
@@ -3312,13 +3556,21 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        let updater_binding = Rc::clone(&updater_binding);
         win.on_organize_merge_apply(move || {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let at = s.edit.page_count();
             let res = s.merge_queue_apply(at);
             if let Some(w) = weak.upgrade() {
                 match res {
                     Ok(n) => {
+                        for p in s.contributing_paths() {
+                            updater_binding.record_protected_path(p.clone());
+                        }
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
                         let rtl_now = w.get_rtl();
@@ -3343,7 +3595,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_crop_margins(move |margin_pt| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_crop_margins(margin_pt);
             if let Some(w) = weak.upgrade() {
@@ -3361,7 +3617,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_crop_rect(move |left, top, right, bottom| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_crop_rect(left, top, right, bottom);
             if let Some(w) = weak.upgrade() {
@@ -3379,7 +3639,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_set_labels(move |style_idx, prefix| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_set_labels(style_idx, prefix.to_string());
             if let Some(w) = weak.upgrade() {
@@ -3397,7 +3661,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_undo(move || {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             if s.organize_undo() {
                 if let Some(w) = weak.upgrade() {
@@ -3410,7 +3678,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_redo(move || {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             if s.organize_redo() {
                 if let Some(w) = weak.upgrade() {
@@ -3423,7 +3695,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_apply_watermark(move |text, opacity, angle, behind, tile| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_apply_watermark(text.to_string(), opacity, angle, behind, tile);
             if let Some(w) = weak.upgrade() {
@@ -3453,7 +3729,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_apply_bates(move |prefix, start| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_apply_bates(prefix.to_string(), start.max(1) as u64);
             if let Some(w) = weak.upgrade() {
@@ -3483,7 +3763,11 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_strip_overlays(move || {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_strip_overlays();
             if let Some(w) = weak.upgrade() {
@@ -3512,7 +3796,11 @@ fn bind_session_inner(
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_save(move |compact, allow_decrypt| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let mode = if compact {
                 SaveMode::Compact
             } else {
@@ -3556,7 +3844,13 @@ fn bind_session_inner(
         let export_write_lock = Arc::clone(&export_write_lock);
         let export_done_tx = export_done_tx.clone();
         let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        let export_in_flight = Arc::clone(&export_in_flight);
+        let active_exports = Arc::clone(&active_exports);
         win.on_organize_export_images(move |fmt, dpi, transparent, grayscale| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
             let format = match fmt {
                 1 => ImageFormat::Jpeg,
                 2 => ImageFormat::WebP,
@@ -3607,6 +3901,13 @@ fn bind_session_inner(
                     );
                 }
 
+                active_exports.fetch_add(1, Ordering::SeqCst);
+                export_in_flight.store(true, Ordering::SeqCst);
+                let flight_guard = ExportFlightGuard {
+                    active_count: Arc::clone(&active_exports),
+                    flag: Arc::clone(&export_in_flight),
+                };
+
                 let sink = Arc::clone(sink);
                 let write_lock = Arc::clone(&export_write_lock);
                 let tx = export_done_tx.clone();
@@ -3621,6 +3922,7 @@ fn bind_session_inner(
                 let spawn_res = std::thread::Builder::new()
                     .name("wathaeq-export".to_string())
                     .spawn(move || {
+                        let _guard_flight = flight_guard;
                         let res = export_pages_to_images_with(
                             &doc_arc,
                             pages.as_deref(),
