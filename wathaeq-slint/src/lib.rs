@@ -2034,6 +2034,13 @@ pub fn new_window_with_update_backend(
 fn new_window_inner(
     updater_setup: update::UpdaterSetup,
 ) -> std::result::Result<(ViewerWindow, Rc<update::WindowUpdaterBinding>), slint::PlatformError> {
+    new_window_inner_with_spawner(updater_setup, update::default_worker_spawner())
+}
+
+fn new_window_inner_with_spawner(
+    updater_setup: update::UpdaterSetup,
+    spawner: update::WorkerSpawner,
+) -> std::result::Result<(ViewerWindow, Rc<update::WindowUpdaterBinding>), slint::PlatformError> {
     use maktab_kit::{snap, suite, window};
 
     let win = ViewerWindow::new()?;
@@ -2041,7 +2048,11 @@ fn new_window_inner(
     win.set_commands(Rc::new(VecModel::from(palette_items())).into());
     win.set_installed(suite::installed_model(APP));
 
-    let binding = Rc::new(update::bind_window_updater(&win, updater_setup));
+    let binding = Rc::new(update::bind_window_updater_with_spawner(
+        &win,
+        updater_setup,
+        spawner,
+    ));
 
     let weak = win.as_weak();
     let chrome_installing = Arc::clone(&binding.installing_flag);
@@ -2109,6 +2120,152 @@ fn new_window_inner(
         },
     );
     Ok((win, binding))
+}
+
+/// Create an empty `ViewerWindow` wired with the Maktab title bar, signed in-app self-updater,
+/// and an interactive PDF open handler (used when Wathaeq is launched with no document argument,
+/// such as from the Start menu or after a Windows `maktab-setup --relaunch` update).
+pub fn window_empty_editable<F, S, E>(
+    rtl: bool,
+    limits: Limits,
+    make_sinks: F,
+) -> std::result::Result<ViewerWindow, slint::PlatformError>
+where
+    F: Fn(PathBuf, bool) -> (S, E) + 'static,
+    S: Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
+    E: Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+{
+    let (win, binding) = new_window_inner(update::UpdaterSetup::Production {
+        active_doc_path: None,
+    })?;
+    win.set_rtl(rtl);
+    win.set_sidebar_open(false);
+
+    let weak = win.as_weak();
+    let installing_flag = Arc::clone(&binding.installing_flag);
+    let binding = Rc::clone(&binding);
+    let make_sinks = Rc::new(make_sinks);
+    win.on_open_document(move |raw_path| {
+        if installing_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        let trimmed = raw_path
+            .as_str()
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'');
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(trimmed);
+        let bytes = match read_bounded_local_file(&path, limits) {
+            Ok(b) => b,
+            Err(err) => {
+                w.set_error_text(format!("{err}").into());
+                return;
+            }
+        };
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Document.pdf")
+            .to_string();
+        let rtl_now = w.get_rtl();
+        binding.record_protected_path(path.clone());
+        let (s_sink, e_sink) = (make_sinks)(path, rtl_now);
+        match Session::open_with_password(bytes.clone(), "", limits, filename.clone()) {
+            Ok(session) => {
+                w.set_error_text("".into());
+                w.set_password_error("".into());
+                w.set_password_required(false);
+                w.set_can_save(true);
+                w.set_on_device(true);
+                w.set_sidebar_open(true);
+                if let Err(err) = bind_session_inner(
+                    &w,
+                    session,
+                    rtl_now,
+                    Some(Box::new(s_sink)),
+                    Some(Arc::new(e_sink)),
+                    Rc::clone(&binding),
+                ) {
+                    w.set_error_text(format!("Viewer setup error: {err}").into());
+                }
+            }
+            Err(Error::PasswordRequired) => {
+                w.set_error_text("".into());
+                w.set_doc_title(filename.clone().into());
+                w.set_can_save(true);
+                w.set_on_device(true);
+                w.set_password_error("".into());
+                w.set_password_required(true);
+                let weak_pw = w.as_weak();
+                let locked_bytes = Rc::new(RefCell::new(Some(bytes)));
+                let save_cell: Rc<RefCell<Option<SaveSink>>> =
+                    Rc::new(RefCell::new(Some(Box::new(s_sink))));
+                let export_cell: Rc<RefCell<Option<ExportPageSink>>> =
+                    Rc::new(RefCell::new(Some(Arc::new(e_sink))));
+                let pw_installing = Arc::clone(&binding.installing_flag);
+                let pw_binding = Rc::clone(&binding);
+                w.on_unlock_password(move |pw| {
+                    if pw_installing.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let Some(win_ref) = weak_pw.upgrade() else {
+                        return;
+                    };
+                    let rtl_cur = win_ref.get_rtl();
+                    let Some(raw) = locked_bytes.borrow().clone() else {
+                        return;
+                    };
+                    match Session::open_with_password(raw, pw.as_str(), limits, filename.clone()) {
+                        Ok(session) => {
+                            *locked_bytes.borrow_mut() = None;
+                            win_ref.set_password_error("".into());
+                            win_ref.set_password_required(false);
+                            win_ref.set_sidebar_open(true);
+                            let s_box = save_cell.borrow_mut().take();
+                            let e_box = export_cell.borrow_mut().take();
+                            if let Err(err) = bind_session_inner(
+                                &win_ref,
+                                session,
+                                rtl_cur,
+                                s_box,
+                                e_box,
+                                Rc::clone(&pw_binding),
+                            ) {
+                                win_ref.set_error_text(format!("Viewer setup error: {err}").into());
+                            }
+                        }
+                        Err(Error::PasswordRequired) => {
+                            win_ref.set_password_error(
+                                if rtl_cur {
+                                    "كلمة المرور غير صحيحة. حاول مرة أخرى."
+                                } else {
+                                    "Incorrect password. Please try again."
+                                }
+                                .into(),
+                            );
+                        }
+                        Err(err) => {
+                            win_ref.set_password_error(format!("{err}").into());
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                w.set_error_text(format!("{err}").into());
+            }
+        }
+    });
+
+    Ok(win)
 }
 
 /// Build and wire a standalone `ViewerWindow` with background worker rendering and search.
@@ -2186,6 +2343,46 @@ pub fn window_editable_with_update_backend(
         active_doc_path,
         backend,
     })?;
+    win.set_can_save(true);
+    bind_session_inner(
+        &win,
+        session,
+        rtl,
+        Some(Box::new(on_save)),
+        Some(Arc::new(on_export_page)),
+        binding,
+    )?;
+    Ok(win)
+}
+
+/// Build and wire an editable `ViewerWindow` through the single production binding path with a
+/// custom [`update::UpdateBackend`] and custom [`update::WorkerSpawner`] for deterministic
+/// spawn-failure integration testing.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn window_editable_with_update_backend_and_spawner(
+    session: Session,
+    rtl: bool,
+    active_doc_path: Option<PathBuf>,
+    on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+    config: maktab_kit::update::UpdateConfig,
+    installed: bool,
+    backend: Arc<dyn update::UpdateBackend>,
+    spawner: update::WorkerSpawner,
+) -> std::result::Result<ViewerWindow, slint::PlatformError> {
+    let (win, binding) = new_window_inner_with_spawner(
+        update::UpdaterSetup::Custom {
+            config: Box::new(config),
+            installed,
+            active_doc_path,
+            backend,
+        },
+        spawner,
+    )?;
     win.set_can_save(true);
     bind_session_inner(
         &win,
@@ -2358,15 +2555,19 @@ fn window_locked_inner(
 }
 
 struct ExportFlightGuard {
-    active_count: Arc<AtomicUsize>,
-    flag: Arc<AtomicBool>,
+    active_exports: Arc<AtomicUsize>,
+}
+
+impl ExportFlightGuard {
+    fn enter(active_exports: Arc<AtomicUsize>) -> Self {
+        active_exports.fetch_add(1, Ordering::AcqRel);
+        Self { active_exports }
+    }
 }
 
 impl Drop for ExportFlightGuard {
     fn drop(&mut self) {
-        if self.active_count.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.flag.store(false, Ordering::SeqCst);
-        }
+        self.active_exports.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -2380,8 +2581,7 @@ fn bind_session_inner(
     updater_binding: Rc<update::WindowUpdaterBinding>,
 ) -> std::result::Result<(), slint::PlatformError> {
     let installing_flag = Arc::clone(&updater_binding.installing_flag);
-    let export_in_flight = Arc::clone(&updater_binding.export_in_flight);
-    let active_exports = Arc::new(AtomicUsize::new(0));
+    let active_exports = Arc::clone(&updater_binding.active_exports);
     win.set_rtl(rtl);
 
     let page_count = session.document().page_count();
@@ -3845,7 +4045,6 @@ fn bind_session_inner(
         let export_done_tx = export_done_tx.clone();
         let weak = win.as_weak();
         let installing = Arc::clone(&installing_flag);
-        let export_in_flight = Arc::clone(&export_in_flight);
         let active_exports = Arc::clone(&active_exports);
         win.on_organize_export_images(move |fmt, dpi, transparent, grayscale| {
             if installing.load(Ordering::SeqCst) {
@@ -3901,12 +4100,7 @@ fn bind_session_inner(
                     );
                 }
 
-                active_exports.fetch_add(1, Ordering::SeqCst);
-                export_in_flight.store(true, Ordering::SeqCst);
-                let flight_guard = ExportFlightGuard {
-                    active_count: Arc::clone(&active_exports),
-                    flag: Arc::clone(&export_in_flight),
-                };
+                let flight_guard = ExportFlightGuard::enter(Arc::clone(&active_exports));
 
                 let sink = Arc::clone(sink);
                 let write_lock = Arc::clone(&export_write_lock);

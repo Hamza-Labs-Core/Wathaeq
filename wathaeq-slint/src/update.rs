@@ -22,7 +22,7 @@ use std::{
     path::{Component, Path, PathBuf},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -340,6 +340,38 @@ pub fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
     }
 }
 
+/// Recursively inspects `install_dir` for any existing `.pdf` file (case-insensitive).
+///
+/// Returns `Ok(false)` when `install_dir` does not exist yet, `Ok(true)` if any `.pdf`
+/// entry is found at any depth, and `Err(err)` on any filesystem inspection failure so
+/// callers fail closed and refuse destructive updates.
+pub fn install_dir_contains_pdf(install_dir: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(install_dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    }
+
+    let mut stack = vec![install_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry_res in fs::read_dir(&dir)? {
+            let entry = entry_res?;
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Returns whether `exe` resides inside `install_dir`.
 pub fn is_installed_executable(exe: &Path, install_dir: &Path) -> bool {
     is_path_inside_dir(exe, install_dir)
@@ -435,9 +467,9 @@ pub fn status_to_phase(status: &StatusState) -> UpdatePhase {
 
 fn format_install_dir_blocked(lang: Lang) -> String {
     match lang {
-        Lang::Ar => "انقل ملف PDF أو احفظه خارج مجلد تثبيت وثائق قبل التحديث.".to_owned(),
+        Lang::Ar => "انقل ملفات PDF أو احفظها خارج مجلد تثبيت وثائق قبل التحديث.".to_owned(),
         Lang::En => {
-            "Move or save this PDF outside the Wathaeq installation folder before updating."
+            "Move or save PDF files outside the Wathaeq installation folder before updating."
                 .to_owned()
         }
     }
@@ -518,6 +550,11 @@ impl UpdateModel {
     /// Returns the reason for the current `StatusState::Blocked` state, if any.
     pub fn block_reason(&self) -> Option<BlockReason> {
         self.block_reason
+    }
+
+    /// Returns the planned sleep-inclusive timestamp for the next scheduled background check.
+    pub fn next_scheduled_check(&self) -> Option<Duration> {
+        self.recheck.next_check()
     }
 
     /// Updates the display language and re-localizes any active error message.
@@ -673,13 +710,16 @@ impl UpdateModel {
         }
     }
 
-    /// Immediately cancels an active check/download on user dismiss without showing an error.
-    pub fn cancel_in_flight(&mut self) -> bool {
+    /// Immediately cancels an active check/download on user dismiss without showing an error,
+    /// preserving a normal future background recheck schedule (~`RECHECK_INTERVAL`).
+    pub fn cancel_in_flight(&mut self, now: Duration, sample: u64) -> bool {
         if self.is_installing() || self.in_flight.is_none() {
             return false;
         }
         self.in_flight = None;
         self.downloading = false;
+        self.startup_check_pending = false;
+        self.recheck.plan(now, TransferCause::Settled, sample);
         self.last_error = None;
         self.block_reason = None;
         self.dismissed = false;
@@ -688,6 +728,34 @@ impl UpdateModel {
             None => StatusState::Idle,
         };
         true
+    }
+
+    /// Recovers synchronously when spawning the background check worker thread fails.
+    pub fn check_spawn_failed(&mut self, now: Duration, sample: u64, error: UpdateError) {
+        let kind = self.in_flight.take().unwrap_or(CheckKind::Manual);
+        self.downloading = false;
+        self.startup_check_pending = false;
+        self.recheck.plan(now, TransferCause::Settled, sample);
+        if self.is_installing() {
+            return;
+        }
+        match kind {
+            CheckKind::Manual => {
+                self.dismissed = false;
+                self.block_reason = None;
+                self.status = StatusState::Failed(error.message(self.lang));
+                self.last_error = Some(error);
+            }
+            CheckKind::Background => {
+                self.dismissed = false;
+                self.block_reason = None;
+                self.last_error = None;
+                self.status = match &self.staged {
+                    Some(staged) => StatusState::Available(staged.version.clone()),
+                    None => StatusState::Idle,
+                };
+            }
+        }
     }
 
     /// Completes an in-flight check and schedules the next background recheck.
@@ -737,6 +805,7 @@ impl UpdateModel {
             Err(transfer_err) => {
                 if transfer_err.error == UpdateError::Cancelled {
                     tracing::info!("update check cancelled cleanly");
+                    self.recheck.plan(now, TransferCause::Settled, sample);
                     self.last_error = None;
                     self.block_reason = None;
                     self.dismissed = false;
@@ -872,7 +941,7 @@ struct UpdateState {
     active_cancelled: Option<Arc<AtomicBool>>,
     shutdown: Arc<AtomicBool>,
     installing_flag: Arc<AtomicBool>,
-    export_in_flight: Arc<AtomicBool>,
+    active_exports: Arc<AtomicUsize>,
     protected_paths: Vec<PathBuf>,
     backend: Arc<dyn UpdateBackend>,
 }
@@ -890,9 +959,29 @@ impl UpdateState {
 
     fn has_protected_path_inside_install_dir(&self) -> bool {
         let install_dir = &self.model.config().install_dir;
-        self.protected_paths
+        if self
+            .protected_paths
             .iter()
             .any(|p| is_path_inside_dir(p, install_dir))
+        {
+            return true;
+        }
+        match install_dir_contains_pdf(install_dir) {
+            Ok(found) => found,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to inspect managed install directory for existing PDFs; failing closed"
+                );
+                log_update_event(
+                    self.model.config().log_file.as_deref(),
+                    "WARN",
+                    "install_dir_scan_failed",
+                    &format!("failing closed on install dir inspection error: {err}"),
+                );
+                true
+            }
+        }
     }
 
     fn relaunch_document(&self) -> Option<PathBuf> {
@@ -904,16 +993,32 @@ impl UpdateState {
     }
 }
 
-fn ui_is_dirty_or_blocking(ui: &ViewerWindow, export_in_flight: &AtomicBool) -> bool {
+fn ui_is_dirty_or_blocking(ui: &ViewerWindow, active_exports: &AtomicUsize) -> bool {
     ui.get_dirty()
         || ui.get_password_required()
         || ui.get_merge_sources().row_count() > 0
-        || export_in_flight.load(Ordering::SeqCst)
+        || ui.get_has_unresolved_inline_edits()
+        || active_exports.load(Ordering::Acquire) != 0
+}
+
+/// Worker thread spawner used by the in-app updater (injectable for deterministic spawn-failure tests).
+#[doc(hidden)]
+pub type WorkerSpawner =
+    Arc<dyn Fn(&str, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> + Send + Sync>;
+
+pub(crate) fn default_worker_spawner() -> WorkerSpawner {
+    Arc::new(|name, job| {
+        std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(job)
+            .map(|_| ())
+    })
 }
 
 struct UpdateRuntime {
     window: slint::Weak<ViewerWindow>,
     state: Arc<Mutex<UpdateState>>,
+    spawner: WorkerSpawner,
     startup_timer: RefCell<Option<slint::Timer>>,
     recheck_timer: RefCell<Option<slint::Timer>>,
 }
@@ -961,9 +1066,11 @@ impl UpdateRuntime {
             )
         };
 
-        let _ = std::thread::Builder::new()
-            .name("wathaeq-update-check".to_string())
-            .spawn(move || {
+        let spawn_asked = Arc::clone(&asked);
+        let spawn_cancelled = Arc::clone(&check_cancelled);
+        let spawn_res = (self.spawner)(
+            "wathaeq-update-check",
+            Box::new(move || {
                 let _span = tracing::info_span!(
                     "wathaeq_update_check",
                     kind = ?kind,
@@ -1073,7 +1180,45 @@ impl UpdateRuntime {
                         }
                     }
                 });
-            });
+            }),
+        );
+
+        if let Err(err) = spawn_res {
+            if let Ok(mut state) = self.state.lock() {
+                state.check_generation = state.check_generation.wrapping_add(1);
+                if state
+                    .active_asked
+                    .as_ref()
+                    .is_some_and(|a| Arc::ptr_eq(a, &spawn_asked))
+                {
+                    state.active_asked = None;
+                }
+                if state
+                    .active_cancelled
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &spawn_cancelled))
+                {
+                    state.active_cancelled = None;
+                }
+                let log_file = state.model.config().log_file.clone();
+                log_update_event(
+                    log_file.as_deref(),
+                    "ERROR",
+                    "check_spawn_failed",
+                    &format!("kind={kind:?} gen={gen} error={err}"),
+                );
+                state.model.check_spawn_failed(
+                    clock(),
+                    random_sample(),
+                    UpdateError::Io(err.to_string()),
+                );
+                if let Some(ui) = self.window.upgrade() {
+                    state.sync_ui(&ui);
+                }
+            } else if let Some(ui) = self.window.upgrade() {
+                ui.set_update_busy(false);
+            }
+        }
     }
 
     fn trigger_manual_check(&self) {
@@ -1160,7 +1305,7 @@ impl UpdateRuntime {
         let Some(ui) = self.window.upgrade() else {
             return;
         };
-        let export_in_flight = {
+        let active_exports = {
             let Ok(state) = self.state.lock() else {
                 return;
             };
@@ -1173,12 +1318,13 @@ impl UpdateRuntime {
                 );
                 return;
             }
-            Arc::clone(&state.export_in_flight)
+            Arc::clone(&state.active_exports)
         };
 
-        // Flush any active inline LineEdit / IME composition before checking clean state.
-        let flushed = ui.invoke_flush_inline_edits();
-        let dirty_or_busy = !flushed || ui_is_dirty_or_blocking(&ui, &export_in_flight);
+        // Never forcibly move focus out of an active inline editor (moving focus in Slint
+        // drops uncommitted IME preedit instead of committing it); block safely instead.
+        let inline_clean = ui.invoke_flush_inline_edits();
+        let dirty_or_busy = !inline_clean || ui_is_dirty_or_blocking(&ui, &active_exports);
         let lang = Lang::from_rtl(ui.get_rtl());
 
         let decision = {
@@ -1195,7 +1341,7 @@ impl UpdateRuntime {
                         log_file.as_deref(),
                         "WARN",
                         "handoff_blocked_dirty",
-                        "unsaved edits, queued merges, password dialog, or background export active",
+                        "unsaved edits, inline edit/IME composition, queued merges, password dialog, or background export active",
                     );
                 }
                 HandoffDecision::BlockedInstallDir => {
@@ -1203,7 +1349,7 @@ impl UpdateRuntime {
                         log_file.as_deref(),
                         "WARN",
                         "handoff_blocked_install_dir",
-                        "active or saved PDF resides inside the managed Wathaeq install directory",
+                        "active, saved, or existing PDF resides inside the managed Wathaeq install directory",
                     );
                 }
                 HandoffDecision::Proceed(staged) => {
@@ -1239,9 +1385,10 @@ impl UpdateRuntime {
             )
         };
 
-        let _ = std::thread::Builder::new()
-            .name("wathaeq-update-handoff".to_string())
-            .spawn(move || {
+        let staged_version = staged.version.clone();
+        let spawn_res = (self.spawner)(
+            "wathaeq-update-handoff",
+            Box::new(move || {
                 let _span = tracing::info_span!(
                     "wathaeq_update_handoff",
                     version = %staged.version,
@@ -1258,8 +1405,7 @@ impl UpdateRuntime {
                         // thread right before hiding/exiting so unsaved edits can never be lost.
                         if let Some(state_arc) = weak_state.upgrade() {
                             if let Ok(mut state) = state_arc.lock() {
-                                let dirty_now =
-                                    ui_is_dirty_or_blocking(&ui, &state.export_in_flight);
+                                let dirty_now = ui_is_dirty_or_blocking(&ui, &state.active_exports);
                                 let inside_dir_now = state.has_protected_path_inside_install_dir();
                                 if dirty_now || inside_dir_now {
                                     let reason = if dirty_now {
@@ -1316,7 +1462,28 @@ impl UpdateRuntime {
                         }
                     }
                 });
-            });
+            }),
+        );
+
+        if let Err(err) = spawn_res {
+            if let Ok(mut state) = self.state.lock() {
+                state.installing_flag.store(false, Ordering::SeqCst);
+                let log_file = state.model.config().log_file.clone();
+                log_update_event(
+                    log_file.as_deref(),
+                    "ERROR",
+                    "handoff_spawn_failed",
+                    &format!("version={staged_version} error={err}; unfreezing viewer"),
+                );
+                state
+                    .model
+                    .handoff_failed(UpdateError::LaunchFailed(err.to_string()));
+                state.sync_ui(&ui);
+            } else {
+                ui.set_update_installing(false);
+                ui.set_update_busy(false);
+            }
+        }
     }
 
     fn trigger_dismiss(&self) {
@@ -1340,7 +1507,7 @@ impl UpdateRuntime {
                 cancelled.store(true, Ordering::SeqCst);
             }
             state.active_asked = None;
-            state.model.cancel_in_flight();
+            state.model.cancel_in_flight(clock(), random_sample());
             log_update_event(
                 state.model.config().log_file.as_deref(),
                 "INFO",
@@ -1412,7 +1579,7 @@ fn run_platform_handoff(
 /// window constructor.
 pub(crate) struct WindowUpdaterBinding {
     pub(crate) installing_flag: Arc<AtomicBool>,
-    pub(crate) export_in_flight: Arc<AtomicBool>,
+    pub(crate) active_exports: Arc<AtomicUsize>,
     state: Option<Arc<Mutex<UpdateState>>>,
 }
 
@@ -1443,9 +1610,13 @@ pub(crate) enum UpdaterSetup {
 
 /// Single production binding path attaching the signed in-app updater, language sync,
 /// timers, and `on_close_requested` freeze guard to `ui`.
-pub(crate) fn bind_window_updater(ui: &ViewerWindow, setup: UpdaterSetup) -> WindowUpdaterBinding {
+pub(crate) fn bind_window_updater_with_spawner(
+    ui: &ViewerWindow,
+    setup: UpdaterSetup,
+    spawner: WorkerSpawner,
+) -> WindowUpdaterBinding {
     let installing_flag = Arc::new(AtomicBool::new(false));
-    let export_in_flight = Arc::new(AtomicBool::new(false));
+    let active_exports = Arc::new(AtomicUsize::new(0));
 
     let (config, installed, active_doc_path, backend): (
         UpdateConfig,
@@ -1460,7 +1631,7 @@ pub(crate) fn bind_window_updater(ui: &ViewerWindow, setup: UpdaterSetup) -> Win
                     tracing::warn!(error = %err, "could not initialize in-app updater config");
                     return WindowUpdaterBinding {
                         installing_flag,
-                        export_in_flight,
+                        active_exports,
                         state: None,
                     };
                 }
@@ -1498,7 +1669,7 @@ pub(crate) fn bind_window_updater(ui: &ViewerWindow, setup: UpdaterSetup) -> Win
         active_cancelled: None,
         shutdown: Arc::clone(&shutdown),
         installing_flag: Arc::clone(&installing_flag),
-        export_in_flight: Arc::clone(&export_in_flight),
+        active_exports: Arc::clone(&active_exports),
         protected_paths,
         backend,
     }));
@@ -1506,6 +1677,7 @@ pub(crate) fn bind_window_updater(ui: &ViewerWindow, setup: UpdaterSetup) -> Win
     let runtime = Rc::new(UpdateRuntime {
         window: ui.as_weak(),
         state: Arc::clone(&state),
+        spawner,
         startup_timer: RefCell::new(None),
         recheck_timer: RefCell::new(None),
     });
@@ -1582,7 +1754,7 @@ pub(crate) fn bind_window_updater(ui: &ViewerWindow, setup: UpdaterSetup) -> Win
 
     WindowUpdaterBinding {
         installing_flag,
-        export_in_flight,
+        active_exports,
         state: Some(state),
     }
 }
@@ -1592,6 +1764,7 @@ mod tests {
     use super::*;
     use maktab_kit::update::{
         build_windows_setup_args_for_options, ReleaseAsset, WindowsHandoffOptions, RECHECK_FLOOR,
+        RECHECK_INTERVAL, RECHECK_JITTER,
     };
 
     fn sample_staged(version: &str) -> StagedUpdate {
@@ -1840,5 +2013,124 @@ mod tests {
         assert!(args.iter().any(|a| a == "--lang=en"));
         assert!(args.iter().any(|a| a == "--wait-pid"));
         assert!(args.iter().any(|a| a == "--relaunch"));
+    }
+
+    #[test]
+    fn install_dir_recursive_pdf_scan_detects_nested_case_insensitive_and_fails_closed() {
+        let dir =
+            std::env::temp_dir().join(format!("wathaeq-pdf-scan-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let install_dir = dir.join("install");
+
+        // Non-existent install_dir is safe (no user PDFs inside it).
+        assert!(!install_dir_contains_pdf(&install_dir).unwrap());
+
+        // Directory with only non-PDF files is safe.
+        fs::create_dir_all(install_dir.join("resources")).unwrap();
+        fs::write(install_dir.join("wathaeq.exe"), b"bin").unwrap();
+        fs::write(install_dir.join("resources").join("readme.txt"), b"txt").unwrap();
+        assert!(!install_dir_contains_pdf(&install_dir).unwrap());
+
+        // Nested case-insensitive .PDF file MUST be detected!
+        let nested_pdf = install_dir
+            .join("resources")
+            .join("sub")
+            .join("Invoice.PDF");
+        fs::create_dir_all(nested_pdf.parent().unwrap()).unwrap();
+        fs::write(&nested_pdf, b"%PDF-1.7").unwrap();
+        assert!(install_dir_contains_pdf(&install_dir).unwrap());
+
+        // Inspection failure (e.g. install_dir is a file, not a directory) returns Err (fail closed).
+        let not_a_dir = dir.join("not-a-dir");
+        fs::write(&not_a_dir, b"file").unwrap();
+        assert!(install_dir_contains_pdf(&not_a_dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_initial_check_preserves_scheduled_recheck_for_session() {
+        // 1. Cancel initial startup background check via cancel_in_flight.
+        let mut model = UpdateModel::new(test_config(), true, Lang::En);
+        let t0 = Duration::from_secs(5);
+        assert!(model.request_background_check(t0, t0));
+        assert!(model.cancel_in_flight(t0 + Duration::from_secs(1), 0));
+        assert_eq!(model.in_flight(), None);
+        let next = model
+            .next_scheduled_check()
+            .expect("cancelling initial check must schedule a future recheck");
+        let min_expected = t0 + Duration::from_secs(1) + RECHECK_INTERVAL - RECHECK_JITTER;
+        let max_expected = t0 + Duration::from_secs(1) + RECHECK_INTERVAL + RECHECK_JITTER;
+        assert!(
+            next >= min_expected && next <= max_expected,
+            "next={next:?} expected in [{min_expected:?}, {max_expected:?}]"
+        );
+        assert!(!model.request_background_check(
+            next - Duration::from_secs(1),
+            next - Duration::from_secs(1)
+        ));
+        assert!(
+            model.request_background_check(next, next),
+            "scheduled background check must still fire later in the session"
+        );
+
+        // 2. Cancel initial check via cooperative Cancelled completion.
+        let mut model2 = UpdateModel::new(test_config(), true, Lang::En);
+        assert_eq!(
+            model2.request_manual_check(t0),
+            ManualCheckAction::StartWorker
+        );
+        model2.finish_check(
+            t0 + Duration::from_secs(2),
+            0,
+            Err(TransferError {
+                error: UpdateError::Cancelled,
+                cause: TransferCause::Stalled,
+            }),
+        );
+        let next2 = model2
+            .next_scheduled_check()
+            .expect("cooperative cancel must preserve future scheduled recheck");
+        assert!(next2 >= t0 + Duration::from_secs(2) + RECHECK_INTERVAL - RECHECK_JITTER);
+        assert!(model2.request_background_check(next2, next2));
+    }
+
+    #[test]
+    fn check_and_handoff_spawn_failure_model_recovery() {
+        let mut model = UpdateModel::new(test_config(), true, Lang::En);
+        let t0 = Duration::from_secs(10);
+        assert_eq!(
+            model.request_manual_check(t0),
+            ManualCheckAction::StartWorker
+        );
+        model.check_spawn_failed(
+            t0 + Duration::from_secs(1),
+            0,
+            UpdateError::Io("EAGAIN".into()),
+        );
+        assert_eq!(model.in_flight(), None);
+        assert!(!model.banner_view().busy);
+        assert_eq!(model.banner_view().phase, UpdatePhase::Failed);
+        assert!(model.next_scheduled_check().is_some());
+
+        // Retry succeeds and stages update, then handoff spawn failure unfreezes cleanly.
+        assert_eq!(
+            model.request_manual_check(t0 + Duration::from_secs(2)),
+            ManualCheckAction::StartWorker
+        );
+        model.finish_check(
+            t0 + Duration::from_secs(3),
+            0,
+            Ok(Some(sample_staged("0.2.0"))),
+        );
+        assert!(matches!(
+            model.begin_handoff(false, false),
+            HandoffDecision::Proceed(_)
+        ));
+        assert!(model.is_installing());
+        model.handoff_failed(UpdateError::LaunchFailed("spawn EAGAIN".into()));
+        assert!(!model.is_installing());
+        assert!(!model.banner_view().busy);
+        assert_eq!(model.banner_view().phase, UpdatePhase::RelaunchFailed);
     }
 }

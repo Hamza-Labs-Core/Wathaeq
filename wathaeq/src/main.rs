@@ -51,21 +51,19 @@ use wathaeq_render::{
     export_pages_to_images_with, render_checked, ImageExportOptions, RenderOptions,
 };
 use wathaeq_slint::update::{
-    default_managed_install_dir, safe_default_output_dir, validate_output_path_outside_install_dir,
+    default_managed_install_dir, is_path_inside_dir, safe_default_output_dir,
+    validate_output_path_outside_install_dir,
 };
-use wathaeq_slint::{window_editable_for_file, window_locked_editable_for_file, Session};
+use wathaeq_slint::{
+    window_editable_for_file, window_empty_editable, window_locked_editable_for_file, Session,
+};
 
 /// The name of the app, for the title of a message box.
 const APP: &str = "Wathaeq · وثائق";
 
-/// What the app says when it is started with no document, as from the Start
-/// menu: it has no window to show without one.
-const NO_DOCUMENT: &str = "Wathaeq opens PDF files. Open a PDF with it: right-click the file and choose Open with, or drop the file on the Wathaeq icon.
-
-وثائق يفتح ملفات PDF. افتح ملف PDF به: انقر الملف بالزر الأيمن واختر «فتح باستخدام»، أو أفلت الملف على أيقونة وثائق.";
-
 const USAGE: &str = "Usage:
-  wathaeq [--lang=ar|en] [--password <pw>] [--render-png out.png --page 1 --scale 2.0] <file.pdf>
+  wathaeq [--lang=ar|en] [--password <pw>] [file.pdf]
+  wathaeq [--lang=ar|en] [--password <pw>] --render-png out.png [--page 1] [--scale 2.0] <file.pdf>
   wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose> [options]";
 
 const SUBCOMMANDS: &[&str] = &[
@@ -100,9 +98,38 @@ fn looks_like_negative_number(s: &str) -> bool {
         .is_some_and(|c| c.is_ascii_digit() || c == '.')
 }
 
+fn path_occupied(candidate: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(candidate),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn resolve_output_dir(
+    base_path: &Path,
+    install_dir: Option<&Path>,
+    fallback_override: Option<&Path>,
+) -> (PathBuf, bool) {
+    let base_parent = base_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Some(managed) = install_dir {
+        if is_path_inside_dir(base_parent, managed) {
+            let target_dir = match fallback_override {
+                Some(dir) if !is_path_inside_dir(dir, managed) => dir.to_path_buf(),
+                _ => safe_default_output_dir(base_path, Some(managed)),
+            };
+            return (target_dir, true);
+        }
+    }
+    (base_parent.to_path_buf(), false)
+}
+
 /// Resolve a non-colliding edited output path next to `base_path`, verifying the chosen path
 /// never aliases `base_path` or any contributing imported/merged source file in `extra_inputs`,
-/// and never defaults inside the managed Wathaeq installation directory.
+/// never defaults inside the managed Wathaeq installation directory, and never silently
+/// overwrites an existing file when redirected out of the managed install directory.
 #[cfg(test)]
 fn resolve_safe_edited_output_path(
     base_path: &Path,
@@ -115,6 +142,7 @@ fn resolve_safe_edited_output_path(
         install_dir.as_deref(),
         false,
     )
+    .map(|(path, _)| path)
 }
 
 fn resolve_safe_edited_output_path_with_install_dir(
@@ -122,12 +150,22 @@ fn resolve_safe_edited_output_path_with_install_dir(
     extra_inputs: &[PathBuf],
     install_dir: Option<&Path>,
     rtl: bool,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, bool), String> {
+    resolve_safe_edited_output_path_in_dir(base_path, extra_inputs, install_dir, None, rtl)
+}
+
+fn resolve_safe_edited_output_path_in_dir(
+    base_path: &Path,
+    extra_inputs: &[PathBuf],
+    install_dir: Option<&Path>,
+    fallback_override: Option<&Path>,
+    rtl: bool,
+) -> Result<(PathBuf, bool), String> {
     let stem = base_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("document");
-    let parent = safe_default_output_dir(base_path, install_dir);
+    let (parent, redirected) = resolve_output_dir(base_path, install_dir, fallback_override);
 
     let collides = |candidate: &Path| -> bool {
         same_file_target(base_path, candidate)
@@ -135,28 +173,29 @@ fn resolve_safe_edited_output_path_with_install_dir(
     };
 
     let first = parent.join(format!("{stem}-edited.pdf"));
-    if !collides(&first) {
+    if !collides(&first) && (!redirected || !path_occupied(&first)) {
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&first, managed, rtl)?;
         }
-        return Ok(first);
+        return Ok((first, redirected));
     }
-    for n in 2usize..=10_000 {
+    let start_idx = if redirected { 1usize } else { 2usize };
+    for n in start_idx..=10_000 {
         let candidate = parent.join(format!("{stem}-edited-{n}.pdf"));
-        if !collides(&candidate) && !candidate.exists() {
+        if !collides(&candidate) && !path_occupied(&candidate) {
             if let Some(managed) = install_dir {
                 validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
             }
-            return Ok(candidate);
+            return Ok((candidate, redirected));
         }
     }
-    Err("Refusing to overwrite any contributing input file".to_string())
+    Err("Refusing to overwrite any existing or contributing file".to_string())
 }
 
 /// Resolve a non-colliding page-image export path next to `base_path`, verifying the chosen path
 /// never aliases `base_path` or any contributing imported/merged source file (e.g., an imported
-/// `report-page-0001.png`), never clobbers unrelated pre-existing files on collision fallback,
-/// and never defaults inside the managed Wathaeq installation directory.
+/// `report-page-0001.png`), never clobbers unrelated pre-existing files on collision fallback or
+/// install-directory redirection, and never defaults inside the managed Wathaeq installation directory.
 #[cfg(test)]
 fn resolve_safe_export_page_path(
     base_path: &Path,
@@ -183,11 +222,23 @@ fn resolve_safe_export_page_path_with_install_dir(
     install_dir: Option<&Path>,
     rtl: bool,
 ) -> Result<PathBuf, String> {
+    resolve_safe_export_page_path_in_dir(base_path, page, ext, extra_inputs, install_dir, None, rtl)
+}
+
+fn resolve_safe_export_page_path_in_dir(
+    base_path: &Path,
+    page: usize,
+    ext: &str,
+    extra_inputs: &[PathBuf],
+    install_dir: Option<&Path>,
+    fallback_override: Option<&Path>,
+    rtl: bool,
+) -> Result<PathBuf, String> {
     let stem = base_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("document");
-    let parent = safe_default_output_dir(base_path, install_dir);
+    let (parent, redirected) = resolve_output_dir(base_path, install_dir, fallback_override);
 
     let collides = |candidate: &Path| -> bool {
         same_file_target(base_path, candidate)
@@ -195,27 +246,28 @@ fn resolve_safe_export_page_path_with_install_dir(
     };
 
     let first = parent.join(format!("{stem}-page-{:04}.{ext}", page + 1));
-    if !collides(&first) {
+    if !collides(&first) && (!redirected || !path_occupied(&first)) {
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&first, managed, rtl)?;
         }
         return Ok(first);
     }
-    for n in 2usize..=10_000 {
+    let start_idx = if redirected { 1usize } else { 2usize };
+    for n in start_idx..=10_000 {
         let candidate = parent.join(format!("{stem}-page-{:04}-{n}.{ext}", page + 1));
-        if !collides(&candidate) && !candidate.exists() {
+        if !collides(&candidate) && !path_occupied(&candidate) {
             if let Some(managed) = install_dir {
                 validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
             }
             return Ok(candidate);
         }
     }
-    Err("Refusing to overwrite any contributing input file".to_string())
+    Err("Refusing to overwrite any existing or contributing file".to_string())
 }
 
 #[derive(PartialEq)]
 struct CliArgs {
-    file: PathBuf,
+    file: Option<PathBuf>,
     lang: Option<String>,
     password: Option<String>,
     render_png: Option<PathBuf>,
@@ -307,7 +359,9 @@ where
         }
     }
 
-    let file = file.ok_or_else(|| USAGE.to_string())?;
+    if render_png.is_some() && file.is_none() {
+        return Err(USAGE.to_string());
+    }
 
     Ok(CliArgs {
         file,
@@ -1698,12 +1752,6 @@ fn run() -> ExitCode {
         }
     }
 
-    if raw_args.is_empty() {
-        // Help, not an error: the box has the information icon.
-        maktab_kit::console::inform(APP, NO_DOCUMENT);
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    }
     // Rendering a page to a file opens no window: its errors go to standard
     // error alone. The errors of a start of the window may need a message
     // box, when there is no terminal to read them in.
@@ -1725,7 +1773,97 @@ fn run() -> ExitCode {
     };
 
     let limits = Limits::standalone();
-    let bytes = match read_bounded(&cli.file, limits.max_input_bytes) {
+    let rtl = detect_rtl(cli.lang.as_deref());
+
+    let make_save_sink = |base_path: PathBuf, rtl: bool| {
+        move |pdf_bytes: Vec<u8>, compact: bool, extra_inputs: &[PathBuf]| {
+            let install_dir = default_managed_install_dir();
+            let (out, redirected) = resolve_safe_edited_output_path_with_install_dir(
+                &base_path,
+                extra_inputs,
+                install_dir.as_deref(),
+                rtl,
+            )?;
+            if let Some(managed) = install_dir.as_deref() {
+                validate_output_path_outside_install_dir(&out, managed, rtl)?;
+            }
+            write_atomic(&out, &pdf_bytes)
+                .map_err(|e| format!("Save failed ({:?})", e.kind()))?;
+            let mode_tag = if compact { "compact" } else { "incremental" };
+            let chosen_display = out.display();
+            tracing::info!(
+                bytes = pdf_bytes.len(),
+                mode = mode_tag,
+                redirected,
+                output = %chosen_display,
+                "saved edited PDF atomically"
+            );
+            Ok(if redirected {
+                if rtl {
+                    format!("تم الحفظ ({mode_tag}): {chosen_display}")
+                } else {
+                    format!("Saved ({mode_tag}): {chosen_display}")
+                }
+            } else if rtl {
+                format!("تم الحفظ ({mode_tag})")
+            } else {
+                format!("Saved ({mode_tag})")
+            })
+        }
+    };
+    let make_export_sink = |base_path: PathBuf, rtl: bool| {
+        move |img: wathaeq_render::ExportedPageImage,
+              extra_inputs: &[PathBuf]|
+              -> std::result::Result<(), String> {
+            let install_dir = default_managed_install_dir();
+            let out = resolve_safe_export_page_path_with_install_dir(
+                &base_path,
+                img.page,
+                img.format.extension(),
+                extra_inputs,
+                install_dir.as_deref(),
+                rtl,
+            )?;
+            if let Some(managed) = install_dir.as_deref() {
+                validate_output_path_outside_install_dir(&out, managed, rtl)?;
+            }
+            write_atomic(&out, &img.bytes)
+                .map_err(|e| format!("Export failed ({:?})", e.kind()))?;
+            tracing::debug!(page = img.page, output = %out.display(), "exported page image atomically");
+            Ok(())
+        }
+    };
+
+    let Some(file_path) = cli.file else {
+        let win = match window_empty_editable(rtl, limits, move |path, doc_rtl| {
+            (
+                make_save_sink(path.clone(), doc_rtl),
+                make_export_sink(path, doc_rtl),
+            )
+        }) {
+            Ok(w) => w,
+            Err(err) => {
+                tracing::error!(%err, "failed to create empty viewer window");
+                report(&format!("Failed to create viewer window: {err}"));
+                return ExitCode::from(1);
+            }
+        };
+        win.on_link(|target| {
+            open_external_link_safely(target.as_str());
+        });
+
+        // The window outlives the terminal the app was started from.
+        maktab_kit::console::detach();
+
+        if let Err(err) = win.run() {
+            tracing::error!(%err, "viewer exited with error");
+            report(&format!("Viewer exited with error: {err}"));
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    };
+
+    let bytes = match read_bounded(&file_path, limits.max_input_bytes) {
         Ok(b) => b,
         Err(err) => {
             tracing::error!(error_kind = %err, "failed to read input PDF");
@@ -1742,7 +1880,7 @@ fn run() -> ExitCode {
             eprintln!("{err}");
             return ExitCode::from(2);
         }
-        if same_file_target(&cli.file, &out_png) {
+        if same_file_target(&file_path, &out_png) {
             tracing::warn!("refused --render-png overwrite of source PDF");
             eprintln!("Refusing to overwrite input PDF with PNG output");
             return ExitCode::from(2);
@@ -1809,67 +1947,15 @@ fn run() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let filename = cli
-        .file
+    let filename = file_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("Document.pdf")
         .to_string();
-    let rtl = detect_rtl(cli.lang.as_deref());
 
-    let save_base_path = cli.file.clone();
-    let export_base_path = cli.file.clone();
-    let active_doc_path = Some(cli.file.clone());
-
-    let make_save_sink = |base_path: PathBuf, rtl: bool| {
-        move |pdf_bytes: Vec<u8>, compact: bool, extra_inputs: &[PathBuf]| {
-            let install_dir = default_managed_install_dir();
-            let out = resolve_safe_edited_output_path_with_install_dir(
-                &base_path,
-                extra_inputs,
-                install_dir.as_deref(),
-                rtl,
-            )?;
-            if let Some(managed) = install_dir.as_deref() {
-                validate_output_path_outside_install_dir(&out, managed, rtl)?;
-            }
-            write_atomic(&out, &pdf_bytes)
-                .map_err(|e| format!("Save failed ({:?})", e.kind()))?;
-            let mode_tag = if compact { "compact" } else { "incremental" };
-            tracing::info!(
-                bytes = pdf_bytes.len(),
-                mode = mode_tag,
-                "saved edited PDF atomically"
-            );
-            Ok(if rtl {
-                format!("تم الحفظ ({mode_tag})")
-            } else {
-                format!("Saved ({mode_tag})")
-            })
-        }
-    };
-    let make_export_sink = |base_path: PathBuf, rtl: bool| {
-        move |img: wathaeq_render::ExportedPageImage,
-              extra_inputs: &[PathBuf]|
-              -> std::result::Result<(), String> {
-            let install_dir = default_managed_install_dir();
-            let out = resolve_safe_export_page_path_with_install_dir(
-                &base_path,
-                img.page,
-                img.format.extension(),
-                extra_inputs,
-                install_dir.as_deref(),
-                rtl,
-            )?;
-            if let Some(managed) = install_dir.as_deref() {
-                validate_output_path_outside_install_dir(&out, managed, rtl)?;
-            }
-            write_atomic(&out, &img.bytes)
-                .map_err(|e| format!("Export failed ({:?})", e.kind()))?;
-            tracing::debug!(page = img.page, "exported page image atomically");
-            Ok(())
-        }
-    };
+    let save_base_path = file_path.clone();
+    let export_base_path = file_path.clone();
+    let active_doc_path = Some(file_path.clone());
 
     // Open once; only retain raw bytes for interactive unlock if PasswordRequired occurs.
     let win = match Session::open_with_password(bytes, password, limits, filename.clone()) {
@@ -1888,7 +1974,7 @@ fn run() -> ExitCode {
             }
         },
         Err(Error::PasswordRequired) => {
-            let locked_bytes = match read_bounded(&cli.file, limits.max_input_bytes) {
+            let locked_bytes = match read_bounded(&file_path, limits.max_input_bytes) {
                 Ok(b) => b,
                 Err(err) => {
                     report(&format!("Failed to re-read encrypted PDF: {err}"));
@@ -1964,6 +2050,7 @@ mod cli_tests {
         assert!(parse(&["--unknown-flag", "doc.pdf"]).is_err());
 
         let ok = parse(&["--lang", "ar", "--page", "2", "--scale", "1.5", "--password", "s3cr3t", "doc.pdf"]).unwrap();
+        assert_eq!(ok.file.as_deref(), Some(Path::new("doc.pdf")));
         assert_eq!(ok.lang.as_deref(), Some("ar"));
         assert_eq!(ok.page, 2);
         assert_eq!(ok.scale, 1.5);
@@ -1971,6 +2058,16 @@ mod cli_tests {
         let dbg = format!("{ok:?}");
         assert!(!dbg.contains("s3cr3t"));
         assert!(!dbg.contains("doc.pdf"));
+
+        // Empty args and language-only args launch the empty viewer window (e.g. maktab-setup --relaunch).
+        let empty = parse(&[]).expect("empty args must parse cleanly for viewer launch");
+        assert!(empty.file.is_none());
+        let lang_only = parse(&["--lang=ar"]).expect("lang-only args must parse cleanly");
+        assert!(lang_only.file.is_none());
+        assert_eq!(lang_only.lang.as_deref(), Some("ar"));
+        // --help and --render-png without input PDF must still report usage error.
+        assert!(parse(&["--help"]).unwrap_err().contains("Usage:"));
+        assert!(parse(&["--render-png", "out.png"]).is_err());
     }
 
     #[test]
@@ -2462,13 +2559,14 @@ mod cli_tests {
         std::fs::create_dir_all(&managed_install).unwrap();
         let inside_pdf = managed_install.join("inside.pdf");
         std::fs::copy(&src_pdf, &inside_pdf).unwrap();
-        let guarded_edit = resolve_safe_edited_output_path_with_install_dir(
+        let (guarded_edit, redirected) = resolve_safe_edited_output_path_with_install_dir(
             &inside_pdf,
             &[],
             Some(&managed_install),
             false,
         )
         .unwrap();
+        assert!(redirected);
         assert!(
             !wathaeq_slint::update::is_path_inside_dir(&guarded_edit, &managed_install),
             "default edited save path must never land inside managed install dir: {}",
@@ -2487,6 +2585,51 @@ mod cli_tests {
             !wathaeq_slint::update::is_path_inside_dir(&guarded_export, &managed_install),
             "default image export path must never land inside managed install dir: {}",
             guarded_export.display()
+        );
+
+        // 15. Redirected saves and exports out of managed install_dir MUST NEVER silently
+        //     overwrite unrelated existing files in the fallback Documents directory!
+        let fake_docs = dir.join("Documents");
+        std::fs::create_dir_all(&fake_docs).unwrap();
+        let existing_doc_pdf = fake_docs.join("inside-edited.pdf");
+        let existing_doc_pdf_1 = fake_docs.join("inside-edited-1.pdf");
+        std::fs::write(&existing_doc_pdf, b"user-existing-pdf").unwrap();
+        std::fs::write(&existing_doc_pdf_1, b"user-existing-pdf-1").unwrap();
+
+        let (redir_edit, was_redirected) = resolve_safe_edited_output_path_in_dir(
+            &inside_pdf,
+            &[],
+            Some(&managed_install),
+            Some(&fake_docs),
+            false,
+        )
+        .unwrap();
+        assert!(was_redirected);
+        assert_eq!(
+            redir_edit,
+            fake_docs.join("inside-edited-2.pdf"),
+            "redirected edited save must skip existing files in Documents and pick unused name"
+        );
+        assert_eq!(std::fs::read(&existing_doc_pdf).unwrap(), b"user-existing-pdf");
+
+        let existing_doc_png = fake_docs.join("inside-page-0001.png");
+        let existing_doc_png_1 = fake_docs.join("inside-page-0001-1.png");
+        std::fs::write(&existing_doc_png, b"user-existing-png").unwrap();
+        std::fs::write(&existing_doc_png_1, b"user-existing-png-1").unwrap();
+        let redir_export = resolve_safe_export_page_path_in_dir(
+            &inside_pdf,
+            0,
+            "png",
+            &[],
+            Some(&managed_install),
+            Some(&fake_docs),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            redir_export,
+            fake_docs.join("inside-page-0001-2.png"),
+            "redirected page export must skip existing files in Documents and pick unused name"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

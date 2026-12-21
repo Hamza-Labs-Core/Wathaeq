@@ -35,8 +35,8 @@ use wathaeq_slint::{
         is_path_inside_dir, parse_release_public_key, safe_default_output_dir,
         validate_output_path_outside_install_dir, UpdateBackend, RELEASE_PUB_HEX,
     },
-    window_editable_with_update_backend, window_locked_editable_with_update_backend, KitText,
-    Session, UpdatePhase,
+    window_editable_with_update_backend, window_editable_with_update_backend_and_spawner,
+    window_locked_editable_with_update_backend, KitText, Session, UpdatePhase,
 };
 
 type UiJob = Box<dyn FnOnce() + Send>;
@@ -401,7 +401,7 @@ fn delayed_handoff_blocks_close_requested_freezes_edits_and_ime_and_rejects_over
         .unwrap();
         ui.set_organize_mode(true);
         ui.show().unwrap();
-        ui.window().set_size(LogicalSize::new(1280., 860.));
+        ui.window().set_size(LogicalSize::new(1280., 1600.));
 
         // 1. Check for updates -> Available.
         ui.invoke_check_updates();
@@ -968,6 +968,447 @@ fn keyboard_banner_shortcuts_pumped_before_modifier_release_focus_and_restore_cl
         key(ui.window(), Key::Return);
         wait_until(Duration::from_secs(5), || !ui.window().is_visible());
         assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn unrelated_nested_pdf_in_install_dir_blocks_handoff_and_revalidation() {
+    run_on_ui_thread(|| {
+        let dir = unique_test_dir("nested-pdf-install-dir");
+        let cfg = test_config(&dir);
+        let install_dir = cfg.install_dir.clone();
+        let nested_dir = install_dir.join("archive").join("nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+
+        let external_pdf = dir.join("ExternalContract.pdf");
+        std::fs::write(&external_pdf, sample_pdf(1)).unwrap();
+        let unrelated_nested_pdf = nested_dir.join("TaxReturn.PDF");
+        std::fs::write(&unrelated_nested_pdf, sample_pdf(1)).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<Result<(), UpdateError>>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+
+        let backend = ScriptedBackend::new(
+            move |_cfg, _asked, _cancelled| Ok(Some(sample_staged("0.2.0"))),
+            move |_cfg, _staged, _lang, _doc| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                release_rx.lock().unwrap().recv().unwrap()
+            },
+        );
+
+        let ui = window_editable_with_update_backend(
+            sample_session(1),
+            false,
+            Some(external_pdf),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            |_img, _extra| Ok(()),
+            cfg,
+            false,
+            backend.clone(),
+        )
+        .unwrap();
+        ui.show().unwrap();
+        ui.window().set_size(LogicalSize::new(1120., 800.));
+
+        ui.invoke_check_updates();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Available
+        });
+
+        // 1. External doc is open, but unrelated nested PDF exists in install_dir -> MUST block!
+        let t = ui.global::<KitText>();
+        click(ui.window(), &t.get_update_now());
+        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
+        assert!(ui.get_update_message().contains("installation folder"));
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Remove nested PDF -> handoff now starts; add a new PDF inside install_dir during
+        //    handoff -> pre-exit revalidation MUST abort exit and unfreeze!
+        std::fs::remove_file(&unrelated_nested_pdf).unwrap();
+        ui.invoke_retry_update();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("handoff should start once install_dir has no PDFs");
+        assert!(ui.get_update_installing());
+
+        let late_pdf = install_dir.join("late").join("dropped.pdf");
+        std::fs::create_dir_all(late_pdf.parent().unwrap()).unwrap();
+        std::fs::write(&late_pdf, sample_pdf(1)).unwrap();
+        release_tx.send(Ok(())).unwrap();
+
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Blocked
+        });
+        assert!(ui.window().is_visible());
+        assert!(!ui.get_update_installing());
+        assert!(ui.get_update_message().contains("installation folder"));
+
+        let _ = ui.hide();
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn delayed_and_overlapping_exports_protect_handoff_until_all_finish() {
+    run_on_ui_thread(|| {
+        let dir = unique_test_dir("overlapping-exports");
+        let cfg = test_config(&dir);
+
+        let (exp1_entered_tx, exp1_entered_rx) = mpsc::channel::<()>();
+        let (exp1_release_tx, exp1_release_rx) = mpsc::channel::<()>();
+        let (exp1_done_tx, exp1_done_rx) = mpsc::channel::<()>();
+        let (exp2_entered_tx, exp2_entered_rx) = mpsc::channel::<()>();
+        let (exp2_release_tx, exp2_release_rx) = mpsc::channel::<()>();
+        let exp1_entered_tx = Mutex::new(Some(exp1_entered_tx));
+        let exp1_release_rx = Mutex::new(exp1_release_rx);
+        let exp1_done_tx = Mutex::new(Some(exp1_done_tx));
+        let exp2_entered_tx = Mutex::new(Some(exp2_entered_tx));
+        let exp2_release_rx = Mutex::new(exp2_release_rx);
+        let export_invocations = Arc::new(AtomicUsize::new(0));
+        let export_invocations_c = export_invocations.clone();
+
+        let backend = ScriptedBackend::new(
+            move |_cfg, _asked, _cancelled| Ok(Some(sample_staged("0.2.0"))),
+            move |_cfg, _staged, _lang, _doc| Ok(()),
+        );
+
+        let ui = window_editable_with_update_backend(
+            sample_session(1),
+            false,
+            Some(dir.join("Contract.pdf")),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            move |_img, _extra| {
+                let n = export_invocations_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    if let Some(tx) = exp1_entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = exp1_release_rx.lock().unwrap().recv();
+                    if let Some(tx) = exp1_done_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                } else if n == 2 {
+                    if let Some(tx) = exp2_entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = exp2_release_rx.lock().unwrap().recv();
+                }
+                Ok(())
+            },
+            cfg,
+            false,
+            backend.clone(),
+        )
+        .unwrap();
+        ui.show().unwrap();
+        ui.window().set_size(LogicalSize::new(1120., 800.));
+
+        ui.invoke_check_updates();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Available
+        });
+
+        // 1. Delayed export #1 blocks handoff cleanly.
+        ui.invoke_organize_export_images(0, 72, false, false);
+        exp1_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("export #1 should enter sink");
+        ui.invoke_install_update();
+        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Start overlapping export #2 while export #1 is still in sink; release export #1 so
+        //    its ExportFlightGuard drops while export #2 holds the single shared AtomicUsize > 0!
+        ui.invoke_organize_export_images(0, 72, false, false);
+        exp1_release_tx.send(()).unwrap();
+        exp1_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("export #1 should finish");
+        exp2_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("export #2 should enter sink");
+        // Give export #1 thread a moment to drop its ExportFlightGuard completely.
+        std::thread::sleep(Duration::from_millis(25));
+
+        ui.invoke_retry_update();
+        assert_eq!(
+            ui.get_update_phase(),
+            UpdatePhase::Blocked,
+            "export #2 must stay protected after export #1 finishes"
+        );
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Release export #2 and wait until drain_export completes -> handoff now succeeds!
+        exp2_release_tx.send(()).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_status().contains("Exported")
+        });
+        // Give export #2 worker thread a moment to drop its ExportFlightGuard after sending outcome.
+        std::thread::sleep(Duration::from_millis(25));
+        ui.invoke_retry_update();
+        wait_until(Duration::from_secs(5), || !ui.window().is_visible());
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn inline_edit_ime_composition_blocks_handoff_and_organizer_controls_freeze() {
+    run_on_ui_thread(|| {
+        let dir = unique_test_dir("inline-ime-freeze");
+        let cfg = test_config(&dir);
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<Result<(), UpdateError>>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+
+        let backend = ScriptedBackend::new(
+            move |_cfg, _asked, _cancelled| Ok(Some(sample_staged("0.2.0"))),
+            move |_cfg, _staged, _lang, _doc| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                release_rx.lock().unwrap().recv().unwrap()
+            },
+        );
+
+        let ui = window_editable_with_update_backend(
+            sample_session(2),
+            false,
+            Some(dir.join("Contract.pdf")),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            |_img, _extra| Ok(()),
+            cfg,
+            false,
+            backend.clone(),
+        )
+        .unwrap();
+        ui.set_organize_mode(true);
+        ui.set_inspector_open(true);
+        ui.show().unwrap();
+        ui.window().set_size(LogicalSize::new(1280., 1600.));
+
+        ui.invoke_check_updates();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Available
+        });
+
+        // 1. Focus the Watermark inline LineEdit and begin active IME preedit composition.
+        click(ui.window(), "Watermark text");
+        assert!(ui.get_inline_editor_focused());
+        send_ime(ui.window(), "وث", "");
+        pump();
+
+        // Clicking Update now MUST block WITHOUT stealing focus (which would discard IME preedit)!
+        let t = ui.global::<KitText>();
+        click(ui.window(), &t.get_update_now());
+        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            ui.get_inline_editor_focused(),
+            "blocking handoff must NOT steal focus and drop active IME preedit"
+        );
+
+        // 2. Commit IME composition into the inline editor, then move focus back to viewer
+        //    WITHOUT applying the watermark edit -> unapplied inline edit MUST still block!
+        send_ime(ui.window(), "", "وثائق");
+        pump();
+        assert!(ui.get_watermark_text().contains("وثائق"));
+        assert!(ui.get_inline_edit_dirty());
+        ui.invoke_focus_viewer();
+        assert!(!ui.get_inline_editor_focused());
+        assert!(ui.get_has_unresolved_inline_edits());
+
+        ui.invoke_retry_update();
+        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Apply Watermark and Save -> now clean and ready for handoff!
+        click(ui.window(), "Apply Watermark");
+        assert!(!ui.get_inline_edit_dirty());
+        assert!(ui.get_dirty());
+        ui.invoke_organize_save(false, false);
+        assert!(!ui.get_dirty());
+        assert!(!ui.get_has_unresolved_inline_edits());
+
+        // 4. Start delayed handoff -> verify organizer watermark/crop/export controls are frozen!
+        ui.invoke_retry_update();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("handoff should start once inline edit is applied and saved");
+        assert!(ui.get_update_installing());
+
+        let angle_before = ui.get_watermark_angle();
+        let behind_before = ui.get_watermark_behind();
+        let tile_before = ui.get_watermark_tile();
+        let crop_before = (
+            ui.get_crop_left(),
+            ui.get_crop_top(),
+            ui.get_crop_right(),
+            ui.get_crop_bottom(),
+        );
+        let fmt_before = ui.get_export_format();
+        let dpi_before = ui.get_export_dpi();
+        let trans_before = ui.get_export_transparent();
+        let gray_before = ui.get_export_grayscale();
+        let wm_before = ui.get_watermark_text().to_string();
+
+        click(ui.window(), "Watermark angle −45°");
+        click(ui.window(), "Watermark angle 0°");
+        click(ui.window(), "Behind content");
+        click(ui.window(), "Tile across the page");
+        click(ui.window(), "Export as JPEG");
+        click(ui.window(), "300 dpi");
+        click(ui.window(), "Transparent background");
+        click(ui.window(), "Grayscale");
+        // Attempt dragging inside the visual crop stage while frozen.
+        if let Some((cx, cy)) = find(ui.window(), "Apply Visual Crop") {
+            let drag_start = LogicalPosition::new(cx, cy - 110.0);
+            let drag_end = LogicalPosition::new(cx + 40.0, cy - 80.0);
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: drag_start,
+            });
+            ui.window().dispatch_event(WindowEvent::PointerPressed {
+                position: drag_start,
+                button: PointerEventButton::Left,
+            });
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position: drag_end });
+            ui.window().dispatch_event(WindowEvent::PointerReleased {
+                position: drag_end,
+                button: PointerEventButton::Left,
+            });
+        }
+        click(ui.window(), "Watermark text");
+        type_text(ui.window(), "FROZEN");
+        send_ime(ui.window(), "تجميد", "");
+        send_ime(ui.window(), "", "تجميد");
+        pump();
+
+        assert_eq!(ui.get_watermark_angle(), angle_before);
+        assert_eq!(ui.get_watermark_behind(), behind_before);
+        assert_eq!(ui.get_watermark_tile(), tile_before);
+        assert_eq!(
+            (
+                ui.get_crop_left(),
+                ui.get_crop_top(),
+                ui.get_crop_right(),
+                ui.get_crop_bottom(),
+            ),
+            crop_before
+        );
+        assert_eq!(ui.get_export_format(), fmt_before);
+        assert_eq!(ui.get_export_dpi(), dpi_before);
+        assert_eq!(ui.get_export_transparent(), trans_before);
+        assert_eq!(ui.get_export_grayscale(), gray_before);
+        assert_eq!(ui.get_watermark_text().as_str(), wm_before);
+
+        // 5. Simulate an inline edit turning dirty before exit -> pre-exit revalidation aborts exit!
+        ui.set_watermark_text("LATE-UNAPPLIED".into());
+        release_tx.send(Ok(())).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Blocked
+        });
+        assert!(ui.window().is_visible());
+        assert!(!ui.get_update_installing());
+
+        let _ = ui.hide();
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn worker_spawn_failure_recovers_synchronously_without_freezing() {
+    run_on_ui_thread(|| {
+        let dir = unique_test_dir("spawn-failure");
+        let cfg = test_config(&dir);
+        let log_file = cfg.log_file.clone().unwrap();
+
+        let fail_check = Arc::new(AtomicBool::new(true));
+        let fail_handoff = Arc::new(AtomicBool::new(true));
+        let fail_check_c = fail_check.clone();
+        let fail_handoff_c = fail_handoff.clone();
+
+        let spawner: wathaeq_slint::update::WorkerSpawner = Arc::new(move |name, job| {
+            if name == "wathaeq-update-check" && fail_check_c.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other(
+                    "simulated check thread spawn failure",
+                ));
+            }
+            if name == "wathaeq-update-handoff" && fail_handoff_c.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other(
+                    "simulated handoff thread spawn failure",
+                ));
+            }
+            std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(job)
+                .map(|_| ())
+        });
+
+        let backend = ScriptedBackend::new(
+            move |_cfg, _asked, _cancelled| Ok(Some(sample_staged("0.2.0"))),
+            move |_cfg, _staged, _lang, _doc| Ok(()),
+        );
+
+        let ui = window_editable_with_update_backend_and_spawner(
+            sample_session(2),
+            false,
+            Some(dir.join("Contract.pdf")),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            |_img, _extra| Ok(()),
+            cfg,
+            false,
+            backend.clone(),
+            spawner,
+        )
+        .unwrap();
+        ui.set_organize_mode(true);
+        ui.show().unwrap();
+        ui.window().set_size(LogicalSize::new(1120., 800.));
+
+        // 1. Check worker spawn failure recovers synchronously to Failed (not stuck in Checking).
+        ui.invoke_check_updates();
+        assert_eq!(ui.get_update_phase(), UpdatePhase::Failed);
+        assert!(!ui.get_update_busy());
+        assert!(!ui.get_update_installing());
+
+        // 2. Allow check worker spawn -> stages 0.2.0, then fail handoff worker spawn!
+        fail_check.store(false, Ordering::SeqCst);
+        ui.invoke_retry_update();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Available
+        });
+
+        ui.invoke_install_update();
+        assert_eq!(ui.get_update_phase(), UpdatePhase::RelaunchFailed);
+        assert!(
+            !ui.get_update_installing(),
+            "handoff spawn failure must immediately unfreeze update-installing"
+        );
+        assert!(!ui.get_update_busy());
+        assert!(ui.window().is_visible());
+
+        // Editing works immediately after synchronous unfreeze!
+        ui.invoke_organize_insert_blank();
+        assert_eq!(ui.get_pages(), 3);
+
+        // CloseRequested is NOT blocked after spawn failure recovery!
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        pump();
+        assert!(!ui.window().is_visible());
+
+        let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(log_text.contains("check_spawn_failed"), "log: {log_text}");
+        assert!(log_text.contains("handoff_spawn_failed"), "log: {log_text}");
 
         let _ = std::fs::remove_dir_all(&dir);
     });

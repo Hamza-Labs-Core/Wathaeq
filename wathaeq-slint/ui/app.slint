@@ -67,6 +67,9 @@ export component ViewerWindow inherits Window {
     in property <bool> update-installing: false;
     out property <bool> viewer-has-focus: view.viewer-has-focus;
     out property <bool> update-banner-has-focus: banner-scope.has-focus;
+    out property <bool> inline-editor-focused: view.inline-editor-focused;
+    out property <bool> inline-edit-dirty: view.inline-edit-dirty;
+    out property <bool> has-unresolved-inline-edits: view.has-unresolved-inline-edits;
     callback check-updates();
     callback retry-update();
     callback install-update();
@@ -217,6 +220,7 @@ export component ViewerWindow inherits Window {
     callback rtl-changed <=> view.rtl-changed;
     callback toggle-outline <=> view.toggle-outline;
     callback unlock-password <=> view.unlock-password;
+    callback open-document <=> view.open-document;
     callback confirm-link <=> view.confirm-link;
     callback link(string);
     callback toggle-page-select <=> view.toggle-page-select;
