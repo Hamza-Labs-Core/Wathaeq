@@ -184,28 +184,33 @@ impl UpdateBackend for ProductionUpdateBackend {
     ) -> Result<(), UpdateError> {
         #[cfg(windows)]
         {
-            if let Ok(mut guard) = self.launched_installer.lock() {
-                if let Some(child) = guard.as_mut() {
-                    match child.try_wait() {
-                        Ok(None) => {
-                            tracing::info!(
-                                version = %staged.version,
-                                "Windows maktab-setup installer already waiting on this PID; skipping duplicate launch"
-                            );
-                            return Ok(());
-                        }
-                        Ok(Some(_)) | Err(_) => {
-                            *guard = None;
-                        }
+            let mut guard = self
+                .launched_installer
+                .lock()
+                .map_err(|_| UpdateError::Io("installer tracker lock poisoned".to_owned()))?;
+            if let Some(child) = guard.as_mut() {
+                match child.try_wait() {
+                    Ok(None) => {
+                        tracing::info!(
+                            version = %staged.version,
+                            "Windows maktab-setup installer already waiting on this PID; skipping duplicate launch"
+                        );
+                        return Ok(());
+                    }
+                    Ok(Some(_)) => {
+                        *guard = None;
+                    }
+                    Err(err) => {
+                        return Err(UpdateError::Io(format!(
+                            "cannot query running Windows installer status: {err}"
+                        )));
                     }
                 }
             }
             let updater = Updater::new(config.clone());
             let result = run_platform_handoff(&updater, staged, lang, relaunch_document)?;
             if let maktab_kit::update::WindowsHandoffResult::Launched(child) = result {
-                if let Ok(mut guard) = self.launched_installer.lock() {
-                    *guard = Some(child);
-                }
+                *guard = Some(child);
             }
             Ok(())
         }
@@ -400,6 +405,19 @@ fn format_install_dir_blocked(lang: Lang) -> String {
     }
 }
 
+fn format_manual_reopen_after_update(lang: Lang) -> String {
+    match lang {
+        Lang::Ar => {
+            "تم تثبيت التحديث، لكن تعذر إعادة فتح وثائق تلقائياً. أغلق وثائق وأعد فتحه لاستخدام الإصدار الجديد."
+                .to_owned()
+        }
+        Lang::En => {
+            "The update was installed, but Wathaeq could not reopen automatically. Close and reopen Wathaeq to use the new version."
+                .to_owned()
+        }
+    }
+}
+
 /// Pure, deterministic state machine for in-app update checks, background
 /// scheduling, dirty-document & install-directory handoff guards, and bilingual
 /// banner formatting.
@@ -503,6 +521,14 @@ impl UpdateModel {
     pub fn banner_view(&self) -> BannerView {
         if self.dismissed || self.status == StatusState::Idle {
             return BannerView::hidden();
+        }
+        if self.replaced_in_place && self.status == StatusState::RelaunchFailed {
+            return BannerView {
+                phase: UpdatePhase::Latest,
+                message: format_manual_reopen_after_update(self.lang),
+                version: String::new(),
+                busy: false,
+            };
         }
         let version = match &self.status {
             StatusState::Available(v) => v.clone(),
@@ -2379,7 +2405,18 @@ mod tests {
         assert!(!unix_model.is_installing());
         assert!(unix_model.staged().is_none());
         assert!(!unix_model.is_blocked_with_staged());
-        assert_eq!(unix_model.banner_view().phase, UpdatePhase::RelaunchFailed);
+        // Post-replacement relaunch failure presents a dismissible manual-reopen
+        // notice (UpdatePhase::Latest, no Retry button) rather than RelaunchFailed.
+        let unix_banner = unix_model.banner_view();
+        assert_eq!(unix_banner.phase, UpdatePhase::Latest);
+        assert!(
+            unix_banner.message.contains("reopen"),
+            "{}",
+            unix_banner.message
+        );
+        assert!(!unix_banner.busy);
+        unix_model.dismiss();
+        assert_eq!(unix_model.banner_view().phase, UpdatePhase::Idle);
         assert_eq!(
             unix_model.begin_handoff(false, false),
             HandoffDecision::NoStagedUpdate

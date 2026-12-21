@@ -2013,18 +2013,26 @@ fn in_place_handoff_clears_staged_and_prevents_reinstall_or_relaunch() {
         });
         ui3.invoke_install_update();
         wait_until(Duration::from_secs(5), || {
-            ui3.get_update_phase() == UpdatePhase::RelaunchFailed
+            !ui3.get_update_installing() && ui3.get_update_phase() == UpdatePhase::Latest
         });
-        assert!(!ui3.get_update_installing());
+        assert!(
+            ui3.get_update_message().as_str().contains("reopen"),
+            "post-replacement LaunchFailed must show manual-reopen notice: {}",
+            ui3.get_update_message()
+        );
         assert_eq!(backend3.handoff_calls.load(Ordering::SeqCst), 1);
 
+        // Dismissible notice hides cleanly and Retry/Install cannot reinstall or re-check.
         ui3.invoke_install_update();
+        ui3.invoke_retry_update();
         pump();
         assert_eq!(
             backend3.handoff_calls.load(Ordering::SeqCst),
             1,
             "LaunchFailed must clear staged so install cannot reinstall or relaunch"
         );
+        ui3.invoke_dismiss_update();
+        assert_eq!(ui3.get_update_phase(), UpdatePhase::Idle);
         let _ = ui3.hide();
         let _ = std::fs::remove_dir_all(&dir3);
     });
