@@ -41,7 +41,8 @@ use wathaeq_core::{
     classify_link, export_text_to_writer, extract_embedded_images, extract_pages, impose_for_print,
     merge_sources, parse_page_list_ordered, parse_page_selection, sanitize_external_url,
     split_by_bookmarks, split_by_ranges, split_by_size, split_every_n,
-    strip_wathaeq_overlays_with_options, write_atomic, write_atomic_stream, BatesConfig, CropSpec,
+    strip_wathaeq_overlays_with_options, write_atomic, write_atomic_create_new,
+    write_atomic_stream, BatesConfig, CropSpec,
     Document, EditSession, Error, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput,
     NUpLayout, OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle,
     PageSize, PrintOptions, PrintScale, SaveMode, SaveOptions, TextExportFormat, WatermarkConfig,
@@ -145,6 +146,7 @@ fn resolve_safe_edited_output_path(
     .map(|(path, _)| path)
 }
 
+#[cfg(test)]
 fn resolve_safe_edited_output_path_with_install_dir(
     base_path: &Path,
     extra_inputs: &[PathBuf],
@@ -154,6 +156,7 @@ fn resolve_safe_edited_output_path_with_install_dir(
     resolve_safe_edited_output_path_in_dir(base_path, extra_inputs, install_dir, None, rtl)
 }
 
+#[cfg(test)]
 fn resolve_safe_edited_output_path_in_dir(
     base_path: &Path,
     extra_inputs: &[PathBuf],
@@ -192,6 +195,67 @@ fn resolve_safe_edited_output_path_in_dir(
     Err("Refusing to overwrite any existing or contributing file".to_string())
 }
 
+/// Atomically publish an edited PDF to a safe destination outside `install_dir`.
+///
+/// When redirected out of the managed install directory (or falling back past a colliding
+/// contributing source), publishes exclusively via [`write_atomic_create_new`] with bounded
+/// collision retry (`-1`, `-2`, ...) so concurrent saves NEVER clobber an existing file.
+fn publish_safe_edited_pdf_in_dir(
+    base_path: &Path,
+    extra_inputs: &[PathBuf],
+    install_dir: Option<&Path>,
+    fallback_override: Option<&Path>,
+    rtl: bool,
+    pdf_bytes: &[u8],
+) -> Result<(PathBuf, bool), String> {
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document");
+    let (parent, redirected) = resolve_output_dir(base_path, install_dir, fallback_override);
+
+    let collides = |candidate: &Path| -> bool {
+        same_file_target(base_path, candidate)
+            || extra_inputs.iter().any(|p| same_file_target(p, candidate))
+    };
+
+    let first = parent.join(format!("{stem}-edited.pdf"));
+    if !collides(&first) {
+        if let Some(managed) = install_dir {
+            validate_output_path_outside_install_dir(&first, managed, rtl)?;
+        }
+        if !redirected {
+            write_atomic(&first, pdf_bytes)
+                .map_err(|e| format!("Save failed ({:?})", e.kind()))?;
+            return Ok((first, false));
+        }
+        if !path_occupied(&first) {
+            match write_atomic_create_new(&first, pdf_bytes) {
+                Ok(()) => return Ok((first, true)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("Save failed ({:?})", e.kind())),
+            }
+        }
+    }
+
+    let start_idx = if redirected { 1usize } else { 2usize };
+    for n in start_idx..=10_000 {
+        let candidate = parent.join(format!("{stem}-edited-{n}.pdf"));
+        if collides(&candidate) || path_occupied(&candidate) {
+            continue;
+        }
+        if let Some(managed) = install_dir {
+            validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
+        }
+        match write_atomic_create_new(&candidate, pdf_bytes) {
+            Ok(()) => return Ok((candidate, redirected)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Save failed ({:?})", e.kind())),
+        }
+    }
+    Err("Refusing to overwrite any existing or contributing file".to_string())
+}
+
 /// Resolve a non-colliding page-image export path next to `base_path`, verifying the chosen path
 /// never aliases `base_path` or any contributing imported/merged source file (e.g., an imported
 /// `report-page-0001.png`), never clobbers unrelated pre-existing files on collision fallback or
@@ -214,6 +278,7 @@ fn resolve_safe_export_page_path(
     )
 }
 
+#[cfg(test)]
 fn resolve_safe_export_page_path_with_install_dir(
     base_path: &Path,
     page: usize,
@@ -225,6 +290,7 @@ fn resolve_safe_export_page_path_with_install_dir(
     resolve_safe_export_page_path_in_dir(base_path, page, ext, extra_inputs, install_dir, None, rtl)
 }
 
+#[cfg(test)]
 fn resolve_safe_export_page_path_in_dir(
     base_path: &Path,
     page: usize,
@@ -260,6 +326,70 @@ fn resolve_safe_export_page_path_in_dir(
                 validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
             }
             return Ok(candidate);
+        }
+    }
+    Err("Refusing to overwrite any existing or contributing file".to_string())
+}
+
+/// Atomically publish an exported page image to a safe destination outside `install_dir`.
+///
+/// When redirected out of the managed install directory (or falling back past a colliding
+/// contributing source), publishes exclusively via [`write_atomic_create_new`] with bounded
+/// collision retry (`-1`, `-2`, ...) so concurrent exports NEVER clobber an existing file.
+#[allow(clippy::too_many_arguments)]
+fn publish_safe_export_page_in_dir(
+    base_path: &Path,
+    page: usize,
+    ext: &str,
+    extra_inputs: &[PathBuf],
+    install_dir: Option<&Path>,
+    fallback_override: Option<&Path>,
+    rtl: bool,
+    img_bytes: &[u8],
+) -> Result<(PathBuf, bool), String> {
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document");
+    let (parent, redirected) = resolve_output_dir(base_path, install_dir, fallback_override);
+
+    let collides = |candidate: &Path| -> bool {
+        same_file_target(base_path, candidate)
+            || extra_inputs.iter().any(|p| same_file_target(p, candidate))
+    };
+
+    let first = parent.join(format!("{stem}-page-{:04}.{ext}", page + 1));
+    if !collides(&first) {
+        if let Some(managed) = install_dir {
+            validate_output_path_outside_install_dir(&first, managed, rtl)?;
+        }
+        if !redirected {
+            write_atomic(&first, img_bytes)
+                .map_err(|e| format!("Export failed ({:?})", e.kind()))?;
+            return Ok((first, false));
+        }
+        if !path_occupied(&first) {
+            match write_atomic_create_new(&first, img_bytes) {
+                Ok(()) => return Ok((first, true)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("Export failed ({:?})", e.kind())),
+            }
+        }
+    }
+
+    let start_idx = if redirected { 1usize } else { 2usize };
+    for n in start_idx..=10_000 {
+        let candidate = parent.join(format!("{stem}-page-{:04}-{n}.{ext}", page + 1));
+        if collides(&candidate) || path_occupied(&candidate) {
+            continue;
+        }
+        if let Some(managed) = install_dir {
+            validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
+        }
+        match write_atomic_create_new(&candidate, img_bytes) {
+            Ok(()) => return Ok((candidate, redirected)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Export failed ({:?})", e.kind())),
         }
     }
     Err("Refusing to overwrite any existing or contributing file".to_string())
@@ -1778,17 +1908,14 @@ fn run() -> ExitCode {
     let make_save_sink = |base_path: PathBuf, rtl: bool| {
         move |pdf_bytes: Vec<u8>, compact: bool, extra_inputs: &[PathBuf]| {
             let install_dir = default_managed_install_dir();
-            let (out, redirected) = resolve_safe_edited_output_path_with_install_dir(
+            let (out, redirected) = publish_safe_edited_pdf_in_dir(
                 &base_path,
                 extra_inputs,
                 install_dir.as_deref(),
+                None,
                 rtl,
+                &pdf_bytes,
             )?;
-            if let Some(managed) = install_dir.as_deref() {
-                validate_output_path_outside_install_dir(&out, managed, rtl)?;
-            }
-            write_atomic(&out, &pdf_bytes)
-                .map_err(|e| format!("Save failed ({:?})", e.kind()))?;
             let mode_tag = if compact { "compact" } else { "incremental" };
             let chosen_display = out.display();
             tracing::info!(
@@ -1814,23 +1941,26 @@ fn run() -> ExitCode {
     let make_export_sink = |base_path: PathBuf, rtl: bool| {
         move |img: wathaeq_render::ExportedPageImage,
               extra_inputs: &[PathBuf]|
-              -> std::result::Result<(), String> {
+              -> std::result::Result<String, String> {
             let install_dir = default_managed_install_dir();
-            let out = resolve_safe_export_page_path_with_install_dir(
+            let (out, redirected) = publish_safe_export_page_in_dir(
                 &base_path,
                 img.page,
                 img.format.extension(),
                 extra_inputs,
                 install_dir.as_deref(),
+                None,
                 rtl,
+                &img.bytes,
             )?;
-            if let Some(managed) = install_dir.as_deref() {
-                validate_output_path_outside_install_dir(&out, managed, rtl)?;
-            }
-            write_atomic(&out, &img.bytes)
-                .map_err(|e| format!("Export failed ({:?})", e.kind()))?;
-            tracing::debug!(page = img.page, output = %out.display(), "exported page image atomically");
-            Ok(())
+            let chosen_display = out.display().to_string();
+            tracing::info!(
+                page = img.page,
+                redirected,
+                output = %chosen_display,
+                "exported page image atomically"
+            );
+            Ok(chosen_display)
         }
     };
 
@@ -2631,6 +2761,122 @@ mod cli_tests {
             fake_docs.join("inside-page-0001-2.png"),
             "redirected page export must skip existing files in Documents and pick unused name"
         );
+
+        // 16. Atomic no-replace publication (`write_atomic_create_new`) & collision retry
+        //     under concurrent redirected saves and image exports!
+        let atomic_err = write_atomic_create_new(&existing_doc_pdf, b"clobber-attempt")
+            .expect_err("write_atomic_create_new must refuse to overwrite an existing file");
+        assert_eq!(atomic_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(&existing_doc_pdf).unwrap(),
+            b"user-existing-pdf",
+            "pre-existing target in fallback dir must remain completely untouched"
+        );
+
+        let (published_pdf, was_redir_pdf) = publish_safe_edited_pdf_in_dir(
+            &inside_pdf,
+            &[],
+            Some(&managed_install),
+            Some(&fake_docs),
+            false,
+            b"redirected-pdf-payload",
+        )
+        .unwrap();
+        assert!(was_redir_pdf);
+        assert_eq!(published_pdf, fake_docs.join("inside-edited-2.pdf"));
+        assert_eq!(std::fs::read(&published_pdf).unwrap(), b"redirected-pdf-payload");
+        assert_eq!(std::fs::read(&existing_doc_pdf).unwrap(), b"user-existing-pdf");
+        assert_eq!(
+            std::fs::read(&existing_doc_pdf_1).unwrap(),
+            b"user-existing-pdf-1"
+        );
+
+        let (published_png, was_redir_png) = publish_safe_export_page_in_dir(
+            &inside_pdf,
+            0,
+            "png",
+            &[],
+            Some(&managed_install),
+            Some(&fake_docs),
+            false,
+            b"redirected-png-payload",
+        )
+        .unwrap();
+        assert!(was_redir_png);
+        assert_eq!(published_png, fake_docs.join("inside-page-0001-2.png"));
+        assert_eq!(std::fs::read(&published_png).unwrap(), b"redirected-png-payload");
+        assert_eq!(std::fs::read(&existing_doc_png).unwrap(), b"user-existing-png");
+        assert_eq!(
+            std::fs::read(&existing_doc_png_1).unwrap(),
+            b"user-existing-png-1"
+        );
+
+        // Concurrent redirected saves & exports MUST NEVER clobber each other!
+        let conc_docs = dir.join("ConcurrentDocs");
+        std::fs::create_dir_all(&conc_docs).unwrap();
+        let pre_existing_pdf = conc_docs.join("inside-edited.pdf");
+        let pre_existing_png = conc_docs.join("inside-page-0001.png");
+        std::fs::write(&pre_existing_pdf, b"sentinel-pdf").unwrap();
+        std::fs::write(&pre_existing_png, b"sentinel-png").unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for idx in 0..4usize {
+            let b = std::sync::Arc::clone(&barrier);
+            let inside = inside_pdf.clone();
+            let managed = managed_install.clone();
+            let docs = conc_docs.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let payload = format!("pdf-worker-{idx}").into_bytes();
+                let (path, redir) = publish_safe_edited_pdf_in_dir(
+                    &inside,
+                    &[],
+                    Some(&managed),
+                    Some(&docs),
+                    false,
+                    &payload,
+                )
+                .unwrap();
+                assert!(redir);
+                (path, payload)
+            }));
+        }
+        for idx in 0..4usize {
+            let b = std::sync::Arc::clone(&barrier);
+            let inside = inside_pdf.clone();
+            let managed = managed_install.clone();
+            let docs = conc_docs.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let payload = format!("png-worker-{idx}").into_bytes();
+                let (path, redir) = publish_safe_export_page_in_dir(
+                    &inside,
+                    0,
+                    "png",
+                    &[],
+                    Some(&managed),
+                    Some(&docs),
+                    false,
+                    &payload,
+                )
+                .unwrap();
+                assert!(redir);
+                (path, payload)
+            }));
+        }
+        let mut distinct_paths = std::collections::HashSet::new();
+        for h in handles {
+            let (path, payload) = h.join().unwrap();
+            assert!(
+                distinct_paths.insert(path.clone()),
+                "concurrent redirected writers must never collide on {}",
+                path.display()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), payload);
+        }
+        assert_eq!(std::fs::read(&pre_existing_pdf).unwrap(), b"sentinel-pdf");
+        assert_eq!(std::fs::read(&pre_existing_png).unwrap(), b"sentinel-png");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

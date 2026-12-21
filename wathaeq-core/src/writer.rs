@@ -1873,6 +1873,90 @@ pub fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_stream(out_path, |w| w.write_all(bytes))
 }
 
+/// Atomically publish `bytes` to a brand-new `out_path` WITHOUT replacing any existing file.
+///
+/// Writes to an exclusively created (`create_new(true)`) sibling temporary file, calls
+/// `sync_all()`, and publishes via `std::fs::hard_link` (atomic and strictly no-replace on both
+/// Unix and Windows, returning `ErrorKind::AlreadyExists` if `out_path` already exists) before
+/// unlinking the temp file. On filesystems that do not support hard links (e.g. FAT32/exFAT),
+/// falls back to `OpenOptions::new().write(true).create_new(true)` directly so existing files are
+/// NEVER clobbered even under concurrent writers.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_atomic_create_new(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wathaeq");
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+
+    let mut created: Option<(PathBuf, File)> = None;
+    for attempt in 0u32..64 {
+        let candidate =
+            parent.join(format!(".{stem}.wathaeq-new-{pid}-{seq}-{nanos}-{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                created = Some((candidate, f));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary file",
+        )
+    })?;
+
+    if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp_file);
+
+    match std::fs::hard_link(&tmp_path, out_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(err)
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(out_path)?;
+            if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(out_path);
+                return Err(err);
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

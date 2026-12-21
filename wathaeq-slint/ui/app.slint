@@ -77,8 +77,17 @@ export component ViewerWindow inherits Window {
     callback update-lang-changed(bool);
 
     // Focus the update banner directly (F6 / Alt+U) without synthetic Tab timers.
+    // Never transfer focus while any text input / inline editor has keyboard focus
+    // (or active IME composition), because Slint 1.19.1 focus transfer drops
+    // uncommitted desktop IME preedit instead of committing it.
     public function focus-update-banner() -> bool {
-        if !update-banner.shown || root.update-installing { return false; }
+        if !update-banner.shown
+            || root.update-installing
+            || root.inline-editor-focused
+            || TextInputInterface.text-input-focused
+        {
+            return false;
+        }
         banner-scope.focus();
         return true;
     }
@@ -92,6 +101,23 @@ export component ViewerWindow inherits Window {
     // Flush any active inline LineEdit / IME composition before checking clean state for update handoff.
     public function flush-inline-edits() -> bool {
         return view.flush-inline-edits();
+    }
+
+    // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
+    public function mark-insert-inline-applied(path: string, range: string) {
+        view.mark-insert-inline-applied(path, range);
+    }
+    public function mark-watermark-inline-applied(text: string) {
+        view.mark-watermark-inline-applied(text);
+    }
+    public function mark-bates-inline-applied(prefix: string) {
+        view.mark-bates-inline-applied(prefix);
+    }
+    public function mark-label-inline-applied(prefix: string) {
+        view.mark-label-inline-applied(prefix);
+    }
+    public function mark-range-inline-clean() {
+        view.mark-range-inline-clean();
     }
 
     // Open the command field (also Ctrl+K).
@@ -394,6 +420,9 @@ export component ViewerWindow inherits Window {
             height: max(0px, root.height - self.y);
             forward-focus: view;
             capture-key-pressed(e) => {
+                if root.inline-editor-focused || TextInputInterface.text-input-focused {
+                    return reject;
+                }
                 if e.text == Key.F6 && root.focus-update-banner() {
                     return accept;
                 }

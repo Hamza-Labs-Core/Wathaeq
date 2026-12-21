@@ -337,7 +337,7 @@ enum RenderOutcome {
 
 struct ExportOutcome {
     gen: u64,
-    result: std::result::Result<ImageExportSummary, String>,
+    result: std::result::Result<(ImageExportSummary, Vec<String>), String>,
 }
 
 /// Queued external document or raster image staged for ordered cross-document merge in Organizer mode.
@@ -395,7 +395,8 @@ impl Session {
 
     /// Open a PDF document with explicit `limits` and display filename/title.
     pub fn open_with_limits(bytes: Vec<u8>, limits: Limits, filename: String) -> Result<Self> {
-        Self::open_with_password(bytes, "", limits, filename)
+        let doc = Arc::new(Document::open(bytes.clone(), limits)?);
+        Ok(Self::from_document(doc, bytes, filename))
     }
 
     /// Open a password-protected or unprotected PDF document with explicit `password` and `limits`.
@@ -406,6 +407,10 @@ impl Session {
         filename: String,
     ) -> Result<Self> {
         let doc = Arc::new(Document::open_with_password(bytes.clone(), password, limits)?);
+        Ok(Self::from_document(doc, bytes, filename))
+    }
+
+    fn from_document(doc: Arc<Document>, bytes: Vec<u8>, filename: String) -> Self {
         let edit = EditSession::from_document(Arc::clone(&doc), bytes);
         let doc_revision = edit.revision();
         let title = doc
@@ -414,7 +419,7 @@ impl Session {
             .clone()
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(filename);
-        Ok(Self {
+        Self {
             doc,
             edit,
             doc_revision,
@@ -435,7 +440,7 @@ impl Session {
             visible_pages: vec![0],
             partial_pages: HashMap::new(),
             collapsed_outline: HashSet::new(),
-        })
+        }
     }
 
     /// Synchronize the live reader/export `Document` snapshot with `EditSession` whenever edits
@@ -2133,7 +2138,7 @@ pub fn window_empty_editable<F, S, E>(
 where
     F: Fn(PathBuf, bool) -> (S, E) + 'static,
     S: Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    E: Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+    E: Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2179,7 +2184,7 @@ where
         let rtl_now = w.get_rtl();
         binding.record_protected_path(path.clone());
         let (s_sink, e_sink) = (make_sinks)(path, rtl_now);
-        match Session::open_with_password(bytes.clone(), "", limits, filename.clone()) {
+        match Session::open_with_limits(bytes.clone(), limits, filename.clone()) {
             Ok(session) => {
                 w.set_error_text("".into());
                 w.set_password_error("".into());
@@ -2279,7 +2284,7 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
 
 type SaveSink = Box<dyn Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String>>;
 type ExportPageSink =
-    Arc<dyn Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String> + Send + Sync>;
+    Arc<dyn Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String> + Send + Sync>;
 type RefreshReader = Rc<dyn Fn(&ViewerWindow, &mut Session)>;
 
 /// Build and wire a standalone editable `ViewerWindow` with disk save and streaming per-page image
@@ -2288,7 +2293,7 @@ pub fn window_editable(
     session: Session,
     rtl: bool,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2303,7 +2308,7 @@ pub fn window_editable_for_file(
     rtl: bool,
     active_doc_path: Option<PathBuf>,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2329,7 +2334,7 @@ pub fn window_editable_with_update_backend(
     rtl: bool,
     active_doc_path: Option<PathBuf>,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2365,7 +2370,7 @@ pub fn window_editable_with_update_backend_and_spawner(
     rtl: bool,
     active_doc_path: Option<PathBuf>,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2423,7 +2428,7 @@ pub fn window_locked_editable(
     filename: String,
     rtl: bool,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2440,7 +2445,7 @@ pub fn window_locked_editable_for_file(
     rtl: bool,
     active_doc_path: Option<PathBuf>,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2466,7 +2471,7 @@ pub fn window_locked_editable_with_update_backend(
     rtl: bool,
     active_doc_path: Option<PathBuf>,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<(), String>
+    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2787,11 +2792,43 @@ fn bind_session_inner(
                 if let Some(w) = weak.upgrade() {
                     let rtl_now = w.get_rtl();
                     match outcome.result {
-                        Ok(summary) => {
-                            let mut msg = if rtl_now {
-                                format!("تم تصدير {} صفحة كصور", summary.exported_pages)
-                            } else {
-                                format!("Exported {} page image(s)", summary.exported_pages)
+                        Ok((summary, saved_paths)) => {
+                            let mut msg = match saved_paths.as_slice() {
+                                [] => {
+                                    if rtl_now {
+                                        format!("تم تصدير {} صفحة كصور", summary.exported_pages)
+                                    } else {
+                                        format!("Exported {} page image(s)", summary.exported_pages)
+                                    }
+                                }
+                                [single] => {
+                                    if rtl_now {
+                                        format!(
+                                            "تم تصدير {} صفحة كصور: {single}",
+                                            summary.exported_pages
+                                        )
+                                    } else {
+                                        format!(
+                                            "Exported {} page image(s): {single}",
+                                            summary.exported_pages
+                                        )
+                                    }
+                                }
+                                [first, rest @ ..] => {
+                                    if rtl_now {
+                                        format!(
+                                            "تم تصدير {} صفحة كصور: {first} (+{} أخرى)",
+                                            summary.exported_pages,
+                                            rest.len()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Exported {} page image(s): {first} (+{} more)",
+                                            summary.exported_pages,
+                                            rest.len()
+                                        )
+                                    }
+                                }
                             };
                             if !summary.partial_pages.is_empty() || !summary.clamped_pages.is_empty() {
                                 msg.push_str(if rtl_now {
@@ -3440,6 +3477,7 @@ fn bind_session_inner(
                 sync_organizer_ui(&w, &s);
                 match res {
                     Ok(n) => {
+                        w.invoke_mark_range_inline_clean();
                         w.set_error_text("".into());
                         let rtl_now = w.get_rtl();
                         w.set_status(
@@ -3650,6 +3688,7 @@ fn bind_session_inner(
                         let p = PathBuf::from(trimmed);
                         s.record_contributing_path(p.clone());
                         updater_binding.record_protected_path(p);
+                        w.invoke_mark_insert_inline_applied(path_str.clone(), range_str.clone());
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
                         let rtl_now = w.get_rtl();
@@ -3712,6 +3751,7 @@ fn bind_session_inner(
             if let Some(w) = weak.upgrade() {
                 match res {
                     Ok(()) => {
+                        w.invoke_mark_insert_inline_applied(path_str.clone(), range_str.clone());
                         w.set_error_text("".into());
                         sync_organizer_ui(&w, &s);
                     }
@@ -3851,6 +3891,7 @@ fn bind_session_inner(
                     sync_organizer_ui(&w, &s);
                     w.set_error_text(format!("{err}").into());
                 } else {
+                    w.invoke_mark_label_inline_applied(prefix.clone());
                     w.set_error_text("".into());
                     refresh(&w, &mut s);
                 }
@@ -3905,6 +3946,7 @@ fn bind_session_inner(
             if let Some(w) = weak.upgrade() {
                 match res {
                     Ok(()) => {
+                        w.invoke_mark_watermark_inline_applied(text.clone());
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
                         let rtl_now = w.get_rtl();
@@ -3939,6 +3981,7 @@ fn bind_session_inner(
             if let Some(w) = weak.upgrade() {
                 match res {
                     Ok(()) => {
+                        w.invoke_mark_bates_inline_applied(prefix.clone());
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
                         let rtl_now = w.get_rtl();
@@ -4117,6 +4160,7 @@ fn bind_session_inner(
                     .name("wathaeq-export".to_string())
                     .spawn(move || {
                         let _guard_flight = flight_guard;
+                        let mut saved_paths: Vec<String> = Vec::new();
                         let res = export_pages_to_images_with(
                             &doc_arc,
                             pages.as_deref(),
@@ -4129,9 +4173,14 @@ fn bind_session_inner(
                                 if cancel.load(Ordering::Relaxed) {
                                     return Err(Error::Cancelled);
                                 }
-                                sink(img, &extra_paths).map_err(Error::InvalidPdf)
+                                let dest = sink(img, &extra_paths).map_err(Error::InvalidPdf)?;
+                                if !dest.is_empty() {
+                                    saved_paths.push(dest);
+                                }
+                                Ok(())
                             },
                         )
+                        .map(|summary| (summary, saved_paths))
                         .map_err(|e| format!("{e}"));
                         let _ = tx.send(ExportOutcome {
                             gen: my_gen,

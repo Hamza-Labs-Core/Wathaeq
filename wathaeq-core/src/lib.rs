@@ -66,5 +66,5 @@ pub use signature::{
 };
 pub use text::{Caret, GlyphBox, PageText};
 #[cfg(not(target_arch = "wasm32"))]
-pub use writer::{write_atomic, write_atomic_stream};
+pub use writer::{write_atomic, write_atomic_create_new, write_atomic_stream};
 pub use writer::{PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions};

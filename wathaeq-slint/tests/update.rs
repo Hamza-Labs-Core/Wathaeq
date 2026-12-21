@@ -16,7 +16,7 @@ use maktab_kit::update::{
 use pdf_writer::{Pdf, Rect as WriterRect, Ref};
 use slint::{
     platform::{Key, PointerEventButton, WindowEvent},
-    ComponentHandle, LogicalPosition, LogicalSize, SharedString,
+    ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString,
 };
 use std::{
     ops::ControlFlow,
@@ -305,7 +305,7 @@ fn palette_and_about_dialog_reach_manual_check_in_all_modes_and_languages() {
             false,
             Some(dir.join("Contract.pdf")),
             |_bytes, _compact, _extra| Ok("Saved".into()),
-            |_img, _extra| Ok(()),
+            |_img, _extra| Ok(String::new()),
             cfg,
             false,
             backend.clone(),
@@ -393,7 +393,7 @@ fn delayed_handoff_blocks_close_requested_freezes_edits_and_ime_and_rejects_over
                 saves_c.fetch_add(1, Ordering::SeqCst);
                 Ok("Saved".into())
             },
-            |_img, _extra| Ok(()),
+            |_img, _extra| Ok(String::new()),
             cfg,
             false,
             backend.clone(),
@@ -515,7 +515,7 @@ fn handoff_failure_unfreezes_and_restores_editing() {
             false,
             Some(dir.join("Contract.pdf")),
             |_bytes, _compact, _extra| Ok("Saved".into()),
-            |_img, _extra| Ok(()),
+            |_img, _extra| Ok(String::new()),
             cfg,
             false,
             backend.clone(),
@@ -581,7 +581,7 @@ fn pre_exit_dirty_revalidation_aborts_exit_and_unfreezes() {
             false,
             Some(dir.join("Contract.pdf")),
             |_bytes, _compact, _extra| Ok("Saved".into()),
-            |_img, _extra| Ok(()),
+            |_img, _extra| Ok(String::new()),
             cfg,
             false,
             backend.clone(),
@@ -638,7 +638,7 @@ fn dirty_blocked_then_save_then_palette_check_stays_available_without_auto_insta
                 std::fs::write(&saved_pdf_c, bytes).map_err(|e| e.to_string())?;
                 Ok("Saved".into())
             },
-            |_img, _extra| Ok(()),
+            |_img, _extra| Ok(String::new()),
             cfg,
             false,
             backend.clone(),
@@ -710,7 +710,7 @@ fn password_dialog_open_blocks_update_handoff_until_unlocked() {
             false,
             Some(dir.join("Locked.pdf")),
             |_bytes, _compact, _extra| Ok("Saved".into()),
-            |_img, _extra| Ok(()),
+            |_img, _extra| Ok(String::new()),
             cfg,
             false,
             backend.clone(),
@@ -861,7 +861,7 @@ fn install_dir_guard_blocks_update_handoff_and_save_export_inside_install_dir() 
             false,
             Some(pdf_in_install),
             |_bytes, _compact, _extra| Ok("Saved".into()),
-            |_img, _extra| Ok(()),
+            |_img, _extra| Ok(String::new()),
             cfg,
             false,
             backend.clone(),
@@ -916,7 +916,7 @@ fn keyboard_banner_shortcuts_pumped_before_modifier_release_focus_and_restore_cl
             false,
             Some(dir.join("Contract.pdf")),
             |_bytes, _compact, _extra| Ok("Saved".into()),
-            |_img, _extra| Ok(()),
+            |_img, _extra| Ok(String::new()),
             cfg,
             false,
             backend.clone(),
@@ -1007,7 +1007,7 @@ fn unrelated_nested_pdf_in_install_dir_blocks_handoff_and_revalidation() {
             false,
             Some(external_pdf),
             |_bytes, _compact, _extra| Ok("Saved".into()),
-            |_img, _extra| Ok(()),
+            |_img, _extra| Ok(String::new()),
             cfg,
             false,
             backend.clone(),
@@ -1099,7 +1099,7 @@ fn delayed_and_overlapping_exports_protect_handoff_until_all_finish() {
                     }
                     let _ = exp2_release_rx.lock().unwrap().recv();
                 }
-                Ok(())
+                Ok(String::new())
             },
             cfg,
             false,
@@ -1185,7 +1185,7 @@ fn inline_edit_ime_composition_blocks_handoff_and_organizer_controls_freeze() {
             false,
             Some(dir.join("Contract.pdf")),
             |_bytes, _compact, _extra| Ok("Saved".into()),
-            |_img, _extra| Ok(()),
+            |_img, _extra| Ok(String::new()),
             cfg,
             false,
             backend.clone(),
@@ -1364,7 +1364,7 @@ fn worker_spawn_failure_recovers_synchronously_without_freezing() {
             false,
             Some(dir.join("Contract.pdf")),
             |_bytes, _compact, _extra| Ok("Saved".into()),
-            |_img, _extra| Ok(()),
+            |_img, _extra| Ok(String::new()),
             cfg,
             false,
             backend.clone(),
@@ -1410,6 +1410,427 @@ fn worker_spawn_failure_recovers_synchronously_without_freezing() {
         assert!(log_text.contains("check_spawn_failed"), "log: {log_text}");
         assert!(log_text.contains("handoff_spawn_failed"), "log: {log_text}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn f6_and_alt_u_refuse_banner_focus_transfer_while_inline_editor_or_ime_is_focused() {
+    run_on_ui_thread(|| {
+        let dir = unique_test_dir("f6-alt-u-ime-guard");
+        let cfg = test_config(&dir);
+
+        let backend = ScriptedBackend::new(
+            move |_cfg, _asked, _cancelled| Ok(Some(sample_staged("0.2.0"))),
+            move |_cfg, _staged, _lang, _doc| Ok(()),
+        );
+
+        let ui = window_editable_with_update_backend(
+            sample_session(2),
+            false,
+            Some(dir.join("Contract.pdf")),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            |_img, _extra| Ok(String::new()),
+            cfg,
+            false,
+            backend.clone(),
+        )
+        .unwrap();
+        ui.set_organize_mode(true);
+        ui.set_inspector_open(true);
+        ui.show().unwrap();
+        ui.window().set_size(LogicalSize::new(1280., 1600.));
+
+        ui.invoke_check_updates();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Available
+        });
+
+        // 1. Focus the Watermark inline LineEdit and begin active IME preedit composition.
+        click(ui.window(), "Watermark text");
+        assert!(ui.get_inline_editor_focused());
+        send_ime(ui.window(), "وث", "");
+        pump();
+
+        // F6 MUST NOT steal focus from the inline editor / discard IME preedit!
+        key(ui.window(), Key::F6);
+        pump();
+        assert!(
+            ui.get_inline_editor_focused(),
+            "F6 must not steal focus from an active inline editor"
+        );
+        assert!(
+            !ui.get_update_banner_has_focus(),
+            "F6 must not focus update banner while inline editor is focused"
+        );
+
+        // Alt+U MUST NOT steal focus from the inline editor either!
+        let alt: SharedString = Key::Alt.into();
+        let u_key: SharedString = "u".into();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: alt.clone() });
+        ui.window().dispatch_event(WindowEvent::KeyPressed {
+            text: u_key.clone(),
+        });
+        pump();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: u_key });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: alt });
+        pump();
+        assert!(
+            ui.get_inline_editor_focused(),
+            "Alt+U must not steal focus from an active inline editor"
+        );
+        assert!(!ui.get_update_banner_has_focus());
+
+        // Direct programmatic focus-update-banner() must also refuse while inline editor is focused.
+        assert!(!ui.invoke_focus_update_banner());
+        assert!(ui.get_inline_editor_focused());
+
+        // Commit IME text and verify it still lands cleanly in the inline editor!
+        send_ime(ui.window(), "", "وثائق");
+        pump();
+        assert!(
+            ui.get_watermark_text().contains("وثائق"),
+            "IME composition must survive blocked F6/Alt+U shortcuts"
+        );
+
+        // 2. Also verify search field focus blocks F6/Alt+U!
+        click(ui.window(), "Find in document (Ctrl+F)");
+        assert!(ui.get_inline_editor_focused());
+        key(ui.window(), Key::F6);
+        pump();
+        assert!(ui.get_inline_editor_focused());
+        assert!(!ui.get_update_banner_has_focus());
+
+        // 3. Once focus explicitly leaves inline editors back to the viewer, F6 works again!
+        ui.invoke_focus_viewer();
+        pump();
+        assert!(!ui.get_inline_editor_focused());
+        key(ui.window(), Key::F6);
+        pump();
+        assert!(ui.get_update_banner_has_focus());
+
+        let _ = ui.hide();
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn insert_and_merge_inline_fields_stay_dirty_until_callbacks_succeed() {
+    run_on_ui_thread(|| {
+        let dir = unique_test_dir("insert-merge-dirty-callback");
+        let cfg = test_config(&dir);
+
+        let valid_pdf_path = dir.join("extra-doc.pdf");
+        std::fs::write(&valid_pdf_path, sample_pdf(2)).unwrap();
+        let missing_pdf_path = dir.join("does-not-exist.pdf");
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<Result<(), UpdateError>>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+
+        let backend = ScriptedBackend::new(
+            move |_cfg, _asked, _cancelled| Ok(Some(sample_staged("0.2.0"))),
+            move |_cfg, _staged, _lang, _doc| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                release_rx.lock().unwrap().recv().unwrap()
+            },
+        );
+
+        let ui = window_editable_with_update_backend(
+            sample_session(1),
+            false,
+            Some(dir.join("Contract.pdf")),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            |_img, _extra| Ok(String::new()),
+            cfg,
+            false,
+            backend.clone(),
+        )
+        .unwrap();
+        ui.set_organize_mode(true);
+        ui.set_inspector_open(true);
+        ui.show().unwrap();
+        ui.window().set_size(LogicalSize::new(1280., 1800.));
+
+        ui.invoke_check_updates();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Available
+        });
+
+        // 1. Type a missing file path & page range into insert/merge inline fields -> dirty!
+        let bad_path_str = missing_pdf_path.to_string_lossy().to_string();
+        ui.set_insert_source_path(bad_path_str.clone().into());
+        ui.set_insert_page_range("1".into());
+        assert!(ui.get_inline_edit_dirty());
+        assert!(ui.get_has_unresolved_inline_edits());
+
+        // Clicking Insert Here fails (missing file) -> MUST keep inline_edit_dirty = true and preserve input!
+        click(ui.window(), "Insert Here");
+        pump();
+        assert!(!ui.get_error_text().is_empty());
+        assert_eq!(ui.get_insert_source_path().as_str(), bad_path_str);
+        assert_eq!(ui.get_insert_page_range().as_str(), "1");
+        assert!(
+            ui.get_inline_edit_dirty(),
+            "failed Insert Here callback must NOT clear inline_edit_dirty"
+        );
+
+        // Clicking Add to the merge queue also fails -> MUST stay dirty and block update handoff!
+        click(ui.window(), "Add to the merge queue");
+        pump();
+        assert!(!ui.get_error_text().is_empty());
+        assert!(
+            ui.get_inline_edit_dirty(),
+            "failed Add to merge queue callback must NOT clear inline_edit_dirty"
+        );
+        ui.invoke_install_update();
+        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Point to a real PDF with invalid page range -> still fails & stays dirty!
+        let good_path_str = valid_pdf_path.to_string_lossy().to_string();
+        ui.set_insert_source_path(good_path_str.clone().into());
+        ui.set_insert_page_range("99".into());
+        click(ui.window(), "Insert Here");
+        pump();
+        assert!(!ui.get_error_text().is_empty());
+        assert!(
+            ui.get_inline_edit_dirty(),
+            "invalid page range must keep inline_edit_dirty = true"
+        );
+
+        // 3. Fix range to valid "1" and click Add to merge queue -> succeeds & clears inline_edit_dirty!
+        ui.set_insert_page_range("1".into());
+        click(ui.window(), "Add to the merge queue");
+        pump();
+        assert!(ui.get_error_text().is_empty());
+        assert!(
+            !ui.get_inline_edit_dirty(),
+            "successful Add to merge queue must mark insert/merge fields clean"
+        );
+        assert_eq!(ui.get_merge_sources().row_count(), 1);
+        ui.invoke_organize_merge_remove(0);
+        pump();
+
+        // 4. Edit range to "2" -> dirty again -> click Insert Here -> succeeds & clears inline_edit_dirty!
+        ui.set_insert_page_range("2".into());
+        assert!(ui.get_inline_edit_dirty());
+        click(ui.window(), "Insert Here");
+        pump();
+        assert!(ui.get_error_text().is_empty());
+        assert!(
+            !ui.get_inline_edit_dirty(),
+            "successful Insert Here must mark insert/merge fields clean"
+        );
+        assert!(ui.get_dirty());
+
+        // 5. Save and start delayed handoff -> while update-installing is true, invoking
+        //    organize_insert_from_file / organize_merge_add is blocked and leaves new input dirty!
+        ui.invoke_organize_save(false, false);
+        assert!(!ui.get_dirty());
+        ui.invoke_retry_update();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("handoff should start once clean");
+        assert!(ui.get_update_installing());
+
+        ui.set_insert_source_path(good_path_str.clone().into());
+        ui.set_insert_page_range("1-2".into());
+        assert!(ui.get_inline_edit_dirty());
+        ui.invoke_organize_insert_from_file(good_path_str.clone().into(), "1-2".into(), 0);
+        ui.invoke_organize_merge_add(good_path_str.into(), "1-2".into());
+        assert!(
+            ui.get_inline_edit_dirty(),
+            "callbacks blocked during update-installing must keep inline_edit_dirty = true"
+        );
+
+        // Releasing handoff must abort exit cleanly on pre-exit revalidation!
+        release_tx.send(Ok(())).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Blocked
+        });
+        assert!(ui.window().is_visible());
+
+        let _ = ui.hide();
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn export_images_surfaces_chosen_destination_path_in_ui_status() {
+    run_on_ui_thread(|| {
+        let dir = unique_test_dir("export-status-path");
+        let cfg = test_config(&dir);
+        let fallback_docs = dir.join("Documents");
+        std::fs::create_dir_all(&fallback_docs).unwrap();
+        let fallback_docs_c = fallback_docs.clone();
+
+        let backend = ScriptedBackend::new(
+            move |_cfg, _asked, _cancelled| Ok(None),
+            move |_cfg, _staged, _lang, _doc| Ok(()),
+        );
+
+        let ui = window_editable_with_update_backend(
+            sample_session(2),
+            false,
+            Some(dir.join("Contract.pdf")),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            move |img, _extra| {
+                let dest = fallback_docs_c.join(format!("inside-page-{:04}-1.png", img.page + 1));
+                std::fs::write(&dest, &img.bytes).map_err(|e| e.to_string())?;
+                Ok(dest.display().to_string())
+            },
+            cfg,
+            false,
+            backend,
+        )
+        .unwrap();
+        ui.show().unwrap();
+        ui.window().set_size(LogicalSize::new(1120., 800.));
+
+        // Export 2 pages -> status surfaces chosen destination path AND count!
+        ui.invoke_organize_export_images(0, 72, false, false);
+        let expected_first = fallback_docs
+            .join("inside-page-0001-1.png")
+            .display()
+            .to_string();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_status().contains("Exported 2 page image(s):")
+        });
+        assert!(
+            ui.get_status().contains(&expected_first),
+            "UI status must surface actual exported destination path; got: {}",
+            ui.get_status()
+        );
+        assert!(
+            ui.get_status().contains("(+1 more)"),
+            "multi-page export status should indicate additional pages; got: {}",
+            ui.get_status()
+        );
+
+        // Select a single page and export in RTL Arabic -> surfaces exact single destination path!
+        ui.set_rtl(true);
+        ui.invoke_select_range("1".into());
+        ui.invoke_organize_export_images(0, 72, false, false);
+        wait_until(Duration::from_secs(5), || {
+            ui.get_status().contains("تم تصدير 1 صفحة كصور:")
+        });
+        assert!(
+            ui.get_status().contains(&expected_first),
+            "Arabic UI status must surface actual exported destination path; got: {}",
+            ui.get_status()
+        );
+
+        let _ = ui.hide();
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn install_dir_safety_scanner_blocks_handoff_on_exported_png_and_symlinks() {
+    run_on_ui_thread(|| {
+        let dir = unique_test_dir("install-dir-safety-ui");
+        let cfg = test_config(&dir);
+        let install_dir = cfg.install_dir.clone();
+        std::fs::create_dir_all(install_dir.join("bin")).unwrap();
+        std::fs::write(install_dir.join("bin").join("wathaeq.bin"), b"ok").unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<Result<(), UpdateError>>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+
+        let backend = ScriptedBackend::new(
+            move |_cfg, _asked, _cancelled| Ok(Some(sample_staged("0.2.0"))),
+            move |_cfg, _staged, _lang, _doc| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                release_rx.lock().unwrap().recv().unwrap()
+            },
+        );
+
+        let ui = window_editable_with_update_backend(
+            sample_session(1),
+            false,
+            Some(dir.join("Outside.pdf")),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            |_img, _extra| Ok(String::new()),
+            cfg,
+            false,
+            backend.clone(),
+        )
+        .unwrap();
+        ui.show().unwrap();
+        ui.window().set_size(LogicalSize::new(1120., 800.));
+
+        ui.invoke_check_updates();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Available
+        });
+
+        // 1. Exported PNG inside install_dir blocks handoff immediately.
+        let exported_png = install_dir.join("bin").join("page-0001.png");
+        std::fs::write(&exported_png, b"\x89PNG").unwrap();
+        ui.invoke_install_update();
+        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(&exported_png).unwrap();
+
+        // 2. Nested non-PDF symlink/junction inside install_dir blocks handoff immediately.
+        let outside_dir = dir.join("outside-target");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let nested_link = install_dir.join("bin").join("linked-target");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, &nested_link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let out = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&nested_link)
+                .arg(&outside_dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .expect("invoke cmd mklink /J");
+            assert!(out.status.success());
+        }
+        ui.invoke_retry_update();
+        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&nested_link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::fs::remove_dir(&nested_link).unwrap();
+        }
+
+        // 3. Clean install_dir proceeds, and if a user export lands inside install_dir before
+        //    pre-exit revalidation completes, exit is aborted cleanly!
+        ui.invoke_retry_update();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("clean install dir should allow handoff");
+        std::fs::write(install_dir.join("late-export.webp"), b"RIFF").unwrap();
+        release_tx.send(Ok(())).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Blocked
+        });
+        assert!(ui.window().is_visible());
+        assert!(!ui.get_update_installing());
+
+        let _ = ui.hide();
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

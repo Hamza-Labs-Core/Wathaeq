@@ -14,12 +14,13 @@ use maktab_kit::update::{
     verifying_key_from_bytes, AuthenticodePolicy, Gate, Lang, Recheck, StagedUpdate, StatusState,
     TransferCause, TransferError, UpdateConfig, UpdateError, Updater, RECHECK_TICK,
 };
+pub use maktab_kit::update::{path_is_inside_dir, scan_install_dir_safety, InstallDirSafety};
 use slint::{CloseRequestResponse, ComponentHandle, Model};
 use std::{
     cell::RefCell,
     fs::{self, OpenOptions},
     io::Write,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -236,145 +237,16 @@ pub fn default_managed_install_dir() -> Option<PathBuf> {
     default_install_dir(APP_NAME).ok()
 }
 
-/// Normalizes a path for prefix/containment checks, canonicalizing the deepest existing
-/// ancestor and lexically collapsing `.` and `..` components so non-existent output paths
-/// and traversal segments cannot bypass install-directory protection.
-fn normalize_for_containment(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    };
-
-    // First lexically collapse `.` and `..` before checking ancestors, so
-    // `install_dir/nonexistent/../out.pdf` resolves to `install_dir/out.pdf`.
-    let mut lexical = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !lexical.pop() {
-                    lexical.push(comp.as_os_str());
-                }
-            }
-            other => lexical.push(other.as_os_str()),
-        }
-    }
-
-    // Walk upward to canonicalize the deepest existing ancestor (resolving symlinks/junctions).
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = lexical.as_path();
-    let resolved = loop {
-        if let Ok(canon) = fs::canonicalize(cursor) {
-            let mut full = canon;
-            for part in suffix.into_iter().rev() {
-                full.push(part);
-            }
-            break full;
-        }
-        let Some(name) = cursor.file_name() else {
-            break lexical;
-        };
-        suffix.push(name.to_os_string());
-        match cursor.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
-            _ => break lexical,
-        }
-    };
-
-    strip_windows_verbatim(resolved)
-}
-
-#[cfg(windows)]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{unc}"));
-    }
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
-    }
-    path
-}
-
-#[cfg(not(windows))]
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    path
-}
-
-/// Returns `true` if `path` equals or resides inside `dir` (resolving existing ancestors,
-/// symlinks, `.` / `..`, and Windows case-insensitivity / verbatim prefixes).
+/// Returns `true` if `path` equals or resides inside `dir` (delegating to
+/// [`maktab_kit::update::path_is_inside_dir`], which resolves symlinks, `.` / `..`,
+/// parent chains, and Windows case-insensitivity / verbatim prefixes).
 pub fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
-    if dir.as_os_str().is_empty() || path.as_os_str().is_empty() {
-        return false;
-    }
-    let norm_path = normalize_for_containment(path);
-    let norm_dir = normalize_for_containment(dir);
-    #[cfg(windows)]
-    {
-        let p_s = norm_path
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let d_s = norm_dir
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let d_trimmed = d_s.trim_end_matches('\\');
-        if d_trimmed.is_empty() {
-            return false;
-        }
-        let p_trimmed = p_s.trim_end_matches('\\');
-        if p_trimmed == d_trimmed {
-            return true;
-        }
-        p_trimmed
-            .strip_prefix(d_trimmed)
-            .is_some_and(|rest| rest.starts_with('\\'))
-    }
-    #[cfg(not(windows))]
-    {
-        norm_path.starts_with(&norm_dir)
-    }
-}
-
-/// Recursively inspects `install_dir` for any existing `.pdf` file (case-insensitive).
-///
-/// Returns `Ok(false)` when `install_dir` does not exist yet, `Ok(true)` if any `.pdf`
-/// entry is found at any depth, and `Err(err)` on any filesystem inspection failure so
-/// callers fail closed and refuse destructive updates.
-pub fn install_dir_contains_pdf(install_dir: &Path) -> std::io::Result<bool> {
-    match fs::symlink_metadata(install_dir) {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
-    }
-
-    let mut stack = vec![install_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry_res in fs::read_dir(&dir)? {
-            let entry = entry_res?;
-            let ft = entry.file_type()?;
-            if ft.is_dir() {
-                stack.push(entry.path());
-            } else if entry
-                .path()
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    path_is_inside_dir(path, dir)
 }
 
 /// Returns whether `exe` resides inside `install_dir`.
 pub fn is_installed_executable(exe: &Path, install_dir: &Path) -> bool {
-    is_path_inside_dir(exe, install_dir)
+    path_is_inside_dir(exe, install_dir)
 }
 
 fn current_exe_is_installed(install_dir: &Path) -> bool {
@@ -467,9 +339,9 @@ pub fn status_to_phase(status: &StatusState) -> UpdatePhase {
 
 fn format_install_dir_blocked(lang: Lang) -> String {
     match lang {
-        Lang::Ar => "انقل ملفات PDF أو احفظها خارج مجلد تثبيت وثائق قبل التحديث.".to_owned(),
+        Lang::Ar => "انقل ملفات PDF وملفاتك أو احفظها خارج مجلد تثبيت وثائق قبل التحديث.".to_owned(),
         Lang::En => {
-            "Move or save PDF files outside the Wathaeq installation folder before updating."
+            "Move or save PDF and user files outside the Wathaeq installation folder before updating."
                 .to_owned()
         }
     }
@@ -962,22 +834,38 @@ impl UpdateState {
         if self
             .protected_paths
             .iter()
-            .any(|p| is_path_inside_dir(p, install_dir))
+            .any(|p| path_is_inside_dir(p, install_dir))
         {
             return true;
         }
-        match install_dir_contains_pdf(install_dir) {
-            Ok(found) => found,
-            Err(err) => {
+        match scan_install_dir_safety(install_dir) {
+            InstallDirSafety::Clean => false,
+            InstallDirSafety::ContainsUserFiles(files) => {
                 tracing::warn!(
-                    error = %err,
-                    "failed to inspect managed install directory for existing PDFs; failing closed"
+                    count = files.len(),
+                    "managed install directory contains user files; blocking update handoff"
                 );
                 log_update_event(
                     self.model.config().log_file.as_deref(),
                     "WARN",
-                    "install_dir_scan_failed",
-                    &format!("failing closed on install dir inspection error: {err}"),
+                    "install_dir_contains_user_files",
+                    &format!(
+                        "blocking update handoff: {} user file(s) found",
+                        files.len()
+                    ),
+                );
+                true
+            }
+            InstallDirSafety::Incomplete(reason) => {
+                tracing::warn!(
+                    reason = %reason,
+                    "managed install directory failed safety scan; failing closed"
+                );
+                log_update_event(
+                    self.model.config().log_file.as_deref(),
+                    "WARN",
+                    "install_dir_scan_incomplete",
+                    &format!("failing closed on install dir safety scan: {reason}"),
                 );
                 true
             }
@@ -988,7 +876,7 @@ impl UpdateState {
         let install_dir = &self.model.config().install_dir;
         self.protected_paths
             .first()
-            .filter(|p| !is_path_inside_dir(p, install_dir))
+            .filter(|p| !path_is_inside_dir(p, install_dir))
             .cloned()
     }
 }
@@ -1969,6 +1857,34 @@ mod tests {
         assert_eq!(model.banner_view().phase, UpdatePhase::Blocked);
     }
 
+    #[cfg(windows)]
+    fn create_windows_junction(target: &Path, link: &Path) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("invoke cmd mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    fn try_create_windows_file_symlink(target: &Path, link: &Path) -> bool {
+        match std::os::windows::fs::symlink_file(target, link) {
+            Ok(()) => true,
+            Err(e) if e.raw_os_error() == Some(1314) => false,
+            Err(e) => panic!("unexpected symlink_file error: {e}"),
+        }
+    }
+
     #[test]
     fn install_dir_path_guards_block_nested_traversal_and_redirect_default_dir() {
         let dir =
@@ -1979,16 +1895,75 @@ mod tests {
 
         let direct = install_dir.join("secret.pdf");
         let nested = install_dir.join("sub").join("draft-edited.pdf");
-        let traversal = install_dir.join("sub").join("..").join("escaped.pdf");
+        let traversal_inside = install_dir.join("sub").join("..").join("escaped.pdf");
+        let traversal_outside = install_dir.join("..").join("outside.pdf");
         let sibling = dir.join("Programs").join("WathaeqBackup").join("ok.pdf");
 
-        assert!(is_path_inside_dir(&direct, &install_dir));
-        assert!(is_path_inside_dir(&nested, &install_dir));
-        assert!(is_path_inside_dir(&traversal, &install_dir));
+        assert!(path_is_inside_dir(&direct, &install_dir));
+        assert!(path_is_inside_dir(&nested, &install_dir));
+        assert!(path_is_inside_dir(&traversal_inside, &install_dir));
         assert!(
-            !is_path_inside_dir(&sibling, &install_dir),
+            !path_is_inside_dir(&traversal_outside, &install_dir),
+            "path traversing above install_dir via .. must not be treated as inside"
+        );
+        assert!(
+            !path_is_inside_dir(&sibling, &install_dir),
             "sibling prefix directory WathaeqBackup must NOT match Wathaeq"
         );
+        assert_eq!(
+            is_path_inside_dir(&direct, &install_dir),
+            path_is_inside_dir(&direct, &install_dir)
+        );
+
+        #[cfg(windows)]
+        {
+            let upper_direct = PathBuf::from(direct.to_string_lossy().to_uppercase());
+            assert!(
+                path_is_inside_dir(&upper_direct, &install_dir),
+                "Windows containment must be case-insensitive"
+            );
+            let sub_nonexistent_parent = install_dir
+                .join("nonexistent-sub")
+                .join("..")
+                .join("draft.pdf");
+            assert!(
+                path_is_inside_dir(&sub_nonexistent_parent, &install_dir),
+                "Windows Win32 .. collapse across nonexistent segment must stay inside"
+            );
+        }
+
+        // Symlink/junction escaping from inside install_dir or pointing into install_dir.
+        let outside_dir = dir.join("Outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        #[cfg(unix)]
+        {
+            let link_into = outside_dir.join("link-into-install");
+            std::os::unix::fs::symlink(&install_dir, &link_into).unwrap();
+            assert!(path_is_inside_dir(
+                &link_into.join("nested.pdf"),
+                &install_dir
+            ));
+            let link_out = install_dir.join("link-out");
+            std::os::unix::fs::symlink(&outside_dir, &link_out).unwrap();
+            assert!(
+                path_is_inside_dir(&link_out, &install_dir),
+                "symlink leaf residing inside install_dir must be treated as inside"
+            );
+            assert!(
+                !path_is_inside_dir(&link_out.join("file.pdf"), &install_dir),
+                "target resolved outside install_dir via directory symlink is outside"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let junc_into = outside_dir.join("junc-into-install");
+            create_windows_junction(&install_dir, &junc_into);
+            assert!(path_is_inside_dir(
+                &junc_into.join("nested.pdf"),
+                &install_dir
+            ));
+            let _ = fs::remove_dir(&junc_into);
+        }
 
         assert!(validate_output_path_outside_install_dir(&direct, &install_dir, false).is_err());
         assert!(validate_output_path_outside_install_dir(&nested, &install_dir, true).is_err());
@@ -1996,7 +1971,7 @@ mod tests {
 
         let safe_dir = safe_default_output_dir(&direct, Some(&install_dir));
         assert!(
-            !is_path_inside_dir(&safe_dir, &install_dir),
+            !path_is_inside_dir(&safe_dir, &install_dir),
             "default output dir must never resolve inside install_dir: {}",
             safe_dir.display()
         );
@@ -2016,34 +1991,112 @@ mod tests {
     }
 
     #[test]
-    fn install_dir_recursive_pdf_scan_detects_nested_case_insensitive_and_fails_closed() {
+    fn install_dir_safety_scanner_rejects_nested_pdfs_exports_and_root_or_nested_symlinks() {
         let dir =
-            std::env::temp_dir().join(format!("wathaeq-pdf-scan-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("wathaeq-safety-scan-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let install_dir = dir.join("install");
 
-        // Non-existent install_dir is safe (no user PDFs inside it).
-        assert!(!install_dir_contains_pdf(&install_dir).unwrap());
+        // 1. Non-existent install_dir is Clean.
+        assert_eq!(
+            scan_install_dir_safety(&install_dir),
+            InstallDirSafety::Clean
+        );
 
-        // Directory with only non-PDF files is safe.
+        // 2. Directory with only non-document binaries/assets is Clean.
         fs::create_dir_all(install_dir.join("resources")).unwrap();
         fs::write(install_dir.join("wathaeq.exe"), b"bin").unwrap();
-        fs::write(install_dir.join("resources").join("readme.txt"), b"txt").unwrap();
-        assert!(!install_dir_contains_pdf(&install_dir).unwrap());
+        fs::write(install_dir.join("resources").join("app.dat"), b"data").unwrap();
+        assert_eq!(
+            scan_install_dir_safety(&install_dir),
+            InstallDirSafety::Clean
+        );
 
-        // Nested case-insensitive .PDF file MUST be detected!
+        // 3. Nested case-insensitive .PDF file -> ContainsUserFiles.
         let nested_pdf = install_dir
             .join("resources")
             .join("sub")
             .join("Invoice.PDF");
         fs::create_dir_all(nested_pdf.parent().unwrap()).unwrap();
         fs::write(&nested_pdf, b"%PDF-1.7").unwrap();
-        assert!(install_dir_contains_pdf(&install_dir).unwrap());
+        assert!(matches!(
+            scan_install_dir_safety(&install_dir),
+            InstallDirSafety::ContainsUserFiles(ref files) if files.contains(&nested_pdf)
+        ));
+        fs::remove_file(&nested_pdf).unwrap();
+        assert_eq!(
+            scan_install_dir_safety(&install_dir),
+            InstallDirSafety::Clean
+        );
 
-        // Inspection failure (e.g. install_dir is a file, not a directory) returns Err (fail closed).
-        let not_a_dir = dir.join("not-a-dir");
+        // 4. Exported image (.png / .webp) -> ContainsUserFiles.
+        let exported_png = install_dir.join("resources").join("page-0001.png");
+        fs::write(&exported_png, b"\x89PNG").unwrap();
+        assert!(matches!(
+            scan_install_dir_safety(&install_dir),
+            InstallDirSafety::ContainsUserFiles(ref files) if files.contains(&exported_png)
+        ));
+        fs::remove_file(&exported_png).unwrap();
+
+        // 5. Inspection failure (install_dir is a regular file) -> Incomplete (fail closed).
+        let not_a_dir = dir.join("not-a-dir.bin");
         fs::write(&not_a_dir, b"file").unwrap();
-        assert!(install_dir_contains_pdf(&not_a_dir).is_err());
+        assert!(matches!(
+            scan_install_dir_safety(&not_a_dir),
+            InstallDirSafety::Incomplete(_)
+        ));
+
+        // 6. Root symlink / junction AND nested non-PDF symlink / junction -> Incomplete!
+        let external_target_dir = dir.join("external-target");
+        fs::create_dir_all(&external_target_dir).unwrap();
+        let external_bin = external_target_dir.join("tool.bin");
+        fs::write(&external_bin, b"non-pdf").unwrap();
+
+        #[cfg(unix)]
+        {
+            let root_symlink = dir.join("root-symlink");
+            std::os::unix::fs::symlink(&install_dir, &root_symlink).unwrap();
+            assert!(matches!(
+                scan_install_dir_safety(&root_symlink),
+                InstallDirSafety::Incomplete(_)
+            ));
+
+            let nested_link = install_dir.join("resources").join("linked.bin");
+            std::os::unix::fs::symlink(&external_bin, &nested_link).unwrap();
+            assert!(matches!(
+                scan_install_dir_safety(&install_dir),
+                InstallDirSafety::Incomplete(_)
+            ));
+            fs::remove_file(&nested_link).unwrap();
+            fs::remove_file(&root_symlink).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let root_junction = dir.join("root-junction");
+            create_windows_junction(&install_dir, &root_junction);
+            assert!(matches!(
+                scan_install_dir_safety(&root_junction),
+                InstallDirSafety::Incomplete(_)
+            ));
+            let _ = fs::remove_dir(&root_junction);
+
+            let nested_junction = install_dir.join("resources").join("linked-dir");
+            create_windows_junction(&external_target_dir, &nested_junction);
+            assert!(matches!(
+                scan_install_dir_safety(&install_dir),
+                InstallDirSafety::Incomplete(_)
+            ));
+            let _ = fs::remove_dir(&nested_junction);
+
+            let nested_file_link = install_dir.join("resources").join("linked.bin");
+            if try_create_windows_file_symlink(&external_bin, &nested_file_link) {
+                assert!(matches!(
+                    scan_install_dir_safety(&install_dir),
+                    InstallDirSafety::Incomplete(_)
+                ));
+                let _ = fs::remove_file(&nested_file_link);
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

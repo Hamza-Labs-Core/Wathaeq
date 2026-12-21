@@ -2859,8 +2859,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.0"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.0#d820206bad270a992c317ddc4d1656cd7f5f0327"
+version = "0.9.1"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.1#ac9dce5a13fee5298d59b41eaac5a7248dbfc692"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -4776,7 +4776,7 @@ version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6f621388fa1ef631c2d6e6349da3c850ef3a06df6b8c883b4ae7073046cde8e"
 dependencies = [
- "skrifa 0.49.0",
+ "skrifa 0.50.0",
  "yazi",
  "zeno",
 ]

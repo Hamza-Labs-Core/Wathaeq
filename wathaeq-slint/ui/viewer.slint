@@ -480,6 +480,24 @@ export component WathaeqViewer inherits Rectangle {
         return true;
     }
 
+    // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
+    public function mark-insert-inline-applied(path: string, range: string) {
+        root.applied-insert-source-path = path;
+        root.applied-insert-page-range = range;
+    }
+    public function mark-watermark-inline-applied(text: string) {
+        root.applied-watermark-text = text;
+    }
+    public function mark-bates-inline-applied(prefix: string) {
+        root.applied-bates-prefix = prefix;
+    }
+    public function mark-label-inline-applied(prefix: string) {
+        root.applied-label-prefix = prefix;
+    }
+    public function mark-range-inline-clean() {
+        root.range-edit-dirty = false;
+    }
+
     // Drop focus from all inline editors and the viewer keyboard scope while installing an update.
     public function clear-editing-focus() {
         keys.focus();
@@ -1030,7 +1048,6 @@ export component WathaeqViewer inherits Rectangle {
                         edited(t) => { root.range-edit-dirty = (t != ""); }
                         accepted => {
                             if !root.update-installing {
-                                root.range-edit-dirty = false;
                                 root.select-range(self.text);
                             }
                         }
@@ -1041,7 +1058,6 @@ export component WathaeqViewer inherits Rectangle {
                         enabled: !root.update-installing;
                         clicked => {
                             if !root.update-installing {
-                                root.range-edit-dirty = false;
                                 root.select-range("all");
                             }
                         }
@@ -1052,7 +1068,6 @@ export component WathaeqViewer inherits Rectangle {
                         enabled: !root.update-installing;
                         clicked => {
                             if !root.update-installing {
-                                root.range-edit-dirty = false;
                                 root.select-range("even");
                             }
                         }
@@ -1063,7 +1078,6 @@ export component WathaeqViewer inherits Rectangle {
                         enabled: !root.update-installing;
                         clicked => {
                             if !root.update-installing {
-                                root.range-edit-dirty = false;
                                 root.select-range("odd");
                             }
                         }
@@ -1074,7 +1088,6 @@ export component WathaeqViewer inherits Rectangle {
                         enabled: !root.update-installing;
                         clicked => {
                             if !root.update-installing {
-                                root.range-edit-dirty = false;
                                 root.select-range("");
                             }
                         }
@@ -2056,7 +2069,6 @@ export component WathaeqViewer inherits Rectangle {
                                 label: root.rtl ? "تطبيق العلامة" : "Apply Watermark";
                                 clicked => {
                                     if !root.update-installing {
-                                        root.applied-watermark-text = root.watermark-text;
                                         root.organize-apply-watermark(
                                             root.watermark-text,
                                             root.watermark-opacity,
@@ -2102,7 +2114,6 @@ export component WathaeqViewer inherits Rectangle {
                             label: root.rtl ? "تطبيق ترقيم بيتس" : "Apply Bates Stamp";
                             clicked => {
                                 if !root.update-installing {
-                                    root.applied-bates-prefix = root.bates-prefix;
                                     root.organize-apply-bates(root.bates-prefix, root.bates-start);
                                 }
                             }
@@ -2429,8 +2440,6 @@ export component WathaeqViewer inherits Rectangle {
                                 label: root.rtl ? "إدراج هنا" : "Insert Here";
                                 clicked => {
                                     if !root.update-installing {
-                                        root.applied-insert-source-path = root.insert-source-path;
-                                        root.applied-insert-page-range = root.insert-page-range;
                                         root.organize-insert-from-file(
                                             root.insert-source-path,
                                             root.insert-page-range,
@@ -2445,8 +2454,6 @@ export component WathaeqViewer inherits Rectangle {
                                 text: root.rtl ? "إضافة إلى قائمة الدمج" : "Add to the merge queue";
                                 clicked => {
                                     if !root.update-installing {
-                                        root.applied-insert-source-path = root.insert-source-path;
-                                        root.applied-insert-page-range = root.insert-page-range;
                                         root.organize-merge-add(root.insert-source-path, root.insert-page-range);
                                     }
                                 }
@@ -2589,7 +2596,6 @@ export component WathaeqViewer inherits Rectangle {
                             label: root.rtl ? "تطبيق التسميات" : "Apply Page Labels";
                             clicked => {
                                 if !root.update-installing {
-                                    root.applied-label-prefix = root.label-prefix;
                                     root.organize-set-labels(root.label-style, root.label-prefix);
                                 }
                             }
