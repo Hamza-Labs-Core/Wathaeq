@@ -141,9 +141,28 @@ pub trait UpdateBackend: Send + Sync + 'static {
         lang: Lang,
         relaunch_document: Option<&Path>,
     ) -> Result<(), UpdateError>;
+
+    /// Returns `true` when [`Self::handoff`] replaces the installed binary in place and
+    /// launches the updated executable before returning (Unix/macOS), vs. spawning an external
+    /// `--wait-pid` installer that waits for this process to exit (Windows / mock backends).
+    fn handoff_replaces_in_place(&self) -> bool {
+        false
+    }
 }
 
-struct ProductionUpdateBackend;
+struct ProductionUpdateBackend {
+    #[cfg(windows)]
+    launched_installer: Mutex<Option<std::process::Child>>,
+}
+
+impl ProductionUpdateBackend {
+    fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            launched_installer: Mutex::new(None),
+        }
+    }
+}
 
 impl UpdateBackend for ProductionUpdateBackend {
     fn check_and_stage(
@@ -163,8 +182,42 @@ impl UpdateBackend for ProductionUpdateBackend {
         lang: Lang,
         relaunch_document: Option<&Path>,
     ) -> Result<(), UpdateError> {
-        let updater = Updater::new(config.clone());
-        run_platform_handoff(&updater, staged, lang, relaunch_document)
+        #[cfg(windows)]
+        {
+            if let Ok(mut guard) = self.launched_installer.lock() {
+                if let Some(child) = guard.as_mut() {
+                    match child.try_wait() {
+                        Ok(None) => {
+                            tracing::info!(
+                                version = %staged.version,
+                                "Windows maktab-setup installer already waiting on this PID; skipping duplicate launch"
+                            );
+                            return Ok(());
+                        }
+                        Ok(Some(_)) | Err(_) => {
+                            *guard = None;
+                        }
+                    }
+                }
+            }
+            let updater = Updater::new(config.clone());
+            let result = run_platform_handoff(&updater, staged, lang, relaunch_document)?;
+            if let maktab_kit::update::WindowsHandoffResult::Launched(child) = result {
+                if let Ok(mut guard) = self.launched_installer.lock() {
+                    *guard = Some(child);
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let updater = Updater::new(config.clone());
+            run_platform_handoff(&updater, staged, lang, relaunch_document)
+        }
+    }
+
+    fn handoff_replaces_in_place(&self) -> bool {
+        cfg!(not(windows))
     }
 }
 
@@ -760,13 +813,29 @@ impl UpdateModel {
         self.status = StatusState::Blocked;
     }
 
+    /// Records that an in-place update handoff has already replaced the installed
+    /// binary and launched the updated process, clearing `staged` so Retry or a
+    /// subsequent install request can never reinstall or relaunch it.
+    pub fn handoff_completed(&mut self) {
+        self.installing = false;
+        self.staged = None;
+        self.dismissed = false;
+        self.last_error = None;
+        self.block_reason = None;
+        self.status = StatusState::Idle;
+    }
+
     /// Records a handoff failure without losing user state so the user can retry.
+    ///
+    /// Clears `staged` on [`UpdateError::LaunchFailed`] because on Unix/macOS
+    /// launch failure only happens after in-place replacement has already completed.
     pub fn handoff_failed(&mut self, error: UpdateError) {
         self.installing = false;
         self.dismissed = false;
         self.block_reason = None;
         match error {
             UpdateError::LaunchFailed(_) => {
+                self.staged = None;
                 self.last_error = None;
                 self.status = StatusState::RelaunchFailed;
             }
@@ -1273,6 +1342,7 @@ impl UpdateRuntime {
             )
         };
 
+        let replaced_in_place = backend.handoff_replaces_in_place();
         let staged_version = staged.version.clone();
         let spawn_res = (self.spawner)(
             "wathaeq-update-handoff",
@@ -1289,40 +1359,80 @@ impl UpdateRuntime {
                 let outcome = backend.handoff(&config, &staged, lang, relaunch_doc.as_deref());
                 let _ = weak_win.upgrade_in_event_loop(move |ui| match outcome {
                     Ok(()) => {
-                        // Defense-in-depth: revalidate clean state and install-dir guard on the UI
-                        // thread right before hiding/exiting so unsaved edits can never be lost.
+                        // Defense-in-depth: revalidate clean state on the UI thread right before
+                        // hiding/exiting so unsaved edits can never be lost. When `handoff`
+                        // replaced the installation in place (Unix/macOS), clear `staged`
+                        // immediately and skip post-replacement install-dir re-blocking so Retry
+                        // can never reinstall or relaunch an already-installed update.
                         if let Some(state_arc) = weak_state.upgrade() {
                             if let Ok(mut state) = state_arc.lock() {
-                                let dirty_now = ui_is_dirty_or_blocking(&ui, &state.active_exports);
-                                let inside_dir_now = state.has_protected_path_inside_install_dir();
-                                if dirty_now || inside_dir_now {
-                                    let reason = if dirty_now {
-                                        BlockReason::DirtyOrBusy
-                                    } else {
-                                        BlockReason::InsideInstallDir
-                                    };
-                                    state.installing_flag.store(false, Ordering::SeqCst);
-                                    state.model.handoff_aborted(reason);
+                                if replaced_in_place {
+                                    state.model.handoff_completed();
+                                    let dirty_now =
+                                        ui_is_dirty_or_blocking(&ui, &state.active_exports);
+                                    if dirty_now {
+                                        state.installing_flag.store(false, Ordering::SeqCst);
+                                        let log_file = state.model.config().log_file.clone();
+                                        log_update_event(
+                                            log_file.as_deref(),
+                                            "WARN",
+                                            "handoff_completed_kept_open_dirty",
+                                            &format!(
+                                                "version={} in-place update installed; unfreezing and keeping window open without retryable staged update",
+                                                staged.version
+                                            ),
+                                        );
+                                        state.sync_ui(&ui);
+                                        return;
+                                    }
                                     let log_file = state.model.config().log_file.clone();
                                     log_update_event(
                                         log_file.as_deref(),
-                                        "WARN",
-                                        "handoff_aborted_revalidation",
+                                        "INFO",
+                                        "handoff_succeeded",
                                         &format!(
-                                            "reason={reason:?}; aborting exit and unfreezing viewer"
+                                            "version={} in-place update installed; closing window cleanly",
+                                            staged.version
                                         ),
                                     );
-                                    state.sync_ui(&ui);
-                                    return;
+                                    state.shutdown.store(true, Ordering::SeqCst);
+                                } else {
+                                    let dirty_now =
+                                        ui_is_dirty_or_blocking(&ui, &state.active_exports);
+                                    let inside_dir_now =
+                                        state.has_protected_path_inside_install_dir();
+                                    if dirty_now || inside_dir_now {
+                                        let reason = if dirty_now {
+                                            BlockReason::DirtyOrBusy
+                                        } else {
+                                            BlockReason::InsideInstallDir
+                                        };
+                                        state.installing_flag.store(false, Ordering::SeqCst);
+                                        state.model.handoff_aborted(reason);
+                                        let log_file = state.model.config().log_file.clone();
+                                        log_update_event(
+                                            log_file.as_deref(),
+                                            "WARN",
+                                            "handoff_aborted_revalidation",
+                                            &format!(
+                                                "reason={reason:?}; aborting exit and unfreezing viewer"
+                                            ),
+                                        );
+                                        state.sync_ui(&ui);
+                                        return;
+                                    }
+                                    let log_file = state.model.config().log_file.clone();
+                                    log_update_event(
+                                        log_file.as_deref(),
+                                        "INFO",
+                                        "handoff_succeeded",
+                                        &format!(
+                                            "version={} closing window cleanly",
+                                            staged.version
+                                        ),
+                                    );
+                                    state.shutdown.store(true, Ordering::SeqCst);
                                 }
-                                let log_file = state.model.config().log_file.clone();
-                                log_update_event(
-                                    log_file.as_deref(),
-                                    "INFO",
-                                    "handoff_succeeded",
-                                    &format!("version={} closing window cleanly", staged.version),
-                                );
-                                state.shutdown.store(true, Ordering::SeqCst);
                             }
                         }
                         let _ = ui.hide();
@@ -1430,14 +1540,14 @@ fn run_platform_handoff(
     staged: &StagedUpdate,
     lang: Lang,
     _relaunch_document: Option<&Path>,
-) -> Result<(), UpdateError> {
+) -> Result<maktab_kit::update::WindowsHandoffResult, UpdateError> {
     let result = updater.handoff_windows_in_app(staged, lang)?;
     tracing::info!(
         version = %staged.version,
         ?result,
         "launched Windows maktab-setup in-app installer"
     );
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(not(windows))]
@@ -1532,7 +1642,7 @@ pub(crate) fn bind_window_updater_with_spawner(
                 config,
                 installed,
                 active_doc_path,
-                Arc::new(ProductionUpdateBackend),
+                Arc::new(ProductionUpdateBackend::new()),
             )
         }
         UpdaterSetup::Custom {
@@ -2185,5 +2295,77 @@ mod tests {
         assert!(!model.is_installing());
         assert!(!model.banner_view().busy);
         assert_eq!(model.banner_view().phase, UpdatePhase::RelaunchFailed);
+        assert!(
+            model.staged().is_none(),
+            "LaunchFailed must clear staged so Retry cannot reinstall or relaunch"
+        );
+        assert_eq!(
+            model.begin_handoff(false, false),
+            HandoffDecision::NoStagedUpdate
+        );
+    }
+
+    #[test]
+    fn in_place_handoff_completion_and_launch_failed_clear_staged_update() {
+        let backend = ProductionUpdateBackend::new();
+        assert_eq!(backend.handoff_replaces_in_place(), cfg!(not(windows)));
+
+        // 1. handoff_completed clears staged, resets installing/status, and prevents re-handoff.
+        let mut model = UpdateModel::new(test_config(), true, Lang::En);
+        let t0 = Duration::from_secs(10);
+        assert_eq!(
+            model.request_manual_check(t0),
+            ManualCheckAction::StartWorker
+        );
+        model.finish_check(
+            t0 + Duration::from_secs(1),
+            0,
+            Ok(Some(sample_staged("0.2.0"))),
+        );
+        assert!(model.staged().is_some());
+        assert!(matches!(
+            model.begin_handoff(false, false),
+            HandoffDecision::Proceed(_)
+        ));
+        assert!(model.is_installing());
+
+        model.handoff_completed();
+        assert!(!model.is_installing());
+        assert!(model.staged().is_none());
+        assert!(!model.is_blocked_with_staged());
+        assert_eq!(*model.status(), StatusState::Idle);
+        assert_eq!(model.banner_view().phase, UpdatePhase::Idle);
+        assert_eq!(
+            model.begin_handoff(false, false),
+            HandoffDecision::NoStagedUpdate
+        );
+
+        // 2. LaunchFailed also clears staged so Retry / manual check cannot restore or relaunch.
+        assert_eq!(
+            model.request_manual_check(t0 + Duration::from_secs(5)),
+            ManualCheckAction::StartWorker
+        );
+        model.finish_check(
+            t0 + Duration::from_secs(6),
+            0,
+            Ok(Some(sample_staged("0.3.0"))),
+        );
+        assert!(matches!(
+            model.begin_handoff(false, false),
+            HandoffDecision::Proceed(_)
+        ));
+        model.handoff_failed(UpdateError::LaunchFailed("exec failed".into()));
+        assert!(!model.is_installing());
+        assert!(model.staged().is_none());
+        assert!(!model.is_blocked_with_staged());
+        assert_eq!(model.banner_view().phase, UpdatePhase::RelaunchFailed);
+        assert_eq!(
+            model.begin_handoff(false, false),
+            HandoffDecision::NoStagedUpdate
+        );
+        assert_eq!(
+            model.request_manual_check(t0 + Duration::from_secs(10)),
+            ManualCheckAction::StartWorker
+        );
     }
 }

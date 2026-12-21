@@ -243,6 +243,7 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <string> insert-page-range: "";
     in-out property <int> label-style: 0; // 0=Decimal, 1=LowerRoman, 2=ArabicIndic, 3=Clear
     in-out property <string> label-prefix: "";
+    in-out property <string> select-range-text: "";
 
     // Interactive view state
     in-out property <bool> dark: false;
@@ -270,7 +271,9 @@ export component WathaeqViewer inherits Rectangle {
     private property <string> applied-label-prefix: "";
     private property <string> applied-insert-source-path: "";
     private property <string> applied-insert-page-range: "";
-    private property <bool> range-edit-dirty: false;
+    private property <string> applied-select-range-text: "";
+    out property <bool> range-edit-dirty:
+        root.select-range-text != "" && root.select-range-text != root.applied-select-range-text;
 
     out property <bool> inline-editor-focused: TextInputInterface.text-input-focused;
 
@@ -455,6 +458,11 @@ export component WathaeqViewer inherits Rectangle {
     changed invert-paper => {
         root.invert-changed(root.invert-paper);
     }
+    changed select-range-text => {
+        if self.select-range-text == "" {
+            self.applied-select-range-text = "";
+        }
+    }
     // The viewer's colours come from `Tokens.dark`. A change of `dark` (the viewer's own theme
     // button, the command field, or the host) switches the tokens, and the standard fields and
     // sliders, with it. The viewer never writes them on creation, so a host's theme stays as the
@@ -494,8 +502,10 @@ export component WathaeqViewer inherits Rectangle {
     public function mark-label-inline-applied(prefix: string) {
         root.applied-label-prefix = prefix;
     }
-    public function mark-range-inline-clean() {
-        root.range-edit-dirty = false;
+    public function mark-range-inline-applied(spec: string) {
+        if root.select-range-text == spec {
+            root.applied-select-range-text = spec;
+        }
     }
 
     // Drop focus from all inline editors and the viewer keyboard scope while installing an update.
@@ -1043,9 +1053,9 @@ export component WathaeqViewer inherits Rectangle {
                         width: root.compact ? 84px : 112px;
                         height: 28px;
                         enabled: !root.update-installing;
+                        text <=> root.select-range-text;
                         placeholder-text: root.rtl ? "١-٣، ٥" : "1-3, 5";
                         accessible-label: root.rtl ? "تحديد صفحات" : "Select pages";
-                        edited(t) => { root.range-edit-dirty = (t != ""); }
                         accepted => {
                             if !root.update-installing {
                                 root.select-range(self.text);

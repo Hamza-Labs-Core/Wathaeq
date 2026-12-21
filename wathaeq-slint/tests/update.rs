@@ -238,6 +238,7 @@ type HandoffFn = Box<
 struct ScriptedBackend {
     check_calls: AtomicUsize,
     handoff_calls: AtomicUsize,
+    in_place: bool,
     check_fn: Mutex<CheckFn>,
     handoff_fn: Mutex<HandoffFn>,
 }
@@ -255,9 +256,41 @@ impl ScriptedBackend {
             + Send
             + 'static,
     ) -> Arc<Self> {
+        Self::with_mode(false, check_fn, handoff_fn)
+    }
+
+    fn new_in_place(
+        check_fn: impl FnMut(
+                &UpdateConfig,
+                &AtomicBool,
+                &AtomicBool,
+            ) -> Result<Option<StagedUpdate>, TransferError>
+            + Send
+            + 'static,
+        handoff_fn: impl FnMut(&UpdateConfig, &StagedUpdate, Lang, Option<&Path>) -> Result<(), UpdateError>
+            + Send
+            + 'static,
+    ) -> Arc<Self> {
+        Self::with_mode(true, check_fn, handoff_fn)
+    }
+
+    fn with_mode(
+        in_place: bool,
+        check_fn: impl FnMut(
+                &UpdateConfig,
+                &AtomicBool,
+                &AtomicBool,
+            ) -> Result<Option<StagedUpdate>, TransferError>
+            + Send
+            + 'static,
+        handoff_fn: impl FnMut(&UpdateConfig, &StagedUpdate, Lang, Option<&Path>) -> Result<(), UpdateError>
+            + Send
+            + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             check_calls: AtomicUsize::new(0),
             handoff_calls: AtomicUsize::new(0),
+            in_place,
             check_fn: Mutex::new(Box::new(check_fn)),
             handoff_fn: Mutex::new(Box::new(handoff_fn)),
         })
@@ -286,6 +319,10 @@ impl UpdateBackend for ScriptedBackend {
         self.handoff_calls.fetch_add(1, Ordering::SeqCst);
         let mut f = self.handoff_fn.lock().unwrap();
         f(config, staged, lang, relaunch_document)
+    }
+
+    fn handoff_replaces_in_place(&self) -> bool {
+        self.in_place
     }
 }
 
@@ -1831,6 +1868,291 @@ fn install_dir_safety_scanner_blocks_handoff_on_exported_png_and_symlinks() {
         assert!(!ui.get_update_installing());
 
         let _ = ui.hide();
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn in_place_handoff_clears_staged_and_prevents_reinstall_or_relaunch() {
+    run_on_ui_thread(|| {
+        // 1. In-place replacement succeeds while a file appears inside install_dir during handoff:
+        //    MUST skip post-replacement install-dir re-blocking and exit cleanly without retrying.
+        let dir1 = unique_test_dir("in-place-skip-post-install-scan");
+        let cfg1 = test_config(&dir1);
+        let install_dir1 = cfg1.install_dir.clone();
+        std::fs::create_dir_all(&install_dir1).unwrap();
+
+        let (entered1_tx, entered1_rx) = mpsc::channel::<()>();
+        let (release1_tx, release1_rx) = mpsc::channel::<Result<(), UpdateError>>();
+        let entered1_tx = Mutex::new(Some(entered1_tx));
+        let release1_rx = Mutex::new(release1_rx);
+
+        let backend1 = ScriptedBackend::new_in_place(
+            move |_cfg, _asked, _cancelled| Ok(Some(sample_staged("0.2.0"))),
+            move |_cfg, _staged, _lang, _doc| {
+                if let Some(tx) = entered1_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                release1_rx.lock().unwrap().recv().unwrap()
+            },
+        );
+
+        let ui1 = window_editable_with_update_backend(
+            sample_session(1),
+            false,
+            Some(dir1.join("Outside.pdf")),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            |_img, _extra| Ok(String::new()),
+            cfg1,
+            false,
+            backend1.clone(),
+        )
+        .unwrap();
+        ui1.show().unwrap();
+        ui1.window().set_size(LogicalSize::new(1120., 800.));
+
+        ui1.invoke_check_updates();
+        wait_until(Duration::from_secs(5), || {
+            ui1.get_update_phase() == UpdatePhase::Available
+        });
+        ui1.invoke_install_update();
+        entered1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Simulate post-replacement file inside install_dir -> MUST NOT re-block after replacement!
+        std::fs::write(install_dir1.join("late.pdf"), sample_pdf(1)).unwrap();
+        release1_tx.send(Ok(())).unwrap();
+        wait_until(Duration::from_secs(5), || !ui1.window().is_visible());
+        assert_eq!(backend1.handoff_calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2. In-place replacement succeeds while dirty became true mid-handoff:
+        //    MUST unfreeze and keep open WITHOUT a retryable staged update (no second handoff!).
+        let dir2 = unique_test_dir("in-place-dirty-no-retry");
+        let cfg2 = test_config(&dir2);
+        let (entered2_tx, entered2_rx) = mpsc::channel::<()>();
+        let (release2_tx, release2_rx) = mpsc::channel::<Result<(), UpdateError>>();
+        let entered2_tx = Mutex::new(Some(entered2_tx));
+        let release2_rx = Mutex::new(release2_rx);
+
+        let backend2 = ScriptedBackend::new_in_place(
+            move |_cfg, _asked, _cancelled| Ok(Some(sample_staged("0.2.0"))),
+            move |_cfg, _staged, _lang, _doc| {
+                if let Some(tx) = entered2_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                release2_rx.lock().unwrap().recv().unwrap()
+            },
+        );
+
+        let ui2 = window_editable_with_update_backend(
+            sample_session(1),
+            false,
+            Some(dir2.join("Outside.pdf")),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            |_img, _extra| Ok(String::new()),
+            cfg2,
+            false,
+            backend2.clone(),
+        )
+        .unwrap();
+        ui2.show().unwrap();
+        ui2.window().set_size(LogicalSize::new(1120., 800.));
+
+        ui2.invoke_check_updates();
+        wait_until(Duration::from_secs(5), || {
+            ui2.get_update_phase() == UpdatePhase::Available
+        });
+        ui2.invoke_install_update();
+        entered2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        ui2.set_dirty(true);
+        release2_tx.send(Ok(())).unwrap();
+        wait_until(Duration::from_secs(5), || {
+            !ui2.get_update_installing() && ui2.get_update_phase() == UpdatePhase::Idle
+        });
+        assert!(ui2.window().is_visible());
+        assert_eq!(backend2.handoff_calls.load(Ordering::SeqCst), 1);
+
+        // Clearing dirty and invoking install/retry MUST NEVER reinstall or relaunch!
+        ui2.set_dirty(false);
+        ui2.invoke_install_update();
+        pump();
+        assert_eq!(
+            backend2.handoff_calls.load(Ordering::SeqCst),
+            1,
+            "cleared staged update after in-place handoff must never reinstall"
+        );
+        let _ = ui2.hide();
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 3. LaunchFailed on in-place backend clears staged so Retry/Install cannot reinstall.
+        let dir3 = unique_test_dir("in-place-launch-failed-no-retry");
+        let cfg3 = test_config(&dir3);
+        let backend3 = ScriptedBackend::new_in_place(
+            move |_cfg, _asked, _cancelled| Ok(Some(sample_staged("0.2.0"))),
+            move |_cfg, _staged, _lang, _doc| Err(UpdateError::LaunchFailed("exec error".into())),
+        );
+
+        let ui3 = window_editable_with_update_backend(
+            sample_session(1),
+            false,
+            Some(dir3.join("Outside.pdf")),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            |_img, _extra| Ok(String::new()),
+            cfg3,
+            false,
+            backend3.clone(),
+        )
+        .unwrap();
+        ui3.show().unwrap();
+        ui3.window().set_size(LogicalSize::new(1120., 800.));
+
+        ui3.invoke_check_updates();
+        wait_until(Duration::from_secs(5), || {
+            ui3.get_update_phase() == UpdatePhase::Available
+        });
+        ui3.invoke_install_update();
+        wait_until(Duration::from_secs(5), || {
+            ui3.get_update_phase() == UpdatePhase::RelaunchFailed
+        });
+        assert!(!ui3.get_update_installing());
+        assert_eq!(backend3.handoff_calls.load(Ordering::SeqCst), 1);
+
+        ui3.invoke_install_update();
+        pump();
+        assert_eq!(
+            backend3.handoff_calls.load(Ordering::SeqCst),
+            1,
+            "LaunchFailed must clear staged so install cannot reinstall or relaunch"
+        );
+        let _ = ui3.hide();
+        let _ = std::fs::remove_dir_all(&dir3);
+    });
+}
+
+#[test]
+fn unrelated_range_selections_do_not_clear_unapplied_typed_range_dirty_state() {
+    run_on_ui_thread(|| {
+        let dir = unique_test_dir("range-selection-dirty");
+        let cfg = test_config(&dir);
+
+        let backend = ScriptedBackend::new(
+            move |_cfg, _asked, _cancelled| Ok(Some(sample_staged("0.2.0"))),
+            move |_cfg, _staged, _lang, _doc| Ok(()),
+        );
+
+        let ui = window_editable_with_update_backend(
+            sample_session(4),
+            false,
+            Some(dir.join("Contract.pdf")),
+            |_bytes, _compact, _extra| Ok("Saved".into()),
+            |_img, _extra| Ok(String::new()),
+            cfg,
+            false,
+            backend.clone(),
+        )
+        .unwrap();
+        ui.set_organize_mode(true);
+        ui.show().unwrap();
+        ui.window().set_size(LogicalSize::new(1200., 840.));
+
+        ui.invoke_check_updates();
+        wait_until(Duration::from_secs(5), || {
+            ui.get_update_phase() == UpdatePhase::Available
+        });
+
+        // 1. Type an invalid range into the range input and press Enter -> fails and stays dirty.
+        click(ui.window(), "Select pages");
+        type_text(ui.window(), "999-bad");
+        key(ui.window(), Key::Return);
+        pump();
+        assert_eq!(ui.get_select_range_text().as_str(), "999-bad");
+        assert!(!ui.get_error_text().is_empty());
+        assert!(ui.get_range_edit_dirty());
+        assert!(ui.get_inline_edit_dirty());
+
+        // Move focus back to viewer so only range_edit_dirty keeps inline edits unresolved.
+        ui.invoke_focus_viewer();
+        pump();
+        assert!(!ui.get_inline_editor_focused());
+        assert!(ui.get_range_edit_dirty());
+        assert!(ui.get_has_unresolved_inline_edits());
+
+        // 2. Trigger Ctrl+A, command palette select-all, and every preset button while "999-bad"
+        //    is still visible -> NONE of them may clear range_edit_dirty!
+        let ctrl: SharedString = Key::Control.into();
+        let a_key: SharedString = "a".into();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: ctrl.clone() });
+        ui.window().dispatch_event(WindowEvent::KeyPressed {
+            text: a_key.clone(),
+        });
+        pump();
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: a_key });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: ctrl });
+        pump();
+        assert_eq!(ui.get_selected_count(), 4);
+        assert_eq!(ui.get_select_range_text().as_str(), "999-bad");
+        assert!(
+            ui.get_range_edit_dirty(),
+            "Ctrl+A must NOT clear range-edit-dirty while invalid/unapplied typed range is visible"
+        );
+
+        for preset_label in [
+            "Select all pages (Ctrl+A)",
+            "Select even pages",
+            "Select odd pages",
+            "Select no pages",
+        ] {
+            click(ui.window(), preset_label);
+            pump();
+            assert_eq!(ui.get_select_range_text().as_str(), "999-bad");
+            assert!(
+                ui.get_range_edit_dirty(),
+                "preset {preset_label:?} must NOT clear range-edit-dirty for stale typed range"
+            );
+        }
+
+        ui.invoke_run_command("select-all".into());
+        pump();
+        assert!(ui.get_range_edit_dirty());
+
+        // Update handoff MUST remain blocked while the unapplied/invalid typed range is present.
+        ui.invoke_install_update();
+        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Replace with an unapplied valid range "1-2" without submitting -> clicking Even still
+        //    keeps range_edit_dirty == true and blocks handoff!
+        ui.set_select_range_text("1-2".into());
+        pump();
+        assert!(ui.get_range_edit_dirty());
+        click(ui.window(), "Select even pages");
+        pump();
+        assert_eq!(ui.get_select_range_text().as_str(), "1-2");
+        assert!(ui.get_range_edit_dirty());
+        ui.invoke_retry_update();
+        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Submit the typed range "1-2" via Enter -> clears range_edit_dirty and allows handoff!
+        click(ui.window(), "Select pages");
+        key(ui.window(), Key::Return);
+        pump();
+        assert_eq!(ui.get_selected_count(), 2);
+        assert!(!ui.get_range_edit_dirty());
+        assert!(!ui.get_inline_edit_dirty());
+
+        ui.invoke_focus_viewer();
+        pump();
+        assert!(!ui.get_has_unresolved_inline_edits());
+
+        ui.invoke_retry_update();
+        wait_until(Duration::from_secs(5), || !ui.window().is_visible());
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

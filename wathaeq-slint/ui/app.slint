@@ -69,6 +69,7 @@ export component ViewerWindow inherits Window {
     out property <bool> update-banner-has-focus: banner-scope.has-focus;
     out property <bool> inline-editor-focused: view.inline-editor-focused;
     out property <bool> inline-edit-dirty: view.inline-edit-dirty;
+    out property <bool> range-edit-dirty: view.range-edit-dirty;
     out property <bool> has-unresolved-inline-edits: view.has-unresolved-inline-edits;
     callback check-updates();
     callback retry-update();
@@ -116,8 +117,8 @@ export component ViewerWindow inherits Window {
     public function mark-label-inline-applied(prefix: string) {
         view.mark-label-inline-applied(prefix);
     }
-    public function mark-range-inline-clean() {
-        view.mark-range-inline-clean();
+    public function mark-range-inline-applied(spec: string) {
+        view.mark-range-inline-applied(spec);
     }
 
     // Open the command field (also Ctrl+K).
@@ -195,6 +196,7 @@ export component ViewerWindow inherits Window {
     in-out property <string> insert-page-range <=> view.insert-page-range;
     in-out property <int> label-style <=> view.label-style;
     in-out property <string> label-prefix <=> view.label-prefix;
+    in-out property <string> select-range-text <=> view.select-range-text;
     in-out property <bool> dark <=> view.dark;
     in-out property <bool> invert-paper <=> view.invert-paper;
     in-out property <bool> rtl <=> view.rtl;

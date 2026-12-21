@@ -3477,7 +3477,7 @@ fn bind_session_inner(
                 sync_organizer_ui(&w, &s);
                 match res {
                     Ok(n) => {
-                        w.invoke_mark_range_inline_clean();
+                        w.invoke_mark_range_inline_applied(spec);
                         w.set_error_text("".into());
                         let rtl_now = w.get_rtl();
                         w.set_status(
