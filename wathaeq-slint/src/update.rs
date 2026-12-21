@@ -412,6 +412,7 @@ pub struct UpdateModel {
     in_flight: Option<CheckKind>,
     downloading: bool,
     installing: bool,
+    replaced_in_place: bool,
     dismissed: bool,
     dismissed_version: Option<String>,
     installed: bool,
@@ -432,6 +433,7 @@ impl UpdateModel {
             in_flight: None,
             downloading: false,
             installing: false,
+            replaced_in_place: false,
             dismissed: false,
             dismissed_version: None,
             installed,
@@ -535,9 +537,9 @@ impl UpdateModel {
     /// Never auto-installs a staged update and never starts a check while
     /// installation handoff is in progress.
     pub fn request_manual_check(&mut self, now: Duration) -> ManualCheckAction {
-        if self.is_installing() {
+        if self.is_installing() || self.replaced_in_place {
             tracing::debug!(
-                "ignoring manual update check while installation handoff is in progress"
+                "ignoring manual update check while installation handoff is in progress or superseded"
             );
             return ManualCheckAction::BlockedInstalling;
         }
@@ -590,7 +592,7 @@ impl UpdateModel {
 
     /// Evaluates whether a quiet background check is due and permitted at `(now, awake)`.
     pub fn request_background_check(&mut self, now: Duration, awake_now: Duration) -> bool {
-        if self.is_installing() {
+        if self.is_installing() || self.replaced_in_place {
             return false;
         }
         let is_due = self.recheck.due(now, awake_now)
@@ -814,10 +816,11 @@ impl UpdateModel {
     }
 
     /// Records that an in-place update handoff has already replaced the installed
-    /// binary and launched the updated process, clearing `staged` so Retry or a
-    /// subsequent install request can never reinstall or relaunch it.
+    /// binary and launched the updated process, clearing `staged` and disabling
+    /// further checks/installs in this superseded process.
     pub fn handoff_completed(&mut self) {
         self.installing = false;
+        self.replaced_in_place = true;
         self.staged = None;
         self.dismissed = false;
         self.last_error = None;
@@ -825,17 +828,26 @@ impl UpdateModel {
         self.status = StatusState::Idle;
     }
 
-    /// Records a handoff failure without losing user state so the user can retry.
-    ///
-    /// Clears `staged` on [`UpdateError::LaunchFailed`] because on Unix/macOS
-    /// launch failure only happens after in-place replacement has already completed.
+    /// Records a pre-replacement handoff failure without losing user state so
+    /// the user can retry.
     pub fn handoff_failed(&mut self, error: UpdateError) {
+        self.handoff_failed_with_replacement(error, false);
+    }
+
+    /// Records a handoff failure, distinguishing Unix post-replacement launch
+    /// failure (`replaced_in_place == true`, which clears `staged` and disables
+    /// further checks in the superseded process) from pre-replacement failure
+    /// (`replaced_in_place == false`, which preserves retry semantics).
+    pub fn handoff_failed_with_replacement(&mut self, error: UpdateError, replaced_in_place: bool) {
         self.installing = false;
         self.dismissed = false;
         self.block_reason = None;
         match error {
             UpdateError::LaunchFailed(_) => {
-                self.staged = None;
+                if replaced_in_place {
+                    self.replaced_in_place = true;
+                    self.staged = None;
+                }
                 self.last_error = None;
                 self.status = StatusState::RelaunchFailed;
             }
@@ -1452,7 +1464,9 @@ impl UpdateRuntime {
                                         staged.version
                                     ),
                                 );
-                                state.model.handoff_failed(err);
+                                state
+                                    .model
+                                    .handoff_failed_with_replacement(err, replaced_in_place);
                                 state.sync_ui(&ui);
                             }
                         } else {
@@ -2295,14 +2309,12 @@ mod tests {
         assert!(!model.is_installing());
         assert!(!model.banner_view().busy);
         assert_eq!(model.banner_view().phase, UpdatePhase::RelaunchFailed);
-        assert!(
-            model.staged().is_none(),
-            "LaunchFailed must clear staged so Retry cannot reinstall or relaunch"
-        );
-        assert_eq!(
+        // Pre-replacement spawn failure preserves staged so the user can retry.
+        assert!(model.staged().is_some());
+        assert!(matches!(
             model.begin_handoff(false, false),
-            HandoffDecision::NoStagedUpdate
-        );
+            HandoffDecision::Proceed(_)
+        ));
     }
 
     #[test]
@@ -2310,7 +2322,8 @@ mod tests {
         let backend = ProductionUpdateBackend::new();
         assert_eq!(backend.handoff_replaces_in_place(), cfg!(not(windows)));
 
-        // 1. handoff_completed clears staged, resets installing/status, and prevents re-handoff.
+        // 1. handoff_completed clears staged, resets installing/status, and
+        //    disables further checks/installs in the superseded process.
         let mut model = UpdateModel::new(test_config(), true, Lang::En);
         let t0 = Duration::from_secs(10);
         assert_eq!(
@@ -2339,33 +2352,43 @@ mod tests {
             model.begin_handoff(false, false),
             HandoffDecision::NoStagedUpdate
         );
-
-        // 2. LaunchFailed also clears staged so Retry / manual check cannot restore or relaunch.
         assert_eq!(
             model.request_manual_check(t0 + Duration::from_secs(5)),
+            ManualCheckAction::BlockedInstalling
+        );
+        assert!(!model
+            .request_background_check(Duration::from_secs(100_000), Duration::from_secs(100_000)));
+
+        // 2. Unix post-replacement LaunchFailed clears staged and disables further checks.
+        let mut unix_model = UpdateModel::new(test_config(), true, Lang::En);
+        assert_eq!(
+            unix_model.request_manual_check(t0 + Duration::from_secs(5)),
             ManualCheckAction::StartWorker
         );
-        model.finish_check(
+        unix_model.finish_check(
             t0 + Duration::from_secs(6),
             0,
             Ok(Some(sample_staged("0.3.0"))),
         );
         assert!(matches!(
-            model.begin_handoff(false, false),
+            unix_model.begin_handoff(false, false),
             HandoffDecision::Proceed(_)
         ));
-        model.handoff_failed(UpdateError::LaunchFailed("exec failed".into()));
-        assert!(!model.is_installing());
-        assert!(model.staged().is_none());
-        assert!(!model.is_blocked_with_staged());
-        assert_eq!(model.banner_view().phase, UpdatePhase::RelaunchFailed);
+        unix_model
+            .handoff_failed_with_replacement(UpdateError::LaunchFailed("exec failed".into()), true);
+        assert!(!unix_model.is_installing());
+        assert!(unix_model.staged().is_none());
+        assert!(!unix_model.is_blocked_with_staged());
+        assert_eq!(unix_model.banner_view().phase, UpdatePhase::RelaunchFailed);
         assert_eq!(
-            model.begin_handoff(false, false),
+            unix_model.begin_handoff(false, false),
             HandoffDecision::NoStagedUpdate
         );
         assert_eq!(
-            model.request_manual_check(t0 + Duration::from_secs(10)),
-            ManualCheckAction::StartWorker
+            unix_model.request_manual_check(t0 + Duration::from_secs(10)),
+            ManualCheckAction::BlockedInstalling
         );
+        assert!(!unix_model
+            .request_background_check(Duration::from_secs(100_000), Duration::from_secs(100_000)));
     }
 }
