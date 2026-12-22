@@ -368,7 +368,7 @@ pub fn validate_output_path_outside_install_dir(
     if is_path_inside_dir(target, install_dir) {
         tracing::warn!("refused saving or exporting inside managed Wathaeq install directory");
         return Err(if rtl {
-            "لا يمكن الحفظ أو التصدير داخل مجلد تثبيت وثائق لأن التحديثات تستبدله. اختر مجلداً آخر."
+            "لا يمكن الحفظ أو التصدير داخل مجلد تثبيت «وثائق» لأن التحديثات تستبدله. اختر مجلدًا آخر."
                 .to_string()
         } else {
             "Refusing to save or export inside the Wathaeq installation directory because updates replace it. Choose another folder."
@@ -397,7 +397,7 @@ pub fn status_to_phase(status: &StatusState) -> UpdatePhase {
 
 fn format_install_dir_blocked(lang: Lang) -> String {
     match lang {
-        Lang::Ar => "انقل ملفات PDF وملفاتك أو احفظها خارج مجلد تثبيت وثائق قبل التحديث.".to_owned(),
+        Lang::Ar => "انقل ملفات PDF وملفاتك أو احفظها خارج مجلد تثبيت «وثائق» قبل التحديث.".to_owned(),
         Lang::En => {
             "Move or save PDF and user files outside the Wathaeq installation folder before updating."
                 .to_owned()
@@ -408,7 +408,7 @@ fn format_install_dir_blocked(lang: Lang) -> String {
 fn format_manual_reopen_after_update(lang: Lang) -> String {
     match lang {
         Lang::Ar => {
-            "تم تثبيت التحديث، لكن تعذر إعادة فتح وثائق تلقائياً. أغلق وثائق وأعد فتحه لاستخدام الإصدار الجديد."
+            "ثُبّت التحديث، لكن تعذّرت إعادة فتح التطبيق تلقائيًا. أغلقه وأعد فتحه لاستخدام الإصدار الجديد."
                 .to_owned()
         }
         Lang::En => {
@@ -1981,7 +1981,7 @@ mod tests {
         assert_eq!(model.block_reason(), Some(BlockReason::InsideInstallDir));
         assert!(model.banner_view().message.contains("installation folder"));
         model.set_lang(Lang::Ar);
-        assert!(model.banner_view().message.contains("مجلد تثبيت وثائق"));
+        assert!(model.banner_view().message.contains("مجلد تثبيت «وثائق»"));
 
         // Clean + outside install dir proceeds!
         assert_eq!(

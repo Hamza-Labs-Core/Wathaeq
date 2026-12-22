@@ -13,6 +13,7 @@
 #![deny(unsafe_code)]
 
 mod paper;
+pub mod plural;
 pub mod update;
 
 use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
@@ -1550,14 +1551,14 @@ impl Session {
         let total = self.doc.total_pages();
         if total > shown {
             if rtl {
-                format!("تم اقتطاع المستند للحماية: عرض {shown} من أصل {total} صفحة")
+                format!("بلغ العرض حدّ الأمان. الصفحات المعروضة: {shown} من {total}.")
             } else {
-                format!("Document truncated for safety: showing {shown} of {total} pages")
+                format!("Safety limit reached. Pages shown: {shown} of {total}.")
             }
         } else if rtl {
-            "تم اقتطاع فحص المستند بعد بلوغ حدود الأمان".to_string()
+            "بلغ فحص المستند حدّ الأمان.".to_string()
         } else {
-            "Document inspection was truncated under safety budgets".to_string()
+            "Document inspection reached the safety limit.".to_string()
         }
     }
 
@@ -1568,14 +1569,15 @@ impl Session {
         let ver = &self.doc.metadata().pdf_version;
         if total > shown {
             if rtl {
-                format!("PDF {ver} · {shown} / {total} صفحة (مقتطع)")
+                format!("PDF {ver} · الصفحات المعروضة: {shown} من {total}")
             } else {
-                format!("PDF {ver} · {shown}/{total} pages (truncated)")
+                format!("PDF {ver} · {shown}/{total} pages (limit reached)")
             }
-        } else if rtl {
-            format!("PDF {ver} · {shown} صفحة")
         } else {
-            format!("PDF {ver} · {shown} pages")
+            format!(
+                "PDF {ver} · {}",
+                crate::plural::format_page_count(shown, rtl)
+            )
         }
     }
 
@@ -1640,11 +1642,7 @@ impl Session {
         let alert = state == 2;
         let label = if r.has_neutralized_active_content() {
             let count = r.javascript_count.max(r.blocked_actions.len());
-            if rtl {
-                format!("تم حظر {count} إجراء نشط")
-            } else {
-                format!("{count} active item(s) blocked")
-            }
+            crate::plural::format_blocked_actions(count, rtl)
         } else if r.encryption.weak_cipher {
             if rtl {
                 "تشفير قديم ضعيف".to_string()
@@ -1867,7 +1865,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
     ("outline", "Outline", "الفهرس", "", false),
     ("attachments", "Attachments", "المرفقات", "", false),
-    ("signatures", "Signatures", "التواقيع", "", false),
+    ("signatures", "Signatures", "التوقيعات", "", false),
     ("reader", "Reader view", "عرض القراءة", "", false),
     ("organize", "Organize pages", "تنظيم الصفحات", "", false),
     (
@@ -1911,28 +1909,28 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     (
         "rotate-pages-cw",
         "Rotate selected pages 90° clockwise",
-        "تدوير الصفحات المحددة يميناً 90°",
+        "تدوير الصفحات المحددة يمينًا 90°",
         "",
         true,
     ),
     (
         "rotate-pages-ccw",
         "Rotate selected pages 90° counter-clockwise",
-        "تدوير الصفحات المحددة يساراً 90°",
+        "تدوير الصفحات المحددة يسارًا 90°",
         "",
         true,
     ),
     (
         "move-earlier",
         "Move selected pages earlier",
-        "تحريك الصفحات المحددة للخلف",
+        "نقل الصفحات المحددة إلى موضع أسبق",
         "",
         true,
     ),
     (
         "move-later",
         "Move selected pages later",
-        "تحريك الصفحات المحددة للأمام",
+        "نقل الصفحات المحددة إلى موضع لاحق",
         "",
         true,
     ),
@@ -1957,7 +1955,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
-    ("about", "About Wathaeq", "عن وثائق", "", false),
+    ("about", "About Wathaeq", "حول وثائق", "", false),
 ];
 
 /// This app in the Maktab suite.
@@ -2776,9 +2774,9 @@ fn bind_session_inner(
         tracing::error!(%err, "failed to spawn background render worker");
         win.set_error_text(
             if rtl {
-                "تعذّر بدء خيط العرض في الخلفية."
+                "تعذّر بدء مهمة العرض في الخلفية."
             } else {
-                "Could not start background render worker."
+                "Could not start background rendering."
             }
             .into(),
         );
@@ -2815,40 +2813,18 @@ fn bind_session_inner(
                     let rtl_now = w.get_rtl();
                     match outcome.result {
                         Ok((summary, saved_paths)) => {
+                            let base = crate::plural::format_exported_pages(
+                                summary.exported_pages,
+                                rtl_now,
+                            );
                             let mut msg = match saved_paths.as_slice() {
-                                [] => {
-                                    if rtl_now {
-                                        format!("تم تصدير {} صفحة كصور", summary.exported_pages)
-                                    } else {
-                                        format!("Exported {} page image(s)", summary.exported_pages)
-                                    }
-                                }
-                                [single] => {
-                                    if rtl_now {
-                                        format!(
-                                            "تم تصدير {} صفحة كصور: {single}",
-                                            summary.exported_pages
-                                        )
-                                    } else {
-                                        format!(
-                                            "Exported {} page image(s): {single}",
-                                            summary.exported_pages
-                                        )
-                                    }
-                                }
+                                [] => base,
+                                [single] => format!("{base}: {single}"),
                                 [first, rest @ ..] => {
                                     if rtl_now {
-                                        format!(
-                                            "تم تصدير {} صفحة كصور: {first} (+{} أخرى)",
-                                            summary.exported_pages,
-                                            rest.len()
-                                        )
+                                        format!("{base}: {first} (+{} أخرى)", rest.len())
                                     } else {
-                                        format!(
-                                            "Exported {} page image(s): {first} (+{} more)",
-                                            summary.exported_pages,
-                                            rest.len()
-                                        )
+                                        format!("{base}: {first} (+{} more)", rest.len())
                                     }
                                 }
                             };
@@ -3509,14 +3485,7 @@ fn bind_session_inner(
                         w.invoke_mark_range_inline_applied(spec);
                         w.set_error_text("".into());
                         let rtl_now = w.get_rtl();
-                        w.set_status(
-                            if rtl_now {
-                                format!("تم تحديد {n} صفحة")
-                            } else {
-                                format!("Selected {n} page(s)")
-                            }
-                            .into(),
-                        );
+                        w.set_status(crate::plural::format_selected_pages(n, rtl_now).into());
                     }
                     Err(err) => w.set_error_text(format!("{err}").into()),
                 }
@@ -3721,14 +3690,7 @@ fn bind_session_inner(
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
                         let rtl_now = w.get_rtl();
-                        w.set_status(
-                            if rtl_now {
-                                format!("تم إدراج {n} صفحة")
-                            } else {
-                                format!("Inserted {n} page(s)")
-                            }
-                            .into(),
-                        );
+                        w.set_status(crate::plural::format_inserted_pages(n, rtl_now).into());
                     }
                     Err(err) => {
                         sync_organizer_ui(&w, &s);
@@ -3843,14 +3805,7 @@ fn bind_session_inner(
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
                         let rtl_now = w.get_rtl();
-                        w.set_status(
-                            if rtl_now {
-                                format!("تم دمج {n} صفحة")
-                            } else {
-                                format!("Merged {n} page(s)")
-                            }
-                            .into(),
-                        );
+                        w.set_status(crate::plural::format_merged_pages(n, rtl_now).into());
                     }
                     Err(err) => {
                         sync_organizer_ui(&w, &s);
@@ -3981,9 +3936,9 @@ fn bind_session_inner(
                         let rtl_now = w.get_rtl();
                         w.set_status(
                             if rtl_now {
-                                "تمت إضافة العلامة المائية (غير متلفة)"
+                                "أُضيفت العلامة المائية. لم تُحفظ بعد."
                             } else {
-                                "Watermark staged (non-destructive)"
+                                "Watermark added. Changes haven't been saved yet."
                             }
                             .into(),
                         );
@@ -4016,7 +3971,7 @@ fn bind_session_inner(
                         let rtl_now = w.get_rtl();
                         w.set_status(
                             if rtl_now {
-                                "تم تطبيق ترقيم بيتس"
+                                "طُبّق ترقيم بيتس. لم يُحفظ بعد."
                             } else {
                                 "Bates numbering staged"
                             }
@@ -4050,7 +4005,7 @@ fn bind_session_inner(
                         let rtl_now = w.get_rtl();
                         w.set_status(
                             if rtl_now {
-                                "تمت إزالة الطبقات المضافة"
+                                "أُزيلت الطبقات المضافة."
                             } else {
                                 "Staged overlays cleared"
                             }
