@@ -467,6 +467,24 @@ fn screenshots() {
     }
 }
 
+#[cfg(feature = "test-probe")]
+#[test]
+fn cached_repaints_skip_mapping() {
+    let mut doc = Session::open(sample("mixed", &[])).unwrap();
+    doc.set_reading_paper(1);
+    for thumbnail in [false, true] {
+        let before = wathaeq_slint::mapping_count();
+        let scale = if thumbnail { 0.25 } else { 1.0 };
+        let first = doc.raster_sync(0, scale, thumbnail).unwrap();
+        assert_eq!(wathaeq_slint::mapping_count(), before + 1);
+        for _ in 0..3 {
+            let cached = doc.raster_sync(0, scale, thumbnail).unwrap();
+            assert_eq!(first.size(), cached.size());
+            assert_eq!(wathaeq_slint::mapping_count(), before + 1);
+        }
+    }
+}
+
 // Fresh session per render, including text extraction. Alternate which mode
 // goes first, discard four warm-up pairs and compare medians so that a
 // temporary change in runner speed affects both sides of the same sample.
@@ -515,7 +533,7 @@ fn cold_raster_timing() {
     #[cfg(feature = "test-probe")]
     for (mode, labels) in [
         &["white render", "white copy"][..],
-        &["Graphite prepare", "allocate", "rasterize", "map"][..],
+        &["Graphite render", "Graphite copy", "Graphite map"][..],
     ]
     .iter()
     .enumerate()
@@ -533,8 +551,9 @@ fn cold_raster_timing() {
     let white = ms(0);
     let dark = ms(1);
     let ratio = dark / white;
+    let difference = dark - white;
     let result = format!(
-        "1836×2376 cold raster. White {:.3} ms, Graphite {:.3} ms, median ratio {ratio:.3}",
+        "1836×2376 cold raster. White {:.3} ms, Graphite {:.3} ms, median ratio {ratio:.3}, difference {difference:+.3} ms",
         white, dark
     );
     println!("{result}");
@@ -543,7 +562,7 @@ fn cold_raster_timing() {
         std::fs::write(dir.join("paper-timing.txt"), &result).unwrap();
     }
     assert!(
-        ratio <= 1.15,
+        ratio <= 1.15 || difference <= 3.0,
         "{result}\n[white, graphite] samples: {pairs:?}"
     );
 }

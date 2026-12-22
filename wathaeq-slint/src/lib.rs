@@ -14,7 +14,7 @@
 
 mod paper;
 #[cfg(feature = "test-probe")]
-pub use paper::last_raster_stages;
+pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub mod update;
 

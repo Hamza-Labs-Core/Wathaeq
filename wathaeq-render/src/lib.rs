@@ -12,7 +12,7 @@ use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
-use hayro::vello_cpu::{Pixmap, PixmapMut, RasterizerSettings, RenderContext, Resources, TargetInit};
+use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{render_into, RenderSettings};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -484,13 +484,8 @@ fn render_checked_with_cache_max_scale<'a>(
     cancel: &AtomicBool,
     cache: &RenderCache<'a>,
 ) -> Result<Rendered> {
-    let raster = prepare_raster(doc, page, scale, max_scale, options, cancel, cache)?;
-    let mut pixmap = Pixmap::new(raster.width, raster.height);
-    raster.draw(pixmap.as_mut());
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
-    let mut rgba = pixmap.data_as_u8_slice().to_vec();
+    let raster = render_pixmap(doc, page, scale, max_scale, options, cancel, cache)?;
+    let mut rgba = raster.rgba().to_vec();
     if options.transparent_bg {
         // `vello_cpu::Pixmap` stores premultiplied RGBA8; unpremultiply to straight RGBA8 so
         // PNG/WebP/JPEG encoders and `Rendered::rgba` consumers never see darkened translucent edges.
@@ -504,8 +499,8 @@ fn render_checked_with_cache_max_scale<'a>(
     }
 
     Ok(Rendered {
-        width: u32::from(raster.width),
-        height: u32::from(raster.height),
+        width: raster.width,
+        height: raster.height,
         rgba,
         partial: raster.partial,
         resolution_clamped: raster.resolution_clamped,
@@ -513,13 +508,15 @@ fn render_checked_with_cache_max_scale<'a>(
     })
 }
 
-/// A prepared scene. The reader can rasterize directly into its final
-/// buffer and replay the unmodified scene if the page proves too complex.
+/// Opaque screen raster for readers that need both the original and a
+/// mapped buffer. Borrow the rendered pixels directly for coverage checks
+/// and fallback instead of allocating an intermediate full-page RGBA copy.
 pub struct ScreenRaster {
-    context: RenderContext,
-    transparent: bool,
-    width: u16,
-    height: u16,
+    pixmap: Pixmap,
+    /// Width in device pixels.
+    pub width: u32,
+    /// Height in device pixels.
+    pub height: u32,
     /// Whether rendering omitted content.
     pub partial: bool,
     resolution_clamped: bool,
@@ -527,29 +524,9 @@ pub struct ScreenRaster {
 }
 
 impl ScreenRaster {
-    /// Size after applying the viewer pixel budget.
-    pub fn size(&self) -> (u32, u32) {
-        (self.width.into(), self.height.into())
-    }
-
-    fn draw(&self, target: PixmapMut<'_>) {
-        let bg = if self.transparent { TRANSPARENT } else { WHITE };
-        self.context.render_with(
-            target,
-            &mut Resources::default(),
-            RasterizerSettings {
-                target_init: TargetInit::Clear(bg),
-                ..Default::default()
-            },
-        );
-    }
-
-    /// Write white-backed pixels directly into a correctly sized RGBA buffer.
-    pub fn draw_into(&self, rgba: &mut [u8]) -> Result<()> {
-        let target = PixmapMut::new(self.width, self.height, rgba)
-            .ok_or_else(|| Error::BudgetExceeded("invalid screen buffer size".into()))?;
-        self.draw(target);
-        Ok(())
+    /// White-backed RGBA, without any display colour transformations.
+    pub fn rgba(&self) -> &[u8] {
+        self.pixmap.data_as_u8_slice()
     }
 }
 
@@ -563,10 +540,10 @@ pub fn render_screen_with_cache<'a>(
     cache: &RenderCache<'a>,
 ) -> Result<ScreenRaster> {
     let options = RenderOptions { rotation, ..Default::default() };
-    prepare_raster(doc, page, scale, 8.0, options, cancel, cache)
+    render_pixmap(doc, page, scale, 8.0, options, cancel, cache)
 }
 
-fn prepare_raster<'a>(
+fn render_pixmap<'a>(
     doc: &'a Document,
     page: usize,
     scale: f32,
@@ -690,6 +667,26 @@ fn prepare_raster<'a>(
     }
 
     ctx.flush();
+    let mut pixmap = Pixmap::new(width, height);
+    let mut resources = Resources::default();
+    let target_bg = if options.transparent_bg {
+        TRANSPARENT
+    } else {
+        WHITE
+    };
+    ctx.render_with(
+        &mut pixmap,
+        &mut resources,
+        RasterizerSettings {
+            target_init: TargetInit::Clear(target_bg),
+            ..Default::default()
+        },
+    );
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
+
     if let Ok(guard) = warning_reasons.lock() {
         for &r in guard.iter() {
             push_unique(&mut reasons, r);
@@ -707,10 +704,9 @@ fn prepare_raster<'a>(
     );
 
     Ok(ScreenRaster {
-        width,
-        height,
-        context: ctx,
-        transparent: options.transparent_bg,
+        width: u32::from(width),
+        height: u32::from(height),
+        pixmap,
         partial,
         resolution_clamped,
         reasons,
