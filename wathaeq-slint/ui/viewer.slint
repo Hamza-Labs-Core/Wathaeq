@@ -246,6 +246,7 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <string> select-range-text: "";
 
     // Interactive view state
+    in property <bool> standalone;
     in-out property <bool> dark: false;
     in-out property <bool> invert-paper: false;
     in-out property <bool> rtl: false;
@@ -401,6 +402,7 @@ export component WathaeqViewer inherits Rectangle {
     // Wathaeq's own accent, also inside a host app with another accent (Bareed), so the viewer
     // looks the same wherever it is embedded.
     private property <color> accent-blue: Accents.wathaeq;
+    private property <color> accent-label: Tokens.dark && root.standalone ? Tokens.accent-ink : root.accent-blue;
     private property <color> accent-green: Tokens.valid-ink;
     private property <color> accent-amber: Tokens.warn-ink;
     private property <color> accent-coral: Tokens.err-ink;
@@ -1014,7 +1016,7 @@ export component WathaeqViewer inherits Rectangle {
 
                     IconButton {
                         icon: AppIcons.info;
-                        text: root.rtl ? "عن وثائق" : "About Wathaeq";
+                        text: root.rtl ? "حول وثائق" : "About Wathaeq";
                         clicked => { root.about(); }
                     }
                 }
@@ -1054,7 +1056,7 @@ export component WathaeqViewer inherits Rectangle {
                         height: 28px;
                         enabled: !root.update-installing;
                         text <=> root.select-range-text;
-                        placeholder-text: root.rtl ? "١-٣، ٥" : "1-3, 5";
+                        placeholder-text: root.rtl ? "1-3، 5" : "1-3, 5";
                         accessible-label: root.rtl ? "تحديد صفحات" : "Select pages";
                         accepted => {
                             if !root.update-installing {
@@ -1141,14 +1143,14 @@ export component WathaeqViewer inherits Rectangle {
                         icon: NavIcons.previous;
                         directional: true;
                         enabled: !root.update-installing;
-                        text: root.rtl ? "تحريك للخلف" : "Move earlier";
+                        text: root.rtl ? "نقل الصفحة إلى موضع أسبق" : "Move earlier";
                         clicked => { root.organize-move(-1); }
                     }
                     IconButton {
                         icon: NavIcons.next;
                         directional: true;
                         enabled: !root.update-installing;
-                        text: root.rtl ? "تحريك للأمام" : "Move later";
+                        text: root.rtl ? "نقل الصفحة إلى موضع لاحق" : "Move later";
                         clicked => { root.organize-move(1); }
                     }
                     IconButton {
@@ -1431,7 +1433,7 @@ export component WathaeqViewer inherits Rectangle {
                         }
                         Text {
                             text: root.rtl
-                                ? "أدخل مسار ملف PDF أدناه لفتحه، أو افتح ملفاً باستخدام وثائق."
+                                ? "أدخل مسار ملف PDF أدناه لفتحه، أو افتح ملفًا باستخدام «وثائق»."
                                 : "Enter a PDF file path below to open, or open a PDF with Wathaeq.";
                             font-size: 12px;
                             color: root.ink-secondary;
@@ -1564,7 +1566,7 @@ export component WathaeqViewer inherits Rectangle {
                                     border-radius: 4px;
                                     background: root.bg-thumb;
                                     border-width: root.current-page == i + 1 ? 2px : 1px;
-                                    border-color: root.current-page == i + 1 ? root.accent-blue : root.border-thumb;
+                                    border-color: root.current-page == i + 1 ? root.accent-label : root.border-thumb;
                                     clip: true;
 
                                     Image {
@@ -1605,7 +1607,7 @@ export component WathaeqViewer inherits Rectangle {
                                     text: (i + 1);
                                     font-size: 11px;
                                     font-weight: root.current-page == i + 1 ? 600 : 400;
-                                    color: root.current-page == i + 1 ? root.accent-blue : root.ink-muted;
+                                    color: root.current-page == i + 1 ? root.accent-label : root.ink-muted;
                                     horizontal-alignment: center;
                                 }
                             }
@@ -1778,11 +1780,11 @@ export component WathaeqViewer inherits Rectangle {
                                 padding-right: 10px;
                                 Text {
                                     text: root.rtl
-                                        ? (root.selected-count + " محددة من " + root.organizer-cards.length + " صفحة")
+                                        ? ("المحددة: " + root.selected-count + " من " + root.organizer-cards.length)
                                         : (root.selected-count + " selected of " + root.organizer-cards.length + " pages");
                                     font-size: 11px;
                                     font-weight: 600;
-                                    color: root.accent-blue;
+                                    color: root.accent-label;
                                     vertical-alignment: center;
                                 }
                             }
@@ -2016,7 +2018,7 @@ export component WathaeqViewer inherits Rectangle {
                         HorizontalLayout {
                             alignment: space-between;
                             Text {
-                                text: root.rtl ? "الشفافية" : "Opacity";
+                                text: root.rtl ? "درجة العتامة" : "Opacity";
                                 font-size: 11px;
                                 color: root.ink-secondary;
                             }
@@ -2439,7 +2441,7 @@ export component WathaeqViewer inherits Rectangle {
                             height: 28px;
                             enabled: !root.update-installing;
                             text <=> root.insert-page-range;
-                            placeholder-text: root.rtl ? "نطاق صفحات اختياري (مثال: ١-٣)" : "Optional page range (e.g. 1-3)";
+                            placeholder-text: root.rtl ? "نطاق صفحات اختياري (مثال: 1-3)" : "Optional page range (e.g. 1-3)";
                             accessible-label: root.rtl ? "نطاق صفحات الإدراج" : "Insert page range";
                         }
                         HorizontalLayout {
@@ -2527,13 +2529,13 @@ export component WathaeqViewer inherits Rectangle {
                                     IconButton {
                                         icon: EditIcons.move-up;
                                         enabled: !root.update-installing;
-                                        text: root.rtl ? "تحريك لأعلى" : "Move up";
+                                        text: root.rtl ? "نقل لأعلى" : "Move up";
                                         clicked => { root.organize-merge-move(mi, -1); }
                                     }
                                     IconButton {
                                         icon: EditIcons.move-down;
                                         enabled: !root.update-installing;
-                                        text: root.rtl ? "تحريك لأسفل" : "Move down";
+                                        text: root.rtl ? "نقل لأسفل" : "Move down";
                                         clicked => { root.organize-merge-move(mi, 1); }
                                     }
                                     IconButton {
@@ -2566,7 +2568,7 @@ export component WathaeqViewer inherits Rectangle {
                             spacing: 4px;
                             ToolBtn {
                                 label: "1,2";
-                                tip: root.rtl ? "أرقام ١، ٢، ٣" : "Numbers 1, 2, 3";
+                                tip: root.rtl ? "أرقام 1، 2، 3" : "Numbers 1, 2, 3";
                                 active: root.label-style == 0;
                                 enabled: !root.update-installing;
                                 clicked => { root.label-style = 0; }

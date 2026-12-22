@@ -1927,12 +1927,12 @@ fn run() -> ExitCode {
             );
             Ok(if redirected {
                 if rtl {
-                    format!("تم الحفظ ({mode_tag}): {chosen_display}")
+                    format!("حُفظ الملف ({mode_tag}): {chosen_display}")
                 } else {
                     format!("Saved ({mode_tag}): {chosen_display}")
                 }
             } else if rtl {
-                format!("تم الحفظ ({mode_tag})")
+                format!("حُفظ الملف ({mode_tag})")
             } else {
                 format!("Saved ({mode_tag})")
             })
