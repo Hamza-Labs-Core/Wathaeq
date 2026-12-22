@@ -38,15 +38,15 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use wathaeq_core::logging::{default_log_dir, init_file_logging};
 use wathaeq_core::{
-    classify_link, export_text_to_writer, extract_embedded_images, extract_pages, impose_for_print,
-    merge_sources, parse_page_list_ordered, parse_page_selection, sanitize_external_url,
-    split_by_bookmarks, split_by_ranges, split_by_size, split_every_n,
-    strip_wathaeq_overlays_with_options, write_atomic, write_atomic_create_new,
-    write_atomic_stream, BatesConfig, CropSpec,
-    Document, EditSession, Error, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput,
-    NUpLayout, OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle,
-    PageSize, PrintOptions, PrintScale, SaveMode, SaveOptions, TextExportFormat, WatermarkConfig,
-    WatermarkContent,
+    classify_link, execute_print_job, export_text_to_writer, extract_embedded_images,
+    extract_pages, impose_for_print, merge_sources, parse_page_list_ordered,
+    parse_page_selection, sanitize_external_url, split_by_bookmarks, split_by_ranges,
+    split_by_size, split_every_n, strip_wathaeq_overlays_with_options, write_atomic,
+    write_atomic_create_new, write_atomic_stream, BatesConfig, CropSpec, Document, DuplexMode,
+    EditSession, Error, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput, NUpLayout,
+    OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle, PageSize,
+    PrintDestination, PrintJobConfig, PrintOptions, PrintScale, SaveMode, SaveOptions,
+    TextExportFormat, WatermarkConfig, WatermarkContent,
 };
 use wathaeq_render::{
     export_pages_to_images_with, render_checked, ImageExportOptions, RenderOptions,
@@ -65,7 +65,7 @@ const APP: &str = "Wathaeq · وثائق";
 const USAGE: &str = "Usage:
   wathaeq [--lang=ar|en] [--password <pw>] [file.pdf]
   wathaeq [--lang=ar|en] [--password <pw>] --render-png out.png [--page 1] [--scale 2.0] <file.pdf>
-  wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose> [options]";
+  wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose|print> [options]";
 
 const SUBCOMMANDS: &[&str] = &[
     "rotate",
@@ -84,6 +84,7 @@ const SUBCOMMANDS: &[&str] = &[
     "export-text",
     "extract-images",
     "impose",
+    "print",
 ];
 
 fn is_password_flag_token(arg: &str) -> bool {
@@ -813,6 +814,11 @@ fn allowed_flags_for(subcmd: &str) -> &'static [&'static str] {
             "--landscape", "--scale", "--no-annotations", "--grayscale", "--margin",
             "--allow-decrypt",
         ],
+        "print" => &[
+            "-o", "--password", "--pages", "--copies", "--duplex", "--booklet", "--n-up",
+            "--rtl", "--ltr", "--paper", "--landscape", "--scale", "--no-annotations",
+            "--grayscale", "--margin", "--allow-decrypt", "--system-dialog",
+        ],
         _ => &[],
     }
 }
@@ -894,6 +900,10 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
     let mut src_pages_spec: Option<String> = None;
     let mut start_page: usize = 1;
     let mut label_style_str = "decimal".to_string();
+    let mut copies: u16 = 1;
+    let mut duplex_str = "simplex".to_string();
+    let mut ltr_explicit = false;
+    let mut system_dialog = false;
     let mut raw_inputs: Vec<String> = Vec::new();
 
     while let Some(arg) = iter.next() {
@@ -1155,6 +1165,25 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 used_flags.push("--style");
                 label_style_str = next_flag_val(&mut iter, "--style")?;
             }
+            "--copies" => {
+                used_flags.push("--copies");
+                let v = next_flag_val(&mut iter, "--copies")?;
+                copies = v
+                    .parse::<u16>()
+                    .map_err(|_| "invalid --copies value (expected 1..=99)".to_string())?;
+            }
+            "--duplex" => {
+                used_flags.push("--duplex");
+                duplex_str = next_flag_val(&mut iter, "--duplex")?;
+            }
+            "--ltr" => {
+                used_flags.push("--ltr");
+                ltr_explicit = true;
+            }
+            "--system-dialog" => {
+                used_flags.push("--system-dialog");
+                system_dialog = true;
+            }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other if other.starts_with('-') => {
                 return Err(format!("unknown option for {subcmd}"));
@@ -1173,7 +1202,11 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
         return Err("cannot specify both --incremental and --compact".to_string());
     }
 
-    let out_path = output.ok_or_else(|| format!("{subcmd} requires -o <output>"))?;
+    let out_path = if subcmd == "print" && system_dialog && output.is_none() {
+        PathBuf::new()
+    } else {
+        output.ok_or_else(|| format!("{subcmd} requires -o <output>"))?
+    };
     // Default to Incremental save mode (preserving original bytes verbatim for signed PDFs);
     // `--compact` explicitly opts into full rewrite + GC + compressed object streams.
     let save_options = SaveOptions {
@@ -1855,6 +1888,66 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 "Generated saddle-stitch booklet PDF".to_string()
             } else {
                 format!("Generated {n_up}-up print PDF")
+            })
+        }
+        "print" => {
+            let inp = require_single_input(subcmd, &inputs)?;
+            if !system_dialog {
+                check_output_not_input(&inputs, &out_path)?;
+            }
+            let nup_layout = match n_up {
+                1 => NUpLayout::One,
+                2 => NUpLayout::Two,
+                4 => NUpLayout::Four,
+                6 => NUpLayout::Six,
+                9 => NUpLayout::Nine,
+                _ => {
+                    return Err("unsupported --n-up value (expected 1, 2, 4, 6, 9)".to_string());
+                }
+            };
+            let print_scale = match &scale_raw {
+                Some(v) => parse_print_scale(v)?,
+                None => PrintScale::Fit,
+            };
+            let duplex = match duplex_str.trim().to_ascii_lowercase().as_str() {
+                "simplex" | "one-sided" | "none" => DuplexMode::Simplex,
+                "long-edge" | "long" | "two-sided" => DuplexMode::LongEdge,
+                "short-edge" | "short" => DuplexMode::ShortEdge,
+                _ => {
+                    return Err(
+                        "unsupported --duplex value (expected simplex, long-edge, short-edge)"
+                            .to_string(),
+                    );
+                }
+            };
+            let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
+            let doc = Document::open_with_password(bytes, &password, limits)
+                .map_err(|e| e.to_string())?;
+            check_doc_rewrite_allowed(&doc, allow_decrypt)?;
+            let cfg = PrintJobConfig {
+                pages_spec: pages_spec.unwrap_or_default(),
+                copies,
+                scale: print_scale,
+                duplex,
+                n_up: nup_layout,
+                booklet,
+                rtl_binding: rtl || !ltr_explicit,
+                paper,
+                landscape,
+                grayscale,
+                include_annotations: !no_annotations,
+                margin_pt,
+            };
+            let dest = if system_dialog {
+                PrintDestination::SystemDialog
+            } else {
+                PrintDestination::ToFile(out_path)
+            };
+            let job = execute_print_job(&doc, &cfg, &dest).map_err(|e| e.to_string())?;
+            Ok(if system_dialog {
+                format!("Opened system print dialog ({} sheet(s))", job.output_page_count)
+            } else {
+                format!("Saved print-to-file PDF ({} sheet(s))", job.output_page_count)
             })
         }
         _ => Err(format!("unknown subcommand\n{USAGE}")),

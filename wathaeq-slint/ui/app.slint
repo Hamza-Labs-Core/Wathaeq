@@ -205,6 +205,7 @@ export component ViewerWindow inherits Window {
     in-out property <int> current-page <=> view.current-page;
     in-out property <bool> single-page-mode <=> view.single-page-mode;
     in-out property <bool> sidebar-open <=> view.sidebar-open;
+    in-out property <bool> print-dialog-open <=> view.print-dialog-open;
     in-out property <bool> password-required <=> view.password-required;
     in property <string> password-error <=> view.password-error;
     in-out property <string> pending-link-url <=> view.pending-link-url;
@@ -247,6 +248,7 @@ export component ViewerWindow inherits Window {
     callback invert-changed <=> view.invert-changed;
     callback rtl-changed <=> view.rtl-changed;
     callback toggle-outline <=> view.toggle-outline;
+    callback print-document <=> view.print-document;
     callback unlock-password <=> view.unlock-password;
     callback open-document <=> view.open-document;
     callback confirm-link <=> view.confirm-link;

@@ -24,10 +24,12 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use wathaeq_core::{
-    classify_link, parse_page_list_ordered, parse_page_selection, AtomicInsertSource, BatesConfig,
-    CropSpec, Document, EditSession, Error, ImageFormat, Limits, LinkClass, LinkTarget,
-    OverlayLayer, OverlayPlacement, PageInfo, PageLabelRange, PageLabelStyle, PageSize, Rect,
-    Result, SaveMode, SaveOptions, SearchMatch, WatermarkConfig, WatermarkContent,
+    classify_link, execute_print_job, parse_page_list_ordered, parse_page_selection,
+    prepare_print_pdf, AtomicInsertSource, BatesConfig, CropSpec, Document, DuplexMode,
+    EditSession, Error, ImageFormat, Limits, LinkClass, LinkTarget, NUpLayout, OverlayLayer,
+    OverlayPlacement, PageInfo, PageLabelRange, PageLabelStyle, PageSize, PreparedPrintJob,
+    PrintDestination, PrintJobConfig, PrintScale, Rect, Result, SaveMode, SaveOptions,
+    SearchMatch, WatermarkConfig, WatermarkContent,
 };
 use wathaeq_render::{
     export_pages_to_images, export_pages_to_images_with, render_checked_with_cache,
@@ -1067,6 +1069,13 @@ impl Session {
         self.edit.mark_saved();
     }
 
+    /// Prepare a print-ready PDF from the live document state (syncing pending edits first,
+    /// never modifying the original source file).
+    pub fn prepare_print(&mut self, cfg: &PrintJobConfig) -> Result<PreparedPrintJob> {
+        self.sync_live_document()?;
+        prepare_print_pdf(&self.doc, cfg)
+    }
+
     /// Stream-export currently selected pages (or all pages if none selected) as PNG/JPEG/WebP
     /// images one page at a time into `on_page`, synchronizing the live edited document first.
     pub fn export_images_with<F>(
@@ -1803,6 +1812,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "Ctrl+C",
         false,
     ),
+    ("print", "Print…", "طباعة…", "Ctrl+P", false),
     ("select-all", "Select all", "تحديد الكل", "Ctrl+A", false),
     ("next-page", "Next page", "الصفحة التالية", "PgDn", false),
     (
@@ -3992,10 +4002,12 @@ fn bind_session_inner(
             }
         });
     }
+    let save_sink = save_sink.map(Rc::new);
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
         let installing = Arc::clone(&installing_flag);
+        let save_sink_save = save_sink.clone();
         win.on_organize_save(move |compact, allow_decrypt| {
             if installing.load(Ordering::SeqCst) {
                 return;
@@ -4005,7 +4017,7 @@ fn bind_session_inner(
             } else {
                 SaveMode::Incremental
             };
-            if let Some(sink) = &save_sink {
+            if let Some(sink) = &save_sink_save {
                 let mut s = state.borrow_mut();
                 match s.save_edited_bytes_with_options(SaveOptions { mode, allow_decrypt }) {
                     Ok(bytes) => match sink(bytes, compact, s.contributing_paths()) {
@@ -4035,6 +4047,128 @@ fn bind_session_inner(
                 w.invoke_save_requested(compact);
             }
         });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        let save_sink_print = save_sink.clone();
+        win.on_print_document(
+            move |pages_spec,
+                  copies,
+                  scale_mode,
+                  duplex_mode,
+                  nup_mode,
+                  booklet,
+                  rtl_binding,
+                  grayscale,
+                  include_annotations,
+                  to_file| {
+                let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
+                let scale = match scale_mode {
+                    1 => PrintScale::Actual,
+                    2 => PrintScale::ShrinkOversized,
+                    _ => PrintScale::Fit,
+                };
+                let n_up = match nup_mode {
+                    1 => NUpLayout::Two,
+                    2 => NUpLayout::Four,
+                    3 => NUpLayout::Six,
+                    4 => NUpLayout::Nine,
+                    _ => NUpLayout::One,
+                };
+                let cfg = PrintJobConfig {
+                    pages_spec: pages_spec.to_string(),
+                    copies: copies.clamp(1, 99) as u16,
+                    scale,
+                    duplex: DuplexMode::from_ui_index(duplex_mode),
+                    n_up,
+                    booklet,
+                    rtl_binding,
+                    paper: PageSize::A4,
+                    landscape: false,
+                    grayscale,
+                    include_annotations,
+                    margin_pt: 18.0,
+                };
+                let mut s = state.borrow_mut();
+                if let Err(err) = s.sync_live_document() {
+                    if let Some(w) = weak.upgrade() {
+                        w.set_error_text(format!("{err}").into());
+                    }
+                    return;
+                }
+                if to_file {
+                    match s.prepare_print(&cfg) {
+                        Ok(prepared) => {
+                            if let Some(sink) = &save_sink_print {
+                                match sink(prepared.pdf_bytes, false, s.contributing_paths()) {
+                                    Ok(msg) => {
+                                        if let Some(w) = weak.upgrade() {
+                                            w.set_error_text("".into());
+                                            w.set_status(msg.into());
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Some(w) = weak.upgrade() {
+                                            w.set_error_text(err.into());
+                                        }
+                                    }
+                                }
+                            } else if let Some(w) = weak.upgrade() {
+                                w.set_status(
+                                    if rtl_now {
+                                        format!(
+                                            "تم تجهيز ملف الطباعة ({} ورقة)",
+                                            prepared.output_page_count
+                                        )
+                                    } else {
+                                        format!(
+                                            "Prepared print PDF ({} sheet(s))",
+                                            prepared.output_page_count
+                                        )
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(w) = weak.upgrade() {
+                                w.set_error_text(format!("{err}").into());
+                            }
+                        }
+                    }
+                } else {
+                    let doc = Arc::clone(s.document());
+                    drop(s);
+                    match execute_print_job(&doc, &cfg, &PrintDestination::SystemDialog) {
+                        Ok(prepared) => {
+                            if let Some(w) = weak.upgrade() {
+                                w.set_error_text("".into());
+                                w.set_status(
+                                    if rtl_now {
+                                        format!(
+                                            "تم فتح نافذة الطباعة في النظام ({} ورقة)",
+                                            prepared.output_page_count
+                                        )
+                                    } else {
+                                        format!(
+                                            "Opened system print dialog ({} sheet(s))",
+                                            prepared.output_page_count
+                                        )
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(w) = weak.upgrade() {
+                                w.set_error_text(format!("{err}").into());
+                            }
+                        }
+                    }
+                }
+            },
+        );
     }
     {
         let state = Rc::clone(&state);

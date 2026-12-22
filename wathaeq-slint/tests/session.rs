@@ -710,3 +710,39 @@ fn round4_cropbox_view_rotation_atomic_merge_bookmarks_queue_cap_and_truncated_o
     );
     assert_eq!(p_sess.merge_queue().len(), 1);
 }
+
+#[test]
+fn session_prepare_print_rtl_booklet_and_pages_never_mutates_session() {
+    use wathaeq_core::{DuplexMode, PrintJobConfig, PrintScale};
+
+    let mut pdf = Pdf::new();
+    pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+    pdf.pages(Ref::new(2))
+        .kids([Ref::new(3), Ref::new(4), Ref::new(5), Ref::new(6)])
+        .count(4);
+    for p_ref in [Ref::new(3), Ref::new(4), Ref::new(5), Ref::new(6)] {
+        let mut p = pdf.page(p_ref);
+        p.media_box(WriterRect::new(0.0, 0.0, 400.0, 600.0));
+        p.parent(Ref::new(2));
+    }
+    let mut sess = Session::open_with_limits(pdf.finish(), Limits::standalone(), "book.pdf".to_string())
+        .expect("open");
+    let rev_before = sess.edit_session().revision();
+
+    let job = sess
+        .prepare_print(&PrintJobConfig {
+            pages_spec: "١-٤".to_string(),
+            copies: 2,
+            scale: PrintScale::Fit,
+            duplex: DuplexMode::LongEdge,
+            booklet: true,
+            rtl_binding: true,
+            ..Default::default()
+        })
+        .expect("prepare rtl booklet print");
+    assert_eq!(job.output_page_count, 2);
+    assert_eq!(job.copies, 2);
+    assert!(job.rtl_binding);
+    assert_eq!(sess.edit_session().revision(), rev_before);
+    assert!(!sess.edit_session().is_dirty());
+}

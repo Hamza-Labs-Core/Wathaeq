@@ -21,6 +21,7 @@ pub mod outline;
 pub mod overlay;
 pub mod pages;
 pub mod preflight;
+pub mod print;
 pub mod search;
 pub mod security;
 pub mod signature;
@@ -53,6 +54,12 @@ pub use pages::{
     OverlayLayer, PageBoxes, PageLabelRange, PageLabelStyle, PageSize, PdfBox,
 };
 pub use preflight::{preflight_page, PreflightReport, PreflightViolation};
+#[cfg(not(target_arch = "wasm32"))]
+pub use print::{execute_print_job, PrintDestination};
+pub use print::{
+    build_os_print_dialog_spec, prepare_print_pdf, DuplexMode, PreparedPrintJob, PrintCommandSpec,
+    PrintJobConfig, PrintPlatform, MAX_PRINT_COPIES,
+};
 pub use search::{find_matches, find_matches_bounded, normalize_for_search, SearchMatch};
 pub use security::{
     classify_link, decode_pdf_string, decode_pdf_string_bounded, sanitize_external_url,

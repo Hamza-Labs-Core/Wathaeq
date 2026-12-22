@@ -257,6 +257,17 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <bool> sidebar-open: true;
     in-out property <int> sidebar-tab: 0; // 0=Thumbs, 1=Outline, 2=Attachments, 3=Signatures
     in-out property <bool> security-popover-open: false;
+    // Print & Arabic RTL Booklet dialog state
+    in-out property <bool> print-dialog-open: false;
+    in-out property <string> print-pages: "";
+    in-out property <int> print-copies: 1;
+    in-out property <int> print-scale-mode: 0; // 0=Fit, 1=Actual, 2=Shrink
+    in-out property <int> print-duplex-mode: 0; // 0=Simplex, 1=LongEdge, 2=ShortEdge
+    in-out property <int> print-nup-mode: 0; // 0=1-up, 1=2-up, 2=4-up, 3=6-up, 4=9-up
+    in-out property <bool> print-booklet: false;
+    in-out property <bool> print-rtl-binding: true;
+    in-out property <bool> print-grayscale: false;
+    in-out property <bool> print-annotations: true;
     // True when a host window draws the Maktab title bar above this viewer. The app name,
     // document title, saved state, theme and language toggles then live in that title bar.
     in property <bool> hosted-chrome: false;
@@ -357,6 +368,8 @@ export component WathaeqViewer inherits Rectangle {
     callback check-updates();
     // Host-wired document open request from the empty-viewer welcome state.
     callback open-document(string);
+    // Print dialog request: (pages, copies, scale_mode, duplex_mode, nup_mode, booklet, rtl_binding, grayscale, include_annotations, to_file)
+    callback print-document(string, int, int, int, int, bool, bool, bool, bool, bool);
 
     // Phase 2 Organizer, Overlays, Save & Export callbacks
     callback toggle-page-select(int, bool, bool);
@@ -563,6 +576,12 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "theme" { root.dark = !root.dark; }
         else if id == "language" { root.rtl = !root.rtl; }
         else if id == "about" { root.about(); }
+        else if id == "print" {
+            if root.pages > 0 {
+                root.print-rtl-binding = root.rtl;
+                root.print-dialog-open = true;
+            }
+        }
         else if id == "save" { root.organize-save(root.save-compact, root.allow-decrypt-save); }
         else if id == "undo" { root.organize-undo(); }
         else if id == "redo" { root.organize-redo(); }
@@ -685,6 +704,13 @@ export component WathaeqViewer inherits Rectangle {
                 }
                 return accept;
             }
+            if e.modifiers.control && (e.text == "p" || e.text == "P" || e.text == "ح") {
+                if root.pages > 0 {
+                    root.print-rtl-binding = root.rtl;
+                    root.print-dialog-open = !root.print-dialog-open;
+                }
+                return accept;
+            }
             if e.modifiers.control && (e.text == "0") {
                 root.zoom = 0;
                 return accept;
@@ -706,6 +732,10 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.text == Key.Escape {
+                if root.print-dialog-open {
+                    root.print-dialog-open = false;
+                    return accept;
+                }
                 if root.security-popover-open {
                     root.security-popover-open = false;
                     return accept;
@@ -993,6 +1023,17 @@ export component WathaeqViewer inherits Rectangle {
                         text: root.rtl ? "نسخ" : "Copy";
                         shortcut: "Ctrl+C";
                         clicked => { root.copy(); }
+                    }
+
+                    IconButton {
+                        icon: MailIcons.print;
+                        text: root.rtl ? "طباعة" : "Print";
+                        shortcut: "Ctrl+P";
+                        enabled: root.pages > 0;
+                        clicked => {
+                            root.print-rtl-binding = root.rtl;
+                            root.print-dialog-open = !root.print-dialog-open;
+                        }
                     }
 
                     if !root.hosted-chrome: IconButton {
@@ -2841,6 +2882,258 @@ export component WathaeqViewer inherits Rectangle {
                         font-size: 11px;
                         color: root.ink-secondary;
                         wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Print & Arabic RTL Booklet Dialog (system print dialog or save print-ready PDF)
+            if root.print-dialog-open: Rectangle {
+                x: (parent.width - min(420px, parent.width - 24px)) / 2;
+                y: 24px;
+                width: min(420px, parent.width - 24px);
+                border-radius: 10px;
+                background: Tokens.popover;
+                border-width: 1px;
+                border-color: Tokens.border-control;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: #00000033;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: root.rtl ? "طباعة المستند والكتيّب" : "Print Document & Booklet";
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: root.ink-primary;
+                            vertical-alignment: center;
+                        }
+                        IconButton {
+                            icon: AppIcons.close;
+                            text: root.rtl ? "إغلاق نافذة الطباعة" : "Close print dialog";
+                            shortcut: "Esc";
+                            clicked => { root.print-dialog-open = false; }
+                        }
+                    }
+
+                    // Pages range (accepts Latin & Arabic-Indic numerals)
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            width: 96px;
+                            text: root.rtl ? "الصفحات" : "Pages";
+                            font-size: 12px;
+                            color: root.ink-secondary;
+                            vertical-alignment: center;
+                        }
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            height: 30px;
+                            text <=> root.print-pages;
+                            placeholder-text: root.rtl ? "الكل (أو مثل ١-٣، ٥)" : "All (or e.g. 1-3, 5)";
+                            accessible-label: root.rtl ? "نطاق صفحات الطباعة" : "Print page range";
+                        }
+                    }
+
+                    // Copies (1..99)
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            width: 96px;
+                            text: root.rtl ? "عدد النسخ" : "Copies";
+                            font-size: 12px;
+                            color: root.ink-secondary;
+                            vertical-alignment: center;
+                        }
+                        ToolBtn {
+                            label: "−";
+                            tip: root.rtl ? "تقليل عدد النسخ" : "Decrease copies";
+                            enabled: root.print-copies > 1;
+                            clicked => { root.print-copies = max(1, root.print-copies - 1); }
+                        }
+                        Text {
+                            width: 36px;
+                            text: root.print-copies;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: root.ink-primary;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        ToolBtn {
+                            label: "+";
+                            tip: root.rtl ? "زيادة عدد النسخ" : "Increase copies";
+                            enabled: root.print-copies < 99;
+                            clicked => { root.print-copies = min(99, root.print-copies + 1); }
+                        }
+                    }
+
+                    // Scale
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            width: 96px;
+                            text: root.rtl ? "التحجيم" : "Scale";
+                            font-size: 12px;
+                            color: root.ink-secondary;
+                            vertical-alignment: center;
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "ملاءمة" : "Fit";
+                            tip: root.rtl ? "ملاءمة الصفحة للورقة" : "Fit page to sheet";
+                            active: root.print-scale-mode == 0;
+                            clicked => { root.print-scale-mode = 0; }
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "الحجم الفعلي" : "Actual";
+                            tip: root.rtl ? "الطباعة بالحجم الفعلي ١٠٠٪" : "Print at actual 100% size";
+                            active: root.print-scale-mode == 1;
+                            clicked => { root.print-scale-mode = 1; }
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "تقليص الزائد" : "Shrink";
+                            tip: root.rtl ? "تقليص الصفحات الأكبر فقط" : "Shrink oversized pages";
+                            active: root.print-scale-mode == 2;
+                            clicked => { root.print-scale-mode = 2; }
+                        }
+                    }
+
+                    // Two-sided (Duplex)
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            width: 96px;
+                            text: root.rtl ? "الوجهان" : "Two-sided";
+                            font-size: 12px;
+                            color: root.ink-secondary;
+                            vertical-alignment: center;
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "وجه واحد" : "One-sided";
+                            tip: root.rtl ? "طباعة على وجه واحد" : "Print on one side";
+                            active: root.print-duplex-mode == 0;
+                            clicked => { root.print-duplex-mode = 0; }
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "حافة طويلة" : "Long edge";
+                            tip: root.rtl ? "طباعة على الوجهين (قلب الحافة الطويلة)" : "Two-sided flip on long edge";
+                            active: root.print-duplex-mode == 1;
+                            clicked => { root.print-duplex-mode = 1; }
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "حافة قصيرة" : "Short edge";
+                            tip: root.rtl ? "طباعة على الوجهين (قلب الحافة القصيرة)" : "Two-sided flip on short edge";
+                            active: root.print-duplex-mode == 2;
+                            clicked => { root.print-duplex-mode = 2; }
+                        }
+                    }
+
+                    // Booklet & N-up
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            width: 96px;
+                            text: root.rtl ? "التخطيط" : "Layout";
+                            font-size: 12px;
+                            color: root.ink-secondary;
+                            vertical-alignment: center;
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "كتيّب" : "Booklet";
+                            tip: root.rtl ? "تجميع كتيّب مطوي" : "Saddle-stitch booklet imposition";
+                            active: root.print-booklet;
+                            clicked => { root.print-booklet = !root.print-booklet; }
+                        }
+                        if root.print-booklet: ToolBtn {
+                            label: root.print-rtl-binding
+                                ? (root.rtl ? "تجليد يمين (عربي)" : "Right bind (Arabic)")
+                                : (root.rtl ? "تجليد يسار" : "Left bind");
+                            tip: root.rtl ? "تبديل اتجاه تجليد الكتيّب" : "Toggle booklet binding edge";
+                            active: root.print-rtl-binding;
+                            clicked => { root.print-rtl-binding = !root.print-rtl-binding; }
+                        }
+                        if !root.print-booklet: ToolBtn {
+                            label: root.print-nup-mode == 0 ? "1-up"
+                                : (root.print-nup-mode == 1 ? "2-up"
+                                : (root.print-nup-mode == 2 ? "4-up"
+                                : (root.print-nup-mode == 3 ? "6-up" : "9-up")));
+                            tip: root.rtl ? "عدد الصفحات في الورقة الواحدة" : "Pages per sheet (N-up)";
+                            active: root.print-nup-mode > 0;
+                            clicked => { root.print-nup-mode = mod(root.print-nup-mode + 1, 5); }
+                        }
+                    }
+
+                    // Options (Grayscale, Include annotations)
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            width: 96px;
+                            text: root.rtl ? "خيارات" : "Options";
+                            font-size: 12px;
+                            color: root.ink-secondary;
+                            vertical-alignment: center;
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "أبيض وأسود" : "Grayscale";
+                            tip: root.rtl ? "الطباعة بتدرج الرمادي" : "Print in grayscale";
+                            active: root.print-grayscale;
+                            clicked => { root.print-grayscale = !root.print-grayscale; }
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "تضمين التعليقات" : "Annotations";
+                            tip: root.rtl ? "تضمين التعليقات والملاحظات في الطباعة" : "Include annotations when printing";
+                            active: root.print-annotations;
+                            clicked => { root.print-annotations = !root.print-annotations; }
+                        }
+                    }
+
+                    // Action row: System print dialog vs Save print-ready PDF
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        ToolBtn {
+                            label: root.rtl ? "حفظ PDF للطباعة…" : "Save Print PDF…";
+                            tip: root.rtl ? "حفظ نسخة PDF جاهزة للطباعة دون إرسالها لطابعة" : "Save print-ready PDF file without printing";
+                            clicked => {
+                                root.print-document(
+                                    root.print-pages,
+                                    root.print-copies,
+                                    root.print-scale-mode,
+                                    root.print-duplex-mode,
+                                    root.print-nup-mode,
+                                    root.print-booklet,
+                                    root.print-rtl-binding,
+                                    root.print-grayscale,
+                                    root.print-annotations,
+                                    true,
+                                );
+                                root.print-dialog-open = false;
+                            }
+                        }
+                        IconLabelButton {
+                            icon: MailIcons.print;
+                            label: root.rtl ? "طباعة…" : "Print…";
+                            primary: true;
+                            clicked => {
+                                root.print-document(
+                                    root.print-pages,
+                                    root.print-copies,
+                                    root.print-scale-mode,
+                                    root.print-duplex-mode,
+                                    root.print-nup-mode,
+                                    root.print-booklet,
+                                    root.print-rtl-binding,
+                                    root.print-grayscale,
+                                    root.print-annotations,
+                                    false,
+                                );
+                                root.print-dialog-open = false;
+                            }
+                        }
                     }
                 }
             }
