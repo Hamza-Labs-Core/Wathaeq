@@ -91,7 +91,7 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
                 .rect(0., 0., 612., 792.)
                 .fill_nonzero();
         } else {
-            for (y, b) in [(420., 0.91), (388., 0.98), (356., 0.91)] {
+            for (y, b) in [(420., 0.91), (389., 0.98), (358., 0.91)] {
                 c.set_fill_rgb(0.81, b, 0.96)
                     .rect(52., y, 296., 30.)
                     .fill_nonzero();
@@ -185,6 +185,7 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
     ] {
         doc.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
             header_left: line.into(),
+            footer_center: String::new(),
             rtl: true,
             margin_x: 52.,
             margin_y,
@@ -280,6 +281,15 @@ fn screenshots() {
             // Navy text on the marker must darken all three channels. A
             // light fringe would raise the blue channel above the band.
             let px = dark.as_bytes().as_chunks::<4>().0;
+            // The three 30-point fills are separated by one source pixel.
+            // Inspect both gaps independently, clear of the labels.
+            let page = maktab_kit::paper::theme(mode).unwrap().page;
+            for gap in [372, 403] {
+                let i = gap * 612 + 300;
+                assert_eq!(&px[i][..3], &page);
+                assert_ne!(&px[i - 612][..3], &page);
+                assert_ne!(&px[i + 612][..3], &page);
+            }
             let band = px[260 * 612 + 58];
             assert!(band[0] > 200 && band[1] > 170 && band[2] < 160);
             let mut ink = 0;

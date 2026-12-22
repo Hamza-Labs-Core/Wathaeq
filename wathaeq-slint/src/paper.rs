@@ -208,6 +208,7 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
     let mut active = std::collections::BTreeSet::<usize>::new();
     let mut edges = Vec::new();
     let mut ramps = HashMap::new();
+    let mut fills = HashMap::new();
     let mut dirty = true;
     let mut spans = Vec::new();
     for (y, row) in page
@@ -279,16 +280,44 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
             }
         }
         for &(a, b, blend, painted) in &spans {
-            if !painted {
-                row[a..b].fill(opaque(blend.paper));
-                continue;
-            }
             if ramps.len() >= 1024 {
                 ramps.clear();
             }
-            let (channel, table) = ramps.entry(blend).or_insert_with(|| blend.ramp());
-            for px in &mut row[a..b] {
-                *px = table[px[*channel] as usize];
+            if fills.len() >= 1024 {
+                fills.clear();
+            }
+            // The outward bounds only select candidate pixels. Derive actual
+            // coverage from the original vector edge, including fractional
+            // row gaps and the portions behind a text run's bounding box.
+            if blend.bg != [255; 3] {
+                let fill = Blend {
+                    bg: [255; 3],
+                    ink: blend.bg,
+                    paper: p.page,
+                    text: blend.paper,
+                };
+                let (k, background) = fills.entry(fill).or_insert_with(|| fill.ramp());
+                if !painted {
+                    for px in &mut row[a..b] {
+                        *px = background[px[*k] as usize];
+                    }
+                } else {
+                    let (channel, table) = ramps.entry(blend).or_insert_with(|| blend.ramp());
+                    for px in &mut row[a..b] {
+                        *px = if px[*k] > blend.bg[*k] && blend.ink[*k] < blend.bg[*k] {
+                            background[px[*k] as usize]
+                        } else {
+                            table[px[*channel] as usize]
+                        };
+                    }
+                }
+            } else if painted {
+                let (channel, table) = ramps.entry(blend).or_insert_with(|| blend.ramp());
+                for px in &mut row[a..b] {
+                    *px = table[px[*channel] as usize];
+                }
+            } else {
+                row[a..b].fill(opaque(blend.paper));
             }
         }
     }
