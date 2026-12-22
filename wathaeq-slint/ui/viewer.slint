@@ -1001,7 +1001,7 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.dark = !root.dark; }
                     }
 
-                    IconButton {
+                    if !root.standalone: IconButton {
                         icon: AppIcons.night-paper;
                         text: root.rtl ? "ورق ليلي" : "Night paper contrast";
                         checkable: true;

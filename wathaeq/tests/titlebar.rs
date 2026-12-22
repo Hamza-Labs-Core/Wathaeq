@@ -268,9 +268,17 @@ fn title_bar_reaches_existing_commands() {
         assert!(bed.palette_open(), "the command field opens, rtl={rtl}");
         bed.key(Key::Escape);
         assert!(!bed.palette_open(), "Escape closes it");
-        let night = bed.ui.get_invert_paper();
-        bed.run_command(if rtl { "ورق ليلي" } else { "night" });
-        assert_eq!(bed.ui.get_invert_paper(), !night, "Night paper, rtl={rtl}");
+        bed.ui.global::<wathaeq_slint::PageView>().on_remember(|_| {});
+        bed.ui.set_dark(true);
+        bed.run_command(if rtl { "رمادي" } else { "Graphite" });
+        assert_eq!(bed.ui.get_paper_mode(), 1);
+        bed.run_command(if rtl {
+            "صفحة بيضاء"
+        } else {
+            "White page"
+        });
+        assert_eq!(bed.ui.get_paper_mode(), 0);
+        bed.ui.set_dark(false);
         let single = bed.ui.get_single_page_mode();
         bed.run_command(if rtl { "صفحة واحدة" } else { "single" });
         assert_eq!(

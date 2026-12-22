@@ -96,6 +96,9 @@ fn screenshots() {
             .unwrap();
     let original = session.save_edited_bytes(SaveMode::Compact).unwrap();
     let ui = new_window().unwrap();
+    let view = ui.global::<wathaeq_slint::PageView>();
+    view.on_remember(|_| {});
+    view.set_choice(-1);
     ui.set_doc_title("Oasis-Library.pdf".into());
     ui.set_pages(1);
     ui.set_zoom(0.9375);
@@ -112,6 +115,30 @@ fn screenshots() {
             .raster_sync(page as usize, scale, thumb)
             .unwrap()
     });
+    {
+        let mut doc = state.borrow_mut();
+        doc.select_all(0);
+        let selected = doc.selected_text();
+        let export = |d: &mut Session| {
+            d.export_images(wathaeq_core::ImageFormat::Png, 96, false, false)
+                .unwrap()
+                .remove(0)
+                .bytes
+        };
+        let baseline = export(&mut doc);
+        let pixels = |s: &mut Session| s.raster_sync(0, 1., false).unwrap().to_rgba8().unwrap();
+        let white = pixels(&mut doc);
+        for mode in 1..=3 {
+            doc.set_reading_paper(mode);
+            let dark = pixels(&mut doc);
+            assert_ne!(&dark.as_bytes()[..3], &white.as_bytes()[..3]);
+            assert_eq!(doc.selected_text(), selected);
+            assert!(original == doc.save_edited_bytes(SaveMode::Compact).unwrap());
+            assert!(baseline == export(&mut doc));
+            doc.set_reading_paper(0);
+            assert!(white.as_bytes() == pixels(&mut doc).as_bytes());
+        }
+    }
     ui.window().set_size(PhysicalSize::new(1440, 900));
     ui.show().unwrap();
     for (lang, rtl) in [("ar", true), ("en", false)] {

@@ -12,13 +12,13 @@ import {
     WathaeqViewer,
 } from "viewer.slint";
 import {
-    TitleBar, ChromeKeys, ResizeFrame, Tokens, Accents, KitText, PaletteItem,
+    TitleBar, ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons,
 } from "@maktab-kit/kit.slint";
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
 
 export component ViewerWindow inherits Window {
     title: "وثائق  ·  Wathaeq";
@@ -199,6 +199,8 @@ export component ViewerWindow inherits Window {
     in-out property <string> select-range-text <=> view.select-range-text;
     in-out property <bool> dark <=> view.dark;
     in-out property <bool> invert-paper <=> view.invert-paper;
+    out property <int> paper-mode: PageView.force ? -PageView.active : PageView.active;
+    changed paper-mode => { root.invert-changed(false); }
     in-out property <bool> rtl <=> view.rtl;
     in-out property <float> zoom <=> view.zoom;
     in-out property <int> rotation <=> view.rotation;

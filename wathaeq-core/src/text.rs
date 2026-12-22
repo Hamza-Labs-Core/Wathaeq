@@ -49,6 +49,10 @@ pub struct Caret {
 /// Extracted logical text and per-glyph visual geometry for one PDF page.
 #[derive(Clone, Default)]
 pub struct PageText {
+    /// Image footprints in the same visual coordinate system as the glyphs.
+    pub image_bounds: Vec<Rect>,
+    /// Path count used to avoid recolouring artwork in the reader.
+    pub painted_paths: usize,
     /// Logical UTF-8 text of the page.
     pub text: String,
     /// Per-glyph boxes aligned monotonically to byte ranges in `text`.
@@ -404,6 +408,8 @@ pub(crate) fn extract_page_text(
     );
 
     let mut device = TextExtractorDevice {
+        image_bounds: Vec::new(),
+        painted_paths: 0,
         clusters: Vec::new(),
         collected_bytes: 0,
         limits,
@@ -419,7 +425,7 @@ pub(crate) fn extract_page_text(
         device.flush_actual_text(frame);
     }
 
-    assemble_logical_page_text(
+    let mut result = assemble_logical_page_text(
         device.clusters,
         base_w,
         base_h,
@@ -427,10 +433,19 @@ pub(crate) fn extract_page_text(
         limits,
         device.truncated,
         cancel,
-    )
+    );
+    result.image_bounds = device
+        .image_bounds
+        .into_iter()
+        .map(|r| apply_page_rotation(base_w, base_h, page.rotation(), r))
+        .collect();
+    result.painted_paths = device.painted_paths;
+    result
 }
 
 struct TextExtractorDevice<'c> {
+    image_bounds: Vec<Rect>,
+    painted_paths: usize,
     clusters: Vec<RawCluster>,
     collected_bytes: usize,
     limits: Limits,
@@ -782,6 +797,7 @@ fn assemble_logical_page_text(
 
 impl Device<'_> for TextExtractorDevice<'_> {
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'_>, _: &DrawMode) {
+        self.painted_paths += 1;
         self.check_budget();
     }
     fn push_clip_path(&mut self, _: &ClipPath) {}
@@ -796,7 +812,18 @@ impl Device<'_> for TextExtractorDevice<'_> {
     }
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
-    fn draw_image(&mut self, _: Image<'_, '_>, _: ImageDrawProps<'_>) {
+    fn draw_image(&mut self, _: Image<'_, '_>, props: ImageDrawProps<'_>) {
+        if self.image_bounds.len() < 1024 {
+            let r = props
+                .transform
+                .transform_rect_bbox(KurboRect::new(0., 0., 1., 1.));
+            self.image_bounds.push(Rect {
+                x: r.x0 as f32,
+                y: r.y0 as f32,
+                w: r.width() as f32,
+                h: r.height() as f32,
+            });
+        }
         self.check_budget();
     }
 
