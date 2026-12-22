@@ -42,10 +42,10 @@ use wathaeq_core::{
     merge_sources, parse_page_list_ordered, parse_page_selection, sanitize_external_url,
     split_by_bookmarks, split_by_ranges, split_by_size, split_every_n,
     strip_wathaeq_overlays_with_options, write_atomic, write_atomic_create_new,
-    write_atomic_stream, BatesConfig, CropSpec,
-    Document, EditSession, Error, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput,
-    NUpLayout, OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle,
-    PageSize, PrintOptions, PrintScale, SaveMode, SaveOptions, TextExportFormat, WatermarkConfig,
+    write_atomic_stream, BatesConfig, CropSpec, Document, EditSession, Error, HeaderFooterConfig,
+    ImageFormat, InkStroke, Limits, LinkClass, MergeInput, NUpLayout, OverlayKind, OverlayLayer,
+    OverlayPlacement, PageLabelRange, PageLabelStyle, PageSize, PrintOptions, PrintScale, Rect,
+    SaveMode, SaveOptions, TextExportFormat, VisualSignatureSource, WatermarkConfig,
     WatermarkContent,
 };
 use wathaeq_render::{
@@ -65,7 +65,7 @@ const APP: &str = "Wathaeq · وثائق";
 const USAGE: &str = "Usage:
   wathaeq [--lang=ar|en] [--password <pw>] [file.pdf]
   wathaeq [--lang=ar|en] [--password <pw>] --render-png out.png [--page 1] [--scale 2.0] <file.pdf>
-  wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose> [options]";
+  wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose|visual-sign> [options]";
 
 const SUBCOMMANDS: &[&str] = &[
     "rotate",
@@ -84,6 +84,7 @@ const SUBCOMMANDS: &[&str] = &[
     "export-text",
     "extract-images",
     "impose",
+    "visual-sign",
 ];
 
 fn is_password_flag_token(arg: &str) -> bool {
@@ -813,6 +814,11 @@ fn allowed_flags_for(subcmd: &str) -> &'static [&'static str] {
             "--landscape", "--scale", "--no-annotations", "--grayscale", "--margin",
             "--allow-decrypt",
         ],
+        "visual-sign" => &[
+            "-o", "--password", "--page", "--image", "--strokes", "--label", "--rect",
+            "--incremental", "--compact", "--allow-decrypt", "--allow-break-signatures",
+            "--overwrite", "--rtl",
+        ],
         _ => &[],
     }
 }
@@ -894,6 +900,12 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
     let mut src_pages_spec: Option<String> = None;
     let mut start_page: usize = 1;
     let mut label_style_str = "decimal".to_string();
+    let mut sign_page: usize = 1;
+    let mut strokes_spec: Option<String> = None;
+    let mut sign_label = String::new();
+    let mut sign_rect_spec: Option<String> = None;
+    let mut allow_break_signatures = false;
+    let mut overwrite_original = false;
     let mut raw_inputs: Vec<String> = Vec::new();
 
     while let Some(arg) = iter.next() {
@@ -1154,6 +1166,35 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             "--style" => {
                 used_flags.push("--style");
                 label_style_str = next_flag_val(&mut iter, "--style")?;
+            }
+            "--page" => {
+                used_flags.push("--page");
+                let v = next_flag_val(&mut iter, "--page")?;
+                sign_page = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| "invalid --page value (expected positive integer)".to_string())?;
+            }
+            "--strokes" => {
+                used_flags.push("--strokes");
+                strokes_spec = Some(next_flag_val(&mut iter, "--strokes")?);
+            }
+            "--label" => {
+                used_flags.push("--label");
+                sign_label = next_text_flag_val(&mut iter, "--label")?;
+            }
+            "--rect" => {
+                used_flags.push("--rect");
+                sign_rect_spec = Some(next_flag_val(&mut iter, "--rect")?);
+            }
+            "--allow-break-signatures" => {
+                used_flags.push("--allow-break-signatures");
+                allow_break_signatures = true;
+            }
+            "--overwrite" => {
+                used_flags.push("--overwrite");
+                overwrite_original = true;
             }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other if other.starts_with('-') => {
@@ -1856,6 +1897,95 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             } else {
                 format!("Generated {n_up}-up print PDF")
             })
+        }
+        "visual-sign" => {
+            let inp = require_single_input(subcmd, &inputs)?;
+            let mut protected = inputs.clone();
+            if let Some(ref img_p) = image_wm_path {
+                protected.push(img_p.clone());
+            }
+            if !overwrite_original {
+                check_output_not_input(&protected, &out_path)?;
+            }
+            let source = if let Some(ref img_p) = image_wm_path {
+                let raw_img = read_bounded(img_p, limits.max_input_bytes).map_err(|e| e.to_string())?;
+                VisualSignatureSource::Image { bytes: raw_img }
+            } else if let Some(ref spec) = strokes_spec {
+                let mut strokes = Vec::new();
+                for s in spec.split(';') {
+                    let mut pts = Vec::new();
+                    for pair in s.split('|') {
+                        if let Some((xs, ys)) = pair.split_once(',') {
+                            if let (Ok(x), Ok(y)) =
+                                (xs.trim().parse::<f32>(), ys.trim().parse::<f32>())
+                            {
+                                pts.push((x, y));
+                            }
+                        }
+                    }
+                    if !pts.is_empty() {
+                        strokes.push(InkStroke { points: pts });
+                    }
+                }
+                VisualSignatureSource::Drawn {
+                    strokes,
+                    ink_color: [0.08, 0.16, 0.42],
+                    stroke_width_pt: 2.2,
+                }
+            } else {
+                return Err(
+                    "visual-sign requires --image <file> or --strokes <x,y|x,y;...>".to_string(),
+                );
+            };
+            let rect = match sign_rect_spec.as_deref() {
+                Some(spec) => {
+                    let parts: Vec<f32> = spec
+                        .split(',')
+                        .map(|p| p.trim().parse::<f32>())
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(|_| "invalid --rect (expected x,y,w,h)".to_string())?;
+                    if parts.len() != 4 || !parts.iter().all(|v| v.is_finite()) {
+                        return Err("invalid --rect (expected x,y,w,h)".to_string());
+                    }
+                    Rect {
+                        x: parts[0],
+                        y: parts[1],
+                        w: parts[2].max(12.0),
+                        h: parts[3].max(12.0),
+                    }
+                }
+                None => Rect {
+                    x: 340.0,
+                    y: 660.0,
+                    w: 168.0,
+                    h: 58.0,
+                },
+            };
+            let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
+            let mut session = EditSession::open_with_password(bytes, &password, limits)
+                .map_err(|e| e.to_string())?;
+            let page_idx = sign_page.saturating_sub(1);
+            session
+                .add_visual_signature(page_idx, rect, sign_label, source)
+                .map_err(|e| e.to_string())?;
+            let same_target = same_file_target(inp, &out_path);
+            let impact = session
+                .save_to_path_verified(
+                    &out_path,
+                    save_options,
+                    overwrite_original && same_target,
+                    allow_break_signatures,
+                )
+                .map_err(|e| e.to_string())?;
+            let summary = if impact.is_lossless() {
+                "Placed visual signature (image/drawing — not a certificate signature)".to_string()
+            } else {
+                format!(
+                    "Placed visual signature (image/drawing) — {}",
+                    impact.plain_summary(rtl)
+                )
+            };
+            Ok(summary)
         }
         _ => Err(format!("unknown subcommand\n{USAGE}")),
     }

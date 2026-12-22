@@ -170,6 +170,8 @@ export component ViewerWindow inherits Window {
     in property <int> selected-count <=> view.selected-count;
     in property <bool> dirty <=> view.dirty;
     in property <bool> doc-encrypted <=> view.doc-encrypted;
+    in property <bool> doc-signed <=> view.doc-signed;
+    in-out property <bool> visual-sign-open <=> view.visual-sign-open;
     in property <bool> can-undo <=> view.can-undo;
     in property <bool> can-redo <=> view.can-redo;
     in-out property <bool> save-compact <=> view.save-compact;
@@ -248,6 +250,8 @@ export component ViewerWindow inherits Window {
     callback rtl-changed <=> view.rtl-changed;
     callback toggle-outline <=> view.toggle-outline;
     callback unlock-password <=> view.unlock-password;
+    callback place-drawn-signature <=> view.place-drawn-signature;
+    callback place-image-signature <=> view.place-image-signature;
     callback open-document <=> view.open-document;
     callback confirm-link <=> view.confirm-link;
     callback link(string);

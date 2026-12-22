@@ -257,6 +257,16 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <bool> sidebar-open: true;
     in-out property <int> sidebar-tab: 0; // 0=Thumbs, 1=Outline, 2=Attachments, 3=Signatures
     in-out property <bool> security-popover-open: false;
+    in property <bool> doc-signed: false;
+    // Visual (drawn / picture) signature dialog state — strictly NOT a certificate signature
+    in-out property <bool> visual-sign-open: false;
+    in-out property <int> visual-sign-tab: 0; // 0=Draw, 1=Picture
+    in-out property <string> visual-sign-label: "";
+    in-out property <string> visual-sign-image-path: "";
+    in-out property <int> visual-sign-ink: 0; // 0=Navy, 1=Black, 2=Emerald
+    in-out property <string> visual-sign-strokes-csv: "";
+    in-out property <bool> visual-sign-drawing: false;
+    in-out property <int> visual-sign-point-count: 0;
     // True when a host window draws the Maktab title bar above this viewer. The app name,
     // document title, saved state, theme and language toggles then live in that title bar.
     in property <bool> hosted-chrome: false;
@@ -334,6 +344,13 @@ export component WathaeqViewer inherits Rectangle {
             : "Page " + (page + 1) + " is incomplete";
     }
 
+    // Single centralized colour function for all display-only page overlays (highlights, notes,
+    // form-field focus markers, visual signatures) so dark-page view adjusts display colours
+    // in one place while saved PDF colours never depend on view mode.
+    public pure function page-overlay-color(kind: int, base: color, alpha: float) -> color {
+        return base.transparentize(1.0 - clamp(alpha, 0.0, 1.0));
+    }
+
     // Callbacks wired by `wathaeq_slint::Session` or host (`Bareed`)
     pure callback raster(int, float, bool, int) -> image;
     pure callback partial(int, float, bool, int) -> bool;
@@ -357,6 +374,11 @@ export component WathaeqViewer inherits Rectangle {
     callback check-updates();
     // Host-wired document open request from the empty-viewer welcome state.
     callback open-document(string);
+    // Visual (drawn / picture) signature placement — strictly image/drawing, NOT a certificate signature
+    // place-drawn-signature(page, label, strokes_csv, ink_index, save_locally)
+    callback place-drawn-signature(int, string, string, int, bool);
+    // place-image-signature(page, label, image_path, save_locally)
+    callback place-image-signature(int, string, string, bool);
 
     // Phase 2 Organizer, Overlays, Save & Export callbacks
     callback toggle-page-select(int, bool, bool);
@@ -563,6 +585,11 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "theme" { root.dark = !root.dark; }
         else if id == "language" { root.rtl = !root.rtl; }
         else if id == "about" { root.about(); }
+        else if id == "visual-sign" {
+            if !root.update-installing && root.pages > 0 {
+                root.visual-sign-open = true;
+            }
+        }
         else if id == "save" { root.organize-save(root.save-compact, root.allow-decrypt-save); }
         else if id == "undo" { root.organize-undo(); }
         else if id == "redo" { root.organize-redo(); }
@@ -652,6 +679,12 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.modifiers.control && (e.text == "g" || e.text == "G" || e.text == "ل") {
+                if e.modifiers.shift {
+                    if !root.update-installing && root.pages > 0 {
+                        root.visual-sign-open = !root.visual-sign-open;
+                    }
+                    return accept;
+                }
                 root.jump(min(root.pages - 1, root.current-page), 0);
                 return accept;
             }
@@ -706,6 +739,10 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.text == Key.Escape {
+                if root.visual-sign-open {
+                    root.visual-sign-open = false;
+                    return accept;
+                }
                 if root.security-popover-open {
                     root.security-popover-open = false;
                     return accept;
@@ -993,6 +1030,14 @@ export component WathaeqViewer inherits Rectangle {
                         text: root.rtl ? "نسخ" : "Copy";
                         shortcut: "Ctrl+C";
                         clicked => { root.copy(); }
+                    }
+
+                    IconButton {
+                        icon: InsertIcons.stamp;
+                        text: root.rtl ? "توقيع مرئي (رسم/صورة)" : "Visual signature (draw/picture)";
+                        shortcut: "Ctrl+Shift+G";
+                        enabled: root.pages > 0 && !root.update-installing;
+                        clicked => { root.visual-sign-open = !root.visual-sign-open; }
                     }
 
                     if !root.hosted-chrome: IconButton {
@@ -2841,6 +2886,221 @@ export component WathaeqViewer inherits Rectangle {
                         font-size: 11px;
                         color: root.ink-secondary;
                         wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Visual Signature (Draw / Picture) Dialog — explicitly distinguished from certificate signatures
+            if root.visual-sign-open: Rectangle {
+                x: (parent.width - min(440px, parent.width - 24px)) / 2;
+                y: 24px;
+                width: min(440px, parent.width - 24px);
+                border-radius: 10px;
+                background: Tokens.popover;
+                border-width: 1px;
+                border-color: Tokens.border-control;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 8px;
+                drop-shadow-color: #00000033;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: root.rtl ? "وضع توقيع مرئي (رسم أو صورة)" : "Place Visual Signature (Draw or Picture)";
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: root.ink-primary;
+                            vertical-alignment: center;
+                        }
+                        IconButton {
+                            icon: AppIcons.close;
+                            text: root.rtl ? "إغلاق" : "Close";
+                            shortcut: "Esc";
+                            clicked => { root.visual-sign-open = false; }
+                        }
+                    }
+
+                    // Mandatory honest distinction from certificate signature + local-only disclosure
+                    Rectangle {
+                        border-radius: 6px;
+                        background: root.page-overlay-color(6, root.accent-amber, 0.14);
+                        border-width: 1px;
+                        border-color: root.accent-amber;
+
+                        HorizontalLayout {
+                            padding: 8px;
+                            spacing: 6px;
+                            StateIcon {
+                                state: StateKind.warning;
+                                color: root.accent-amber;
+                                text: root.rtl
+                                    ? "صورة فقط وليس توقيعاً بشهادة رقمية"
+                                    : "Image only, not a certificate signature";
+                            }
+                            Text {
+                                text: root.rtl
+                                    ? "هذا توقيع بالرسم أو الصورة (صورة مرئية فقط — ليس توقيعاً بشهادة رقمية). يُحفظ على هذا الجهاز فقط."
+                                    : "This is a drawn or picture signature (an image only — NOT a certificate signature). Saved on this computer only.";
+                                font-size: 11px;
+                                color: root.ink-primary;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // Mode tabs: Draw vs Picture
+                    HorizontalLayout {
+                        spacing: 6px;
+                        ToolBtn {
+                            label: root.rtl ? "رسم باليد" : "Draw";
+                            tip: root.rtl ? "ارسم توقيعك بالماوس أو القلم" : "Draw your signature";
+                            active: root.visual-sign-tab == 0;
+                            clicked => { root.visual-sign-tab = 0; }
+                        }
+                        ToolBtn {
+                            label: root.rtl ? "صورة توقيع" : "Picture";
+                            tip: root.rtl ? "اختر صورة توقيع من هذا الجهاز" : "Use a signature image from this computer";
+                            active: root.visual-sign-tab == 1;
+                            clicked => { root.visual-sign-tab = 1; }
+                        }
+                    }
+
+                    LineEdit {
+                        height: 30px;
+                        text <=> root.visual-sign-label;
+                        placeholder-text: root.rtl ? "اسم التوقيع (اختياري)" : "Signature label (optional)";
+                        accessible-label: root.rtl ? "اسم التوقيع المرئي" : "Visual signature label";
+                    }
+
+                    if root.visual-sign-tab == 0: VerticalLayout {
+                        spacing: 8px;
+                        // Signature drawing pad (pure display white card)
+                        pad := Rectangle {
+                            height: 120px;
+                            border-radius: 6px;
+                            background: #FFFFFF;
+                            border-width: 1px;
+                            border-color: Tokens.border-control;
+                            accessible-role: button;
+                            accessible-label: root.rtl
+                                ? "لوحة رسم التوقيع المرئي — اسحب للرسم"
+                                : "Signature drawing pad — drag to draw";
+
+                            Text {
+                                text: root.visual-sign-point-count == 0
+                                    ? (root.rtl ? "ارسم توقيعك هنا…" : "Draw your signature here…")
+                                    : (root.rtl
+                                        ? ("تم تسجيل " + root.visual-sign-point-count + " نقطة رسم")
+                                        : (root.visual-sign-point-count + " ink points recorded"));
+                                font-size: 11px;
+                                color: #6B7280;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            pad-touch := TouchArea {
+                                mouse-cursor: crosshair;
+                                pointer-event(ev) => {
+                                    if ev.kind == PointerEventKind.down {
+                                        root.visual-sign-drawing = true;
+                                        if root.visual-sign-strokes-csv != "" {
+                                            root.visual-sign-strokes-csv += ";";
+                                        }
+                                        root.visual-sign-strokes-csv +=
+                                            (self.mouse-x / max(1px, pad.width)) + "," + (self.mouse-y / max(1px, pad.height));
+                                        root.visual-sign-point-count += 1;
+                                    } else if ev.kind == PointerEventKind.move && root.visual-sign-drawing {
+                                        root.visual-sign-strokes-csv += "|"
+                                            + (self.mouse-x / max(1px, pad.width)) + "," + (self.mouse-y / max(1px, pad.height));
+                                        root.visual-sign-point-count += 1;
+                                    } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                                        root.visual-sign-drawing = false;
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ToolBtn {
+                                label: root.rtl ? "أزرق حبر" : "Navy ink";
+                                active: root.visual-sign-ink == 0;
+                                clicked => { root.visual-sign-ink = 0; }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "أسود" : "Black";
+                                active: root.visual-sign-ink == 1;
+                                clicked => { root.visual-sign-ink = 1; }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "أخضر" : "Emerald";
+                                active: root.visual-sign-ink == 2;
+                                clicked => { root.visual-sign-ink = 2; }
+                            }
+                            ToolBtn {
+                                label: root.rtl ? "مسح" : "Clear";
+                                clicked => {
+                                    root.visual-sign-strokes-csv = "";
+                                    root.visual-sign-point-count = 0;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            IconLabelButton {
+                                icon: InsertIcons.stamp;
+                                label: root.rtl ? "وضع التوقيع على الصفحة" : "Place signature on page";
+                                primary: true;
+                                enabled: root.visual-sign-point-count > 0;
+                                clicked => {
+                                    root.place-drawn-signature(
+                                        max(0, root.current-page - 1),
+                                        root.visual-sign-label,
+                                        root.visual-sign-strokes-csv,
+                                        root.visual-sign-ink,
+                                        true,
+                                    );
+                                    root.visual-sign-open = false;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.visual-sign-tab == 1: VerticalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            height: 30px;
+                            text <=> root.visual-sign-image-path;
+                            placeholder-text: root.rtl
+                                ? "مسار صورة التوقيع (PNG / JPEG / WebP)"
+                                : "Path to signature image (PNG / JPEG / WebP)";
+                            accessible-label: root.rtl ? "مسار صورة التوقيع" : "Signature image file path";
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            IconLabelButton {
+                                icon: InsertIcons.image;
+                                label: root.rtl ? "وضع صورة التوقيع" : "Place picture signature";
+                                primary: true;
+                                enabled: root.visual-sign-image-path != "";
+                                clicked => {
+                                    root.place-image-signature(
+                                        max(0, root.current-page - 1),
+                                        root.visual-sign-label,
+                                        root.visual-sign-image-path,
+                                        true,
+                                    );
+                                    root.visual-sign-open = false;
+                                }
+                            }
+                        }
                     }
                 }
             }

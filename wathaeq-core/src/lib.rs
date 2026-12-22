@@ -25,6 +25,7 @@ pub mod search;
 pub mod security;
 pub mod signature;
 pub mod text;
+pub mod visual_sign;
 pub mod writer;
 
 pub use document::{Document, Metadata, PageInfo, PageLink, Rect};
@@ -66,5 +67,18 @@ pub use signature::{
 };
 pub use text::{Caret, GlyphBox, PageText};
 #[cfg(not(target_arch = "wasm32"))]
-pub use writer::{write_atomic, write_atomic_create_new, write_atomic_stream};
-pub use writer::{PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions};
+pub use visual_sign::VisualSignatureStore;
+pub use visual_sign::{
+    read_visual_signatures, InkStroke, StoredVisualSignature, VisualSignatureRecord,
+    VisualSignatureSource, MAX_INK_STROKES, MAX_LOCAL_STORED_SIGNATURES, MAX_POINTS_PER_STROKE,
+    MAX_SIGNATURE_IMAGE_BYTES, MAX_VISUAL_SIGNATURES_PER_DOC, VISUAL_SIG_LOCAL_NOTICE_AR,
+    VISUAL_SIG_LOCAL_NOTICE_EN, VISUAL_SIG_SUBJ_AR, VISUAL_SIG_SUBJ_EN,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use writer::{
+    write_atomic, write_atomic_create_new, write_atomic_stream, write_verified_atomic,
+};
+pub use writer::{
+    PdfBuilder, PdfCopier, PdfVal, SaveImpactReport, SaveLossWarning, SaveMode, SaveOptions,
+    SourceFingerprint,
+};

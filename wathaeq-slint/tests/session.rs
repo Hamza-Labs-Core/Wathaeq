@@ -710,3 +710,47 @@ fn round4_cropbox_view_rotation_atomic_merge_bookmarks_queue_cap_and_truncated_o
     );
     assert_eq!(p_sess.merge_queue().len(), 1);
 }
+
+#[test]
+fn session_visual_signature_places_stamp_not_certificate_and_undoes() {
+    use wathaeq_core::{
+        read_visual_signatures, Document, InkStroke, Rect, SaveMode, VisualSignatureSource,
+    };
+
+    let mut pdf = Pdf::new();
+    pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+    pdf.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    {
+        let mut p = pdf.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 400.0, 600.0));
+        p.parent(Ref::new(2));
+    }
+    let mut sess =
+        Session::open_with_limits(pdf.finish(), Limits::standalone(), "s.pdf".to_string())
+            .expect("open");
+    sess.place_visual_signature(
+        0,
+        Rect {
+            x: 180.0,
+            y: 460.0,
+            w: 160.0,
+            h: 56.0,
+        },
+        "توقيع مرئي",
+        VisualSignatureSource::Drawn {
+            strokes: vec![InkStroke {
+                points: vec![(0.1, 0.6), (0.5, 0.2), (0.9, 0.7)],
+            }],
+            ink_color: [0.08, 0.16, 0.42],
+            stroke_width_pt: 2.0,
+        },
+    )
+    .expect("place visual sig");
+    assert!(sess.organize_undo());
+    assert!(sess.organize_redo());
+
+    let saved = sess.save_edited_bytes(SaveMode::Incremental).unwrap();
+    let reopened = Document::open(saved, Limits::standalone()).unwrap();
+    assert!(reopened.security_report().signatures.is_empty());
+    assert_eq!(read_visual_signatures(&reopened).len(), 1);
+}

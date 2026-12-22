@@ -2,17 +2,23 @@
 //! Acrobat-parity page organization, page labels, cropping, merging, splitting,
 //! replacement, and command-pattern Undo/Redo editing session for Wathaeq Phase 2.
 
-use crate::document::Document;
+use crate::document::{Document, Rect};
 use crate::error::{Error, Result};
 use crate::image_io::decode_image;
 use crate::limits::Limits;
 use crate::outline::OutlineItem;
 use crate::overlay::{apply_overlays_to_builder, merge_oc_properties, CreatedOcg};
 use crate::security::decode_pdf_string_bounded;
+use crate::visual_sign::{
+    read_visual_signatures, write_page_visual_signatures, VisualSignatureRecord,
+    VisualSignatureSource, MAX_VISUAL_SIGNATURES_PER_DOC,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::writer::write_verified_atomic;
 use crate::writer::{
     checked_pdf_gen, convert_dict_preserving_refs, convert_maybe_ref_preserving,
     find_inherited_entry, inspect_pdf_base_xref, write_incremental_update, PdfBuilder, PdfCopier,
-    PdfVal, SaveMode, SaveOptions,
+    PdfVal, SaveImpactReport, SaveLossWarning, SaveMode, SaveOptions, SourceFingerprint,
 };
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
@@ -1468,6 +1474,10 @@ struct DocumentPatch {
     overlay_slot_targets: Vec<Option<Vec<u64>>>,
     /// Top-level bookmarks automatically added by ordered merges: `(title, target_slot_id)`.
     added_bookmarks: Vec<(String, u64)>,
+    /// Placed visual (drawn/picture) signature stamps anchored to `PageSlot::slot_id`.
+    visual_signatures: Vec<(u64, VisualSignatureRecord)>,
+    /// `/NM` IDs of base visual signatures removed during this session.
+    deleted_base_vsigs: BTreeSet<String>,
     /// True if any structural change occurred beyond in-place base-page rotation/crop/labels/overlays.
     structural_edit: bool,
 }
@@ -1521,6 +1531,7 @@ pub struct EditablePageSummary {
 pub struct EditSession {
     sources: Vec<Arc<Document>>,
     base_bytes: Vec<u8>,
+    source_fingerprint: SourceFingerprint,
     images: Vec<Arc<crate::image_io::DecodedImage>>,
     limits: Limits,
     current: DocumentPatch,
@@ -1528,6 +1539,8 @@ pub struct EditSession {
     redo_stack: Vec<DocumentPatch>,
     /// Next unique monotonic `PageSlot::slot_id`.
     next_slot_id: u64,
+    /// Next unique monotonic visual signature sequence ID.
+    next_vsig_seq: u64,
     /// Unique monotonic revision ID of the current state (never reused after undo + branch).
     revision: u64,
     /// Next unique revision ID to allocate on any new edit.
@@ -1578,9 +1591,11 @@ impl EditSession {
             })
             .collect();
         let existing_labels = read_page_labels(&doc);
+        let source_fingerprint = SourceFingerprint::of_bytes(&base_bytes);
         Self {
             sources: vec![doc],
             base_bytes,
+            source_fingerprint,
             images: Vec::new(),
             limits,
             current: DocumentPatch {
@@ -1589,11 +1604,14 @@ impl EditSession {
                 overlays: Vec::new(),
                 overlay_slot_targets: Vec::new(),
                 added_bookmarks: Vec::new(),
+                visual_signatures: Vec::new(),
+                deleted_base_vsigs: BTreeSet::new(),
                 structural_edit: false,
             },
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             next_slot_id: (page_count as u64) + 1,
+            next_vsig_seq: 1,
             revision: 0,
             next_revision: 1,
             saved_revision: 0,
@@ -2598,6 +2616,340 @@ impl EditSession {
         &self.current.overlays
     }
 
+    /// True if the base document contains any cryptographic certificate signature (`/FT /Sig`).
+    pub fn has_digital_signatures(&self) -> bool {
+        !self.sources[0].security_report().signatures.is_empty()
+    }
+
+    /// Content fingerprint (length + SHA-256) captured when the source PDF was opened.
+    pub fn source_fingerprint(&self) -> &SourceFingerprint {
+        &self.source_fingerprint
+    }
+
+    /// Return all visible visual (drawn/picture) signature stamps in current page coordinates.
+    pub fn visual_signatures(&self) -> Vec<VisualSignatureRecord> {
+        let mut out = Vec::new();
+        let base_to_pos: HashMap<usize, usize> = self
+            .current
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, s)| s.base_page_index.map(|bp| (bp, pos)))
+            .collect();
+        for mut sig in read_visual_signatures(&self.sources[0]) {
+            if self.current.deleted_base_vsigs.contains(&sig.id) {
+                continue;
+            }
+            if let Some(&pos) = base_to_pos.get(&sig.page) {
+                sig.page = pos;
+                out.push(sig);
+            }
+        }
+        let slot_to_pos: HashMap<u64, usize> = self
+            .current
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(pos, s)| (s.slot_id, pos))
+            .collect();
+        for (sid, sig) in &self.current.visual_signatures {
+            if let Some(&pos) = slot_to_pos.get(sid) {
+                let mut rec = sig.clone();
+                rec.page = pos;
+                out.push(rec);
+            }
+        }
+        out
+    }
+
+    /// Place a drawn or picture visual signature (NOT a certificate signature) on `page` at `rect`.
+    /// Pushes ONE undo checkpoint.
+    pub fn add_visual_signature(
+        &mut self,
+        page: usize,
+        rect: Rect,
+        label: impl Into<String>,
+        source: VisualSignatureSource,
+    ) -> Result<String> {
+        self.ensure_base_editable("place visual signature")?;
+        let slot_id = self
+            .current
+            .pages
+            .get(page)
+            .ok_or(Error::PageOutOfBounds {
+                page,
+                count: self.current.pages.len(),
+            })?
+            .slot_id;
+        if self.current.visual_signatures.len() >= MAX_VISUAL_SIGNATURES_PER_DOC {
+            return Err(Error::BudgetExceeded(format!(
+                "visual signature count exceeds maximum ({MAX_VISUAL_SIGNATURES_PER_DOC})"
+            )));
+        }
+        source.validate(self.limits)?;
+        let seq = self.next_vsig_seq;
+        self.next_vsig_seq = self.next_vsig_seq.saturating_add(1);
+        let id = format!("wathaeq-vsig-{seq}");
+        let is_drawn = source.is_drawn();
+        let rec = VisualSignatureRecord {
+            id: id.clone(),
+            page,
+            rect,
+            label: label.into(),
+            is_drawn,
+            source: Some(source),
+        };
+        self.push_undo_checkpoint();
+        self.current.visual_signatures.push((slot_id, rec));
+        tracing::info!(page, id = %id, is_drawn, "placed visual signature stamp");
+        Ok(id)
+    }
+
+    /// Remove a placed visual signature by `/NM` ID (1 undo step).
+    pub fn delete_visual_signature(&mut self, id: &str) -> Result<bool> {
+        self.ensure_base_editable("delete visual signature")?;
+        let in_session = self.current.visual_signatures.iter().any(|(_, s)| s.id == id);
+        let in_base = !self.current.deleted_base_vsigs.contains(id)
+            && read_visual_signatures(&self.sources[0])
+                .iter()
+                .any(|s| s.id == id);
+        if !in_session && !in_base {
+            return Ok(false);
+        }
+        self.push_undo_checkpoint();
+        self.current.visual_signatures.retain(|(_, s)| s.id != id);
+        if in_base {
+            self.current.deleted_base_vsigs.insert(id.to_string());
+        }
+        Ok(true)
+    }
+
+    fn apply_visual_signatures_to_builder(
+        &self,
+        builder: &mut PdfBuilder,
+        page_refs: &[(u32, u16)],
+        base_xref: Option<&XRef>,
+    ) -> Result<()> {
+        if self.current.visual_signatures.is_empty() && self.current.deleted_base_vsigs.is_empty() {
+            return Ok(());
+        }
+        let base_pdf = self.sources[0].raw_pdf();
+        for (slot_idx, slot) in self.current.pages.iter().enumerate() {
+            let sigs: Vec<&VisualSignatureRecord> = self
+                .current
+                .visual_signatures
+                .iter()
+                .filter(|(sid, _)| *sid == slot.slot_id)
+                .map(|(_, s)| s)
+                .collect();
+            let has_del = !self.current.deleted_base_vsigs.is_empty()
+                && slot.base_page_index.is_some();
+            if sigs.is_empty() && !has_del {
+                continue;
+            }
+            let (pid, pgen) = page_refs[slot_idx];
+            if builder.get_object(pid).is_none() {
+                if let Some(base_i) = slot.base_page_index {
+                    if let Some(raw_page) = base_pdf.pages().get(base_i) {
+                        let dict = convert_dict_preserving_refs(
+                            raw_page.raw(),
+                            self.limits.max_depth,
+                            &[],
+                        )?;
+                        builder.set_object_with_gen(pid, pgen, dict);
+                    }
+                }
+            }
+            let existing_annots_val = builder
+                .get_object(pid)
+                .and_then(|p| p.dict_get(b"Annots"))
+                .cloned();
+            let mut annot_items: Vec<PdfVal> = match existing_annots_val {
+                Some(PdfVal::Array(arr)) => arr,
+                Some(PdfVal::Ref(aid, _)) => {
+                    if let Some(PdfVal::Array(arr)) = builder.get_object(aid) {
+                        arr.clone()
+                    } else if let Some(xref) = base_xref {
+                        if let Some(harr) = xref.get::<HArray<'_>>(ObjectIdentifier::new(aid, 0)) {
+                            let mut v = Vec::new();
+                            for item in harr.raw_iter() {
+                                v.push(convert_maybe_ref_preserving(
+                                    item,
+                                    self.limits.max_depth,
+                                    0,
+                                )?);
+                            }
+                            v
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            };
+
+            let mut filtered: Vec<PdfVal> = Vec::with_capacity(annot_items.len() + sigs.len());
+            let mut removed_any = false;
+            for item in annot_items.drain(..) {
+                let nm_opt = match &item {
+                    PdfVal::Ref(oid, _) => builder
+                        .get_object(*oid)
+                        .and_then(|o| o.dict_get(b"NM"))
+                        .and_then(|v| match v {
+                            PdfVal::Str(b) => Some(decode_pdf_string_bounded(b, 256)),
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            base_xref.and_then(|xr| {
+                                xr.get::<HDict<'_>>(ObjectIdentifier::new(*oid, 0))
+                                    .and_then(|d| d.get::<hayro_syntax::object::String<'_>>(b"NM"))
+                                    .map(|s| decode_pdf_string_bounded(s.as_bytes(), 256))
+                            })
+                        }),
+                    _ => None,
+                };
+                if let Some(ref nm) = nm_opt {
+                    if self.current.deleted_base_vsigs.contains(nm) {
+                        removed_any = true;
+                        continue;
+                    }
+                }
+                filtered.push(item);
+            }
+            if sigs.is_empty() && !removed_any {
+                continue;
+            }
+            let raw_page = match slot.origin {
+                PageOrigin::SourcePage { source_idx, page_idx } => {
+                    &self.sources[source_idx].raw_pdf().pages()[page_idx]
+                }
+                _ => &base_pdf.pages()[0],
+            };
+            let new_ids = write_page_visual_signatures(
+                builder,
+                raw_page,
+                PdfVal::Ref(pid, pgen),
+                &sigs,
+                self.limits,
+            )?;
+            for nid in new_ids {
+                filtered.push(PdfVal::obj_ref(nid));
+            }
+            if let Some(pobj) = builder.get_object_mut(pid) {
+                if filtered.is_empty() {
+                    pobj.dict_remove(b"Annots");
+                } else {
+                    pobj.dict_set(b"Annots", PdfVal::Array(filtered));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Inspect what (if anything) would be lost or affected before writing with `options`.
+    pub fn inspect_save_impact(&self, options: SaveOptions) -> SaveImpactReport {
+        let mut report = SaveImpactReport::default();
+        let sec = self.sources[0].security_report();
+        report.requires_decrypt_consent = self.requires_decrypt_consent();
+        report.has_digital_signatures = !sec.signatures.is_empty();
+        if report.requires_decrypt_consent {
+            report.warnings.push(SaveLossWarning {
+                code: "encryption-removed",
+                critical: true,
+                message_en: "Password encryption and PDF security restrictions will be removed in the saved copy.".to_string(),
+                message_ar: "ستتم إزالة حماية كلمة المرور وقيود أمان PDF في النسخة المحفوظة.".to_string(),
+            });
+        }
+        if report.has_digital_signatures {
+            let sig_count = sec.signatures.len();
+            if options.mode == SaveMode::Compact {
+                report.breaks_signatures = true;
+                report.warnings.push(SaveLossWarning {
+                    code: "signatures-invalidated",
+                    critical: true,
+                    message_en: format!(
+                        "Rewriting in compact mode will break {sig_count} existing certificate signature(s). Use incremental save to preserve them."
+                    ),
+                    message_ar: format!(
+                        "إعادة الكتابة بالوضع المضغوط ستُتلف {sig_count} من التوقيعات الرقمية الموجودة. استخدم الحفظ التراكمي للحفاظ عليها."
+                    ),
+                });
+            } else {
+                report.warnings.push(SaveLossWarning {
+                    code: "signed-incremental-note",
+                    critical: false,
+                    message_en: "Original certificate-signed bytes are kept intact as an incremental update; a drawn/picture stamp is an image, not a certificate signature.".to_string(),
+                    message_ar: "تُحفظ بايتات التوقيع الأصلي كما هي كتحديث تراكمي؛ التوقيع المرسوم أو المصور هو صورة فقط وليس توقيعاً بشهادة رقمية.".to_string(),
+                });
+            }
+        }
+        report
+    }
+
+    /// Verify serialized PDF bytes before trusting or replacing an original file on disk.
+    pub fn verify_saved_bytes(&self, saved_bytes: &[u8], options: SaveOptions) -> Result<()> {
+        if options.mode == SaveMode::Incremental && !saved_bytes.starts_with(&self.base_bytes) {
+            return Err(Error::VerificationFailed(
+                "incremental output did not preserve original PDF byte prefix verbatim".to_string(),
+            ));
+        }
+        let reopened = Document::open(saved_bytes.to_vec(), self.limits).map_err(|e| {
+            Error::VerificationFailed(format!("saved PDF could not be reopened: {e}"))
+        })?;
+        if reopened.page_count() != self.current.pages.len() {
+            return Err(Error::VerificationFailed(
+                "saved PDF page count mismatch".to_string(),
+            ));
+        }
+        if !self.current.visual_signatures.is_empty() {
+            let present: HashSet<String> = read_visual_signatures(&reopened)
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            let slots: HashSet<u64> = self.current.pages.iter().map(|s| s.slot_id).collect();
+            for (sid, sig) in &self.current.visual_signatures {
+                if slots.contains(sid) && !present.contains(&sig.id) {
+                    return Err(Error::VerificationFailed(format!(
+                        "saved PDF is missing expected visual signature '{}'",
+                        sig.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Safely write the edited PDF to `out_path` with pre-write impact check, source-change
+    /// guard (when `overwrite_original` is `true`), and post-write verification before rename.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_to_path_verified(
+        &self,
+        out_path: &std::path::Path,
+        options: SaveOptions,
+        overwrite_original: bool,
+        allow_break_signatures: bool,
+    ) -> Result<SaveImpactReport> {
+        let impact = self.inspect_save_impact(options);
+        if impact.breaks_signatures && !allow_break_signatures {
+            return Err(Error::InvalidPdf(
+                "saving in compact mode would break existing certificate signature(s); save incrementally or confirm explicitly"
+                    .to_string(),
+            ));
+        }
+        let bytes = self.save_bytes_with_options(options)?;
+        let expected_fp = if overwrite_original {
+            Some(&self.source_fingerprint)
+        } else {
+            None
+        };
+        write_verified_atomic(out_path, &bytes, expected_fp, |persisted| {
+            self.verify_saved_bytes(persisted, options)
+        })?;
+        Ok(impact)
+    }
+
     /// Materialize the current edited document to PDF bytes using `SaveMode::Incremental` or
     /// `SaveMode::Compact` (full rewrite + GC). Refuses to silently write decrypted output for
     /// encrypted source documents (use [`Self::save_bytes_with_options`] with `allow_decrypt: true`).
@@ -2919,6 +3271,9 @@ impl EditSession {
                 self.limits,
             )?;
         }
+
+        let compact_page_refs: Vec<(u32, u16)> = slot_page_ids.iter().map(|&id| (id, 0)).collect();
+        self.apply_visual_signatures_to_builder(&mut builder, &compact_page_refs, None)?;
 
         // Write `/Pages` root node.
         let kids: Vec<PdfVal> = slot_page_ids.iter().map(|&id| PdfVal::obj_ref(id)).collect();
@@ -3508,6 +3863,8 @@ impl EditSession {
                 self.limits,
             )?;
         }
+
+        self.apply_visual_signatures_to_builder(&mut builder, &page_refs, Some(base_xref))?;
 
         if needs_new_pages_tree {
             let kids: Vec<PdfVal> = page_refs

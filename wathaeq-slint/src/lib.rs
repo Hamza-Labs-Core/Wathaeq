@@ -25,9 +25,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use wathaeq_core::{
     classify_link, parse_page_list_ordered, parse_page_selection, AtomicInsertSource, BatesConfig,
-    CropSpec, Document, EditSession, Error, ImageFormat, Limits, LinkClass, LinkTarget,
+    CropSpec, Document, EditSession, Error, ImageFormat, InkStroke, Limits, LinkClass, LinkTarget,
     OverlayLayer, OverlayPlacement, PageInfo, PageLabelRange, PageLabelStyle, PageSize, Rect,
-    Result, SaveMode, SaveOptions, SearchMatch, WatermarkConfig, WatermarkContent,
+    Result, SaveMode, SaveOptions, SearchMatch, StoredVisualSignature, VisualSignatureSource,
+    VisualSignatureStore, WatermarkConfig, WatermarkContent,
 };
 use wathaeq_render::{
     export_pages_to_images, export_pages_to_images_with, render_checked_with_cache,
@@ -1067,6 +1068,17 @@ impl Session {
         self.edit.mark_saved();
     }
 
+    /// Place a drawn or picture visual signature (NOT a certificate signature) on `page`.
+    pub fn place_visual_signature(
+        &mut self,
+        page: usize,
+        rect: Rect,
+        label: impl Into<String>,
+        source: VisualSignatureSource,
+    ) -> Result<String> {
+        self.edit.add_visual_signature(page, rect, label, source)
+    }
+
     /// Stream-export currently selected pages (or all pages if none selected) as PNG/JPEG/WebP
     /// images one page at a time into `on_page`, synchronizing the live edited document first.
     pub fn export_images_with<F>(
@@ -1846,6 +1858,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
+    (
+        "visual-sign",
+        "Place visual signature (draw or picture)…",
+        "وضع توقيع مرئي (رسم أو صورة)…",
+        "Ctrl+Shift+G",
+        false,
+    ),
     ("outline", "Outline", "الفهرس", "", false),
     ("attachments", "Attachments", "المرفقات", "", false),
     ("signatures", "Signatures", "التوقيعات", "", false),
@@ -3996,34 +4015,214 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let weak = win.as_weak();
         let installing = Arc::clone(&installing_flag);
+        win.on_place_drawn_signature(move |page, label, strokes_csv, ink_idx, save_locally| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
+            let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
+            let mut strokes = Vec::new();
+            for raw_stroke in strokes_csv.split(';') {
+                let mut points = Vec::new();
+                for pair in raw_stroke.split('|') {
+                    if let Some((xs, ys)) = pair.split_once(',') {
+                        if let (Ok(x), Ok(y)) = (xs.trim().parse::<f32>(), ys.trim().parse::<f32>())
+                        {
+                            if x.is_finite() && y.is_finite() {
+                                points.push((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
+                            }
+                        }
+                    }
+                }
+                if !points.is_empty() {
+                    strokes.push(InkStroke { points });
+                }
+            }
+            let ink_color = match ink_idx {
+                1 => [0.08, 0.08, 0.08],
+                2 => [0.06, 0.36, 0.24],
+                _ => [0.08, 0.16, 0.42],
+            };
+            let source = VisualSignatureSource::Drawn {
+                strokes,
+                ink_color,
+                stroke_width_pt: 2.2,
+            };
+            let mut s = state.borrow_mut();
+            let p = (page.max(0) as usize).min(s.edit.page_count().saturating_sub(1));
+            let info = s.document().page_info(p).ok();
+            let (pw, ph) = info.map(|i| (i.width, i.height)).unwrap_or((595.0, 842.0));
+            let rect = Rect {
+                x: if rtl_now { 72.0 } else { (pw - 240.0).max(36.0) },
+                y: (ph - 140.0).max(36.0),
+                w: 168.0,
+                h: 58.0,
+            };
+            let disp_label = if label.trim().is_empty() {
+                if rtl_now {
+                    "توقيع مرسوم (صورة فقط)".to_string()
+                } else {
+                    "Drawn signature (image only)".to_string()
+                }
+            } else {
+                label.to_string()
+            };
+            if save_locally {
+                let store = VisualSignatureStore::in_dir(VisualSignatureStore::default_local_dir());
+                let _ = store.save(
+                    &StoredVisualSignature {
+                        id: "last-drawn".to_string(),
+                        label: disp_label.clone(),
+                        source: source.clone(),
+                    },
+                    s.edit.limits(),
+                );
+            }
+            match s.place_visual_signature(p, rect, disp_label, source) {
+                Ok(_) => {
+                    if let Some(w) = weak.upgrade() {
+                        sync_organizer_ui(&w, &s);
+                        w.set_error_text("".into());
+                        w.set_status(
+                            if rtl_now {
+                                "تم وضع التوقيع المرسوم (صورة فقط — ليس شهادة رقمية)"
+                            } else {
+                                "Placed drawn signature (image only — not a certificate signature)"
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(w) = weak.upgrade() {
+                        w.set_error_text(format!("{err}").into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        win.on_place_image_signature(move |page, label, image_path, save_locally| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
+            let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
+            let bytes = match std::fs::read(image_path.as_str()) {
+                Ok(b) => b,
+                Err(err) => {
+                    if let Some(w) = weak.upgrade() {
+                        w.set_error_text(format!("Could not read signature image ({:?})", err.kind()).into());
+                    }
+                    return;
+                }
+            };
+            let source = VisualSignatureSource::Image { bytes };
+            let mut s = state.borrow_mut();
+            let p = (page.max(0) as usize).min(s.edit.page_count().saturating_sub(1));
+            let info = s.document().page_info(p).ok();
+            let (pw, ph) = info.map(|i| (i.width, i.height)).unwrap_or((595.0, 842.0));
+            let rect = Rect {
+                x: if rtl_now { 72.0 } else { (pw - 240.0).max(36.0) },
+                y: (ph - 140.0).max(36.0),
+                w: 168.0,
+                h: 58.0,
+            };
+            let disp_label = if label.trim().is_empty() {
+                if rtl_now {
+                    "صورة توقيع (صورة فقط)".to_string()
+                } else {
+                    "Picture signature (image only)".to_string()
+                }
+            } else {
+                label.to_string()
+            };
+            if save_locally {
+                let store = VisualSignatureStore::in_dir(VisualSignatureStore::default_local_dir());
+                let _ = store.save(
+                    &StoredVisualSignature {
+                        id: "last-picture".to_string(),
+                        label: disp_label.clone(),
+                        source: source.clone(),
+                    },
+                    s.edit.limits(),
+                );
+            }
+            match s.place_visual_signature(p, rect, disp_label, source) {
+                Ok(_) => {
+                    if let Some(w) = weak.upgrade() {
+                        sync_organizer_ui(&w, &s);
+                        w.set_error_text("".into());
+                        w.set_status(
+                            if rtl_now {
+                                "تم وضع صورة التوقيع (صورة فقط — ليس شهادة رقمية)"
+                            } else {
+                                "Placed picture signature (image only — not a certificate signature)"
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(w) = weak.upgrade() {
+                        w.set_error_text(format!("{err}").into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_save(move |compact, allow_decrypt| {
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            let mode = if compact {
+            let mut s = state.borrow_mut();
+            let effective_compact = compact && !s.edit.has_digital_signatures();
+            let mode = if effective_compact {
                 SaveMode::Compact
             } else {
                 SaveMode::Incremental
             };
+            let save_opts = SaveOptions {
+                mode,
+                allow_decrypt,
+            };
+            let impact = s.edit.inspect_save_impact(save_opts);
+            let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
             if let Some(sink) = &save_sink {
-                let mut s = state.borrow_mut();
-                match s.save_edited_bytes_with_options(SaveOptions { mode, allow_decrypt }) {
-                    Ok(bytes) => match sink(bytes, compact, s.contributing_paths()) {
-                        Ok(msg) => {
-                            // Clear dirty ONLY after durable persistence succeeds!
-                            s.mark_saved();
+                match s.save_edited_bytes_with_options(save_opts) {
+                    Ok(bytes) => {
+                        if let Err(verr) = s.edit.verify_saved_bytes(&bytes, save_opts) {
                             if let Some(w) = weak.upgrade() {
-                                sync_organizer_ui(&w, &s);
-                                w.set_error_text("".into());
-                                w.set_status(msg.into());
+                                w.set_error_text(format!("{verr}").into());
+                            }
+                        } else {
+                            match sink(bytes, effective_compact, s.contributing_paths()) {
+                                Ok(msg) => {
+                                    s.mark_saved();
+                                    let final_msg = if impact.is_lossless() {
+                                        msg
+                                    } else {
+                                        format!("{} — {}", msg, impact.plain_summary(rtl_now))
+                                    };
+                                    if let Some(w) = weak.upgrade() {
+                                        sync_organizer_ui(&w, &s);
+                                        w.set_error_text("".into());
+                                        w.set_status(final_msg.into());
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(w) = weak.upgrade() {
+                                        w.set_error_text(err.into());
+                                    }
+                                }
                             }
                         }
-                        Err(err) => {
-                            if let Some(w) = weak.upgrade() {
-                                w.set_error_text(err.into());
-                            }
-                        }
-                    },
+                    }
                     Err(err) => {
                         if let Some(w) = weak.upgrade() {
                             w.set_error_text(format!("{err}").into());
@@ -4031,6 +4230,7 @@ fn bind_session_inner(
                     }
                 }
             }
+            drop(s);
             if let Some(w) = weak.upgrade() {
                 w.invoke_save_requested(compact);
             }
@@ -4211,6 +4411,7 @@ fn sync_organizer_ui(win: &ViewerWindow, session: &Session) {
     win.set_merge_sources(Rc::new(VecModel::from(merge_labels)).into());
     win.set_dirty(session.edit.is_dirty());
     win.set_doc_encrypted(session.edit.requires_decrypt_consent());
+    win.set_doc_signed(session.edit.has_digital_signatures());
     win.set_can_undo(session.edit.can_undo());
     win.set_can_redo(session.edit.can_redo());
 }

@@ -34,6 +34,10 @@ pub enum Error {
     },
     /// Operation was cooperatively cancelled.
     Cancelled,
+    /// Target file on disk changed after it was opened; refusing to overwrite.
+    SourceModifiedOnDisk(String),
+    /// Newly written output file failed post-write verification; original left untouched.
+    VerificationFailed(String),
 }
 
 impl fmt::Display for Error {
@@ -50,6 +54,8 @@ impl fmt::Display for Error {
                 write!(f, "page index {page} out of bounds (page count: {count})")
             }
             Self::Cancelled => write!(f, "operation cancelled"),
+            Self::SourceModifiedOnDisk(msg) => write!(f, "source file changed on disk: {msg}"),
+            Self::VerificationFailed(msg) => write!(f, "output verification failed: {msg}"),
         }
     }
 }
