@@ -476,6 +476,8 @@ fn cold_raster_timing() {
     use std::time::Instant;
     let bytes = sample("mixed", &[]);
     let mut pairs = Vec::with_capacity(40);
+    #[cfg(feature = "test-probe")]
+    let mut stages = [Vec::new(), Vec::new()];
     for i in 0..44 {
         let mut times = [Duration::ZERO; 2];
         for mode in [i % 2, 1 - i % 2] {
@@ -484,6 +486,10 @@ fn cold_raster_timing() {
             let start = Instant::now();
             let page = doc.raster_sync(0, 3., false).unwrap();
             times[mode as usize] = start.elapsed();
+            #[cfg(feature = "test-probe")]
+            if i >= 4 {
+                stages[mode as usize].push(wathaeq_slint::last_raster_stages());
+            }
             assert_eq!((page.size().width, page.size().height), (1836, 2376));
             let pixels = page.to_rgba8().unwrap();
             let expected = maktab_kit::paper::theme(mode).map_or([255; 3], |p| p.page);
@@ -495,8 +501,8 @@ fn cold_raster_timing() {
     }
     let median = |mut samples: Vec<f64>| {
         samples.sort_unstable_by(f64::total_cmp);
-        let mid = samples.len()/2;
-        (samples[mid-1] + samples[mid]) / 2.
+        let mid = samples.len() / 2;
+        (samples[mid - 1] + samples[mid]) / 2.
     };
     let ms = |mode: usize| {
         median(
@@ -506,13 +512,30 @@ fn cold_raster_timing() {
                 .collect(),
         )
     };
+    #[cfg(feature = "test-probe")]
+    for (mode, labels) in [
+        &["white render", "white copy"][..],
+        &["Graphite prepare", "allocate", "rasterize", "map"][..],
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (index, label) in labels.iter().enumerate() {
+            let value = median(
+                stages[mode]
+                    .iter()
+                    .map(|sample| sample[index].as_secs_f64() * 1000.)
+                    .collect(),
+            );
+            println!("{label} median {value:.3} ms");
+        }
+    }
     let white = ms(0);
     let dark = ms(1);
     let ratio = dark / white;
     let result = format!(
         "1836×2376 cold raster. White {:.3} ms, Graphite {:.3} ms, median ratio {ratio:.3}",
-        white,
-        dark
+        white, dark
     );
     println!("{result}");
     if let Some(dir) = std::env::var_os("WATHAEQ_SHOTS").map(PathBuf::from) {

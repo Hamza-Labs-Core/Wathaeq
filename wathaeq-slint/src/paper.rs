@@ -144,6 +144,19 @@ fn mapped_fill(p: Paper, rgb: Rgb, behind_text: bool) -> Rgb {
     }
 }
 
+#[cfg(feature = "test-probe")]
+thread_local! {
+    static STAGES: std::cell::Cell<[std::time::Duration; 4]> =
+        const { std::cell::Cell::new([std::time::Duration::ZERO; 4]) };
+}
+
+/// Timings for the last synchronous render on this thread. White reports
+/// render and copy. Graphite reports prepare, allocate, rasterize and map.
+#[cfg(feature = "test-probe")]
+pub fn last_raster_stages() -> [std::time::Duration; 4] {
+    STAGES.get()
+}
+
 pub(super) fn render<'a>(
     doc: &'a Document,
     key: RenderKey,
@@ -151,17 +164,47 @@ pub(super) fn render<'a>(
     cancel: &AtomicBool,
     cache: &RenderCache<'a>,
 ) -> super::Result<(super::Pixels, bool)> {
+    #[cfg(feature = "test-probe")]
+    let start = std::time::Instant::now();
     if key.paper == 0 || options.invert_paper || options.transparent_bg || options.grayscale {
         let page =
             super::render_checked_with_cache(doc, key.page, key.scale(), options, cancel, cache)?;
-        return Ok((super::rendered_to_pixels(&page), page.partial));
+        #[cfg(feature = "test-probe")]
+        let rendered = std::time::Instant::now();
+        let output = super::rendered_to_pixels(&page);
+        #[cfg(feature = "test-probe")]
+        STAGES.set([
+            rendered - start,
+            rendered.elapsed(),
+            Default::default(),
+            Default::default(),
+        ]);
+        return Ok((output, page.partial));
     }
     let page =
         render_screen_with_cache(doc, key.page, key.scale(), options.rotation, cancel, cache)?;
-    let mut output = super::Pixels::clone_from_slice(page.rgba(), page.width, page.height);
-    if !page.partial {
-        apply(doc, key, page.rgba(), &mut output, cancel);
+    let (width, height) = page.size();
+    #[cfg(feature = "test-probe")]
+    let prepared = std::time::Instant::now();
+    let mut output = super::Pixels::new(width, height);
+    #[cfg(feature = "test-probe")]
+    let allocated = std::time::Instant::now();
+    page.draw_into(output.make_mut_bytes())?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(super::Error::Cancelled);
     }
+    #[cfg(feature = "test-probe")]
+    let rendered = std::time::Instant::now();
+    if !page.partial {
+        apply(doc, key, &mut output, cancel, |dst| page.draw_into(dst))?;
+    }
+    #[cfg(feature = "test-probe")]
+    STAGES.set([
+        prepared - start,
+        allocated - prepared,
+        rendered - allocated,
+        rendered.elapsed(),
+    ]);
     Ok((output, page.partial))
 }
 
@@ -214,10 +257,10 @@ impl Ramp {
 // At fractional scales Hayro can sample a clamped image texel one pixel
 // outside its recorded rectangle. Those pixels are opaque photo data, not
 // vector marks or antialiasing. Restore only exact non-white duplicates.
-fn image_edges(src: &[Pixel], dst: &mut [Pixel], w: usize, image: Layer) {
+fn image_edges(src: &[Pixel], edges: &mut Vec<(usize, Pixel)>, w: usize, image: Layer) {
     let mut restore = |outer: usize, inner: usize| {
         if src[outer] != [255; 4] && src[outer] == src[inner] {
-            dst[outer] = src[outer];
+            edges.push((outer, src[outer]));
         }
     };
     for y in image.top..image.bottom {
@@ -245,21 +288,21 @@ fn image_edges(src: &[Pixel], dst: &mut [Pixel], w: usize, image: Layer) {
 fn apply(
     doc: &Document,
     key: RenderKey,
-    original: &[u8],
     buffer: &mut super::Pixels,
     cancel: &AtomicBool,
-) {
+    restore: impl FnOnce(&mut [u8]) -> super::Result<()>,
+) -> super::Result<()> {
     let Some(p) = key.paper.checked_abs().and_then(theme) else {
-        return;
+        return Ok(());
     };
     let Ok(info) = doc.page_info(key.page) else {
-        return;
+        return Ok(());
     };
     let Ok(text) = doc.page_text_cancellable(key.page, cancel) else {
-        return;
+        return Ok(());
     };
     if text.truncated || text.complex_paint {
-        return;
+        return Ok(());
     }
     let force = key.paper < 0;
     let area = info.width * info.height;
@@ -277,7 +320,7 @@ fn apply(
         }
     }
     if !force && (designed || image_area > area * 0.25 || !has_vectors) {
-        return;
+        return Ok(());
     }
     let (w, h) = (buffer.width() as usize, buffer.height() as usize);
     let output = buffer.make_mut_bytes();
@@ -309,7 +352,7 @@ fn apply(
         }
         budget += layer.bottom - layer.top;
         if budget > 500_000 {
-            return;
+            return Ok(());
         }
         layer.mapped = match paint {
             SourcePaint::Text(c) | SourcePaint::Type3(c) | SourcePaint::Rule(c) => p.ink(c),
@@ -326,7 +369,7 @@ fn apply(
     }
     // Keep complex art on its original background and bound overlap work.
     if fills * layers.len() > 2_000_000 {
-        return;
+        return Ok(());
     }
     let mut backgrounds = Vec::new();
     for i in 0..layers.len() {
@@ -356,7 +399,7 @@ fn apply(
                 *px = gray[px[0] as usize];
             }
         }
-        return;
+        return Ok(());
     }
     let mut events = Vec::with_capacity(2 * layers.len());
     for (i, l) in layers.iter().enumerate() {
@@ -376,7 +419,7 @@ fn apply(
         }
         work += count * count;
         if work > 8_000_000 {
-            return;
+            return Ok(());
         }
     }
     let mut events = events.into_iter().peekable();
@@ -391,6 +434,16 @@ fn apply(
     // A few marks can lie outside the text device's bounds. More than
     // 2% unexplained coverage suggests artwork or an unsupported composite.
     let limit = w * h / 50;
+    let mut edges_to_restore = Vec::new();
+    for image in images {
+        // Bound the sparse edge list even for repeated images.
+        if edges_to_restore.len() + 2 * (image.right - image.left + image.bottom - image.top)
+            > 500_000
+        {
+            return Ok(());
+        }
+        image_edges(output.as_chunks::<4>().0, &mut edges_to_restore, w, image);
+    }
     let mut unknown = 0usize;
     let mut inks = HashMap::new();
     let whites = vec![[255u8; 4]; w];
@@ -402,7 +455,7 @@ fn apply(
         .enumerate()
     {
         if cancel.load(Ordering::Relaxed) {
-            return;
+            return Ok(());
         }
         while let Some((_, add, i)) = events.next_if(|e| e.0 == y) {
             if add {
@@ -490,6 +543,10 @@ fn apply(
                 span.copy_from_slice(&backing[..b - a]);
                 continue;
             }
+            if bg != white && span.iter().all(|px| *px == bg) {
+                span.fill(mapped_bg);
+                continue;
+            }
             let fill = (bg != white).then(|| {
                 let f = Blend {
                     bg: [255; 3],
@@ -536,8 +593,7 @@ fn apply(
                 }
                 unknown += 1;
                 if unknown > limit {
-                    output.copy_from_slice(original);
-                    return;
+                    return restore(output);
                 }
                 if inks.len() >= 4096 {
                     inks.clear();
@@ -556,14 +612,11 @@ fn apply(
             }
         }
     }
-    for image in images {
-        image_edges(
-            original.as_chunks::<4>().0,
-            output.as_chunks_mut::<4>().0,
-            w,
-            image,
-        );
+    let pixels = output.as_chunks_mut::<4>().0;
+    for (i, color) in edges_to_restore {
+        pixels[i] = color;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -584,6 +637,19 @@ mod tests {
         pdf.stream(stream, b"0 0 0 RG 10 50 m 90 50 l S");
         let doc = Document::open(pdf.finish(), Limits::standalone()).unwrap();
         let stop = AtomicBool::new(false);
+        // Replaying the prepared scene must restore the same white pixels
+        // as the normal renderer, even after a partial in-place conversion.
+        let cache = RenderCache::new();
+        let page = render_screen_with_cache(&doc, 0, 1., 0, &stop, &cache).unwrap();
+        let white =
+            super::super::render_checked_with_cache(&doc, 0, 1., Default::default(), &stop, &cache)
+                .unwrap();
+        let mut replay = vec![0; white.rgba.len()];
+        page.draw_into(&mut replay).unwrap();
+        assert!(replay == white.rgba);
+        replay.fill(73);
+        page.draw_into(&mut replay).unwrap();
+        assert!(replay == white.rgba);
         let mut key = RenderKey::new(0, 1., false, Default::default());
         for mode in 1..=3 {
             key.paper = mode;
@@ -591,7 +657,11 @@ mod tests {
             let mut raster = vec![255u8; 40_000];
             let pixels = |src: &[u8]| {
                 let mut mapped = super::super::Pixels::clone_from_slice(src, 100, 100);
-                apply(&doc, key, src, &mut mapped, &stop);
+                apply(&doc, key, &mut mapped, &stop, |dst| {
+                    dst.copy_from_slice(src);
+                    Ok(())
+                })
+                .unwrap();
                 mapped
             };
             let mark = [255, 0, 99];

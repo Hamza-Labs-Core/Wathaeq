@@ -13,6 +13,8 @@
 #![deny(unsafe_code)]
 
 mod paper;
+#[cfg(feature = "test-probe")]
+pub use paper::last_raster_stages;
 pub mod plural;
 pub mod update;
 
