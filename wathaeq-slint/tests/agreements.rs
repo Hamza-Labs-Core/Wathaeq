@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Render the sample agreements through the normal PDF raster and viewer.
 use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
-use slint::{ComponentHandle, PhysicalSize, VecModel};
+use slint::{ComponentHandle, LogicalSize, VecModel};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 use wathaeq_core::{encode_png, Limits, SaveMode};
 use wathaeq_slint::{new_window, Session, Tokens};
@@ -56,9 +56,21 @@ fn screenshots() {
                 .raster_sync(page as usize, scale, thumb)
                 .unwrap()
         });
-        ui.window().set_size(PhysicalSize::new(1440, 900));
+        let size = LogicalSize::new(1440., 900.);
+        ui.window().set_size(size);
         ui.show().unwrap();
-        for (view, zoom) in [("viewer", 1.15), ("detail", 0.)] {
+        for (view, zoom, scale_factor) in [
+            ("retina", 1.15, 2.),
+            ("detail", 0., 2.),
+            // Leave the window at 1x for the logical outline positions below.
+            ("viewer", 1.15, 1.),
+        ] {
+            let physical = size.to_physical(scale_factor);
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor });
+            ui.window().set_size(physical);
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::Resized { size });
             ui.set_zoom(zoom);
             ui.set_rtl(rtl);
             for (theme, dark) in [("dark", true), ("light", false)] {
@@ -69,7 +81,10 @@ fn screenshots() {
                 ui.set_versions(Rc::new(VecModel::from(vec![mode, mode])).into());
                 i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
                 let shot = ui.window().take_snapshot().unwrap();
-                assert_eq!((shot.width(), shot.height()), (1440, 900));
+                assert_eq!(
+                    (shot.width(), shot.height()),
+                    (physical.width, physical.height)
+                );
                 if dark {
                     let graphite = maktab_kit::paper::THEMES[0].page;
                     let count = shot
