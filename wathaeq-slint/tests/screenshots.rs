@@ -245,9 +245,6 @@ fn screenshots() {
         }
     }
     let original = session.save_edited_bytes(SaveMode::Compact).unwrap();
-    if !cfg!(debug_assertions) {
-        compare_render_times(&dir);
-    }
     visibility::check();
     let embedded = wathaeq_slint::ViewerWindow::new().unwrap();
     embedded.set_dark(true);
@@ -470,34 +467,62 @@ fn screenshots() {
     }
 }
 
-// Alternate order, render new bitmaps, and include first-time text extraction.
-// Compare medians so one slow scheduler slice cannot dominate a whole run.
-fn compare_render_times(dir: &std::path::Path) {
+// Fresh session per render, including text extraction. Alternate which mode
+// goes first, discard four warm-up pairs and compare medians so that a
+// temporary change in runner speed affects both sides of the same sample.
+#[test]
+#[ignore = "release benchmark run separately from the website snapshots"]
+fn cold_raster_timing() {
     use std::time::Instant;
     let bytes = sample("mixed", &[]);
-    let mut measurements = [Vec::new(), Vec::new()];
-    for i in 0..12 {
+    let mut pairs = Vec::with_capacity(40);
+    for i in 0..44 {
+        let mut times = [Duration::ZERO; 2];
         for mode in [i % 2, 1 - i % 2] {
             let mut doc = Session::open(bytes.clone()).unwrap();
             doc.set_reading_paper(mode);
             let start = Instant::now();
             let page = doc.raster_sync(0, 3., false).unwrap();
-            let time = start.elapsed();
-            assert!(page.size().width >= 1800);
-            if i > 0 {
-                measurements[mode as usize].push(time);
-            }
+            times[mode as usize] = start.elapsed();
+            assert_eq!((page.size().width, page.size().height), (1836, 2376));
+            let pixels = page.to_rgba8().unwrap();
+            let expected = maktab_kit::paper::theme(mode).map_or([255; 3], |p| p.page);
+            assert_eq!(pixels.as_bytes()[..3], expected);
+        }
+        if i >= 4 {
+            pairs.push(times);
         }
     }
-    let [white, dark] = measurements.map(|mut samples| {
-        samples.sort_unstable();
-        samples[samples.len() / 2]
-    });
-    let ratio = dark.as_secs_f64() / white.as_secs_f64();
-    let result =
-        format!("1836×2376 cold raster. White {white:?}, Graphite {dark:?}, ratio {ratio:.3}");
-    std::fs::write(dir.join("paper-timing.txt"), &result).unwrap();
-    assert!(ratio <= 1.15, "{result}");
+    let median = |mut samples: Vec<f64>| {
+        samples.sort_unstable_by(f64::total_cmp);
+        let mid = samples.len()/2;
+        (samples[mid-1] + samples[mid]) / 2.
+    };
+    let ms = |mode: usize| {
+        median(
+            pairs
+                .iter()
+                .map(|p| p[mode].as_secs_f64() * 1000.)
+                .collect(),
+        )
+    };
+    let white = ms(0);
+    let dark = ms(1);
+    let ratio = dark / white;
+    let result = format!(
+        "1836×2376 cold raster. White {:.3} ms, Graphite {:.3} ms, median ratio {ratio:.3}",
+        white,
+        dark
+    );
+    println!("{result}");
+    if let Some(dir) = std::env::var_os("WATHAEQ_SHOTS").map(PathBuf::from) {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("paper-timing.txt"), &result).unwrap();
+    }
+    assert!(
+        ratio <= 1.15,
+        "{result}\n[white, graphite] samples: {pairs:?}"
+    );
 }
 
 const ARABIC_LINES: &[(f32, f32, &str)] = &[

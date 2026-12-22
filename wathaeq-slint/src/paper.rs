@@ -384,6 +384,7 @@ fn apply(
     let mut edges = Vec::new();
     let neutral: [_; 256] = std::array::from_fn(|i| opaque(p.coverage(i as u8)));
     let mut ramps = HashMap::new();
+    let mut strokes = HashMap::new();
     let mut fills = HashMap::new();
     let mut dirty = true;
     let mut spans = Vec::new();
@@ -449,7 +450,11 @@ fn apply(
                         | SourcePaint::Type3(rgb)
                         | SourcePaint::Rule(rgb) => {
                             if matches!(l.paint, SourcePaint::Rule(_)) {
-                                rule = Some((opaque(rgb), opaque(l.mapped)));
+                                rule = Some(Blend {
+                                    ink: rgb,
+                                    text: l.mapped,
+                                    ..blend
+                                });
                             }
                             type3 = matches!(l.paint, SourcePaint::Type3(_));
                             blend.ink = rgb;
@@ -495,6 +500,14 @@ fn apply(
                 &*fills.entry(f).or_insert_with(|| Ramp::fill(f))
             });
             let ink = painted.then(|| &*ramps.entry(blend).or_insert_with(|| Ramp::new(blend)));
+            // Text bounds can reach a shaded cell border. Keep the stroke's
+            // own coverage ramp even when a later glyph overlaps its box.
+            if strokes.len() >= 1024 {
+                strokes.clear();
+            }
+            let stroke = rule
+                .filter(|r| *r != blend)
+                .map(|r| &*strokes.entry(r).or_insert_with(|| Ramp::new(r)));
             for px in span {
                 if *px == white {
                     *px = paper;
@@ -508,18 +521,11 @@ fn apply(
                     *px = opaque(blend.text);
                     continue;
                 }
-                // A text rectangle can extend across a table border. The
-                // recorded stroke still wins where its exact colour survives.
-                if let Some((source, mapped)) = rule {
-                    if *px == source {
-                        *px = mapped;
-                        continue;
-                    }
-                }
                 let candidate = if type3 && px[0] == px[1] && px[1] == px[2] {
                     Some(neutral[px[0] as usize])
                 } else {
                     ink.and_then(|r| r.map(*px))
+                        .or_else(|| stroke.and_then(|r| r.map(*px)))
                         .or_else(|| fill.and_then(|r| r.map(*px)))
                 };
                 if let Some(mapped) = candidate {
