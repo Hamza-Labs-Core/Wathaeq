@@ -131,6 +131,7 @@ fn fold_arabic_char(ch: char) -> char {
         '\u{0624}' => '\u{0648}',                                        // ؤ -> و
         '\u{0660}'..='\u{0669}' => char::from(b'0' + (ch as u32 - 0x0660) as u8),
         '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (ch as u32 - 0x06F0) as u8),
+        '\u{00A0}' | '\u{202F}' | '\u{2007}' | '\u{2009}' => ' ',
         other => other,
     }
 }

@@ -332,9 +332,12 @@ struct RunSig {
     last_x: i32,
     last_y: i32,
     glyph_hash: u64,
+    mc_id: u64,
+    actual_text_hash: u64,
 }
 
 struct ActualTextFrame {
+    mc_id: u64,
     replacement: Option<String>,
     bounds: Option<(Rect, f32, f32)>,
     is_reversed_chars: bool,
@@ -454,6 +457,7 @@ pub(crate) fn extract_page_text(
         actual_text_stack: Vec::new(),
         overflow_marked_depth: 0,
         reversed_chars_depth: 0,
+        mc_context_seq: 0,
         run_seq: 0,
         last_fill_sig: None,
     };
@@ -484,6 +488,7 @@ struct TextExtractorDevice<'c> {
     actual_text_stack: Vec<ActualTextFrame>,
     overflow_marked_depth: usize,
     reversed_chars_depth: usize,
+    mc_context_seq: u64,
     run_seq: usize,
     last_fill_sig: Option<RunSig>,
 }
@@ -1166,15 +1171,15 @@ fn assemble_logical_page_text(
 
     // Precompute per-line bounds & pure/stream directions so mixed-script lines can use
     // neighboring-line & page-edge alignment before falling back to majority script.
-    struct LineMeta {
-        min_x: f32,
-        max_x: f32,
-        rtl_strong: usize,
-        ltr_strong: usize,
-        known_rtl: Option<bool>,
-    }
-    let mut line_metas: Vec<LineMeta> = Vec::with_capacity(lines.len());
-    for line in &mut lines {
+    let mut dir_inputs: Vec<LineDirectionInput> = Vec::with_capacity(lines.len());
+    for (line_idx, line) in lines.iter_mut().enumerate() {
+        if line_idx.is_multiple_of(64) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return PageText {
+                rotation: rotation_degrees(page_rot),
+                truncated: true,
+                ..Default::default()
+            };
+        }
         line.items.sort_by(|a, b| {
             a.rect
                 .x
@@ -1185,10 +1190,19 @@ fn assemble_logical_page_text(
         let mut max_x = f32::NEG_INFINITY;
         let mut rtl_strong = 0usize;
         let mut ltr_strong = 0usize;
+        let mut leftmost_strong: Option<ClusterKind> = None;
+        let mut rightmost_strong: Option<ClusterKind> = None;
         for item in &line.items {
             if !item.text.trim().is_empty() {
                 min_x = min_x.min(item.rect.x);
                 max_x = max_x.max(item.rect.x + item.rect.w);
+            }
+            let k = classify_cluster(&item.text);
+            if matches!(k, ClusterKind::Rtl | ClusterKind::Ltr) {
+                if leftmost_strong.is_none() {
+                    leftmost_strong = Some(k);
+                }
+                rightmost_strong = Some(k);
             }
             for ch in item.text.chars() {
                 match bidi_class(ch) {
@@ -1207,112 +1221,27 @@ fn assemble_logical_page_text(
         } else {
             Some(false)
         };
-        line_metas.push(LineMeta {
+        dir_inputs.push(LineDirectionInput {
+            baseline_y: line.baseline_y,
+            font_size: line.font_size,
             min_x,
             max_x,
             rtl_strong,
             ltr_strong,
             known_rtl,
+            leftmost_strong,
+            rightmost_strong,
         });
     }
 
-    // Decide paragraph direction for every line using the strict evidence hierarchy:
-    // 1. Pure script or consistent logical content-stream direction (`known_rtl`)
-    // 2. Both visual outer edges share the same strong script (an island sandwiched between two
-    //    words of the outer script, e.g., `[RTL] [LTR] [RTL]` -> RTL, `[LTR] [RTL] [LTR]` -> LTR)
-    // 3. Alignment against neighboring lines in the same text block and the page's text edge
-    // 4. Majority script (tie-break: rightmost strong character)
-    let mut line_dirs: Vec<bool> = Vec::with_capacity(lines.len());
-    for (idx, meta) in line_metas.iter().enumerate() {
-        if let Some(dir) = meta.known_rtl {
-            line_dirs.push(dir);
-            continue;
-        }
-        let leftmost_strong = lines[idx]
-            .items
-            .iter()
-            .map(|c| classify_cluster(&c.text))
-            .find(|&k| matches!(k, ClusterKind::Rtl | ClusterKind::Ltr));
-        let rightmost_strong = lines[idx]
-            .items
-            .iter()
-            .rev()
-            .map(|c| classify_cluster(&c.text))
-            .find(|&k| matches!(k, ClusterKind::Rtl | ClusterKind::Ltr));
-        if leftmost_strong == rightmost_strong {
-            if let Some(edge_kind) = leftmost_strong {
-                line_dirs.push(edge_kind == ClusterKind::Rtl);
-                continue;
-            }
-        }
-        let fs = lines[idx].font_size;
-        let y = lines[idx].baseline_y;
-
-        // Gather neighboring lines within 4 line heights.
-        let mut blk_min = meta.min_x;
-        let mut blk_max = meta.max_x;
-        let mut nbr_rtl = 0usize;
-        let mut nbr_ltr = 0usize;
-        for (j, other) in line_metas.iter().enumerate() {
-            if j == idx {
-                continue;
-            }
-            let dy = (lines[j].baseline_y - y).abs();
-            if dy <= fs.max(lines[j].font_size) * 4.5 && other.min_x.is_finite() {
-                blk_min = blk_min.min(other.min_x);
-                blk_max = blk_max.max(other.max_x);
-                match other.known_rtl {
-                    Some(true) => nbr_rtl += 1,
-                    Some(false) => nbr_ltr += 1,
-                    None => {}
-                }
-            }
-        }
-
-        let mut aligned_dir: Option<bool> = None;
-        if meta.min_x.is_finite() && meta.max_x.is_finite() {
-            // Compare against multi-line block edges first when neighbors are wider.
-            let flush_right_blk = (blk_max - meta.max_x) <= fs * 1.5
-                && (meta.min_x - blk_min) > fs * 2.0;
-            let flush_left_blk = (meta.min_x - blk_min) <= fs * 1.5
-                && (blk_max - meta.max_x) > fs * 2.0;
-            if flush_right_blk && !flush_left_blk {
-                aligned_dir = Some(true);
-            } else if flush_left_blk && !flush_right_blk {
-                aligned_dir = Some(false);
-            } else {
-                // Compare against page edges when line doesn't fill the full page width.
-                let left_margin = meta.min_x.max(0.0);
-                let right_margin = (base_w - meta.max_x).max(0.0);
-                let line_width = (meta.max_x - meta.min_x).max(0.0);
-                if line_width < base_w * 0.80 {
-                    if right_margin + fs * 2.0 < left_margin && right_margin <= base_w * 0.25 {
-                        aligned_dir = Some(true);
-                    } else if left_margin + fs * 2.0 < right_margin && left_margin <= base_w * 0.25
-                    {
-                        aligned_dir = Some(false);
-                    }
-                }
-            }
-        }
-        if aligned_dir.is_none() && (nbr_rtl > 0 || nbr_ltr > 0) && nbr_rtl != nbr_ltr {
-            aligned_dir = Some(nbr_rtl > nbr_ltr);
-        }
-
-        let resolved = aligned_dir.unwrap_or_else(|| {
-            if meta.rtl_strong != meta.ltr_strong {
-                meta.rtl_strong > meta.ltr_strong
-            } else {
-                lines[idx]
-                    .items
-                    .iter()
-                    .rev()
-                    .map(|c| classify_cluster(&c.text))
-                    .find(|&k| matches!(k, ClusterKind::Rtl | ClusterKind::Ltr))
-                    == Some(ClusterKind::Rtl)
-            }
-        });
-        line_dirs.push(resolved);
+    let (line_dirs, _dir_steps, dir_cancelled) =
+        resolve_line_directions(&dir_inputs, base_w, cancel);
+    if dir_cancelled {
+        return PageText {
+            rotation: rotation_degrees(page_rot),
+            truncated: true,
+            ..Default::default()
+        };
     }
 
     let mut out = PageText::default();
@@ -1396,6 +1325,57 @@ fn assemble_logical_page_text(
             }
         }
 
+        // Step 0b: Keep contiguous alphanumeric identifiers containing BOTH Latin letters and
+        // digits (`2B`, `3D`, `5G`, `A4`, `7-Zip`, `10th`, `2FA`, `COVID-19`, `12-AB-34`, `v2.4.1`)
+        // as a single left-to-right token so digit-first identifiers never reverse on RTL lines.
+        {
+            let is_alnum_joiner = |s: &str| matches!(s, "-" | "_" | "." | "/" | "\u{2010}" | "\u{2011}");
+            let mut tok_start = 0usize;
+            while tok_start < len {
+                let starts_ok = matches!(kinds[tok_start], ClusterKind::Ltr | ClusterKind::Num);
+                if !starts_ok {
+                    tok_start += 1;
+                    continue;
+                }
+                let mut tok_end = tok_start + 1;
+                while tok_end < len {
+                    let k = kinds[tok_end];
+                    let ok_kind = matches!(k, ClusterKind::Ltr | ClusterKind::Num)
+                        || (k == ClusterKind::Neutral && is_alnum_joiner(&line.items[tok_end].text));
+                    if !ok_kind {
+                        break;
+                    }
+                    let prev_r = line.items[tok_end - 1].rect.x + line.items[tok_end - 1].rect.w;
+                    let gap = line.items[tok_end].rect.x - prev_r;
+                    let fs = line.items[tok_end - 1]
+                        .font_size
+                        .max(line.items[tok_end].font_size);
+                    let same_run = line.items[tok_end - 1].run_id == line.items[tok_end].run_id;
+                    let max_gap = if same_run { fs * 0.25 } else { fs * 0.18 };
+                    if gap > max_gap {
+                        break;
+                    }
+                    tok_end += 1;
+                }
+                // Trim trailing punctuation joiners (`-`, `_`, `.`, `/`) so sentence punctuation
+                // after an identifier is never swallowed.
+                let mut trimmed_end = tok_end;
+                while trimmed_end > tok_start
+                    && !matches!(kinds[trimmed_end - 1], ClusterKind::Ltr | ClusterKind::Num)
+                {
+                    trimmed_end -= 1;
+                }
+                let has_ltr = (tok_start..trimmed_end).any(|i| kinds[i] == ClusterKind::Ltr);
+                let has_num = (tok_start..trimmed_end).any(|i| kinds[i] == ClusterKind::Num);
+                if has_ltr && has_num {
+                    for k in &mut kinds[tok_start..trimmed_end] {
+                        *k = ClusterKind::Ltr;
+                    }
+                }
+                tok_start = tok_end;
+            }
+        }
+
         // Step 1: Numeric separators directly between two `Num` clusters stay part of the
         // numeric run (`2026/12/22`, `1,500.00`, `12:45`, `33:44`).
         // For European separators (`-`, `+`):
@@ -1436,6 +1416,13 @@ fn assemble_logical_page_text(
                 }
             }
         }
+
+        // Step 1b: UAX #9 Rule N0 — resolve matched paired brackets (`()`, `[]`, `{}`, `«»`,
+        // `‹›`, `⟨⟩`, including nested pairs while leaving unclosed brackets as `Neutral`)
+        // together BEFORE general neutral resolution so brackets at script boundaries never
+        // split onto opposite sides of an embedded LTR/RTL phrase.
+        let mut skip_bracket_mirror = vec![false; len];
+        resolve_paired_brackets(&line.items, &mut kinds, &mut skip_bracket_mirror, line_is_rtl);
 
         // Step 2: O(N) linear neutral-direction resolution via precomputed prev/next non-neutral
         // passes. Explicit whitespace (`ClusterKind::Space`) at script boundaries stays `Space`
@@ -1535,13 +1522,18 @@ fn assemble_logical_page_text(
 
         struct Run {
             kind: ClusterKind,
-            items: Vec<RawCluster>,
+            items: Vec<(RawCluster, bool)>,
             min_x: f32,
             max_x: f32,
             max_fs: f32,
         }
         let mut runs: Vec<Run> = Vec::new();
-        for (item, kind) in line.items.into_iter().zip(kinds) {
+        for ((item, kind), skip_m) in line
+            .items
+            .into_iter()
+            .zip(kinds)
+            .zip(skip_bracket_mirror)
+        {
             let ix0 = item.rect.x;
             let ix1 = item.rect.x + item.rect.w;
             let ifs = item.font_size;
@@ -1550,13 +1542,13 @@ fn assemble_logical_page_text(
                     last.min_x = last.min_x.min(ix0);
                     last.max_x = last.max_x.max(ix1);
                     last.max_fs = last.max_fs.max(ifs);
-                    last.items.push(item);
+                    last.items.push((item, skip_m));
                     continue;
                 }
             }
             runs.push(Run {
                 kind,
-                items: vec![item],
+                items: vec![(item, skip_m)],
                 min_x: ix0,
                 max_x: ix1,
                 max_fs: ifs,
@@ -1585,7 +1577,13 @@ fn assemble_logical_page_text(
             let mut segments: Vec<Vec<Run>> = Vec::new();
             let mut iter = runs.into_iter().peekable();
             while let Some(r) = iter.next() {
-                if r.kind == ClusterKind::Ltr {
+                let starts_ltr_seg = r.kind == ClusterKind::Ltr
+                    || (r.kind == ClusterKind::Num
+                        && iter.peek().is_some_and(|next_r| {
+                            next_r.kind == ClusterKind::Ltr
+                                && (next_r.min_x - r.max_x) <= r.max_fs.max(next_r.max_fs) * 0.18
+                        }));
+                if starts_ltr_seg {
                     let mut seg = vec![r];
                     while let Some(next_r) = iter.peek() {
                         if !matches!(next_r.kind, ClusterKind::Ltr | ClusterKind::Num) {
@@ -1596,7 +1594,7 @@ fn assemble_logical_page_text(
                             .items
                             .last()
                             .zip(next_r.items.first())
-                            .is_some_and(|(a, b)| a.run_id == b.run_id);
+                            .is_some_and(|((a, _), (b, _))| a.run_id == b.run_id);
                         let touching = (next_r.min_x - prev_r.max_x)
                             <= prev_r.max_fs.max(next_r.max_fs) * 0.18;
                         if same_run || touching {
@@ -1723,11 +1721,11 @@ fn assemble_logical_page_text(
             }
             let degenerate_zero_span = run.items.len() > 1
                 && (run.max_x - run.min_x) < 0.01
-                && !run.items.iter().any(|it| it.in_reversed_chars);
+                && !run.items.iter().any(|(it, _)| it.in_reversed_chars);
             if run.kind == ClusterKind::Rtl && !degenerate_zero_span {
                 run.items.reverse();
-                for item in &mut run.items {
-                    if !item.is_actual_text {
+                for (item, skip_m) in &mut run.items {
+                    if !item.is_actual_text && !*skip_m {
                         let mirrored = mirror_rtl_punctuation(&item.text);
                         if mirrored != item.text {
                             item.text = mirrored;
@@ -1736,7 +1734,7 @@ fn assemble_logical_page_text(
                 }
             }
 
-            if let (Some((prev_l, prev_r, prev_fs)), Some(first)) =
+            if let (Some((prev_l, prev_r, prev_fs)), Some((first, _))) =
                 (prev_run_bounds, run.items.first())
             {
                 let visual_gap = if step_is_rtl {
@@ -1760,8 +1758,9 @@ fn assemble_logical_page_text(
             // Compute run-local and line-level typical letter-spacing (tracking) gap so
             // letter-spaced text (both PDF `Tc` and CSS `letter-spacing` via `Td`) never splits
             // words or short numbers into single characters (`"B I L L 1 1"` -> `"BILL 11"`).
+            let plain_items: Vec<&RawCluster> = run.items.iter().map(|(it, _)| it).collect();
             let typical_tracking = estimate_run_tracking(
-                &run.items,
+                &plain_items,
                 run.kind == ClusterKind::Rtl && !degenerate_zero_span,
                 run.max_fs,
                 line_has_explicit_spaces,
@@ -1770,7 +1769,7 @@ fn assemble_logical_page_text(
 
             let mut prev_item: Option<(f32, f32, f32, f32)> = None;
 
-            for item in run.items {
+            for (item, _) in run.items {
                 if out.glyphs.len() >= limits.max_page_glyphs {
                     assembly_truncated = true;
                     break;
@@ -1877,7 +1876,7 @@ fn estimate_line_tracking(
 /// (e.g., CSS `letter-spacing: 0.28em` emitted as per-glyph `Td` jumps) while never suppressing
 /// real word spaces on normally tracked lines.
 fn estimate_run_tracking(
-    items: &[RawCluster],
+    items: &[&RawCluster],
     is_rtl: bool,
     max_fs: f32,
     line_has_explicit_spaces: bool,
@@ -1887,8 +1886,8 @@ fn estimate_run_tracking(
     }
     let mut gaps: Vec<f32> = Vec::with_capacity(items.len());
     for pair in items.windows(2) {
-        let a = &pair[0];
-        let b = &pair[1];
+        let a = pair[0];
+        let b = pair[1];
         if a.text.trim().is_empty() || b.text.trim().is_empty() {
             continue;
         }
@@ -1957,10 +1956,13 @@ impl Device<'_> for TextExtractorDevice<'_> {
         if is_reversed_chars {
             self.reversed_chars_depth = self.reversed_chars_depth.saturating_add(1);
         }
+        self.mc_context_seq = self.mc_context_seq.wrapping_add(1);
+        self.last_fill_sig = None;
         let replacement = properties
             .and_then(|d| d.get::<PdfString<'_>>(b"ActualText"))
             .map(|s| decode_pdf_string_bounded(s.as_bytes(), self.limits.max_page_text_bytes));
         self.actual_text_stack.push(ActualTextFrame {
+            mc_id: self.mc_context_seq,
             replacement,
             bounds: None,
             is_reversed_chars,
@@ -1972,6 +1974,8 @@ impl Device<'_> for TextExtractorDevice<'_> {
             self.overflow_marked_depth -= 1;
             return;
         }
+        self.mc_context_seq = self.mc_context_seq.wrapping_add(1);
+        self.last_fill_sig = None;
         if let Some(frame) = self.actual_text_stack.pop() {
             self.flush_actual_text(frame);
         }
@@ -1993,9 +1997,17 @@ impl Device<'_> for TextExtractorDevice<'_> {
 
         // Deduplicate `TextRenderingMode::FillStroke` (`2 Tr`) faux-bold runs, where
         // `hayro-interpret` invokes `draw_glyph_run` twice back-to-back (Fill then Stroke).
-        // Compare font + glyph identity + char_code + Unicode + positions so distinct filled
-        // and stroked glyphs at the same origin (e.g. filled `A` then stroked `B`) are NEVER merged.
-        let sig = compute_run_sig(props.transform, glyphs);
+        // Compare font + glyph identity + char_code + Unicode + positions + active `/ActualText`
+        // marked-content context so distinct glyphs or distinct `/ActualText` spans at the same
+        // origin (e.g. filled `A` then stroked `B`, or two `/ActualText` spans sharing one glyph)
+        // are NEVER merged.
+        let (active_mc_id, active_actual_text) = self
+            .actual_text_stack
+            .iter()
+            .rev()
+            .find_map(|f| f.replacement.as_deref().map(|r| (f.mc_id, r)))
+            .map_or((0, None), |(id, r)| (id, Some(r)));
+        let sig = compute_run_sig(props.transform, glyphs, active_mc_id, active_actual_text);
         match draw_mode {
             DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _) => {
                 self.last_fill_sig = Some(sig);
@@ -2133,7 +2145,12 @@ impl Device<'_> for TextExtractorDevice<'_> {
     }
 }
 
-fn compute_run_sig(props_transform: Affine, glyphs: &[PositionedGlyph<'_>]) -> RunSig {
+fn compute_run_sig(
+    props_transform: Affine,
+    glyphs: &[PositionedGlyph<'_>],
+    mc_id: u64,
+    actual_text: Option<&str>,
+) -> RunSig {
     let first_p = (props_transform * glyphs[0].transform()) * Point::ZERO;
     let last_p = (props_transform * glyphs[glyphs.len() - 1].transform()) * Point::ZERO;
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -2164,6 +2181,11 @@ fn compute_run_sig(props_transform: Affine, glyphs: &[PositionedGlyph<'_>]) -> R
             None => mix_bytes(&mut hash, &[0xFF]),
         }
     }
+    let mut actual_text_hash: u64 = 0;
+    if let Some(txt) = actual_text {
+        actual_text_hash = 0xcbf29ce484222325;
+        mix_bytes(&mut actual_text_hash, txt.as_bytes());
+    }
     RunSig {
         len: glyphs.len(),
         first_x: (first_p.x * 10.0).round() as i32,
@@ -2171,6 +2193,387 @@ fn compute_run_sig(props_transform: Affine, glyphs: &[PositionedGlyph<'_>]) -> R
         last_x: (last_p.x * 10.0).round() as i32,
         last_y: (last_p.y * 10.0).round() as i32,
         glyph_hash: hash,
+        mc_id,
+        actual_text_hash,
+    }
+}
+
+/// Summary metadata for one grouped text line used by [`resolve_line_directions`].
+#[derive(Clone, Copy)]
+struct LineDirectionInput {
+    baseline_y: f32,
+    font_size: f32,
+    min_x: f32,
+    max_x: f32,
+    rtl_strong: usize,
+    ltr_strong: usize,
+    known_rtl: Option<bool>,
+    leftmost_strong: Option<ClusterKind>,
+    rightmost_strong: Option<ClusterKind>,
+}
+
+/// Maximum neighbors checked on each side of an ambiguous line in Y-sorted order.
+/// Guarantees strictly O(N) total neighbor comparisons even if thousands of lines share one Y.
+const MAX_DIR_NEIGHBORS_PER_SIDE: usize = 32;
+
+/// Decide paragraph direction (`true` = RTL, `false` = LTR) for every line in `O(N log N)` time
+/// using Y-sorted bounded neighbor lookup and cooperative cancellation checks.
+///
+/// Evidence hierarchy:
+/// 1. Pure script or consistent logical content-stream direction (`known_rtl`)
+/// 2. Matching strong script on both visual outer edges (sandwiched island)
+/// 3. Alignment against neighboring lines in the same text block and the page's text edge
+/// 4. Majority script (tie-break: rightmost strong character)
+///
+/// Returns `(line_dirs, neighbor_steps, cancelled)`.
+fn resolve_line_directions(
+    inputs: &[LineDirectionInput],
+    base_w: f32,
+    cancel: Option<&AtomicBool>,
+) -> (Vec<bool>, usize, bool) {
+    let n = inputs.len();
+    if n == 0 {
+        return (Vec::new(), 0, false);
+    }
+    if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return (Vec::new(), 0, true);
+    }
+
+    // Build Y-sorted index + inverse rank in O(N log N) so neighbor lookup is local.
+    let mut y_order: Vec<usize> = (0..n).collect();
+    y_order.sort_by(|&a, &b| inputs[a].baseline_y.total_cmp(&inputs[b].baseline_y));
+    let mut rank_of = vec![0usize; n];
+    let mut max_fs_all = 0.0f32;
+    for (rank, &idx) in y_order.iter().enumerate() {
+        rank_of[idx] = rank;
+        if inputs[idx].font_size.is_finite() {
+            max_fs_all = max_fs_all.max(inputs[idx].font_size);
+        }
+    }
+
+    let mut line_dirs: Vec<bool> = Vec::with_capacity(n);
+    let mut steps = 0usize;
+
+    for (idx, meta) in inputs.iter().enumerate() {
+        if idx.is_multiple_of(64) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return (Vec::new(), steps, true);
+        }
+        if let Some(dir) = meta.known_rtl {
+            line_dirs.push(dir);
+            continue;
+        }
+        if meta.leftmost_strong == meta.rightmost_strong {
+            if let Some(edge_kind) = meta.leftmost_strong {
+                line_dirs.push(edge_kind == ClusterKind::Rtl);
+                continue;
+            }
+        }
+
+        let fs = meta.font_size;
+        let y = meta.baseline_y;
+        let rank = rank_of[idx];
+        let outer_y_limit = max_fs_all.max(fs) * 4.5;
+
+        let mut blk_min = meta.min_x;
+        let mut blk_max = meta.max_x;
+        let mut nbr_rtl = 0usize;
+        let mut nbr_ltr = 0usize;
+
+        // Walk backward in Y-sorted order (bounded by both vertical window and step cap).
+        let mut back_checked = 0usize;
+        let mut pos = rank;
+        while pos > 0 && back_checked < MAX_DIR_NEIGHBORS_PER_SIDE {
+            pos -= 1;
+            back_checked += 1;
+            steps += 1;
+            let j = y_order[pos];
+            let other = &inputs[j];
+            let dy = (y - other.baseline_y).abs();
+            if dy > outer_y_limit {
+                break;
+            }
+            if dy <= fs.max(other.font_size) * 4.5 && other.min_x.is_finite() {
+                blk_min = blk_min.min(other.min_x);
+                blk_max = blk_max.max(other.max_x);
+                match other.known_rtl {
+                    Some(true) => nbr_rtl += 1,
+                    Some(false) => nbr_ltr += 1,
+                    None => {}
+                }
+            }
+        }
+
+        // Walk forward in Y-sorted order (bounded by both vertical window and step cap).
+        let mut fwd_checked = 0usize;
+        let mut pos = rank + 1;
+        while pos < n && fwd_checked < MAX_DIR_NEIGHBORS_PER_SIDE {
+            fwd_checked += 1;
+            steps += 1;
+            let j = y_order[pos];
+            let other = &inputs[j];
+            let dy = (other.baseline_y - y).abs();
+            if dy > outer_y_limit {
+                break;
+            }
+            if dy <= fs.max(other.font_size) * 4.5 && other.min_x.is_finite() {
+                blk_min = blk_min.min(other.min_x);
+                blk_max = blk_max.max(other.max_x);
+                match other.known_rtl {
+                    Some(true) => nbr_rtl += 1,
+                    Some(false) => nbr_ltr += 1,
+                    None => {}
+                }
+            }
+            pos += 1;
+        }
+
+        let mut aligned_dir: Option<bool> = None;
+        if meta.min_x.is_finite() && meta.max_x.is_finite() {
+            let flush_right_blk =
+                (blk_max - meta.max_x) <= fs * 1.5 && (meta.min_x - blk_min) > fs * 2.0;
+            let flush_left_blk =
+                (meta.min_x - blk_min) <= fs * 1.5 && (blk_max - meta.max_x) > fs * 2.0;
+            if flush_right_blk && !flush_left_blk {
+                aligned_dir = Some(true);
+            } else if flush_left_blk && !flush_right_blk {
+                aligned_dir = Some(false);
+            } else {
+                let left_margin = meta.min_x.max(0.0);
+                let right_margin = (base_w - meta.max_x).max(0.0);
+                let line_width = (meta.max_x - meta.min_x).max(0.0);
+                if line_width < base_w * 0.80 {
+                    if right_margin + fs * 2.0 < left_margin && right_margin <= base_w * 0.25 {
+                        aligned_dir = Some(true);
+                    } else if left_margin + fs * 2.0 < right_margin && left_margin <= base_w * 0.25
+                    {
+                        aligned_dir = Some(false);
+                    }
+                }
+            }
+        }
+        if aligned_dir.is_none() && (nbr_rtl > 0 || nbr_ltr > 0) && nbr_rtl != nbr_ltr {
+            aligned_dir = Some(nbr_rtl > nbr_ltr);
+        }
+
+        let resolved = aligned_dir.unwrap_or_else(|| {
+            if meta.rtl_strong != meta.ltr_strong {
+                meta.rtl_strong > meta.ltr_strong
+            } else {
+                meta.rightmost_strong == Some(ClusterKind::Rtl)
+            }
+        });
+        line_dirs.push(resolved);
+    }
+
+    (line_dirs, steps, false)
+}
+
+/// Classify a single-character cluster as a UAX #9 paired bracket:
+/// returns `Some((pair_id, is_logical_open))` for `()`, `[]`, `{}`, `«»`, `‹›`, `⟨⟩`.
+fn classify_bracket_char(text: &str) -> Option<(u8, bool)> {
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    match ch {
+        '(' => Some((0, true)),
+        ')' => Some((0, false)),
+        '[' => Some((1, true)),
+        ']' => Some((1, false)),
+        '{' => Some((2, true)),
+        '}' => Some((2, false)),
+        '\u{00AB}' => Some((3, true)),  // «
+        '\u{00BB}' => Some((3, false)), // »
+        '\u{2039}' => Some((4, true)),  // ‹
+        '\u{203A}' => Some((4, false)), // ›
+        '\u{27E8}' => Some((5, true)),  // ⟨
+        '\u{27E9}' => Some((5, false)), // ⟩
+        _ => None,
+    }
+}
+
+/// UAX #9 Rule N0 paired bracket resolution across visually left-to-right clusters on one line.
+///
+/// Handles both:
+/// - Visual-order brackets (`(` on visual left, `)` on visual right, e.g. Story/Word/LTR Chrome)
+/// - RTL logical-`/ActualText` brackets (`)` on visual left, `(` on visual right, e.g. Chrome/Skia)
+///
+/// Resolves each matched pair `(left, right)` together in logical opening order (nested pairs
+/// cleanly supported up to UAX #9's 63-deep stack cap; unclosed brackets remain `Neutral` for
+/// Step 2). Sets `skip_mirror[idx] = true` on already-logical RTL bracket pairs so they are
+/// never double-mirrored during RTL run reversal.
+fn resolve_paired_brackets(
+    items: &[RawCluster],
+    kinds: &mut [ClusterKind],
+    skip_mirror: &mut [bool],
+    line_is_rtl: bool,
+) {
+    const MAX_BRACKET_STACK: usize = 63;
+    let len = items.len();
+    if len < 2 {
+        return;
+    }
+
+    let mut pairs: Vec<(usize, usize, bool)> = Vec::new();
+    let mut paired = vec![false; len];
+
+    // Pass 1: Match brackets using each cluster's expected visual orientation:
+    // - Inside `/ReversedChars` with `/ActualText`, Chrome emits logical `)` at visual left and
+    //   logical `(` at visual right (`swapped = true`).
+    // - Otherwise, visual left is `(` and visual right is `)` (`swapped = false`).
+    {
+        let mut stack: Vec<(usize, u8, bool)> = Vec::new();
+        for idx in 0..len {
+            if kinds[idx] != ClusterKind::Neutral {
+                continue;
+            }
+            let Some((pair_id, is_logical_open)) = classify_bracket_char(&items[idx].text) else {
+                continue;
+            };
+            let swapped = items[idx].is_actual_text && items[idx].in_reversed_chars;
+            let acts_as_visual_left = if swapped {
+                !is_logical_open
+            } else {
+                is_logical_open
+            };
+            if acts_as_visual_left {
+                if stack.len() < MAX_BRACKET_STACK {
+                    stack.push((idx, pair_id, swapped));
+                }
+            } else if let Some(pos) = stack.iter().rposition(|&(_, pid, _)| pid == pair_id) {
+                let (left_idx, _, left_swapped) = stack[pos];
+                stack.truncate(pos);
+                paired[left_idx] = true;
+                paired[idx] = true;
+                pairs.push((left_idx, idx, swapped || left_swapped));
+            }
+        }
+    }
+
+    // Pass 2 (RTL lines only): Match any remaining unmatched pairs where a producer wrote
+    // logical `)` on visual left and logical `(` on visual right without `/ActualText`.
+    if line_is_rtl {
+        let mut stack: Vec<(usize, u8)> = Vec::new();
+        for idx in 0..len {
+            if paired[idx] || kinds[idx] != ClusterKind::Neutral {
+                continue;
+            }
+            let Some((pair_id, is_logical_open)) = classify_bracket_char(&items[idx].text) else {
+                continue;
+            };
+            if !is_logical_open {
+                if stack.len() < MAX_BRACKET_STACK {
+                    stack.push((idx, pair_id));
+                }
+            } else if let Some(pos) = stack.iter().rposition(|&(_, pid)| pid == pair_id) {
+                let (left_idx, _) = stack[pos];
+                stack.truncate(pos);
+                paired[left_idx] = true;
+                paired[idx] = true;
+                pairs.push((left_idx, idx, true));
+            }
+        }
+    }
+
+    if pairs.is_empty() {
+        return;
+    }
+
+    // Process pairs in logical opening order (UAX #9 N0):
+    // - LTR line: ascending `left` index.
+    // - RTL line: descending `right` index (rightmost opening bracket first).
+    if line_is_rtl {
+        pairs.sort_by_key(|a| std::cmp::Reverse(a.1));
+    } else {
+        pairs.sort_by_key(|a| a.0);
+    }
+
+    let strong_for_n0 = |k: ClusterKind| -> Option<ClusterKind> {
+        match k {
+            ClusterKind::Ltr => Some(ClusterKind::Ltr),
+            ClusterKind::Rtl | ClusterKind::Num => Some(ClusterKind::Rtl),
+            ClusterKind::Neutral | ClusterKind::Space => None,
+        }
+    };
+
+    let e = if line_is_rtl {
+        ClusterKind::Rtl
+    } else {
+        ClusterKind::Ltr
+    };
+    let o = if line_is_rtl {
+        ClusterKind::Ltr
+    } else {
+        ClusterKind::Rtl
+    };
+
+    for (left, right, already_logical_rtl) in pairs {
+        let mut has_e = false;
+        let mut has_o = false;
+        let mut inside_has_true_rtl = false;
+        for &k in &kinds[left + 1..right] {
+            if k == ClusterKind::Rtl {
+                inside_has_true_rtl = true;
+            }
+            if let Some(s) = strong_for_n0(k) {
+                if s == e {
+                    has_e = true;
+                    break;
+                } else if s == o {
+                    has_o = true;
+                }
+            }
+        }
+
+        let resolved = if has_e {
+            Some(e)
+        } else if has_o {
+            if line_is_rtl {
+                // Logical preceding context on an RTL line is to the visual RIGHT of `right`.
+                let prev_logical = kinds[right + 1..len]
+                    .iter()
+                    .copied()
+                    .find_map(strong_for_n0);
+                Some(if prev_logical == Some(o) { o } else { e })
+            } else {
+                // Logical preceding context on an LTR line is to the visual LEFT of `left`.
+                let prev_logical = kinds[..left]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find_map(strong_for_n0);
+                // When an RTL parenthetical sits inside an embedded RTL island on an LTR line
+                // (e.g. `Report: تقرير (مالي) 2026` -> visually `Report: (مالي) تقرير 2026`),
+                // the preceding RTL word sits to the visual RIGHT of `right`.
+                let next_visual_rtl = inside_has_true_rtl
+                    && kinds[right + 1..len]
+                        .iter()
+                        .copied()
+                        .find_map(|k| match k {
+                            ClusterKind::Rtl => Some(true),
+                            ClusterKind::Ltr => Some(false),
+                            _ => None,
+                        })
+                        == Some(true);
+                if prev_logical == Some(ClusterKind::Rtl) || next_visual_rtl {
+                    Some(ClusterKind::Rtl)
+                } else {
+                    Some(ClusterKind::Ltr)
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(dir) = resolved {
+            kinds[left] = dir;
+            kinds[right] = dir;
+            if dir == ClusterKind::Rtl && already_logical_rtl {
+                skip_mirror[left] = true;
+                skip_mirror[right] = true;
+            }
+        }
     }
 }
 
@@ -2292,4 +2695,81 @@ fn run_bounds(
         baseline_y,
         font_size,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paragraph_direction_neighbor_lookup_scales_linearly_by_step_count_and_cancels() {
+        let make_ambiguous_lines = |count: usize| -> Vec<LineDirectionInput> {
+            (0..count)
+                .map(|i| LineDirectionInput {
+                    baseline_y: (i as f32) * 14.0,
+                    font_size: 12.0,
+                    min_x: 72.0,
+                    max_x: 520.0,
+                    rtl_strong: 4,
+                    ltr_strong: 4,
+                    known_rtl: None,
+                    leftmost_strong: Some(ClusterKind::Ltr),
+                    rightmost_strong: Some(ClusterKind::Rtl),
+                })
+                .collect()
+        };
+
+        let n1 = make_ambiguous_lines(2000);
+        let n2 = make_ambiguous_lines(4000);
+        let n3 = make_ambiguous_lines(8000);
+
+        let (d1, steps1, c1) = resolve_line_directions(&n1, 612.0, None);
+        let (d2, steps2, c2) = resolve_line_directions(&n2, 612.0, None);
+        let (d3, steps3, c3) = resolve_line_directions(&n3, 612.0, None);
+        assert!(!c1 && !c2 && !c3);
+        assert_eq!(d1.len(), 2000);
+        assert_eq!(d2.len(), 4000);
+        assert_eq!(d3.len(), 8000);
+        assert!(steps1 > 0);
+        // Doubling lines must at most ~double neighbor comparison steps (strictly O(N), never O(N^2)).
+        assert!(
+            steps2 * 10 <= steps1 * 21,
+            "doubling 2000 -> 4000 lines took {steps1} -> {steps2} steps (non-linear)"
+        );
+        assert!(
+            steps3 * 10 <= steps2 * 21,
+            "doubling 4000 -> 8000 lines took {steps2} -> {steps3} steps (non-linear)"
+        );
+
+        // Even when ALL lines sit on the exact same Y coordinate, step count stays strictly linear!
+        let stacked_2k: Vec<LineDirectionInput> = (0..2000)
+            .map(|_| LineDirectionInput {
+                baseline_y: 100.0,
+                font_size: 12.0,
+                min_x: 72.0,
+                max_x: 520.0,
+                rtl_strong: 4,
+                ltr_strong: 4,
+                known_rtl: None,
+                leftmost_strong: Some(ClusterKind::Ltr),
+                rightmost_strong: Some(ClusterKind::Rtl),
+            })
+            .collect();
+        let stacked_4k: Vec<LineDirectionInput> = (0..4000)
+            .map(|_| stacked_2k[0])
+            .collect();
+        let (_, s_2k, _) = resolve_line_directions(&stacked_2k, 612.0, None);
+        let (_, s_4k, _) = resolve_line_directions(&stacked_4k, 612.0, None);
+        assert!(
+            s_4k * 10 <= s_2k * 21,
+            "same-Y stacked lines must stay linear: 2k={s_2k}, 4k={s_4k}"
+        );
+
+        // Cooperative cancellation exits immediately with 0 work.
+        let cancel = AtomicBool::new(true);
+        let (dc, steps_c, cancelled) = resolve_line_directions(&n3, 612.0, Some(&cancel));
+        assert!(cancelled);
+        assert!(dc.is_empty());
+        assert_eq!(steps_c, 0);
+    }
 }

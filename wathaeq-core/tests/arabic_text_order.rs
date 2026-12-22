@@ -804,3 +804,272 @@ fn combining_marks_are_subquadratic_and_honor_cancellation() {
         "expected Cancelled, got {cancelled:?}"
     );
 }
+
+#[test]
+fn faux_bold_dedup_preserves_distinct_actual_text_spans_on_identical_glyph() {
+    // Reproducer for D14.pdf: identical glyph drawn twice at the same origin (Fill then Stroke)
+    // inside two different `/Span << /ActualText ... >> BDC ... EMC` contexts must emit "AB".
+    let mut gb = GlyphBuilder::new();
+    let x_code = gb.code_for("X", 556);
+
+    let stream = format!(
+        "BT /F1 18 Tf 10 300 Td \
+         /Span << /ActualText (A) >> BDC <{x_code:02X}> Tj EMC \
+         0 0 Td 1 Tr \
+         /Span << /ActualText (B) >> BDC <{x_code:02X}> Tj EMC \
+         ET"
+    );
+    let doc = Document::open(build_unicode_pdf(&gb.table(), stream.as_bytes()), Limits::attachment())
+        .unwrap();
+    assert_eq!(
+        doc.page_text(0).unwrap().text.trim(),
+        "AB",
+        "two distinct /ActualText spans on identical filled+stroked glyph must produce AB"
+    );
+
+    // Faux-bold (`2 Tr`) inside ONE `/ActualText` span must STILL deduplicate to a single "A".
+    let faux_stream = format!(
+        "BT /F1 18 Tf 10 300 Td \
+         /Span << /ActualText (A) >> BDC 2 Tr <{x_code:02X}> Tj EMC \
+         ET"
+    );
+    let doc2 = Document::open(
+        build_unicode_pdf(&gb.table(), faux_stream.as_bytes()),
+        Limits::attachment(),
+    )
+    .unwrap();
+    assert_eq!(
+        doc2.page_text(0).unwrap().text.trim(),
+        "A",
+        "2 Tr faux-bold inside one /ActualText span must still deduplicate to A"
+    );
+}
+
+#[test]
+fn paired_brackets_n0_handles_direction_changes_all_pairs_nested_and_unclosed() {
+    let mut gb = GlyphBuilder::new();
+    let enc = |gb: &mut GlyphBuilder, chars: &[&str]| -> String {
+        let mut hex = String::new();
+        for &ch in chars {
+            let w = if ch == " " { 278 } else { 520 };
+            let code = gb.code_for(ch, w);
+            hex.push_str(&format!("{code:02X}"));
+        }
+        hex
+    };
+
+    // 1. Visual-glyph RTL (Story S17 style): visual L-to-R `د ي د ج` ` ` `(` `Chapter 12` `)` ` ` `ن ا و ن ع`
+    let s17_left = enc(&mut gb, &["د", "ي", "د", "ج", " ", "("]);
+    let s17_mid = enc(&mut gb, &["C", "h", "a", "p", "t", "e", "r", " ", "1", "2"]);
+    let s17_right = enc(&mut gb, &[")", " ", "ن", "ا", "و", "ن", "ع"]);
+    let s17_stream = format!(
+        "BT /F1 16 Tf 100 700 Td <{s17_left}> Tj <{s17_mid}> Tj <{s17_right}> Tj ET"
+    );
+    let s17_doc = Document::open(
+        build_unicode_pdf(&gb.table(), s17_stream.as_bytes()),
+        Limits::attachment(),
+    )
+    .unwrap();
+    assert_eq!(
+        s17_doc.page_text(0).unwrap().text.trim(),
+        "عنوان (Chapter 12) جديد"
+    );
+
+    // 2. Chrome `/ReversedChars` + `/ActualText` RTL (C17 style):
+    //    visual left has `/ActualText (\))`, visual right has `/ActualText (\()`.
+    let c17_left_ar = enc(&mut gb, &["د", "ي", "د", "ج", " "]);
+    let c17_paren_l = enc(&mut gb, &["("]);
+    let c17_paren_r = enc(&mut gb, &[")"]);
+    let c17_right_ar = enc(&mut gb, &[" ", "ن", "ا", "و", "ن", "ع"]);
+    let c17_stream = format!(
+        "BT /F1 16 Tf 100 700 Td \
+         /ReversedChars BMC <{c17_left_ar}> Tj /Span << /ActualText (\\)) >> BDC <{c17_paren_l}> Tj EMC EMC \
+         <{s17_mid}> Tj \
+         /ReversedChars BMC /Span << /ActualText (\\() >> BDC <{c17_paren_r}> Tj EMC <{c17_right_ar}> Tj EMC ET"
+    );
+    let c17_doc = Document::open(
+        build_unicode_pdf(&gb.table(), c17_stream.as_bytes()),
+        Limits::attachment(),
+    )
+    .unwrap();
+    assert_eq!(
+        c17_doc.page_text(0).unwrap().text.trim(),
+        "عنوان (Chapter 12) جديد"
+    );
+
+    // 3. LTR line with parenthesized Arabic at end (C29 style): `Email: info@example.com (القاهرة)`
+    let c29_left = enc(
+        &mut gb,
+        &[
+            "E", "m", "a", "i", "l", ":", " ", "i", "n", "f", "o", "@", "e", "x", "a", "m", "p",
+            "l", "e", ".", "c", "o", "m", " ", "(",
+        ],
+    );
+    let c29_mid = enc(&mut gb, &["ة", "ر", "ه", "ا", "ق", "ل", "ا"]);
+    let c29_right = enc(&mut gb, &[")"]);
+    let c29_stream = format!(
+        "BT /F1 16 Tf 40 700 Td <{c29_left}> Tj <{c29_mid}> Tj <{c29_right}> Tj ET"
+    );
+    let c29_doc = Document::open(
+        build_unicode_pdf(&gb.table(), c29_stream.as_bytes()),
+        Limits::attachment(),
+    )
+    .unwrap();
+    assert_eq!(
+        c29_doc.page_text(0).unwrap().text.trim(),
+        "Email: info@example.com (القاهرة)"
+    );
+
+    // 4. All bracket pairs (`[]`, `{}`, `«»`) + nested `([Chapter 12])` + unclosed bracket on RTL line.
+    let nested_l = enc(&mut gb, &["د", "ي", "د", "ج", " ", "(", "["]);
+    let nested_r = enc(&mut gb, &["]", ")", " ", "ن", "ا", "و", "ن", "ع"]);
+    let braces_l = enc(&mut gb, &["د", "ي", "د", "ج", " ", "{"]);
+    let braces_r = enc(&mut gb, &["}", " ", "ن", "ا", "و", "ن", "ع"]);
+    let guil_l = enc(&mut gb, &["د", "ي", "د", "ج", " ", "\u{00AB}"]);
+    let guil_r = enc(&mut gb, &["\u{00BB}", " ", "ن", "ا", "و", "ن", "ع"]);
+    let unclosed_l = enc(&mut gb, &["د", "ي", "د", "ج", " "]);
+    let unclosed_r = enc(&mut gb, &[")", " ", "ن", "ا", "و", "ن", "ع"]);
+    let all_stream = format!(
+        "BT /F1 14 Tf \
+         1 0 0 1 80 720 Tm <{nested_l}> Tj <{s17_mid}> Tj <{nested_r}> Tj \
+         1 0 0 1 80 680 Tm <{braces_l}> Tj <{s17_mid}> Tj <{braces_r}> Tj \
+         1 0 0 1 80 640 Tm <{guil_l}> Tj <{s17_mid}> Tj <{guil_r}> Tj \
+         1 0 0 1 80 600 Tm <{unclosed_l}> Tj <{s17_mid}> Tj <{unclosed_r}> Tj ET"
+    );
+    let all_doc = Document::open(
+        build_unicode_pdf(&gb.table(), all_stream.as_bytes()),
+        Limits::attachment(),
+    )
+    .unwrap();
+    let lines: Vec<&str> = all_doc
+        .page_text(0)
+        .unwrap()
+        .text
+        .lines()
+        .map(str::trim)
+        .collect();
+    assert_eq!(lines[0], "عنوان ([Chapter 12]) جديد");
+    assert_eq!(lines[1], "عنوان {Chapter 12} جديد");
+    assert_eq!(lines[2], "عنوان «Chapter 12» جديد");
+    assert!(
+        lines[3].contains("عنوان") && lines[3].contains("Chapter 12") && lines[3].contains("جديد"),
+        "unclosed bracket must never drop words: {:?}",
+        lines[3]
+    );
+}
+
+#[test]
+fn digit_first_alphanumeric_names_stay_ltr_on_rtl_lines() {
+    let mut gb = GlyphBuilder::new();
+    let enc_str = |gb: &mut GlyphBuilder, s: &str| -> String {
+        let mut hex = String::new();
+        for ch in s.chars() {
+            let mut buf = [0u8; 4];
+            let piece = ch.encode_utf8(&mut buf);
+            let w = if ch == ' ' { 278 } else { 520 };
+            let code = gb.code_for(piece, w);
+            hex.push_str(&format!("{code:02X}"));
+        }
+        hex
+    };
+
+    // C20 / S20: "مكتب 2B الطابق 4"
+    let c20_tok = enc_str(&mut gb, "2B");
+    let c20_r = enc_str(&mut gb, " بتكم");
+    let c20_full_l = enc_str(&mut gb, "4 قباطلا ");
+    let c20_stream = format!(
+        "BT /F1 14 Tf 1 0 0 1 80 760 Tm <{c20_full_l}> Tj <{c20_tok}> Tj <{c20_r}> Tj ET"
+    );
+    let c20_doc = Document::open(
+        build_unicode_pdf(&gb.table(), c20_stream.as_bytes()),
+        Limits::attachment(),
+    )
+    .unwrap();
+    assert_eq!(c20_doc.page_text(0).unwrap().text.trim(), "مكتب 2B الطابق 4");
+
+    // Every required alphanumeric token on its own RTL line:
+    let mut stream = String::from("BT /F1 14 Tf ");
+    let tokens = ["3D", "5G", "A4", "7-Zip", "10th", "2FA", "COVID-19", "12-AB-34"];
+    for (idx, tok) in tokens.iter().enumerate() {
+        let y = 720 - (idx as i32) * 30;
+        let left_ar = enc_str(&mut gb, "ديدج ");
+        let mid = enc_str(&mut gb, tok);
+        let right_ar = enc_str(&mut gb, " مسق");
+        stream.push_str(&format!(
+            "1 0 0 1 80 {y} Tm <{left_ar}> Tj <{mid}> Tj <{right_ar}> Tj "
+        ));
+    }
+    stream.push_str("ET");
+
+    let doc = Document::open(
+        build_unicode_pdf(&gb.table(), stream.as_bytes()),
+        Limits::attachment(),
+    )
+    .unwrap();
+    let txt = doc.page_text(0).unwrap().text.clone();
+    for tok in tokens {
+        let expected = format!("قسم {tok} جديد");
+        assert!(
+            txt.contains(&expected),
+            "alphanumeric token {tok} must stay intact in RTL line (expected {expected:?}), got:\n{txt}"
+        );
+    }
+}
+
+#[test]
+fn many_ambiguous_lines_cancel_promptly() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    let mut gb = GlyphBuilder::new();
+    let line_hex: String = "A ب"
+        .chars()
+        .map(|ch| {
+            let mut buf = [0u8; 4];
+            let code = gb.code_for(ch.encode_utf8(&mut buf), 500);
+            format!("{code:02X}")
+        })
+        .collect();
+
+    let mut stream = String::from("BT /F1 4 Tf ");
+    for i in 0..4000 {
+        let y = 13000.0 - (i as f32) * 3.0;
+        stream.push_str(&format!("1 0 0 1 40 {y:.2} Tm <{line_hex}> Tj "));
+    }
+    stream.push_str("ET");
+    let bytes = build_unicode_pdf(&gb.table(), stream.as_bytes());
+
+    let doc = Document::open(bytes.clone(), Limits::standalone()).unwrap();
+    let t0 = Instant::now();
+    let pt = doc.page_text(0).unwrap();
+    assert!(
+        t0.elapsed().as_secs_f32() < 3.0,
+        "4000 ambiguous lines must finish quickly, took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(pt.text.lines().count(), 4000);
+
+    let fresh = Document::open(bytes, Limits::standalone()).unwrap();
+    let cancel = AtomicBool::new(true);
+    let t1 = Instant::now();
+    let res = fresh.page_text_cancellable(0, &cancel);
+    assert!(matches!(res, Err(wathaeq_core::Error::Cancelled)));
+    assert!(
+        t1.elapsed().as_secs_f32() < 0.25,
+        "cancellation must return promptly, took {:?}",
+        t1.elapsed()
+    );
+}
+
+#[test]
+fn search_treats_non_breaking_space_as_ordinary_space() {
+    let h1 = "BILL\u{00A0}11 total";
+    let m1 = find_matches(0, h1, "BILL 11");
+    assert_eq!(m1.len(), 1);
+    assert_eq!(&h1[m1[0].start..m1[0].end], "BILL\u{00A0}11");
+
+    let h2 = "تقرير\u{00A0}2026\u{202F}المالي";
+    let m2 = find_matches(0, h2, "تقرير 2026 المالي");
+    assert_eq!(m2.len(), 1);
+    assert_eq!(&h2[m2[0].start..m2[0].end], h2);
+}
