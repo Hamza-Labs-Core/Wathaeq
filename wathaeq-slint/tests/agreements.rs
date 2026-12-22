@@ -33,6 +33,8 @@ fn screenshots() {
         .unwrap();
         let original = session.save_edited_bytes(SaveMode::Compact).unwrap();
         let ui = new_window().unwrap();
+        let paper = ui.global::<wathaeq_slint::PageView>();
+        paper.on_remember(|_| {});
         ui.set_doc_title(title.into());
         let outline = session.visible_outline();
         assert!(outline.len() >= 5);
@@ -61,10 +63,27 @@ fn screenshots() {
             ui.set_rtl(rtl);
             for (theme, dark) in [("dark", true), ("light", false)] {
                 ui.set_dark(dark);
+                let mode = i32::from(dark);
+                paper.set_choice(if dark { 1 } else { -1 });
+                state.borrow_mut().set_reading_paper(mode);
+                ui.set_versions(Rc::new(VecModel::from(vec![mode, mode])).into());
                 i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
                 let shot = ui.window().take_snapshot().unwrap();
                 assert_eq!((shot.width(), shot.height()), (1440, 900));
-                if !dark {
+                if dark {
+                    let graphite = maktab_kit::paper::THEMES[0].page;
+                    let count = shot
+                        .as_bytes()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|px| px[..3] == graphite)
+                        .count();
+                    assert!(
+                        count > 100_000,
+                        "{view} {lang} missing Graphite page ({count})"
+                    );
+                } else {
                     ui.global::<Tokens>().set_document_chrome(false);
                     assert!(shot.as_bytes() == ui.window().take_snapshot().unwrap().as_bytes());
                     ui.global::<Tokens>().set_document_chrome(true);

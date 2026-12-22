@@ -244,11 +244,11 @@ fn screenshots() {
             assert!(black > 10, "{kind}");
         }
     }
-    visibility::check();
     let original = session.save_edited_bytes(SaveMode::Compact).unwrap();
     if !cfg!(debug_assertions) {
         compare_render_times(&dir);
     }
+    visibility::check();
     let embedded = wathaeq_slint::ViewerWindow::new().unwrap();
     embedded.set_dark(true);
     let inactive = embedded.global::<wathaeq_slint::PageView>();
@@ -358,7 +358,7 @@ fn screenshots() {
             }
             assert!(original == state.borrow().save_edited_bytes(SaveMode::Compact).unwrap());
             let png = encode_png(shot.width(), shot.height(), shot.as_bytes()).unwrap();
-            std::fs::write(dir.join(format!("viewer-{lang}-{theme}.png")), png).unwrap();
+            std::fs::write(dir.join(format!("paper-report-{lang}-{theme}.png")), png).unwrap();
         }
     }
 

@@ -9,7 +9,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use wathaeq_core::{text::SourcePaint, Document};
-use wathaeq_render::Rendered;
+use wathaeq_render::{render_screen_with_cache, RenderCache, RenderOptions};
 
 #[derive(Clone, Copy)]
 struct Layer {
@@ -59,11 +59,79 @@ impl Blend {
     }
 }
 
+// Keep the contrast of a partial edge within rounding distance of the
+// original. The lookup avoids repeated powf calls while building ramps.
+fn relative(a: Rgb, b: Rgb) -> f32 {
+    static CHANNEL: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let channel = CHANNEL.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let v = i as f32 / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    let luminance = |[r, g, b]: Rgb| {
+        0.05 + 0.2126 * channel[r as usize]
+            + 0.7152 * channel[g as usize]
+            + 0.0722 * channel[b as usize]
+    };
+    let (x, y) = (luminance(a), luminance(b));
+    x.max(y) / x.min(y)
+}
+
+fn mix(bg: Rgb, ink: Rgb, amount: u16) -> Rgb {
+    std::array::from_fn(|i| {
+        ((u16::from(bg[i]) * (255 - amount) + u16::from(ink[i]) * amount + 127) / 255) as u8
+    })
+}
+
+fn limit_contrast(bg: Rgb, ink: Rgb, max: f32) -> Rgb {
+    if relative(bg, ink) <= max + 0.015 {
+        return ink;
+    }
+    let (mut lo, mut hi) = (0, 255);
+    while hi - lo > 1 {
+        let mid = (hi + lo) / 2;
+        if relative(bg, mix(bg, ink, mid)) > max + 0.015 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    mix(bg, ink, lo)
+}
+
+fn unknown_ink(p: Paper, rgb: Rgb, bg: Rgb, mapped_bg: Rgb) -> Pixel {
+    let distance = (0..3).map(|i| rgb[i].abs_diff(bg[i])).max().unwrap();
+    let ink = p.ink(rgb);
+    let ink = if relative(ink, mapped_bg) < 3. {
+        p.marked_ink(rgb)
+    } else {
+        ink
+    };
+    let source = relative(rgb, bg);
+    let mut result = limit_contrast(mapped_bg, mix(mapped_bg, ink, distance.into()), source);
+    if result == mapped_bg {
+        let k = (0..3)
+            .max_by_key(|&i| ink[i].abs_diff(mapped_bg[i]))
+            .unwrap();
+        result[k] = if ink[k] > mapped_bg[k] {
+            mapped_bg[k].saturating_add(1)
+        } else {
+            mapped_bg[k].saturating_sub(1)
+        };
+    }
+    opaque(result)
+}
+
 fn mapped_fill(p: Paper, rgb: Rgb, behind_text: bool) -> Rgb {
     let lo = *rgb.iter().min().unwrap();
     let hi = *rgb.iter().max().unwrap();
     if lo >= 173 || hi - lo < 28 {
-        p.shading(rgb)
+        limit_contrast(p.page, p.shading(rgb), relative([255; 3], rgb))
     } else if behind_text {
         p.marker(rgb)
     } else {
@@ -72,23 +140,29 @@ fn mapped_fill(p: Paper, rgb: Rgb, behind_text: bool) -> Rgb {
         while contrast(bar, p.page) < 3. {
             bar = bar.map(|c| c.saturating_add(4));
         }
-        bar
+        limit_contrast(p.page, bar, relative([255; 3], rgb))
     }
 }
 
-// Map into the buffer already needed by Slint. Keep the source raster for
-// an exact rollback without allocating a second full-size scratch buffer.
-pub(super) fn pixels(
-    doc: &Document,
+pub(super) fn render<'a>(
+    doc: &'a Document,
     key: RenderKey,
-    page: &Rendered,
+    options: RenderOptions,
     cancel: &AtomicBool,
-) -> super::Pixels {
-    let mut output = super::rendered_to_pixels(page);
-    if key.paper != 0 {
-        apply(doc, key, page, output.make_mut_bytes(), cancel);
+    cache: &RenderCache<'a>,
+) -> super::Result<(super::Pixels, bool)> {
+    if key.paper == 0 || options.invert_paper || options.transparent_bg || options.grayscale {
+        let page =
+            super::render_checked_with_cache(doc, key.page, key.scale(), options, cancel, cache)?;
+        return Ok((super::rendered_to_pixels(&page), page.partial));
     }
-    output
+    let page =
+        render_screen_with_cache(doc, key.page, key.scale(), options.rotation, cancel, cache)?;
+    let mut output = super::Pixels::clone_from_slice(page.rgba(), page.width, page.height);
+    if !page.partial {
+        apply(doc, key, page.rgba(), &mut output, cancel);
+    }
+    Ok((output, page.partial))
 }
 
 struct Ramp {
@@ -109,6 +183,23 @@ impl Ramp {
         Self { k, source, output }
     }
 
+    fn fill(blend: Blend) -> Self {
+        let mut ramp = Self::new(blend);
+        // Marker bands deliberately stand out against the page.
+        if relative(blend.paper, blend.text) <= relative(blend.bg, blend.ink) + 0.03 {
+            for (src, dst) in ramp.source.iter().zip(&mut ramp.output) {
+                let [r, g, b, _] = *src;
+                let [x, y, z, _] = *dst;
+                *dst = opaque(limit_contrast(
+                    blend.paper,
+                    [x, y, z],
+                    relative(blend.bg, [r, g, b]),
+                ));
+            }
+        }
+        ramp
+    }
+
     #[inline]
     fn map(&self, px: Pixel) -> Option<Pixel> {
         let i = px[self.k] as usize;
@@ -120,7 +211,44 @@ impl Ramp {
     }
 }
 
-fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], cancel: &AtomicBool) {
+// At fractional scales Hayro can sample a clamped image texel one pixel
+// outside its recorded rectangle. Those pixels are opaque photo data, not
+// vector marks or antialiasing. Restore only exact non-white duplicates.
+fn image_edges(src: &[Pixel], dst: &mut [Pixel], w: usize, image: Layer) {
+    let mut restore = |outer: usize, inner: usize| {
+        if src[outer] != [255; 4] && src[outer] == src[inner] {
+            dst[outer] = src[outer];
+        }
+    };
+    for y in image.top..image.bottom {
+        let start = y * w + image.left;
+        let end = y * w + image.right;
+        if image.left > 0 {
+            restore(start - 1, start);
+        }
+        if image.right < w {
+            restore(end, end - 1);
+        }
+    }
+    for x in image.left..image.right {
+        let start = image.top * w + x;
+        let end = image.bottom * w + x;
+        if image.top > 0 {
+            restore(start - w, start);
+        }
+        if end < src.len() {
+            restore(end, end - w);
+        }
+    }
+}
+
+fn apply(
+    doc: &Document,
+    key: RenderKey,
+    original: &[u8],
+    buffer: &mut super::Pixels,
+    cancel: &AtomicBool,
+) {
     let Some(p) = key.paper.checked_abs().and_then(theme) else {
         return;
     };
@@ -130,7 +258,7 @@ fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], can
     let Ok(text) = doc.page_text_cancellable(key.page, cancel) else {
         return;
     };
-    if text.truncated || text.complex_paint || page.partial {
+    if text.truncated || text.complex_paint {
         return;
     }
     let force = key.paper < 0;
@@ -151,12 +279,14 @@ fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], can
     if !force && (designed || image_area > area * 0.25 || !has_vectors) {
         return;
     }
-    let (w, h) = (page.width as usize, page.height as usize);
+    let (w, h) = (buffer.width() as usize, buffer.height() as usize);
+    let output = buffer.make_mut_bytes();
     // Hayro uses the requested scale for the drawing transform. The
     // allocated raster is rounded up and may contain an extra blank row.
     // Clamped renders were excluded by the partial-page check above.
     let (sx, sy) = (key.scale(), key.scale());
     let mut layers = Vec::new();
+    let mut images = Vec::new();
     let mut budget = 0usize;
     let mut fills = 0usize;
     for &(r, paint) in &text.paints {
@@ -189,6 +319,9 @@ fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], can
             }
             SourcePaint::Image => p.page,
         };
+        if matches!(paint, SourcePaint::Image) {
+            images.push(layer);
+        }
         layers.push(layer);
     }
     // Keep complex art on its original background and bound overlap work.
@@ -259,6 +392,8 @@ fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], can
     let limit = w * h / 50;
     let mut unknown = 0usize;
     let mut inks = HashMap::new();
+    let whites = vec![[255u8; 4]; w];
+    let backing = vec![opaque(p.page); w];
     for (y, row) in output
         .as_chunks_mut::<4>()
         .0
@@ -297,6 +432,7 @@ fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], can
                 let mut image = false;
                 let mut painted = false;
                 let mut type3 = false;
+                let mut rule = None;
                 for &i in &active {
                     let l = layers[i];
                     if l.left > a || l.right < b {
@@ -312,6 +448,9 @@ fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], can
                         SourcePaint::Text(rgb)
                         | SourcePaint::Type3(rgb)
                         | SourcePaint::Rule(rgb) => {
+                            if matches!(l.paint, SourcePaint::Rule(_)) {
+                                rule = Some((opaque(rgb), opaque(l.mapped)));
+                            }
                             type3 = matches!(l.paint, SourcePaint::Type3(_));
                             blend.ink = rgb;
                             blend.text = if blend.paper == p.page
@@ -326,11 +465,11 @@ fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], can
                     }
                 }
                 if !image {
-                    spans.push((a, b, blend, painted, type3));
+                    spans.push((a, b, blend, painted, type3, rule));
                 }
             }
         }
-        for &(a, b, blend, painted, type3) in &spans {
+        for &(a, b, blend, painted, type3, rule) in &spans {
             if ramps.len() >= 1024 {
                 ramps.clear();
             }
@@ -341,6 +480,11 @@ fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], can
             let paper = opaque(p.page);
             let bg = opaque(blend.bg);
             let mapped_bg = opaque(blend.paper);
+            let span = &mut row[a..b];
+            if span == &whites[..b - a] {
+                span.copy_from_slice(&backing[..b - a]);
+                continue;
+            }
             let fill = (bg != white).then(|| {
                 let f = Blend {
                     bg: [255; 3],
@@ -348,19 +492,9 @@ fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], can
                     paper: p.page,
                     text: blend.paper,
                 };
-                &*fills.entry(f).or_insert_with(|| Ramp::new(f))
+                &*fills.entry(f).or_insert_with(|| Ramp::fill(f))
             });
             let ink = painted.then(|| &*ramps.entry(blend).or_insert_with(|| Ramp::new(blend)));
-            let span = &mut row[a..b];
-            // Long stretches of white dominate a text page. Compare whole
-            // blocks first, falling back to individual pixels for any marks.
-            let (blocks, tail) = span.as_chunks::<16>();
-            if blocks.iter().all(|block| *block == [white; 16])
-                && tail.iter().all(|&px| px == white)
-            {
-                span.fill(paper);
-                continue;
-            }
             for px in span {
                 if *px == white {
                     *px = paper;
@@ -369,6 +503,18 @@ fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], can
                 if *px == bg {
                     *px = mapped_bg;
                     continue;
+                }
+                if painted && *px == opaque(blend.ink) {
+                    *px = opaque(blend.text);
+                    continue;
+                }
+                // A text rectangle can extend across a table border. The
+                // recorded stroke still wins where its exact colour survives.
+                if let Some((source, mapped)) = rule {
+                    if *px == source {
+                        *px = mapped;
+                        continue;
+                    }
                 }
                 let candidate = if type3 && px[0] == px[1] && px[1] == px[2] {
                     Some(neutral[px[0] as usize])
@@ -384,16 +530,33 @@ fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], can
                 }
                 unknown += 1;
                 if unknown > limit {
-                    output.copy_from_slice(&page.rgba);
+                    output.copy_from_slice(original);
                     return;
                 }
                 if inks.len() >= 4096 {
                     inks.clear();
                 }
                 let rgb = [px[0], px[1], px[2]];
-                *px = *inks.entry(rgb).or_insert_with(|| opaque(p.ink(rgb)));
+                // At the boundary of a coloured rectangle an almost white
+                // pixel is a mark on the page, not ink on a solid fill.
+                let (base, mapped) = if relative(rgb, [255; 3]) < relative(rgb, blend.bg) {
+                    ([255; 3], p.page)
+                } else {
+                    (blend.bg, blend.paper)
+                };
+                *px = *inks
+                    .entry((rgb, base, mapped))
+                    .or_insert_with(|| unknown_ink(p, rgb, base, mapped));
             }
         }
+    }
+    for image in images {
+        image_edges(
+            original.as_chunks::<4>().0,
+            output.as_chunks_mut::<4>().0,
+            w,
+            image,
+        );
     }
 }
 
@@ -419,29 +582,29 @@ mod tests {
         for mode in 1..=3 {
             key.paper = mode;
             let p = theme(mode).unwrap();
-            let mut raster = Rendered {
-                width: 100,
-                height: 100,
-                rgba: vec![255; 40_000],
-                partial: false,
-                resolution_clamped: false,
-                reasons: vec![],
+            let mut raster = vec![255u8; 40_000];
+            let pixels = |src: &[u8]| {
+                let mut mapped = super::super::Pixels::clone_from_slice(src, 100, 100);
+                apply(&doc, key, src, &mut mapped, &stop);
+                mapped
             };
             let mark = [255, 0, 99];
             // One outside the stroke, another inside its box but off its ramp.
             for i in [25, 5050] {
-                raster.rgba[i * 4..i * 4 + 4].copy_from_slice(&opaque(mark));
+                raster[i * 4..i * 4 + 4].copy_from_slice(&opaque(mark));
             }
-            let mapped = pixels(&doc, key, &raster, &stop);
+            let mapped = pixels(&raster);
             assert_eq!(&mapped.as_bytes()[..3], &p.page);
             for i in [25, 5050] {
-                assert_eq!(&mapped.as_bytes()[i * 4..i * 4 + 3], &p.ink(mark));
+                let ink = mapped.as_bytes()[i * 4..i * 4 + 3].try_into().unwrap();
+                assert!(contrast(ink, p.page) >= 3.);
+                assert!(contrast(ink, p.page) <= contrast(mark, [255; 3]) + 0.05);
             }
             assert!(contrast(p.ink(mark), p.page) >= 3.);
-            for px in raster.rgba[36_000..].as_chunks_mut::<4>().0 {
+            for px in raster[36_000..].as_chunks_mut::<4>().0 {
                 *px = opaque(mark);
             }
-            assert!(pixels(&doc, key, &raster, &stop).as_bytes() == raster.rgba);
+            assert!(pixels(&raster).as_bytes() == raster);
         }
     }
 

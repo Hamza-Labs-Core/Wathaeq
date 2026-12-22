@@ -1273,17 +1273,14 @@ impl Session {
 
         let cancel = AtomicBool::new(false);
         let render_cache = RenderCache::new();
-        let rendered = render_checked_with_cache(
+        let (pixels, partial) = paper::render(
             &self.doc,
-            page,
-            key.scale(),
+            key,
             self.options,
             &cancel,
             &render_cache,
         )
         .ok()?;
-        let pixels = paper::pixels(&self.doc, key, &rendered, &cancel);
-        let partial = rendered.partial;
         cache.insert(key, pixels.clone(), partial, &pinned);
         if !thumbnail {
             self.partial_pages.insert(page, partial);
@@ -2722,21 +2719,20 @@ fn bind_session_inner(
                             invert_paper: job.invert_paper,
                             ..Default::default()
                         };
-                        let res = render_checked_with_cache(
+                        let res = paper::render(
                             &doc_arc,
-                            job.page,
-                            job.scale(),
+                            job,
                             opts,
                             &stop,
                             &render_cache,
                         );
                         let outcome = match res {
-                            Ok(rendered) => RenderOutcome::Ready {
+                            Ok((pixels, partial)) => RenderOutcome::Ready {
                                 epoch,
                                 gen,
                                 key: job,
-                                pixels: paper::pixels(&doc_arc, job, &rendered, &stop),
-                                partial: rendered.partial,
+                                pixels,
+                                partial,
                             },
                             Err(Error::Cancelled) => RenderOutcome::Cancelled {
                                 epoch,

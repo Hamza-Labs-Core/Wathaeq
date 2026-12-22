@@ -484,6 +484,74 @@ fn render_checked_with_cache_max_scale<'a>(
     cancel: &AtomicBool,
     cache: &RenderCache<'a>,
 ) -> Result<Rendered> {
+    let raster = render_pixmap(doc, page, scale, max_scale, options, cancel, cache)?;
+    let mut rgba = raster.rgba().to_vec();
+    if options.transparent_bg {
+        // `vello_cpu::Pixmap` stores premultiplied RGBA8; unpremultiply to straight RGBA8 so
+        // PNG/WebP/JPEG encoders and `Rendered::rgba` consumers never see darkened translucent edges.
+        unpremultiply_rgba(&mut rgba);
+    }
+    if options.invert_paper && !options.transparent_bg {
+        apply_smart_invert(&mut rgba);
+    }
+    if options.grayscale {
+        apply_grayscale(&mut rgba);
+    }
+
+    Ok(Rendered {
+        width: raster.width,
+        height: raster.height,
+        rgba,
+        partial: raster.partial,
+        resolution_clamped: raster.resolution_clamped,
+        reasons: raster.reasons,
+    })
+}
+
+/// Opaque screen raster for readers that need both the original and a
+/// mapped buffer. Borrow the rendered pixels directly for coverage checks
+/// and fallback instead of allocating an intermediate full-page RGBA copy.
+pub struct ScreenRaster {
+    pixmap: Pixmap,
+    /// Width in device pixels.
+    pub width: u32,
+    /// Height in device pixels.
+    pub height: u32,
+    /// Whether rendering omitted content.
+    pub partial: bool,
+    resolution_clamped: bool,
+    reasons: Vec<PartialReason>,
+}
+
+impl ScreenRaster {
+    /// White-backed RGBA, without any display colour transformations.
+    pub fn rgba(&self) -> &[u8] {
+        self.pixmap.data_as_u8_slice()
+    }
+}
+
+/// Use the same preflight, scale limit and cancellation as the ordinary viewer.
+pub fn render_screen_with_cache<'a>(
+    doc: &'a Document,
+    page: usize,
+    scale: f32,
+    rotation: u16,
+    cancel: &AtomicBool,
+    cache: &RenderCache<'a>,
+) -> Result<ScreenRaster> {
+    let options = RenderOptions { rotation, ..Default::default() };
+    render_pixmap(doc, page, scale, 8.0, options, cancel, cache)
+}
+
+fn render_pixmap<'a>(
+    doc: &'a Document,
+    page: usize,
+    scale: f32,
+    max_scale: f64,
+    options: RenderOptions,
+    cancel: &AtomicBool,
+    cache: &RenderCache<'a>,
+) -> Result<ScreenRaster> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
@@ -619,19 +687,6 @@ fn render_checked_with_cache_max_scale<'a>(
         return Err(Error::Cancelled);
     }
 
-    let mut rgba = pixmap.data_as_u8_slice().to_vec();
-    if options.transparent_bg {
-        // `vello_cpu::Pixmap` stores premultiplied RGBA8; unpremultiply to straight RGBA8 so
-        // PNG/WebP/JPEG encoders and `Rendered::rgba` consumers never see darkened translucent edges.
-        unpremultiply_rgba(&mut rgba);
-    }
-    if options.invert_paper && !options.transparent_bg {
-        apply_smart_invert(&mut rgba);
-    }
-    if options.grayscale {
-        apply_grayscale(&mut rgba);
-    }
-
     if let Ok(guard) = warning_reasons.lock() {
         for &r in guard.iter() {
             push_unique(&mut reasons, r);
@@ -648,10 +703,10 @@ fn render_checked_with_cache_max_scale<'a>(
         "page render completed"
     );
 
-    Ok(Rendered {
+    Ok(ScreenRaster {
         width: u32::from(width),
         height: u32::from(height),
-        rgba,
+        pixmap,
         partial,
         resolution_clamped,
         reasons,

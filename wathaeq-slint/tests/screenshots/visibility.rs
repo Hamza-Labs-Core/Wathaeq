@@ -97,6 +97,7 @@ fn vowelled() -> Vec<u8> {
 }
 
 pub(super) fn check() {
+    mixed_edges();
     for (name, bytes, rows) in [
         (
             "appearances",
@@ -134,6 +135,56 @@ pub(super) fn check() {
                         i % 612,
                         i / 612
                     );
+                }
+            }
+        }
+    }
+}
+
+// Include both sides of every fractional boundary. The broad strips are
+// clear of the authored body, link and marker. Full photo pixels stay intact.
+fn mixed_edges() {
+    use maktab_kit::paper::{contrast, theme};
+    for scale in [0.9375_f32, 1., 1.25, 1.5] {
+        let mut doc = Session::open(sample("mixed", &[])).unwrap();
+        let render = |s: &mut Session| s.raster_sync(0, scale, false).unwrap().to_rgba8().unwrap();
+        let white = render(&mut doc);
+        let width = white.width() as usize;
+        let source = white.as_bytes().as_chunks::<4>().0;
+        for mode in 1..=3 {
+            doc.set_reading_paper(mode);
+            let dark = render(&mut doc);
+            let page = theme(mode).unwrap().page;
+            let output = dark.as_bytes().as_chunks::<4>().0;
+            assert_eq!(output[0][..3], page);
+            for (label, x0, y0, x1, y1) in [
+                ("rows", 285., 337., 351., 437.),
+                ("bars", 383., 658., 491., 733.),
+                ("photo", 369., 323., 549., 445.),
+            ] {
+                for y in (y0 * scale) as usize..(y1 * scale) as usize {
+                    for x in (x0 * scale) as usize..(x1 * scale) as usize {
+                        let i = y * width + x;
+                        // The sample has a plain white margin around an opaque
+                        // JPEG. Hayro can duplicate a boundary texel beyond
+                        // its rectangle. Verify all photo data byte for byte.
+                        if label == "photo"
+                            && (source[i] != [255; 4]
+                                || x as f32 >= 372. * scale
+                                    && (x + 1) as f32 <= 546. * scale
+                                    && y as f32 >= 324. * scale
+                                    && (y + 1) as f32 <= 440. * scale)
+                        {
+                            assert_eq!(source[i], output[i], "photo {scale}x {x},{y}");
+                            continue;
+                        }
+                        let src = source[i][..3].try_into().unwrap();
+                        let dst = output[i][..3].try_into().unwrap();
+                        assert!(
+                            contrast(dst, page) <= contrast(src, [255; 3]) + 0.05,
+                            "{label} {scale}x mode {mode} at {x},{y}: {src:?} -> {dst:?}"
+                        );
+                    }
                 }
             }
         }
