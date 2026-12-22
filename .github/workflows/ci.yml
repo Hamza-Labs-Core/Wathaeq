@@ -24,7 +24,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -j 4
       - run: cargo test --release --locked -j 4
-      - name: Render website samples at 1440x900
+      - name: Render website samples at 1x and 2x
         if: runner.os == 'Linux'
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
@@ -37,6 +37,7 @@ jobs:
           path: |
             ${{ runner.temp }}/website/viewer-??-dark.png
             ${{ runner.temp }}/website/viewer-??-light.png
+            ${{ runner.temp }}/website/retina-??-*.png
             ${{ runner.temp }}/website/detail-??-*.png
           if-no-files-found: error
       - run: cargo clippy --release --locked -j 4 --workspace --all-targets -- -D warnings
