@@ -27,7 +27,7 @@ jobs:
       - name: Compare cold white and Graphite renders
         env:
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --features slint/renderer-software,test-probe cold_raster_timing -- --ignored --nocapture
+        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --features slint/renderer-software,test-probe -- --include-ignored --nocapture --test-threads=1 cold_raster_timing cached_repaints_skip_mapping
       - name: Render website samples at 1440x900
         if: runner.os == 'Linux'
         env:
