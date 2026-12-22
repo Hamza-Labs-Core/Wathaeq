@@ -25,9 +25,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use wathaeq_core::{
     classify_link, parse_page_list_ordered, parse_page_selection, AtomicInsertSource, BatesConfig,
-    CropSpec, Document, EditSession, Error, ImageFormat, Limits, LinkClass, LinkTarget,
-    OverlayLayer, OverlayPlacement, PageInfo, PageLabelRange, PageLabelStyle, PageSize, Rect,
-    Result, SaveMode, SaveOptions, SearchMatch, WatermarkConfig, WatermarkContent,
+    CropSpec, Document, EditSession, Error, FormFieldKind, FormValue, ImageFormat, Limits,
+    LinkClass, LinkTarget, OverlayLayer, OverlayPlacement, PageInfo, PageLabelRange,
+    PageLabelStyle, PageSize, Rect, Result, SaveMode, SaveOptions, SearchMatch, WatermarkConfig,
+    WatermarkContent,
 };
 use wathaeq_render::{
     export_pages_to_images, export_pages_to_images_with, render_checked_with_cache,
@@ -1067,6 +1068,48 @@ impl Session {
         self.edit.mark_saved();
     }
 
+    /// Return current interactive form fields formatted for the Slint sidebar model, along with
+    /// `(has_ignored_scripts, notice_text)`.
+    pub fn form_field_entries(&self, rtl: bool) -> (Vec<FormFieldEntry>, bool, String) {
+        let insp = self.edit.form_inspection();
+        let notice = insp.ignored_scripts_notice(rtl);
+        let entries = insp
+            .fields
+            .into_iter()
+            .map(|f| {
+                let (kind, options_text) = match &f.kind {
+                    FormFieldKind::Text { .. } => (0, String::new()),
+                    FormFieldKind::Checkbox { .. } => (1, String::new()),
+                    FormFieldKind::Radio { options } => (2, options.join(" | ")),
+                    FormFieldKind::Choice { options, .. } => (3, options.join(" | ")),
+                    FormFieldKind::SignatureReadOnly => (4, String::new()),
+                };
+                let (value, checked) = match &f.value {
+                    FormValue::Bool(b) => (String::new(), *b),
+                    FormValue::Text(s) | FormValue::Choice(s) => (s.clone(), false),
+                };
+                FormFieldEntry {
+                    name: f.name.into(),
+                    label: f.label.into(),
+                    page: f.page as i32,
+                    kind,
+                    value: value.into(),
+                    checked,
+                    options_text: options_text.into(),
+                    read_only: f.read_only,
+                    required: f.required,
+                    rtl: f.rtl,
+                }
+            })
+            .collect();
+        (entries, insp.has_ignored_scripts, notice)
+    }
+
+    /// Update an interactive AcroForm field value (1 undo step; never executes PDF scripts).
+    pub fn set_form_value(&mut self, field_name: &str, value: FormValue) -> Result<()> {
+        self.edit.set_form_value(field_name, value)
+    }
+
     /// Stream-export currently selected pages (or all pages if none selected) as PNG/JPEG/WebP
     /// images one page at a time into `on_page`, synchronizing the live edited document first.
     pub fn export_images_with<F>(
@@ -1846,6 +1889,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
+    (
+        "forms",
+        "Form fields",
+        "حقول النموذج",
+        "Ctrl+Shift+F",
+        false,
+    ),
     ("outline", "Outline", "الفهرس", "", false),
     ("attachments", "Attachments", "المرفقات", "", false),
     ("signatures", "Signatures", "التوقيعات", "", false),
@@ -3304,6 +3354,10 @@ fn bind_session_inner(
                 w.set_truncation_notice(trunc.into());
                 w.set_footer_meta(footer.into());
                 w.set_status(status.into());
+                let (fields, has_scripts, notice) = s.form_field_entries(rtl_now);
+                w.set_form_fields(Rc::new(VecModel::from(fields)).into());
+                w.set_forms_has_scripts(has_scripts);
+                w.set_forms_script_notice(notice.into());
             }
         });
     }
@@ -3996,34 +4050,114 @@ fn bind_session_inner(
         let state = Rc::clone(&state);
         let weak = win.as_weak();
         let installing = Arc::clone(&installing_flag);
+        win.on_set_form_text(move |name, val| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut s = state.borrow_mut();
+            let res = s.set_form_value(&name, FormValue::Text(val.to_string()));
+            if let Some(w) = weak.upgrade() {
+                sync_organizer_ui(&w, &s);
+                if let Err(err) = res {
+                    w.set_error_text(format!("{err}").into());
+                } else {
+                    w.set_error_text("".into());
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        win.on_set_form_check(move |name, checked| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut s = state.borrow_mut();
+            let res = s.set_form_value(&name, FormValue::Bool(checked));
+            if let Some(w) = weak.upgrade() {
+                sync_organizer_ui(&w, &s);
+                if let Err(err) = res {
+                    w.set_error_text(format!("{err}").into());
+                } else {
+                    w.set_error_text("".into());
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        win.on_set_form_choice(move |name, choice| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut s = state.borrow_mut();
+            let res = s.set_form_value(&name, FormValue::Choice(choice.to_string()));
+            if let Some(w) = weak.upgrade() {
+                sync_organizer_ui(&w, &s);
+                if let Err(err) = res {
+                    w.set_error_text(format!("{err}").into());
+                } else {
+                    w.set_error_text("".into());
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_save(move |compact, allow_decrypt| {
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            let mode = if compact {
+            let mut s = state.borrow_mut();
+            // Digitally signed files default to incremental save so signatures are never silently broken.
+            let effective_compact = compact && !s.edit.has_digital_signatures();
+            let mode = if effective_compact {
                 SaveMode::Compact
             } else {
                 SaveMode::Incremental
             };
+            let save_opts = SaveOptions {
+                mode,
+                allow_decrypt,
+            };
+            let impact = s.edit.inspect_save_impact(save_opts);
+            let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
             if let Some(sink) = &save_sink {
-                let mut s = state.borrow_mut();
-                match s.save_edited_bytes_with_options(SaveOptions { mode, allow_decrypt }) {
-                    Ok(bytes) => match sink(bytes, compact, s.contributing_paths()) {
-                        Ok(msg) => {
-                            // Clear dirty ONLY after durable persistence succeeds!
-                            s.mark_saved();
+                match s.save_edited_bytes_with_options(save_opts) {
+                    Ok(bytes) => {
+                        if let Err(verr) = s.edit.verify_saved_bytes(&bytes, save_opts) {
                             if let Some(w) = weak.upgrade() {
-                                sync_organizer_ui(&w, &s);
-                                w.set_error_text("".into());
-                                w.set_status(msg.into());
+                                w.set_error_text(format!("{verr}").into());
+                            }
+                        } else {
+                            match sink(bytes, effective_compact, s.contributing_paths()) {
+                                Ok(msg) => {
+                                    s.mark_saved();
+                                    let final_msg = if impact.is_lossless() {
+                                        msg
+                                    } else {
+                                        format!("{} — {}", msg, impact.plain_summary(rtl_now))
+                                    };
+                                    if let Some(w) = weak.upgrade() {
+                                        sync_organizer_ui(&w, &s);
+                                        w.set_error_text("".into());
+                                        w.set_status(final_msg.into());
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(w) = weak.upgrade() {
+                                        w.set_error_text(err.into());
+                                    }
+                                }
                             }
                         }
-                        Err(err) => {
-                            if let Some(w) = weak.upgrade() {
-                                w.set_error_text(err.into());
-                            }
-                        }
-                    },
+                    }
                     Err(err) => {
                         if let Some(w) = weak.upgrade() {
                             w.set_error_text(format!("{err}").into());
@@ -4031,6 +4165,7 @@ fn bind_session_inner(
                     }
                 }
             }
+            drop(s);
             if let Some(w) = weak.upgrade() {
                 w.invoke_save_requested(compact);
             }
@@ -4211,8 +4346,14 @@ fn sync_organizer_ui(win: &ViewerWindow, session: &Session) {
     win.set_merge_sources(Rc::new(VecModel::from(merge_labels)).into());
     win.set_dirty(session.edit.is_dirty());
     win.set_doc_encrypted(session.edit.requires_decrypt_consent());
+    win.set_doc_signed(session.edit.has_digital_signatures());
     win.set_can_undo(session.edit.can_undo());
     win.set_can_redo(session.edit.can_redo());
+    let rtl_now = win.get_rtl();
+    let (fields, has_scripts, notice) = session.form_field_entries(rtl_now);
+    win.set_form_fields(Rc::new(VecModel::from(fields)).into());
+    win.set_forms_has_scripts(has_scripts);
+    win.set_forms_script_notice(notice.into());
 }
 
 #[cfg(test)]

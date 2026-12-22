@@ -4,15 +4,21 @@
 
 use crate::document::Document;
 use crate::error::{Error, Result};
+use crate::forms::{
+    apply_form_values_to_builder, read_form_fields, FormFieldKind, FormInspection, FormValue,
+    MAX_FORM_VALUE_BYTES,
+};
 use crate::image_io::decode_image;
 use crate::limits::Limits;
 use crate::outline::OutlineItem;
 use crate::overlay::{apply_overlays_to_builder, merge_oc_properties, CreatedOcg};
 use crate::security::decode_pdf_string_bounded;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::writer::write_verified_atomic;
 use crate::writer::{
     checked_pdf_gen, convert_dict_preserving_refs, convert_maybe_ref_preserving,
     find_inherited_entry, inspect_pdf_base_xref, write_incremental_update, PdfBuilder, PdfCopier,
-    PdfVal, SaveMode, SaveOptions,
+    PdfVal, SaveImpactReport, SaveLossWarning, SaveMode, SaveOptions, SourceFingerprint,
 };
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
@@ -1468,6 +1474,8 @@ struct DocumentPatch {
     overlay_slot_targets: Vec<Option<Vec<u64>>>,
     /// Top-level bookmarks automatically added by ordered merges: `(title, target_slot_id)`.
     added_bookmarks: Vec<(String, u64)>,
+    /// Edited AcroForm field values keyed by fully-qualified field name.
+    form_edits: BTreeMap<String, FormValue>,
     /// True if any structural change occurred beyond in-place base-page rotation/crop/labels/overlays.
     structural_edit: bool,
 }
@@ -1521,6 +1529,7 @@ pub struct EditablePageSummary {
 pub struct EditSession {
     sources: Vec<Arc<Document>>,
     base_bytes: Vec<u8>,
+    source_fingerprint: SourceFingerprint,
     images: Vec<Arc<crate::image_io::DecodedImage>>,
     limits: Limits,
     current: DocumentPatch,
@@ -1578,9 +1587,11 @@ impl EditSession {
             })
             .collect();
         let existing_labels = read_page_labels(&doc);
+        let source_fingerprint = SourceFingerprint::of_bytes(&base_bytes);
         Self {
             sources: vec![doc],
             base_bytes,
+            source_fingerprint,
             images: Vec::new(),
             limits,
             current: DocumentPatch {
@@ -1589,6 +1600,7 @@ impl EditSession {
                 overlays: Vec::new(),
                 overlay_slot_targets: Vec::new(),
                 added_bookmarks: Vec::new(),
+                form_edits: BTreeMap::new(),
                 structural_edit: false,
             },
             undo_stack: Vec::new(),
@@ -2598,6 +2610,177 @@ impl EditSession {
         &self.current.overlays
     }
 
+    /// True if the base document contains any cryptographic digital signature field.
+    pub fn has_digital_signatures(&self) -> bool {
+        !self.sources[0].security_report().signatures.is_empty()
+    }
+
+    /// Content fingerprint (length + SHA-256) captured when the source PDF was opened.
+    pub fn source_fingerprint(&self) -> &SourceFingerprint {
+        &self.source_fingerprint
+    }
+
+    /// Inspect interactive AcroForm fields with session edits overlaid and script-ignore status.
+    pub fn form_inspection(&self) -> FormInspection {
+        let mut insp = read_form_fields(&self.sources[0]);
+        for field in &mut insp.fields {
+            if let Some(val) = self.current.form_edits.get(&field.name) {
+                field.value = val.clone();
+            }
+        }
+        insp
+    }
+
+    /// Set the value of an editable AcroForm field by name, pushing ONE undo checkpoint.
+    /// Never runs any embedded form script or calculation.
+    pub fn set_form_value(&mut self, field_name: &str, value: FormValue) -> Result<()> {
+        self.ensure_base_editable("fill form field")?;
+        let insp = self.form_inspection();
+        let field = insp
+            .fields
+            .iter()
+            .find(|f| f.name == field_name)
+            .ok_or_else(|| Error::InvalidPdf(format!("form field not found: {field_name}")))?;
+        if field.read_only || matches!(field.kind, FormFieldKind::SignatureReadOnly) {
+            return Err(Error::InvalidPdf(format!(
+                "form field '{field_name}' is read-only"
+            )));
+        }
+        if let FormValue::Text(ref s) | FormValue::Choice(ref s) = value {
+            if s.len() > MAX_FORM_VALUE_BYTES {
+                return Err(Error::BudgetExceeded(
+                    "form field value exceeds MAX_FORM_VALUE_BYTES".to_string(),
+                ));
+            }
+        }
+        if field.value == value {
+            return Ok(());
+        }
+        self.push_undo_checkpoint();
+        self.current.form_edits.insert(field_name.to_string(), value);
+        tracing::info!(field = %field_name, "updated interactive form field");
+        Ok(())
+    }
+
+    /// Inspect what (if anything) would be lost or affected before writing with `options`,
+    /// naming every affected feature in plain English and Arabic.
+    pub fn inspect_save_impact(&self, options: SaveOptions) -> SaveImpactReport {
+        let mut report = SaveImpactReport::default();
+        let sec = self.sources[0].security_report();
+        report.requires_decrypt_consent = self.requires_decrypt_consent();
+        report.has_digital_signatures = !sec.signatures.is_empty();
+
+        if report.requires_decrypt_consent {
+            report.warnings.push(SaveLossWarning {
+                code: if options.mode == SaveMode::Incremental {
+                    "encrypted-needs-compact"
+                } else {
+                    "encryption-removed"
+                },
+                critical: true,
+                message_en: "Password encryption and PDF security restrictions will be removed in the saved copy.".to_string(),
+                message_ar: "ستتم إزالة حماية كلمة المرور وقيود أمان PDF في النسخة المحفوظة.".to_string(),
+            });
+        }
+        if report.has_digital_signatures {
+            let sig_count = sec.signatures.len();
+            if options.mode == SaveMode::Compact {
+                report.breaks_signatures = true;
+                report.warnings.push(SaveLossWarning {
+                    code: "signatures-invalidated",
+                    critical: true,
+                    message_en: format!(
+                        "Rewriting in compact mode will break {sig_count} existing digital signature(s). Use incremental save to preserve them."
+                    ),
+                    message_ar: format!(
+                        "إعادة الكتابة بالوضع المضغوط ستُتلف {sig_count} من التوقيعات الرقمية الموجودة. استخدم الحفظ التراكمي للحفاظ عليها."
+                    ),
+                });
+            } else {
+                report.warnings.push(SaveLossWarning {
+                    code: "signed-incremental-note",
+                    critical: false,
+                    message_en: "Original signed bytes are kept intact as an incremental update; strict certification signatures may still restrict form edits.".to_string(),
+                    message_ar: "تُحفظ بايتات التوقيع الأصلية كما هي كتحديث تراكمي؛ قد تقيّد توقيعات الشهادة الصارمة تعبئة النماذج.".to_string(),
+                });
+            }
+        }
+        let form_insp = read_form_fields(&self.sources[0]);
+        if form_insp.has_ignored_scripts {
+            report.warnings.push(SaveLossWarning {
+                code: "form-scripts-ignored",
+                critical: false,
+                message_en: form_insp.ignored_scripts_notice(false),
+                message_ar: form_insp.ignored_scripts_notice(true),
+            });
+        }
+        report
+    }
+
+    /// Verify serialized PDF bytes before trusting or replacing an original file on disk.
+    pub fn verify_saved_bytes(&self, saved_bytes: &[u8], options: SaveOptions) -> Result<()> {
+        if options.mode == SaveMode::Incremental && !saved_bytes.starts_with(&self.base_bytes) {
+            return Err(Error::VerificationFailed(
+                "incremental output did not preserve original PDF byte prefix verbatim".to_string(),
+            ));
+        }
+        let reopened = Document::open(saved_bytes.to_vec(), self.limits).map_err(|e| {
+            Error::VerificationFailed(format!("saved PDF could not be reopened: {e}"))
+        })?;
+        if reopened.page_count() != self.current.pages.len() {
+            return Err(Error::VerificationFailed(format!(
+                "saved PDF page count mismatch: expected {}, got {}",
+                self.current.pages.len(),
+                reopened.page_count()
+            )));
+        }
+        if !self.current.form_edits.is_empty() {
+            let after = read_form_fields(&reopened);
+            for (name, expected) in &self.current.form_edits {
+                let Some(found) = after.fields.iter().find(|f| &f.name == name) else {
+                    return Err(Error::VerificationFailed(format!(
+                        "saved PDF is missing expected form field '{name}'"
+                    )));
+                };
+                if &found.value != expected {
+                    return Err(Error::VerificationFailed(format!(
+                        "saved PDF form field '{name}' value mismatch"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Safely write the edited PDF to `out_path` with pre-write impact check, source-change
+    /// guard (when `overwrite_original` is `true`), and post-write verification before rename.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_to_path_verified(
+        &self,
+        out_path: &std::path::Path,
+        options: SaveOptions,
+        overwrite_original: bool,
+        allow_break_signatures: bool,
+    ) -> Result<SaveImpactReport> {
+        let impact = self.inspect_save_impact(options);
+        if impact.breaks_signatures && !allow_break_signatures {
+            return Err(Error::InvalidPdf(
+                "saving in compact mode would break existing digital signature(s); save incrementally or confirm explicitly"
+                    .to_string(),
+            ));
+        }
+        let bytes = self.save_bytes_with_options(options)?;
+        let expected_fp = if overwrite_original {
+            Some(&self.source_fingerprint)
+        } else {
+            None
+        };
+        write_verified_atomic(out_path, &bytes, expected_fp, |persisted| {
+            self.verify_saved_bytes(persisted, options)
+        })?;
+        Ok(impact)
+    }
+
     /// Materialize the current edited document to PDF bytes using `SaveMode::Incremental` or
     /// `SaveMode::Compact` (full rewrite + GC). Refuses to silently write decrypted output for
     /// encrypted source documents (use [`Self::save_bytes_with_options`] with `allow_decrypt: true`).
@@ -3052,6 +3235,46 @@ impl EditSession {
         builder.set_object(catalog_id, catalog);
         builder.set_catalog_id(catalog_id);
 
+        // Apply interactive form field edits in Compact mode using copier's base->dst object map.
+        if !self.current.form_edits.is_empty() {
+            let mut remap: HashMap<u32, u32> = HashMap::new();
+            let base_insp = read_form_fields(&self.sources[0]);
+            for f in &base_insp.fields {
+                let oid = ObjectIdentifier::new(f.obj_id, i32::from(f.obj_gen));
+                if let Some(dst) = copiers[0].mapped_id(oid) {
+                    remap.insert(f.obj_id, dst);
+                }
+                if let Some((pid, pgen)) = f.parent_obj_id {
+                    let poid = ObjectIdentifier::new(pid, i32::from(pgen));
+                    if let Some(dst) = copiers[0].mapped_id(poid) {
+                        remap.insert(pid, dst);
+                    }
+                }
+                // Also remap radio kid widgets
+                if matches!(f.kind, FormFieldKind::Radio { .. }) {
+                    if let Some(pdict) = base_xref.get::<HDict<'_>>(oid) {
+                        if let Some(kids) = pdict.get::<HArray<'_>>(b"Kids") {
+                            for elem in kids.raw_iter().take(256) {
+                                if let MaybeRef::Ref(r) = elem {
+                                    let koid: ObjectIdentifier = r.into();
+                                    if let Some(dst) = copiers[0].mapped_id(koid) {
+                                        remap.insert(koid.obj_number, dst);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            apply_form_values_to_builder(
+                &self.sources[0],
+                &mut builder,
+                &self.current.form_edits,
+                Some(&remap),
+                self.limits,
+            )?;
+        }
+
         // Preserve `/Info` dictionary using structured trailer inspection (preserving nonzero gen).
         if let Ok(base_info) = inspect_pdf_base_xref(base_pdf, self.limits) {
             if let Some(info_oid) = base_info.info_ref {
@@ -3505,6 +3728,16 @@ impl EditSession {
                 &self.current.overlays,
                 &mut created_ocgs,
                 Some(base_xref),
+                self.limits,
+            )?;
+        }
+
+        if !self.current.form_edits.is_empty() {
+            apply_form_values_to_builder(
+                base_doc,
+                &mut builder,
+                &self.current.form_edits,
+                None,
                 self.limits,
             )?;
         }

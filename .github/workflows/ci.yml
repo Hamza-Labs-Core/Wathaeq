@@ -68,3 +68,29 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans sources
+  external-reader-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Poppler (external CI verifier) and font/window dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev fonts-dejavu-core
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install pdfjs-dist (Apache-2.0) in /tmp for external reader verification
+        run: npm --prefix /tmp/pdfjs-check install --no-save pdfjs-dist@4.10.38
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify filled Arabic AcroForm PDF in both Poppler and pdf.js
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p wathaeq-core --test forms generate_ci_sample_filled_form_pdf -- --ignored --nocapture --test-threads=1
+          PDFJS_MJS=/tmp/pdfjs-check/node_modules/pdfjs-dist/legacy/build/pdf.mjs node scripts/verify_external_readers.mjs \
+            /tmp/wathaeq-ci-filled-form.pdf \
+            --expect-annots 4 \
+            --expect-field "FullName=أحمد السلام العلي" \
+            --expect-field "City=Riyadh"

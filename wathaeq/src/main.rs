@@ -42,10 +42,10 @@ use wathaeq_core::{
     merge_sources, parse_page_list_ordered, parse_page_selection, sanitize_external_url,
     split_by_bookmarks, split_by_ranges, split_by_size, split_every_n,
     strip_wathaeq_overlays_with_options, write_atomic, write_atomic_create_new,
-    write_atomic_stream, BatesConfig, CropSpec,
-    Document, EditSession, Error, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput,
-    NUpLayout, OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle,
-    PageSize, PrintOptions, PrintScale, SaveMode, SaveOptions, TextExportFormat, WatermarkConfig,
+    write_atomic_stream, BatesConfig, CropSpec, Document, EditSession, Error, FormFieldKind,
+    FormValue, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput, NUpLayout,
+    OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle, PageSize,
+    PrintOptions, PrintScale, SaveMode, SaveOptions, TextExportFormat, WatermarkConfig,
     WatermarkContent,
 };
 use wathaeq_render::{
@@ -65,7 +65,7 @@ const APP: &str = "Wathaeq · وثائق";
 const USAGE: &str = "Usage:
   wathaeq [--lang=ar|en] [--password <pw>] [file.pdf]
   wathaeq [--lang=ar|en] [--password <pw>] --render-png out.png [--page 1] [--scale 2.0] <file.pdf>
-  wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose> [options]";
+  wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose|fill-form> [options]";
 
 const SUBCOMMANDS: &[&str] = &[
     "rotate",
@@ -84,6 +84,7 @@ const SUBCOMMANDS: &[&str] = &[
     "export-text",
     "extract-images",
     "impose",
+    "fill-form",
 ];
 
 fn is_password_flag_token(arg: &str) -> bool {
@@ -813,6 +814,10 @@ fn allowed_flags_for(subcmd: &str) -> &'static [&'static str] {
             "--landscape", "--scale", "--no-annotations", "--grayscale", "--margin",
             "--allow-decrypt",
         ],
+        "fill-form" => &[
+            "-o", "--password", "--set", "--incremental", "--compact", "--allow-decrypt",
+            "--allow-break-signatures", "--overwrite", "--rtl",
+        ],
         _ => &[],
     }
 }
@@ -894,6 +899,9 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
     let mut src_pages_spec: Option<String> = None;
     let mut start_page: usize = 1;
     let mut label_style_str = "decimal".to_string();
+    let mut form_sets: Vec<(String, String)> = Vec::new();
+    let mut allow_break_signatures = false;
+    let mut overwrite_original = false;
     let mut raw_inputs: Vec<String> = Vec::new();
 
     while let Some(arg) = iter.next() {
@@ -1154,6 +1162,22 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             "--style" => {
                 used_flags.push("--style");
                 label_style_str = next_flag_val(&mut iter, "--style")?;
+            }
+            "--set" => {
+                used_flags.push("--set");
+                let kv = next_text_flag_val(&mut iter, "--set")?;
+                let Some((k, v)) = kv.split_once('=') else {
+                    return Err("invalid --set value (expected NAME=VALUE)".to_string());
+                };
+                form_sets.push((k.to_string(), v.to_string()));
+            }
+            "--allow-break-signatures" => {
+                used_flags.push("--allow-break-signatures");
+                allow_break_signatures = true;
+            }
+            "--overwrite" => {
+                used_flags.push("--overwrite");
+                overwrite_original = true;
             }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other if other.starts_with('-') => {
@@ -1856,6 +1880,58 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             } else {
                 format!("Generated {n_up}-up print PDF")
             })
+        }
+        "fill-form" => {
+            let inp = require_single_input(subcmd, &inputs)?;
+            if !overwrite_original {
+                check_output_not_input(&inputs, &out_path)?;
+            }
+            if form_sets.is_empty() {
+                return Err("fill-form requires at least one --set NAME=VALUE".to_string());
+            }
+            let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
+            let mut session = EditSession::open_with_password(bytes, &password, limits)
+                .map_err(|e| e.to_string())?;
+            let insp = session.form_inspection();
+            for (name, val) in &form_sets {
+                let field = insp
+                    .fields
+                    .iter()
+                    .find(|f| &f.name == name)
+                    .ok_or_else(|| format!("form field not found: {name}"))?;
+                let typed = match &field.kind {
+                    FormFieldKind::Checkbox { .. } => FormValue::Bool(matches!(
+                        val.trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    )),
+                    FormFieldKind::Radio { .. } | FormFieldKind::Choice { .. } => {
+                        FormValue::Choice(val.clone())
+                    }
+                    _ => FormValue::Text(val.clone()),
+                };
+                session
+                    .set_form_value(name, typed)
+                    .map_err(|e| e.to_string())?;
+            }
+            let same_target = same_file_target(inp, &out_path);
+            let impact = session
+                .save_to_path_verified(
+                    &out_path,
+                    save_options,
+                    overwrite_original && same_target,
+                    allow_break_signatures,
+                )
+                .map_err(|e| e.to_string())?;
+            let summary = if impact.is_lossless() {
+                format!("Filled {} form field(s)", form_sets.len())
+            } else {
+                format!(
+                    "Filled {} form field(s) — {}",
+                    form_sets.len(),
+                    impact.plain_summary(rtl)
+                )
+            };
+            Ok(summary)
         }
         _ => Err(format!("unknown subcommand\n{USAGE}")),
     }

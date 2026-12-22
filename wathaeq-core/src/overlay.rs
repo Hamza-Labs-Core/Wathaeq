@@ -2250,6 +2250,119 @@ pub(crate) fn signature_line(
     ))
 }
 
+/// Render a single-line or multi-line form field value into self-contained PDF appearance
+/// resources + content operators with full Arabic contextual joining, Lam-Alef ligatures,
+/// BiDi reordering, and `/ToUnicode` CMaps so Arabic form values display accurately in
+/// Poppler, pdf.js, Acrobat, Chrome, and Preview.
+///
+/// `quadding`: `0` = left, `1` = center, `2` = right (auto-right when `rtl_hint` is `true` and
+/// `quadding == 0` with Arabic text).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn form_field_appearance(
+    builder: &mut PdfBuilder,
+    text: &str,
+    width: f64,
+    height: f64,
+    quadding: i32,
+    rtl_hint: bool,
+    multiline: bool,
+) -> Result<(PdfVal, String)> {
+    let trimmed = text.trim_end_matches('\r');
+    if trimmed.is_empty() {
+        return Ok((PdfVal::Dict(Vec::new()), String::new()));
+    }
+    let has_arabic = trimmed.chars().any(|c| arabic_forms(c).is_some());
+    let effective_rtl = rtl_hint || has_arabic;
+    let effective_align = if quadding == 2 || (quadding == 0 && effective_rtl) {
+        2
+    } else if quadding == 1 {
+        1
+    } else {
+        0
+    };
+
+    let latin = if !effective_rtl && is_pure_ascii_printable(trimmed) {
+        builder.try_add_object(PdfVal::Dict(vec![
+            (b"Type".to_vec(), PdfVal::name(b"Font")),
+            (b"Subtype".to_vec(), PdfVal::name(b"Type1")),
+            (b"BaseFont".to_vec(), PdfVal::name(b"Helvetica")),
+            (b"Encoding".to_vec(), PdfVal::name(b"WinAnsiEncoding")),
+        ]))?
+    } else {
+        0
+    };
+
+    let pad_x = (width * 0.04).clamp(2.0, 6.0);
+    let inner_w = (width - pad_x * 2.0).max(4.0);
+    let raw_lines: Vec<&str> = if multiline {
+        trimmed.lines().take(64).collect()
+    } else {
+        vec![trimmed.lines().next().unwrap_or(trimmed)]
+    };
+
+    let mut fonts: Vec<(Vec<u8>, PdfVal)> = Vec::new();
+    let mut ops = String::from("q\n0 0 0 rg\n");
+    let mut cache = SharedCustomFontCache::default();
+    let mut slot_seq = 0usize;
+
+    let base_fs = if multiline {
+        (height / (raw_lines.len().max(1) as f64 * 1.45)).clamp(8.0, 12.0)
+    } else {
+        (height * 0.62).clamp(8.0, 14.0)
+    };
+    let leading = base_fs * 1.32;
+
+    for (line_idx, raw_line) in raw_lines.iter().enumerate() {
+        if raw_line.is_empty() {
+            continue;
+        }
+        let prepared = prepare_overlay_text(
+            builder,
+            latin,
+            raw_line,
+            1.0,
+            effective_rtl,
+            None,
+            &mut cache,
+            &mut slot_seq,
+        )?;
+        prepared.push_fonts_into(&mut fonts);
+
+        let bottom = prepared.vertical[0].min(-0.30);
+        let top = prepared.vertical[1].max(if has_arabic { 1.10 } else { 0.90 });
+        let fit_fs = if prepared.width_pt > 0.01 {
+            (inner_w / prepared.width_pt).min(base_fs)
+        } else {
+            base_fs
+        }
+        .min((height * 0.90) / (top - bottom).max(0.5))
+        .max(5.0);
+
+        let rendered_w = fit_fs * prepared.width_pt;
+        let x = match effective_align {
+            2 => (width - pad_x - rendered_w).max(pad_x),
+            1 => ((width - rendered_w) * 0.5).max(pad_x),
+            _ => pad_x,
+        };
+        let y = if multiline {
+            (height - pad_x - fit_fs * top - (line_idx as f64) * leading).max(2.0)
+        } else {
+            ((height - fit_fs * (top + bottom)) * 0.5).max(2.0)
+        };
+        ops.push_str(&prepared.emit_bt_ops(fit_fs as f32, x, y));
+    }
+    ops.push_str("Q\n");
+
+    // Deduplicate font keys while preserving order.
+    let mut dedup_fonts: Vec<(Vec<u8>, PdfVal)> = Vec::new();
+    for (k, v) in fonts {
+        if !dedup_fonts.iter().any(|(ek, _)| ek == &k) {
+            dedup_fonts.push((k, v));
+        }
+    }
+    Ok((PdfVal::Dict(dedup_fonts), ops))
+}
+
 /// Prepare `text` using either:
 /// 1. User-supplied TrueType `font_bytes` (shared `/Type0 /Identity-H` + OpenType `GSUB` shaping),
 /// 2. Standard `/Type1 /Helvetica` when `text` is pure printable ASCII, or

@@ -4,6 +4,7 @@
 import { AboutSlint, Button, Palette } from "std-widgets.slint";
 import {
     AttachmentEntry,
+    FormFieldEntry,
     HighlightBox,
     OrganizerCard,
     OutlineEntry,
@@ -165,6 +166,10 @@ export component ViewerWindow inherits Window {
     in property <[AttachmentEntry]> attachments <=> view.attachments;
     in property <[SignatureEntry]> signatures <=> view.signatures;
     in property <[OrganizerCard]> organizer-cards <=> view.organizer-cards;
+    in property <[FormFieldEntry]> form-fields <=> view.form-fields;
+    in property <bool> forms-has-scripts <=> view.forms-has-scripts;
+    in property <string> forms-script-notice <=> view.forms-script-notice;
+    in property <bool> doc-signed <=> view.doc-signed;
     in-out property <bool> organize-mode <=> view.organize-mode;
     in-out property <bool> inspector-open <=> view.inspector-open;
     in property <int> selected-count <=> view.selected-count;
@@ -248,6 +253,9 @@ export component ViewerWindow inherits Window {
     callback rtl-changed <=> view.rtl-changed;
     callback toggle-outline <=> view.toggle-outline;
     callback unlock-password <=> view.unlock-password;
+    callback set-form-text <=> view.set-form-text;
+    callback set-form-check <=> view.set-form-check;
+    callback set-form-choice <=> view.set-form-choice;
     callback open-document <=> view.open-document;
     callback confirm-link <=> view.confirm-link;
     callback link(string);

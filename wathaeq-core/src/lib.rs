@@ -13,6 +13,7 @@
 pub mod document;
 pub mod error;
 pub mod export;
+pub mod forms;
 pub mod image_io;
 pub mod limits;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
@@ -32,6 +33,10 @@ pub use error::{Error, Result};
 pub use export::{
     compute_booklet_spreads, export_text, export_text_to_writer, extract_embedded_images,
     impose_for_print, ExtractedImage, NUpLayout, PrintOptions, PrintScale, TextExportFormat,
+};
+pub use forms::{
+    read_form_fields, FormField, FormFieldKind, FormInspection, FormValue, MAX_CHOICE_OPTIONS,
+    MAX_FORM_FIELDS, MAX_FORM_VALUE_BYTES,
 };
 pub use image_io::{
     decode_image, encode_jpeg, encode_png, encode_webp_lossless, DecodedImage, ImageColor,
@@ -66,5 +71,10 @@ pub use signature::{
 };
 pub use text::{Caret, GlyphBox, PageText};
 #[cfg(not(target_arch = "wasm32"))]
-pub use writer::{write_atomic, write_atomic_create_new, write_atomic_stream};
-pub use writer::{PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions};
+pub use writer::{
+    write_atomic, write_atomic_create_new, write_atomic_stream, write_verified_atomic,
+};
+pub use writer::{
+    PdfBuilder, PdfCopier, PdfVal, SaveImpactReport, SaveLossWarning, SaveMode, SaveOptions,
+    SourceFingerprint,
+};

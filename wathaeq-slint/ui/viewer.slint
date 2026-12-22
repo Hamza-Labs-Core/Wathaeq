@@ -58,6 +58,19 @@ export struct OrganizerCard {
     selected: bool,
 }
 
+export struct FormFieldEntry {
+    name: string,
+    label: string,
+    page: int,
+    kind: int, // 0=Text, 1=Checkbox, 2=Radio, 3=Choice, 4=SignatureReadOnly
+    value: string,
+    checked: bool,
+    options-text: string,
+    read-only: bool,
+    required: bool,
+    rtl: bool,
+}
+
 // A small text chip for a value, kept as text because the value is the label: an angle, a page
 // label style, an image format, a resolution, a selection preset. Every action and state of the
 // viewer is an icon with a tooltip instead (`IconButton`, `StateIcon`). `tip`, when given, is the
@@ -210,6 +223,10 @@ export component WathaeqViewer inherits Rectangle {
     in property <[AttachmentEntry]> attachments;
     in property <[SignatureEntry]> signatures;
     in property <[OrganizerCard]> organizer-cards;
+    in property <[FormFieldEntry]> form-fields;
+    in property <bool> forms-has-scripts: false;
+    in property <string> forms-script-notice: "";
+    in property <bool> doc-signed: false;
 
     // Phase 2 Organizer, Overlays & Export state
     in-out property <bool> organize-mode: false;
@@ -334,6 +351,13 @@ export component WathaeqViewer inherits Rectangle {
             : "Page " + (page + 1) + " is incomplete";
     }
 
+    // Single centralized colour function for all display-only page overlays (highlights, notes,
+    // form-field focus markers, visual signatures) so dark-page view adjusts display colours
+    // in one place while saved PDF colours never depend on view mode.
+    public pure function page-overlay-color(kind: int, base: color, alpha: float) -> color {
+        return base.transparentize(1.0 - clamp(alpha, 0.0, 1.0));
+    }
+
     // Callbacks wired by `wathaeq_slint::Session` or host (`Bareed`)
     pure callback raster(int, float, bool, int) -> image;
     pure callback partial(int, float, bool, int) -> bool;
@@ -357,6 +381,10 @@ export component WathaeqViewer inherits Rectangle {
     callback check-updates();
     // Host-wired document open request from the empty-viewer welcome state.
     callback open-document(string);
+    // Interactive AcroForm filling callbacks (never executes embedded PDF scripts)
+    callback set-form-text(string, string);
+    callback set-form-check(string, bool);
+    callback set-form-choice(string, string);
 
     // Phase 2 Organizer, Overlays, Save & Export callbacks
     callback toggle-page-select(int, bool, bool);
@@ -556,6 +584,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "outline" { root.sidebar-open = true; root.sidebar-tab = 1; }
         else if id == "attachments" { root.sidebar-open = true; root.sidebar-tab = 2; }
         else if id == "signatures" { root.sidebar-open = true; root.sidebar-tab = 3; }
+        else if id == "forms" { root.sidebar-open = true; root.sidebar-tab = 4; }
         else if id == "reader" { root.organize-mode = false; }
         else if id == "organize" { root.organize-mode = true; }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
@@ -630,6 +659,11 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.modifiers.control && (e.text == "f" || e.text == "F" || e.text == "ب") {
+                if e.modifiers.shift {
+                    root.sidebar-open = true;
+                    root.sidebar-tab = 4;
+                    return accept;
+                }
                 query.focus();
                 return accept;
             }
@@ -1535,6 +1569,13 @@ export component WathaeqViewer inherits Rectangle {
                                 checked: root.sidebar-tab == 3;
                                 clicked => { root.sidebar-tab = 3; }
                             }
+                            IconButton {
+                                icon: InsertIcons.text-box;
+                                text: root.rtl ? "حقول النموذج" : "Form fields";
+                                shortcut: "Ctrl+Shift+F";
+                                checked: root.sidebar-tab == 4;
+                                clicked => { root.sidebar-tab = 4; }
+                            }
                         }
                     }
 
@@ -1743,6 +1784,170 @@ export component WathaeqViewer inherits Rectangle {
                                     color: root.ink-muted;
                                     overflow: elide;
                                 }
+                            }
+                        }
+                    }
+
+                    // Tab 4: Interactive AcroForm Fields (Arabic RTL-ready, zero script execution)
+                    if root.sidebar-tab == 4: VerticalLayout {
+                        vertical-stretch: 1;
+                        padding: 8px;
+                        spacing: 8px;
+
+                        if root.forms-has-scripts: Rectangle {
+                            border-radius: 6px;
+                            background: root.page-overlay-color(5, root.accent-amber, 0.14);
+                            border-width: 1px;
+                            border-color: root.accent-amber;
+
+                            HorizontalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+                                StateIcon {
+                                    state: StateKind.warning;
+                                    color: root.accent-amber;
+                                    text: root.forms-script-notice;
+                                }
+                                Text {
+                                    text: root.forms-script-notice;
+                                    font-size: 11px;
+                                    color: root.ink-primary;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        if root.doc-signed && root.dirty: Rectangle {
+                            border-radius: 6px;
+                            background: root.page-overlay-color(5, root.accent-amber, 0.14);
+                            border-width: 1px;
+                            border-color: root.accent-amber;
+
+                            Text {
+                                x: 8px;
+                                y: 6px;
+                                width: parent.width - 16px;
+                                text: root.rtl
+                                    ? "هذا الملف موقّع رقمياً — سيُحفظ كنُسخة تراكمية للحفاظ على التوقيع الأصلي."
+                                    : "Digitally signed PDF — edits save as an incremental copy to keep original signatures intact.";
+                                font-size: 11px;
+                                color: root.ink-primary;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        if root.form-fields.length == 0: Text {
+                            text: root.rtl
+                                ? "لا توجد حقول نموذج تفاعلية في هذا المستند."
+                                : "No interactive form fields in this document.";
+                            font-size: 12px;
+                            color: root.ink-muted;
+                            wrap: word-wrap;
+                        }
+
+                        if root.form-fields.length > 0: ListView {
+                            vertical-stretch: 1;
+                            for field in root.form-fields: Rectangle {
+                                height: field.kind == 1 ? 56px : 78px;
+                                width: root.sidebar-w - 20px;
+                                border-radius: 6px;
+                                background: root.bg-chip;
+                                border-width: 1px;
+                                border-color: root.border-hairline;
+
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text {
+                                            text: field.label + (field.required ? " *" : "");
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: root.ink-primary;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        ToolBtn {
+                                            label: (field.page + 1);
+                                            tip: root.rtl ? "الانتقال إلى الصفحة" : "Jump to page";
+                                            clicked => { root.jump(field.page, 0); }
+                                        }
+                                    }
+
+                                    if field.kind == 0 || field.kind == 3: LineEdit {
+                                        height: 30px;
+                                        enabled: !field.read-only && !root.update-installing;
+                                        text: field.value;
+                                        placeholder-text: field.kind == 3 && field.options-text != ""
+                                            ? field.options-text
+                                            : (field.rtl ? "أدخل القيمة…" : "Enter value…");
+                                        accessible-label: field.label;
+                                        accepted(val) => {
+                                            if field.kind == 3 {
+                                                root.set-form-choice(field.name, val);
+                                            } else {
+                                                root.set-form-text(field.name, val);
+                                            }
+                                        }
+                                    }
+
+                                    if field.kind == 1: HorizontalLayout {
+                                        spacing: 6px;
+                                        ToolBtn {
+                                            label: field.checked
+                                                ? (root.rtl ? "✓ محدد" : "✓ Checked")
+                                                : (root.rtl ? "غير محدد" : "Unchecked");
+                                            active: field.checked;
+                                            enabled: !field.read-only && !root.update-installing;
+                                            tip: field.label;
+                                            clicked => { root.set-form-check(field.name, !field.checked); }
+                                        }
+                                    }
+
+                                    if field.kind == 2: LineEdit {
+                                        height: 30px;
+                                        enabled: !field.read-only && !root.update-installing;
+                                        text: field.value;
+                                        placeholder-text: field.options-text;
+                                        accessible-label: field.label;
+                                        accepted(val) => { root.set-form-choice(field.name, val); }
+                                    }
+
+                                    if field.kind == 4: Text {
+                                        text: root.rtl
+                                            ? "حقل توقيع شهادة رقمية (للقراءة فقط)"
+                                            : "Certificate signature field (read-only)";
+                                        font-size: 10px;
+                                        color: root.ink-muted;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.form-fields.length > 0: HorizontalLayout {
+                            spacing: 6px;
+                            IconButton {
+                                icon: EditIcons.undo;
+                                text: root.rtl ? "تراجع" : "Undo";
+                                shortcut: "Ctrl+Z";
+                                enabled: root.can-undo && !root.update-installing;
+                                clicked => { root.organize-undo(); }
+                            }
+                            IconButton {
+                                icon: EditIcons.redo;
+                                text: root.rtl ? "إعادة" : "Redo";
+                                shortcut: "Ctrl+Y";
+                                enabled: root.can-redo && !root.update-installing;
+                                clicked => { root.organize-redo(); }
+                            }
+                            IconLabelButton {
+                                icon: AppIcons.save;
+                                label: root.rtl ? "حفظ نسخة…" : "Save copy…";
+                                primary: true;
+                                enabled: root.dirty && !root.update-installing;
+                                clicked => { root.organize-save(root.save-compact, root.allow-decrypt-save); }
                             }
                         }
                     }

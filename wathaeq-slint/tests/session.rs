@@ -710,3 +710,68 @@ fn round4_cropbox_view_rotation_atomic_merge_bookmarks_queue_cap_and_truncated_o
     );
     assert_eq!(p_sess.merge_queue().len(), 1);
 }
+
+#[test]
+fn session_forms_arabic_fill_undo_and_script_ignore_notice() {
+    use wathaeq_core::{read_form_fields, Document, FormValue, SaveMode};
+
+    let mut pdf = Pdf::new();
+    let cat_ref = Ref::new(1);
+    let pages_ref = Ref::new(2);
+    let page_ref = Ref::new(3);
+    let field_ref = Ref::new(4);
+    let acro_ref = Ref::new(5);
+    {
+        let mut cat = pdf.indirect(cat_ref).dict();
+        cat.pair(Name(b"Type"), Name(b"Catalog"));
+        cat.pair(Name(b"Pages"), pages_ref);
+        cat.pair(Name(b"AcroForm"), acro_ref);
+    }
+    pdf.pages(pages_ref).kids([page_ref]).count(1);
+    {
+        let mut p = pdf.indirect(page_ref).dict();
+        p.pair(Name(b"Type"), Name(b"Page"));
+        p.pair(Name(b"Parent"), pages_ref);
+        p.insert(Name(b"MediaBox"))
+            .array()
+            .items([0.0f32, 0.0, 400.0, 400.0]);
+        p.insert(Name(b"Annots")).array().item(field_ref);
+    }
+    {
+        let mut f = pdf.indirect(field_ref).dict();
+        f.pair(Name(b"Type"), Name(b"Annot"));
+        f.pair(Name(b"Subtype"), Name(b"Widget"));
+        f.pair(Name(b"FT"), Name(b"Tx"));
+        f.pair(Name(b"T"), Str(b"Applicant"));
+        f.pair(Name(b"Q"), 2i32);
+        f.insert(Name(b"Rect"))
+            .array()
+            .items([80.0f32, 300.0, 320.0, 330.0]);
+        f.pair(Name(b"P"), page_ref);
+    }
+    {
+        let mut af = pdf.indirect(acro_ref).dict();
+        af.insert(Name(b"Fields")).array().item(field_ref);
+        af.insert(Name(b"CO")).array().item(field_ref);
+    }
+
+    let mut sess = Session::open_with_limits(pdf.finish(), Limits::standalone(), "f.pdf".to_string())
+        .expect("open form");
+    let (entries, has_scripts, notice_ar) = sess.form_field_entries(true);
+    assert_eq!(entries.len(), 1);
+    assert!(has_scripts);
+    assert!(notice_ar.contains("تجاهل"));
+
+    sess.set_form_value("Applicant", FormValue::Text("سلمى العلي".to_string()))
+        .unwrap();
+    assert!(sess.organize_undo());
+    assert!(sess.organize_redo());
+
+    let saved = sess.save_edited_bytes(SaveMode::Incremental).unwrap();
+    let reopened = Document::open(saved, Limits::standalone()).unwrap();
+    let after = read_form_fields(&reopened);
+    assert_eq!(
+        after.fields[0].value,
+        FormValue::Text("سلمى العلي".to_string())
+    );
+}

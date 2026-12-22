@@ -53,6 +53,173 @@ pub struct SaveOptions {
     pub allow_decrypt: bool,
 }
 
+/// Cryptographic content fingerprint (length + SHA-256) captured when a PDF is read from disk,
+/// used to guarantee Wathaeq never overwrites a file whose bytes changed since it was opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFingerprint {
+    /// Exact byte length of the source file when read.
+    pub byte_len: usize,
+    /// SHA-256 digest of the source file bytes.
+    pub sha256: [u8; 32],
+}
+
+impl SourceFingerprint {
+    /// Compute a content fingerprint over raw PDF bytes.
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        Self {
+            byte_len: bytes.len(),
+            sha256: sha256_bytes(bytes),
+        }
+    }
+
+    /// Verify that the file currently at `path` still has the exact same bytes as when opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn matches_path(&self, path: &Path) -> std::io::Result<bool> {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() != self.byte_len as u64 {
+            return Ok(false);
+        }
+        let current = std::fs::read(path)?;
+        Ok(Self::of_bytes(&current) == *self)
+    }
+}
+
+/// A plain-language warning describing a PDF feature that would be lost or affected by saving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveLossWarning {
+    /// Stable machine-readable code (e.g. `"encryption-removed"`, `"signatures-invalidated"`).
+    pub code: &'static str,
+    /// `true` when the save would destructively drop or invalidate a security/content feature.
+    pub critical: bool,
+    /// Plain English explanation shown before writing.
+    pub message_en: String,
+    /// Plain Arabic explanation shown before writing.
+    pub message_ar: String,
+}
+
+/// Pre-save inspection report naming in plain words anything that would be lost or affected
+/// before bytes are written to disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveImpactReport {
+    /// Ordered list of plain-language warnings (empty when the save is completely lossless).
+    pub warnings: Vec<SaveLossWarning>,
+    /// `true` if saving requires explicit consent to write decrypted output.
+    pub requires_decrypt_consent: bool,
+    /// `true` if the chosen save options would invalidate existing digital signatures.
+    pub breaks_signatures: bool,
+    /// `true` if the base document contains any digital signature fields.
+    pub has_digital_signatures: bool,
+}
+
+impl SaveImpactReport {
+    /// `true` when no features are lost or degraded by this save.
+    pub fn is_lossless(&self) -> bool {
+        self.warnings.is_empty()
+    }
+
+    /// Plain-language summary joined by `" · "` in Arabic (`arabic = true`) or English.
+    pub fn plain_summary(&self, arabic: bool) -> String {
+        self.warnings
+            .iter()
+            .map(|w| {
+                if arabic {
+                    w.message_ar.as_str()
+                } else {
+                    w.message_en.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 (zero external crates, `#![forbid(unsafe_code)]`, `wasm32`-clean).
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let (blocks, rem) = input.as_chunks::<64>();
+    let compress = |h: &mut [u32; 8], chunk: &[u8]| {
+        let mut w = [0u32; 64];
+        for (i, word) in w[..16].iter_mut().enumerate() {
+            *word = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    };
+    for chunk in blocks {
+        compress(&mut h, chunk);
+    }
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail = if rem.len() < 56 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut h, &tail[..64]);
+    if total_tail == 128 {
+        compress(&mut h, &tail[64..128]);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 /// Owned PDF object representation used by the lossless writer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PdfVal {
@@ -1871,6 +2038,144 @@ where
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_stream(out_path, |w| w.write_all(bytes))
+}
+
+/// Write `bytes` to a sibling temporary file, flush & `sync_all()`, re-read and verify the
+/// temporary file with `verify_fn`, and ONLY then atomically rename it onto `out_path`.
+///
+/// When `expected_source_fp` is `Some(fp)`, verifies that `out_path` on disk still matches `fp`
+/// BOTH before writing and right before replacing, guaranteeing Wathaeq never overwrites a file
+/// whose bytes changed since it was read. On any verification or I/O error, the temporary file
+/// is removed and the original file at `out_path` remains completely untouched.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_verified_atomic<F>(
+    out_path: &Path,
+    bytes: &[u8],
+    expected_source_fp: Option<&SourceFingerprint>,
+    verify_fn: F,
+) -> Result<()>
+where
+    F: FnOnce(&[u8]) -> Result<()>,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static VERIFY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(fp) = expected_source_fp {
+        match fp.matches_path(out_path) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(Error::SourceModifiedOnDisk(
+                    "the file on disk changed after it was opened; save to a new copy instead"
+                        .to_string(),
+                ));
+            }
+            Err(err) => {
+                return Err(Error::SourceModifiedOnDisk(format!(
+                    "could not verify original file on disk ({:?})",
+                    err.kind()
+                )));
+            }
+        }
+    }
+
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wathaeq");
+    let pid = std::process::id();
+    let seq = VERIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+
+    let mut created: Option<(PathBuf, File)> = None;
+    for attempt in 0u32..64 {
+        let candidate =
+            parent.join(format!(".{stem}.wathaeq-verify-{pid}-{seq}-{nanos}-{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                created = Some((candidate, f));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(Error::VerificationFailed(format!(
+                    "could not create temporary file ({:?})",
+                    err.kind()
+                )));
+            }
+        }
+    }
+    let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+        Error::VerificationFailed("could not allocate unique temporary file".to_string())
+    })?;
+
+    if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::VerificationFailed(format!(
+            "failed to write temporary file ({:?})",
+            err.kind()
+        )));
+    }
+    drop(tmp_file);
+
+    // Re-read the temporary file from disk and run full structural verification BEFORE replacing.
+    let persisted = match std::fs::read(&tmp_path) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Error::VerificationFailed(format!(
+                "could not re-read temporary file ({:?})",
+                err.kind()
+            )));
+        }
+    };
+    if persisted != bytes {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::VerificationFailed(
+            "persisted temporary bytes did not match serialized PDF".to_string(),
+        ));
+    }
+    if let Err(err) = verify_fn(&persisted) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(match err {
+            Error::VerificationFailed(_) => err,
+            other => Error::VerificationFailed(other.to_string()),
+        });
+    }
+
+    // Re-verify the original on disk immediately before renaming so external edits are never lost.
+    if let Some(fp) = expected_source_fp {
+        match fp.matches_path(out_path) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(Error::SourceModifiedOnDisk(
+                    "the file on disk changed before save completed; original left untouched"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, out_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::VerificationFailed(format!(
+            "could not atomically publish verified file ({:?})",
+            err.kind()
+        )));
+    }
+    Ok(())
 }
 
 /// Atomically publish `bytes` to a brand-new `out_path` WITHOUT replacing any existing file.
