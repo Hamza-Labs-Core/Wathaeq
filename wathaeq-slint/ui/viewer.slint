@@ -246,6 +246,7 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <string> select-range-text: "";
 
     // Interactive view state
+    in property <bool> standalone;
     in-out property <bool> dark: false;
     in-out property <bool> invert-paper: false;
     in-out property <bool> rtl: false;
@@ -401,6 +402,7 @@ export component WathaeqViewer inherits Rectangle {
     // Wathaeq's own accent, also inside a host app with another accent (Bareed), so the viewer
     // looks the same wherever it is embedded.
     private property <color> accent-blue: Accents.wathaeq;
+    private property <color> accent-label: Tokens.dark && root.standalone ? Tokens.accent-ink : root.accent-blue;
     private property <color> accent-green: Tokens.valid-ink;
     private property <color> accent-amber: Tokens.warn-ink;
     private property <color> accent-coral: Tokens.err-ink;
@@ -1564,7 +1566,7 @@ export component WathaeqViewer inherits Rectangle {
                                     border-radius: 4px;
                                     background: root.bg-thumb;
                                     border-width: root.current-page == i + 1 ? 2px : 1px;
-                                    border-color: root.current-page == i + 1 ? root.accent-blue : root.border-thumb;
+                                    border-color: root.current-page == i + 1 ? root.accent-label : root.border-thumb;
                                     clip: true;
 
                                     Image {
@@ -1605,7 +1607,7 @@ export component WathaeqViewer inherits Rectangle {
                                     text: (i + 1);
                                     font-size: 11px;
                                     font-weight: root.current-page == i + 1 ? 600 : 400;
-                                    color: root.current-page == i + 1 ? root.accent-blue : root.ink-muted;
+                                    color: root.current-page == i + 1 ? root.accent-label : root.ink-muted;
                                     horizontal-alignment: center;
                                 }
                             }
@@ -1782,7 +1784,7 @@ export component WathaeqViewer inherits Rectangle {
                                         : (root.selected-count + " selected of " + root.organizer-cards.length + " pages");
                                     font-size: 11px;
                                     font-weight: 600;
-                                    color: root.accent-blue;
+                                    color: root.accent-label;
                                     vertical-alignment: center;
                                 }
                             }

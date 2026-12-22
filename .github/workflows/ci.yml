@@ -24,6 +24,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -j 4
       - run: cargo test --release --locked -j 4
+      - name: Render website samples at 1440x900
+        if: runner.os == 'Linux'
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+          WATHAEQ_SHOTS: ${{ runner.temp }}/website
+        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --features slint/renderer-software -- --ignored
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: runner.os == 'Linux'
+        with:
+          name: wathaeq-website
+          path: |
+            ${{ runner.temp }}/website/viewer-??-dark.png
+            ${{ runner.temp }}/website/viewer-??-light.png
+          if-no-files-found: error
       - run: cargo clippy --release --locked -j 4 --workspace --all-targets -- -D warnings
   wasm32-check:
     runs-on: ubuntu-latest

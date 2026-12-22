@@ -2049,6 +2049,7 @@ fn new_window_inner_with_spawner(
     use maktab_kit::{snap, suite, window};
 
     let win = ViewerWindow::new()?;
+    win.global::<Tokens>().set_document_chrome(true);
     win.global::<Tokens>().set_accent(APP.accent());
     win.set_commands(Rc::new(VecModel::from(palette_items())).into());
     win.set_installed(suite::installed_model(APP));
