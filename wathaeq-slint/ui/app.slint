@@ -460,6 +460,17 @@ export component ViewerWindow inherits Window {
         enabled: root.custom-chrome && !root.maximized;
         chrome(action) => { root.chrome(action); }
     }
+    // Expand only the PDF menu hint, leaving the shared accessible name intact.
+    private property <string> tooltip-label: TooltipState.text;
+    changed tooltip-label => {
+        if PageView.available && (self.tooltip-label == "Page view" || self.tooltip-label == "عرض الصفحة") {
+            TooltipState.request(TooltipState.owner,
+                root.rtl ? "عرض الصفحة: تبقى بعض الصفحات بيضاء بسبب التدرجات اللونية أو الشفافية."
+                         : "Page view: Some pages with gradients or transparency stay white.",
+                TooltipState.anchor-x, TooltipState.anchor-y, TooltipState.anchor-width,
+                TooltipState.anchor-height, TooltipState.visible);
+        }
+    }
     // The window's one tooltip bubble, for every icon button and state icon, above everything.
     TooltipLayer {
         width: 100%;

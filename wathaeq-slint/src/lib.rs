@@ -1282,9 +1282,7 @@ impl Session {
             &render_cache,
         )
         .ok()?;
-        let mut rendered = rendered;
-        paper::apply(&self.doc, key, &mut rendered, &cancel);
-        let pixels = rendered_to_pixels(&rendered);
+        let pixels = paper::pixels(&self.doc, key, &rendered, &cancel);
         let partial = rendered.partial;
         cache.insert(key, pixels.clone(), partial, &pinned);
         if !thumbnail {
@@ -2724,7 +2722,7 @@ fn bind_session_inner(
                             invert_paper: job.invert_paper,
                             ..Default::default()
                         };
-                        let mut res = render_checked_with_cache(
+                        let res = render_checked_with_cache(
                             &doc_arc,
                             job.page,
                             job.scale(),
@@ -2732,18 +2730,12 @@ fn bind_session_inner(
                             &stop,
                             &render_cache,
                         );
-                        if let Ok(ref mut page) = res {
-                            paper::apply(&doc_arc, job, page, &stop);
-                        }
-                        if let Ok(mut guard) = worker_queue.lock() {
-                            guard.finish_for_epoch(epoch, gen, job);
-                        }
                         let outcome = match res {
                             Ok(rendered) => RenderOutcome::Ready {
                                 epoch,
                                 gen,
                                 key: job,
-                                pixels: rendered_to_pixels(&rendered),
+                                pixels: paper::pixels(&doc_arc, job, &rendered, &stop),
                                 partial: rendered.partial,
                             },
                             Err(Error::Cancelled) => RenderOutcome::Cancelled {
@@ -2756,6 +2748,9 @@ fn bind_session_inner(
                                 RenderOutcome::Failed { epoch, gen }
                             }
                         };
+                        if let Ok(mut guard) = worker_queue.lock() {
+                            guard.finish_for_epoch(epoch, gen, job);
+                        }
                         let _ = done_tx.send(outcome);
                         let weak_clone = weak_for_worker.clone();
                         let _ = slint::invoke_from_event_loop(move || {

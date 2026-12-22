@@ -7,6 +7,9 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 use wathaeq_core::{encode_png, Limits, SaveMode};
 use wathaeq_slint::{new_window, Session, Tokens};
 
+#[path = "screenshots/visibility.rs"]
+mod visibility;
+
 fn report() -> Vec<u8> {
     sample("report", &[])
 }
@@ -171,7 +174,7 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
     }
     }
     if kind == "arabic" {
-        draw_arabic(&mut pdf, &mut c, font);
+        draw_arabic(&mut pdf, &mut c, font, ARABIC_LINES);
     }
     pdf.stream(stream, &c.finish());
     let bytes = pdf.finish();
@@ -241,6 +244,7 @@ fn screenshots() {
             assert!(black > 10, "{kind}");
         }
     }
+    visibility::check();
     let original = session.save_edited_bytes(SaveMode::Compact).unwrap();
     if !cfg!(debug_assertions) {
         compare_render_times(&dir);
@@ -516,7 +520,7 @@ const ARABIC_LINES: &[(f32, f32, &str)] = &[
 
 // Shape the test document independently of the production overlay writer.
 // Identity-H maps the positioned glyph ids to the original, embedded TTF.
-fn draw_arabic(pdf: &mut Pdf, c: &mut Content, font: Ref) {
+fn draw_arabic(pdf: &mut Pdf, c: &mut Content, font: Ref, lines: &[(f32, f32, &str)]) {
     use pdf_writer::types::{CidFontType, FontFlags, SystemInfo};
     let bytes = include_bytes!("NotoNaskhArabic.ttf");
     let face = harfrust::FontRef::new(bytes).unwrap();
@@ -550,7 +554,7 @@ fn draw_arabic(pdf: &mut Pdf, c: &mut Content, font: Ref) {
         .font_file2(file);
     pdf.stream(file, bytes)
         .pair(Name(b"Length1"), bytes.len() as i32);
-    for &(margin, size, text) in ARABIC_LINES {
+    for &(margin, size, text) in lines {
         let mut buffer = harfrust::UnicodeBuffer::new();
         buffer.push_str(text);
         buffer.guess_segment_properties();

@@ -76,7 +76,51 @@ fn mapped_fill(p: Paper, rgb: Rgb, behind_text: bool) -> Rgb {
     }
 }
 
-pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel: &AtomicBool) {
+// Map into the buffer already needed by Slint. Keep the source raster for
+// an exact rollback without allocating a second full-size scratch buffer.
+pub(super) fn pixels(
+    doc: &Document,
+    key: RenderKey,
+    page: &Rendered,
+    cancel: &AtomicBool,
+) -> super::Pixels {
+    let mut output = super::rendered_to_pixels(page);
+    if key.paper != 0 {
+        apply(doc, key, page, output.make_mut_bytes(), cancel);
+    }
+    output
+}
+
+struct Ramp {
+    k: usize,
+    source: [Pixel; 256],
+    output: [Pixel; 256],
+}
+
+impl Ramp {
+    fn new(blend: Blend) -> Self {
+        let (k, output) = blend.ramp();
+        let (_, source) = Blend {
+            paper: blend.bg,
+            text: blend.ink,
+            ..blend
+        }
+        .ramp();
+        Self { k, source, output }
+    }
+
+    #[inline]
+    fn map(&self, px: Pixel) -> Option<Pixel> {
+        let i = px[self.k] as usize;
+        let expected = self.source[i];
+        // Device colour conversion and fractional coverage round independently.
+        // Never let that tolerance turn a non-background pixel into paper.
+        let fits = (0..3).all(|j| px[j].abs_diff(expected[j]) <= 3);
+        fits.then_some(self.output[i])
+    }
+}
+
+fn apply(doc: &Document, key: RenderKey, page: &Rendered, output: &mut [u8], cancel: &AtomicBool) {
     let Some(p) = key.paper.checked_abs().and_then(theme) else {
         return;
     };
@@ -174,7 +218,7 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
     // neutral ink and paper are eligible. Never invert colour photographs.
     if force && image_area >= 0.78 * area && !has_vectors {
         let gray: [_; 256] = std::array::from_fn(|i| opaque(p.coverage(i as u8)));
-        for px in page.rgba.as_chunks_mut::<4>().0 {
+        for px in output.as_chunks_mut::<4>().0 {
             if px[0] == px[1] && px[1] == px[2] {
                 *px = gray[px[0] as usize];
             }
@@ -210,8 +254,12 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
     let mut fills = HashMap::new();
     let mut dirty = true;
     let mut spans = Vec::new();
-    for (y, row) in page
-        .rgba
+    // A few marks can lie outside the text device's bounds. More than
+    // 2% unexplained coverage suggests artwork or an unsupported composite.
+    let limit = w * h / 50;
+    let mut unknown = 0usize;
+    let mut inks = HashMap::new();
+    for (y, row) in output
         .as_chunks_mut::<4>()
         .0
         .chunks_exact_mut(w)
@@ -289,44 +337,61 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
             if fills.len() >= 1024 {
                 fills.clear();
             }
-            // The outward bounds only select candidate pixels. Derive actual
-            // coverage from the original vector edge, including fractional
-            // row gaps and the portions behind a text run's bounding box.
-            if blend.bg != [255; 3] {
-                let fill = Blend {
+            let white = [255; 4];
+            let paper = opaque(p.page);
+            let bg = opaque(blend.bg);
+            let mapped_bg = opaque(blend.paper);
+            let fill = (bg != white).then(|| {
+                let f = Blend {
                     bg: [255; 3],
                     ink: blend.bg,
                     paper: p.page,
                     text: blend.paper,
                 };
-                let (k, background) = fills.entry(fill).or_insert_with(|| fill.ramp());
-                if !painted {
-                    for px in &mut row[a..b] {
-                        *px = background[px[*k] as usize];
-                    }
+                &*fills.entry(f).or_insert_with(|| Ramp::new(f))
+            });
+            let ink = painted.then(|| &*ramps.entry(blend).or_insert_with(|| Ramp::new(blend)));
+            let span = &mut row[a..b];
+            // Long stretches of white dominate a text page. Compare whole
+            // blocks first, falling back to individual pixels for any marks.
+            let (blocks, tail) = span.as_chunks::<16>();
+            if blocks.iter().all(|block| *block == [white; 16])
+                && tail.iter().all(|&px| px == white)
+            {
+                span.fill(paper);
+                continue;
+            }
+            for px in span {
+                if *px == white {
+                    *px = paper;
+                    continue;
+                }
+                if *px == bg {
+                    *px = mapped_bg;
+                    continue;
+                }
+                let candidate = if type3 && px[0] == px[1] && px[1] == px[2] {
+                    Some(neutral[px[0] as usize])
                 } else {
-                    let (channel, table) = ramps.entry(blend).or_insert_with(|| blend.ramp());
-                    for px in &mut row[a..b] {
-                        *px = if px[*k] > blend.bg[*k] && blend.ink[*k] < blend.bg[*k] {
-                            background[px[*k] as usize]
-                        } else {
-                            table[px[*channel] as usize]
-                        };
+                    ink.and_then(|r| r.map(*px))
+                        .or_else(|| fill.and_then(|r| r.map(*px)))
+                };
+                if let Some(mapped) = candidate {
+                    if mapped != paper && mapped != mapped_bg {
+                        *px = mapped;
+                        continue;
                     }
                 }
-            } else if painted {
-                let (channel, table) = ramps.entry(blend).or_insert_with(|| blend.ramp());
-                for px in &mut row[a..b] {
-                    // A Type 3 glyph program may stroke in black even when
-                    // its outer text object specifies a coloured fill.
-                    *px = if type3 && px[0] == px[1] && px[1] == px[2] {
-                        neutral[px[0] as usize]
-                    } else {
-                        table[px[*channel] as usize]
-                    };
+                unknown += 1;
+                if unknown > limit {
+                    output.copy_from_slice(&page.rgba);
+                    return;
                 }
-            } else {
-                row[a..b].fill(opaque(blend.paper));
+                if inks.len() >= 4096 {
+                    inks.clear();
+                }
+                let rgb = [px[0], px[1], px[2]];
+                *px = *inks.entry(rgb).or_insert_with(|| opaque(p.ink(rgb)));
             }
         }
     }
@@ -335,6 +400,51 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unrecorded_marks_survive_or_restore_the_exact_original() {
+        use pdf_writer::{Pdf, Rect, Ref};
+        use wathaeq_core::Limits;
+        let mut pdf = Pdf::new();
+        let [root, pages, page, stream] = [1, 2, 3, 4].map(Ref::new);
+        pdf.catalog(root).pages(pages);
+        pdf.pages(pages).kids([page]).count(1);
+        pdf.page(page)
+            .parent(pages)
+            .media_box(Rect::new(0., 0., 100., 100.))
+            .contents(stream);
+        pdf.stream(stream, b"0 0 0 RG 10 50 m 90 50 l S");
+        let doc = Document::open(pdf.finish(), Limits::standalone()).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut key = RenderKey::new(0, 1., false, Default::default());
+        for mode in 1..=3 {
+            key.paper = mode;
+            let p = theme(mode).unwrap();
+            let mut raster = Rendered {
+                width: 100,
+                height: 100,
+                rgba: vec![255; 40_000],
+                partial: false,
+                resolution_clamped: false,
+                reasons: vec![],
+            };
+            let mark = [255, 0, 99];
+            // One outside the stroke, another inside its box but off its ramp.
+            for i in [25, 5050] {
+                raster.rgba[i * 4..i * 4 + 4].copy_from_slice(&opaque(mark));
+            }
+            let mapped = pixels(&doc, key, &raster, &stop);
+            assert_eq!(&mapped.as_bytes()[..3], &p.page);
+            for i in [25, 5050] {
+                assert_eq!(&mapped.as_bytes()[i * 4..i * 4 + 3], &p.ink(mark));
+            }
+            assert!(contrast(p.ink(mark), p.page) >= 3.);
+            for px in raster.rgba[36_000..].as_chunks_mut::<4>().0 {
+                *px = opaque(mark);
+            }
+            assert!(pixels(&doc, key, &raster, &stop).as_bytes() == raster.rgba);
+        }
+    }
+
     #[test]
     fn navy_edges_retain_coverage() {
         for p in maktab_kit::paper::THEMES {
