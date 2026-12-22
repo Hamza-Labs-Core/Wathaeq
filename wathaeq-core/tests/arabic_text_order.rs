@@ -467,3 +467,340 @@ fn search_ignores_invisible_bidi_and_joiner_controls() {
     assert_eq!(hits.len(), 1, "search must match across ZWJ/ZWNJ/RLM controls");
     assert_eq!(&haystack[hits[0].start..hits[0].end], haystack);
 }
+
+#[test]
+fn faux_bold_dedup_keeps_distinct_filled_and_stroked_glyphs_at_same_origin() {
+    // Reproducer for 40.pdf: filled 'A' at (10, 300) followed by stroked 'B' (`1 Tr`) at the
+    // EXACT same origin must extract "AB", never deduplicating distinct glyphs.
+    let mut gb = GlyphBuilder::new();
+    let a = gb.encode_chars(&[("A", 667)]);
+    let b = gb.encode_chars(&[("B", 667)]);
+
+    let mut c = Content::new();
+    c.begin_text();
+    c.set_font(Name(b"F1"), 24.0);
+    c.next_line(10.0, 300.0);
+    c.show(Str(&a));
+    c.next_line(0.0, 0.0);
+    c.set_text_rendering_mode(pdf_writer::types::TextRenderingMode::Stroke);
+    c.show(Str(&b));
+    c.end_text();
+
+    let bytes = build_unicode_pdf(&gb.table(), &c.finish());
+    let doc = Document::open(bytes, Limits::attachment()).unwrap();
+    let pt = doc.page_text(0).unwrap();
+    assert_eq!(
+        pt.text.trim(),
+        "AB",
+        "filled A then stroked B at same origin must extract AB, got {:?}",
+        pt.text
+    );
+}
+
+#[test]
+fn selection_rects_never_merges_closely_spaced_lines() {
+    // Reproducer for selection.pdf: 24pt font with 13.6pt line spacing (`0 -13.6 Td`).
+    // Selecting "black\nblue" must yield TWO separate line rectangles, never one wide merged box.
+    let mut gb = GlyphBuilder::new();
+    let encode_ascii = |gb: &mut GlyphBuilder, s: &str| -> Vec<u8> {
+        let items: Vec<(String, i32)> = s
+            .chars()
+            .map(|ch| (ch.to_string(), if ch == ' ' { 278 } else { 556 }))
+            .collect();
+        let refs: Vec<(&str, i32)> = items.iter().map(|(t, w)| (t.as_str(), *w)).collect();
+        gb.encode_chars(&refs)
+    };
+    let line1 = encode_ascii(&mut gb, "red                          black");
+    let line2 = encode_ascii(&mut gb, "blue                       green");
+
+    let mut c = Content::new();
+    c.begin_text();
+    c.set_font(Name(b"F1"), 24.0);
+    c.next_line(10.0, 300.0);
+    c.show(Str(&line1));
+    c.next_line(0.0, -13.6);
+    c.show(Str(&line2));
+    c.end_text();
+
+    let bytes = build_unicode_pdf(&gb.table(), &c.finish());
+    let doc = Document::open(bytes, Limits::attachment()).unwrap();
+    let pt = doc.page_text(0).unwrap();
+    let start = pt.text.find("black").expect("black in extracted text");
+    let end = pt.text.find("blue").expect("blue in extracted text") + "blue".len();
+    let rects = pt.selection_rects(start..end);
+    assert_eq!(
+        rects.len(),
+        2,
+        "selection across two closely spaced lines must stay 2 separate rects, got {rects:?}"
+    );
+    assert!(
+        rects.iter().all(|r| r.w < 120.0),
+        "neither line rect should swallow unselected middle words: {rects:?}"
+    );
+}
+
+#[test]
+fn letter_spaced_tc_and_td_runs_do_not_split_words() {
+    // Reproducer for tracking.pdf (`24 Tf 7 Tc (BILL 11)`) and trackedchrome.pdf (per-glyph Td).
+    let mut gb = GlyphBuilder::new();
+    let encode_ascii = |gb: &mut GlyphBuilder, s: &str| -> Vec<u8> {
+        let items: Vec<(String, i32)> = s
+            .chars()
+            .map(|ch| (ch.to_string(), if ch == ' ' { 278 } else { 556 }))
+            .collect();
+        let refs: Vec<(&str, i32)> = items.iter().map(|(t, w)| (t.as_str(), *w)).collect();
+        gb.encode_chars(&refs)
+    };
+
+    // Case 1: PDF `7 Tc` tracking on 24pt font
+    let bill = encode_ascii(&mut gb, "BILL 11");
+    let mut c1 = Content::new();
+    c1.begin_text();
+    c1.set_font(Name(b"F1"), 24.0);
+    c1.next_line(10.0, 300.0);
+    c1.set_char_spacing(7.0);
+    c1.show(Str(&bill));
+    c1.end_text();
+
+    let doc1 = Document::open(build_unicode_pdf(&gb.table(), &c1.finish()), Limits::attachment())
+        .unwrap();
+    let pt1 = doc1.page_text(0).unwrap();
+    assert_eq!(
+        pt1.text.trim(),
+        "BILL 11",
+        "7 Tc tracking must not split BILL 11 into letters: {:?}",
+        pt1.text
+    );
+    assert_eq!(doc1.search("BILL").len(), 1);
+
+    // Case 2: Chrome-style CSS `letter-spacing: 0.28em` via per-glyph Td on 32pt font
+    let mut c2 = Content::new();
+    c2.begin_text();
+    c2.set_font(Name(b"F1"), 32.0);
+    c2.next_line(10.0, 300.0);
+    for (idx, ch) in "BILL 11".chars().enumerate() {
+        let code = gb.code_for(&ch.to_string(), if ch == ' ' { 278 } else { 556 });
+        if idx > 0 {
+            let prev_w = if "BILL 11".as_bytes()[idx - 1] == b' ' {
+                32.0 * 0.278
+            } else {
+                32.0 * 0.556
+            };
+            c2.next_line(prev_w + 8.96, 0.0);
+        }
+        c2.show(Str(&[code]));
+    }
+    c2.end_text();
+
+    let doc2 = Document::open(build_unicode_pdf(&gb.table(), &c2.finish()), Limits::attachment())
+        .unwrap();
+    let pt2 = doc2.page_text(0).unwrap();
+    assert_eq!(
+        pt2.text.trim(),
+        "BILL 11",
+        "CSS Td letter-spacing must not split BILL 11 into letters: {:?}",
+        pt2.text
+    );
+    assert_eq!(doc2.search("BILL").len(), 1);
+}
+
+#[test]
+fn mixed_direction_alignment_url_email_phone_and_no_lost_spaces() {
+    let mut gb = GlyphBuilder::new();
+    let encode_str = |gb: &mut GlyphBuilder, s: &str| -> Vec<u8> {
+        let items: Vec<(String, i32)> = s
+            .chars()
+            .map(|ch| (ch.to_string(), if ch == ' ' { 280 } else { 500 }))
+            .collect();
+        let refs: Vec<(&str, i32)> = items.iter().map(|(t, w)| (t.as_str(), *w)).collect();
+        gb.encode_chars(&refs)
+    };
+
+    // Case 1: Right-aligned RTL line with more Latin than Arabic ("تقرير Annual Report 2026")
+    let annual = encode_str(&mut gb, "Annual Report 2026");
+    let taqrir_vis = encode_str(&mut gb, " ريرقت");
+    let mut c1 = Content::new();
+    c1.begin_text();
+    c1.set_font(Name(b"F1"), 20.0);
+    c1.next_line(350.0, 720.0);
+    c1.show(Str(&annual));
+    c1.end_text();
+    c1.begin_marked_content(Name(b"ReversedChars"));
+    c1.begin_text();
+    c1.set_font(Name(b"F1"), 20.0);
+    c1.next_line(530.0, 720.0);
+    c1.show(Str(&taqrir_vis));
+    c1.end_text();
+    c1.end_marked_content();
+    let d1 = Document::open(build_unicode_pdf(&gb.table(), &c1.finish()), Limits::attachment())
+        .unwrap();
+    assert_eq!(d1.page_text(0).unwrap().text.trim(), "تقرير Annual Report 2026");
+
+    // Case 2: Left-aligned LTR line with more Arabic than Latin ("Report: تقرير 2026 المالي")
+    let rep = encode_str(&mut gb, "Report: ");
+    let mali_vis = encode_str(&mut gb, "يلاملا ");
+    let yr = encode_str(&mut gb, "2026");
+    let taqrir2_vis = encode_str(&mut gb, " ريرقت");
+    let mut c2 = Content::new();
+    c2.begin_text();
+    c2.set_font(Name(b"F1"), 20.0);
+    c2.next_line(12.0, 720.0);
+    c2.show(Str(&rep));
+    c2.end_text();
+    c2.begin_marked_content(Name(b"ReversedChars"));
+    c2.begin_text();
+    c2.set_font(Name(b"F1"), 20.0);
+    c2.next_line(92.0, 720.0);
+    c2.show(Str(&mali_vis));
+    c2.end_text();
+    c2.end_marked_content();
+    c2.begin_text();
+    c2.set_font(Name(b"F1"), 20.0);
+    c2.next_line(162.0, 720.0);
+    c2.show(Str(&yr));
+    c2.end_text();
+    c2.begin_marked_content(Name(b"ReversedChars"));
+    c2.begin_text();
+    c2.set_font(Name(b"F1"), 20.0);
+    c2.next_line(202.0, 720.0);
+    c2.show(Str(&taqrir2_vis));
+    c2.end_text();
+    c2.end_marked_content();
+    let d2 = Document::open(build_unicode_pdf(&gb.table(), &c2.finish()), Limits::attachment())
+        .unwrap();
+    assert_eq!(d2.page_text(0).unwrap().text.trim(), "Report: تقرير 2026 المالي");
+
+    // Case 3: Right-aligned RTL line with URL ("رابط https://example.org/path?q=1 هنا")
+    let huna_vis = encode_str(&mut gb, "انه ");
+    let url = encode_str(&mut gb, "https://example.org/path?q=1");
+    let rabit_vis = encode_str(&mut gb, " طبار");
+    let mut c3 = Content::new();
+    c3.begin_marked_content(Name(b"ReversedChars"));
+    c3.begin_text();
+    c3.set_font(Name(b"F1"), 16.0);
+    c3.next_line(280.0, 720.0);
+    c3.show(Str(&huna_vis));
+    c3.end_text();
+    c3.end_marked_content();
+    c3.begin_text();
+    c3.set_font(Name(b"F1"), 16.0);
+    c3.next_line(312.0, 720.0);
+    c3.show(Str(&url));
+    c3.end_text();
+    c3.begin_marked_content(Name(b"ReversedChars"));
+    c3.begin_text();
+    c3.set_font(Name(b"F1"), 16.0);
+    c3.next_line(540.0, 720.0);
+    c3.show(Str(&rabit_vis));
+    c3.end_text();
+    c3.end_marked_content();
+    let d3 = Document::open(build_unicode_pdf(&gb.table(), &c3.finish()), Limits::attachment())
+        .unwrap();
+    assert_eq!(
+        d3.page_text(0).unwrap().text.trim(),
+        "رابط https://example.org/path?q=1 هنا"
+    );
+
+    // Case 4: Right-aligned RTL line with UAX #9 phone number ("الهاتف +1-212-555-0111 اليوم")
+    let alyawm_vis = encode_str(&mut gb, "مويلا ");
+    let n0111 = encode_str(&mut gb, "0111");
+    let dash = encode_str(&mut gb, "-");
+    let n555 = encode_str(&mut gb, "555");
+    let n212 = encode_str(&mut gb, "212");
+    let n1 = encode_str(&mut gb, "1");
+    let plus_hatif_vis = encode_str(&mut gb, "+ فتاهلا");
+    let mut c4 = Content::new();
+    for (x, bytes, rev) in [
+        (260.0f32, &alyawm_vis, true),
+        (312.0, &n0111, false),
+        (344.0, &dash, false),
+        (352.0, &n555, false),
+        (376.0, &dash, false),
+        (384.0, &n212, false),
+        (408.0, &dash, false),
+        (416.0, &n1, false),
+        (424.0, &plus_hatif_vis, true),
+    ] {
+        if rev {
+            c4.begin_marked_content(Name(b"ReversedChars"));
+        }
+        c4.begin_text();
+        c4.set_font(Name(b"F1"), 16.0);
+        c4.next_line(x, 720.0);
+        c4.show(Str(bytes));
+        c4.end_text();
+        if rev {
+            c4.end_marked_content();
+        }
+    }
+    let d4 = Document::open(build_unicode_pdf(&gb.table(), &c4.finish()), Limits::attachment())
+        .unwrap();
+    assert_eq!(
+        d4.page_text(0).unwrap().text.trim(),
+        "الهاتف +1-212-555-0111 اليوم"
+    );
+}
+
+#[test]
+fn combining_marks_are_subquadratic_and_honor_cancellation() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    let mut gb = GlyphBuilder::new();
+    let a = gb.code_for("a", 500);
+    let b = gb.code_for("b", 500);
+    let fatha = gb.code_for("\u{064E}", 0);
+
+    // 1. In-run stress: 'a' + 4000 fatha + 'b' (same pattern as m16000.pdf)
+    let mut run_bytes = Vec::with_capacity(4002);
+    run_bytes.push(a);
+    run_bytes.resize(4001, fatha);
+    run_bytes.push(b);
+    let mut c1 = Content::new();
+    c1.begin_text();
+    c1.set_font(Name(b"F1"), 12.0);
+    c1.next_line(10.0, 300.0);
+    c1.show(Str(&run_bytes));
+    c1.end_text();
+    let doc1 = Document::open(build_unicode_pdf(&gb.table(), &c1.finish()), Limits::standalone())
+        .unwrap();
+    let t0 = Instant::now();
+    let pt1 = doc1.page_text(0).unwrap();
+    assert!(
+        t0.elapsed().as_secs_f32() < 2.0,
+        "in-run combining mark attachment must be O(N), took {:?}",
+        t0.elapsed()
+    );
+    assert!(pt1.text.starts_with('a') && pt1.text.ends_with('b'));
+
+    // 2. Separate-run stress: 4000 'a's then 4000 fathas on same baseline (same pattern as s16000.pdf)
+    let bases = vec![a; 4000];
+    let marks = vec![fatha; 4000];
+    let mut c2 = Content::new();
+    c2.begin_text();
+    c2.set_font(Name(b"F1"), 12.0);
+    c2.next_line(10.0, 300.0);
+    c2.show(Str(&bases));
+    c2.next_line(0.0, 0.0);
+    c2.show(Str(&marks));
+    c2.end_text();
+    let c2_bytes = build_unicode_pdf(&gb.table(), &c2.finish());
+    let doc2 = Document::open(c2_bytes.clone(), Limits::standalone()).unwrap();
+    let t1 = Instant::now();
+    let pt2 = doc2.page_text(0).unwrap();
+    assert!(
+        t1.elapsed().as_secs_f32() < 2.0,
+        "separate-run combining mark attachment must be O(N log N), took {:?}",
+        t1.elapsed()
+    );
+    assert!(pt2.text.contains("a\u{064E}"));
+
+    // 3. Cooperative cancellation exits immediately with Err(Error::Cancelled).
+    let doc2_fresh = Document::open(c2_bytes, Limits::standalone()).unwrap();
+    let cancel = AtomicBool::new(true);
+    let cancelled = doc2_fresh.page_text_cancellable(0, &cancel);
+    assert!(
+        matches!(cancelled, Err(wathaeq_core::Error::Cancelled)),
+        "expected Cancelled, got {cancelled:?}"
+    );
+}
