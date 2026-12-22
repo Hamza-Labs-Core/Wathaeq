@@ -81,6 +81,6 @@ White is the default. In dark mode, press **Ctrl+Shift+9** (macOS **⌘⇧9**) o
 
 في المظهر الداكن، اضغط **Ctrl+Shift+9** (macOS **⌘⇧9**) للتبديل بين **صفحة داكنة** و**صفحة بيضاء**. افتح قائمة **عرض الصفحة** لاختيار رمادي أو أزرق رمادي أو بنّي دافئ. يحفظ التطبيق اختيارك. لا تتغيّر ألوان المستند عند الحفظ أو الطباعة.
 
-Text pages use the selected palette. Scans and pages dominated by graphics keep their original appearance unless you choose **Apply to all pages**.
+Text and vector charts use the selected palette. Scans, photo-heavy pages and pages with their own background keep their original appearance unless you choose **Apply to all pages**. Complex patterns, masks and blend modes keep their original colours.
 
 لشمول الصفحات المصوّرة والرسومات، اختر **تطبيق على كل الصفحات**.

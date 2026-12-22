@@ -10,7 +10,7 @@ use hayro_interpret::font::GlyphRun;
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
 use hayro_interpret::hayro_syntax::page::{Page, Rotation};
-use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect as KurboRect};
+use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect as KurboRect, Shape};
 use hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
@@ -46,13 +46,21 @@ pub struct Caret {
     pub height: f32,
 }
 
+/// Source paint in page order. No display palette enters the document.
+#[derive(Clone, Copy, Debug)]
+pub enum SourcePaint {
+    Text([u8; 3]),
+    Fill([u8; 3]),
+    Rule([u8; 3]),
+    Image,
+}
+
 /// Extracted logical text and per-glyph visual geometry for one PDF page.
 #[derive(Clone, Default)]
 pub struct PageText {
-    /// Image footprints in the same visual coordinate system as the glyphs.
-    pub image_bounds: Vec<Rect>,
-    /// Path count used to avoid recolouring artwork in the reader.
-    pub painted_paths: usize,
+    /// Bounded paint records for reading mode, in visual page coordinates.
+    pub paints: Vec<(Rect, SourcePaint)>,
+    pub complex_paint: bool,
     /// Logical UTF-8 text of the page.
     pub text: String,
     /// Per-glyph boxes aligned monotonically to byte ranges in `text`.
@@ -408,8 +416,8 @@ pub(crate) fn extract_page_text(
     );
 
     let mut device = TextExtractorDevice {
-        image_bounds: Vec::new(),
-        painted_paths: 0,
+        paints: Vec::new(),
+        complex_paint: false,
         clusters: Vec::new(),
         collected_bytes: 0,
         limits,
@@ -434,18 +442,17 @@ pub(crate) fn extract_page_text(
         device.truncated,
         cancel,
     );
-    result.image_bounds = device
-        .image_bounds
-        .into_iter()
-        .map(|r| apply_page_rotation(base_w, base_h, page.rotation(), r))
-        .collect();
-    result.painted_paths = device.painted_paths;
+    result.paints = device.paints;
+    for (r, _) in &mut result.paints {
+        *r = apply_page_rotation(base_w, base_h, page.rotation(), *r);
+    }
+    result.complex_paint = device.complex_paint;
     result
 }
 
 struct TextExtractorDevice<'c> {
-    image_bounds: Vec<Rect>,
-    painted_paths: usize,
+    paints: Vec<(Rect, SourcePaint)>,
+    complex_paint: bool,
     clusters: Vec<RawCluster>,
     collected_bytes: usize,
     limits: Limits,
@@ -795,37 +802,90 @@ fn assemble_logical_page_text(
     out
 }
 
-impl Device<'_> for TextExtractorDevice<'_> {
-    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'_>, _: &DrawMode) {
-        self.painted_paths += 1;
-        self.check_budget();
+impl TextExtractorDevice<'_> {
+    fn record(&mut self, bounds: Rect, paint: SourcePaint) {
+        if self.paints.len() < 8192 {
+            self.paints.push((bounds, paint));
+        } else {
+            self.complex_paint = true;
+        }
     }
-    fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn push_transparency_group(
-        &mut self,
-        _: f32,
-        _: Option<SoftMask<'_>>,
-        _: BlendMode,
-        _: bool,
-        _: bool,
-    ) {
+
+    fn solid(&mut self, props: &DrawProps<'_>) -> Option<[u8; 3]> {
+        if props.soft_mask.is_none() && matches!(props.blend_mode, BlendMode::Normal) {
+            if let hayro_interpret::Paint::Color(c) = &props.paint {
+                if let [r, g, b, 255] = c.to_rgba().to_rgba8() {
+                    return Some([r, g, b]);
+                }
+            }
+        }
+        self.complex_paint = true;
+        None
     }
-    fn pop_clip(&mut self) {}
-    fn pop_transparency_group(&mut self) {}
-    fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
-        if self.image_bounds.len() < 1024 {
-            let r = props
-                .transform
-                .transform_rect_bbox(KurboRect::new(
-                    0., 0., f64::from(image.width()), f64::from(image.height()),
-                ));
-            self.image_bounds.push(Rect {
+
+    fn shape(&mut self, bounds: KurboRect, props: DrawProps<'_>, mode: &DrawMode, rectangle: bool) {
+        if !self.check_budget() || matches!(mode, DrawMode::Invisible) {
+            return;
+        }
+        if let Some(rgb) = self.solid(&props) {
+            let r = props.transform.transform_rect_bbox(bounds);
+            let area = Rect {
                 x: r.x0 as f32,
                 y: r.y0 as f32,
                 w: r.width() as f32,
                 h: r.height() as f32,
-            });
+            };
+            let fill = rectangle && matches!(mode, DrawMode::Fill(_)) && area.w.min(area.h) > 2.;
+            self.record(
+                area,
+                if fill {
+                    SourcePaint::Fill(rgb)
+                } else {
+                    SourcePaint::Rule(rgb)
+                },
+            );
         }
+    }
+}
+
+impl Device<'_> for TextExtractorDevice<'_> {
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, mode: &DrawMode) {
+        self.shape(path.bounding_box(), props, mode, false);
+    }
+    fn draw_rect(&mut self, rect: &KurboRect, props: DrawProps<'_>, mode: &DrawMode) {
+        self.shape(*rect, props, mode, true);
+    }
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(
+        &mut self,
+        opacity: f32,
+        mask: Option<SoftMask<'_>>,
+        blend: BlendMode,
+        _: bool,
+        knockout: bool,
+    ) {
+        self.complex_paint |=
+            opacity != 1. || mask.is_some() || !matches!(blend, BlendMode::Normal) || knockout;
+    }
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+    fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
+        // The interpreter's transform maps image pixels, not the PDF unit square.
+        let r = props.transform.transform_rect_bbox(KurboRect::new(
+            0.,
+            0.,
+            f64::from(image.width()),
+            f64::from(image.height()),
+        ));
+        self.record(
+            Rect {
+                x: r.x0 as f32,
+                y: r.y0 as f32,
+                w: r.width() as f32,
+                h: r.height() as f32,
+            },
+            SourcePaint::Image,
+        );
         self.check_budget();
     }
 
@@ -858,7 +918,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
         &mut self,
         glyph_run: &GlyphRun<'_, '_>,
         props: DrawProps<'_>,
-        _: &DrawMode,
+        mode: &DrawMode,
     ) {
         if !self.check_budget() {
             return;
@@ -866,6 +926,16 @@ impl Device<'_> for TextExtractorDevice<'_> {
         let glyphs = glyph_run.glyphs();
         if glyphs.is_empty() {
             return;
+        }
+        if !matches!(mode, DrawMode::Invisible) {
+            if let Some(rgb) = self.solid(&props) {
+                let (mut bounds, _, em) = run_bounds(props.transform, glyphs);
+                bounds.x -= em * 0.25;
+                bounds.w += em;
+                bounds.y -= em * 0.2;
+                bounds.h += em * 0.3;
+                self.record(bounds, SourcePaint::Text(rgb));
+            }
         }
 
         if let Some(frame) = self

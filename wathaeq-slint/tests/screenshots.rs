@@ -51,6 +51,11 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
     if scanned {
         c.transform([612., 0., 0., 792., 0., 0.])
             .x_object(Name(b"Room"));
+    } else if kind == "arabic" {
+        c.save_state()
+            .transform([180., 0., 0., 120., 60., 260.])
+            .x_object(Name(b"Room"))
+            .restore_state();
     } else if kind == "chart" {
         c.set_fill_rgb(0.10, 0.23, 0.36)
             .begin_text()
@@ -74,6 +79,13 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
         }
     } else {
         let designed = kind == "designed";
+        if kind == "mixed" {
+            for (x, h) in [(386., 38.), (424., 52.), (462., 69.)] {
+                c.set_fill_rgb(0.03, 0.54, 0.49)
+                    .rect(x, 62., 26., h)
+                    .fill_nonzero();
+            }
+        }
         if designed {
             c.set_fill_rgb(0.09, 0.18, 0.27)
                 .rect(0., 0., 612., 792.)
@@ -148,7 +160,45 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
     }
     }
     pdf.stream(stream, &c.finish());
-    pdf.finish()
+    let bytes = pdf.finish();
+    if kind != "arabic" {
+        return bytes;
+    }
+    use wathaeq_core::{EditSession, HeaderFooterConfig, OverlayLayer};
+    let mut doc = EditSession::open(bytes, Limits::standalone()).unwrap();
+    for (margin_y, font_size, line) in [
+        (52., 27., "مكتبة الواحة"),
+        (104., 20., "تقرير الربع الأول"),
+        (
+            161.,
+            16.,
+            "ازدادت زيارات المكتبة بعد تمديد ساعات العمل مساءً.",
+        ),
+        (195., 16., "شارك مئتان وأربعون طالبًا في ثماني ورش للقراءة."),
+        (260., 20., "إعارة الكتب"),
+        (311., 16., "في يناير أعرنا ثلاثة آلاف ومئتي كتاب."),
+        (345., 16., "وفي مارس تجاوز عدد الكتب المعارة أربعة آلاف."),
+        (425., 19., "مكتبتنا المتنقلة"),
+        (466., 15., "نزور ثلاث مدارس كل أسبوع."),
+        (578., 20., "الخطوة القادمة"),
+        (628., 16., "نفتح باب التسجيل في ورش القراءة مطلع أبريل."),
+    ] {
+        doc.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
+            header_left: line.into(),
+            rtl: true,
+            margin_x: 52.,
+            margin_y,
+            font_size,
+            color: if font_size >= 19. {
+                [0.04, 0.32, 0.38]
+            } else {
+                [0.1, 0.16, 0.25]
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+    }
+    doc.save_bytes(SaveMode::Compact).unwrap()
 }
 
 #[test]
@@ -168,6 +218,9 @@ fn screenshots() {
         Session::open_with_limits(report(), Limits::attachment(), "Oasis-Library.pdf".into())
             .unwrap();
     let original = session.save_edited_bytes(SaveMode::Compact).unwrap();
+    if !cfg!(debug_assertions) {
+        compare_render_times(&dir);
+    }
     let embedded = wathaeq_slint::ViewerWindow::new().unwrap();
     embedded.set_dark(true);
     let inactive = embedded.global::<wathaeq_slint::PageView>();
@@ -224,6 +277,19 @@ fn screenshots() {
             let dark = pixels(&mut doc);
             assert_ne!(&dark.as_bytes()[..3], &white.as_bytes()[..3]);
             assert_eq!(doc.selected_text(), selected);
+            // Navy text on the marker must darken all three channels. A
+            // light fringe would raise the blue channel above the band.
+            let px = dark.as_bytes().as_chunks::<4>().0;
+            let band = px[260 * 612 + 58];
+            assert!(band[0] > 200 && band[1] > 170 && band[2] < 160);
+            let mut ink = 0;
+            for y in 257..274 {
+                for pixel in &px[y * 612 + 57..y * 612 + 423] {
+                    assert!(pixel[2] <= band[2] + 1);
+                    ink += usize::from(pixel[0] < 65);
+                }
+            }
+            assert!(ink > 30);
             assert!(printed == print(&doc));
             assert!(photo == copy(&doc));
             for y in 326..438 {
@@ -322,17 +388,65 @@ fn screenshots() {
         send(WindowEvent::KeyReleased {
             text: Key::Escape.into(),
         });
-        for (i, kind) in ["scan", "designed", "chart"].into_iter().enumerate() {
+        for (i, kind) in ["scan", "designed", "chart", "mixed", "arabic"]
+            .into_iter()
+            .enumerate()
+        {
             let mut doc = Session::open(sample(kind, &scan)).unwrap();
             let raster = |d: &mut Session| d.raster_sync(0, 1., false).unwrap().to_rgba8().unwrap();
             let source = raster(&mut doc);
+            if i >= 2 {
+                *state.borrow_mut() = Session::open(sample(kind, &scan)).unwrap();
+                view.set_choice(-1);
+                ui.set_versions(Rc::new(VecModel::from(vec![20 + i as i32; 2])).into());
+                shot(lang, &format!("{kind}-white"));
+            }
             for id in 1..=3 {
                 doc.set_reading_paper(id);
-                assert!(source.as_bytes() == raster(&mut doc).as_bytes());
+                let mapped = raster(&mut doc);
+                assert_eq!(source.as_bytes() == mapped.as_bytes(), i < 2, "{kind} {id}");
+                if i >= 2 {
+                    assert_eq!(
+                        &mapped.as_bytes()[..3],
+                        &maktab_kit::paper::theme(id).unwrap().page
+                    );
+                }
             }
+            view.set_choice(1);
+            doc.set_reading_paper(1);
             *state.borrow_mut() = doc;
             ui.set_versions(Rc::new(VecModel::from(vec![i as i32 + 4; 2])).into());
             shot(lang, kind);
         }
     }
+}
+
+// Alternate order, render new bitmaps, and include first-time text extraction.
+// Compare medians so one slow scheduler slice cannot dominate a whole run.
+fn compare_render_times(dir: &std::path::Path) {
+    use std::time::Instant;
+    let bytes = sample("mixed", &[]);
+    let mut measurements = [Vec::new(), Vec::new()];
+    for i in 0..12 {
+        for mode in [i % 2, 1 - i % 2] {
+            let mut doc = Session::open(bytes.clone()).unwrap();
+            doc.set_reading_paper(mode);
+            let start = Instant::now();
+            let page = doc.raster_sync(0, 3., false).unwrap();
+            let time = start.elapsed();
+            assert!(page.width() >= 1800);
+            if i > 0 {
+                measurements[mode as usize].push(time);
+            }
+        }
+    }
+    let [white, dark] = measurements.map(|mut samples| {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    });
+    let ratio = dark.as_secs_f64() / white.as_secs_f64();
+    let result =
+        format!("1836×2376 cold raster. White {white:?}, Graphite {dark:?}, ratio {ratio:.3}");
+    std::fs::write(dir.join("paper-timing.txt"), &result).unwrap();
+    assert!(ratio <= 1.15, "{result}");
 }

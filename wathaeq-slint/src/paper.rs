@@ -1,12 +1,83 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Apply reading colours only to the private raster handed to the screen.
+//! Screen only. Hayro 0.10 constructs its private Renderer inside render_into.
+//! The text device records the source paints in drawing order. Reuse Hayro's
+//! glyph coverage rather than treating the blended edge as another ink.
 use super::{page_rect_to_view, RenderKey};
-use std::sync::atomic::{AtomicBool, Ordering};
-use wathaeq_core::Document;
+use maktab_kit::paper::{contrast, theme, Paper, Rgb};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use wathaeq_core::{text::SourcePaint, Document};
 use wathaeq_render::Rendered;
 
+#[derive(Clone, Copy)]
+struct Layer {
+    left: usize,
+    right: usize,
+    top: usize,
+    bottom: usize,
+    paint: SourcePaint,
+    mapped: Rgb,
+}
+
+type Pixel = [u8; 4];
+fn opaque([r, g, b]: Rgb) -> Pixel {
+    [r, g, b, 255]
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct Blend {
+    bg: Rgb,
+    ink: Rgb,
+    paper: Rgb,
+    text: Rgb,
+}
+
+impl Blend {
+    fn ramp(self) -> (usize, [Pixel; 256]) {
+        // Select the most informative component. Coverage is linear in
+        // that component, including for navy, where blue alone is weak.
+        let k = (0..3)
+            .max_by_key(|&i| self.bg[i].abs_diff(self.ink[i]))
+            .unwrap();
+        let d = f32::from(self.ink[k]) - f32::from(self.bg[k]);
+        (
+            k,
+            std::array::from_fn(|i| {
+                let alpha = if d == 0. {
+                    0.
+                } else {
+                    ((i as f32 - f32::from(self.bg[k])) / d).clamp(0., 1.)
+                };
+                opaque(std::array::from_fn(|j| {
+                    (f32::from(self.paper[j]) * (1. - alpha) + f32::from(self.text[j]) * alpha)
+                        .round() as u8
+                }))
+            }),
+        )
+    }
+}
+
+fn mapped_fill(p: Paper, rgb: Rgb, behind_text: bool) -> Rgb {
+    let lo = *rgb.iter().min().unwrap();
+    let hi = *rgb.iter().max().unwrap();
+    if lo >= 173 || hi - lo < 28 {
+        p.shading(rgb)
+    } else if behind_text {
+        p.marker(rgb)
+    } else {
+        // Preserve chart colours, lifting only bars below control contrast.
+        let mut bar = rgb;
+        while contrast(bar, p.page) < 3. {
+            bar = bar.map(|c| c.saturating_add(4));
+        }
+        bar
+    }
+}
+
 pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel: &AtomicBool) {
-    let Some(theme) = key.paper.checked_abs().and_then(maktab_kit::paper::theme) else {
+    let Some(p) = key.paper.checked_abs().and_then(theme) else {
         return;
     };
     let Ok(info) = doc.page_info(key.page) else {
@@ -15,31 +86,26 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
     let Ok(text) = doc.page_text_cancellable(key.page, cancel) else {
         return;
     };
-    if text.truncated || text.image_bounds.len() >= 1024 {
+    if text.truncated || text.complex_paint || page.partial {
         return;
     }
-    let area = info.width * info.height;
-    let coverage = text.image_bounds.iter().map(|r| r.w * r.h).sum::<f32>();
     let force = key.paper < 0;
-    // A designed page may have text over a full-page coloured rectangle.
-    // Require mostly light paper and substantially more type than artwork.
-    if !force {
-        if text.glyphs.len() < 40
-            || coverage > area * 0.25
-            || text.painted_paths > text.glyphs.len().max(100)
-        {
-            return;
+    let area = info.width * info.height;
+    let mut image_area = 0.;
+    let mut designed = false;
+    let mut has_vectors = false;
+    for (r, paint) in &text.paints {
+        match paint {
+            SourcePaint::Image => image_area += r.w * r.h,
+            SourcePaint::Fill(rgb) => {
+                designed |= r.w * r.h >= area * 0.78 && *rgb != [255; 3];
+                has_vectors = true;
+            }
+            _ => has_vectors = true,
         }
-        let samples = page
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .step_by((page.rgba.len() / 4096).max(1));
-        let count = samples.len();
-        if samples.filter(|p| p[..3].iter().all(|&c| c > 225)).count() * 3 < count * 2 {
-            return;
-        }
+    }
+    if !force && (designed || image_area > area * 0.25 || !has_vectors) {
+        return;
     }
     let (w, h) = (page.width as usize, page.height as usize);
     let (pw, ph) = if matches!(key.rotation, 90 | 270) {
@@ -48,98 +114,208 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
         (info.width, info.height)
     };
     let (sx, sy) = (w as f32 / pw, h as f32 / ph);
-    let mut pictures = Vec::new();
-    for &r in &text.image_bounds {
+    let mut layers = Vec::new();
+    let mut budget = 0usize;
+    let mut fills = 0usize;
+    for &(r, paint) in &text.paints {
         let r = page_rect_to_view(info, key.rotation, r);
-        pictures.push((
-            (r.x * sx).floor() as usize,
-            (r.y * sy).floor() as usize,
-            ((r.x + r.w) * sx).ceil() as usize,
-            ((r.y + r.h) * sy).ceil() as usize,
-        ));
+        let margin = if matches!(paint, SourcePaint::Rule(_)) {
+            (sx * 2.).ceil()
+        } else {
+            0.
+        };
+        let mut layer = Layer {
+            left: ((r.x * sx - margin).floor() as usize).min(w),
+            right: (((r.x + r.w) * sx + margin).ceil() as usize).min(w),
+            top: ((r.y * sy - margin).floor() as usize).min(h),
+            bottom: (((r.y + r.h) * sy + margin).ceil() as usize).min(h),
+            paint,
+            mapped: p.page,
+        };
+        if layer.left >= layer.right || layer.top >= layer.bottom {
+            continue;
+        }
+        budget += layer.bottom - layer.top;
+        if budget > 500_000 {
+            return;
+        }
+        layer.mapped = match paint {
+            SourcePaint::Text(c) | SourcePaint::Rule(c) => p.ink(c),
+            SourcePaint::Fill(c) => {
+                fills += 1;
+                mapped_fill(p, c, false)
+            }
+            SourcePaint::Image => p.page,
+        };
+        layers.push(layer);
     }
-    // The common case is grayscale text and paper. Compute its antialias
-    // ramp once so intermediate stroke coverage survives the change of paper.
-    let ramp: [_; 256] = std::array::from_fn(|i| theme.coverage(i as u8));
-    let mut colors = std::collections::HashMap::new();
-
+    // Keep complex art on its original background and bound overlap work.
+    if fills * layers.len() > 2_000_000 {
+        return;
+    }
+    let mut backgrounds = Vec::new();
+    for i in 0..layers.len() {
+        let l = layers[i];
+        if matches!(l.paint, SourcePaint::Fill(_)) {
+            backgrounds.push(i);
+        }
+        if matches!(l.paint, SourcePaint::Text(_)) {
+            let (x, y) = ((l.left + l.right) / 2, (l.top + l.bottom) / 2);
+            for &j in backgrounds.iter().rev() {
+                let bg = &mut layers[j];
+                if (bg.left..bg.right).contains(&x) && (bg.top..bg.bottom).contains(&y) {
+                    if let SourcePaint::Fill(c) = bg.paint {
+                        bg.mapped = mapped_fill(p, c, true);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // An explicitly requested full-page scan has no vector runs. Only
+    // neutral ink and paper are eligible. Never invert colour photographs.
+    if force && image_area >= 0.78 * area && !has_vectors {
+        let gray: [_; 256] = std::array::from_fn(|i| opaque(p.coverage(i as u8)));
+        for px in page.rgba.as_chunks_mut::<4>().0 {
+            if px[0] == px[1] && px[1] == px[2] {
+                *px = gray[px[0] as usize];
+            }
+        }
+        return;
+    }
+    let mut events = Vec::with_capacity(2 * layers.len());
+    for (i, l) in layers.iter().enumerate() {
+        events.push((l.top, true, i));
+        events.push((l.bottom, false, i));
+    }
+    events.sort_unstable();
+    // Reject excessive overlap before touching any pixels. Bound both the
+    // sweep cost and the number of 1 KiB colour ramps on a complex page.
+    let mut count = 0usize;
+    let mut work = 0usize;
+    for &(_, add, _) in &events {
+        if add {
+            count += 1;
+        } else {
+            count -= 1;
+        }
+        work += count * count;
+        if work > 8_000_000 {
+            return;
+        }
+    }
+    let mut events = events.into_iter().peekable();
+    let mut active = std::collections::BTreeSet::<usize>::new();
+    let mut edges = Vec::new();
+    let mut ramps = HashMap::new();
+    let mut dirty = true;
     let mut spans = Vec::new();
-    let mut bands: Vec<(usize, usize, [u8; 3])> = Vec::new();
-    for (y, row) in page.rgba.chunks_exact_mut(w * 4).enumerate() {
+    for (y, row) in page
+        .rgba
+        .as_chunks_mut::<4>()
+        .0
+        .chunks_exact_mut(w)
+        .enumerate()
+    {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        spans.clear();
-        for &(left, top, right, bottom) in &pictures {
-            if y >= top && y < bottom {
-                spans.push((left.min(w), right.min(w)));
+        while let Some((_, add, i)) = events.next_if(|e| e.0 == y) {
+            if add {
+                active.insert(i);
+            } else {
+                active.remove(&i);
+            }
+            dirty = true;
+        }
+        if dirty {
+            dirty = false;
+            edges.clear();
+            spans.clear();
+            edges.extend([0, w]);
+            for &i in &active {
+                edges.extend([layers[i].left, layers[i].right]);
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            for pair in edges.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let mut blend = Blend {
+                    bg: [255; 3],
+                    paper: p.page,
+                    ink: [0; 3],
+                    text: p.text,
+                };
+                let mut image = false;
+                let mut painted = false;
+                for &i in &active {
+                    let l = layers[i];
+                    if l.left > a || l.right < b {
+                        continue;
+                    }
+                    match l.paint {
+                        SourcePaint::Image => image = true,
+                        SourcePaint::Fill(rgb) => {
+                            blend.bg = rgb;
+                            blend.paper = l.mapped;
+                            painted = false;
+                        }
+                        SourcePaint::Text(rgb) | SourcePaint::Rule(rgb) => {
+                            blend.ink = rgb;
+                            blend.text = if blend.paper == p.page
+                                || contrast(l.mapped, blend.paper) >= 4.5
+                            {
+                                l.mapped
+                            } else {
+                                p.marked_ink(rgb)
+                            };
+                            painted = true;
+                        }
+                    }
+                }
+                if !image {
+                    spans.push((a, b, blend, painted));
+                }
             }
         }
-        spans.sort_unstable();
-        let mut start = 0;
-        for (end, next) in spans.iter().copied().chain(std::iter::once((w, w))) {
-            if end > start {
-                let pixels = row[start * 4..end * 4].as_chunks_mut::<4>().0;
-                // A flattened PDF has no separate run background. Preserve
-                // dark text between stretches of the same bright marker,
-                // stopping at paper, pictures or a gap of more than one em.
-                bands.clear();
-                let gap = (16. * sx).ceil() as usize;
-                let mut boundary = 0;
-                for (i, &[r, g, b, _]) in pixels.iter().enumerate() {
-                    if r.max(g).max(b) >= 214 && r.min(g).min(b) < 165 {
-                        let rgb = [r, g, b];
-                        if let Some((_, last, old)) = bands.last_mut() {
-                            if *old == rgb && *last >= boundary && i - *last <= gap {
-                                *last = i;
-                                continue;
-                            }
-                        }
-                        // Start only on a flat run, ignoring antialiasing
-                        // colours on the edges of letters within a band.
-                        if pixels
-                            .get(i + 1..i + 4)
-                            .is_some_and(|tail| tail.iter().all(|p| p[..3] == rgb))
-                        {
-                            bands.push((i, i, rgb));
-                        }
-                    } else if r.min(g).min(b) > 220 {
-                        boundary = i;
-                    }
-                }
-                let mut marks = bands
-                    .iter()
-                    .filter(|(a, b, _)| b - a >= 4)
-                    .map(|&(a, b, source)| (a, b, source, theme.marker(source)))
-                    .peekable();
-                for (i, px) in pixels.iter_mut().enumerate() {
-                    let rgb = [px[0], px[1], px[2]];
-                    if let Some(&(left, right, source, band)) = marks.peek() {
-                        if i >= left {
-                            if rgb == source {
-                                px[..3].copy_from_slice(&band);
-                            }
-                            if i == right {
-                                marks.next();
-                            }
-                            continue;
-                        }
-                    }
-                    let mapped = if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
-                        ramp[rgb[0] as usize]
-                    } else if let Some(&value) = colors.get(&rgb) {
-                        value
-                    } else {
-                        let value = theme.pixel(rgb);
-                        if colors.len() < 4096 {
-                            colors.insert(rgb, value);
-                        }
-                        value
-                    };
-                    px[..3].copy_from_slice(&mapped);
+        for &(a, b, blend, painted) in &spans {
+            if !painted {
+                row[a..b].fill(opaque(blend.paper));
+                continue;
+            }
+            if ramps.len() >= 1024 {
+                ramps.clear();
+            }
+            let (channel, table) = ramps.entry(blend).or_insert_with(|| blend.ramp());
+            for px in &mut row[a..b] {
+                *px = table[px[*channel] as usize];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn navy_edges_retain_coverage() {
+        for p in maktab_kit::paper::THEMES {
+            let ink = [12, 47, 92];
+            let mapped = p.ink(ink);
+            let (_, table) = Blend {
+                bg: [255; 3],
+                ink,
+                paper: p.page,
+                text: mapped,
+            }
+            .ramp();
+            assert_eq!(table[255], opaque(p.page));
+            assert_eq!(table[12], opaque(mapped));
+            for pair in table[12..].windows(2) {
+                for c in 0..3 {
+                    assert!(pair[0][c].abs_diff(pair[1][c]) <= 1);
                 }
             }
-            start = start.max(next);
         }
     }
 }
