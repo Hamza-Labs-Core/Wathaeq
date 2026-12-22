@@ -6,7 +6,7 @@
 use crate::document::Rect;
 use crate::limits::Limits;
 use crate::security::decode_pdf_string_bounded;
-use hayro_interpret::font::GlyphRun;
+use hayro_interpret::font::{Glyph, GlyphRun, PositionedGlyph};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
 use hayro_interpret::hayro_syntax::page::{Page, Rotation};
@@ -240,11 +240,15 @@ impl PageText {
         for r in raw {
             if let Some(last) = merged.last_mut() {
                 let mergeable = if vertical_lines {
-                    let same_col = (r.x - last.x).abs() <= last.w.max(r.w) * 0.45;
+                    let overlap_x = (last.x + last.w).min(r.x + r.w) - last.x.max(r.x);
+                    let same_col = (r.x - last.x).abs() <= last.w.max(r.w) * 0.45
+                        || overlap_x >= last.w.min(r.w) * 0.5;
                     let near_y = r.y <= last.y + last.h + last.w.max(10.0) * 1.25;
                     same_col && near_y
                 } else {
-                    let same_line = (r.y - last.y).abs() <= last.h.max(r.h) * 0.45;
+                    let overlap_y = (last.y + last.h).min(r.y + r.h) - last.y.max(r.y);
+                    let same_line = (r.y - last.y).abs() <= last.h.max(r.h) * 0.45
+                        || overlap_y >= last.h.min(r.h) * 0.5;
                     let near_x = r.x <= last.x + last.w + last.h.max(10.0) * 1.25;
                     same_line && near_x
                 };
@@ -285,18 +289,24 @@ struct RawCluster {
     baseline_y: f32,
     font_size: f32,
     stream_idx: usize,
+    run_id: usize,
+    is_mark: bool,
+    is_actual_text: bool,
+    in_reversed_chars: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ClusterDir {
+enum ClusterKind {
     Ltr,
     Rtl,
+    Num,
     Neutral,
 }
 
 struct ActualTextFrame {
     replacement: Option<String>,
     bounds: Option<(Rect, f32, f32)>,
+    is_reversed_chars: bool,
 }
 
 /// Transform a rectangle from unrotated top-left page coordinates into rendered page coordinates
@@ -412,6 +422,9 @@ pub(crate) fn extract_page_text(
         truncated: false,
         actual_text_stack: Vec::new(),
         overflow_marked_depth: 0,
+        reversed_chars_depth: 0,
+        run_seq: 0,
+        last_fill_sig: None,
     };
 
     interpret_page(page, &mut ctx, &mut device);
@@ -439,6 +452,9 @@ struct TextExtractorDevice<'c> {
     truncated: bool,
     actual_text_stack: Vec<ActualTextFrame>,
     overflow_marked_depth: usize,
+    reversed_chars_depth: usize,
+    run_seq: usize,
+    last_fill_sig: Option<(usize, i32, i32, i32, i32)>,
 }
 
 impl TextExtractorDevice<'_> {
@@ -458,7 +474,15 @@ impl TextExtractorDevice<'_> {
         true
     }
 
-    fn push_cluster(&mut self, piece: &str, rect: Rect, baseline_y: f32, font_size: f32) {
+    fn push_cluster(
+        &mut self,
+        piece: &str,
+        rect: Rect,
+        baseline_y: f32,
+        font_size: f32,
+        run_id: usize,
+        is_actual_text: bool,
+    ) {
         if self.truncated || self.clusters.len() >= self.limits.max_page_glyphs {
             self.truncated = true;
             return;
@@ -473,59 +497,324 @@ impl TextExtractorDevice<'_> {
         }
         self.collected_bytes += normalized.len();
         let stream_idx = self.clusters.len();
+        let is_mark = !is_actual_text && is_pure_combining_mark(&normalized);
         self.clusters.push(RawCluster {
             text: normalized,
             rect,
             baseline_y,
             font_size,
             stream_idx,
+            run_id,
+            is_mark,
+            is_actual_text,
+            in_reversed_chars: self.reversed_chars_depth > 0,
         });
     }
 
     fn flush_actual_text(&mut self, frame: ActualTextFrame) {
+        if frame.is_reversed_chars {
+            self.reversed_chars_depth = self.reversed_chars_depth.saturating_sub(1);
+        }
         if let (Some(replacement), Some((rect, baseline_y, font_size))) =
             (frame.replacement, frame.bounds)
         {
-            self.push_cluster(&replacement, rect, baseline_y, font_size);
+            self.run_seq = self.run_seq.saturating_add(1);
+            let run_id = self.run_seq;
+            self.push_cluster(&replacement, rect, baseline_y, font_size, run_id, true);
         }
     }
 }
 
-fn normalize_extracted_piece(piece: &str) -> String {
-    let has_presentation = piece
-        .chars()
-        .any(|c| matches!(c, '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'));
-    if has_presentation {
-        piece.nfkc().collect()
-    } else {
-        piece.to_string()
-    }
+fn is_combining_mark_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06DC}'
+            | '\u{06DF}'..='\u{06E4}'
+            | '\u{06E7}'..='\u{06E8}'
+            | '\u{06EA}'..='\u{06ED}'
+    )
 }
 
-fn classify_cluster(text: &str) -> ClusterDir {
+fn is_pure_combining_mark(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(is_combining_mark_char)
+}
+
+fn normalize_extracted_piece(piece: &str) -> String {
+    let needs_norm = piece
+        .chars()
+        .any(|c| matches!(c, '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'));
+    if !needs_norm {
+        return piece.to_string();
+    }
+    let mut out = String::with_capacity(piece.len());
+    for ch in piece.chars() {
+        match ch {
+            // Strip BOM / ZWNBSP
+            '\u{FEFF}' => {}
+            // Arabic Presentation Forms-B diacritics: map directly to combining marks
+            // without NFKC's compatibility leading space or tatweel.
+            '\u{FE70}' | '\u{FE71}' => out.push('\u{064B}'),
+            '\u{FE72}' => out.push('\u{064C}'),
+            '\u{FE74}' => out.push('\u{064D}'),
+            '\u{FE76}' | '\u{FE77}' => out.push('\u{064E}'),
+            '\u{FE78}' | '\u{FE79}' => out.push('\u{064F}'),
+            '\u{FE7A}' | '\u{FE7B}' => out.push('\u{0650}'),
+            '\u{FE7C}' | '\u{FE7D}' => out.push('\u{0651}'),
+            '\u{FE7E}' | '\u{FE7F}' => out.push('\u{0652}'),
+            // Arabic Presentation Forms-A Shadda + Haraka ligatures (canonical Shadda-first order).
+            '\u{FC5E}' => out.push_str("\u{0651}\u{064C}"),
+            '\u{FC5F}' => out.push_str("\u{0651}\u{064D}"),
+            '\u{FC60}' => out.push_str("\u{0651}\u{064E}"),
+            '\u{FC61}' => out.push_str("\u{0651}\u{064F}"),
+            '\u{FC62}' => out.push_str("\u{0651}\u{0650}"),
+            '\u{FC63}' => out.push_str("\u{0651}\u{0670}"),
+            '\u{FB50}'..='\u{FDFF}' | '\u{FE80}'..='\u{FEFC}' => {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                for c in s.nfkc() {
+                    out.push(c);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn classify_cluster(text: &str) -> ClusterKind {
     let mut rtl = 0usize;
     let mut ltr = 0usize;
+    let mut num = 0usize;
     for ch in text.chars() {
         match bidi_class(ch) {
             BidiClass::R | BidiClass::AL => rtl += 1,
-            BidiClass::L | BidiClass::EN | BidiClass::AN => ltr += 1,
+            BidiClass::L => ltr += 1,
+            BidiClass::EN | BidiClass::AN => num += 1,
             _ => {}
         }
     }
     if rtl > 0 && rtl >= ltr {
-        ClusterDir::Rtl
+        ClusterKind::Rtl
     } else if ltr > 0 {
-        ClusterDir::Ltr
+        ClusterKind::Ltr
+    } else if num > 0 {
+        ClusterKind::Num
     } else {
-        ClusterDir::Neutral
+        ClusterKind::Neutral
     }
 }
 
+fn is_numeric_separator(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return false;
+    }
+    matches!(
+        ch,
+        '.' | ',' | '/' | ':' | '-' | '+' | '%' | '\u{066A}' | '\u{066B}' | '\u{066C}'
+    )
+}
+
+fn mirror_rtl_punctuation(text: &str) -> String {
+    let mut chars = text.chars();
+    let Some(ch) = chars.next() else {
+        return String::new();
+    };
+    if chars.next().is_some() {
+        return text.to_string();
+    }
+    let mirrored = match ch {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        '\u{00AB}' => '\u{00BB}', // « <-> »
+        '\u{00BB}' => '\u{00AB}',
+        '\u{2039}' => '\u{203A}', // ‹ <-> ›
+        '\u{203A}' => '\u{2039}',
+        '\u{27E8}' => '\u{27E9}', // ⟨ <-> ⟩
+        '\u{27E9}' => '\u{27E8}',
+        other => other,
+    };
+    mirrored.to_string()
+}
+
+/// Attach combining-mark clusters (Arabic harakat/tashkeel/shadda, Latin accents) to their base
+/// glyphs BEFORE visual-X sorting and RTL run reversal so marks stay after their base character
+/// in both base-first (Word/LibreOffice/Wathaeq) and mark-first (HarfBuzz/Chrome/Skia) streams.
+fn attach_combining_marks(clusters: Vec<RawCluster>) -> Vec<RawCluster> {
+    if !clusters.iter().any(|c| c.is_mark) {
+        return clusters;
+    }
+
+    // Pass 1: Attach marks within each contiguous glyph run (`run_id`).
+    let mut after_pass1: Vec<RawCluster> = Vec::with_capacity(clusters.len());
+    let mut idx = 0usize;
+    while idx < clusters.len() {
+        let run_id = clusters[idx].run_id;
+        let start = idx;
+        while idx < clusters.len() && clusters[idx].run_id == run_id {
+            idx += 1;
+        }
+        let slice = &clusters[start..idx];
+        if !slice.iter().any(|c| c.is_mark) {
+            after_pass1.extend_from_slice(slice);
+            continue;
+        }
+
+        // Detect whether this glyph run places combining marks BEFORE their base (HarfBuzz
+        // visual-LTR reversal of RTL clusters: `[m2, m1, base]`) or AFTER their base (Word,
+        // LibreOffice, Wathaeq overlay: `[base, m1, m2]`).
+        let mark_first = if slice.first().is_some_and(|c| c.is_mark) {
+            true
+        } else if slice.last().is_some_and(|c| c.is_mark) {
+            false
+        } else {
+            let mut votes_before = 0usize;
+            let mut votes_after = 0usize;
+            for pos in 0..slice.len() {
+                if !slice[pos].is_mark {
+                    continue;
+                }
+                let mx = slice[pos].rect.x;
+                let prev_base = slice[..pos].iter().rev().find(|c| !c.is_mark);
+                let next_base = slice[pos + 1..].iter().find(|c| !c.is_mark);
+                if let (Some(pb), Some(nb)) = (prev_base, next_base) {
+                    let pb_end = pb.rect.x + pb.rect.w;
+                    let nb_end = nb.rect.x + nb.rect.w;
+                    if mx > pb_end + 0.1 && mx < nb_end + 0.1 {
+                        votes_before += 1;
+                    } else if mx < pb_end - 0.1 && mx >= pb.rect.x - 0.1 {
+                        votes_after += 1;
+                    }
+                }
+            }
+            votes_before > votes_after
+        };
+
+        if mark_first {
+            let mut pending: Vec<&RawCluster> = Vec::new();
+            for item in slice {
+                if item.is_mark {
+                    pending.push(item);
+                } else {
+                    let mut base = item.clone();
+                    if !pending.is_empty() {
+                        let base_is_rtl = classify_cluster(&base.text) == ClusterKind::Rtl;
+                        if base_is_rtl {
+                            // HarfBuzz reversed `[base, m1, m2]` into `[m2, m1, base]`; restore
+                            // logical mark order (`m1` then `m2`, e.g., Shadda before Fatha).
+                            for m in pending.iter().rev() {
+                                base.text.push_str(&m.text);
+                            }
+                        } else {
+                            for m in &pending {
+                                base.text.push_str(&m.text);
+                            }
+                        }
+                        pending.clear();
+                    }
+                    after_pass1.push(base);
+                }
+            }
+            for orphan in pending {
+                after_pass1.push(orphan.clone());
+            }
+        } else {
+            let mut last_base_out: Option<usize> = None;
+            for item in slice {
+                if item.is_mark {
+                    if let Some(bi) = last_base_out {
+                        let base = &mut after_pass1[bi];
+                        let dy = (item.baseline_y - base.baseline_y).abs();
+                        if dy <= base.font_size.max(item.font_size) * 1.35 {
+                            base.text.push_str(&item.text);
+                            continue;
+                        }
+                    }
+                    after_pass1.push(item.clone());
+                } else {
+                    last_base_out = Some(after_pass1.len());
+                    after_pass1.push(item.clone());
+                }
+            }
+        }
+    }
+
+    // Pass 2: Attach any remaining standalone marks (e.g., GPOS marks emitted in a separate
+    // `Td`/`Tm` glyph run) to the nearest base glyph on the same visual line.
+    if !after_pass1.iter().any(|c| c.is_mark) {
+        return after_pass1;
+    }
+    let mut bases: Vec<RawCluster> = Vec::with_capacity(after_pass1.len());
+    let mut marks: Vec<RawCluster> = Vec::new();
+    for c in after_pass1 {
+        if c.is_mark {
+            marks.push(c);
+        } else {
+            bases.push(c);
+        }
+    }
+    if bases.is_empty() {
+        return marks;
+    }
+    // Sort bases by baseline_y so mark lookup can binary-search a narrow vertical window.
+    bases.sort_by(|a, b| {
+        a.baseline_y
+            .total_cmp(&b.baseline_y)
+            .then_with(|| a.stream_idx.cmp(&b.stream_idx))
+    });
+    let mut unattached: Vec<RawCluster> = Vec::new();
+    for m in marks {
+        let max_dy = m.font_size * 1.35;
+        let lo = bases.partition_point(|b| b.baseline_y < m.baseline_y - max_dy);
+        let hi = bases.partition_point(|b| b.baseline_y <= m.baseline_y + max_dy);
+        let mx = m.rect.x + m.rect.w * 0.5;
+        let mut best: Option<(f32, usize)> = None;
+        for (offset, b) in bases[lo..hi].iter().enumerate() {
+            let dy = (b.baseline_y - m.baseline_y).abs();
+            let tol_y = b.font_size.max(m.font_size) * 1.35;
+            if dy > tol_y {
+                continue;
+            }
+            let pad = b.font_size.max(m.font_size) * 0.45;
+            if mx < b.rect.x - pad || mx > b.rect.x + b.rect.w + pad {
+                continue;
+            }
+            let bx = b.rect.x + b.rect.w * 0.5;
+            let score = (mx - bx).abs() + dy * 0.5;
+            if best.is_none_or(|(s, _)| score < s) {
+                best = Some((score, lo + offset));
+            }
+        }
+        if let Some((_, bi)) = best {
+            bases[bi].text.push_str(&m.text);
+        } else {
+            unattached.push(m);
+        }
+    }
+    bases.extend(unattached);
+    bases
+}
+
 /// Group positioned clusters into horizontal lines in O(N log N) time (no quadratic scan),
-/// reconstruct visual-to-logical reading order per line, preserve any collected prefix even
-/// when extraction truncated, and rotate final glyph rectangles into display coordinates.
+/// reconstruct visual-to-logical reading order per line (supporting pure RTL, pure LTR,
+/// mixed Arabic/English/numbers on both RTL and LTR lines, Lam-Alef ligatures, attached
+/// diacritics, and Bidi-mirrored brackets), preserve any collected prefix even when extraction
+/// truncated, and rotate final glyph rectangles into display coordinates.
 fn assemble_logical_page_text(
-    mut clusters: Vec<RawCluster>,
+    clusters: Vec<RawCluster>,
     base_w: f32,
     base_h: f32,
     page_rot: Rotation,
@@ -540,6 +829,8 @@ fn assemble_logical_page_text(
             ..Default::default()
         };
     }
+
+    let mut clusters = attach_combining_marks(clusters);
 
     // Sort by baseline Y first so line grouping runs in a single O(N) linear pass!
     clusters.sort_by(|a, b| {
@@ -608,7 +899,6 @@ fn assemble_logical_page_text(
                 }
             }
         }
-        let line_is_rtl = rtl_strong > ltr_strong;
 
         line.items.sort_by(|a, b| {
             a.rect
@@ -617,63 +907,133 @@ fn assemble_logical_page_text(
                 .then_with(|| a.stream_idx.cmp(&b.stream_idx))
         });
 
-        let base_dir = if line_is_rtl {
-            ClusterDir::Rtl
+        let line_is_rtl = if rtl_strong != ltr_strong {
+            rtl_strong > ltr_strong
+        } else if rtl_strong > 0 {
+            line.items
+                .iter()
+                .rev()
+                .map(|c| classify_cluster(&c.text))
+                .find(|&k| matches!(k, ClusterKind::Rtl | ClusterKind::Ltr))
+                == Some(ClusterKind::Rtl)
         } else {
-            ClusterDir::Ltr
+            false
         };
-        let mut dirs: Vec<ClusterDir> = line.items.iter().map(|c| classify_cluster(&c.text)).collect();
-        // O(N) linear neutral-direction resolution via precomputed prev/next strong passes
-        // (prevents quadratic O(N^2) slowdown on long runs of neutral glyphs/punctuation).
-        let len = dirs.len();
-        let mut prev_strong = vec![None; len];
-        let mut last_strong = None;
-        for (idx, &d) in dirs.iter().enumerate() {
+
+        let base_kind = if line_is_rtl {
+            ClusterKind::Rtl
+        } else {
+            ClusterKind::Ltr
+        };
+        let mut kinds: Vec<ClusterKind> =
+            line.items.iter().map(|c| classify_cluster(&c.text)).collect();
+        let len = kinds.len();
+
+        // Step 1: Numeric separators (`.`, `,`, `/`, `:`, `-`, `%`) directly between two `Num`s
+        // stay part of the numeric run (`2026/12/22`, `1,500.00`).
+        for idx in 1..len.saturating_sub(1) {
+            if kinds[idx] == ClusterKind::Neutral
+                && kinds[idx - 1] == ClusterKind::Num
+                && kinds[idx + 1] == ClusterKind::Num
+                && is_numeric_separator(&line.items[idx].text)
+            {
+                kinds[idx] = ClusterKind::Num;
+            }
+        }
+
+        // Step 2: O(N) linear neutral-direction resolution via precomputed prev/next non-neutral
+        // passes, respecting embedded numbers and visual proximity at LTR/RTL boundaries.
+        let mut prev_non_neutral = vec![None; len];
+        let mut last_nn = None;
+        for (idx, &k) in kinds.iter().enumerate() {
             if idx.is_multiple_of(1024) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 assembly_truncated = true;
                 break;
             }
-            if d != ClusterDir::Neutral {
-                last_strong = Some(d);
+            if k != ClusterKind::Neutral {
+                last_nn = Some((idx, k));
             } else {
-                prev_strong[idx] = last_strong;
+                prev_non_neutral[idx] = last_nn;
             }
         }
         if assembly_truncated {
             break;
         }
-        let mut next_strong = vec![None; len];
-        let mut upcoming_strong = None;
-        for (&d, slot) in dirs.iter().zip(next_strong.iter_mut()).rev() {
-            if d != ClusterDir::Neutral {
-                upcoming_strong = Some(d);
+        let mut next_non_neutral = vec![None; len];
+        let mut upcoming_nn = None;
+        for (idx, &k) in kinds.iter().enumerate().rev() {
+            if k != ClusterKind::Neutral {
+                upcoming_nn = Some((idx, k));
             } else {
-                *slot = upcoming_strong;
+                next_non_neutral[idx] = upcoming_nn;
             }
         }
-        for ((d, &ps), &ns) in dirs.iter_mut().zip(&prev_strong).zip(&next_strong) {
-            if *d == ClusterDir::Neutral {
-                *d = match (ps, ns) {
-                    (Some(a), Some(b)) if a == b => a,
-                    _ => base_dir,
-                };
+        for idx in 0..len {
+            if kinds[idx] != ClusterKind::Neutral {
+                continue;
             }
+            let ps = prev_non_neutral[idx];
+            let ns = next_non_neutral[idx];
+            let resolved = match (ps.map(|(_, k)| k), ns.map(|(_, k)| k)) {
+                (Some(ClusterKind::Rtl), Some(ClusterKind::Rtl)) => ClusterKind::Rtl,
+                (Some(ClusterKind::Ltr), Some(ClusterKind::Ltr)) => ClusterKind::Ltr,
+                (Some(ClusterKind::Ltr), Some(ClusterKind::Num))
+                | (Some(ClusterKind::Num), Some(ClusterKind::Ltr)) => ClusterKind::Ltr,
+                (Some(ClusterKind::Num), Some(ClusterKind::Num)) => base_kind,
+                (Some(ClusterKind::Rtl), Some(ClusterKind::Num))
+                | (Some(ClusterKind::Num), Some(ClusterKind::Rtl)) => ClusterKind::Rtl,
+                (Some(a), Some(b)) if a != b => {
+                    // For non-whitespace punctuation sitting tight against one side with a space
+                    // on the other (e.g. `"Report: تقرير"`), attach to the touching side.
+                    let txt = &line.items[idx].text;
+                    if !txt.trim().is_empty() {
+                        let gap_l = if idx > 0 {
+                            line.items[idx].rect.x
+                                - (line.items[idx - 1].rect.x + line.items[idx - 1].rect.w)
+                        } else {
+                            f32::INFINITY
+                        };
+                        let gap_r = if idx + 1 < len {
+                            line.items[idx + 1].rect.x
+                                - (line.items[idx].rect.x + line.items[idx].rect.w)
+                        } else {
+                            f32::INFINITY
+                        };
+                        let fs = line.items[idx].font_size;
+                        let touches_l = gap_l <= fs * 0.18
+                            && idx > 0
+                            && !line.items[idx - 1].text.ends_with(char::is_whitespace);
+                        let touches_r = gap_r <= fs * 0.18
+                            && idx + 1 < len
+                            && !line.items[idx + 1].text.starts_with(char::is_whitespace);
+                        match (touches_l, touches_r) {
+                            (true, false) => a,
+                            (false, true) => b,
+                            _ => base_kind,
+                        }
+                    } else {
+                        base_kind
+                    }
+                }
+                _ => base_kind,
+            };
+            kinds[idx] = resolved;
         }
 
         struct Run {
-            dir: ClusterDir,
+            kind: ClusterKind,
             items: Vec<RawCluster>,
             min_x: f32,
             max_x: f32,
             max_fs: f32,
         }
         let mut runs: Vec<Run> = Vec::new();
-        for (item, dir) in line.items.into_iter().zip(dirs) {
+        for (item, kind) in line.items.into_iter().zip(kinds) {
             let ix0 = item.rect.x;
             let ix1 = item.rect.x + item.rect.w;
             let ifs = item.font_size;
             if let Some(last) = runs.last_mut() {
-                if last.dir == dir {
+                if last.kind == kind {
                     last.min_x = last.min_x.min(ix0);
                     last.max_x = last.max_x.max(ix1);
                     last.max_fs = last.max_fs.max(ifs);
@@ -682,7 +1042,7 @@ fn assemble_logical_page_text(
                 }
             }
             runs.push(Run {
-                dir,
+                kind,
                 items: vec![item],
                 min_x: ix0,
                 max_x: ix1,
@@ -690,29 +1050,159 @@ fn assemble_logical_page_text(
             });
         }
 
+        // Build ordered emission schedule using 3-level UAX #9 visual-to-logical reconstruction,
+        // preserving exact outer island visual edges `[entry_min_x, exit_max_x]` for inter-run
+        // spacing at LTR/RTL transitions:
+        // - Base RTL (`line_is_rtl`): merge adjacent LTR+Num runs starting with LTR into level-2
+        //   LTR islands (keeping `"Wathaeq 2026"` LTR), then reverse top-level segments.
+        // - Base LTR (`!line_is_rtl`): group embedded RTL islands (`Rtl` ... `Num`/`Rtl` ... `Rtl`)
+        //   and reverse their sub-runs (keeping `Num` internal order LTR) so `"Report: تقرير 2026 المالي"`
+        //   extracts in exact reading order even on LTR-dominant lines.
+        struct ScheduledRun {
+            run: Run,
+            step_is_rtl: bool,
+            entry_min_x: f32,
+            entry_max_x: f32,
+            exit_min_x: f32,
+            exit_max_x: f32,
+        }
+        let mut ordered_runs: Vec<ScheduledRun> = Vec::with_capacity(runs.len());
         if line_is_rtl {
-            runs.reverse();
+            let mut segments: Vec<Vec<Run>> = Vec::new();
+            let mut iter = runs.into_iter().peekable();
+            while let Some(r) = iter.next() {
+                if r.kind == ClusterKind::Ltr {
+                    let mut seg = vec![r];
+                    while iter
+                        .peek()
+                        .is_some_and(|n| matches!(n.kind, ClusterKind::Ltr | ClusterKind::Num))
+                    {
+                        seg.push(iter.next().unwrap());
+                    }
+                    segments.push(seg);
+                } else {
+                    segments.push(vec![r]);
+                }
+            }
+            segments.reverse();
+            for seg in segments {
+                let seg_min_x = seg.iter().map(|r| r.min_x).fold(f32::INFINITY, f32::min);
+                let seg_max_x = seg.iter().map(|r| r.max_x).fold(f32::NEG_INFINITY, f32::max);
+                let seg_len = seg.len();
+                for (sub_idx, r) in seg.into_iter().enumerate() {
+                    let is_first = sub_idx == 0;
+                    let is_last = sub_idx + 1 == seg_len;
+                    ordered_runs.push(ScheduledRun {
+                        entry_min_x: if is_first { seg_min_x } else { r.min_x },
+                        entry_max_x: if is_first { seg_max_x } else { r.max_x },
+                        exit_min_x: if is_last { seg_min_x } else { r.min_x },
+                        exit_max_x: if is_last { seg_max_x } else { r.max_x },
+                        step_is_rtl: is_first,
+                        run: r,
+                    });
+                }
+            }
+        } else {
+            let mut i = 0usize;
+            let mut opt_runs: Vec<Option<Run>> = runs.into_iter().map(Some).collect();
+            while i < opt_runs.len() {
+                let is_rtl = opt_runs[i]
+                    .as_ref()
+                    .is_some_and(|r| r.kind == ClusterKind::Rtl);
+                if is_rtl {
+                    let mut last_rtl = i;
+                    let mut j = i + 1;
+                    while j < opt_runs.len() {
+                        match opt_runs[j].as_ref().map(|r| r.kind) {
+                            Some(ClusterKind::Rtl) => {
+                                last_rtl = j;
+                                j += 1;
+                            }
+                            Some(ClusterKind::Num) => {
+                                j += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let island_min_x = opt_runs[i..=last_rtl]
+                        .iter()
+                        .flatten()
+                        .map(|r| r.min_x)
+                        .fold(f32::INFINITY, f32::min);
+                    let island_max_x = opt_runs[i..=last_rtl]
+                        .iter()
+                        .flatten()
+                        .map(|r| r.max_x)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let island_len = last_rtl - i + 1;
+                    for (pos, k) in (i..=last_rtl).rev().enumerate() {
+                        if let Some(r) = opt_runs[k].take() {
+                            let is_first = pos == 0;
+                            let is_last = pos + 1 == island_len;
+                            ordered_runs.push(ScheduledRun {
+                                entry_min_x: if is_first { island_min_x } else { r.min_x },
+                                entry_max_x: if is_first { island_max_x } else { r.max_x },
+                                exit_min_x: if is_last { island_min_x } else { r.min_x },
+                                exit_max_x: if is_last { island_max_x } else { r.max_x },
+                                step_is_rtl: !is_first,
+                                run: r,
+                            });
+                        }
+                    }
+                    i = last_rtl + 1;
+                } else {
+                    if let Some(r) = opt_runs[i].take() {
+                        let (min_x, max_x) = (r.min_x, r.max_x);
+                        ordered_runs.push(ScheduledRun {
+                            run: r,
+                            step_is_rtl: false,
+                            entry_min_x: min_x,
+                            entry_max_x: max_x,
+                            exit_min_x: min_x,
+                            exit_max_x: max_x,
+                        });
+                    }
+                    i += 1;
+                }
+            }
         }
 
         let mut prev_run_bounds: Option<(f32, f32, f32)> = None;
 
-        for mut run in runs {
+        for sched in ordered_runs {
+            let ScheduledRun {
+                mut run,
+                step_is_rtl,
+                entry_min_x,
+                entry_max_x,
+                exit_min_x,
+                exit_max_x,
+            } = sched;
             if assembly_truncated {
                 break;
             }
-            if run.dir == ClusterDir::Rtl {
+            let degenerate_zero_span = run.items.len() > 1
+                && (run.max_x - run.min_x) < 0.01
+                && !run.items.iter().any(|it| it.in_reversed_chars);
+            if run.kind == ClusterKind::Rtl && !degenerate_zero_span {
                 run.items.reverse();
+                for item in &mut run.items {
+                    if !item.is_actual_text {
+                        let mirrored = mirror_rtl_punctuation(&item.text);
+                        if mirrored != item.text {
+                            item.text = mirrored;
+                        }
+                    }
+                }
             }
 
-            // Compute inter-run gap using true visual run edges `[min_x, max_x]` so RTL/LTR boundaries
-            // never measure from the opposite end of the run.
             if let (Some((prev_l, prev_r, prev_fs)), Some(first)) =
                 (prev_run_bounds, run.items.first())
             {
-                let visual_gap = if line_is_rtl {
-                    prev_l - run.max_x
+                let visual_gap = if step_is_rtl {
+                    prev_l - entry_max_x
                 } else {
-                    run.min_x - prev_r
+                    entry_min_x - prev_r
                 };
                 if visual_gap > prev_fs.max(run.max_fs) * 0.20
                     && !out.text.is_empty()
@@ -735,7 +1225,7 @@ fn assemble_logical_page_text(
                     break;
                 }
                 if let Some((pl, pr, pfs)) = prev_item {
-                    let gap = if run.dir == ClusterDir::Rtl {
+                    let gap = if run.kind == ClusterKind::Rtl && !degenerate_zero_span {
                         pl - (item.rect.x + item.rect.w)
                     } else {
                         item.rect.x - pr
@@ -761,7 +1251,11 @@ fn assemble_logical_page_text(
                 let byte_start = out.text.len();
                 out.text.push_str(&item.text);
                 let byte_end = out.text.len();
-                let display_rect = apply_page_rotation(base_w, base_h, page_rot, item.rect);
+                let mut glyph_rect = item.rect;
+                if glyph_rect.w < 1.0 {
+                    glyph_rect.w = 1.0;
+                }
+                let display_rect = apply_page_rotation(base_w, base_h, page_rot, glyph_rect);
                 out.glyphs.push(GlyphBox {
                     byte_start,
                     byte_end,
@@ -771,7 +1265,7 @@ fn assemble_logical_page_text(
                 prev_item = Some((item.rect.x, item.rect.x + item.rect.w, item.font_size));
             }
 
-            prev_run_bounds = Some((run.min_x, run.max_x, run.max_fs));
+            prev_run_bounds = Some((exit_min_x, exit_max_x, run.max_fs));
         }
     }
 
@@ -800,11 +1294,15 @@ impl Device<'_> for TextExtractorDevice<'_> {
         self.check_budget();
     }
 
-    fn begin_marked_content(&mut self, _tag: &[u8], properties: Option<&Dict<'_>>) {
+    fn begin_marked_content(&mut self, tag: &[u8], properties: Option<&Dict<'_>>) {
         if self.actual_text_stack.len() >= self.limits.max_marked_content_depth {
             self.overflow_marked_depth = self.overflow_marked_depth.saturating_add(1);
             self.truncated = true;
             return;
+        }
+        let is_reversed_chars = tag == b"ReversedChars";
+        if is_reversed_chars {
+            self.reversed_chars_depth = self.reversed_chars_depth.saturating_add(1);
         }
         let replacement = properties
             .and_then(|d| d.get::<PdfString<'_>>(b"ActualText"))
@@ -812,6 +1310,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
         self.actual_text_stack.push(ActualTextFrame {
             replacement,
             bounds: None,
+            is_reversed_chars,
         });
     }
 
@@ -829,7 +1328,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
         &mut self,
         glyph_run: &GlyphRun<'_, '_>,
         props: DrawProps<'_>,
-        _: &DrawMode,
+        draw_mode: &DrawMode,
     ) {
         if !self.check_budget() {
             return;
@@ -837,6 +1336,31 @@ impl Device<'_> for TextExtractorDevice<'_> {
         let glyphs = glyph_run.glyphs();
         if glyphs.is_empty() {
             return;
+        }
+
+        // Deduplicate `TextRenderingMode::FillStroke` (`2 Tr`) faux-bold runs, where
+        // `hayro-interpret` invokes `draw_glyph_run` twice back-to-back (Fill then Stroke).
+        let first_p = (props.transform * glyphs[0].transform()) * Point::ZERO;
+        let last_p = (props.transform * glyphs[glyphs.len() - 1].transform()) * Point::ZERO;
+        let sig = (
+            glyphs.len(),
+            (first_p.x * 10.0).round() as i32,
+            (first_p.y * 10.0).round() as i32,
+            (last_p.x * 10.0).round() as i32,
+            (last_p.y * 10.0).round() as i32,
+        );
+        match draw_mode {
+            DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _) => {
+                self.last_fill_sig = Some(sig);
+            }
+            DrawMode::Stroke(_) => {
+                if self.last_fill_sig.take() == Some(sig) {
+                    return;
+                }
+            }
+            DrawMode::Invisible => {
+                self.last_fill_sig = None;
+            }
         }
 
         if let Some(frame) = self
@@ -868,6 +1392,9 @@ impl Device<'_> for TextExtractorDevice<'_> {
             return;
         }
 
+        self.run_seq = self.run_seq.saturating_add(1);
+        let run_id = self.run_seq;
+
         for (idx, glyph) in glyphs.iter().enumerate() {
             if self.truncated {
                 return;
@@ -886,20 +1413,24 @@ impl Device<'_> for TextExtractorDevice<'_> {
             });
             let x = origin.x as f32;
             let baseline_y = origin.y as f32;
-            let est_w = match next_pos {
-                Some((nx, ny))
-                    if (ny - baseline_y).abs() < font_size * 0.55
-                        && (nx - x).abs() > 0.5
-                        && (nx - x).abs() < font_size * 2.2 =>
-                {
-                    (nx - x).abs()
-                }
-                _ => font_size * 0.55,
+            let adv_w = glyph_advance_pt(glyph, transform);
+            let est_w = match adv_w {
+                Some(w) if w.is_finite() && w >= 0.0 => w,
+                _ => match next_pos {
+                    Some((nx, ny))
+                        if (ny - baseline_y).abs() < font_size * 0.55
+                            && (nx - x).abs() > 0.5
+                            && (nx - x).abs() < font_size * 0.95 =>
+                    {
+                        (nx - x).abs()
+                    }
+                    _ => font_size * 0.55,
+                },
             };
             let rect = Rect {
                 x,
                 y: (baseline_y - font_size * 0.85).max(0.0),
-                w: est_w.max(1.0),
+                w: est_w.max(0.0),
                 h: (font_size * 1.15).max(4.0),
             };
 
@@ -907,10 +1438,10 @@ impl Device<'_> for TextExtractorDevice<'_> {
                 Some(BfString::Char(ch)) => {
                     let mut buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut buf);
-                    self.push_cluster(s, rect, baseline_y, font_size);
+                    self.push_cluster(s, rect, baseline_y, font_size, run_id, false);
                 }
                 Some(BfString::String(s)) => {
-                    self.push_cluster(&s, rect, baseline_y, font_size);
+                    self.push_cluster(&s, rect, baseline_y, font_size, run_id, false);
                 }
                 None => {
                     let code = glyph.char_code();
@@ -918,7 +1449,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
                         if let Some(ch) = char::from_u32(code) {
                             let mut buf = [0u8; 4];
                             let s = ch.encode_utf8(&mut buf);
-                            self.push_cluster(s, rect, baseline_y, font_size);
+                            self.push_cluster(s, rect, baseline_y, font_size, run_id, false);
                         }
                     }
                 }
@@ -927,9 +1458,24 @@ impl Device<'_> for TextExtractorDevice<'_> {
     }
 }
 
+fn glyph_advance_pt(glyph: &PositionedGlyph<'_>, transform: Affine) -> Option<f32> {
+    let adv_units = match &**glyph {
+        Glyph::Outline(g) => g.advance_width(),
+        Glyph::Type3(g) => g.advance_width(),
+    }?;
+    if !adv_units.is_finite() || adv_units < 0.0 {
+        return None;
+    }
+    let origin = transform * Point::ZERO;
+    let end = transform * Point::new(f64::from(adv_units), 0.0);
+    let dx = end.x - origin.x;
+    let dy = end.y - origin.y;
+    Some((dx * dx + dy * dy).sqrt() as f32)
+}
+
 fn run_bounds(
     props_transform: Affine,
-    glyphs: &[hayro_interpret::font::PositionedGlyph<'_>],
+    glyphs: &[PositionedGlyph<'_>],
 ) -> (Rect, f32, f32) {
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
@@ -947,8 +1493,9 @@ fn run_bounds(
         let p = t * Point::ZERO;
         let x = p.x as f32;
         baseline_y = p.y as f32;
+        let adv_w = glyph_advance_pt(g, t).unwrap_or(font_size * 0.55);
         min_x = min_x.min(x);
-        max_x = max_x.max(x + font_size * 0.55);
+        max_x = max_x.max(x + adv_w);
         min_y = min_y.min((baseline_y - font_size * 0.85).max(0.0));
         max_y = max_y.max(baseline_y + font_size * 0.3);
     }
