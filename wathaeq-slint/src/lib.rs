@@ -24,10 +24,11 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use wathaeq_core::{
-    classify_link, parse_page_list_ordered, parse_page_selection, AtomicInsertSource, BatesConfig,
-    CropSpec, Document, EditSession, Error, ImageFormat, Limits, LinkClass, LinkTarget,
-    OverlayLayer, OverlayPlacement, PageInfo, PageLabelRange, PageLabelStyle, PageSize, Rect,
-    Result, SaveMode, SaveOptions, SearchMatch, WatermarkConfig, WatermarkContent,
+    classify_link, export_comments_markdown, find_matches, parse_page_list_ordered,
+    parse_page_selection, AnnotationKind, AtomicInsertSource, BatesConfig, CropSpec, Document,
+    EditSession, Error, ImageFormat, Limits, LinkClass, LinkTarget, OverlayLayer,
+    OverlayPlacement, PageInfo, PageLabelRange, PageLabelStyle, PageSize, Rect, Result, SaveMode,
+    SaveOptions, SearchMatch, WatermarkConfig, WatermarkContent,
 };
 use wathaeq_render::{
     export_pages_to_images, export_pages_to_images_with, render_checked_with_cache,
@@ -386,6 +387,7 @@ pub struct Session {
     visible_pages: Vec<usize>,
     partial_pages: HashMap<usize, bool>,
     collapsed_outline: HashSet<usize>,
+    comment_filter: String,
 }
 
 impl Session {
@@ -441,6 +443,7 @@ impl Session {
             visible_pages: vec![0],
             partial_pages: HashMap::new(),
             collapsed_outline: HashSet::new(),
+            comment_filter: String::new(),
         }
     }
 
@@ -1348,6 +1351,165 @@ impl Session {
         }
     }
 
+    /// Map a toolbar highlight colour index (`0=Yellow, 1=Mint, 2=Sky, 3=Rose`) to saved PDF RGB.
+    pub fn markup_palette_rgb(kind: AnnotationKind, color_idx: i32) -> [f32; 3] {
+        match kind {
+            AnnotationKind::Highlight => match color_idx {
+                1 => [0.49, 0.91, 0.66], // Mint
+                2 => [0.49, 0.78, 0.97], // Sky
+                3 => [0.98, 0.61, 0.69], // Rose
+                _ => [1.0, 0.90, 0.30],  // Yellow
+            },
+            AnnotationKind::Underline => [0.09, 0.46, 0.71],
+            AnnotationKind::StrikeOut => [0.82, 0.22, 0.20],
+            AnnotationKind::StickyNote => [0.98, 0.78, 0.20],
+        }
+    }
+
+    /// Apply a text markup annotation (`Highlight`, `Underline`, or `StrikeOut`) to the current
+    /// text selection. Pushes one undoable action in `EditSession`.
+    pub fn markup_selection(
+        &mut self,
+        kind: AnnotationKind,
+        color_idx: i32,
+        author: &str,
+    ) -> Result<String> {
+        let Some((page, start, end)) = self.selection else {
+            return Err(Error::InvalidPdf(
+                "select text on the page first before adding markup".to_string(),
+            ));
+        };
+        let pt = self.doc.page_text(page)?;
+        let quads = pt.selection_rects(start..end);
+        if quads.is_empty() {
+            return Err(Error::InvalidPdf(
+                "selected text has no bounding rectangles".to_string(),
+            ));
+        }
+        let quote = pt.slice(start..end).trim().to_string();
+        let color = Self::markup_palette_rgb(kind, color_idx);
+        let id = self
+            .edit
+            .add_text_markup(page, kind, quads, color, quote, "", author)?;
+        self.selection = None;
+        self.selection_anchor = None;
+        Ok(id)
+    }
+
+    /// Add a sticky note at rotated view-space `(vx, vy)` on `page` (or a threaded reply when
+    /// `parent_id` is non-empty). Pushes one undoable action in `EditSession`.
+    pub fn add_note_or_reply(
+        &mut self,
+        page: usize,
+        vx: f32,
+        vy: f32,
+        contents: &str,
+        parent_id: &str,
+        author: &str,
+    ) -> Result<String> {
+        let trimmed = contents.trim();
+        if trimmed.is_empty() {
+            return Err(Error::InvalidPdf("note text cannot be empty".to_string()));
+        }
+        if !parent_id.is_empty() {
+            return self.edit.reply_to_annotation(parent_id, trimmed, author);
+        }
+        let info = self.doc.page_info(page)?;
+        let (px, py) = view_to_page(info, self.options.rotation, vx, vy);
+        let color = AnnotationKind::StickyNote.default_color();
+        self.edit.add_sticky_note(page, px, py, color, trimmed, author)
+    }
+
+    /// Delete an annotation or sticky note by `/NM` ID (one undoable action).
+    pub fn delete_comment(&mut self, id: &str) -> Result<bool> {
+        self.edit.delete_annotation(id)
+    }
+
+    /// Set the active comments-sidebar filter string.
+    pub fn set_comment_filter(&mut self, filter: String) {
+        self.comment_filter = filter;
+    }
+
+    /// Build the filtered comments & annotations list for the sidebar (roots followed by replies).
+    pub fn comment_entries(&self) -> Vec<CommentEntry> {
+        let all = self.edit.annotations();
+        let filter = self.comment_filter.trim();
+
+        let matches_filter = |ann: &wathaeq_core::AnnotationRecord| -> bool {
+            if filter.is_empty() {
+                return true;
+            }
+            !find_matches(0, &ann.contents, filter).is_empty()
+                || !find_matches(0, &ann.quote, filter).is_empty()
+                || !find_matches(0, &ann.author, filter).is_empty()
+        };
+
+        let mut replies_by_parent: HashMap<&str, Vec<&wathaeq_core::AnnotationRecord>> =
+            HashMap::new();
+        let mut roots: Vec<&wathaeq_core::AnnotationRecord> = Vec::new();
+        for ann in &all {
+            if let Some(ref pid) = ann.in_reply_to {
+                replies_by_parent.entry(pid.as_str()).or_default().push(ann);
+            } else {
+                roots.push(ann);
+            }
+        }
+
+        let to_entry = |ann: &wathaeq_core::AnnotationRecord, is_reply: bool| -> CommentEntry {
+            let kind = match ann.kind {
+                AnnotationKind::Highlight => 0,
+                AnnotationKind::Underline => 1,
+                AnnotationKind::StrikeOut => 2,
+                AnnotationKind::StickyNote => 3,
+            };
+            let rgb = ann.color;
+            let color = slint::Color::from_rgb_u8(
+                (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            );
+            let view_y = self
+                .doc
+                .page_info(ann.page)
+                .map(|info| page_rect_to_view(info, self.options.rotation, ann.rect).y)
+                .unwrap_or(ann.rect.y);
+            CommentEntry {
+                id: ann.id.clone().into(),
+                page: ann.page as i32,
+                kind,
+                color,
+                author: ann.author.clone().into(),
+                quote: ann.quote.clone().into(),
+                contents: ann.contents.clone().into(),
+                is_reply,
+                parent_id: ann.in_reply_to.clone().unwrap_or_default().into(),
+                y: view_y,
+            }
+        };
+
+        let mut out = Vec::new();
+        for root in roots {
+            let replies = replies_by_parent.get(root.id.as_str());
+            let root_ok = matches_filter(root)
+                || replies.is_some_and(|rs| rs.iter().any(|r| matches_filter(r)));
+            if !root_ok {
+                continue;
+            }
+            out.push(to_entry(root, false));
+            if let Some(rs) = replies {
+                for r in rs {
+                    out.push(to_entry(r, true));
+                }
+            }
+        }
+        out
+    }
+
+    /// Export all annotations & threaded replies as Markdown (EN or AR).
+    pub fn export_comments_summary(&self, rtl: bool) -> String {
+        export_comments_markdown(&self.edit.annotations(), rtl)
+    }
+
     /// Run or step through Arabic-aware search matches, returning `(page_index, rotated_y_offset, status)`.
     pub fn find(&mut self, query: &str, backward: bool, rtl: bool) -> (i32, f32, String) {
         if query != self.last_query {
@@ -1849,6 +2011,41 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("outline", "Outline", "الفهرس", "", false),
     ("attachments", "Attachments", "المرفقات", "", false),
     ("signatures", "Signatures", "التوقيعات", "", false),
+    (
+        "comments",
+        "Comments & notes",
+        "التعليقات والملاحظات",
+        "Ctrl+Shift+M",
+        false,
+    ),
+    (
+        "highlight",
+        "Highlight selected text",
+        "تظليل النص المحدد",
+        "Ctrl+Shift+H",
+        false,
+    ),
+    (
+        "underline",
+        "Underline selected text",
+        "تسطير النص المحدد",
+        "Ctrl+Shift+U",
+        false,
+    ),
+    (
+        "strikethrough",
+        "Strikethrough selected text",
+        "وضع خط وسط النص المحدد",
+        "Ctrl+Shift+X",
+        false,
+    ),
+    (
+        "sticky-note",
+        "Add sticky note",
+        "إضافة ملاحظة لاصقة",
+        "Ctrl+Shift+N",
+        false,
+    ),
     ("reader", "Reader view", "عرض القراءة", "", false),
     ("organize", "Organize pages", "تنظيم الصفحات", "", false),
     (
@@ -3992,6 +4189,169 @@ fn bind_session_inner(
             }
         });
     }
+    // Wire Issue #16 Annotation, markup, sticky note & comments callbacks
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        win.on_add_markup(move |kind_id, color_idx| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
+            let kind = match kind_id {
+                1 => AnnotationKind::Underline,
+                2 => AnnotationKind::StrikeOut,
+                _ => AnnotationKind::Highlight,
+            };
+            let mut s = state.borrow_mut();
+            let res = s.markup_selection(kind, color_idx, "");
+            if let Some(w) = weak.upgrade() {
+                let rtl_now = w.get_rtl();
+                match res {
+                    Ok(_) => {
+                        w.set_error_text("".into());
+                        refresh(&w, &mut s);
+                        w.set_status(
+                            if rtl_now {
+                                match kind {
+                                    AnnotationKind::Highlight => "تمت إضافة التظليل",
+                                    AnnotationKind::Underline => "تمت إضافة التسطير",
+                                    AnnotationKind::StrikeOut => "تمت إضافة خط وسط النص",
+                                    AnnotationKind::StickyNote => "تمت إضافة الملاحظة",
+                                }
+                            } else {
+                                match kind {
+                                    AnnotationKind::Highlight => "Highlight added",
+                                    AnnotationKind::Underline => "Underline added",
+                                    AnnotationKind::StrikeOut => "Strikethrough added",
+                                    AnnotationKind::StickyNote => "Note added",
+                                }
+                            }
+                            .into(),
+                        );
+                    }
+                    Err(_) => {
+                        w.set_status(
+                            if rtl_now {
+                                "حدّد نصاً في الصفحة أولاً"
+                            } else {
+                                "Select text on the page first"
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        win.on_add_note(move |page, vx, vy, contents, parent_id| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut s = state.borrow_mut();
+            let res = s.add_note_or_reply(
+                page.max(0) as usize,
+                vx,
+                vy,
+                contents.as_str(),
+                parent_id.as_str(),
+                "",
+            );
+            if let Some(w) = weak.upgrade() {
+                let rtl_now = w.get_rtl();
+                match res {
+                    Ok(_) => {
+                        w.set_error_text("".into());
+                        refresh(&w, &mut s);
+                        w.set_status(
+                            if rtl_now {
+                                if parent_id.is_empty() {
+                                    "تمت إضافة الملاحظة"
+                                } else {
+                                    "تمت إضافة الرد"
+                                }
+                            } else if parent_id.is_empty() {
+                                "Sticky note added"
+                            } else {
+                                "Reply added"
+                            }
+                            .into(),
+                        );
+                    }
+                    Err(err) => w.set_error_text(format!("{err}").into()),
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        win.on_delete_comment(move |id| {
+            if installing.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut s = state.borrow_mut();
+            let res = s.delete_comment(id.as_str());
+            if let Some(w) = weak.upgrade() {
+                let rtl_now = w.get_rtl();
+                match res {
+                    Ok(true) => {
+                        w.set_error_text("".into());
+                        refresh(&w, &mut s);
+                        w.set_status(
+                            if rtl_now {
+                                "تم حذف التعليق"
+                            } else {
+                                "Comment deleted"
+                            }
+                            .into(),
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => w.set_error_text(format!("{err}").into()),
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        win.on_filter_comments(move |query| {
+            let mut s = state.borrow_mut();
+            s.set_comment_filter(query.to_string());
+            if let Some(w) = weak.upgrade() {
+                w.set_comments(Rc::new(VecModel::from(s.comment_entries())).into());
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = win.as_weak();
+        win.on_export_comments(move || {
+            let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
+            let md = state.borrow().export_comments_summary(rtl_now);
+            if let Some(w) = weak.upgrade() {
+                w.invoke_comments_exported(md.into());
+                w.set_status(
+                    if rtl_now {
+                        "تم تجهيز ملخص التعليقات"
+                    } else {
+                        "Comments summary exported"
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
@@ -4000,30 +4360,52 @@ fn bind_session_inner(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            let mode = if compact {
+            let mut s = state.borrow_mut();
+            // Digitally signed files are saved incrementally by default so existing signatures
+            // are never silently broken by a full compact rewrite.
+            let effective_compact = compact && !s.edit.has_digital_signatures();
+            let mode = if effective_compact {
                 SaveMode::Compact
             } else {
                 SaveMode::Incremental
             };
+            let save_opts = SaveOptions {
+                mode,
+                allow_decrypt,
+            };
+            let impact = s.edit.inspect_save_impact(save_opts);
+            let rtl_now = weak.upgrade().map(|w| w.get_rtl()).unwrap_or(false);
             if let Some(sink) = &save_sink {
-                let mut s = state.borrow_mut();
-                match s.save_edited_bytes_with_options(SaveOptions { mode, allow_decrypt }) {
-                    Ok(bytes) => match sink(bytes, compact, s.contributing_paths()) {
-                        Ok(msg) => {
-                            // Clear dirty ONLY after durable persistence succeeds!
-                            s.mark_saved();
+                match s.save_edited_bytes_with_options(save_opts) {
+                    Ok(bytes) => {
+                        if let Err(verr) = s.edit.verify_saved_bytes(&bytes, save_opts) {
                             if let Some(w) = weak.upgrade() {
-                                sync_organizer_ui(&w, &s);
-                                w.set_error_text("".into());
-                                w.set_status(msg.into());
+                                w.set_error_text(format!("{verr}").into());
+                            }
+                        } else {
+                            match sink(bytes, effective_compact, s.contributing_paths()) {
+                                Ok(msg) => {
+                                    // Clear dirty ONLY after verified durable persistence succeeds!
+                                    s.mark_saved();
+                                    let final_msg = if impact.is_lossless() {
+                                        msg
+                                    } else {
+                                        format!("{} — {}", msg, impact.plain_summary(rtl_now))
+                                    };
+                                    if let Some(w) = weak.upgrade() {
+                                        sync_organizer_ui(&w, &s);
+                                        w.set_error_text("".into());
+                                        w.set_status(final_msg.into());
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(w) = weak.upgrade() {
+                                        w.set_error_text(err.into());
+                                    }
+                                }
                             }
                         }
-                        Err(err) => {
-                            if let Some(w) = weak.upgrade() {
-                                w.set_error_text(err.into());
-                            }
-                        }
-                    },
+                    }
                     Err(err) => {
                         if let Some(w) = weak.upgrade() {
                             w.set_error_text(format!("{err}").into());
@@ -4031,6 +4413,7 @@ fn bind_session_inner(
                     }
                 }
             }
+            drop(s);
             if let Some(w) = weak.upgrade() {
                 w.invoke_save_requested(compact);
             }
@@ -4211,6 +4594,8 @@ fn sync_organizer_ui(win: &ViewerWindow, session: &Session) {
     win.set_merge_sources(Rc::new(VecModel::from(merge_labels)).into());
     win.set_dirty(session.edit.is_dirty());
     win.set_doc_encrypted(session.edit.requires_decrypt_consent());
+    win.set_doc_signed(session.edit.has_digital_signatures());
+    win.set_comments(Rc::new(VecModel::from(session.comment_entries())).into());
     win.set_can_undo(session.edit.can_undo());
     win.set_can_redo(session.edit.can_redo());
 }

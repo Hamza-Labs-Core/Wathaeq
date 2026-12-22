@@ -2,17 +2,23 @@
 //! Acrobat-parity page organization, page labels, cropping, merging, splitting,
 //! replacement, and command-pattern Undo/Redo editing session for Wathaeq Phase 2.
 
-use crate::document::Document;
+use crate::annotations::{
+    read_annotations, write_page_annotations, AnnotationKind, AnnotationRecord, PageGeometry,
+    MAX_ANNOTATIONS_PER_DOC,
+};
+use crate::document::{Document, Rect};
 use crate::error::{Error, Result};
 use crate::image_io::decode_image;
 use crate::limits::Limits;
 use crate::outline::OutlineItem;
 use crate::overlay::{apply_overlays_to_builder, merge_oc_properties, CreatedOcg};
 use crate::security::decode_pdf_string_bounded;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::writer::write_verified_atomic;
 use crate::writer::{
     checked_pdf_gen, convert_dict_preserving_refs, convert_maybe_ref_preserving,
     find_inherited_entry, inspect_pdf_base_xref, write_incremental_update, PdfBuilder, PdfCopier,
-    PdfVal, SaveMode, SaveOptions,
+    PdfVal, SaveImpactReport, SaveLossWarning, SaveMode, SaveOptions, SourceFingerprint,
 };
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
@@ -1468,6 +1474,10 @@ struct DocumentPatch {
     overlay_slot_targets: Vec<Option<Vec<u64>>>,
     /// Top-level bookmarks automatically added by ordered merges: `(title, target_slot_id)`.
     added_bookmarks: Vec<(String, u64)>,
+    /// Added or updated annotations anchored to their target `PageSlot::slot_id`.
+    annotations: Vec<(u64, AnnotationRecord)>,
+    /// `/NM` IDs of base-document annotations removed or replaced by an updated record.
+    deleted_base_annots: BTreeSet<String>,
     /// True if any structural change occurred beyond in-place base-page rotation/crop/labels/overlays.
     structural_edit: bool,
 }
@@ -1521,6 +1531,7 @@ pub struct EditablePageSummary {
 pub struct EditSession {
     sources: Vec<Arc<Document>>,
     base_bytes: Vec<u8>,
+    source_fingerprint: SourceFingerprint,
     images: Vec<Arc<crate::image_io::DecodedImage>>,
     limits: Limits,
     current: DocumentPatch,
@@ -1528,6 +1539,8 @@ pub struct EditSession {
     redo_stack: Vec<DocumentPatch>,
     /// Next unique monotonic `PageSlot::slot_id`.
     next_slot_id: u64,
+    /// Next unique monotonic annotation sequence number for `/NM`.
+    next_annot_seq: u64,
     /// Unique monotonic revision ID of the current state (never reused after undo + branch).
     revision: u64,
     /// Next unique revision ID to allocate on any new edit.
@@ -1578,9 +1591,11 @@ impl EditSession {
             })
             .collect();
         let existing_labels = read_page_labels(&doc);
+        let source_fingerprint = SourceFingerprint::of_bytes(&base_bytes);
         Self {
             sources: vec![doc],
             base_bytes,
+            source_fingerprint,
             images: Vec::new(),
             limits,
             current: DocumentPatch {
@@ -1589,11 +1604,14 @@ impl EditSession {
                 overlays: Vec::new(),
                 overlay_slot_targets: Vec::new(),
                 added_bookmarks: Vec::new(),
+                annotations: Vec::new(),
+                deleted_base_annots: BTreeSet::new(),
                 structural_edit: false,
             },
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             next_slot_id: (page_count as u64) + 1,
+            next_annot_seq: 1,
             revision: 0,
             next_revision: 1,
             saved_revision: 0,
@@ -2598,6 +2616,596 @@ impl EditSession {
         &self.current.overlays
     }
 
+    /// True if the base document contains any cryptographic digital signature field.
+    /// Callers must warn the user and prefer an incremental copy so existing signatures
+    /// are never silently broken.
+    pub fn has_digital_signatures(&self) -> bool {
+        !self.sources[0].security_report().signatures.is_empty()
+    }
+
+    /// Content fingerprint (length + SHA-256) of the base PDF bytes captured at open time.
+    pub fn source_fingerprint(&self) -> &SourceFingerprint {
+        &self.source_fingerprint
+    }
+
+    /// Inspect what (if anything) would be lost or affected before writing with `options`,
+    /// returning plain-language English and Arabic warnings.
+    pub fn inspect_save_impact(&self, options: SaveOptions) -> SaveImpactReport {
+        let mut report = SaveImpactReport::default();
+        let sec = self.sources[0].security_report();
+        report.requires_decrypt_consent = self.requires_decrypt_consent();
+        report.has_digital_signatures = !sec.signatures.is_empty();
+
+        if report.requires_decrypt_consent {
+            if options.mode == SaveMode::Incremental {
+                report.warnings.push(SaveLossWarning {
+                    code: "encrypted-needs-compact",
+                    critical: true,
+                    message_en: "This PDF is password-encrypted. Incremental saving cannot be used; saving a compact copy will remove password encryption from the copy.".to_string(),
+                    message_ar: "هذا الملف محمي بكلمة مرور. لا يمكن الحفظ التراكمي عليه؛ حفظ نسخة مضغوطة سيزيل حماية كلمة المرور عن النسخة المحفوظة.".to_string(),
+                });
+            } else {
+                report.warnings.push(SaveLossWarning {
+                    code: "encryption-removed",
+                    critical: true,
+                    message_en: "Password encryption and PDF security restrictions will be removed in the saved copy.".to_string(),
+                    message_ar: "ستتم إزالة حماية كلمة المرور وقيود أمان PDF في النسخة المحفوظة.".to_string(),
+                });
+            }
+        }
+
+        if report.has_digital_signatures {
+            let sig_count = sec.signatures.len();
+            if options.mode == SaveMode::Compact {
+                report.breaks_signatures = true;
+                report.warnings.push(SaveLossWarning {
+                    code: "signatures-invalidated",
+                    critical: true,
+                    message_en: format!(
+                        "Rewriting in compact mode will break {sig_count} existing digital signature(s). Use incremental save to preserve them."
+                    ),
+                    message_ar: format!(
+                        "إعادة الكتابة بالوضع المضغوط ستُتلف {sig_count} من التوقيعات الرقمية الموجودة. استخدم الحفظ التراكمي للحفاظ عليها."
+                    ),
+                });
+            } else if self.current.structural_edit {
+                report.warnings.push(SaveLossWarning {
+                    code: "signed-structural-edit",
+                    critical: true,
+                    message_en: "Structural page edits on a digitally signed PDF may cause other readers to flag the signature as modified.".to_string(),
+                    message_ar: "التعديلات البنيوية على صفحات ملف موقّع رقمياً قد تجعل القارئات الأخرى تُظهر تحذيراً بتعديل التوقيع.".to_string(),
+                });
+            } else {
+                report.warnings.push(SaveLossWarning {
+                    code: "signed-incremental-note",
+                    critical: false,
+                    message_en: "Original signed bytes are kept intact as an incremental update; strict certification signatures may still disallow added comments or form edits.".to_string(),
+                    message_ar: "تُحفظ بايتات التوقيع الأصلية كما هي كتحديث تراكمي؛ قد تقيّد توقيعات الشهادة الصارمة إضافة التعليقات أو تعبئة النماذج.".to_string(),
+                });
+            }
+        }
+
+        let base_pages = self.sources[0].page_count();
+        let surviving_base_pages: HashSet<usize> = self
+            .current
+            .pages
+            .iter()
+            .filter_map(|s| s.base_page_index)
+            .collect();
+        if surviving_base_pages.len() < base_pages {
+            let dropped = base_pages - surviving_base_pages.len();
+            report.warnings.push(SaveLossWarning {
+                code: "deleted-page-objects",
+                critical: false,
+                message_en: format!(
+                    "Annotations, bookmarks, or form fields on {dropped} deleted page(s) will not appear in the saved file."
+                ),
+                message_ar: format!(
+                    "التعليقات أو الإشارات المرجعية أو حقول النماذج الموجودة في {dropped} صفحة محذوفة لن تظهر في الملف المحفوظ."
+                ),
+            });
+        }
+
+        if !sec.blocked_actions.is_empty() {
+            report.warnings.push(SaveLossWarning {
+                code: "scripts-never-executed",
+                critical: false,
+                message_en: "Embedded scripts in this PDF are never executed by Wathaeq.".to_string(),
+                message_ar: "لا يقوم وثائق بتشغيل النصوص البرمجية المضمّنة في هذا الملف أبداً.".to_string(),
+            });
+        }
+
+        report
+    }
+
+    /// Verify serialized PDF bytes before trusting or replacing an original file on disk.
+    pub fn verify_saved_bytes(&self, saved_bytes: &[u8], options: SaveOptions) -> Result<()> {
+        if options.mode == SaveMode::Incremental && !saved_bytes.starts_with(&self.base_bytes) {
+            return Err(Error::VerificationFailed(
+                "incremental output did not preserve original PDF byte prefix verbatim".to_string(),
+            ));
+        }
+        let reopened = Document::open(saved_bytes.to_vec(), self.limits).map_err(|e| {
+            Error::VerificationFailed(format!("saved PDF could not be reopened: {e}"))
+        })?;
+        if reopened.page_count() != self.current.pages.len() {
+            return Err(Error::VerificationFailed(format!(
+                "saved PDF page count mismatch: expected {}, got {}",
+                self.current.pages.len(),
+                reopened.page_count()
+            )));
+        }
+        if !self.current.annotations.is_empty() {
+            let present: HashSet<String> = read_annotations(&reopened)
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
+            let slot_ids: HashSet<u64> = self.current.pages.iter().map(|s| s.slot_id).collect();
+            for (sid, ann) in &self.current.annotations {
+                if slot_ids.contains(sid) && !present.contains(&ann.id) {
+                    return Err(Error::VerificationFailed(format!(
+                        "saved PDF is missing expected annotation '{}'",
+                        ann.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Safely write the edited PDF to `out_path`:
+    /// 1. Computes plain-language [`SaveImpactReport`].
+    /// 2. Refuses to break existing digital signatures unless `allow_break_signatures` is `true`.
+    /// 3. If `overwrite_original` is `true`, verifies `out_path` on disk has NOT changed since open.
+    /// 4. Writes to a sibling temporary file, syncs, re-reads and verifies the saved PDF structure,
+    ///    and ONLY then atomically renames over `out_path` (keeping the original untouched on any failure).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_to_path_verified(
+        &self,
+        out_path: &std::path::Path,
+        options: SaveOptions,
+        overwrite_original: bool,
+        allow_break_signatures: bool,
+    ) -> Result<SaveImpactReport> {
+        let impact = self.inspect_save_impact(options);
+        if impact.breaks_signatures && !allow_break_signatures {
+            return Err(Error::InvalidPdf(
+                "saving in compact mode would break existing digital signature(s); save incrementally or confirm explicitly"
+                    .to_string(),
+            ));
+        }
+        let bytes = self.save_bytes_with_options(options)?;
+        let expected_fp = if overwrite_original {
+            Some(&self.source_fingerprint)
+        } else {
+            None
+        };
+        write_verified_atomic(out_path, &bytes, expected_fp, |persisted| {
+            self.verify_saved_bytes(persisted, options)
+        })?;
+        Ok(impact)
+    }
+
+    /// Return all visible annotations (surviving base annotations plus session additions/edits)
+    /// with page indices resolved to current page positions.
+    pub fn annotations(&self) -> Vec<AnnotationRecord> {
+        let mut out = Vec::new();
+        let base_to_slot: HashMap<usize, usize> = self
+            .current
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, s)| s.base_page_index.map(|bp| (bp, pos)))
+            .collect();
+        for mut ann in read_annotations(&self.sources[0]) {
+            if self.current.deleted_base_annots.contains(&ann.id) {
+                continue;
+            }
+            if let Some(&pos) = base_to_slot.get(&ann.page) {
+                ann.page = pos;
+                out.push(ann);
+            }
+        }
+        let slot_to_pos: HashMap<u64, usize> = self
+            .current
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(pos, s)| (s.slot_id, pos))
+            .collect();
+        for (sid, ann) in &self.current.annotations {
+            if let Some(&pos) = slot_to_pos.get(sid) {
+                let mut rec = ann.clone();
+                rec.page = pos;
+                out.push(rec);
+            }
+        }
+        out
+    }
+
+    fn alloc_annotation_id(&mut self) -> String {
+        let seq = self.next_annot_seq;
+        self.next_annot_seq = self.next_annot_seq.saturating_add(1);
+        format!("wathaeq-annot-{seq}")
+    }
+
+    /// Add a text markup annotation (`Highlight`, `Underline`, or `StrikeOut`) on `page`.
+    /// Pushes one undo checkpoint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_text_markup(
+        &mut self,
+        page: usize,
+        kind: AnnotationKind,
+        quads: Vec<Rect>,
+        color: [f32; 3],
+        quote: impl Into<String>,
+        contents: impl Into<String>,
+        author: impl Into<String>,
+    ) -> Result<String> {
+        self.ensure_base_editable("add text markup annotation")?;
+        let slot_id = self
+            .current
+            .pages
+            .get(page)
+            .ok_or(Error::PageOutOfBounds {
+                page,
+                count: self.current.pages.len(),
+            })?
+            .slot_id;
+        if self.current.annotations.len() >= MAX_ANNOTATIONS_PER_DOC {
+            return Err(Error::BudgetExceeded(format!(
+                "annotation count exceeds maximum ({MAX_ANNOTATIONS_PER_DOC})"
+            )));
+        }
+        let id = self.alloc_annotation_id();
+        let rec = AnnotationRecord::new_markup(
+            id.clone(),
+            page,
+            kind,
+            quads,
+            color,
+            quote,
+            contents,
+            author,
+        )?;
+        self.push_undo_checkpoint();
+        self.current.annotations.push((slot_id, rec));
+        tracing::info!(page, ?kind, id = %id, "added text markup annotation");
+        Ok(id)
+    }
+
+    /// Add a sticky note (`/Subtype /Text`) at rendered top-left coordinates `(x, y)` on `page`.
+    /// Pushes one undo checkpoint.
+    pub fn add_sticky_note(
+        &mut self,
+        page: usize,
+        x: f32,
+        y: f32,
+        color: [f32; 3],
+        contents: impl Into<String>,
+        author: impl Into<String>,
+    ) -> Result<String> {
+        self.ensure_base_editable("add sticky note")?;
+        let slot_id = self
+            .current
+            .pages
+            .get(page)
+            .ok_or(Error::PageOutOfBounds {
+                page,
+                count: self.current.pages.len(),
+            })?
+            .slot_id;
+        if self.current.annotations.len() >= MAX_ANNOTATIONS_PER_DOC {
+            return Err(Error::BudgetExceeded(format!(
+                "annotation count exceeds maximum ({MAX_ANNOTATIONS_PER_DOC})"
+            )));
+        }
+        let id = self.alloc_annotation_id();
+        let rec = AnnotationRecord::new_note(id.clone(), page, x, y, color, contents, author)?;
+        self.push_undo_checkpoint();
+        self.current.annotations.push((slot_id, rec));
+        tracing::info!(page, id = %id, "added sticky note");
+        Ok(id)
+    }
+
+    /// Add a threaded reply linked via `/IRT` to an existing annotation (`parent_id`).
+    /// Pushes one undo checkpoint.
+    pub fn reply_to_annotation(
+        &mut self,
+        parent_id: &str,
+        contents: impl Into<String>,
+        author: impl Into<String>,
+    ) -> Result<String> {
+        self.ensure_base_editable("reply to annotation")?;
+        if self.current.annotations.len() >= MAX_ANNOTATIONS_PER_DOC {
+            return Err(Error::BudgetExceeded(format!(
+                "annotation count exceeds maximum ({MAX_ANNOTATIONS_PER_DOC})"
+            )));
+        }
+        let all = self.annotations();
+        let parent = all
+            .iter()
+            .find(|a| a.id == parent_id)
+            .ok_or_else(|| Error::InvalidPdf(format!("annotation not found: {parent_id}")))?;
+        let slot_id = self
+            .current
+            .pages
+            .get(parent.page)
+            .ok_or(Error::PageOutOfBounds {
+                page: parent.page,
+                count: self.current.pages.len(),
+            })?
+            .slot_id;
+        let id = self.alloc_annotation_id();
+        let reply = AnnotationRecord::new_reply(id.clone(), parent, contents, author);
+        self.push_undo_checkpoint();
+        self.current.annotations.push((slot_id, reply));
+        tracing::info!(parent = %parent_id, id = %id, "added annotation reply");
+        Ok(id)
+    }
+
+    /// Update the comment text (`/Contents`) of an existing annotation by `/NM` ID.
+    /// Pushes one undo checkpoint.
+    pub fn update_annotation_contents(
+        &mut self,
+        id: &str,
+        contents: impl Into<String>,
+    ) -> Result<()> {
+        self.ensure_base_editable("update annotation contents")?;
+        let new_text = contents.into();
+        if new_text.len() > self.limits.max_string_bytes {
+            return Err(Error::BudgetExceeded(
+                "annotation contents exceed max_string_bytes".to_string(),
+            ));
+        }
+        if let Some(pos) = self
+            .current
+            .annotations
+            .iter()
+            .position(|(_, a)| a.id == id)
+        {
+            self.push_undo_checkpoint();
+            self.current.annotations[pos].1.contents = new_text;
+            return Ok(());
+        }
+        let all = self.annotations();
+        let Some(mut base_ann) = all.into_iter().find(|a| a.id == id) else {
+            return Err(Error::InvalidPdf(format!("annotation not found: {id}")));
+        };
+        let slot_id = self
+            .current
+            .pages
+            .get(base_ann.page)
+            .ok_or(Error::PageOutOfBounds {
+                page: base_ann.page,
+                count: self.current.pages.len(),
+            })?
+            .slot_id;
+        base_ann.contents = new_text;
+        base_ann.from_base = false;
+        self.push_undo_checkpoint();
+        self.current.deleted_base_annots.insert(id.to_string());
+        self.current.annotations.push((slot_id, base_ann));
+        Ok(())
+    }
+
+    /// Delete an annotation (and any direct replies to it) by `/NM` ID.
+    /// Pushes one undo checkpoint if anything was removed.
+    pub fn delete_annotation(&mut self, id: &str) -> Result<bool> {
+        self.ensure_base_editable("delete annotation")?;
+        let exists_in_session = self.current.annotations.iter().any(|(_, a)| a.id == id);
+        let exists_in_base = !self.current.deleted_base_annots.contains(id)
+            && read_annotations(&self.sources[0]).iter().any(|a| a.id == id);
+        if !exists_in_session && !exists_in_base {
+            return Ok(false);
+        }
+        self.push_undo_checkpoint();
+        self.current
+            .annotations
+            .retain(|(_, a)| a.id != id && a.in_reply_to.as_deref() != Some(id));
+        if exists_in_base {
+            self.current.deleted_base_annots.insert(id.to_string());
+        }
+        tracing::info!(id = %id, "deleted annotation");
+        Ok(true)
+    }
+
+    /// Helper applying added/edited/deleted annotations onto page dicts in `builder`
+    /// for both Compact and Incremental save paths.
+    fn apply_annotations_to_builder(
+        &self,
+        builder: &mut PdfBuilder,
+        page_refs: &[(u32, u16)],
+        base_xref: Option<&XRef>,
+    ) -> Result<()> {
+        if self.current.annotations.is_empty() && self.current.deleted_base_annots.is_empty() {
+            return Ok(());
+        }
+        let base_pdf = self.sources[0].raw_pdf();
+        let replaced_nms: HashSet<&str> = self
+            .current
+            .deleted_base_annots
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        for (slot_idx, slot) in self.current.pages.iter().enumerate() {
+            let page_anns: Vec<&AnnotationRecord> = self
+                .current
+                .annotations
+                .iter()
+                .filter(|(sid, _)| *sid == slot.slot_id)
+                .map(|(_, a)| a)
+                .collect();
+
+            // Determine whether any base annotation on this page needs removal.
+            let has_deletions_here = !replaced_nms.is_empty()
+                && slot.base_page_index.is_some();
+
+            if page_anns.is_empty() && !has_deletions_here {
+                continue;
+            }
+
+            let (pid, pgen) = page_refs[slot_idx];
+            // Ensure the page dictionary is materialized inside `builder` (incremental mode
+            // only copies modified pages on demand).
+            if builder.get_object(pid).is_none() {
+                if let Some(base_i) = slot.base_page_index {
+                    if let Some(raw_page) = base_pdf.pages().get(base_i) {
+                        let dict = convert_dict_preserving_refs(
+                            raw_page.raw(),
+                            self.limits.max_depth,
+                            &[],
+                        )?;
+                        builder.set_object_with_gen(pid, pgen, dict);
+                    }
+                }
+            }
+
+            // Collect existing `/Annots` array entries (resolving indirect `/Annots` arrays too).
+            let existing_annots_val = builder
+                .get_object(pid)
+                .and_then(|p| p.dict_get(b"Annots"))
+                .cloned();
+            let mut annot_items: Vec<PdfVal> = match existing_annots_val {
+                Some(PdfVal::Array(arr)) => arr,
+                Some(PdfVal::Ref(aid, _)) => {
+                    if let Some(PdfVal::Array(arr)) = builder.get_object(aid) {
+                        arr.clone()
+                    } else if let Some(xref) = base_xref {
+                        if let Some(harr) = xref.get::<HArray<'_>>(ObjectIdentifier::new(aid, 0)) {
+                            let mut v = Vec::new();
+                            for item in harr.raw_iter() {
+                                v.push(convert_maybe_ref_preserving(
+                                    item,
+                                    self.limits.max_depth,
+                                    0,
+                                )?);
+                            }
+                            v
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            };
+
+            let mut nm_to_obj_id: HashMap<String, u32> = HashMap::new();
+            let mut filtered_items: Vec<PdfVal> = Vec::with_capacity(annot_items.len());
+            let mut removed_any = false;
+            for item in annot_items.drain(..) {
+                let nm_opt = match &item {
+                    PdfVal::Ref(oid, _) => {
+                        let from_builder = builder
+                            .get_object(*oid)
+                            .and_then(|o| o.dict_get(b"NM"))
+                            .and_then(|v| match v {
+                                PdfVal::Str(b) => Some(decode_pdf_string_bounded(b, 256)),
+                                _ => None,
+                            });
+                        from_builder.or_else(|| {
+                            base_xref.and_then(|xr| {
+                                xr.get::<HDict<'_>>(ObjectIdentifier::new(*oid, 0))
+                                    .and_then(|d| d.get::<hayro_syntax::object::String<'_>>(b"NM"))
+                                    .map(|s| decode_pdf_string_bounded(s.as_bytes(), 256))
+                            })
+                        })
+                    }
+                    PdfVal::Dict(_) => item.dict_get(b"NM").and_then(|v| match v {
+                        PdfVal::Str(b) => Some(decode_pdf_string_bounded(b, 256)),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                if let Some(ref nm) = nm_opt {
+                    if replaced_nms.contains(nm.as_str()) {
+                        removed_any = true;
+                        continue;
+                    }
+                    if let PdfVal::Ref(oid, _) = item {
+                        nm_to_obj_id.insert(nm.clone(), oid);
+                    }
+                }
+                filtered_items.push(item);
+            }
+
+            if page_anns.is_empty() && !removed_any {
+                continue;
+            }
+
+            let geom = match slot.origin {
+                PageOrigin::SourcePage { source_idx, page_idx } => {
+                    let raw_page = &self.sources[source_idx].raw_pdf().pages()[page_idx];
+                    let mut g = PageGeometry::from_page(raw_page);
+                    if let Some(crop) = slot.crop_override {
+                        g.crop_x0 = crop.x0;
+                        g.crop_y0 = crop.y0;
+                        g.crop_x1 = crop.x1;
+                        g.crop_y1 = crop.y1;
+                    }
+                    if slot.rotation_delta != 0 {
+                        let base_deg = match g.rotation {
+                            Rotation::None => 0i32,
+                            Rotation::Horizontal => 90,
+                            Rotation::Flipped => 180,
+                            Rotation::FlippedHorizontal => 270,
+                        };
+                        g.rotation = match (base_deg + i32::from(slot.rotation_delta)).rem_euclid(360) {
+                            90 => Rotation::Horizontal,
+                            180 => Rotation::Flipped,
+                            270 => Rotation::FlippedHorizontal,
+                            _ => Rotation::None,
+                        };
+                    }
+                    g
+                }
+                PageOrigin::Blank { width, height }
+                | PageOrigin::Image {
+                    page_width: width,
+                    page_height: height,
+                    ..
+                } => PageGeometry::from_size(
+                    width,
+                    height,
+                    slot.rotation_delta.rem_euclid(360),
+                ),
+                PageOrigin::Replaced {
+                    visual_source_idx,
+                    visual_page_idx,
+                    ..
+                } => {
+                    let raw_page =
+                        &self.sources[visual_source_idx].raw_pdf().pages()[visual_page_idx];
+                    PageGeometry::from_page(raw_page)
+                }
+            };
+
+            let new_ids = write_page_annotations(
+                builder,
+                geom,
+                PdfVal::Ref(pid, pgen),
+                &page_anns,
+                &mut nm_to_obj_id,
+                self.limits,
+            )?;
+            for new_id in new_ids {
+                filtered_items.push(PdfVal::obj_ref(new_id));
+            }
+
+            if let Some(p_obj) = builder.get_object_mut(pid) {
+                if filtered_items.is_empty() {
+                    p_obj.dict_remove(b"Annots");
+                } else {
+                    p_obj.dict_set(b"Annots", PdfVal::Array(filtered_items));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Materialize the current edited document to PDF bytes using `SaveMode::Incremental` or
     /// `SaveMode::Compact` (full rewrite + GC). Refuses to silently write decrypted output for
     /// encrypted source documents (use [`Self::save_bytes_with_options`] with `allow_decrypt: true`).
@@ -2919,6 +3527,10 @@ impl EditSession {
                 self.limits,
             )?;
         }
+
+        // Emit added/edited/deleted markup annotations and sticky notes.
+        let compact_page_refs: Vec<(u32, u16)> = slot_page_ids.iter().map(|&id| (id, 0)).collect();
+        self.apply_annotations_to_builder(&mut builder, &compact_page_refs, None)?;
 
         // Write `/Pages` root node.
         let kids: Vec<PdfVal> = slot_page_ids.iter().map(|&id| PdfVal::obj_ref(id)).collect();
@@ -3508,6 +4120,9 @@ impl EditSession {
                 self.limits,
             )?;
         }
+
+        // Emit added/edited/deleted markup annotations and sticky notes incrementally.
+        self.apply_annotations_to_builder(&mut builder, &page_refs, Some(base_xref))?;
 
         if needs_new_pages_tree {
             let kids: Vec<PdfVal> = page_refs

@@ -4,6 +4,7 @@
 import { AboutSlint, Button, Palette } from "std-widgets.slint";
 import {
     AttachmentEntry,
+    CommentEntry,
     HighlightBox,
     OrganizerCard,
     OutlineEntry,
@@ -164,7 +165,18 @@ export component ViewerWindow inherits Window {
     in property <[OutlineEntry]> outline <=> view.outline;
     in property <[AttachmentEntry]> attachments <=> view.attachments;
     in property <[SignatureEntry]> signatures <=> view.signatures;
+    in property <[CommentEntry]> comments <=> view.comments;
     in property <[OrganizerCard]> organizer-cards <=> view.organizer-cards;
+    in property <bool> doc-signed <=> view.doc-signed;
+    in-out property <int> highlight-color-idx <=> view.highlight-color-idx;
+    in-out property <bool> note-place-mode <=> view.note-place-mode;
+    in-out property <bool> note-composer-open <=> view.note-composer-open;
+    in-out property <string> note-composer-text <=> view.note-composer-text;
+    in-out property <string> note-reply-parent-id <=> view.note-reply-parent-id;
+    in-out property <int> note-target-page <=> view.note-target-page;
+    in-out property <float> note-target-x <=> view.note-target-x;
+    in-out property <float> note-target-y <=> view.note-target-y;
+    in-out property <string> comment-filter <=> view.comment-filter;
     in-out property <bool> organize-mode <=> view.organize-mode;
     in-out property <bool> inspector-open <=> view.inspector-open;
     in property <int> selected-count <=> view.selected-count;
@@ -275,6 +287,13 @@ export component ViewerWindow inherits Window {
     callback organize-strip-overlays <=> view.organize-strip-overlays;
     callback organize-save <=> view.organize-save;
     callback organize-export-images <=> view.organize-export-images;
+    callback add-markup <=> view.add-markup;
+    callback add-note <=> view.add-note;
+    callback delete-comment <=> view.delete-comment;
+    callback filter-comments <=> view.filter-comments;
+    callback export-comments <=> view.export-comments;
+    // Host hook invoked when the user exports the comments summary Markdown text.
+    callback comments-exported(string);
     // Host hook invoked when the user clicks Save (passes `compact: bool` mode).
     callback save-requested(bool);
     // Host hook invoked when the user clicks Export Images `(format, dpi, transparent, grayscale)`.

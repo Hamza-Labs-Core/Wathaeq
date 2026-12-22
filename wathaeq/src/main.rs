@@ -38,14 +38,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use wathaeq_core::logging::{default_log_dir, init_file_logging};
 use wathaeq_core::{
-    classify_link, export_text_to_writer, extract_embedded_images, extract_pages, impose_for_print,
-    merge_sources, parse_page_list_ordered, parse_page_selection, sanitize_external_url,
-    split_by_bookmarks, split_by_ranges, split_by_size, split_every_n,
-    strip_wathaeq_overlays_with_options, write_atomic, write_atomic_create_new,
-    write_atomic_stream, BatesConfig, CropSpec,
-    Document, EditSession, Error, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput,
-    NUpLayout, OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle,
-    PageSize, PrintOptions, PrintScale, SaveMode, SaveOptions, TextExportFormat, WatermarkConfig,
+    classify_link, export_comments_markdown, export_text_to_writer, extract_embedded_images,
+    extract_pages, find_matches, impose_for_print, merge_sources, parse_page_list_ordered,
+    parse_page_selection, sanitize_external_url, split_by_bookmarks, split_by_ranges,
+    split_by_size, split_every_n, strip_wathaeq_overlays_with_options, write_atomic,
+    write_atomic_create_new, write_atomic_stream, AnnotationKind, BatesConfig, CropSpec, Document,
+    EditSession, Error, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput, NUpLayout,
+    OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle, PageSize,
+    PrintOptions, PrintScale, Rect, SaveMode, SaveOptions, TextExportFormat, WatermarkConfig,
     WatermarkContent,
 };
 use wathaeq_render::{
@@ -65,7 +65,7 @@ const APP: &str = "Wathaeq · وثائق";
 const USAGE: &str = "Usage:
   wathaeq [--lang=ar|en] [--password <pw>] [file.pdf]
   wathaeq [--lang=ar|en] [--password <pw>] --render-png out.png [--page 1] [--scale 2.0] <file.pdf>
-  wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose> [options]";
+  wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose|annotate> [options]";
 
 const SUBCOMMANDS: &[&str] = &[
     "rotate",
@@ -84,6 +84,7 @@ const SUBCOMMANDS: &[&str] = &[
     "export-text",
     "extract-images",
     "impose",
+    "annotate",
 ];
 
 fn is_password_flag_token(arg: &str) -> bool {
@@ -748,6 +749,57 @@ fn parse_print_scale(val: &str) -> Result<PrintScale, String> {
     }
 }
 
+fn parse_annot_color(spec: &str) -> Result<[f32; 3], String> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "yellow" => return Ok([1.0, 0.92, 0.23]),
+        "green" => return Ok([0.48, 0.91, 0.56]),
+        "blue" => return Ok([0.45, 0.78, 1.0]),
+        "pink" | "red" => return Ok([1.0, 0.62, 0.72]),
+        _ => {}
+    }
+    let hex = spec.trim().strip_prefix('#').unwrap_or(spec.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid --color value (expected yellow|green|blue|pink or #RRGGBB)".to_string());
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| "invalid hex color")?;
+    let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| "invalid hex color")?;
+    let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| "invalid hex color")?;
+    Ok([f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0])
+}
+
+fn parse_rect_quad(spec: &str) -> Result<Rect, String> {
+    let parts: Vec<f32> = spec
+        .split(',')
+        .map(|p| p.trim().parse::<f32>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| "invalid --rect value (expected x0,y0,x1,y1)".to_string())?;
+    if parts.len() != 4 || !parts.iter().all(|v| v.is_finite()) {
+        return Err("invalid --rect value (expected x0,y0,x1,y1)".to_string());
+    }
+    let x0 = parts[0].min(parts[2]);
+    let y0 = parts[1].min(parts[3]);
+    let x1 = parts[0].max(parts[2]);
+    let y1 = parts[1].max(parts[3]);
+    Ok(Rect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(1.0),
+        h: (y1 - y0).max(1.0),
+    })
+}
+
+fn parse_xy_pair(spec: &str) -> Result<(f32, f32), String> {
+    let parts: Vec<f32> = spec
+        .split(',')
+        .map(|p| p.trim().parse::<f32>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| "invalid --at value (expected x,y)".to_string())?;
+    if parts.len() != 2 || !parts.iter().all(|v| v.is_finite()) {
+        return Err("invalid --at value (expected x,y)".to_string());
+    }
+    Ok((parts[0], parts[1]))
+}
+
 fn parse_label_style(val: &str) -> Result<Option<PageLabelStyle>, String> {
     let trimmed = val.trim();
     match trimmed {
@@ -812,6 +864,12 @@ fn allowed_flags_for(subcmd: &str) -> &'static [&'static str] {
             "-o", "--password", "--pages", "--booklet", "--n-up", "--rtl", "--paper",
             "--landscape", "--scale", "--no-annotations", "--grayscale", "--margin",
             "--allow-decrypt",
+        ],
+        "annotate" => &[
+            "-o", "--password", "--page", "--highlight", "--underline", "--strikeout",
+            "--rect", "--note", "--at", "--reply", "--text", "--color", "--author",
+            "--export-comments", "--incremental", "--compact", "--allow-decrypt",
+            "--allow-break-signatures", "--overwrite", "--rtl",
         ],
         _ => &[],
     }
@@ -894,6 +952,19 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
     let mut src_pages_spec: Option<String> = None;
     let mut start_page: usize = 1;
     let mut label_style_str = "decimal".to_string();
+    let mut annot_page: usize = 1;
+    let mut highlight_query: Option<String> = None;
+    let mut underline_query: Option<String> = None;
+    let mut strikeout_query: Option<String> = None;
+    let mut annot_rect_spec: Option<String> = None;
+    let mut note_text: Option<String> = None;
+    let mut note_at_spec: Option<String> = None;
+    let mut reply_target: Option<String> = None;
+    let mut annot_color_spec: Option<String> = None;
+    let mut annot_author = String::new();
+    let mut export_comments_path: Option<PathBuf> = None;
+    let mut allow_break_signatures = false;
+    let mut overwrite_original = false;
     let mut raw_inputs: Vec<String> = Vec::new();
 
     while let Some(arg) = iter.next() {
@@ -1154,6 +1225,65 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             "--style" => {
                 used_flags.push("--style");
                 label_style_str = next_flag_val(&mut iter, "--style")?;
+            }
+            "--page" => {
+                used_flags.push("--page");
+                let v = next_flag_val(&mut iter, "--page")?;
+                let parsed = v
+                    .parse::<usize>()
+                    .map_err(|_| "invalid --page value (expected positive integer)".to_string())?;
+                if parsed == 0 {
+                    return Err("--page must be >= 1".to_string());
+                }
+                annot_page = parsed;
+            }
+            "--highlight" => {
+                used_flags.push("--highlight");
+                highlight_query = Some(next_text_flag_val(&mut iter, "--highlight")?);
+            }
+            "--underline" => {
+                used_flags.push("--underline");
+                underline_query = Some(next_text_flag_val(&mut iter, "--underline")?);
+            }
+            "--strikeout" => {
+                used_flags.push("--strikeout");
+                strikeout_query = Some(next_text_flag_val(&mut iter, "--strikeout")?);
+            }
+            "--rect" => {
+                used_flags.push("--rect");
+                annot_rect_spec = Some(next_flag_val(&mut iter, "--rect")?);
+            }
+            "--note" => {
+                used_flags.push("--note");
+                note_text = Some(next_text_flag_val(&mut iter, "--note")?);
+            }
+            "--at" => {
+                used_flags.push("--at");
+                note_at_spec = Some(next_flag_val(&mut iter, "--at")?);
+            }
+            "--reply" => {
+                used_flags.push("--reply");
+                reply_target = Some(next_text_flag_val(&mut iter, "--reply")?);
+            }
+            "--color" => {
+                used_flags.push("--color");
+                annot_color_spec = Some(next_flag_val(&mut iter, "--color")?);
+            }
+            "--author" => {
+                used_flags.push("--author");
+                annot_author = next_text_flag_val(&mut iter, "--author")?;
+            }
+            "--export-comments" => {
+                used_flags.push("--export-comments");
+                export_comments_path = Some(PathBuf::from(next_flag_val(&mut iter, "--export-comments")?));
+            }
+            "--allow-break-signatures" => {
+                used_flags.push("--allow-break-signatures");
+                allow_break_signatures = true;
+            }
+            "--overwrite" => {
+                used_flags.push("--overwrite");
+                overwrite_original = true;
             }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other if other.starts_with('-') => {
@@ -1856,6 +1986,126 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             } else {
                 format!("Generated {n_up}-up print PDF")
             })
+        }
+        "annotate" => {
+            let inp = require_single_input(subcmd, &inputs)?;
+            if !overwrite_original {
+                check_output_not_input(&inputs, &out_path)?;
+            }
+            if let Some(ref md_out) = export_comments_path {
+                check_output_not_input(&inputs, md_out)?;
+            }
+            let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
+            let mut session = EditSession::open_with_password(bytes, &password, limits)
+                .map_err(|e| e.to_string())?;
+            let page_idx = annot_page.saturating_sub(1);
+            if page_idx >= session.page_count() {
+                return Err(format!(
+                    "--page {annot_page} out of range (1..={})",
+                    session.page_count()
+                ));
+            }
+            let color = match annot_color_spec.as_deref() {
+                Some(spec) => parse_annot_color(spec)?,
+                None => [1.0, 0.92, 0.23],
+            };
+            let mut added = 0usize;
+            let mut last_id: Option<String> = None;
+
+            let mut apply_markup = |kind: AnnotationKind, query: &str| -> Result<(), String> {
+                let quads = if let Some(ref rect_str) = annot_rect_spec {
+                    vec![parse_rect_quad(rect_str)?]
+                } else {
+                    let pt = session
+                        .base_document()
+                        .page_text(page_idx)
+                        .map_err(|e| e.to_string())?;
+                    let matches = find_matches(page_idx, &pt.text, query);
+                    if let Some(m) = matches.first() {
+                        pt.selection_rects(m.start..m.end)
+                    } else {
+                        return Err(format!("text not found on page {annot_page}: '{query}'"));
+                    }
+                };
+                let id = session
+                    .add_text_markup(
+                        page_idx,
+                        kind,
+                        quads,
+                        color,
+                        query,
+                        &text_val,
+                        &annot_author,
+                    )
+                    .map_err(|e| e.to_string())?;
+                last_id = Some(id);
+                added += 1;
+                Ok(())
+            };
+
+            if let Some(ref q) = highlight_query {
+                apply_markup(AnnotationKind::Highlight, q)?;
+            }
+            if let Some(ref q) = underline_query {
+                apply_markup(AnnotationKind::Underline, q)?;
+            }
+            if let Some(ref q) = strikeout_query {
+                apply_markup(AnnotationKind::StrikeOut, q)?;
+            }
+            if let Some(ref note) = note_text {
+                let (nx, ny) = match note_at_spec.as_deref() {
+                    Some(spec) => parse_xy_pair(spec)?,
+                    None => (72.0, 72.0),
+                };
+                let id = session
+                    .add_sticky_note(page_idx, nx, ny, color, note, &annot_author)
+                    .map_err(|e| e.to_string())?;
+                last_id = Some(id);
+                added += 1;
+            }
+            if let Some(ref parent) = reply_target {
+                let target_id = if parent == "last" {
+                    last_id
+                        .clone()
+                        .ok_or_else(|| "--reply last requires an annotation added in this command".to_string())?
+                } else {
+                    parent.clone()
+                };
+                if text_val.trim().is_empty() {
+                    return Err("--reply requires --text <reply>".to_string());
+                }
+                session
+                    .reply_to_annotation(&target_id, &text_val, &annot_author)
+                    .map_err(|e| e.to_string())?;
+                added += 1;
+            }
+            if added == 0 && export_comments_path.is_none() {
+                return Err(
+                    "annotate requires at least one of --highlight, --underline, --strikeout, --note, --reply, or --export-comments"
+                        .to_string(),
+                );
+            }
+            let same_target = same_file_target(inp, &out_path);
+            let impact = session
+                .save_to_path_verified(
+                    &out_path,
+                    save_options,
+                    overwrite_original && same_target,
+                    allow_break_signatures,
+                )
+                .map_err(|e| e.to_string())?;
+            if let Some(ref md_path) = export_comments_path {
+                let anns = session.annotations();
+                let md = export_comments_markdown(&anns, rtl);
+                write_atomic(md_path, md.as_bytes())
+                    .map_err(|e| format!("failed to write comments export ({:?})", e.kind()))?;
+            }
+            let summary = if impact.is_lossless() {
+                format!("Saved {added} annotation(s)")
+            } else {
+                format!("Saved {added} annotation(s) — {}", impact.plain_summary(rtl))
+            };
+            Ok(summary)
         }
         _ => Err(format!("unknown subcommand\n{USAGE}")),
     }

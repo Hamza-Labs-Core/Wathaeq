@@ -58,6 +58,19 @@ export struct OrganizerCard {
     selected: bool,
 }
 
+export struct CommentEntry {
+    id: string,
+    page: int,
+    kind: int, // 0=Highlight, 1=Underline, 2=StrikeOut, 3=StickyNote
+    color: color,
+    author: string,
+    quote: string,
+    contents: string,
+    is-reply: bool,
+    parent-id: string,
+    y: float,
+}
+
 // A small text chip for a value, kept as text because the value is the label: an angle, a page
 // label style, an image format, a resolution, a selection preset. Every action and state of the
 // viewer is an icon with a tooltip instead (`IconButton`, `StateIcon`). `tip`, when given, is the
@@ -209,7 +222,20 @@ export component WathaeqViewer inherits Rectangle {
     in property <[OutlineEntry]> outline;
     in property <[AttachmentEntry]> attachments;
     in property <[SignatureEntry]> signatures;
+    in property <[CommentEntry]> comments;
     in property <[OrganizerCard]> organizer-cards;
+
+    // Annotations, markup & sticky notes state
+    in property <bool> doc-signed: false;
+    in-out property <int> highlight-color-idx: 0; // 0=Yellow, 1=Mint, 2=Sky, 3=Rose
+    in-out property <bool> note-place-mode: false;
+    in-out property <bool> note-composer-open: false;
+    in-out property <string> note-composer-text: "";
+    in-out property <string> note-reply-parent-id: "";
+    in-out property <int> note-target-page: 0;
+    in-out property <float> note-target-x: 48.0;
+    in-out property <float> note-target-y: 48.0;
+    in-out property <string> comment-filter: "";
 
     // Phase 2 Organizer, Overlays & Export state
     in-out property <bool> organize-mode: false;
@@ -284,6 +310,7 @@ export component WathaeqViewer inherits Rectangle {
         || root.label-prefix != root.applied-label-prefix
         || root.insert-source-path != root.applied-insert-source-path
         || root.insert-page-range != root.applied-insert-page-range
+        || root.note-composer-text != ""
         || root.range-edit-dirty;
 
     out property <bool> has-unresolved-inline-edits:
@@ -315,6 +342,22 @@ export component WathaeqViewer inherits Rectangle {
         ? root.security-label
         : (root.rtl ? "محمي" : "Protected");
     private property <string> fit-width-text: root.rtl ? "ملاءمة العرض (Ctrl+0)" : "Fit width (Ctrl+0)";
+
+    // Single colour function for all page-surface display overlays (search matches,
+    // text selection, markup highlights/underlines/strikethroughs, sticky notes, form
+    // fields, and visual signatures). Display-only dark-page views adapt only this
+    // function; colours saved into the PDF never depend on the view.
+    // kind: 0=active-match, 1=selection/match, 2=highlight, 3=line-markup, 4=note, 5=form, 6=signature
+    public pure function page-overlay-color(kind: int, base: color, alpha: float) -> color {
+        return kind >= 0 ? base.with-alpha(alpha) : base.with-alpha(alpha);
+    }
+
+    pure function comment-kind-label(kind: int) -> string {
+        if kind == 0 { return root.rtl ? "تظليل" : "Highlight"; }
+        if kind == 1 { return root.rtl ? "تسطير" : "Underline"; }
+        if kind == 2 { return root.rtl ? "يتوسطه خط" : "Strikethrough"; }
+        return root.rtl ? "ملاحظة" : "Note";
+    }
 
     pure function signature-state(verified: bool, whole-doc: bool) -> string {
         return verified
@@ -383,6 +426,13 @@ export component WathaeqViewer inherits Rectangle {
     callback organize-strip-overlays();
     callback organize-save(bool, bool);
     callback organize-export-images(int, int, bool, bool);
+
+    // Issue #16 Annotation, markup & sticky note callbacks
+    callback add-markup(int, int); // (kind: 0=Highlight|1=Underline|2=StrikeOut, color-idx)
+    callback add-note(int, float, float, string, string); // (page, vx, vy, contents, parent-id)
+    callback delete-comment(string);
+    callback filter-comments(string);
+    callback export-comments();
 
     // Chrome colours come from the shared Maktab design tokens (`tokens.slint`). PDF pages are
     // rasterised from the document and never use these.
@@ -556,6 +606,19 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "outline" { root.sidebar-open = true; root.sidebar-tab = 1; }
         else if id == "attachments" { root.sidebar-open = true; root.sidebar-tab = 2; }
         else if id == "signatures" { root.sidebar-open = true; root.sidebar-tab = 3; }
+        else if id == "comments" { root.sidebar-open = true; root.sidebar-tab = 4; }
+        else if id == "highlight" { if !root.update-installing { root.add-markup(0, root.highlight-color-idx); } }
+        else if id == "underline" { if !root.update-installing { root.add-markup(1, root.highlight-color-idx); } }
+        else if id == "strikethrough" { if !root.update-installing { root.add-markup(2, root.highlight-color-idx); } }
+        else if id == "sticky-note" {
+            if !root.update-installing && root.pages > 0 {
+                root.note-reply-parent-id = "";
+                root.note-target-page = max(0, root.current-page - 1);
+                root.note-target-x = 48.0;
+                root.note-target-y = 48.0;
+                root.note-composer-open = true;
+            }
+        }
         else if id == "reader" { root.organize-mode = false; }
         else if id == "organize" { root.organize-mode = true; }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
@@ -633,6 +696,33 @@ export component WathaeqViewer inherits Rectangle {
                 query.focus();
                 return accept;
             }
+            if e.modifiers.control && e.modifiers.shift && (e.text == "h" || e.text == "H" || e.text == "أ") {
+                if !root.update-installing { root.add-markup(0, root.highlight-color-idx); }
+                return accept;
+            }
+            if e.modifiers.control && e.modifiers.shift && (e.text == "u" || e.text == "U" || e.text == "ع") {
+                if !root.update-installing { root.add-markup(1, root.highlight-color-idx); }
+                return accept;
+            }
+            if e.modifiers.control && e.modifiers.shift && (e.text == "x" || e.text == "X" || e.text == "ء") {
+                if !root.update-installing { root.add-markup(2, root.highlight-color-idx); }
+                return accept;
+            }
+            if e.modifiers.control && e.modifiers.shift && (e.text == "n" || e.text == "N" || e.text == "ى") {
+                if !root.update-installing && root.pages > 0 {
+                    root.note-reply-parent-id = "";
+                    root.note-target-page = max(0, root.current-page - 1);
+                    root.note-target-x = 48.0;
+                    root.note-target-y = 48.0;
+                    root.note-composer-open = true;
+                }
+                return accept;
+            }
+            if e.modifiers.control && e.modifiers.shift && (e.text == "m" || e.text == "M") {
+                root.sidebar-open = true;
+                root.sidebar-tab = 4;
+                return accept;
+            }
             if e.modifiers.control && (e.text == "c" || e.text == "C" || e.text == "ؤ") {
                 root.copy();
                 return accept;
@@ -706,6 +796,16 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.text == Key.Escape {
+                if root.note-composer-open {
+                    root.note-composer-open = false;
+                    root.note-composer-text = "";
+                    root.note-reply-parent-id = "";
+                    return accept;
+                }
+                if root.note-place-mode {
+                    root.note-place-mode = false;
+                    return accept;
+                }
                 if root.security-popover-open {
                     root.security-popover-open = false;
                     return accept;
@@ -1027,6 +1127,244 @@ export component WathaeqViewer inherits Rectangle {
         Rectangle {
             height: 1px;
             background: root.border-hairline;
+        }
+
+        // Reader Markup & Annotation Bar (visible in Reader mode when a document is open)
+        if !root.organize-mode && root.pages > 0: Rectangle {
+            height: 38px;
+            background: root.bg-toolbar;
+
+            HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                spacing: 6px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: start;
+
+                    IconButton {
+                        icon: EditIcons.edit;
+                        enabled: !root.update-installing;
+                        text: root.rtl ? "تظليل النص المحدد" : "Highlight selected text";
+                        shortcut: "Ctrl+Shift+H";
+                        clicked => { root.add-markup(0, root.highlight-color-idx); }
+                    }
+                    // Highlight colour swatches (saved document colours, never view-dependent)
+                    ToolBtn {
+                        label: root.rtl ? "أصفر" : "Y";
+                        tip: root.rtl ? "لون التظليل: أصفر" : "Highlight colour: Yellow";
+                        active: root.highlight-color-idx == 0;
+                        enabled: !root.update-installing;
+                        clicked => { root.highlight-color-idx = 0; }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "أخضر" : "G";
+                        tip: root.rtl ? "لون التظليل: أخضر" : "Highlight colour: Mint";
+                        active: root.highlight-color-idx == 1;
+                        enabled: !root.update-installing;
+                        clicked => { root.highlight-color-idx = 1; }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "أزرق" : "B";
+                        tip: root.rtl ? "لون التظليل: أزرق" : "Highlight colour: Sky";
+                        active: root.highlight-color-idx == 2;
+                        enabled: !root.update-installing;
+                        clicked => { root.highlight-color-idx = 2; }
+                    }
+                    ToolBtn {
+                        label: root.rtl ? "وردي" : "R";
+                        tip: root.rtl ? "لون التظليل: وردي" : "Highlight colour: Rose";
+                        active: root.highlight-color-idx == 3;
+                        enabled: !root.update-installing;
+                        clicked => { root.highlight-color-idx = 3; }
+                    }
+
+                    IconButton {
+                        icon: FormatIcons.underline;
+                        enabled: !root.update-installing;
+                        text: root.rtl ? "تسطير النص المحدد" : "Underline selected text";
+                        shortcut: "Ctrl+Shift+U";
+                        clicked => { root.add-markup(1, root.highlight-color-idx); }
+                    }
+                    IconButton {
+                        icon: FormatIcons.strikethrough;
+                        enabled: !root.update-installing;
+                        text: root.rtl ? "وضع خط وسط النص المحدد" : "Strikethrough selected text";
+                        shortcut: "Ctrl+Shift+X";
+                        clicked => { root.add-markup(2, root.highlight-color-idx); }
+                    }
+                    IconButton {
+                        icon: InsertIcons.comment;
+                        enabled: !root.update-installing;
+                        checkable: true;
+                        checked: root.note-place-mode || root.note-composer-open;
+                        text: root.rtl ? "إضافة ملاحظة لاصقة (انقر الصفحة أو اكتب)" : "Add sticky note (click page or type)";
+                        shortcut: "Ctrl+Shift+N";
+                        clicked => {
+                            if root.note-place-mode {
+                                root.note-place-mode = false;
+                            } else {
+                                root.note-reply-parent-id = "";
+                                root.note-target-page = max(0, root.current-page - 1);
+                                root.note-target-x = 48.0;
+                                root.note-target-y = 48.0;
+                                root.note-place-mode = true;
+                                root.note-composer-open = true;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+
+                    IconButton {
+                        icon: EditIcons.undo;
+                        directional: true;
+                        enabled: root.can-undo && !root.update-installing;
+                        text: root.rtl ? "تراجع" : "Undo";
+                        shortcut: "Ctrl+Z";
+                        clicked => { root.organize-undo(); }
+                    }
+                    IconButton {
+                        icon: EditIcons.redo;
+                        directional: true;
+                        enabled: root.can-redo && !root.update-installing;
+                        text: root.rtl ? "إعادة" : "Redo";
+                        shortcut: "Ctrl+Y";
+                        clicked => { root.organize-redo(); }
+                    }
+                    if root.dirty: IconLabelButton {
+                        icon: AppIcons.save;
+                        label: root.rtl ? "حفظ نسخة" : "Save copy";
+                        shortcut: "Ctrl+S";
+                        primary: true;
+                        enabled: !root.update-installing;
+                        clicked => { root.organize-save(root.save-compact && !root.doc-signed, root.allow-decrypt-save); }
+                    }
+                }
+            }
+        }
+        if !root.organize-mode && root.pages > 0: Rectangle {
+            height: 1px;
+            background: root.border-hairline;
+        }
+
+        // Inline Sticky Note / Reply Composer Bar (supports Arabic IME, Enter to add, Esc to cancel)
+        if !root.organize-mode && root.note-composer-open: Rectangle {
+            height: 42px;
+            background: root.bg-surface;
+            border-width: 1px;
+            border-color: root.accent-blue;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 6px;
+
+                Text {
+                    text: root.note-reply-parent-id != ""
+                        ? (root.rtl ? "رد على تعليق:" : "Reply to comment:")
+                        : (root.rtl
+                            ? ("ملاحظة في صفحة " + (root.note-target-page + 1) + ":")
+                            : ("Sticky note on page " + (root.note-target-page + 1) + ":"));
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: root.ink-primary;
+                    vertical-alignment: center;
+                }
+                note-input := LineEdit {
+                    horizontal-stretch: 1;
+                    height: 30px;
+                    enabled: !root.update-installing;
+                    text <=> root.note-composer-text;
+                    placeholder-text: root.rtl ? "اكتب ملاحظتك هنا…" : "Write your note here…";
+                    accessible-label: root.rtl ? "نص الملاحظة اللاصقة" : "Sticky note text";
+                    accepted => {
+                        if !root.update-installing && root.note-composer-text != "" {
+                            root.add-note(
+                                root.note-target-page,
+                                root.note-target-x,
+                                root.note-target-y,
+                                root.note-composer-text,
+                                root.note-reply-parent-id
+                            );
+                            root.note-composer-text = "";
+                            root.note-reply-parent-id = "";
+                            root.note-composer-open = false;
+                            root.note-place-mode = false;
+                        }
+                    }
+                }
+                IconLabelButton {
+                    icon: AppIcons.check;
+                    label: root.rtl ? "إضافة" : "Add";
+                    primary: true;
+                    enabled: !root.update-installing && root.note-composer-text != "";
+                    clicked => {
+                        root.add-note(
+                            root.note-target-page,
+                            root.note-target-x,
+                            root.note-target-y,
+                            root.note-composer-text,
+                            root.note-reply-parent-id
+                        );
+                        root.note-composer-text = "";
+                        root.note-reply-parent-id = "";
+                        root.note-composer-open = false;
+                        root.note-place-mode = false;
+                    }
+                }
+                IconButton {
+                    icon: AppIcons.close;
+                    text: root.rtl ? "إلغاء" : "Cancel";
+                    shortcut: "Esc";
+                    clicked => {
+                        root.note-composer-text = "";
+                        root.note-reply-parent-id = "";
+                        root.note-composer-open = false;
+                        root.note-place-mode = false;
+                    }
+                }
+            }
+        }
+
+        // Signed-document preservation warning banner when editing a digitally signed PDF
+        if root.doc-signed && root.dirty: Rectangle {
+            background: Tokens.warn-bg;
+            border-width: 1px;
+            border-color: root.accent-amber;
+            HorizontalLayout {
+                padding: 6px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                StateIcon {
+                    state: StateKind.warning;
+                    text: root.rtl ? "مستند موقع رقمياً" : "Digitally signed document";
+                }
+                Text {
+                    text: root.rtl
+                        ? "هذا الملف يحتوي على توقيع بشهادة رقمية. سيحفظ وثائق نسخة جديدة كتحديث تراكمي للحفاظ على التوقيع الأصلي."
+                        : "This file has a digital certificate signature. Saving writes a copy as an incremental update to avoid breaking the original signature.";
+                    horizontal-stretch: 1;
+                    color: Tokens.ink;
+                    font-size: 11px;
+                    font-weight: 500;
+                    wrap: word-wrap;
+                }
+            }
         }
 
         // Phase 2 Secondary Organize Action Bar (44px, visible in Organize mode)
@@ -1358,17 +1696,19 @@ export component WathaeqViewer inherits Rectangle {
                                 : ("Page " + (page-idx + 1));
                         }
 
-                        // Text selection and search highlights
+                        // Text selection and search highlights (routed through centralized page-overlay-color)
                         for mark in root.highlights(page-idx, page-idx < root.marks.length ? root.marks[page-idx] : 0): Rectangle {
                             x: mark.x * root.scale * 1px;
                             y: mark.y * root.scale * 1px;
                             width: mark.w * root.scale * 1px;
                             height: mark.h * root.scale * 1px;
                             border-radius: 2px;
-                            background: mark.active ? #f8dc69aa : #1676b64d;
+                            background: mark.active
+                                ? root.page-overlay-color(0, #f8dc69, 0.67)
+                                : root.page-overlay-color(1, #1676b6, 0.30);
                         }
 
-                        // Pointer interaction for selection & link clicks
+                        // Pointer interaction for selection, sticky-note placement & link clicks
                         hit := TouchArea {
                             private property <bool> dragging: false;
                             private property <length> down-x: 0px;
@@ -1376,11 +1716,20 @@ export component WathaeqViewer inherits Rectangle {
                             pointer-event(e) => {
                                 if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
                                     keys.focus();
-                                    self.dragging = true;
-                                    self.down-x = self.mouse-x;
-                                    self.down-y = self.mouse-y;
                                     root.current-page = page-idx + 1;
-                                    root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, false);
+                                    if root.note-place-mode {
+                                        root.note-target-page = page-idx;
+                                        root.note-target-x = self.mouse-x / 1px / root.scale;
+                                        root.note-target-y = self.mouse-y / 1px / root.scale;
+                                        root.note-reply-parent-id = "";
+                                        root.note-composer-open = true;
+                                        self.dragging = false;
+                                    } else {
+                                        self.dragging = true;
+                                        self.down-x = self.mouse-x;
+                                        self.down-y = self.mouse-y;
+                                        root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, false);
+                                    }
                                 } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging {
                                     self.dragging = false;
                                     if abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px {
@@ -1534,6 +1883,12 @@ export component WathaeqViewer inherits Rectangle {
                                 text: root.rtl ? "التوقيعات" : "Signatures";
                                 checked: root.sidebar-tab == 3;
                                 clicked => { root.sidebar-tab = 3; }
+                            }
+                            IconButton {
+                                icon: InsertIcons.comment;
+                                text: root.rtl ? "التعليقات والملاحظات" : "Comments & notes";
+                                checked: root.sidebar-tab == 4;
+                                clicked => { root.sidebar-tab = 4; }
                             }
                         }
                     }
@@ -1742,6 +2097,132 @@ export component WathaeqViewer inherits Rectangle {
                                     font-size: 10px;
                                     color: root.ink-muted;
                                     overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    // Tab 4: Comments & Annotations Summary List (filter, jump, reply, delete, export)
+                    if root.sidebar-tab == 4: VerticalLayout {
+                        vertical-stretch: 1;
+                        padding: 6px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            spacing: 4px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                height: 28px;
+                                text <=> root.comment-filter;
+                                placeholder-text: root.rtl ? "تصفية التعليقات…" : "Filter comments…";
+                                accessible-label: root.rtl ? "تصفية قائمة التعليقات والملاحظات" : "Filter comments and notes";
+                                edited(txt) => { root.filter-comments(txt); }
+                            }
+                            IconButton {
+                                icon: AppIcons.export;
+                                enabled: root.comments.length > 0;
+                                text: root.rtl ? "تصدير ملخص التعليقات" : "Export comments summary";
+                                clicked => { root.export-comments(); }
+                            }
+                        }
+
+                        if root.comments.length == 0: Text {
+                            text: root.rtl
+                                ? "لا توجد تعليقات أو تظليلات بعد."
+                                : "No comments or highlights yet.";
+                            font-size: 11px;
+                            color: root.ink-muted;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        ListView {
+                            vertical-stretch: 1;
+                            for c in root.comments: Rectangle {
+                                min-height: 62px;
+                                width: root.sidebar-w - 16px;
+                                border-radius: 6px;
+                                background: root.bg-surface;
+                                border-width: 1px;
+                                border-color: root.border-hairline;
+                                accessible-role: button;
+                                accessible-label: root.comment-kind-label(c.kind) + " · "
+                                    + (root.rtl ? ("صفحة " + (c.page + 1)) : ("Page " + (c.page + 1)))
+                                    + (c.contents != "" ? (": " + c.contents) : (c.quote != "" ? (": " + c.quote) : ""));
+                                accessible-action-default => { root.jump(c.page, c.y); }
+
+                                VerticalLayout {
+                                    padding-left: c.is-reply ? 16px : 8px;
+                                    padding-right: 8px;
+                                    padding-top: 6px;
+                                    padding-bottom: 6px;
+                                    spacing: 3px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            Rectangle {
+                                                width: 10px;
+                                                height: 10px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 5px;
+                                                background: root.page-overlay-color(c.kind == 3 ? 4 : 2, c.color, 1.0);
+                                            }
+                                            Text {
+                                                text: (c.is-reply ? (root.rtl ? "رد" : "Reply") : root.comment-kind-label(c.kind))
+                                                    + " · " + (root.rtl ? ("ص " + (c.page + 1)) : ("p." + (c.page + 1)));
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                color: root.ink-secondary;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 2px;
+                                            if !c.is-reply: IconButton {
+                                                icon: MailIcons.reply;
+                                                directional: true;
+                                                enabled: !root.update-installing;
+                                                text: root.rtl ? "رد على التعليق" : "Reply to comment";
+                                                clicked => {
+                                                    root.note-reply-parent-id = c.id;
+                                                    root.note-target-page = c.page;
+                                                    root.note-composer-open = true;
+                                                }
+                                            }
+                                            IconButton {
+                                                icon: EditIcons.delete;
+                                                destructive: true;
+                                                enabled: !root.update-installing;
+                                                text: root.rtl ? "حذف التعليق" : "Delete comment";
+                                                clicked => { root.delete-comment(c.id); }
+                                            }
+                                        }
+                                    }
+
+                                    if c.quote != "": Text {
+                                        text: "«" + c.quote + "»";
+                                        font-size: 10px;
+                                        color: root.ink-muted;
+                                        overflow: elide;
+                                    }
+                                    if c.contents != "": Text {
+                                        text: c.contents;
+                                        font-size: 11px;
+                                        color: root.ink-primary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                TouchArea {
+                                    x: 0px;
+                                    y: 26px;
+                                    width: parent.width;
+                                    height: max(0px, parent.height - 26px);
+                                    mouse-cursor: pointer;
+                                    clicked => { root.jump(c.page, c.y); }
                                 }
                             }
                         }

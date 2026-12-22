@@ -710,3 +710,70 @@ fn round4_cropbox_view_rotation_atomic_merge_bookmarks_queue_cap_and_truncated_o
     );
     assert_eq!(p_sess.merge_queue().len(), 1);
 }
+
+#[test]
+fn session_annotations_highlight_notes_replies_filter_undo_and_export() {
+    use wathaeq_core::{read_annotations, AnnotationKind, Document, SaveMode};
+
+    let mut pdf = Pdf::new();
+    pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+    pdf.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+    {
+        let mut p = pdf.page(Ref::new(3));
+        p.media_box(WriterRect::new(0.0, 0.0, 400.0, 300.0));
+        p.parent(Ref::new(2));
+        p.contents(Ref::new(4));
+        p.resources().fonts().pair(Name(b"F1"), Ref::new(5));
+    }
+    let mut c = Content::new();
+    c.begin_text();
+    c.set_font(Name(b"F1"), 14.0);
+    c.next_line(30.0, 250.0);
+    c.show(Str(b"Important Clause"));
+    c.end_text();
+    pdf.stream(Ref::new(4), &c.finish());
+    pdf.type1_font(Ref::new(5)).base_font(Name(b"Helvetica"));
+
+    let mut sess = Session::open_with_limits(pdf.finish(), Limits::standalone(), "ann.pdf".to_string())
+        .expect("open");
+    sess.select_all(0);
+    let hl_id = sess
+        .markup_selection(AnnotationKind::Highlight, 0, "ملاحظة مهمة")
+        .expect("highlight selection");
+    let note_id = sess
+        .add_note_or_reply(0, 200.0, 80.0, "ملاحظة لاصقة عربية", "", "كاتب")
+        .expect("add note");
+    let _reply_id = sess
+        .add_note_or_reply(0, 0.0, 0.0, "رد على الملاحظة", &note_id, "مراجع")
+        .expect("add reply");
+
+    assert_eq!(sess.comment_entries().len(), 3);
+
+    // Filter comments by Arabic substring (thread keeps matching parent + its replies)
+    sess.set_comment_filter("لاصقة".to_string());
+    assert_eq!(sess.comment_entries().len(), 2);
+    sess.set_comment_filter("مهمة".to_string());
+    assert_eq!(sess.comment_entries().len(), 1);
+    sess.set_comment_filter(String::new());
+    assert_eq!(sess.comment_entries().len(), 3);
+
+    // Export Markdown summary in Arabic
+    let md = sess.export_comments_summary(true);
+    assert!(md.contains("ملاحظة لاصقة عربية"));
+    assert!(md.contains("رد على الملاحظة"));
+
+    // Incremental save round-trips all 3 annotations
+    let saved = sess.save_edited_bytes(SaveMode::Incremental).expect("save inc");
+    let reopened = Document::open(saved, Limits::standalone()).expect("reopen");
+    assert_eq!(read_annotations(&reopened).len(), 3);
+
+    // Undo / redo removes and restores reply 1 step at a time
+    assert!(sess.organize_undo());
+    assert_eq!(sess.comment_entries().len(), 2);
+    assert!(sess.organize_redo());
+    assert_eq!(sess.comment_entries().len(), 3);
+
+    // Delete highlight
+    assert!(sess.delete_comment(&hl_id).unwrap());
+    assert_eq!(sess.comment_entries().len(), 2);
+}
