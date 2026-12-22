@@ -17,7 +17,9 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
     let [catalog, pages, page, stream, font] = [1, 2, 3, 4, 5].map(Ref::new);
     pdf.catalog(catalog).pages(pages);
     pdf.pages(pages).kids([page]).count(1);
-    pdf.type1_font(font).base_font(Name(b"Helvetica"));
+    if kind != "arabic" {
+        pdf.type1_font(font).base_font(Name(b"Helvetica"));
+    }
     {
         let mut p = pdf.page(page);
         p.media_box(Rect::new(0., 0., 612., 792.))
@@ -168,34 +170,18 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
             .end_text();
     }
     }
+    if kind == "arabic" {
+        draw_arabic(&mut pdf, &mut c, font);
+    }
     pdf.stream(stream, &c.finish());
     let bytes = pdf.finish();
-    if !matches!(kind, "arabic" | "type3") {
+    if kind != "type3" {
         return bytes;
     }
     use wathaeq_core::{EditSession, HeaderFooterConfig, OverlayLayer};
     let mut doc = EditSession::open(bytes, Limits::standalone()).unwrap();
-    for (margin_y, font_size, line) in [
-        (52., 27., "مكتبة الواحة"),
-        (104., 20., "تقرير الربع الأول"),
-        (
-            161.,
-            16.,
-            "ازدادت زيارات المكتبة بعد تمديد ساعات العمل مساءً.",
-        ),
-        (195., 16., "شارك مئتان وأربعون طالبًا في ثماني ورش للقراءة."),
-        (260., 20., "إعارة الكتب"),
-        (311., 16., "في يناير أعرنا ثلاثة آلاف ومئتي كتاب."),
-        (345., 16., "وفي مارس تجاوز عدد الكتب المعارة أربعة آلاف."),
-        (425., 19., "مكتبتنا المتنقلة"),
-        (466., 15., "نزور ثلاث مدارس كل أسبوع."),
-        (578., 20., "الخطوة القادمة"),
-        (628., 16., "نفتح باب التسجيل في ورش القراءة مطلع أبريل."),
-    ] {
+    for &(margin_y, font_size, line) in ARABIC_LINES {
         doc.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
-            // Same OFL Noto Naskh Arabic as the document editor. The
-            // fallback Type 3 variant exercises independent stroke paint.
-            font_bytes: (kind == "arabic").then(|| include_bytes!("NotoNaskhArabic.ttf").to_vec()),
             header_left: line.into(),
             footer_center: String::new(),
             rtl: true,
@@ -508,4 +494,95 @@ fn compare_render_times(dir: &std::path::Path) {
         format!("1836×2376 cold raster. White {white:?}, Graphite {dark:?}, ratio {ratio:.3}");
     std::fs::write(dir.join("paper-timing.txt"), &result).unwrap();
     assert!(ratio <= 1.15, "{result}");
+}
+
+const ARABIC_LINES: &[(f32, f32, &str)] = &[
+    (52., 27., "مكتبة الواحة"),
+    (104., 20., "تقرير الربع الأول"),
+    (
+        161.,
+        16.,
+        "ازدادت زيارات المكتبة بعد تمديد ساعات العمل مساءً.",
+    ),
+    (195., 16., "شارك مئتان وأربعون طالبًا في ثماني ورش للقراءة."),
+    (260., 20., "إعارة الكتب"),
+    (311., 16., "في يناير أعرنا ثلاثة آلاف ومئتي كتاب."),
+    (345., 16., "وفي مارس تجاوز عدد الكتب المعارة أربعة آلاف."),
+    (425., 19., "مكتبتنا المتنقلة"),
+    (466., 15., "نزور ثلاث مدارس كل أسبوع."),
+    (578., 20., "الخطوة القادمة"),
+    (628., 16., "نفتح باب التسجيل في ورش القراءة مطلع أبريل."),
+];
+
+// Shape the test document independently of the production overlay writer.
+// Identity-H maps the positioned glyph ids to the original, embedded TTF.
+fn draw_arabic(pdf: &mut Pdf, c: &mut Content, font: Ref) {
+    use pdf_writer::types::{CidFontType, FontFlags, SystemInfo};
+    let bytes = include_bytes!("NotoNaskhArabic.ttf");
+    let face = harfrust::FontRef::new(bytes).unwrap();
+    let data = harfrust::ShaperData::new(&face);
+    let shaper = data.shaper(&face).build();
+    let name = Name(b"NotoNaskhArabic-Regular");
+    let [cid, descriptor, file] = [7, 8, 9].map(Ref::new);
+    pdf.type0_font(font)
+        .base_font(name)
+        .encoding_predefined(Name(b"Identity-H"))
+        .descendant_font(cid);
+    pdf.cid_font(cid)
+        .subtype(CidFontType::Type2)
+        .base_font(name)
+        .system_info(SystemInfo {
+            registry: Str(b"Adobe"),
+            ordering: Str(b"Identity"),
+            supplement: 0,
+        })
+        .font_descriptor(descriptor)
+        .cid_to_gid_map_predefined(Name(b"Identity"));
+    pdf.font_descriptor(descriptor)
+        .name(name)
+        .flags(FontFlags::SYMBOLIC)
+        .bbox(Rect::new(-650., -650., 2500., 1500.))
+        .ascent(1069.)
+        .descent(-634.)
+        .cap_height(700.)
+        .italic_angle(0.)
+        .stem_v(80.)
+        .font_file2(file);
+    pdf.stream(file, bytes)
+        .pair(Name(b"Length1"), bytes.len() as i32);
+    for &(margin, size, text) in ARABIC_LINES {
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        let line = shaper.shape(buffer, Default::default());
+        let scale = size / shaper.units_per_em() as f32;
+        let mut x = 560.
+            - scale
+                * line
+                    .glyph_positions()
+                    .iter()
+                    .map(|p| p.x_advance)
+                    .sum::<i32>() as f32;
+        if size >= 19. {
+            c.set_fill_rgb(0.04, 0.32, 0.38);
+        } else {
+            c.set_fill_rgb(0.10, 0.16, 0.25);
+        }
+        c.begin_text().set_font(Name(b"F1"), size);
+        for (info, pos) in line.glyph_infos().iter().zip(line.glyph_positions()) {
+            assert_ne!(info.glyph_id, 0);
+            let glyph = (info.glyph_id as u16).to_be_bytes();
+            c.set_text_matrix([
+                1.,
+                0.,
+                0.,
+                1.,
+                x + pos.x_offset as f32 * scale,
+                792. - margin - size + pos.y_offset as f32 * scale,
+            ])
+            .show(Str(&glyph));
+            x += pos.x_advance as f32 * scale;
+        }
+        c.end_text();
+    }
 }

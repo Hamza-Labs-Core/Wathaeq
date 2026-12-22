@@ -5576,6 +5576,7 @@ name = "wathaeq-slint"
 version = "0.1.7"
 dependencies = [
  "arboard",
+ "harfrust",
  "i-slint-backend-testing",
  "i-slint-core",
  "maktab-kit",
