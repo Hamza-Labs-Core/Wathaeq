@@ -37,6 +37,7 @@ jobs:
           path: |
             ${{ runner.temp }}/website/viewer-??-dark.png
             ${{ runner.temp }}/website/viewer-??-light.png
+            ${{ runner.temp }}/website/paper-*.png
           if-no-files-found: error
       - run: cargo clippy --release --locked -j 4 --workspace --all-targets -- -D warnings
   wasm32-check:

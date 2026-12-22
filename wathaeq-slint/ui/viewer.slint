@@ -470,6 +470,7 @@ export component WathaeqViewer inherits Rectangle {
     // sliders, with it. The viewer never writes them on creation, so a host's theme stays as the
     // host set it; hosts keep `dark` in step with their own theme.
     changed dark => {
+        if root.dark && root.standalone { root.invert-paper = false; }
         Tokens.dark = root.dark;
         Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
     }
@@ -1001,7 +1002,7 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.dark = !root.dark; }
                     }
 
-                    if !root.standalone: IconButton {
+                    if !root.standalone || !root.dark: IconButton {
                         icon: AppIcons.night-paper;
                         text: root.rtl ? "ورق ليلي" : "Night paper contrast";
                         checkable: true;

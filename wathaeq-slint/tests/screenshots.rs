@@ -8,6 +8,11 @@ use wathaeq_core::{encode_png, Limits, SaveMode};
 use wathaeq_slint::{new_window, Session, Tokens};
 
 fn report() -> Vec<u8> {
+    sample("report", &[])
+}
+
+// The JPEG is an original, generated illustration for this fictional report.
+fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
     let mut pdf = Pdf::new();
     let [catalog, pages, page, stream, font] = [1, 2, 3, 4, 5].map(Ref::new);
     pdf.catalog(catalog).pages(pages);
@@ -18,10 +23,75 @@ fn report() -> Vec<u8> {
         p.media_box(Rect::new(0., 0., 612., 792.))
             .parent(pages)
             .contents(stream);
-        p.resources().fonts().pair(Name(b"F1"), font);
+        let mut resources = p.resources();
+        resources.fonts().pair(Name(b"F1"), font);
+        resources.x_objects().pair(Name(b"Room"), Ref::new(6));
     }
     let mut c = Content::new();
-    for (y, size, line) in [
+    let scanned = kind == "scan";
+    {
+        let mut im = pdf.image_xobject(
+            Ref::new(6),
+            if scanned {
+                scan
+            } else {
+                include_bytes!("library.jpg")
+            },
+        );
+        if scanned {
+            im.width(612).height(792);
+        } else {
+            im.width(300)
+                .height(200)
+                .filter(pdf_writer::Filter::DctDecode);
+        }
+        im.bits_per_component(8);
+        im.color_space().device_rgb();
+    }
+    if scanned {
+        c.transform([612., 0., 0., 792., 0., 0.])
+            .x_object(Name(b"Room"));
+    } else if kind == "chart" {
+        c.set_fill_rgb(0.10, 0.23, 0.36)
+            .begin_text()
+            .set_font(Name(b"F1"), 27.)
+            .next_line(60., 675.)
+            .show(Str(b"Loans by month"))
+            .end_text();
+        for (x, h, label) in [
+            (70., 320., "January"),
+            (234., 365., "February"),
+            (398., 410., "March"),
+        ] {
+            c.set_fill_rgb(0.08, x / 900. + 0.25, 0.54)
+                .rect(x, 150., 116., h)
+                .fill();
+            c.begin_text()
+                .set_font(Name(b"F1"), 16.)
+                .next_line(x, 118.)
+                .show(Str(label.as_bytes()))
+                .end_text();
+        }
+    } else {
+        let designed = kind == "designed";
+        if designed {
+            c.set_fill_rgb(0.09, 0.18, 0.27)
+                .rect(0., 0., 612., 792.)
+                .fill();
+        } else {
+            for (y, b) in [(420., 0.91), (388., 0.98), (356., 0.91)] {
+                c.set_fill_rgb(0.81, b, 0.96).rect(52., y, 296., 30.).fill();
+            }
+            c.set_fill_rgb(1., 0.91, 0.25)
+                .rect(56., 517., 368., 19.)
+                .fill();
+        }
+        c.save_state()
+            .transform([174., 0., 0., 116., 372., 352.])
+            .x_object(Name(b"Room"))
+            .restore_state();
+        for (y, size, line) in [
+        (112.,13.,"https://example.org/library"),
         (730., 12., "OASIS LIBRARY     /     COMMUNITY PROGRAMMES"),
         (675., 30., "First quarter review"),
         (640., 14., "January to March   |   Branch services"),
@@ -63,7 +133,7 @@ fn report() -> Vec<u8> {
             "Oasis Library     /     Quarterly bulletin                                         01",
         ),
     ] {
-        if size > 15. {
+        if designed {c.set_fill_rgb(0.92,0.96,0.99);} else if y==112. {c.set_fill_rgb(0.02,0.24,0.74);} else if size > 15. {
             c.set_fill_rgb(0.06, 0.30, 0.34);
         } else {
             c.set_fill_rgb(0.12, 0.17, 0.22);
@@ -73,6 +143,7 @@ fn report() -> Vec<u8> {
             .next_line(60., y)
             .show(Str(line.as_bytes()))
             .end_text();
+    }
     }
     pdf.stream(stream, &c.finish());
     pdf.finish()
@@ -95,6 +166,12 @@ fn screenshots() {
         Session::open_with_limits(report(), Limits::attachment(), "Oasis-Library.pdf".into())
             .unwrap();
     let original = session.save_edited_bytes(SaveMode::Compact).unwrap();
+    let embedded = wathaeq_slint::ViewerWindow::new().unwrap();
+    embedded.set_dark(true);
+    let inactive = embedded.global::<wathaeq_slint::PageView>();
+    inactive.invoke_choose(2);
+    assert!(!inactive.get_available());
+    assert_eq!(embedded.get_paper_mode(), 0);
     let ui = new_window().unwrap();
     let view = ui.global::<wathaeq_slint::PageView>();
     view.on_remember(|_| {});
@@ -126,6 +203,18 @@ fn screenshots() {
                 .bytes
         };
         let baseline = export(&mut doc);
+        let print = |s: &Session| {
+            wathaeq_core::impose_for_print(s.document(), None, Default::default()).unwrap()
+        };
+        let printed = print(&doc);
+        let copy = |s: &Session| {
+            wathaeq_core::extract_embedded_images(s.document(), None)
+                .unwrap()
+                .remove(0)
+                .bytes
+        };
+        let photo = copy(&doc);
+        assert_eq!(photo.as_slice(), include_bytes!("library.jpg").as_slice());
         let pixels = |s: &mut Session| s.raster_sync(0, 1., false).unwrap().to_rgba8().unwrap();
         let white = pixels(&mut doc);
         for mode in 1..=3 {
@@ -133,6 +222,15 @@ fn screenshots() {
             let dark = pixels(&mut doc);
             assert_ne!(&dark.as_bytes()[..3], &white.as_bytes()[..3]);
             assert_eq!(doc.selected_text(), selected);
+            assert!(printed == print(&doc));
+            assert!(photo == copy(&doc));
+            for y in 326..438 {
+                let start = (y * 612 + 374) * 4;
+                assert!(
+                    dark.as_bytes()[start..start + 170 * 4]
+                        == white.as_bytes()[start..start + 170 * 4]
+                );
+            }
             assert!(original == doc.save_edited_bytes(SaveMode::Compact).unwrap());
             assert!(baseline == export(&mut doc));
             doc.set_reading_paper(0);
@@ -156,6 +254,83 @@ fn screenshots() {
             assert!(original == state.borrow().save_edited_bytes(SaveMode::Compact).unwrap());
             let png = encode_png(shot.width(), shot.height(), shot.as_bytes()).unwrap();
             std::fs::write(dir.join(format!("viewer-{lang}-{theme}.png")), png).unwrap();
+        }
+    }
+
+    use i_slint_backend_testing::ElementHandle;
+    use slint::{
+        platform::{Key, PointerEventButton, WindowEvent},
+        LogicalPosition,
+    };
+    let scan: Vec<u8> = state
+        .borrow_mut()
+        .raster_sync(0, 1., false)
+        .unwrap()
+        .to_rgba8()
+        .unwrap()
+        .as_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let shot = |lang: &str, name: &str| {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(10));
+        let pixels = ui.window().take_snapshot().unwrap();
+        let png = encode_png(pixels.width(), pixels.height(), pixels.as_bytes()).unwrap();
+        std::fs::write(dir.join(format!("paper-{lang}-{name}.png")), png).unwrap();
+    };
+    ui.set_dark(true);
+    for (lang, rtl) in [("ar", true), ("en", false)] {
+        ui.set_rtl(rtl);
+        *state.borrow_mut() = Session::open(report()).unwrap();
+        for (id, name) in [
+            (-1, "white"),
+            (1, "graphite"),
+            (2, "slate"),
+            (3, "warm-charcoal"),
+        ] {
+            view.set_choice(id);
+            state.borrow_mut().set_reading_paper(id.max(0));
+            ui.set_versions(Rc::new(VecModel::from(vec![id, id])).into());
+            shot(lang, name);
+        }
+        let button = PointerEventButton::Left;
+        let el = ElementHandle::find_by_accessible_label(
+            &ui,
+            if rtl {
+                "عرض الصفحة"
+            } else {
+                "Page view"
+            },
+        )
+        .next()
+        .unwrap();
+        let p = el.absolute_position();
+        let size = el.size();
+        let position = LogicalPosition::new(p.x + size.width * 0.5, p.y + size.height * 0.5);
+        let send = |e| ui.window().dispatch_event(e);
+        send(WindowEvent::PointerMoved { position });
+        send(WindowEvent::PointerPressed { position, button });
+        send(WindowEvent::PointerReleased { position, button });
+        shot(lang, "menu");
+        send(WindowEvent::KeyPressed {
+            text: Key::Escape.into(),
+        });
+        send(WindowEvent::KeyReleased {
+            text: Key::Escape.into(),
+        });
+        for (i, kind) in ["scan", "designed", "chart"].into_iter().enumerate() {
+            let mut doc = Session::open(sample(kind, &scan)).unwrap();
+            let raster = |d: &mut Session| d.raster_sync(0, 1., false).unwrap().to_rgba8().unwrap();
+            let source = raster(&mut doc);
+            for id in 1..=3 {
+                doc.set_reading_paper(id);
+                assert!(source.as_bytes() == raster(&mut doc).as_bytes());
+            }
+            *state.borrow_mut() = doc;
+            ui.set_versions(Rc::new(VecModel::from(vec![i as i32 + 4; 2])).into());
+            shot(lang, kind);
         }
     }
 }

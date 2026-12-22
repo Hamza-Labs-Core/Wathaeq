@@ -119,6 +119,7 @@ const READER: &[(&str, &str)] = &[
     ("Next match (Enter)", "النتيجة التالية (Enter)"),
     ("Protected · No scripts", "Protected · No scripts"),
     ("Copy (Ctrl+C)", "نسخ (Ctrl+C)"),
+    ("Night paper contrast", "ورق ليلي"),
     ("About Wathaeq", "عن وثائق"),
     ("Page thumbnails", "مصغرات الصفحات"),
     ("Outline", "الفهرس"),
@@ -290,6 +291,12 @@ fn icon_controls_run_the_viewer_commands() {
         assert!(!bed.ui.get_sidebar_open(), "the sidebar closes");
         sidebar.invoke_accessible_default_action();
         assert!(bed.ui.get_sidebar_open(), "and opens again");
+
+        let night = bed.element(pick("Night paper contrast", "ورق ليلي"));
+        night.invoke_accessible_default_action();
+        assert!(bed.ui.get_invert_paper());
+        night.invoke_accessible_default_action();
+        assert!(!bed.ui.get_invert_paper());
 
         // The mode switch.
         bed.element(pick("Organize mode", "وضع التنظيم"))
