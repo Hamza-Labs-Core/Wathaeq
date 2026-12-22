@@ -434,7 +434,7 @@ fn compare_render_times(dir: &std::path::Path) {
             let start = Instant::now();
             let page = doc.raster_sync(0, 3., false).unwrap();
             let time = start.elapsed();
-            assert!(page.width() >= 1800);
+            assert!(page.size().width >= 1800);
             if i > 0 {
                 measurements[mode as usize].push(time);
             }
