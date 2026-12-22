@@ -12,13 +12,13 @@ import {
     WathaeqViewer,
 } from "viewer.slint";
 import {
-    TitleBar, ChromeKeys, ResizeFrame, Tokens, Accents, KitText, PaletteItem,
+    TitleBar, ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons,
 } from "@maktab-kit/kit.slint";
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -199,6 +199,8 @@ export component ViewerWindow inherits Window {
     in-out property <string> select-range-text <=> view.select-range-text;
     in-out property <bool> dark <=> view.dark;
     in-out property <bool> invert-paper <=> view.invert-paper;
+    out property <int> paper-mode: PageView.force ? -PageView.active : PageView.active;
+    changed paper-mode => { root.invert-changed(false); }
     in-out property <bool> rtl <=> view.rtl;
     in-out property <float> zoom <=> view.zoom;
     in-out property <int> rotation <=> view.rotation;
@@ -457,6 +459,17 @@ export component ViewerWindow inherits Window {
     ResizeFrame {
         enabled: root.custom-chrome && !root.maximized;
         chrome(action) => { root.chrome(action); }
+    }
+    // Expand only the PDF menu hint, leaving the shared accessible name intact.
+    private property <string> tooltip-label: TooltipState.text;
+    changed tooltip-label => {
+        if PageView.available && (self.tooltip-label == "Page view" || self.tooltip-label == "عرض الصفحة") {
+            TooltipState.request(TooltipState.owner,
+                root.rtl ? "عرض الصفحة: تبقى بعض الصفحات بيضاء بسبب التدرجات اللونية أو الشفافية."
+                         : "Page view: Some pages with gradients or transparency stay white.",
+                TooltipState.anchor-x, TooltipState.anchor-y, TooltipState.anchor-width,
+                TooltipState.anchor-height, TooltipState.visible);
+        }
     }
     // The window's one tooltip bubble, for every icon button and state icon, above everything.
     TooltipLayer {

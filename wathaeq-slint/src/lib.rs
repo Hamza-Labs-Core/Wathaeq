@@ -12,6 +12,9 @@
 
 #![deny(unsafe_code)]
 
+mod paper;
+#[cfg(feature = "test-probe")]
+pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub mod update;
 
@@ -53,6 +56,7 @@ struct RenderKey {
     thumbnail: bool,
     rotation: u16,
     invert_paper: bool,
+    paper: i32,
 }
 
 impl RenderKey {
@@ -69,6 +73,7 @@ impl RenderKey {
             thumbnail,
             rotation: options.rotation % 360,
             invert_paper: options.invert_paper,
+            paper: 0,
         }
     }
 
@@ -133,7 +138,7 @@ impl LruCache {
                     self.entries.iter().position(|e| {
                         e.key.scale_q != key.scale_q
                             || e.key.rotation != key.rotation
-                            || e.key.invert_paper != key.invert_paper
+                            || e.key.invert_paper != key.invert_paper || e.key.paper != key.paper
                     })
                 })
                 .unwrap_or(0);
@@ -375,6 +380,7 @@ pub struct Session {
     contributing_paths: Vec<PathBuf>,
     title: String,
     options: RenderOptions,
+    paper: i32,
     page_cache: LruCache,
     thumb_cache: LruCache,
     selection: Option<(usize, usize, usize)>,
@@ -430,6 +436,7 @@ impl Session {
             contributing_paths: Vec::new(),
             title,
             options: RenderOptions::default(),
+            paper: 0,
             page_cache: LruCache::new(PAGE_CACHE_BYTES),
             thumb_cache: LruCache::new(THUMB_CACHE_BYTES),
             selection: None,
@@ -1154,6 +1161,15 @@ impl Session {
         &self.title
     }
 
+    /// Choose a screen palette. A negative palette id also allows artwork
+    /// and scans. This never affects document, print or export options.
+    pub fn set_reading_paper(&mut self, mode: i32) {
+        if self.paper != mode {
+            self.paper = mode;
+            self.partial_pages.clear();
+        }
+    }
+
     /// Current render options (rotation, night paper).
     pub fn render_options(&self) -> RenderOptions {
         self.options
@@ -1242,7 +1258,8 @@ impl Session {
     /// Synchronous raster adapter for headless tests and custom hosts.
     pub fn raster_sync(&mut self, page: usize, scale: f32, thumbnail: bool) -> Option<Image> {
         let bounded_scale = self.fit_scale_to_cache(page, scale, thumbnail);
-        let key = RenderKey::new(page, bounded_scale, thumbnail, self.options);
+        let mut key = RenderKey::new(page, bounded_scale, thumbnail, self.options);
+        key.paper = self.paper;
         let pinned = self.visible_pages.clone();
         let cache = if thumbnail {
             &mut self.thumb_cache
@@ -1258,17 +1275,14 @@ impl Session {
 
         let cancel = AtomicBool::new(false);
         let render_cache = RenderCache::new();
-        let rendered = render_checked_with_cache(
+        let (pixels, partial) = paper::render(
             &self.doc,
-            page,
-            key.scale(),
+            key,
             self.options,
             &cancel,
             &render_cache,
         )
         .ok()?;
-        let pixels = rendered_to_pixels(&rendered);
-        let partial = rendered.partial;
         cache.insert(key, pixels.clone(), partial, &pinned);
         if !thumbnail {
             self.partial_pages.insert(page, partial);
@@ -1858,7 +1872,6 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
-    ("night-paper", "Night paper", "ورق ليلي", "", false),
     (
         "theme",
         "Switch dark / light theme",
@@ -2047,6 +2060,7 @@ fn new_window_inner_with_spawner(
     use maktab_kit::{snap, suite, window};
 
     let win = ViewerWindow::new()?;
+    maktab_kit::install_page_view!(win, Wathaeq, crate);
     win.global::<Tokens>().set_document_chrome(true);
     win.global::<Tokens>().set_accent(APP.accent());
     win.set_commands(Rc::new(VecModel::from(palette_items())).into());
@@ -2707,24 +2721,20 @@ fn bind_session_inner(
                             invert_paper: job.invert_paper,
                             ..Default::default()
                         };
-                        let res = render_checked_with_cache(
+                        let res = paper::render(
                             &doc_arc,
-                            job.page,
-                            job.scale(),
+                            job,
                             opts,
                             &stop,
                             &render_cache,
                         );
-                        if let Ok(mut guard) = worker_queue.lock() {
-                            guard.finish_for_epoch(epoch, gen, job);
-                        }
                         let outcome = match res {
-                            Ok(rendered) => RenderOutcome::Ready {
+                            Ok((pixels, partial)) => RenderOutcome::Ready {
                                 epoch,
                                 gen,
                                 key: job,
-                                pixels: rendered_to_pixels(&rendered),
-                                partial: rendered.partial,
+                                pixels,
+                                partial,
                             },
                             Err(Error::Cancelled) => RenderOutcome::Cancelled {
                                 epoch,
@@ -2736,6 +2746,9 @@ fn bind_session_inner(
                                 RenderOutcome::Failed { epoch, gen }
                             }
                         };
+                        if let Ok(mut guard) = worker_queue.lock() {
+                            guard.finish_for_epoch(epoch, gen, job);
+                        }
                         let _ = done_tx.send(outcome);
                         let weak_clone = weak_for_worker.clone();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -2763,6 +2776,7 @@ fn bind_session_inner(
     }
 
     let state = Rc::new(RefCell::new(session));
+    state.borrow_mut().paper = win.get_paper_mode();
     let done_rx = Rc::new(RefCell::new(done_rx));
 
     // Background search coordination (cancels superseded queries cleanly).
@@ -2854,7 +2868,7 @@ fn bind_session_inner(
                         }
                         let mut s = state.borrow_mut();
                         if key.rotation != s.options.rotation
-                            || key.invert_paper != s.options.invert_paper
+                            || key.invert_paper != s.options.invert_paper || key.paper != s.paper
                         {
                             continue;
                         }
@@ -2978,7 +2992,8 @@ fn bind_session_inner(
             let page = page.max(0) as usize;
             let mut s = state.borrow_mut();
             let bounded_scale = s.fit_scale_to_cache(page, scale, thumb);
-            let key = RenderKey::new(page, bounded_scale, thumb, s.options);
+            let mut key = RenderKey::new(page, bounded_scale, thumb, s.options);
+            key.paper = s.paper;
             let cached = if thumb {
                 s.thumb_cache.get(key)
             } else {
@@ -3353,7 +3368,13 @@ fn bind_session_inner(
             if let Ok(mut q) = queue.lock() {
                 q.reqs.clear_all();
             }
-            state.borrow_mut().set_invert_paper(invert);
+            let mut session = state.borrow_mut();
+            session.set_invert_paper(invert);
+            if let Some(w) = weak.upgrade() {
+                session.set_reading_paper(w.get_paper_mode());
+            }
+            session.partial_pages.clear();
+            drop(session);
             if let Some(w) = weak.upgrade() {
                 w.set_partial_notice(false);
             }

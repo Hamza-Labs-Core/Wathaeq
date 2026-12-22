@@ -74,3 +74,15 @@ Wathaeq code is distributed under [MPL-2.0](LICENSE). All crate dependencies are
 Slint is used under its royalty-free license (`LicenseRef-Slint-Royalty-free-2.0`). The standalone viewer includes the `AboutSlint` widget in its About dialog; applications embedding `wathaeq-slint` must meet [Slint's license terms](https://slint.dev/pricing.html).
 
 The viewer's toolbar buttons and states are icons with tooltips from Maktab-Kit 0.2.0 (`IconButton`, `StateIcon`). A host that embeds `WathaeqViewer` compiles it with Maktab-Kit v0.2.0 as its `maktab-kit` library and places one `TooltipLayer { width: 100%; height: 100%; }` last in its window, so the tooltips show; the standalone window already does. The kit's controls need no desktop backend.
+
+## Page view and shortcuts
+
+White is the default. In dark mode, press **Ctrl+Shift+9** (macOS **⌘⇧9**) or choose **Dark page** in the title toolbar. **White page** shows the original colours. Open the adjacent **Page view** arrow to choose Graphite, Slate or Warm charcoal. The app remembers the last choice. Press **Ctrl+K** to find the same commands by name.
+
+في المظهر الداكن، اضغط **Ctrl+Shift+9** (macOS **⌘⇧9**) للتبديل بين **صفحة داكنة** و**صفحة بيضاء**. افتح قائمة **عرض الصفحة** لاختيار رمادي أو أزرق رمادي أو بنّي دافئ. يحفظ التطبيق اختيارك. لا تتغيّر ألوان المستند عند الحفظ أو الطباعة.
+
+Text and vector charts use the selected palette. Scans, photo-heavy pages and pages with their own background keep their original appearance unless you choose **Apply to all pages**. Some pages stay white even with this option, including pages with gradients, transparency, complex patterns or too much content whose colours cannot be identified reliably.
+
+تبقى بعض الصفحات بيضاء، مثل الصفحات التي تحتوي على تدرجات لونية أو شفافية أو عناصر يصعب تحديد ألوانها بدقة.
+
+لشمول الصفحات المصوّرة والرسومات، اختر **تطبيق على كل الصفحات**.

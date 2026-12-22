@@ -2859,8 +2859,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.3"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.3#7061336e8d01918af5eafcc97dba7185e2abb9c7"
+version = "0.9.4"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.4#65342b5c5cb7d3d83441ccbac8aa9cda5f83e172"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -5576,6 +5576,7 @@ name = "wathaeq-slint"
 version = "0.1.8"
 dependencies = [
  "arboard",
+ "harfrust",
  "i-slint-backend-testing",
  "i-slint-core",
  "maktab-kit",

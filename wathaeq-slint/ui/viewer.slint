@@ -470,6 +470,7 @@ export component WathaeqViewer inherits Rectangle {
     // sliders, with it. The viewer never writes them on creation, so a host's theme stays as the
     // host set it; hosts keep `dark` in step with their own theme.
     changed dark => {
+        if root.dark && root.standalone { root.invert-paper = false; }
         Tokens.dark = root.dark;
         Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
     }
@@ -1001,7 +1002,7 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.dark = !root.dark; }
                     }
 
-                    IconButton {
+                    if !root.standalone || !root.dark: IconButton {
                         icon: AppIcons.night-paper;
                         text: root.rtl ? "ورق ليلي" : "Night paper contrast";
                         checkable: true;
@@ -1509,7 +1510,7 @@ export component WathaeqViewer inherits Rectangle {
                         HorizontalLayout {
                             padding: 4px;
                             spacing: 2px;
-                            alignment: start;
+                            alignment: root.rtl ? LayoutAlignment.end : LayoutAlignment.start;
                             IconButton {
                                 icon: NavIcons.thumbnails;
                                 text: root.rtl ? "مصغرات الصفحات" : "Page thumbnails";
@@ -1633,30 +1634,33 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
 
-                            HorizontalLayout {
-                                padding-left: 8px + entry.depth * 12px;
-                                padding-right: 8px;
-                                spacing: 4px;
-                                if entry.has-children: IconButton {
-                                    y: (parent.height - self.height) / 2;
-                                    icon: entry.expanded ? NavIcons.expand : NavIcons.next;
-                                    directional: !entry.expanded;
-                                    text: entry.expanded
-                                        ? (root.rtl ? "طي" : "Collapse")
-                                        : (root.rtl ? "توسيع" : "Expand");
-                                    clicked => { root.toggle-outline(entry.index); }
-                                }
-                                Text {
-                                    text: entry.title;
-                                    font-size: 12px;
-                                    color: root.ink-primary;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
+                            property <length> indent: 8px + entry.depth * 12px;
+                            property <length> toggle-space: entry.has-children ? 32px : 0px;
+                            if entry.has-children: IconButton {
+                                x: root.rtl ? parent.width - parent.indent - self.width : parent.indent;
+                                y: (parent.height - self.height) / 2;
+                                icon: entry.expanded ? NavIcons.expand : NavIcons.next;
+                                directional: !entry.expanded;
+                                text: entry.expanded
+                                    ? (root.rtl ? "طي" : "Collapse")
+                                    : (root.rtl ? "توسيع" : "Expand");
+                                clicked => { root.toggle-outline(entry.index); }
+                            }
+                            Text {
+                                x: root.rtl ? 8px : parent.indent + parent.toggle-space;
+                                width: max(0px, parent.width - parent.indent - parent.toggle-space - 8px);
+                                height: parent.height;
+                                text: entry.title;
+                                font-size: 12px;
+                                color: root.ink-primary;
+                                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                                vertical-alignment: center;
+                                overflow: elide;
                             }
                             TouchArea {
-                                x: entry.has-children ? (38px + entry.depth * 12px) : 0px;
-                                width: max(0px, parent.width - self.x);
+                                property <length> leading: entry.has-children ? 38px + entry.depth * 12px : 0px;
+                                x: root.rtl ? 0px : self.leading;
+                                width: max(0px, parent.width - self.leading);
                                 mouse-cursor: pointer;
                                 clicked => {
                                     if entry.page >= 0 {
