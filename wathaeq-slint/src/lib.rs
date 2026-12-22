@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod plural;
 pub mod update;
 
 use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
@@ -293,7 +294,10 @@ impl RenderQueueState {
         self.epoch
     }
 
-    fn start_for_epoch(&mut self, cached_epoch: u64) -> Option<(u64, u64, RenderKey, Arc<AtomicBool>)> {
+    fn start_for_epoch(
+        &mut self,
+        cached_epoch: u64,
+    ) -> Option<(u64, u64, RenderKey, Arc<AtomicBool>)> {
         if self.epoch != cached_epoch {
             return None;
         }
@@ -406,7 +410,11 @@ impl Session {
         limits: Limits,
         filename: String,
     ) -> Result<Self> {
-        let doc = Arc::new(Document::open_with_password(bytes.clone(), password, limits)?);
+        let doc = Arc::new(Document::open_with_password(
+            bytes.clone(),
+            password,
+            limits,
+        )?);
         Ok(Self::from_document(doc, bytes, filename))
     }
 
@@ -852,11 +860,9 @@ impl Session {
             return Ok(0);
         }
         let limits = self.edit.limits();
-        let min_queued_pages: usize = items
-            .iter()
-            .fold(0usize, |acc, item| {
-                acc.saturating_add(item.pages.as_ref().map_or(1, Vec::len))
-            });
+        let min_queued_pages: usize = items.iter().fold(0usize, |acc, item| {
+            acc.saturating_add(item.pages.as_ref().map_or(1, Vec::len))
+        });
         if self.edit.page_count().saturating_add(min_queued_pages) > limits.max_pages {
             self.merge_queue = items;
             return Err(Error::BudgetExceeded(format!(
@@ -876,18 +882,19 @@ impl Session {
                         ));
                     }
                 }
-                let doc = match Document::open_with_password(
-                    item.bytes.to_vec(),
-                    &item.password,
-                    limits,
-                ) {
-                    Ok(d) => Arc::new(d),
-                    Err(err) => {
-                        self.merge_queue = items;
-                        return Err(err);
-                    }
-                };
-                let add_n = item.pages.as_ref().map_or_else(|| doc.page_count(), Vec::len);
+                let doc =
+                    match Document::open_with_password(item.bytes.to_vec(), &item.password, limits)
+                    {
+                        Ok(d) => Arc::new(d),
+                        Err(err) => {
+                            self.merge_queue = items;
+                            return Err(err);
+                        }
+                    };
+                let add_n = item
+                    .pages
+                    .as_ref()
+                    .map_or_else(|| doc.page_count(), Vec::len);
                 running_pages = running_pages.saturating_add(add_n);
                 if running_pages > limits.max_pages {
                     self.merge_queue = items;
@@ -975,26 +982,27 @@ impl Session {
         } else {
             Some(self.selected_pages.iter().copied().collect())
         };
-        self.edit.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
-            content: WatermarkContent::Text {
-                text,
-                font_size: 52.0,
-                color: [0.45, 0.45, 0.45],
-            },
-            angle_deg: angle_deg as f32,
-            opacity: opacity.clamp(0.05, 1.0),
-            scale: 1.0,
-            tile,
-            placement: if behind {
-                OverlayPlacement::Behind
-            } else {
-                OverlayPlacement::Above
-            },
-            pages,
-            show_on_screen: true,
-            show_on_print: true,
-            font_bytes: None,
-        }))
+        self.edit
+            .add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+                content: WatermarkContent::Text {
+                    text,
+                    font_size: 52.0,
+                    color: [0.45, 0.45, 0.45],
+                },
+                angle_deg: angle_deg as f32,
+                opacity: opacity.clamp(0.05, 1.0),
+                scale: 1.0,
+                tile,
+                placement: if behind {
+                    OverlayPlacement::Behind
+                } else {
+                    OverlayPlacement::Above
+                },
+                pages,
+                show_on_screen: true,
+                show_on_print: true,
+                font_bytes: None,
+            }))
     }
 
     /// Apply Bates numbering non-destructively via `EditSession`.
@@ -1533,14 +1541,14 @@ impl Session {
         let total = self.doc.total_pages();
         if total > shown {
             if rtl {
-                format!("تم اقتطاع المستند للحماية: عرض {shown} من أصل {total} صفحة")
+                format!("بلغ العرض حدّ الأمان. الصفحات المعروضة: {shown} من {total}.")
             } else {
-                format!("Document truncated for safety: showing {shown} of {total} pages")
+                format!("Safety limit reached. Pages shown: {shown} of {total}.")
             }
         } else if rtl {
-            "تم اقتطاع فحص المستند بعد بلوغ حدود الأمان".to_string()
+            "بلغ فحص المستند حدّ الأمان.".to_string()
         } else {
-            "Document inspection was truncated under safety budgets".to_string()
+            "Document inspection reached the safety limit.".to_string()
         }
     }
 
@@ -1551,14 +1559,15 @@ impl Session {
         let ver = &self.doc.metadata().pdf_version;
         if total > shown {
             if rtl {
-                format!("PDF {ver} · {shown} / {total} صفحة (مقتطع)")
+                format!("PDF {ver} · الصفحات المعروضة: {shown} من {total}")
             } else {
-                format!("PDF {ver} · {shown}/{total} pages (truncated)")
+                format!("PDF {ver} · {shown}/{total} pages (limit reached)")
             }
-        } else if rtl {
-            format!("PDF {ver} · {shown} صفحة")
         } else {
-            format!("PDF {ver} · {shown} pages")
+            format!(
+                "PDF {ver} · {}",
+                crate::plural::format_page_count(shown, rtl)
+            )
         }
     }
 
@@ -1623,11 +1632,7 @@ impl Session {
         let alert = state == 2;
         let label = if r.has_neutralized_active_content() {
             let count = r.javascript_count.max(r.blocked_actions.len());
-            if rtl {
-                format!("تم حظر {count} إجراء نشط")
-            } else {
-                format!("{count} active item(s) blocked")
-            }
+            crate::plural::format_blocked_actions(count, rtl)
         } else if r.encryption.weak_cipher {
             if rtl {
                 "تشفير قديم ضعيف".to_string()
@@ -1850,7 +1855,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
     ("outline", "Outline", "الفهرس", "", false),
     ("attachments", "Attachments", "المرفقات", "", false),
-    ("signatures", "Signatures", "التواقيع", "", false),
+    ("signatures", "Signatures", "التوقيعات", "", false),
     ("reader", "Reader view", "عرض القراءة", "", false),
     ("organize", "Organize pages", "تنظيم الصفحات", "", false),
     (
@@ -1895,28 +1900,28 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     (
         "rotate-pages-cw",
         "Rotate selected pages 90° clockwise",
-        "تدوير الصفحات المحددة يميناً 90°",
+        "تدوير الصفحات المحددة يمينًا 90°",
         "",
         true,
     ),
     (
         "rotate-pages-ccw",
         "Rotate selected pages 90° counter-clockwise",
-        "تدوير الصفحات المحددة يساراً 90°",
+        "تدوير الصفحات المحددة يسارًا 90°",
         "",
         true,
     ),
     (
         "move-earlier",
         "Move selected pages earlier",
-        "تحريك الصفحات المحددة للخلف",
+        "نقل الصفحات المحددة إلى موضع أسبق",
         "",
         true,
     ),
     (
         "move-later",
         "Move selected pages later",
-        "تحريك الصفحات المحددة للأمام",
+        "نقل الصفحات المحددة إلى موضع لاحق",
         "",
         true,
     ),
@@ -1941,7 +1946,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
-    ("about", "About Wathaeq", "عن وثائق", "", false),
+    ("about", "About Wathaeq", "حول وثائق", "", false),
 ];
 
 /// This app in the Maktab suite.
@@ -2062,9 +2067,7 @@ fn new_window_inner_with_spawner(
     let weak = win.as_weak();
     let chrome_installing = Arc::clone(&binding.installing_flag);
     win.on_chrome(move |action| {
-        if chrome_installing.load(Ordering::SeqCst)
-            && action != "minimize"
-            && action != "maximize"
+        if chrome_installing.load(Ordering::SeqCst) && action != "minimize" && action != "maximize"
         {
             return;
         }
@@ -2274,7 +2277,10 @@ where
 }
 
 /// Build and wire a standalone `ViewerWindow` with background worker rendering and search.
-pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, slint::PlatformError> {
+pub fn window(
+    session: Session,
+    rtl: bool,
+) -> std::result::Result<ViewerWindow, slint::PlatformError> {
     let (win, binding) = new_window_inner(update::UpdaterSetup::Production {
         active_doc_path: None,
     })?;
@@ -2676,78 +2682,76 @@ fn bind_session_inner(
 
     if let Err(err) = std::thread::Builder::new()
         .name("wathaeq-render".to_string())
-        .spawn(move || {
-            'worker: loop {
-                let (cached_epoch, doc_arc) = {
-                    let Ok(guard) = worker_queue.lock() else {
-                        return;
-                    };
-                    (guard.epoch, Arc::clone(&guard.doc))
+        .spawn(move || 'worker: loop {
+            let (cached_epoch, doc_arc) = {
+                let Ok(guard) = worker_queue.lock() else {
+                    return;
                 };
-                let render_cache = RenderCache::new();
+                (guard.epoch, Arc::clone(&guard.doc))
+            };
+            let render_cache = RenderCache::new();
+            loop {
                 loop {
-                    loop {
-                        let next = {
-                            let Ok(mut guard) = worker_queue.lock() else {
-                                return;
-                            };
-                            guard.start_for_epoch(cached_epoch)
+                    let next = {
+                        let Ok(mut guard) = worker_queue.lock() else {
+                            return;
                         };
-                        let Some((epoch, gen, job, stop)) = next else {
-                            let epoch_changed = worker_queue
-                                .lock()
-                                .map(|g| g.epoch != cached_epoch)
-                                .unwrap_or(false);
-                            if epoch_changed {
-                                continue 'worker;
-                            }
-                            break;
-                        };
-                        let opts = RenderOptions {
-                            rotation: job.rotation,
-                            invert_paper: job.invert_paper,
-                            ..Default::default()
-                        };
-                        let res = render_checked_with_cache(
-                            &doc_arc,
-                            job.page,
-                            job.scale(),
-                            opts,
-                            &stop,
-                            &render_cache,
-                        );
-                        if let Ok(mut guard) = worker_queue.lock() {
-                            guard.finish_for_epoch(epoch, gen, job);
+                        guard.start_for_epoch(cached_epoch)
+                    };
+                    let Some((epoch, gen, job, stop)) = next else {
+                        let epoch_changed = worker_queue
+                            .lock()
+                            .map(|g| g.epoch != cached_epoch)
+                            .unwrap_or(false);
+                        if epoch_changed {
+                            continue 'worker;
                         }
-                        let outcome = match res {
-                            Ok(rendered) => RenderOutcome::Ready {
-                                epoch,
-                                gen,
-                                key: job,
-                                pixels: rendered_to_pixels(&rendered),
-                                partial: rendered.partial,
-                            },
-                            Err(Error::Cancelled) => RenderOutcome::Cancelled {
-                                epoch,
-                                gen,
-                                key: job,
-                            },
-                            Err(err) => {
-                                tracing::warn!(page = job.page, %err, "page render failed");
-                                RenderOutcome::Failed { epoch, gen }
-                            }
-                        };
-                        let _ = done_tx.send(outcome);
-                        let weak_clone = weak_for_worker.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_clone.upgrade() {
-                                w.invoke_drain();
-                            }
-                        });
+                        break;
+                    };
+                    let opts = RenderOptions {
+                        rotation: job.rotation,
+                        invert_paper: job.invert_paper,
+                        ..Default::default()
+                    };
+                    let res = render_checked_with_cache(
+                        &doc_arc,
+                        job.page,
+                        job.scale(),
+                        opts,
+                        &stop,
+                        &render_cache,
+                    );
+                    if let Ok(mut guard) = worker_queue.lock() {
+                        guard.finish_for_epoch(epoch, gen, job);
                     }
-                    if wake_rx.recv().is_err() {
-                        break 'worker;
-                    }
+                    let outcome = match res {
+                        Ok(rendered) => RenderOutcome::Ready {
+                            epoch,
+                            gen,
+                            key: job,
+                            pixels: rendered_to_pixels(&rendered),
+                            partial: rendered.partial,
+                        },
+                        Err(Error::Cancelled) => RenderOutcome::Cancelled {
+                            epoch,
+                            gen,
+                            key: job,
+                        },
+                        Err(err) => {
+                            tracing::warn!(page = job.page, %err, "page render failed");
+                            RenderOutcome::Failed { epoch, gen }
+                        }
+                    };
+                    let _ = done_tx.send(outcome);
+                    let weak_clone = weak_for_worker.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_clone.upgrade() {
+                            w.invoke_drain();
+                        }
+                    });
+                }
+                if wake_rx.recv().is_err() {
+                    break 'worker;
                 }
             }
         })
@@ -2755,9 +2759,9 @@ fn bind_session_inner(
         tracing::error!(%err, "failed to spawn background render worker");
         win.set_error_text(
             if rtl {
-                "تعذّر بدء خيط العرض في الخلفية."
+                "تعذّر بدء مهمة العرض في الخلفية."
             } else {
-                "Could not start background render worker."
+                "Could not start background rendering."
             }
             .into(),
         );
@@ -2793,44 +2797,24 @@ fn bind_session_inner(
                     let rtl_now = w.get_rtl();
                     match outcome.result {
                         Ok((summary, saved_paths)) => {
+                            let base = crate::plural::format_exported_pages(
+                                summary.exported_pages,
+                                rtl_now,
+                            );
                             let mut msg = match saved_paths.as_slice() {
-                                [] => {
-                                    if rtl_now {
-                                        format!("تم تصدير {} صفحة كصور", summary.exported_pages)
-                                    } else {
-                                        format!("Exported {} page image(s)", summary.exported_pages)
-                                    }
-                                }
-                                [single] => {
-                                    if rtl_now {
-                                        format!(
-                                            "تم تصدير {} صفحة كصور: {single}",
-                                            summary.exported_pages
-                                        )
-                                    } else {
-                                        format!(
-                                            "Exported {} page image(s): {single}",
-                                            summary.exported_pages
-                                        )
-                                    }
-                                }
+                                [] => base,
+                                [single] => format!("{base}: {single}"),
                                 [first, rest @ ..] => {
                                     if rtl_now {
-                                        format!(
-                                            "تم تصدير {} صفحة كصور: {first} (+{} أخرى)",
-                                            summary.exported_pages,
-                                            rest.len()
-                                        )
+                                        format!("{base}: {first} (+{} أخرى)", rest.len())
                                     } else {
-                                        format!(
-                                            "Exported {} page image(s): {first} (+{} more)",
-                                            summary.exported_pages,
-                                            rest.len()
-                                        )
+                                        format!("{base}: {first} (+{} more)", rest.len())
                                     }
                                 }
                             };
-                            if !summary.partial_pages.is_empty() || !summary.clamped_pages.is_empty() {
+                            if !summary.partial_pages.is_empty()
+                                || !summary.clamped_pages.is_empty()
+                            {
                                 msg.push_str(if rtl_now {
                                     " (تحذير: بعض الصفحات غير مكتملة أو مقيدة الدقة)"
                                 } else {
@@ -2889,12 +2873,23 @@ fn bind_session_inner(
                         };
                         if !inserted {
                             // Never bump versions if insertion failed; avoids infinite render loops.
-                            tracing::warn!(page = key.page, thumb = key.thumbnail, "rendered bitmap exceeded cache budget");
+                            tracing::warn!(
+                                page = key.page,
+                                thumb = key.thumbnail,
+                                "rendered bitmap exceeded cache budget"
+                            );
                             continue;
                         }
                         if !key.thumbnail || partial {
                             let existing = s.partial_pages.get(&key.page).copied().unwrap_or(false);
-                            s.partial_pages.insert(key.page, if key.thumbnail { existing || partial } else { partial });
+                            s.partial_pages.insert(
+                                key.page,
+                                if key.thumbnail {
+                                    existing || partial
+                                } else {
+                                    partial
+                                },
+                            );
                         }
                         let slot = key.page * 2 + usize::from(key.thumbnail);
                         if let Some(v) = versions.row_data(slot) {
@@ -3217,7 +3212,14 @@ fn bind_session_inner(
             };
 
             if let Some(w) = weak.upgrade() {
-                w.set_status(if rtl_now { "جارٍ البحث…" } else { "Searching…" }.into());
+                w.set_status(
+                    if rtl_now {
+                        "جارٍ البحث…"
+                    } else {
+                        "Searching…"
+                    }
+                    .into(),
+                );
             }
 
             let tx = search_done_tx.clone();
@@ -3279,7 +3281,9 @@ fn bind_session_inner(
                         } = classify_link(&uri)
                         {
                             w.set_pending_link_host(host.into());
-                            w.set_pending_link_warning(punycode_host || has_userinfo || is_ip_literal);
+                            w.set_pending_link_warning(
+                                punycode_host || has_userinfo || is_ip_literal,
+                            );
                             w.set_pending_link_url(uri.into());
                         }
                     }
@@ -3480,14 +3484,7 @@ fn bind_session_inner(
                         w.invoke_mark_range_inline_applied(spec);
                         w.set_error_text("".into());
                         let rtl_now = w.get_rtl();
-                        w.set_status(
-                            if rtl_now {
-                                format!("تم تحديد {n} صفحة")
-                            } else {
-                                format!("Selected {n} page(s)")
-                            }
-                            .into(),
-                        );
+                        w.set_status(crate::plural::format_selected_pages(n, rtl_now).into());
                     }
                     Err(err) => w.set_error_text(format!("{err}").into()),
                 }
@@ -3665,8 +3662,8 @@ fn bind_session_inner(
             }
             let mut s = state.borrow_mut();
             let limits = s.edit.limits();
-            let res = read_bounded_local_file(std::path::Path::new(trimmed), limits).and_then(
-                |bytes| {
+            let res =
+                read_bounded_local_file(std::path::Path::new(trimmed), limits).and_then(|bytes| {
                     let insert_at = (at_idx.max(0) as usize).min(s.edit.page_count());
                     if bytes.starts_with(b"%PDF-") {
                         let range_t = range_str.as_str().trim();
@@ -3680,8 +3677,7 @@ fn bind_session_inner(
                     } else {
                         s.organize_insert_image_bytes(&bytes, insert_at).map(|()| 1)
                     }
-                },
-            );
+                });
             if let Some(w) = weak.upgrade() {
                 match res {
                     Ok(n) => {
@@ -3692,14 +3688,7 @@ fn bind_session_inner(
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
                         let rtl_now = w.get_rtl();
-                        w.set_status(
-                            if rtl_now {
-                                format!("تم إدراج {n} صفحة")
-                            } else {
-                                format!("Inserted {n} page(s)")
-                            }
-                            .into(),
-                        );
+                        w.set_status(crate::plural::format_inserted_pages(n, rtl_now).into());
                     }
                     Err(err) => {
                         sync_organizer_ui(&w, &s);
@@ -3814,14 +3803,7 @@ fn bind_session_inner(
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
                         let rtl_now = w.get_rtl();
-                        w.set_status(
-                            if rtl_now {
-                                format!("تم دمج {n} صفحة")
-                            } else {
-                                format!("Merged {n} page(s)")
-                            }
-                            .into(),
-                        );
+                        w.set_status(crate::plural::format_merged_pages(n, rtl_now).into());
                     }
                     Err(err) => {
                         sync_organizer_ui(&w, &s);
@@ -3952,9 +3934,9 @@ fn bind_session_inner(
                         let rtl_now = w.get_rtl();
                         w.set_status(
                             if rtl_now {
-                                "تمت إضافة العلامة المائية (غير متلفة)"
+                                "أُضيفت العلامة المائية. لم تُحفظ بعد."
                             } else {
-                                "Watermark staged (non-destructive)"
+                                "Watermark added. Changes haven't been saved yet."
                             }
                             .into(),
                         );
@@ -3987,7 +3969,7 @@ fn bind_session_inner(
                         let rtl_now = w.get_rtl();
                         w.set_status(
                             if rtl_now {
-                                "تم تطبيق ترقيم بيتس"
+                                "طُبّق ترقيم بيتس. لم يُحفظ بعد."
                             } else {
                                 "Bates numbering staged"
                             }
@@ -4021,7 +4003,7 @@ fn bind_session_inner(
                         let rtl_now = w.get_rtl();
                         w.set_status(
                             if rtl_now {
-                                "تمت إزالة الطبقات المضافة"
+                                "أُزيلت الطبقات المضافة."
                             } else {
                                 "Staged overlays cleared"
                             }
@@ -4051,7 +4033,10 @@ fn bind_session_inner(
             };
             if let Some(sink) = &save_sink {
                 let mut s = state.borrow_mut();
-                match s.save_edited_bytes_with_options(SaveOptions { mode, allow_decrypt }) {
+                match s.save_edited_bytes_with_options(SaveOptions {
+                    mode,
+                    allow_decrypt,
+                }) {
                     Ok(bytes) => match sink(bytes, compact, s.contributing_paths()) {
                         Ok(msg) => {
                             // Clear dirty ONLY after durable persistence succeeds!
@@ -4194,7 +4179,9 @@ fn bind_session_inner(
                     });
                 if let Err(err) = spawn_res {
                     if let Some(w) = weak.upgrade() {
-                        w.set_error_text(format!("Could not start background export: {err}").into());
+                        w.set_error_text(
+                            format!("Could not start background export: {err}").into(),
+                        );
                     }
                 }
             }
@@ -4273,7 +4260,10 @@ mod queue_and_cache_tests {
 
         let (g0, started, stop0) = reqs.start().expect("job starts");
         assert_eq!(started, k0);
-        assert!(!reqs.request(k0), "active non-cancelled in-flight job coalesces");
+        assert!(
+            !reqs.request(k0),
+            "active non-cancelled in-flight job coalesces"
+        );
 
         // Scroll away cancels in-flight job; returning BEFORE worker retires it MUST re-enqueue!
         reqs.prune_offscreen(&[10]);
@@ -4296,7 +4286,11 @@ mod queue_and_cache_tests {
     fn scale_quantizes_downward_and_lru_cache_strictly_obeys_budget() {
         // 0.1874 * 64 = 11.9936 -> must floor to 11/64 (0.171875), never round up to 12/64!
         let k = RenderKey::new(0, 0.1874, true, RenderOptions::default());
-        assert!(k.scale() <= 0.1874, "scale must quantize downward: {}", k.scale());
+        assert!(
+            k.scale() <= 0.1874,
+            "scale must quantize downward: {}",
+            k.scale()
+        );
 
         let mut cache = LruCache::new(400);
         let make_px = |w: u32, h: u32| SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
@@ -4313,7 +4307,10 @@ mod queue_and_cache_tests {
 
         assert!(cache.insert(k2, make_px(10, 5), false, &[0]));
         assert!(cache.used_bytes() <= 400);
-        assert!(cache.get(k0).is_some(), "pinned visible page 0 must stay resident");
+        assert!(
+            cache.get(k0).is_some(),
+            "pinned visible page 0 must stay resident"
+        );
         assert!(cache.get(k1).is_none(), "unpinned page 1 should be evicted");
         assert!(cache.get(k2).is_some());
     }
@@ -4354,9 +4351,18 @@ mod queue_and_cache_tests {
         assert!(reqs.is_desired(k_b));
 
         reqs.mark_satisfied(k_a);
-        assert!(stop_b.load(Ordering::Relaxed), "returning to cached A must cancel stale in-flight B");
-        assert!(reqs.is_desired(k_a), "desired key must update to A on cache hit");
-        assert!(!reqs.is_desired(k_b), "stale B must fail desired check if it finishes");
+        assert!(
+            stop_b.load(Ordering::Relaxed),
+            "returning to cached A must cancel stale in-flight B"
+        );
+        assert!(
+            reqs.is_desired(k_a),
+            "desired key must update to A on cache hit"
+        );
+        assert!(
+            !reqs.is_desired(k_b),
+            "stale B must fail desired check if it finishes"
+        );
 
         // Stale scale of pinned visible page 0 must be evicted before current scale of visible page 1.
         let mut cache = LruCache::new(400);
@@ -4370,7 +4376,10 @@ mod queue_and_cache_tests {
         // NOT p1_cur (current scale 2.0)!
         assert!(cache.insert(p0_cur, make_px(10, 5), false, &[0, 1]));
         assert!(cache.get(p0_old).is_none(), "stale scale must evict first");
-        assert!(cache.get(p1_cur).is_some(), "current scale of visible page must remain");
+        assert!(
+            cache.get(p1_cur).is_some(),
+            "current scale of visible page must remain"
+        );
         assert!(cache.get(p0_cur).is_some());
     }
 
@@ -4407,7 +4416,13 @@ mod queue_and_cache_tests {
                 ]),
             );
             b.set_catalog_id(cat);
-            Arc::new(Document::open(b.finish_compact(Limits::standalone()).unwrap(), Limits::standalone()).unwrap())
+            Arc::new(
+                Document::open(
+                    b.finish_compact(Limits::standalone()).unwrap(),
+                    Limits::standalone(),
+                )
+                .unwrap(),
+            )
         };
 
         let mut q = RenderQueueState::new(make_doc());

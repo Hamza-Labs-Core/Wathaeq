@@ -132,9 +132,9 @@ fn headless_viewer_lazy_raster_rtl_mirroring_dark_truncation_and_password_overla
     // 3. Toggle dark theme + partial notice + truncation notice + password overlay
     viewer.set_dark(true);
     viewer.set_partial_notice(true);
-    viewer.set_truncation_notice("تم اقتطاع المستند للحماية: عرض 100 من أصل 200 صفحة".into());
+    viewer.set_truncation_notice("بلغ العرض حدّ الأمان. الصفحات المعروضة: 100 من 200.".into());
     viewer.set_security_alert(true);
-    viewer.set_security_label("تم حظر 1 إجراء نشط".into());
+    viewer.set_security_label("حُظر إجراء نشط واحد".into());
 
     assert_eq!(viewer.get_partial_text().as_str(), PARTIAL_NOTICE_AR);
     assert_eq!(

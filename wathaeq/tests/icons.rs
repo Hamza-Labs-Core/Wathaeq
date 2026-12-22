@@ -120,7 +120,7 @@ const READER: &[(&str, &str)] = &[
     ("Protected · No scripts", "Protected · No scripts"),
     ("Copy (Ctrl+C)", "نسخ (Ctrl+C)"),
     ("Night paper contrast", "ورق ليلي"),
-    ("About Wathaeq", "عن وثائق"),
+    ("About Wathaeq", "حول وثائق"),
     ("Page thumbnails", "مصغرات الصفحات"),
     ("Outline", "الفهرس"),
     ("Attached files", "الملفات المرفقة"),
@@ -133,8 +133,8 @@ const ORGANIZE: &[(&str, &str)] = &[
     ("Redo (Ctrl+Y)", "إعادة (Ctrl+Y)"),
     ("Rotate 90° CCW", "تدوير يسار 90°"),
     ("Rotate 90° CW", "تدوير يمين 90°"),
-    ("Move earlier", "تحريك للخلف"),
-    ("Move later", "تحريك للأمام"),
+    ("Move earlier", "نقل الصفحة إلى موضع أسبق"),
+    ("Move later", "نقل الصفحة إلى موضع لاحق"),
     ("Insert blank page", "إدراج صفحة فارغة"),
     ("Delete selected pages", "حذف الصفحات المحددة"),
     (
@@ -210,7 +210,7 @@ fn tooltip_shows_after_the_hover_delay_and_hides_on_leave() {
     let bed = bed();
     for (rtl, copy, about) in [
         (false, "Copy (Ctrl+C)", "About Wathaeq"),
-        (true, "نسخ (Ctrl+C)", "عن وثائق"),
+        (true, "نسخ (Ctrl+C)", "حول وثائق"),
     ] {
         bed.set_rtl(rtl);
         bed.hover(copy);

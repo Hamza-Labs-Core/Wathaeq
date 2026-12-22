@@ -927,7 +927,7 @@ fn install_dir_guard_blocks_update_handoff_and_save_export_inside_install_dir() 
         ui.set_rtl(true);
         pump();
         assert!(
-            ui.get_update_message().contains("مجلد تثبيت وثائق"),
+            ui.get_update_message().contains("مجلد تثبيت «وثائق»"),
             "got: {}",
             ui.get_update_message()
         );
@@ -1738,7 +1738,7 @@ fn export_images_surfaces_chosen_destination_path_in_ui_status() {
             .display()
             .to_string();
         wait_until(Duration::from_secs(5), || {
-            ui.get_status().contains("Exported 2 page image(s):")
+            ui.get_status().contains("Exported 2 page images:")
         });
         assert!(
             ui.get_status().contains(&expected_first),
@@ -1756,7 +1756,7 @@ fn export_images_surfaces_chosen_destination_path_in_ui_status() {
         ui.invoke_select_range("1".into());
         ui.invoke_organize_export_images(0, 72, false, false);
         wait_until(Duration::from_secs(5), || {
-            ui.get_status().contains("تم تصدير 1 صفحة كصور:")
+            ui.get_status().contains("صُدّرت صفحة واحدة كصورة:")
         });
         assert!(
             ui.get_status().contains(&expected_first),
