@@ -65,7 +65,7 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
         ] {
             c.set_fill_rgb(0.08, x / 900. + 0.25, 0.54)
                 .rect(x, 150., 116., h)
-                .fill();
+                .fill_nonzero();
             c.begin_text()
                 .set_font(Name(b"F1"), 16.)
                 .next_line(x, 118.)
@@ -77,14 +77,16 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
         if designed {
             c.set_fill_rgb(0.09, 0.18, 0.27)
                 .rect(0., 0., 612., 792.)
-                .fill();
+                .fill_nonzero();
         } else {
             for (y, b) in [(420., 0.91), (388., 0.98), (356., 0.91)] {
-                c.set_fill_rgb(0.81, b, 0.96).rect(52., y, 296., 30.).fill();
+                c.set_fill_rgb(0.81, b, 0.96)
+                    .rect(52., y, 296., 30.)
+                    .fill_nonzero();
             }
             c.set_fill_rgb(1., 0.91, 0.25)
                 .rect(56., 517., 368., 19.)
-                .fill();
+                .fill_nonzero();
         }
         c.save_state()
             .transform([174., 0., 0., 116., 372., 352.])

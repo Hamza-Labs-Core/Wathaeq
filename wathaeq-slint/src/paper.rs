@@ -62,7 +62,9 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
     // ramp once so intermediate stroke coverage survives the change of paper.
     let ramp: [_; 256] = std::array::from_fn(|i| theme.coverage(i as u8));
     let mut colors = std::collections::HashMap::new();
+
     let mut spans = Vec::new();
+    let mut bands: Vec<(usize, usize, [u8; 3])> = Vec::new();
     for (y, row) in page.rgba.chunks_exact_mut(w * 4).enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return;
@@ -77,8 +79,52 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
         let mut start = 0;
         for (end, next) in spans.iter().copied().chain(std::iter::once((w, w))) {
             if end > start {
-                for px in row[start * 4..end * 4].as_chunks_mut::<4>().0 {
+                let pixels = row[start * 4..end * 4].as_chunks_mut::<4>().0;
+                // A flattened PDF has no separate run background. Preserve
+                // dark text between stretches of the same bright marker,
+                // stopping at paper, pictures or a gap of more than one em.
+                bands.clear();
+                let gap = (16. * sx).ceil() as usize;
+                let mut boundary = 0;
+                for (i, &[r, g, b, _]) in pixels.iter().enumerate() {
+                    if r.max(g).max(b) >= 214 && r.min(g).min(b) < 165 {
+                        let rgb = [r, g, b];
+                        if let Some((_, last, old)) = bands.last_mut() {
+                            if *old == rgb && *last >= boundary && i - *last <= gap {
+                                *last = i;
+                                continue;
+                            }
+                        }
+                        // Start only on a flat run, ignoring antialiasing
+                        // colours on the edges of letters within a band.
+                        if pixels
+                            .get(i + 1..i + 4)
+                            .is_some_and(|tail| tail.iter().all(|p| p[..3] == rgb))
+                        {
+                            bands.push((i, i, rgb));
+                        }
+                    } else if r.min(g).min(b) > 220 {
+                        boundary = i;
+                    }
+                }
+                let mut marks = bands
+                    .iter()
+                    .filter(|(a, b, _)| b - a >= 4)
+                    .map(|&(a, b, source)| (a, b, source, theme.marker(source)))
+                    .peekable();
+                for (i, px) in pixels.iter_mut().enumerate() {
                     let rgb = [px[0], px[1], px[2]];
+                    if let Some(&(left, right, source, band)) = marks.peek() {
+                        if i >= left {
+                            if rgb == source {
+                                px[..3].copy_from_slice(&band);
+                            }
+                            if i == right {
+                                marks.next();
+                            }
+                            continue;
+                        }
+                    }
                     let mapped = if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
                         ramp[rgb[0] as usize]
                     } else if let Some(&value) = colors.get(&rgb) {

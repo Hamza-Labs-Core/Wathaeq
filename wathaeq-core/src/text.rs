@@ -812,11 +812,13 @@ impl Device<'_> for TextExtractorDevice<'_> {
     }
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
-    fn draw_image(&mut self, _: Image<'_, '_>, props: ImageDrawProps<'_>) {
+    fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
         if self.image_bounds.len() < 1024 {
             let r = props
                 .transform
-                .transform_rect_bbox(KurboRect::new(0., 0., 1., 1.));
+                .transform_rect_bbox(KurboRect::new(
+                    0., 0., f64::from(image.width()), f64::from(image.height()),
+                ));
             self.image_bounds.push(Rect {
                 x: r.x0 as f32,
                 y: r.y0 as f32,
