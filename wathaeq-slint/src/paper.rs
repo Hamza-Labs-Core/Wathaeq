@@ -108,12 +108,10 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
         return;
     }
     let (w, h) = (page.width as usize, page.height as usize);
-    let (pw, ph) = if matches!(key.rotation, 90 | 270) {
-        (info.height, info.width)
-    } else {
-        (info.width, info.height)
-    };
-    let (sx, sy) = (w as f32 / pw, h as f32 / ph);
+    // Hayro uses the requested scale for the drawing transform. The
+    // allocated raster is rounded up and may contain an extra blank row.
+    // Clamped renders were excluded by the partial-page check above.
+    let (sx, sy) = (key.scale(), key.scale());
     let mut layers = Vec::new();
     let mut budget = 0usize;
     let mut fills = 0usize;
@@ -140,7 +138,7 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
             return;
         }
         layer.mapped = match paint {
-            SourcePaint::Text(c) | SourcePaint::Rule(c) => p.ink(c),
+            SourcePaint::Text(c) | SourcePaint::Type3(c) | SourcePaint::Rule(c) => p.ink(c),
             SourcePaint::Fill(c) => {
                 fills += 1;
                 mapped_fill(p, c, false)
@@ -159,7 +157,7 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
         if matches!(l.paint, SourcePaint::Fill(_)) {
             backgrounds.push(i);
         }
-        if matches!(l.paint, SourcePaint::Text(_)) {
+        if matches!(l.paint, SourcePaint::Text(_) | SourcePaint::Type3(_)) {
             let (x, y) = ((l.left + l.right) / 2, (l.top + l.bottom) / 2);
             for &j in backgrounds.iter().rev() {
                 let bg = &mut layers[j];
@@ -207,6 +205,7 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
     let mut events = events.into_iter().peekable();
     let mut active = std::collections::BTreeSet::<usize>::new();
     let mut edges = Vec::new();
+    let neutral: [_; 256] = std::array::from_fn(|i| opaque(p.coverage(i as u8)));
     let mut ramps = HashMap::new();
     let mut fills = HashMap::new();
     let mut dirty = true;
@@ -249,6 +248,7 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
                 };
                 let mut image = false;
                 let mut painted = false;
+                let mut type3 = false;
                 for &i in &active {
                     let l = layers[i];
                     if l.left > a || l.right < b {
@@ -261,7 +261,10 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
                             blend.paper = l.mapped;
                             painted = false;
                         }
-                        SourcePaint::Text(rgb) | SourcePaint::Rule(rgb) => {
+                        SourcePaint::Text(rgb)
+                        | SourcePaint::Type3(rgb)
+                        | SourcePaint::Rule(rgb) => {
+                            type3 = matches!(l.paint, SourcePaint::Type3(_));
                             blend.ink = rgb;
                             blend.text = if blend.paper == p.page
                                 || contrast(l.mapped, blend.paper) >= 4.5
@@ -275,11 +278,11 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
                     }
                 }
                 if !image {
-                    spans.push((a, b, blend, painted));
+                    spans.push((a, b, blend, painted, type3));
                 }
             }
         }
-        for &(a, b, blend, painted) in &spans {
+        for &(a, b, blend, painted, type3) in &spans {
             if ramps.len() >= 1024 {
                 ramps.clear();
             }
@@ -314,7 +317,13 @@ pub(super) fn apply(doc: &Document, key: RenderKey, page: &mut Rendered, cancel:
             } else if painted {
                 let (channel, table) = ramps.entry(blend).or_insert_with(|| blend.ramp());
                 for px in &mut row[a..b] {
-                    *px = table[px[*channel] as usize];
+                    // A Type 3 glyph program may stroke in black even when
+                    // its outer text object specifies a coloured fill.
+                    *px = if type3 && px[0] == px[1] && px[1] == px[2] {
+                        neutral[px[0] as usize]
+                    } else {
+                        table[px[*channel] as usize]
+                    };
                 }
             } else {
                 row[a..b].fill(opaque(blend.paper));

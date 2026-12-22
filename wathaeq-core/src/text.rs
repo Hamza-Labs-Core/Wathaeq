@@ -50,6 +50,7 @@ pub struct Caret {
 #[derive(Clone, Copy, Debug)]
 pub enum SourcePaint {
     Text([u8; 3]),
+    Type3([u8; 3]),
     Fill([u8; 3]),
     Rule([u8; 3]),
     Image,
@@ -934,7 +935,12 @@ impl Device<'_> for TextExtractorDevice<'_> {
                 bounds.w += em;
                 bounds.y -= em * 0.2;
                 bounds.h += em * 0.3;
-                self.record(bounds, SourcePaint::Text(rgb));
+                let paint = if matches!(&*glyphs[0], hayro_interpret::font::Glyph::Type3(_)) {
+                    SourcePaint::Type3(rgb)
+                } else {
+                    SourcePaint::Text(rgb)
+                };
+                self.record(bounds, paint);
             }
         }
 

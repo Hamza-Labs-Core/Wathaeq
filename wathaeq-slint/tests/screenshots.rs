@@ -51,7 +51,16 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
     if scanned {
         c.transform([612., 0., 0., 792., 0., 0.])
             .x_object(Name(b"Room"));
-    } else if kind == "arabic" {
+    } else if kind == "overprint" {
+        for [r, g, b] in [[0.07, 0.32, 0.58], [0., 0., 0.]] {
+            c.set_fill_rgb(r, g, b)
+                .begin_text()
+                .set_font(Name(b"F1"), 32.)
+                .next_line(60., 675.)
+                .show(Str(b"Library"))
+                .end_text();
+        }
+    } else if matches!(kind, "arabic" | "type3") {
         c.save_state()
             .transform([180., 0., 0., 120., 60., 260.])
             .x_object(Name(b"Room"))
@@ -161,7 +170,7 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
     }
     pdf.stream(stream, &c.finish());
     let bytes = pdf.finish();
-    if kind != "arabic" {
+    if !matches!(kind, "arabic" | "type3") {
         return bytes;
     }
     use wathaeq_core::{EditSession, HeaderFooterConfig, OverlayLayer};
@@ -184,6 +193,9 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
         (628., 16., "نفتح باب التسجيل في ورش القراءة مطلع أبريل."),
     ] {
         doc.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
+            // Same OFL Noto Naskh Arabic as the document editor. The
+            // fallback Type 3 variant exercises independent stroke paint.
+            font_bytes: (kind == "arabic").then(|| include_bytes!("NotoNaskhArabic.ttf").to_vec()),
             header_left: line.into(),
             footer_center: String::new(),
             rtl: true,
@@ -218,6 +230,31 @@ fn screenshots() {
     let session =
         Session::open_with_limits(report(), Limits::attachment(), "Oasis-Library.pdf".into())
             .unwrap();
+    for kind in ["overprint", "type3"] {
+        let mut test = Session::open(sample(kind, &[])).unwrap();
+        let render = |s: &mut Session| s.raster_sync(0, 1., false).unwrap().to_rgba8().unwrap();
+        let white = render(&mut test);
+        for id in 1..=3 {
+            test.set_reading_paper(id);
+            let dark = render(&mut test);
+            let theme = maktab_kit::paper::theme(id).unwrap();
+            let mut black = 0;
+            for (src, dst) in white
+                .as_bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dark.as_bytes().as_chunks::<4>().0)
+                .take(612 * 300)
+            {
+                if src[..3] == [0, 0, 0] {
+                    black += 1;
+                    assert_eq!(&dst[..3], &theme.text, "{kind}");
+                }
+            }
+            assert!(black > 10, "{kind}");
+        }
+    }
     let original = session.save_edited_bytes(SaveMode::Compact).unwrap();
     if !cfg!(debug_assertions) {
         compare_render_times(&dir);
@@ -424,6 +461,18 @@ fn screenshots() {
             }
             view.set_choice(1);
             doc.set_reading_paper(1);
+            if kind == "arabic" {
+                let scaled = doc
+                    .raster_sync(0, 0.9375, false)
+                    .unwrap()
+                    .to_rgba8()
+                    .unwrap();
+                let offset = (499 * scaled.width() as usize + 112) * 4;
+                assert_eq!(
+                    &scaled.as_bytes()[offset..offset + 3],
+                    &maktab_kit::paper::THEMES[0].page
+                );
+            }
             *state.borrow_mut() = doc;
             ui.set_versions(Rc::new(VecModel::from(vec![i as i32 + 4; 2])).into());
             shot(lang, kind);
