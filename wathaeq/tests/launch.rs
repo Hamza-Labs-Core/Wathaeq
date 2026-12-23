@@ -108,3 +108,63 @@ fn empty_args_launches_viewer_instead_of_exiting_with_code_2() {
         );
     }
 }
+
+/// A file without a password opens with and without the option, and a protected file only
+/// with the right one.
+#[test]
+fn only_a_protected_file_needs_a_password() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    let plain = format!("{root}/docs/samples/agreement-en.pdf");
+    let locked = format!("{root}/wathaeq-slint/tests/data/locked.pdf");
+    let picture = std::env::temp_dir().join(format!("wathaeq-locked-{}.png", std::process::id()));
+    let render = |file: &str, option: &[&str]| {
+        let _ = std::fs::remove_file(&picture);
+        let mut args = vec!["--render-png", picture.to_str().unwrap()];
+        args.extend(option);
+        args.push(file);
+        let output = run(args);
+        assert_eq!(
+            picture.exists(),
+            output.status.success(),
+            "{file} {option:?}"
+        );
+        (output.status.code(), stderr(&output))
+    };
+
+    for option in [&[][..], &["--password="], &["--password", "not needed"]] {
+        assert_eq!(render(&plain, option).0, Some(0), "{option:?}");
+    }
+    for option in [&[][..], &["--password="], &["--password", "wrong"]] {
+        let (code, said) = render(&locked, option);
+        assert_eq!(code, Some(1), "{option:?}");
+        assert!(said.contains("Failed to open PDF"), "{said}");
+    }
+    for option in [&["--password", "secret"][..], &["--password=secret"]] {
+        assert_eq!(render(&locked, option).0, Some(0), "{option:?}");
+    }
+    let _ = std::fs::remove_file(&picture);
+}
+
+/// Started with a protected file and no password, the window asks for it instead of failing.
+#[test]
+fn a_protected_file_opens_the_window_that_asks() {
+    let locked = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../wathaeq-slint/tests/data/locked.pdf"
+    );
+    let mut child = Command::new(EXE)
+        .arg(locked)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let said = stderr(&child.wait_with_output().unwrap());
+    // Without a screen the window itself cannot open, which is another message.
+    assert!(!said.contains("Failed to open PDF"), "{said}");
+}

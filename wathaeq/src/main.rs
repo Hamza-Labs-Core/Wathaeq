@@ -2061,7 +2061,7 @@ fn run() -> ExitCode {
         }
     };
 
-    let password = cli.password.as_deref().unwrap_or("");
+    let password = cli.password.as_deref();
 
     if let Some(out_png) = cli.render_png {
         if let Err(err) = check_output_not_in_install_dir(&out_png) {
@@ -2074,7 +2074,7 @@ fn run() -> ExitCode {
             eprintln!("Refusing to overwrite input PDF with PNG output");
             return ExitCode::from(2);
         }
-        let doc = match Document::open_with_password(bytes, password, limits) {
+        let doc = match Document::open_with(bytes, password, limits) {
             Ok(d) => d,
             Err(err) => {
                 tracing::error!(%err, "failed to open PDF for PNG render");
@@ -2142,7 +2142,7 @@ fn run() -> ExitCode {
         .unwrap_or("Document.pdf")
         .to_string();
 
-    let session = match Session::open_with_password(bytes, password, limits, filename) {
+    let session = match Session::open_with(bytes, password, limits, filename) {
         Ok(session) => Some(session),
         Err(Error::PasswordRequired) => None,
         Err(err) => {

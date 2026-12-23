@@ -432,8 +432,7 @@ impl Session {
 
     /// Open a PDF document with explicit `limits` and display filename/title.
     pub fn open_with_limits(bytes: Vec<u8>, limits: Limits, filename: String) -> Result<Self> {
-        let doc = Arc::new(Document::open(bytes.clone(), limits)?);
-        Ok(Self::from_document(doc, bytes, filename))
+        Self::open_with(bytes, None, limits, filename)
     }
 
     /// Open a password-protected or unprotected PDF document with explicit `password` and `limits`.
@@ -443,7 +442,17 @@ impl Session {
         limits: Limits,
         filename: String,
     ) -> Result<Self> {
-        let doc = Arc::new(Document::open_with_password(bytes.clone(), password, limits)?);
+        Self::open_with(bytes, Some(password), limits, filename)
+    }
+
+    /// Open a PDF document with a password if there is one.
+    pub fn open_with(
+        bytes: Vec<u8>,
+        password: Option<&str>,
+        limits: Limits,
+        filename: String,
+    ) -> Result<Self> {
+        let doc = Arc::new(Document::open_with(bytes.clone(), password, limits)?);
         Ok(Self::from_document(doc, bytes, filename))
     }
 
