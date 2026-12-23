@@ -5,7 +5,7 @@ use pdf_writer::{Content, Name, Pdf, Rect, Ref, Str};
 use slint::{ComponentHandle, PhysicalSize, VecModel};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 use wathaeq_core::{encode_png, Limits, SaveMode};
-use wathaeq_slint::{new_window, Session, Tokens};
+use wathaeq_slint::{new_window, Session};
 
 #[path = "screenshots/visibility.rs"]
 mod visibility;
@@ -326,11 +326,9 @@ fn screenshots() {
             i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
             let shot = ui.window().take_snapshot().unwrap();
             assert_eq!((shot.width(), shot.height()), (1440, 900));
-            if !dark {
-                ui.global::<Tokens>().set_document_chrome(false);
-                assert!(shot.as_bytes() == ui.window().take_snapshot().unwrap().as_bytes());
-                ui.global::<Tokens>().set_document_chrome(true);
-            }
+            // A window that nobody touches does not change by itself.
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+            assert!(shot.as_bytes() == ui.window().take_snapshot().unwrap().as_bytes());
             assert!(original == state.borrow().save_edited_bytes(SaveMode::Compact).unwrap());
             let png = encode_png(shot.width(), shot.height(), shot.as_bytes()).unwrap();
             std::fs::write(dir.join(format!("paper-report-{lang}-{theme}.png")), png).unwrap();

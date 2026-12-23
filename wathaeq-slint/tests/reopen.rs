@@ -5,6 +5,8 @@
 mod common;
 
 use common::{sample_book, sample_form};
+use maktab_kit::settings;
+use maktab_kit::shared::{Choices, Language, Store, Theme};
 use maktab_kit::update::{
     command_without_console,
     peers::{Handoff, Initiator, Progress, Stopped},
@@ -233,12 +235,20 @@ fn obey(ui: &ViewerWindow, order: &str) {
             layout.set_from_right(true);
             layout.invoke_changed_layout();
         }
-        "dark" => ui.set_dark(true),
+        // In Settings, for every window.
+        "dark" => _ = settings::change(Choices {
+            theme: Some(Theme::Dark),
+            ..Choices::default()
+        }),
         "paper" => {
-            ui.global::<PageView>().set_choice(number(0) as i32);
+            settings::choose_page(number(0) as i32);
             ui.global::<PageView>().set_force(true);
         }
-        "arabic" => ui.set_rtl(true),
+        // As with `--lang=ar`: this window, for this run.
+        "arabic" => settings::for_this_run(Choices {
+            language: Some(Language::Arabic),
+            ..Choices::default()
+        }),
         "select" => ui.invoke_select_all(number(0) as i32),
         "unlock" => ui.invoke_unlock_password(rest[0].into()),
         "edit" => ui.invoke_organize_insert_blank(),
@@ -304,6 +314,14 @@ fn window() {
     let version = if part == "new" { NEW } else { OLD };
     let config = config(&root, version);
     i_slint_backend_testing::init_integration_test_with_system_time();
+    settings::start_in(
+        Some(Store::at(root.join("shared"))),
+        Choices {
+            language: Some(Language::English),
+            theme: Some(Theme::Light),
+            ..Choices::default()
+        },
+    );
 
     let ui = if part == "open" {
         open(&root, &file, config)
@@ -580,7 +598,9 @@ fn every_document_comes_back_once_where_the_reader_was() {
     for order in ["arabic", "dark", "paper 2", "single", "turn 90"] {
         app.tell("arabic", order);
     }
-    app.until("arabic", &["turned=90 single=true dark=true rtl=true"]);
+    app.until("arabic", &["turned=90 single=true dark=true rtl=true paper=2 all=true"]);
+    // The other windows follow the theme and the page, and nothing else.
+    app.until("a", &["page=1 into=100 zoom=6", "dark=true rtl=false paper=2 all=false"]);
     app.tell("unlocked", "unlock secret");
     app.until("unlocked", &["pages=3", "locked=false"]);
     app.tell("unlocked", "zoom 6");
@@ -614,7 +634,7 @@ fn every_document_comes_back_once_where_the_reader_was() {
             ENGLISH,
             "page=1 into=100 zoom=6",
             selected.as_str(),
-            "dark=false",
+            "dark=true rtl=false paper=2 all=false",
             "error=[]",
         ],
     );
@@ -622,7 +642,8 @@ fn every_document_comes_back_once_where_the_reader_was() {
         &back,
         &[
             ARABIC,
-            "turned=90 single=true dark=true rtl=true paper=2 all=true",
+            // A language for one run is not kept.
+            "turned=90 single=true dark=true rtl=false paper=2 all=true",
         ],
     );
     // The saved copy with its new page, not the file it was made from.
@@ -666,7 +687,7 @@ fn any_cancel_keeps_every_window_and_its_changes() {
     app.until(
         "a",
         &[
-            "Blocked [The update was cancelled in another Wathaeq window. Nothing was closed.]",
+            "Blocked [The update was canceled in another Wathaeq window. Nothing was closed.]",
             "frozen=false",
         ],
     );
@@ -679,7 +700,7 @@ fn any_cancel_keeps_every_window_and_its_changes() {
     app.tell("a", "retry");
     app.until("b", &["asked=true"]);
     app.tell("a", "stop");
-    app.until("a", &["The update was cancelled.", "frozen=false"]);
+    app.until("a", &["The update was canceled.", "frozen=false"]);
     app.until("b", &["asked=false"]);
     app.until("clean", &["Idle", "frozen=false"]);
     assert_eq!(app.state("b"), edited);
@@ -753,7 +774,7 @@ fn every_tab_of_every_window_comes_back() {
     let many = "tabs=[a.pdf|عقد جديد.pdf|locked.pdf] tab=1 ";
     has(&back, &[many, ARABIC, "turned=90", "dark=true", "error=[]"]);
     let two = "tabs=[locked.pdf|a.pdf] tab=0 ";
-    has(&back, &[two, "locked=true", "dark=false", "error=[]"]);
+    has(&back, &[two, "locked=true", "dark=true", "error=[]"]);
     // The other tabs go on where they were as well, once they show.
     let many = app.with_tabs(many);
     app.tell(&many, "tab 0");

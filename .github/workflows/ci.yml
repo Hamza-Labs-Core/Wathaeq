@@ -43,7 +43,7 @@ jobs:
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --test marks --test forms --test sign --test protect --test layout --test tabs --test parts --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
+        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --test marks --test forms --test sign --test protect --test layout --test tabs --test parts --test shared --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: runner.os == 'Linux'
         with:
@@ -69,6 +69,15 @@ jobs:
         with:
           name: wathaeq-export-question
           path: ${{ runner.temp }}/website/retina-??-export-*.png
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        # Settings, help and the question before help opens the website.
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        with:
+          name: wathaeq-settings-and-help
+          path: |
+            ${{ runner.temp }}/website/retina-??-settings-*.png
+            ${{ runner.temp }}/website/retina-??-help-*.png
           if-no-files-found: error
       - if: ${{ !cancelled() }}
         run: cargo clippy --release --locked -j 4 --workspace --all-targets -- -D warnings

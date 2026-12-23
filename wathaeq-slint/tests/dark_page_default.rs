@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The dark theme shows dark pages until the reader chooses white ones.
+use maktab_kit::settings;
+use maktab_kit::shared::{Choices, DarkPage, Store, Theme};
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 use slint::ComponentHandle;
 use std::time::Duration;
@@ -36,16 +38,22 @@ fn pdf(art: impl Fn(&mut Content)) -> Vec<u8> {
     pdf.finish()
 }
 
-fn dark_window() -> ViewerWindow {
-    let ui = new_window().unwrap();
-    set_dark(&ui, true);
-    ui
+fn theme(theme: Theme) {
+    settings::change(Choices {
+        theme: Some(theme),
+        ..Choices::default()
+    });
+    settle();
 }
 
-/// Switch the theme. The page follows on the next turn of the event loop.
-fn set_dark(ui: &ViewerWindow, dark: bool) {
-    ui.set_dark(dark);
+/// The page follows on the next turn of the event loop.
+fn settle() {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+}
+
+fn mode(ui: &ViewerWindow) -> i32 {
+    settle();
+    ui.get_paper_mode()
 }
 
 fn pixels(file: &[u8], mode: i32) -> Vec<u8> {
@@ -60,38 +68,43 @@ fn pixels(file: &[u8], mode: i32) -> Vec<u8> {
         .to_vec()
 }
 
-// The only test with a window, because it points the settings folder of the whole process elsewhere.
 #[test]
 fn dark_theme_starts_with_dark_pages_and_keeps_a_chosen_white_page() {
     let home = std::env::temp_dir().join(format!("wathaeq-page-{}", std::process::id()));
-    let folder = home.join("Maktab").join("Wathaeq");
-    std::fs::create_dir_all(&folder).unwrap();
-    for name in ["APPDATA", "XDG_CONFIG_HOME"] {
-        std::env::set_var(name, &home);
-    }
+    let store = Store::at(&home);
+    settings::start_in(Some(Store::at(&home)), Choices::default());
     i_slint_backend_testing::init_no_event_loop();
 
     // Nothing chosen: Graphite in the dark theme, the original page in the light one.
-    let ui = dark_window();
-    assert_eq!(ui.get_paper_mode(), 1);
-    set_dark(&ui, false);
-    assert_eq!(ui.get_paper_mode(), 0);
-    assert!(!folder.join("page-view").exists());
+    let ui = new_window().unwrap();
+    theme(Theme::Dark);
+    assert_eq!(mode(&ui), 1);
+    theme(Theme::Light);
+    assert_eq!(mode(&ui), 0);
+    let kept = store.read().unwrap();
+    assert_eq!((kept.dark_page, kept.dark_pages), (None, None));
 
-    // The button and its shortcut flip to white, and that is remembered.
-    set_dark(&ui, true);
+    // The button and its shortcut flip to white, for every window and every Maktab app.
+    theme(Theme::Dark);
     ui.global::<PageView>().invoke_choose(0);
-    assert_eq!(ui.get_paper_mode(), 0);
-    assert_eq!(dark_window().get_paper_mode(), 0);
+    assert_eq!(mode(&ui), 0);
+    assert_eq!(mode(&new_window().unwrap()), 0);
+    assert_eq!(store.read().unwrap().dark_pages, Some(false));
     // So is another dark page.
     ui.global::<PageView>().invoke_choose(2);
-    assert_eq!(dark_window().get_paper_mode(), 2);
-    // White chosen in an earlier version stays white. A damaged file is no choice.
-    std::fs::write(folder.join("page-view"), "-1").unwrap();
-    assert_eq!(dark_window().get_paper_mode(), 0);
-    std::fs::write(folder.join("page-view"), "?").unwrap();
-    assert_eq!(dark_window().get_paper_mode(), 1);
-    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(mode(&new_window().unwrap()), 2);
+    // White pages that another app chose are followed, here and in a new window.
+    store
+        .change(&Choices {
+            dark_pages: Some(false),
+            ..Choices::default()
+        })
+        .unwrap();
+    settings::refresh();
+    assert_eq!(mode(&ui), 0);
+    assert_eq!(mode(&new_window().unwrap()), 0);
+    assert_eq!(store.read().unwrap().dark_page, DarkPage::from_number(2));
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -144,7 +157,12 @@ fn an_empty_page_goes_dark_too() {
         for thumbnail in [false, true] {
             let image = session.raster_sync(0, 1., thumbnail).unwrap();
             let image = image.to_rgba8().unwrap();
-            assert!(image.as_bytes().as_chunks::<4>().0.iter().all(|px| px[..3] == page));
+            assert!(image
+                .as_bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[..3] == page));
         }
     }
 }

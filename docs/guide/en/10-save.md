@@ -34,7 +34,7 @@ In **Incremental** mode, a page you delete is no longer shown, but its content c
 
 ## An encrypted file
 
-The passwords of an encrypted file don't go into the new file. To lock the new file too, [give it a password](22-file-password.md#save-with-a-password).
+The passwords of an encrypted file don't go into the new file. To lock the new file too, [give it a password](19-file-password.md#save-with-a-password).
 
 Otherwise **Save** shows an error, in English, until you agree to a copy without encryption:
 
