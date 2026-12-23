@@ -254,6 +254,21 @@ fn a_window_without_changes_closes_at_once() {
     });
 }
 
+/// Cmd+Q on macOS ends in the `ask-to-quit` callback of the app menu.
+#[test]
+fn quitting_asks_like_the_close_button() {
+    on_ui_thread(|| {
+        let (ui, _) = window(false);
+        ui.invoke_organize_insert_blank();
+        ui.invoke_ask_to_quit();
+        wait_until("question", || ui.global::<CloseQuestion>().get_open());
+        assert!(ui.window().is_visible());
+        ui.invoke_organize_undo();
+        ui.invoke_ask_to_quit();
+        gone(&ui);
+    });
+}
+
 #[test]
 fn save_writes_the_changes_then_closes() {
     on_ui_thread(|| {

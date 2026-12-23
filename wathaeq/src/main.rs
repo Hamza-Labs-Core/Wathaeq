@@ -2020,6 +2020,7 @@ fn run() -> ExitCode {
         };
         signing::wire(&win);
         ask_before_replacing_images(&win, opened);
+        win.set_app_menu(cfg!(target_os = "macos"));
         win.on_link(|target| {
             open_external_link_safely(target.as_str());
         });
@@ -2179,6 +2180,7 @@ fn run() -> ExitCode {
 
     signing::wire(&win);
     ask_before_replacing_images(&win, Rc::new(RefCell::new(Some(file_path))));
+    win.set_app_menu(cfg!(target_os = "macos"));
     win.on_link(|target| {
         open_external_link_safely(target.as_str());
     });

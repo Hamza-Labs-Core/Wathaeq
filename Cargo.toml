@@ -5,7 +5,7 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.14"
+version = "0.1.15"
 edition = "2021"
 rust-version = "1.95"
 license = "MPL-2.0"
@@ -22,6 +22,9 @@ maktab-kit = { version = "0.9.14", git = "https://github.com/Hamza-Labs-Core/Mak
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
+harfrust = "=0.12.0"
+# The one that shares its font reader with harfrust.
+skrifa = "=0.44.0"
 unicode-bidi = "0.3"
 unicode-casefold = "0.2"
 unicode-normalization = "0.1"

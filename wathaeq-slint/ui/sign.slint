@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 // Putting a picture of a signature on a page: the panel where it is made, and the frame that
 // moves and resizes it afterwards.
-import { CheckBox, LineEdit } from "std-widgets.slint";
+import { LineEdit } from "std-widgets.slint";
 import {
     Tokens, IconButton, IconLabelButton, AppIcons, EditIcons, InsertIcons,
 } from "@maktab-kit/kit.slint";
 import { ColorDot, Markup, MarkBox } from "markup.slint";
 import "../assets/fonts/ArefRuqaa-Regular.ttf";
+import { Across, TickLine } from "across.slint";
 
 export global Signing {
     in-out property <bool> open: false;
@@ -87,9 +88,10 @@ export component SignPanel inherits Rectangle {
         VerticalLayout {
             padding: 12px;
             spacing: 8px;
-            HorizontalLayout {
+            Across {
                 spacing: 4px;
                 Text {
+                    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                     text: root.rtl ? "توقيع" : "Signature";
                     horizontal-stretch: 1;
                     font-size: 13px;
@@ -103,7 +105,7 @@ export component SignPanel inherits Rectangle {
                     clicked => { root.done(); }
                 }
             }
-            HorizontalLayout {
+            Across {
                 spacing: 4px;
                 IconButton {
                     icon: AppIcons.sign;
@@ -124,7 +126,7 @@ export component SignPanel inherits Rectangle {
                     clicked => { Signing.problem = ""; Signing.mode = 2; }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                if Signing.mode != 2: HorizontalLayout {
+                if Signing.mode != 2: Across {
                     accessible-role: groupbox;
                     accessible-label: root.rtl ? "اللون" : "Colour";
                     for ink[i] in root.dark-pad ? Signing.night-inks : Signing.inks: ColorDot {
@@ -240,6 +242,7 @@ export component SignPanel inherits Rectangle {
                 }
             }
             if Signing.mode == 1: LineEdit {
+                horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 height: 30px;
                 enabled: root.enabled;
                 text <=> Signing.typed;
@@ -249,7 +252,7 @@ export component SignPanel inherits Rectangle {
                 edited => { Signing.problem = ""; }
                 accepted => { if Signing.ready { root.add(); } }
             }
-            if Signing.mode == 2: HorizontalLayout {
+            if Signing.mode == 2: Across {
                 alignment: start;
                 IconLabelButton {
                     icon: InsertIcons.image;
@@ -259,6 +262,7 @@ export component SignPanel inherits Rectangle {
                 }
             }
             if Signing.problem != "": Text {
+                horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 text: Signing.problem;
                 font-size: 12px;
                 color: Tokens.err-ink;
@@ -266,6 +270,7 @@ export component SignPanel inherits Rectangle {
                 accessible-role: text;
             }
             Text {
+                horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 text: root.rtl
                     ? "هذه صورة لتوقيعك وليست توقيعًا بشهادة رقمية، ولا تُثبت هوية من وقّع."
                     : "This is a picture of your signature, not a certificate signature. It doesn't prove who signed.";
@@ -273,13 +278,13 @@ export component SignPanel inherits Rectangle {
                 color: Tokens.ink-body;
                 wrap: word-wrap;
             }
-            if Signing.keep-file != "": CheckBox {
+            if Signing.keep-file != "": TickLine {
                 text: root.rtl ? "احتفظ به للمرة القادمة على هذا الجهاز فقط" : "Keep it for next time, only on this computer";
                 enabled: root.enabled;
                 checked <=> Signing.keep;
                 toggled => { Signing.keep-changed(self.checked); }
             }
-            HorizontalLayout {
+            Across {
                 alignment: end;
                 IconLabelButton {
                     icon: AppIcons.check;
