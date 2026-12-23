@@ -4,11 +4,11 @@ A watermark is a word or a phrase in grey across the pages. Bates numbering stam
 
 Both work on the selected pages. With nothing selected, they work on all pages.
 
-In **Organize mode**, open the inspector with **Inspector: overlays and export**.
+In **Organize mode**, open the inspector with **Inspector**.
 
 ## Add a watermark
 
-1. Under **Watermark**, type the text. The text is `CONFIDENTIAL` until you change it. Arabic text can look rough, with letters that are not joined well. Check it on the page before you save.
+1. Under **Watermark**, type the text. The text is `CONFIDENTIAL` until you change it, or `سري` when Wathaeq is in Arabic. Arabic text can look rough, with letters that are not joined well. Check it on the page before you save.
 2. Move the **Opacity** slider. It goes from 5% to 100%.
 3. Choose the angle: **-45°**, **0°** or **45°**.
 4. Click **Behind content** to print the watermark under the text. Click **Tile across the page** to repeat it over the whole page.

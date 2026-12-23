@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Closing a window with unsaved changes: the question, its three answers, and a failed save.
 use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
-use maktab_kit::update::{Lang, StagedUpdate, TransferError, UpdateConfig, UpdateError};
+use maktab_kit::update::{StagedUpdate, TransferError, UpdateConfig};
 use slint::{
     platform::{Key, PointerEventButton, WindowEvent},
     ComponentHandle, LogicalPosition, LogicalSize, SharedString,
@@ -10,7 +10,7 @@ use std::{
     cell::{Cell, RefCell},
     ops::ControlFlow,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -90,15 +90,6 @@ impl UpdateBackend for NoUpdates {
         _: &AtomicBool,
     ) -> Result<Option<StagedUpdate>, TransferError> {
         Ok(None)
-    }
-    fn handoff(
-        &self,
-        _: &UpdateConfig,
-        _: &StagedUpdate,
-        _: Lang,
-        _: Option<&Path>,
-    ) -> Result<(), UpdateError> {
-        Ok(())
     }
 }
 
@@ -251,6 +242,21 @@ fn a_window_without_changes_closes_at_once() {
         close(&ui);
         assert!(!ui.window().is_visible());
         assert!(disk.files.borrow().is_empty() && saved.files.borrow().is_empty());
+    });
+}
+
+/// Cmd+Q on macOS ends in the `ask-to-quit` callback of the app menu.
+#[test]
+fn quitting_asks_like_the_close_button() {
+    on_ui_thread(|| {
+        let (ui, _) = window(false);
+        ui.invoke_organize_insert_blank();
+        ui.invoke_ask_to_quit();
+        wait_until("question", || ui.global::<CloseQuestion>().get_open());
+        assert!(ui.window().is_visible());
+        ui.invoke_organize_undo();
+        ui.invoke_ask_to_quit();
+        gone(&ui);
     });
 }
 

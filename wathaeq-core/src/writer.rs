@@ -1437,7 +1437,26 @@ impl IncrementalWriter<'_> {
     pub(crate) fn write(
         self,
         updates: &BTreeMap<u32, PdfVal>,
+        slots: Option<&mut SignatureSlots>,
+    ) -> Result<Vec<u8>> {
+        let reals = if slots.is_some() {
+            RealFormat::Exact
+        } else {
+            RealFormat::Compact
+        };
+        self.write_with(updates, slots, reals)
+    }
+
+    /// Like [`Self::write`], keeping every digit of the numbers copied from the file.
+    pub(crate) fn write_exact(self, updates: &BTreeMap<u32, PdfVal>) -> Result<Vec<u8>> {
+        self.write_with(updates, None, RealFormat::Exact)
+    }
+
+    fn write_with(
+        self,
+        updates: &BTreeMap<u32, PdfVal>,
         mut slots: Option<&mut SignatureSlots>,
+        reals: RealFormat,
     ) -> Result<Vec<u8>> {
         let Self {
             base_bytes,
@@ -1463,11 +1482,6 @@ impl IncrementalWriter<'_> {
         if let Some((info_num, _)) = info_ref {
             max_id = max_id.max(info_num);
         }
-        let reals = if slots.is_some() {
-            RealFormat::Exact
-        } else {
-            RealFormat::Compact
-        };
         for (&id, val) in updates {
             let gen = match obj_gens.get(&id).copied() {
                 Some(g) => g,

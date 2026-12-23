@@ -21,7 +21,7 @@ Click **Sidebar** to show or hide the side pane.
 ## Rotate and page view
 
 - Click **Rotate view** to turn all pages 90° clockwise. Press <kbd>Ctrl+Shift+R</kbd> to turn them the other way. The file does not change.
-- Click **Single page / continuous scroll** to show one page at a time, or all pages in a row.
+- Click **Single page** to show one page at a time, or all pages in a row.
 
 ## Copy text
 

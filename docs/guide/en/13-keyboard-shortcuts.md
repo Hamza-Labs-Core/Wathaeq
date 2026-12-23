@@ -26,6 +26,15 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+F</kbd> | Go to the search field |
 | <kbd>Enter</kbd> | Next match |
 
+## Highlights and notes
+
+| Keys | Action |
+| --- | --- |
+| <kbd>Ctrl+Shift+H</kbd> | Highlight |
+| <kbd>Ctrl+Shift+U</kbd> | Underline |
+| <kbd>Ctrl+Shift+X</kbd> | Strikethrough |
+| <kbd>Ctrl+Shift+M</kbd> | Add a note to this page |
+
 ## Organize pages
 
 | Keys | Action |
