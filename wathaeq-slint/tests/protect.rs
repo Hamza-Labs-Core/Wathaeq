@@ -107,6 +107,39 @@ fn a_password_is_typed_twice_and_locks_every_later_save() {
 }
 
 #[test]
+fn the_eye_is_reached_and_pressed_with_the_keyboard() {
+    on_ui_thread(|| {
+        let (ui, _) = open(false);
+        let panel = ui.global::<Protecting>();
+        ui.invoke_run_command("password".into());
+        settle(ui.window());
+        // With nothing to show, there is no eye, and Tab goes to the second field.
+        assert!(find(ui.window(), "Show the password").is_none());
+        key(ui.window(), Key::Tab);
+        type_text(ui.window(), &word(2));
+        assert_eq!(panel.get_password_again(), word(2).as_str());
+        panel.set_password_again("".into());
+        key(ui.window(), Key::Backtab);
+
+        type_text(ui.window(), &word(1));
+        settle(ui.window());
+        key(ui.window(), Key::Tab);
+        for now in ["Hide the password", "Show the password", "Hide the password"] {
+            key(ui.window(), Key::Space);
+            settle(ui.window());
+            assert!(find(ui.window(), now).is_some(), "{now}");
+        }
+        // Left alone, it is hidden again.
+        key(ui.window(), Key::Tab);
+        settle(ui.window());
+        assert!(find(ui.window(), "Hide the password").is_none());
+        type_text(ui.window(), &word(1));
+        assert_eq!(panel.get_password_again(), word(1).as_str());
+        assert_eq!(panel.get_password(), word(1).as_str());
+    });
+}
+
+#[test]
 fn limits_need_their_own_password_and_escape_forgets_what_was_typed() {
     on_ui_thread(|| {
         let (ui, saved) = open(false);
