@@ -239,28 +239,19 @@ fn title_bar_reaches_existing_commands() {
         assert!(bed.present(&t.get_unsaved()));
         bed.ui.set_dirty(false);
 
-        // Since Maktab-Kit 0.3, save, theme and language are icons: no visible word for them
-        // is left in the title bar, only the icon buttons named by their tooltips.
-        for word in [t.get_save(), t.get_theme(), t.get_language()] {
-            let in_bar = ElementHandle::find_by_accessible_label(&bed.ui, &word)
-                .filter(|e| e.absolute_position().y < 40.)
-                .count();
-            assert_eq!(in_bar, 0, "no {word:?} label in the title bar, rtl={rtl}");
-        }
-
         // The theme pill switches the viewer and the chrome together.
         let dark = bed.ui.get_dark();
-        bed.click(&t.get_theme_hint());
+        bed.click(if rtl { "المظهر" } else { "Appearance" });
         assert_eq!(bed.ui.get_dark(), !dark, "theme pill, rtl={rtl}");
         assert_eq!(bed.tokens().get_dark(), !dark);
         // The language pill switches the viewer's language, and back.
-        bed.click(&t.get_language_hint());
+        bed.click(if rtl { "اللغة" } else { "Language" });
         assert_eq!(bed.ui.get_rtl(), !rtl, "language pill, rtl={rtl}");
         bed.set_rtl(rtl);
         let t = bed.text();
 
         // Quick save runs the viewer's save.
-        bed.click(&t.get_save_hint());
+        bed.click(&t.get_save());
         assert_eq!(bed.take(), ["save"], "quick save, rtl={rtl}");
 
         // The command field opens by click and runs a filtered existing command.
@@ -268,7 +259,9 @@ fn title_bar_reaches_existing_commands() {
         assert!(bed.palette_open(), "the command field opens, rtl={rtl}");
         bed.key(Key::Escape);
         assert!(!bed.palette_open(), "Escape closes it");
-        bed.ui.global::<wathaeq_slint::PageView>().on_remember(|_| {});
+        bed.ui
+            .global::<wathaeq_slint::PageView>()
+            .on_remember(|_| {});
         bed.ui.set_dark(true);
         bed.run_command(if rtl { "رمادي" } else { "Graphite" });
         assert_eq!(bed.ui.get_paper_mode(), 1);

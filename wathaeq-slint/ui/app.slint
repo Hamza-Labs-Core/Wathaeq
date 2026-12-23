@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// The standalone Wathaeq window: the Maktab title bar from Maktab-Kit above the embeddable
+// The standalone Wathaeq window: the Maktab title bar above the embeddable
 // `WathaeqViewer`. Hosts that embed the viewer (Bareed) import `viewer.slint` directly.
 import { AboutSlint, Button, Palette } from "std-widgets.slint";
 import {
@@ -11,12 +11,13 @@ import {
     SignatureEntry,
     WathaeqViewer,
 } from "viewer.slint";
+import { TitleBar } from "titlebar.slint";
 import { CloseBar, CloseQuestion, CloseAnswer } from "close.slint";
 import { Markup, MarkBox, MarkCard } from "markup.slint";
 import { Forms, FormBox, FormOption, FormMonth } from "forms.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import {
-    TitleBar, ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
+    ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
 } from "@maktab-kit/kit.slint";
 
@@ -519,17 +520,6 @@ export component ViewerWindow inherits Window {
     ResizeFrame {
         enabled: root.custom-chrome && !root.maximized;
         chrome(action) => { root.chrome(action); }
-    }
-    // Expand only the PDF menu hint, leaving the shared accessible name intact.
-    private property <string> tooltip-label: TooltipState.text;
-    changed tooltip-label => {
-        if PageView.available && (self.tooltip-label == "Page view" || self.tooltip-label == "عرض الصفحة") {
-            TooltipState.request(TooltipState.owner,
-                root.rtl ? "عرض الصفحة: تبقى بعض الصفحات بيضاء بسبب التدرجات اللونية أو الشفافية."
-                         : "Page view: Some pages with gradients or transparency stay white.",
-                TooltipState.anchor-x, TooltipState.anchor-y, TooltipState.anchor-width,
-                TooltipState.anchor-height, TooltipState.visible);
-        }
     }
     // The window's one tooltip bubble, for every icon button and state icon, above everything.
     TooltipLayer {
