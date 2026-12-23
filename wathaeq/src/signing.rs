@@ -6,8 +6,8 @@ use slint::{ComponentHandle, Weak};
 use std::path::PathBuf;
 use wathaeq_slint::{Signing, ViewerWindow};
 
-/// The one file a signature is kept in. It never leaves this computer.
-fn keep_file() -> Option<PathBuf> {
+/// A file of this app's own on this computer.
+pub(crate) fn own_file(name: &str) -> Option<PathBuf> {
     let folder = |name: &str| {
         std::env::var_os(name)
             .map(PathBuf::from)
@@ -20,7 +20,7 @@ fn keep_file() -> Option<PathBuf> {
     } else {
         folder("XDG_DATA_HOME").or_else(|| Some(folder("HOME")?.join(".local").join("share")))?
     };
-    Some(base.join("Wathaeq").join("signature"))
+    Some(base.join("Wathaeq").join(name))
 }
 
 fn pick(weak: &Weak<ViewerWindow>) {
@@ -52,7 +52,8 @@ fn pick(weak: &Weak<ViewerWindow>) {
 pub(crate) fn wire(win: &ViewerWindow) {
     let ui = win.global::<Signing>();
     ui.set_can_pick(true);
-    if let Some(path) = keep_file().as_deref().and_then(|p| p.to_str()) {
+    // It never leaves this computer.
+    if let Some(path) = own_file("signature").as_deref().and_then(|p| p.to_str()) {
         ui.set_keep_file(path.into());
     }
     let weak = win.as_weak();

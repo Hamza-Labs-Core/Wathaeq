@@ -52,6 +52,9 @@
 
 | المفاتيح | الإجراء |
 | --- | --- |
+| <kbd>Ctrl+O</kbd> | فتح ملف |
+| <kbd>Ctrl+Tab</kbd>، <kbd>Ctrl+Shift+Tab</kbd> | الملف المفتوح التالي أو السابق |
+| <kbd>Ctrl+W</kbd> | إغلاق هذا الملف |
 | <kbd>Ctrl+K</kbd> | فتح حقل الأوامر |
 | <kbd>↑</kbd>، <kbd>↓</kbd> ثم <kbd>Enter</kbd> | اختيار أمر وتشغيله |
 | <kbd>Esc</kbd> | إغلاق حقل الأوامر |

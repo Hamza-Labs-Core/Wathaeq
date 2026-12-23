@@ -10,6 +10,8 @@ export global CloseQuestion {
     // What saving does to a signed or certified file.
     in property <string> warning;
     callback answer(CloseAnswer);
+    // Show the question about the file that is showing.
+    callback ask();
     out property <string> text: (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?")
         + (self.warning == "" ? "" : " " + self.warning);
 }

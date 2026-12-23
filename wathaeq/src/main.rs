@@ -29,6 +29,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod edited_copy;
+mod open_files;
 mod signing;
 
 use edited_copy::EditedCopy;
@@ -60,7 +61,7 @@ use wathaeq_slint::update::{
     validate_output_path_outside_install_dir,
 };
 use wathaeq_slint::{
-    window_editable_for_file, window_empty_editable, window_locked_editable_for_file, Session,
+    window_with_tabs, Session, ViewerWindow,
 };
 
 /// The name of the app, for the title of a message box.
@@ -1965,34 +1966,44 @@ fn run() -> ExitCode {
         }
     };
 
-    let Some(file_path) = cli.file else {
-        let win = match window_empty_editable(rtl, limits, move |path, doc_rtl| {
-            (
-                make_save_sink(path.clone(), doc_rtl),
-                make_export_sink(path, doc_rtl),
-            )
-        }) {
-            Ok(w) => w,
-            Err(err) => {
-                tracing::error!(%err, "failed to create empty viewer window");
-                report(&format!("Failed to create viewer window: {err}"));
-                return ExitCode::from(1);
+    let tabbed = move || {
+        let made = window_with_tabs(
+            rtl,
+            limits,
+            move |path: PathBuf, doc_rtl| {
+                (
+                    make_save_sink(path.clone(), doc_rtl),
+                    make_export_sink(path, doc_rtl),
+                )
+            },
+            open_files::remember,
+        );
+        match made {
+            Ok((win, tabs)) => {
+                signing::wire(&win);
+                open_files::wire(&win, &tabs);
+                win.on_link(|target| {
+                    open_external_link_safely(target.as_str());
+                });
+                Ok((win, tabs))
             }
-        };
-        signing::wire(&win);
-        win.on_link(|target| {
-            open_external_link_safely(target.as_str());
-        });
-
-        // The window outlives the terminal the app was started from.
-        maktab_kit::console::detach();
-
-        if let Err(err) = win.run() {
-            tracing::error!(%err, "viewer exited with error");
-            report(&format!("Viewer exited with error: {err}"));
-            return ExitCode::from(1);
+            Err(err) => {
+                tracing::error!(%err, "failed to create viewer window");
+                report(&format!("Failed to create viewer window: {err}"));
+                Err(ExitCode::from(1))
+            }
         }
-        return ExitCode::SUCCESS;
+    };
+
+    let Some(file_path) = cli.file else {
+        let (win, tabs) = match tabbed() {
+            Ok(made) => made,
+            Err(code) => return code,
+        };
+        if let Some((paths, current)) = open_files::last_time() {
+            tabs.restore(paths, current);
+        }
+        return show(&win);
     };
 
     let bytes = match read_bounded(&file_path, limits.max_input_bytes) {
@@ -2085,73 +2096,36 @@ fn run() -> ExitCode {
         .unwrap_or("Document.pdf")
         .to_string();
 
-    let save_base_path = file_path.clone();
-    let export_base_path = file_path.clone();
-    let active_doc_path = Some(file_path.clone());
-
-    // Open once; only retain raw bytes for interactive unlock if PasswordRequired occurs.
-    let win = match Session::open_with_password(bytes, password, limits, filename.clone()) {
-        Ok(session) => match window_editable_for_file(
-            session,
-            rtl,
-            active_doc_path,
-            make_save_sink(save_base_path, rtl),
-            make_export_sink(export_base_path, rtl),
-        ) {
-            Ok(w) => w,
-            Err(err) => {
-                tracing::error!(%err, "failed to create viewer window");
-                report(&format!("Failed to create viewer window: {err}"));
-                return ExitCode::from(1);
-            }
-        },
-        Err(Error::PasswordRequired) => {
-            let locked_bytes = match read_bounded(&file_path, limits.max_input_bytes) {
-                Ok(b) => b,
-                Err(err) => {
-                    report(&format!("Failed to re-read encrypted PDF: {err}"));
-                    return ExitCode::from(1);
-                }
-            };
-            match window_locked_editable_for_file(
-                locked_bytes,
-                limits,
-                filename,
-                rtl,
-                active_doc_path,
-                make_save_sink(save_base_path, rtl),
-                make_export_sink(export_base_path, rtl),
-            ) {
-                Ok(w) => w,
-                Err(err) => {
-                    tracing::error!(%err, "failed to create password unlock window");
-                    report(&format!("Failed to create viewer window: {err}"));
-                    return ExitCode::from(1);
-                }
-            }
-        }
+    let session = match Session::open_with_password(bytes, password, limits, filename) {
+        Ok(session) => Some(session),
+        Err(Error::PasswordRequired) => None,
         Err(err) => {
             tracing::error!(%err, "failed to open PDF");
             report(&format!("Failed to open PDF: {err}"));
             return ExitCode::from(1);
         }
     };
+    let (win, tabs) = match tabbed() {
+        Ok(made) => made,
+        Err(code) => return code,
+    };
+    match session {
+        Some(session) => tabs.open_session(file_path, session),
+        // The window asks for the password.
+        None => tabs.open(file_path),
+    }
+    show(&win)
+}
 
-    signing::wire(&win);
-    win.on_link(|target| {
-        open_external_link_safely(target.as_str());
-    });
-    win.set_on_device(true);
-
+/// Run the window until it closes.
+fn show(win: &ViewerWindow) -> ExitCode {
     // The window outlives the terminal the app was started from.
     maktab_kit::console::detach();
-
     if let Err(err) = win.run() {
         tracing::error!(%err, "viewer exited with error");
-        report(&format!("Viewer exited with error: {err}"));
+        maktab_kit::console::fail(APP, &format!("Viewer exited with error: {err}"));
         return ExitCode::from(1);
     }
-
     ExitCode::SUCCESS
 }
 

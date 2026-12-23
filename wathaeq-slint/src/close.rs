@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Asks before a window with unsaved changes closes.
 
-use crate::{CloseAnswer, CloseQuestion, Markup, ViewerWindow};
+use crate::{CloseAnswer, CloseQuestion, Markup, Tabs, ViewerWindow};
 use maktab_kit::window::{close_popups, request_close};
 use slint::{CloseRequestResponse, ComponentHandle, Weak};
 use std::cell::Cell;
@@ -11,7 +11,7 @@ use std::rc::Rc;
 /// so a new kind of change only has to count here: either by making its `EditSession` dirty, as
 /// page edits do, or by adding its own test.
 pub(crate) fn has_changes(ui: &ViewerWindow) -> bool {
-    ui.get_dirty()
+    ui.get_dirty() || ui.global::<Tabs>().invoke_others_unsaved()
 }
 
 /// Decides whether a window may close, and shows the question when it may not yet.
@@ -32,6 +32,8 @@ impl CloseGuard {
         let answers = Rc::clone(&guard);
         ui.global::<CloseQuestion>()
             .on_answer(move |answer| answers.answer(answer));
+        let asks = Rc::clone(&guard);
+        ui.global::<CloseQuestion>().on_ask(move || asks.ask());
         let closing = Rc::clone(&guard);
         ui.window().on_close_requested(move || closing.response());
         guard
@@ -49,9 +51,23 @@ impl CloseGuard {
             // A change still waits for an answer about a signed file.
             return CloseRequestResponse::KeepWindowShown;
         }
-        if !stuck && !has_changes(&ui) {
-            return CloseRequestResponse::HideWindow;
+        // The other files come after the one that is showing, one at a time.
+        if !stuck && !ui.get_dirty() && !ui.global::<Tabs>().invoke_show_unsaved() {
+            return if has_changes(&ui) {
+                CloseRequestResponse::KeepWindowShown
+            } else {
+                CloseRequestResponse::HideWindow
+            };
         }
+        self.ask();
+        CloseRequestResponse::KeepWindowShown
+    }
+
+    /// Ask about the file that is showing.
+    fn ask(&self) {
+        let Some(ui) = self.window.upgrade() else {
+            return;
+        };
         // The question must not end up under a menu or in a minimized window.
         close_popups(ui.window());
         if ui.window().is_minimized() {
@@ -60,7 +76,6 @@ impl CloseGuard {
         let question = ui.global::<CloseQuestion>();
         question.set_warning(ui.invoke_save_warning());
         question.set_open(true);
-        CloseRequestResponse::KeepWindowShown
     }
 
     fn answer(&self, answer: CloseAnswer) {
@@ -72,8 +87,22 @@ impl CloseGuard {
             return;
         }
         question.set_open(false);
+        let tabs = ui.global::<Tabs>();
+        let one_tab = tabs.get_closing_tab();
+        tabs.set_closing_tab(false);
         match answer {
-            CloseAnswer::Cancel => ui.invoke_focus_viewer(),
+            CloseAnswer::Cancel => {
+                tabs.invoke_stay();
+                ui.invoke_focus_viewer();
+            }
+            CloseAnswer::Discard if tabs.get_available() => {
+                tabs.invoke_drop_current();
+                if one_tab {
+                    ui.invoke_focus_viewer();
+                } else {
+                    request_close(&ui);
+                }
+            }
             CloseAnswer::Discard => {
                 self.discard.set(true);
                 request_close(&ui);
@@ -83,9 +112,15 @@ impl CloseGuard {
                     ui.invoke_save_answered(ui.get_save_compact(), ui.get_allow_decrypt_save());
                 // Saving clears the changes only once the file is on disk. Until then the
                 // window stays, with the reason shown.
-                if saved && !has_changes(&ui) {
-                    request_close(&ui);
+                if saved && !ui.get_dirty() {
+                    if one_tab {
+                        tabs.invoke_drop_current();
+                        ui.invoke_focus_viewer();
+                    } else {
+                        request_close(&ui);
+                    }
                 } else {
+                    tabs.invoke_stay();
                     ui.invoke_focus_viewer();
                 }
             }

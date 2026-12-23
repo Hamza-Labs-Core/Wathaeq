@@ -361,6 +361,9 @@ export component WathaeqViewer inherits Rectangle {
     callback check-updates();
     // Host-wired document open request from the empty-viewer welcome state.
     callback open-document(string);
+    // The host lets people choose files to open.
+    in property <bool> can-open: false;
+    callback open-file();
 
     // Phase 2 Organizer, Overlays, Save & Export callbacks
     callback toggle-page-select(int, bool, bool);
@@ -437,6 +440,8 @@ export component WathaeqViewer inherits Rectangle {
     }
 
     private property <float> fit-width-ref: max(1, max(root.paper-width, root.max-paper-width));
+    // How far the pages are scrolled, zero or less.
+    in-out property <length> scroll-y <=> book.content-y;
     private property <float> fit-width-scale:
         max(0.1, floor((book.width / 1px - 44 - (PageLayout.two ? PageLayout.spine / 1px : 0)) * 64 / fit-width-ref) / 64);
     private property <float> fit-page-scale:
@@ -899,6 +904,12 @@ export component WathaeqViewer inherits Rectangle {
                         text: root.rtl ? "الشريط الجانبي" : "Sidebar";
                         checkable: true;
                         checked <=> root.sidebar-open;
+                    }
+                    if root.can-open && (root.width >= 760px || root.pages == 0): IconButton {
+                        icon: AppIcons.import;
+                        text: root.rtl ? "فتح ملف" : "Open a file";
+                        enabled: !root.update-installing;
+                        clicked => { root.open-file(); }
                     }
 
                     if !root.hosted-chrome: Text {

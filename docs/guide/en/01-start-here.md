@@ -39,6 +39,7 @@ Click **Reader mode** or **Organize mode** to switch.
 - [Highlights and notes](16-highlights-and-notes.md#highlights-and-notes)
 - [Fill in a form](17-fill-in-a-form.md#fill-in-a-form)
 - [Sign with a picture](18-sign-with-a-picture.md#sign-with-a-picture)
+- [Several files](19-several-files.md#several-files)
 - [Save](10-save.md#save)
 - [Export pages as images](11-export-pages-as-images.md#export-pages-as-images)
 - [Settings and themes](12-settings-and-themes.md#settings-and-themes)

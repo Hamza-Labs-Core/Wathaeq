@@ -31,4 +31,3 @@ These things do not work in this version of Wathaeq.
 ## Other
 
 - **Printing.** The window has no Print command.
-- **Several files in one window.** Each window holds one file.
