@@ -823,7 +823,10 @@ export component WathaeqViewer inherits Rectangle {
             if (e.text == Key.Delete || e.text == Key.Backspace) && root.comments-open
                 && Markup.selected >= 0 && !root.update-installing
             {
-                Markup.remove(Markup.selected);
+                // Beside a reply that is being written, the comment is not what is meant.
+                if !Markup.replying {
+                    Markup.remove(Markup.selected);
+                }
                 return accept;
             }
             if e.modifiers.control && (e.text == "c" || e.text == "C" || e.text == "ؤ") {
@@ -930,6 +933,10 @@ export component WathaeqViewer inherits Rectangle {
                 }
                 if Markup.tool != 0 {
                     Markup.tool = 0;
+                    return accept;
+                }
+                if Markup.replying {
+                    Markup.leave-reply();
                     return accept;
                 }
                 if Markup.selected >= 0 {

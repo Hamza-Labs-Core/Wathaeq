@@ -361,9 +361,26 @@ fn a_comment_is_answered_and_marked_as_done() {
             click(ui.window(), done);
             assert_eq!((card(OWN).state, card(OWN).state_by.as_str()), (3, "Omar"));
             click(ui.window(), done);
-            assert_eq!(card(OWN).state, 0);
+            assert_eq!((card(OWN).state, card(OWN).state_by.as_str()), (3, "Sara"));
             ui.invoke_organize_undo();
-            assert_eq!(card(OWN).state, 3);
+            assert_eq!((card(OWN).state, card(OWN).state_by.as_str()), (3, "Omar"));
+
+            // Beside the text of a reply, the keys that delete do nothing and Escape drops it.
+            for back in [Key::Backspace, Key::Delete] {
+                click(ui.window(), reply);
+                pump();
+                type_words(&ui, "not this");
+                key(&ui, Key::Tab);
+                pump();
+                key(&ui, back);
+                pump();
+                assert!(marks.get_replying() && marks.get_cards().row_count() == OWN + 2);
+                assert_eq!(marks.get_draft(), "not this");
+                key(&ui, Key::Escape);
+                pump();
+                assert!(!marks.get_replying() && marks.get_cards().row_count() == OWN + 2);
+                assert_eq!(marks.get_selected(), OWN as i32);
+            }
 
             // A reply that is still being written goes into the saved file.
             click(ui.window(), reply);
