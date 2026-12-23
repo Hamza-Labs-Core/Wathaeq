@@ -69,6 +69,17 @@ fn unusable() -> Error {
     Error::InvalidPdf("the handwriting font cannot be used".into())
 }
 
+/// The first letter of `text` that `font` does not have.
+pub(crate) fn lacks(font: &[u8], text: &str) -> Option<char> {
+    let face = FontRef::new(font).ok()?;
+    let data = ShaperData::new(&face);
+    let known = |text: &str| shape(&face, &data, text, None).is_ok();
+    if known(text) {
+        return None;
+    }
+    text.chars().find(|c| !known(c.encode_utf8(&mut [0; 4])))
+}
+
 /// Write `text` on one line, `size` units high. Fails when the font lacks a letter or
 /// nothing can be seen.
 pub(crate) fn write_line(font: &[u8], text: &str, size: f32) -> Result<Line> {
@@ -136,6 +147,8 @@ mod tests {
         assert_eq!(curves(&both), alone[0] + alone[1]);
         assert!(write_line(HAND, "署", 100.0).is_err());
         assert!(write_line(HAND, "  ", 100.0).is_err());
+        assert_eq!(lacks(HAND, "Sara سارة"), None);
+        assert_eq!(lacks(HAND, "سارة Yağmur"), Some('ğ'));
         assert!(write_line(b"not a font", "a", 100.0).is_err());
     }
 }

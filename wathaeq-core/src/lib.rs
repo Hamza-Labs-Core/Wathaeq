@@ -25,6 +25,7 @@ pub mod overlay;
 mod page_text;
 pub mod pages;
 pub mod parts;
+mod png_rows;
 pub mod preflight;
 mod reading;
 pub mod search;
@@ -32,6 +33,7 @@ pub mod sign_picture;
 pub mod security;
 mod shaping;
 pub mod signature;
+mod stand_in;
 pub mod text;
 pub mod writer;
 

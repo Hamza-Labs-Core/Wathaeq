@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use wathaeq_core::{
-    read_date, write_date, EditNotice, FieldFormat, FieldKind, FieldProblem, FieldValue, Form,
+    read_date, write_date, EditNotice, FieldFormat, FieldId, FieldKind, FieldProblem, FieldValue, Form,
     FormField, Rect,
 };
 
@@ -31,6 +31,8 @@ pub(crate) struct FormState {
     read_revision: Option<u64>,
     /// Tab position of the field being filled in.
     focused: Option<usize>,
+    /// The field whose text is being typed, and the text it was last given.
+    edited: Option<(FieldId, String)>,
     /// One lasting model per page, so a box keeps the keyboard when its value changes.
     boxes: Boxes,
 }
@@ -49,7 +51,18 @@ fn typed(field: &FormField) -> bool {
     field.kind == FieldKind::Text || field.kind == FieldKind::Combo && field.editable
 }
 
+/// Boxes that share a value are on together.
+fn is_on(field: &FormField, widget: usize) -> bool {
+    let twin = |i: usize| field.widgets.get(i).map(|w| w.twin);
+    field.on.is_some_and(|on| twin(on) == twin(widget))
+}
+
 impl Session {
+    /// Filling in drops a second copy of the form.
+    pub(crate) fn has_adobe_copy(&self) -> bool {
+        self.forms.form.second_copy
+    }
+
     /// The form in the document, as it is now.
     pub fn form(&mut self) -> &Form {
         let revision = self.edit.revision();
@@ -102,9 +115,7 @@ impl Session {
             let Some((page, r)) = self.box_rect(field, widget) else {
                 continue;
             };
-            let on = field.on.is_some_and(|i| {
-                i == widget || field.kind == FieldKind::CheckBox && field.widgets.len() == 1
-            });
+            let on = is_on(field, widget);
             out.entry(page).or_default().push(FormBox {
                 place: place as i32,
                 x: r.x,
@@ -132,6 +143,7 @@ impl Session {
                 typed: typed(field),
                 date: matches!(field.format, FieldFormat::Date(_)),
                 size: field.font_size,
+                limit: field.max_len.map_or(0, |n| n.min(i32::MAX as usize) as i32),
             });
         }
         out
@@ -224,11 +236,43 @@ fn problem_text(problem: &FieldProblem, rtl: bool) -> String {
         }
         (FieldProblem::Number, false) => "Write a number here.".into(),
         (FieldProblem::Number, true) => "اكتب رقمًا هنا.".into(),
+        (FieldProblem::TooLong(n), false) => format!("This field takes at most {n} characters."),
+        (FieldProblem::TooLong(n), true) => format!("الحد الأقصى لعدد الأحرف في هذا الحقل: {n}."),
         (FieldProblem::Digits(n), false) => format!("This field needs {n} digits."),
         (FieldProblem::Digits(n), true) => format!("عدد الأرقام المطلوب في هذا الحقل: {n}."),
         (FieldProblem::Letter(c), false) => format!("“{c}” can't be written in this form."),
         (FieldProblem::Letter(c), true) => format!("لا يمكن كتابة «{c}» في هذا النموذج."),
     }
+}
+
+/// Said before the first change to a form with a second copy.
+pub(crate) fn copy_warning(rtl: bool) -> &'static str {
+    if rtl {
+        "في هذا النموذج نسخة إضافية لبرامج أدوبي (XFA). تعبئته هنا تحذف تلك النسخة لأنها ستبقى بالقيم القديمة."
+    } else {
+        "This form also holds a copy for Adobe programs (XFA). Filling it in here removes that copy, which would keep the old values."
+    }
+}
+
+/// Whether the field takes this value. Says why when it does not.
+pub(crate) fn fits(desk: &Desk, win: &ViewerWindow, action: &Action) -> bool {
+    let Action::Fill(id, value) = action else {
+        return true;
+    };
+    let checked = desk.parts.state.borrow().edit.check_field(*id, value, font());
+    if let Ok(Err(problem)) = checked {
+        let ui = win.global::<Forms>();
+        ui.set_problem(problem_text(&problem, win.get_rtl()).into());
+        ui.set_bar(true);
+        return false;
+    }
+    true
+}
+
+/// Show what the document holds again, instead of what was typed.
+pub(crate) fn put_back(win: &ViewerWindow, session: &mut Session) {
+    session.forms.edited = None;
+    sync(win, session);
 }
 
 /// Show the session's form in the window. Called after every edit, undo and redo.
@@ -268,14 +312,16 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
 }
 
 /// Show the value and choices of the field being filled in.
-fn show_focused(win: &ViewerWindow, session: &Session) {
+fn show_focused(win: &ViewerWindow, session: &mut Session) {
     let ui = win.global::<Forms>();
     let Some((field, _)) = session.forms.focused.and_then(|p| session.field_at(p)) else {
         ui.set_focused(-1);
         ui.set_menu(false);
         return;
     };
-    if ui.get_draft() != field.text.as_str() {
+    // Text typed since then is only on the screen, so it is never replaced.
+    let shown = Some((field.id, field.text.clone()));
+    if (shown != session.forms.edited || !typed(field)) && ui.get_draft() != field.text.as_str() {
         ui.set_draft(field.text.as_str().into());
     }
     let chosen = |i: usize| match field.kind {
@@ -311,6 +357,7 @@ fn show_focused(win: &ViewerWindow, session: &Session) {
         ui.set_day(d as i32);
     }
     ui.set_focused(session.forms.focused.map_or(-1, |p| p as i32));
+    session.forms.edited = shown;
 }
 
 /// Put a value into a field, or clear the form. Runs once any question is answered.
@@ -327,8 +374,15 @@ pub(crate) fn run(desk: &Desk, win: &ViewerWindow, action: &Action) -> bool {
         Ok(Ok(changed)) => {
             ui.set_problem("".into());
             win.set_error_text("".into());
+            // The field shows the value as it was understood.
+            let open = s.forms.focused.and_then(|p| s.field_at(p)).map(|(f, _)| f.id);
+            if matches!(action, Action::Fill(id, _) if open == Some(*id)) {
+                s.forms.edited = None;
+            }
             if changed {
                 (desk.parts.refresh)(win, &mut s);
+            } else {
+                show_focused(win, &mut s);
             }
             true
         }
@@ -432,7 +486,7 @@ impl Filler {
                 at.map_or(-1, |i| i as i32)
             });
             ui.set_cursor(first);
-            show_focused(&win, &s);
+            show_focused(&win, &mut s);
             place
                 .and_then(|p| s.field_at(p))
                 .and_then(|(f, w)| s.box_rect(f, w))
@@ -619,6 +673,11 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
             None => Rc::new(VecModel::default()).into(),
         }
     });
+    ui.on_is_letter(|text| {
+        // Arrows and the like come as private characters.
+        text.chars()
+            .any(|c| c == '\n' || c == '\r' || !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(&c))
+    });
     let f = Rc::clone(&filler);
     ui.on_focus(move |place| {
         f.focus(usize::try_from(place).ok());
@@ -631,8 +690,9 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
     ui.on_revert(move || {
         let Some(win) = f.window() else { return };
         {
-            let s = f.desk.parts.state.borrow();
-            show_focused(&win, &s);
+            let mut s = f.desk.parts.state.borrow_mut();
+            s.forms.edited = None;
+            show_focused(&win, &mut s);
         }
         f.focus(None);
         win.invoke_focus_viewer();
@@ -654,7 +714,7 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
             let Some((field, widget)) = s.field_at(place) else {
                 return;
             };
-            (field.on != Some(widget)).then_some(widget)
+            (!is_on(field, widget)).then_some(widget)
         };
         let Some(win) = f.window() else { return };
         // Pressing a button that must stay on changes nothing, and is no mistake.
@@ -736,7 +796,8 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
         // What is being typed goes too, so it need not fit its field.
         {
             let mut s = f.desk.parts.state.borrow_mut();
-            show_focused(&win, &s);
+            s.forms.edited = None;
+            show_focused(&win, &mut s);
             s.forms.focused = None;
         }
         let ui = win.global::<Forms>();

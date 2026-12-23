@@ -1885,8 +1885,8 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ),
     ("first-page", "First page", "الصفحة الأولى", "Home", false),
     ("last-page", "Last page", "الصفحة الأخيرة", "End", false),
-    ("zoom-in", "Zoom in", "تكبير", "Ctrl+=", false),
-    ("zoom-out", "Zoom out", "تصغير", "Ctrl+-", false),
+    ("zoom-in", "Zoom in", "تكبير العرض", "Ctrl+=", false),
+    ("zoom-out", "Zoom out", "تصغير العرض", "Ctrl+-", false),
     ("fit-width", "Fit width", "ملاءمة العرض", "Ctrl+0", false),
     ("open", "Open a file", "فتح ملف", "Ctrl+O", false),
     ("close-tab", "Close this file", "إغلاق هذا الملف", "Ctrl+W", false),
@@ -1921,26 +1921,14 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "Ctrl+Shift+R",
         false,
     ),
-    (
-        "single-page",
-        "Single page / continuous scroll",
-        "صفحة واحدة / تمرير متواصل",
-        "",
-        false,
-    ),
-    (
-        "sidebar",
-        "Show or hide the sidebar",
-        "إظهار الشريط الجانبي أو إخفاؤه",
-        "",
-        false,
-    ),
+    ("single-page", "Single page", "صفحة واحدة", "", false),
+    ("sidebar", "Sidebar", "الشريط الجانبي", "", false),
     ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
     ("outline", "Outline", "الفهرس", "", false),
-    ("attachments", "Attachments", "المرفقات", "", false),
+    ("attachments", "Attached files", "الملفات المرفقة", "", false),
     ("signatures", "Signatures", "التوقيعات", "", false),
-    ("reader", "Reader view", "عرض القراءة", "", false),
-    ("organize", "Organize pages", "تنظيم الصفحات", "", false),
+    ("reader", "Reader mode", "وضع القراءة", "", false),
+    ("organize", "Organize mode", "وضع التنظيم", "", false),
     (
         "comments",
         "Show or hide comments",
@@ -1990,30 +1978,12 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
-    (
-        "theme",
-        "Switch dark / light theme",
-        "تبديل المظهر الداكن / الفاتح",
-        "",
-        false,
-    ),
-    (
-        "language",
-        "التبديل إلى العربية",
-        "Switch to English",
-        "",
-        false,
-    ),
+    ("theme", "Appearance", "المظهر", "", false),
+    ("language", "Language", "اللغة", "", false),
     ("save", "Save", "حفظ", "Ctrl+S", false),
     ("undo", "Undo", "تراجع", "Ctrl+Z", false),
     ("redo", "Redo", "إعادة", "Ctrl+Y", false),
-    (
-        "inspector",
-        "Show or hide the inspector",
-        "إظهار الخصائص أو إخفاؤها",
-        "",
-        true,
-    ),
+    ("inspector", "Inspector", "لوحة الخصائص", "", true),
     (
         "page-numbers",
         "Page numbers, headers and footers",
@@ -2028,13 +1998,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
-    (
-        "save-mode",
-        "Switch incremental / compact save",
-        "تبديل وضع الحفظ (تراكمي / مضغوط)",
-        "",
-        true,
-    ),
+    ("save-mode", "Compact save", "حفظ مضغوط", "", true),
     (
         "rotate-pages-cw",
         "Rotate selected pages 90° clockwise",
@@ -2274,14 +2238,7 @@ fn new_window_inner_with_spawner(
     ));
 
     let weak = win.as_weak();
-    let chrome_installing = Arc::clone(&binding.installing_flag);
     win.on_chrome(move |action| {
-        if chrome_installing.load(Ordering::SeqCst)
-            && action != "minimize"
-            && action != "maximize"
-        {
-            return;
-        }
         if let Some(w) = weak.upgrade() {
             window::act(&w, &action);
         }
@@ -2339,6 +2296,53 @@ fn new_window_inner_with_spawner(
         },
     );
     Ok((win, binding))
+}
+
+/// The window for a start of the app that names no file: the document an update closed, where the
+/// user was in it, or an empty window. `failed` says that some document did not come back.
+pub fn window_after_update<F, S, E>(
+    reopen: Option<(PathBuf, String)>,
+    failed: bool,
+    rtl: bool,
+    limits: Limits,
+    make_sinks: F,
+) -> std::result::Result<ViewerWindow, slint::PlatformError>
+where
+    F: Fn(PathBuf, bool) -> (S, E) + 'static,
+    S: Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
+    E: Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String>
+        + Send
+        + Sync
+        + 'static,
+{
+    let (win, tabs) = window_with_tabs(rtl, limits, make_sinks, |_| {})?;
+    after_update(&win, &tabs, reopen, failed);
+    Ok(win)
+}
+
+/// Bring back the document an update closed, and say when some did not come back.
+pub fn after_update(
+    win: &ViewerWindow,
+    tabs: &Rc<TabSet>,
+    reopen: Option<(PathBuf, String)>,
+    failed: bool,
+) {
+    let mut notice = failed.then(|| update::not_reopened(None, win.get_rtl()));
+    if let Some((file, view)) = reopen {
+        // The language and theme first: a file that is gone leaves an empty window with them.
+        update::restore_view(win, &view);
+        let opened = tabs.try_open(file.clone());
+        update::restore_view(win, &view);
+        if let Err(error) = opened {
+            tracing::warn!(%error, "could not reopen a document after the update");
+            notice = Some(update::not_reopened(Some(&file), win.get_rtl()));
+        } else if failed {
+            notice = Some(update::not_reopened(None, win.get_rtl()));
+        }
+    }
+    if let Some(notice) = notice {
+        win.set_error_text(notice.into());
+    }
 }
 
 /// Create an empty `ViewerWindow` wired with the Maktab title bar, signed in-app self-updater,
@@ -2475,8 +2479,8 @@ pub fn window_editable(
     window_editable_for_file(session, rtl, None, on_save, on_export_page)
 }
 
-/// Build and wire a standalone editable `ViewerWindow`, recording `active_doc_path` with the
-/// in-app updater so updates are blocked if the open PDF resides inside the managed install folder.
+/// Build and wire a standalone editable `ViewerWindow`. `active_doc_path` is the file that comes
+/// back after an in-app update.
 pub fn window_editable_for_file(
     session: Session,
     rtl: bool,
@@ -2610,8 +2614,8 @@ pub fn window_locked_editable(
     window_locked_editable_for_file(bytes, limits, filename, rtl, None, on_save, on_export_page)
 }
 
-/// Build a password-locked editable `ViewerWindow`, recording `active_doc_path` with the
-/// in-app updater so updates are blocked if the open PDF resides inside the managed install folder.
+/// Build a password-locked editable `ViewerWindow`. `active_doc_path` is the file that comes back
+/// after an in-app update.
 pub fn window_locked_editable_for_file(
     bytes: Vec<u8>,
     limits: Limits,
@@ -2943,6 +2947,8 @@ fn bind_session(
 
     drop(session);
     state.borrow_mut().paper = win.get_paper_mode();
+    // One switch for the window, whatever file shows in it.
+    state.borrow_mut().set_invert_paper(win.get_invert_paper());
     let done_rx = Rc::new(RefCell::new(done_rx));
 
     // Background search coordination (cancels superseded queries cleanly).
@@ -3308,6 +3314,41 @@ fn bind_session(
             }
             if let Some(v) = marks.row_data(p) {
                 marks.set_row_data(p, v.wrapping_add(1));
+            }
+        });
+    }
+
+    // What an update brings back of the selection.
+    {
+        let state = Rc::clone(&state);
+        win.on_selected_range(move || match state.borrow().selection {
+            Some((page, from, to)) => format!("{page} {from} {to}").into(),
+            None => "".into(),
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let marks = Rc::clone(&marks);
+        win.on_select_range_again(move |page, from, to| {
+            let (Ok(page), Ok(from), Ok(to)) =
+                (usize::try_from(page), usize::try_from(from), usize::try_from(to))
+            else {
+                return;
+            };
+            let mut s = state.borrow_mut();
+            // The file may have changed since.
+            let fits = page < s.doc.page_count()
+                && from < to
+                && s.doc
+                    .page_text(page)
+                    .is_ok_and(|text| text.text.get(from..to).is_some());
+            if fits {
+                s.selection = Some((page, from, to));
+                s.selection_anchor = Some((page, from));
+                drop(s);
+                if let Some(v) = marks.row_data(page) {
+                    marks.set_row_data(page, v.wrapping_add(1));
+                }
             }
         });
     }
@@ -3809,7 +3850,6 @@ fn bind_session(
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         let installing = Arc::clone(&installing_flag);
-        let updater_binding = Rc::clone(&updater_binding);
         win.on_organize_insert_from_file(move |path_str, range_str, at_idx| {
             if installing.load(Ordering::SeqCst) {
                 return;
@@ -3840,9 +3880,7 @@ fn bind_session(
             if let Some(w) = weak.upgrade() {
                 match res {
                     Ok(n) => {
-                        let p = PathBuf::from(trimmed);
-                        s.record_contributing_path(p.clone());
-                        updater_binding.record_protected_path(p);
+                        s.record_contributing_path(PathBuf::from(trimmed));
                         w.invoke_mark_insert_inline_applied(path_str.clone(), range_str.clone());
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
@@ -3945,7 +3983,6 @@ fn bind_session(
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         let installing = Arc::clone(&installing_flag);
-        let updater_binding = Rc::clone(&updater_binding);
         win.on_organize_merge_apply(move || {
             if installing.load(Ordering::SeqCst) {
                 return;
@@ -3956,9 +3993,6 @@ fn bind_session(
             if let Some(w) = weak.upgrade() {
                 match res {
                     Ok(n) => {
-                        for p in s.contributing_paths() {
-                            updater_binding.record_protected_path(p.clone());
-                        }
                         w.set_error_text("".into());
                         refresh(&w, &mut s);
                         let rtl_now = w.get_rtl();
@@ -4048,6 +4082,10 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
+            // Words still in the comment editor are the newest change.
+            if let Some(w) = weak.upgrade() {
+                w.invoke_finish_typing();
+            }
             let mut s = state.borrow_mut();
             if s.organize_undo() {
                 if let Some(w) = weak.upgrade() {
@@ -4064,6 +4102,10 @@ fn bind_session(
         win.on_organize_redo(move || {
             if installing.load(Ordering::SeqCst) {
                 return;
+            }
+            // Words still in the comment editor are the newest change.
+            if let Some(w) = weak.upgrade() {
+                w.invoke_finish_typing();
             }
             let mut s = state.borrow_mut();
             if s.organize_redo() {
@@ -4187,6 +4229,7 @@ fn bind_session(
                 SaveMode::Incremental
             };
             if let Some(sink) = &save_sink {
+                update::take_saved_as();
                 let mut s = state.borrow_mut();
                 let written = s
                     .save_edited_bytes_with_options(SaveOptions { mode, allow_decrypt })
@@ -4196,6 +4239,9 @@ fn bind_session(
                     Ok(msg) => {
                         // Clear dirty ONLY after durable persistence succeeds!
                         s.mark_saved();
+                        if let Some(file) = update::take_saved_as() {
+                            updater_binding.document_is(file);
+                        }
                         sync_organizer_ui(w, &s);
                         w.set_error_text("".into());
                         w.set_status(msg.into());
@@ -4248,6 +4294,9 @@ fn bind_session(
         win.on_organize_export_images(move |fmt, dpi, transparent, grayscale| {
             if installing.load(Ordering::SeqCst) {
                 return;
+            }
+            if let Some(w) = weak.upgrade() {
+                w.invoke_finish_typing();
             }
             let format = match fmt {
                 1 => ImageFormat::Jpeg,
@@ -4388,6 +4437,11 @@ fn bind_session(
         });
     }
 
+    // The locked window had a view to come back to.
+    let pending = win.get_pending_view();
+    if !pending.is_empty() {
+        update::restore_view(win, &pending);
+    }
     Ok(())
 }
 

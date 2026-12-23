@@ -3,8 +3,8 @@
 //! stamp. It proves nothing about who signed, unlike a certificate signature.
 
 use crate::error::{Error, Result};
-use crate::handwriting::write_line;
-use crate::image_io::{decode_image, DecodedImage};
+use crate::handwriting::{lacks, write_line};
+use crate::image_io::{decode_image, DecodedImage, ImageColor};
 use crate::limits::Limits;
 use crate::writer::{PdfBuilder, PdfVal};
 use std::fmt::Write;
@@ -17,6 +17,8 @@ const MAX_TYPED: usize = 200;
 /// Letter size of a typed signature, and the room around it.
 const TYPED_SIZE: f32 = 100.0;
 const MARGIN: f32 = 4.0;
+/// Longest side kept of a picture, in pixels. That is sharp in print at any size it has here.
+const MAX_SIDE: usize = 1600;
 /// First line of a kept signature.
 const HEAD: &str = "wathaeq-signature 1 ";
 
@@ -100,6 +102,59 @@ fn upright(jpeg: &[u8]) -> u8 {
     find(jpeg).filter(|t| (1..=8).contains(t)).unwrap_or(1)
 }
 
+/// Fewer pixels and shades for a signature: large pictures are scaled down, and what cannot
+/// be seen has no colour.
+fn lighter(mut image: DecodedImage) -> DecodedImage {
+    let channels = image.color.channels();
+    let (w, h) = (image.width as usize, image.height as usize);
+    if image.raw_jpeg.is_some() || image.pixels.len() != w * h * channels {
+        return image;
+    }
+    let step = w.max(h).div_ceil(MAX_SIDE);
+    if step > 1 {
+        let (nw, nh) = (w.div_ceil(step), h.div_ceil(step));
+        let mut pixels = Vec::with_capacity(nw * nh * channels);
+        let mut alpha = image.alpha.as_ref().map(|_| Vec::with_capacity(nw * nh));
+        for y in 0..nh {
+            for x in 0..nw {
+                let (mut sum, mut seen, mut count) = ([0u64; 4], 0u64, 0u64);
+                for at in (y * step..((y + 1) * step).min(h))
+                    .flat_map(|y| (x * step..((x + 1) * step).min(w)).map(move |x| y * w + x))
+                {
+                    let a = image.alpha.as_ref().map_or(255, |a| u64::from(a[at]));
+                    for (total, v) in sum.iter_mut().zip(&image.pixels[at * channels..][..channels]) {
+                        *total += u64::from(*v) * a;
+                    }
+                    seen += a;
+                    count += 1;
+                }
+                pixels.extend(sum[..channels].iter().map(|v| (v / seen.max(1)) as u8));
+                if let Some(alpha) = &mut alpha {
+                    alpha.push((seen / count.max(1)) as u8);
+                }
+            }
+        }
+        image.width = nw as u32;
+        image.height = nh as u32;
+        image.pixels = pixels;
+        image.alpha = alpha;
+    }
+    if let Some(alpha) = &image.alpha {
+        for (pixel, a) in image.pixels.chunks_exact_mut(channels).zip(alpha) {
+            if *a == 0 {
+                pixel.fill(0);
+            }
+        }
+    }
+    let grey = image.color == ImageColor::Rgb
+        && image.pixels.as_chunks::<3>().0.iter().all(|[r, g, b]| r == g && g == b);
+    if grey {
+        image.pixels = image.pixels.iter().step_by(3).copied().collect();
+        image.color = ImageColor::Gray;
+    }
+    image
+}
+
 fn nothing() -> Error {
     Error::InvalidPdf("the signature is empty".into())
 }
@@ -152,7 +207,7 @@ fn bounds(strokes: &[Vec<(f32, f32)>]) -> Option<[f32; 4]> {
 impl SignPicture {
     /// A signature from an image file: PNG, JPEG, WebP or TIFF.
     pub fn image(file: Vec<u8>, limits: Limits) -> Result<Self> {
-        let image = Arc::new(decode_image(&file, limits)?);
+        let image = Arc::new(lighter(decode_image(&file, limits)?));
         let turn = if image.raw_jpeg.is_some() { upright(&file) } else { 1 };
         Ok(Self::Image {
             file: file.into(),
@@ -209,6 +264,14 @@ impl SignPicture {
                 Ok(typed)
             }
             image => Ok(image),
+        }
+    }
+
+    /// The first letter of a typed signature that its font does not have.
+    pub fn missing_letter(&self) -> Option<char> {
+        match self {
+            Self::Typed { text, font, .. } => lacks(font, text),
+            _ => None,
         }
     }
 
@@ -285,7 +348,7 @@ impl SignPicture {
                 })
             }
             Self::Image { image, turn, .. } => {
-                let id = builder.try_embed_image_xobject(image)?;
+                let id = builder.embed_image_with_limits(image, Limits::attachment())?;
                 let (w, h) = self.size()?;
                 let cm = match turn {
                     2 => [-w, 0., 0., h, w, 0.],

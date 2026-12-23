@@ -2,7 +2,7 @@
 
 Put a number, a header or a footer on the pages. It works on the selected pages. With nothing selected, it works on all pages.
 
-In **Organize mode**, open the inspector with **Inspector: overlays and export** and go to **Page Numbers and Headers**. Or press <kbd>Ctrl+K</kbd> and run **Page numbers, headers and footers**.
+In **Organize mode**, open the inspector with **Inspector** and go to **Page Numbers and Headers**. Or press <kbd>Ctrl+K</kbd> and run **Page numbers, headers and footers**.
 
 ## Add page numbers
 
@@ -10,6 +10,8 @@ In **Organize mode**, open the inspector with **Inspector: overlays and export**
 2. Choose how it looks: `1`, `1 / 12` or `Page 1 of 12`. The total counts all the pages of the file.
 3. In **First number**, type the number of the first page that gets one. To leave out a cover, select the pages after it first.
 4. Click **Apply to Pages**.
+
+If you insert or delete pages before them later, the first page with a number keeps that first number.
 
 ## Add a header or a footer
 

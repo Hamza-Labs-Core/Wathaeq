@@ -2,7 +2,7 @@
 
 Make new files out of the pages of a PDF. The file you opened does not change, and a new file never replaces one that exists.
 
-In **Organize mode**, open the inspector with **Inspector: overlays and export** and go to **Extract and Split**. Or press <kbd>Ctrl+K</kbd> and run **Extract pages or split the file**.
+In **Organize mode**, open the inspector with **Inspector** and go to **Extract and Split**. Or press <kbd>Ctrl+K</kbd> and run **Extract pages or split the file**.
 
 ## Extract pages to a new file
 

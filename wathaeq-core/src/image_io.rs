@@ -14,6 +14,7 @@
 
 use crate::error::{Error, Result};
 use crate::limits::Limits;
+use crate::png_rows::Layout;
 
 /// Supported raster image formats for export and import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -209,23 +210,6 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let a = i32::from(a);
-    let b = i32::from(b);
-    let c = i32::from(c);
-    let p = a + b - c;
-    let pa = (p - a).abs();
-    let pb = (p - b).abs();
-    let pc = (p - c).abs();
-    if pa <= pb && pa <= pc {
-        a as u8
-    } else if pb <= pc {
-        b as u8
-    } else {
-        c as u8
-    }
-}
-
 fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
     if bytes.len() < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(Error::InvalidPdf(
@@ -237,6 +221,7 @@ fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
     let mut height = 0u32;
     let mut bit_depth = 0u8;
     let mut color_type = 0u8;
+    let mut interlaced = false;
     let mut saw_ihdr = false;
     let mut palette: Vec<[u8; 3]> = Vec::new();
     let mut trns: Vec<u8> = Vec::new();
@@ -268,18 +253,18 @@ fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
                 color_type = payload[9];
                 let compression = payload[10];
                 let filter = payload[11];
-                let interlace = payload[12];
-                if compression != 0 || filter != 0 {
+                interlaced = payload[12] == 1;
+                if compression != 0 || filter != 0 || payload[12] > 1 {
                     return Err(Error::InvalidPdf(
-                        "unsupported PNG compression/filter method".to_string(),
+                        "unsupported PNG compression, filter or interlace method".to_string(),
                     ));
                 }
-                if interlace != 0 {
-                    return Err(Error::InvalidPdf(
-                        "interlaced PNG images are not supported".to_string(),
-                    ));
-                }
-                if !matches!(bit_depth, 8 | 16) || (color_type == 3 && bit_depth != 8) {
+                let known = match color_type {
+                    0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+                    3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+                    _ => matches!(bit_depth, 8 | 16),
+                };
+                if !known {
                     return Err(Error::InvalidPdf(format!(
                         "unsupported PNG bit depth {bit_depth} for color type {color_type}"
                     )));
@@ -330,14 +315,16 @@ fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
         6 => 4,
         _ => return Err(Error::InvalidPdf("unsupported PNG color type".to_string())),
     };
-    let bytes_per_sample = usize::from(bit_depth / 8);
-    let bpp = samples_per_pixel * bytes_per_sample;
-    let row_len = (width as usize)
-        .checked_mul(bpp)
-        .ok_or_else(|| Error::BudgetExceeded("PNG row byte length overflow".to_string()))?;
-    let expected_raw = (row_len + 1)
-        .checked_mul(height as usize)
-        .ok_or_else(|| Error::BudgetExceeded("PNG raw buffer overflow".to_string()))?;
+    let layout = Layout {
+        width: width as usize,
+        height: height as usize,
+        depth: usize::from(bit_depth),
+        samples: samples_per_pixel,
+        interlaced,
+        palette: color_type == 3,
+    };
+    let bytes_per_sample = layout.unpacked();
+    let expected_raw = layout.stored()?;
     if expected_raw > limits.max_stream_bytes {
         return Err(Error::BudgetExceeded(format!(
             "PNG decoded scanlines ({expected_raw} bytes) exceed stream budget ({})",
@@ -356,44 +343,8 @@ fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
         )));
     }
 
-    // Unfilter scanlines in-place into `unfiltered`.
-    let mut unfiltered = vec![0u8; row_len * (height as usize)];
-    for y in 0..(height as usize) {
-        let src_off = y * (row_len + 1);
-        let filter = raw[src_off];
-        let src_row = &raw[src_off + 1..src_off + 1 + row_len];
-        let dst_off = y * row_len;
-        for x in 0..row_len {
-            let a = if x >= bpp {
-                unfiltered[dst_off + x - bpp]
-            } else {
-                0
-            };
-            let b = if y > 0 {
-                unfiltered[dst_off - row_len + x]
-            } else {
-                0
-            };
-            let c = if y > 0 && x >= bpp {
-                unfiltered[dst_off - row_len + x - bpp]
-            } else {
-                0
-            };
-            let recon = match filter {
-                0 => src_row[x],
-                1 => src_row[x].wrapping_add(a),
-                2 => src_row[x].wrapping_add(b),
-                3 => src_row[x].wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
-                4 => src_row[x].wrapping_add(paeth_predictor(a, b, c)),
-                _ => {
-                    return Err(Error::InvalidPdf(format!(
-                        "invalid PNG scanline filter {filter}"
-                    )))
-                }
-            };
-            unfiltered[dst_off + x] = recon;
-        }
-    }
+    let unfiltered = layout.unpack(&raw)?;
+    drop(raw);
 
     match color_type {
         0 => {
@@ -402,7 +353,11 @@ fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
                     "invalid grayscale PNG tRNS chunk length (expected 2 bytes)".to_string(),
                 ));
             }
-            let trns_key = (trns.len() == 2).then(|| u16::from_be_bytes([trns[0], trns[1]]));
+            // A key wider than the depth matches no shade.
+            let trns_key = (trns.len() == 2)
+                .then(|| u16::from_be_bytes([trns[0], trns[1]]))
+                .filter(|key| bit_depth == 16 || *key < 1 << bit_depth)
+                .map(|key| layout.shade(key));
             let mut pixels = Vec::with_capacity(pixel_count);
             let mut alpha = trns_key.map(|_| Vec::with_capacity(pixel_count));
             let mut has_transparent = false;

@@ -12,7 +12,7 @@ With no text selected, the tool stays on: drag over text to mark it, or drag ove
 ## Add a note
 
 1. Click **Note**, then click the page where the note belongs. <kbd>Ctrl+Shift+M</kbd> adds one to the page you are reading.
-2. Write the note in the list at the side.
+2. Write the note in the list at the side. It is kept as soon as you do something else.
 
 You can add your name under the list. It is optional and is saved with each comment you make.
 
@@ -20,7 +20,7 @@ You can add your name under the list. It is optional and is saved with each comm
 
 - Click a comment on the page or in the list to select it.
 - Click a colour to change it.
-- Click **Delete** to remove it.
+- Click **Delete** to remove it. Replies to it go with it, and the line at the bottom says so.
 - **Undo** and **Redo** take back one change at a time.
 
 The list also shows comments made in other apps. Some of them can only be edited in the app that made them, and a locked comment cannot be changed.

@@ -6,7 +6,7 @@ pub mod sample_book;
 pub mod sample_form;
 
 use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
-use maktab_kit::update::{Lang, StagedUpdate, TransferError, UpdateConfig, UpdateError};
+use maktab_kit::update::{StagedUpdate, TransferError, UpdateConfig};
 use slint::{
     platform::{PointerEventButton, WindowEvent},
     ComponentHandle, LogicalPosition, LogicalSize, SharedString,
@@ -97,7 +97,7 @@ pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-struct NoUpdates;
+pub struct NoUpdates;
 impl UpdateBackend for NoUpdates {
     fn check_and_stage(
         &self,
@@ -107,20 +107,11 @@ impl UpdateBackend for NoUpdates {
     ) -> Result<Option<StagedUpdate>, TransferError> {
         Ok(None)
     }
-    fn handoff(
-        &self,
-        _: &UpdateConfig,
-        _: &StagedUpdate,
-        _: Lang,
-        _: Option<&Path>,
-    ) -> Result<(), UpdateError> {
-        Ok(())
-    }
 }
 
 pub type Saved = Rc<RefCell<Vec<Vec<u8>>>>;
 
-fn update_config() -> UpdateConfig {
+pub fn update_config() -> UpdateConfig {
     let base = std::env::temp_dir().join(format!("wathaeq-window-{}", std::process::id()));
     UpdateConfig::with_dirs(
         "Wathaeq",

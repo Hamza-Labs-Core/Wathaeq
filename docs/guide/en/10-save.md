@@ -18,7 +18,7 @@ If the PDF is in the Wathaeq program folder, the new file goes to your Documents
 
 ## Two ways to save
 
-Click **Save mode: Incremental (switch to Compact)** to change the way the file is written.
+Click **Compact save** in the actions bar to change the way the file is written. When the button is on, files are saved as **Compact**; otherwise as **Incremental**.
 
 - **Incremental** is the default. It keeps the original content of the file and adds your changes at the end. Use it for a signed PDF. Another reader can still report that the file changed after it was signed.
 - **Compact** writes the whole file anew and leaves out what is no longer used. The signatures of a signed PDF are no longer valid in the new file.
@@ -42,7 +42,7 @@ Wathaeq cannot save an encrypted file as an encrypted file. **Save** shows an er
 
 ## Close the file
 
-With unsaved changes, a bar asks **Save your changes before closing?**
+With unsaved changes, a bar asks **Save your changes to “name.pdf” before closing?** with the name of your file.
 
 - **Save** saves the document, then closes the window. If the save does not work, the window stays open and shows the reason.
 - **Don't save** closes the window without your changes.

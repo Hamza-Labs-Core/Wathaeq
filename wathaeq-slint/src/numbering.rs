@@ -119,8 +119,12 @@ fn apply(win: &ViewerWindow, s: &mut Session, refresh: &RefreshReader, remove: b
     cfg.filename = s.title().to_string();
     match s.edit.set_header_footer(cfg) {
         Ok(true) => {
+            win.set_error_text("".into());
             refresh(win, s);
-            if remove {
+            if !win.get_error_text().is_empty() {
+                // The pages could not be drawn again, and the window says why.
+                win.set_status("".into());
+            } else if remove {
                 say(
                     "Page numbers and headers removed. Changes haven't been saved yet.",
                     "أُزيلت أرقام الصفحات والترويسات. لم تُحفظ التغييرات بعد.",

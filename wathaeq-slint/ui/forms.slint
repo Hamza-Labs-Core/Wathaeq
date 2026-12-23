@@ -26,6 +26,8 @@ export struct FormBox {
     date: bool,
     // Text size in points, 0 to fit the box.
     size: float,
+    // Most characters it takes, 0 for any number.
+    limit: int,
 }
 
 export struct FormOption {
@@ -70,6 +72,8 @@ export global Forms {
 
     pure callback boxes(int, int) -> [FormBox];
     pure callback month-of(int, int, bool) -> FormMonth;
+    // A key that writes something.
+    pure callback is-letter(string) -> bool;
     callback focus(int);
     // Next or previous field. False at either end, where the keyboard goes on to the window.
     callback go(int) -> bool;
@@ -262,6 +266,15 @@ export component FormField inherits Rectangle {
                 selection-foreground-color: #ffffff;
                 accessible-role: text-input;
                 accessible-label: root.spoken;
+                // A full field takes no more letters. Pasted text that is too long is explained.
+                key-pressed(e) => {
+                    if root.box.limit > 0 && self.text.character-count >= root.box.limit
+                        && self.cursor-position-byte-offset == self.anchor-position-byte-offset
+                        && !e.modifiers.control && !e.modifiers.meta && Forms.is-letter(e.text) {
+                        return accept;
+                    }
+                    return reject;
+                }
                 private property <int> again: Forms.again;
                 changed again => { self.focus(); }
                 init => { self.focus(); self.select-all(); }
@@ -448,6 +461,7 @@ export component FormBar inherits Rectangle {
         padding-left: 12px;
         padding-right: 8px;
         spacing: 8px;
+        cross-axis-alignment: center;
         VerticalLayout {
             alignment: center;
             Icon {
@@ -472,29 +486,23 @@ export component FormBar inherits Rectangle {
             accessible-role: text;
             accessible-label: self.text;
         }
-        VerticalLayout {
-            alignment: center;
-            Across {
-                spacing: 4px;
-                if Forms.available && Forms.missing != "": IconButton {
-                    icon: NavIcons.next;
-                    directional: true;
-                    text: root.rtl ? "الحقل المطلوب التالي" : "Next required field";
-                    enabled: root.enabled;
-                    clicked => { Forms.next-missing(); }
-                }
-                if Forms.available: IconButton {
-                    icon: FormIcons.clear;
-                    text: root.rtl ? "مسح النموذج" : "Clear form";
-                    enabled: root.enabled;
-                    clicked => { Forms.clear(); }
-                }
-                IconButton {
-                    icon: AppIcons.close;
-                    text: root.rtl ? "إغلاق" : "Close";
-                    clicked => { Forms.bar = false; }
-                }
-            }
+        if Forms.available && Forms.missing != "": IconButton {
+            icon: NavIcons.next;
+            directional: true;
+            text: root.rtl ? "الحقل المطلوب التالي" : "Next required field";
+            enabled: root.enabled;
+            clicked => { Forms.next-missing(); }
+        }
+        if Forms.available: IconButton {
+            icon: FormIcons.clear;
+            text: root.rtl ? "مسح النموذج" : "Clear form";
+            enabled: root.enabled;
+            clicked => { Forms.clear(); }
+        }
+        IconButton {
+            icon: AppIcons.close;
+            text: root.rtl ? "إغلاق" : "Close";
+            clicked => { Forms.bar = false; }
         }
     }
 }

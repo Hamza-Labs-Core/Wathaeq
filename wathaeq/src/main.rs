@@ -59,11 +59,12 @@ use wathaeq_render::{
     export_pages_to_images_with, render_checked, ImageExportOptions, RenderOptions,
 };
 use wathaeq_slint::update::{
-    default_managed_install_dir, is_path_inside_dir, safe_default_output_dir,
+    default_managed_install_dir, default_update_config, is_path_inside_dir,
+    safe_default_output_dir, saved_as,
     validate_output_path_outside_install_dir,
 };
 use wathaeq_slint::{
-    window_with_tabs, ExportQuestion, ExportTarget, Session, ViewerWindow,
+    after_update, window_with_tabs, ExportQuestion, ExportTarget, Session, ViewerWindow,
 };
 
 /// The name of the app, for the title of a message box.
@@ -1927,6 +1928,10 @@ fn run() -> ExitCode {
         }
     };
 
+    // Only a start without arguments brings back what an update closed.
+    let (reopen, failed) =
+        maktab_kit::update::reopen::plain_start(&raw_args, default_update_config);
+
     let cli = match parse_args_from(raw_args) {
         Ok(c) => c,
         Err(msg) => {
@@ -1949,6 +1954,7 @@ fn run() -> ExitCode {
                 rtl,
                 &pdf_bytes,
             )?;
+            saved_as(&out);
             let mode_tag = if compact { "compact" } else { "incremental" };
             let chosen_display = out.display();
             tracing::info!(
@@ -2039,7 +2045,10 @@ fn run() -> ExitCode {
             Ok(made) => made,
             Err(code) => return code,
         };
-        if let Some((paths, current)) = open_files::last_time() {
+        // What an update closed comes back in any case, the other files only if that was asked.
+        if reopen.is_some() || failed {
+            after_update(&win, &tabs, reopen, failed);
+        } else if let Some((paths, current)) = open_files::last_time() {
             tabs.restore(paths, current);
         }
         return show(&win);
@@ -2151,7 +2160,10 @@ fn run() -> ExitCode {
     match session {
         Some(session) => tabs.open_session(file_path, session),
         // The window asks for the password.
-        None => tabs.open(file_path),
+        None => {
+            tabs.set_reopen(false);
+            tabs.open(file_path);
+        }
     }
     show(&win)
 }

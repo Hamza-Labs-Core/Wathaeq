@@ -267,3 +267,39 @@ fn page_numbers_keep_the_original_file_and_use_western_digits() {
     }
     assert!(!text.contains('٢'));
 }
+
+/// The first number belongs to the first page that has one, also after pages before it go.
+#[test]
+fn numbers_stay_right_when_the_pages_before_them_are_deleted() {
+    let numbers = |edit: &EditSession| -> Vec<String> {
+        let doc = open(edit.save_bytes(SaveMode::Compact).unwrap());
+        (0..doc.page_count())
+            .map(|p| {
+                let text = &doc.page_text(p).unwrap().text;
+                text.split_once("No. ").map_or(String::new(), |(_, n)| {
+                    n.chars().take_while(char::is_ascii_digit).collect()
+                })
+            })
+            .collect()
+    };
+    let mut edit = EditSession::open(book(5, &[], ""), Limits::standalone()).unwrap();
+    // What the panel sends for "First number" 1 with pages 4 and 5 selected.
+    let mut cfg = footer("No. <<Page>>", Some(vec![3, 4]));
+    cfg.start_page_num = 1usize.wrapping_sub(3);
+    assert!(edit.set_header_footer(cfg).unwrap());
+    assert_eq!(numbers(&edit), ["", "", "", "1", "2"]);
+
+    edit.delete_pages(&[0, 1, 2]).unwrap();
+    // Now 18446744073709551614 and 18446744073709551615.
+    assert_eq!(numbers(&edit), ["1", "2"]);
+    assert!(edit.undo());
+    assert_eq!(numbers(&edit), ["", "", "", "1", "2"]);
+
+    // Leaving only the cover out must not start at 0 either.
+    let mut edit = EditSession::open(book(3, &[], ""), Limits::standalone()).unwrap();
+    let mut cfg = footer("No. <<Page>>", Some(vec![1, 2]));
+    cfg.start_page_num = 0;
+    assert!(edit.set_header_footer(cfg).unwrap());
+    edit.delete_pages(&[0]).unwrap();
+    assert_eq!(numbers(&edit), ["1", "2"]);
+}
