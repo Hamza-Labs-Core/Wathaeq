@@ -39,7 +39,6 @@
 
 ## اقرأ أيضًا
 
-<<<<<<< HEAD
 - [فتح ملف PDF](02-open-a-pdf.md)
 - [قراءة ملف PDF](03-read-a-pdf.md)
 - [البحث في المستند](04-find-in-the-document.md)
@@ -51,27 +50,9 @@
 - [أرقام الصفحات والترويسات](17-page-numbers-and-headers.md)
 - [استخراج الصفحات وتقسيم الملف](18-extract-and-split.md)
 - [كلمة مرور للملف](19-file-password.md)
-- [الحجب النهائي](23-black-out.md)
+- [الحجب النهائي](20-black-out.md)
 - [الحفظ](10-save.md)
 - [تصدير الصفحات كصور](11-export-pages-as-images.md)
 - [الإعدادات والمظاهر](12-settings-and-themes.md)
-- [اختصارات لوحة المفاتيح](20-keyboard-shortcuts.md)
-- [حل المشكلات](22-fix-problems.md)
-=======
-- [فتح ملف PDF](02-open-a-pdf.md)
-- [قراءة ملف PDF](03-read-a-pdf.md)
-- [البحث في المستند](04-find-in-the-document.md)
-- [تحديد الصفحات وتنظيمها](05-select-and-organize-pages.md)
-- [التظليل والملاحظات](13-highlights-and-notes.md)
-- [تعبئة نموذج](14-fill-in-a-form.md)
-- [التوقيع بصورة](15-sign-with-a-picture.md)
-- [عدة ملفات](16-several-files.md)
-- [أرقام الصفحات والترويسات](17-page-numbers-and-headers.md)
-- [استخراج الصفحات وتقسيم الملف](18-extract-and-split.md)
-- [كلمة مرور للملف](19-file-password.md)
-- [الحفظ](10-save.md)
-- [تصدير الصفحات كصور](11-export-pages-as-images.md)
-- [الإعدادات والمظاهر](12-settings-and-themes.md)
-- [اختصارات لوحة المفاتيح](20-keyboard-shortcuts.md)
-- [حل المشكلات](22-fix-problems.md)
->>>>>>> fix/save-as
+- [اختصارات لوحة المفاتيح](21-keyboard-shortcuts.md)
+- [حل المشكلات](23-fix-problems.md)

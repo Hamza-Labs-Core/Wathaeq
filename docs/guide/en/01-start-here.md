@@ -39,7 +39,6 @@ Click **Help** in the title bar, or press <kbd>F1</kbd>. This guide opens in its
 
 ## Read next
 
-<<<<<<< HEAD
 - [Open a PDF](02-open-a-pdf.md)
 - [Read a PDF](03-read-a-pdf.md)
 - [Find in the document](04-find-in-the-document.md)
@@ -51,27 +50,9 @@ Click **Help** in the title bar, or press <kbd>F1</kbd>. This guide opens in its
 - [Page numbers and headers](17-page-numbers-and-headers.md)
 - [Extract and split](18-extract-and-split.md)
 - [File password](19-file-password.md)
-- [Black out for good](23-black-out.md)
+- [Black out for good](20-black-out.md)
 - [Save](10-save.md)
 - [Export pages as images](11-export-pages-as-images.md)
 - [Settings and themes](12-settings-and-themes.md)
-- [Keyboard shortcuts](20-keyboard-shortcuts.md)
-- [Fix problems](22-fix-problems.md)
-=======
-- [Open a PDF](02-open-a-pdf.md)
-- [Read a PDF](03-read-a-pdf.md)
-- [Find in the document](04-find-in-the-document.md)
-- [Select and organize pages](05-select-and-organize-pages.md)
-- [Highlights and notes](13-highlights-and-notes.md)
-- [Fill in a form](14-fill-in-a-form.md)
-- [Sign with a picture](15-sign-with-a-picture.md)
-- [Several files](16-several-files.md)
-- [Page numbers and headers](17-page-numbers-and-headers.md)
-- [Extract and split](18-extract-and-split.md)
-- [File password](19-file-password.md)
-- [Save](10-save.md)
-- [Export pages as images](11-export-pages-as-images.md)
-- [Settings and themes](12-settings-and-themes.md)
-- [Keyboard shortcuts](20-keyboard-shortcuts.md)
-- [Fix problems](22-fix-problems.md)
->>>>>>> fix/save-as
+- [Keyboard shortcuts](21-keyboard-shortcuts.md)
+- [Fix problems](23-fix-problems.md)

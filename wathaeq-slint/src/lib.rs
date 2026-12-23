@@ -2005,7 +2005,6 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     ("password", "File password", "كلمة مرور للملف", "", false),
-<<<<<<< HEAD
     (
         "redact",
         "Black out for good",
@@ -2013,12 +2012,8 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
-    ("theme", "Appearance", "المظهر", "", false),
-    ("language", "Language", "اللغة", "", false),
-=======
     ("theme", "Switch appearance", "تبديل المظهر", "", false),
     ("language", "Switch language", "تبديل اللغة", "", false),
->>>>>>> fix/save-as
     ("save", "Save", "حفظ", "Ctrl+S", false),
     ("save-as", "Save As", "حفظ باسم", "Ctrl+Shift+S", false),
     ("undo", "Undo", "تراجع", "Ctrl+Z", false),
