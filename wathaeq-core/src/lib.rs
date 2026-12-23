@@ -29,6 +29,7 @@ mod png_rows;
 pub mod preflight;
 mod protect;
 mod reading;
+pub mod redact;
 pub mod search;
 pub mod sign_picture;
 pub mod security;
@@ -75,6 +76,7 @@ pub use pages::{
 pub use parts::{plan_parts, split_document, Part, SplitBy};
 pub use preflight::{preflight_page, PreflightReport, PreflightViolation};
 pub use protect::{may_be_refused, Allowed, PasswordProblem, Protection};
+pub use redact::{RedactArea, RedactError, Redacted};
 pub use search::{find_matches, find_matches_bounded, normalize_for_search, SearchMatch};
 pub use security::{
     classify_link, decode_pdf_string, decode_pdf_string_bounded, sanitize_external_url,

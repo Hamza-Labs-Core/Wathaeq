@@ -471,6 +471,15 @@ fn read_links(doc: &Document, page: usize) -> Vec<Link> {
     out
 }
 
+/// The entries of a page that go when those at `deleted` do, themselves included.
+pub(crate) fn with_followers(
+    doc: &Document,
+    page: usize,
+    deleted: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    taken_along(&read_links(doc, page), deleted)
+}
+
 /// The comments of a page, and the decisions about them.
 fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
     let limits = doc.limits();
