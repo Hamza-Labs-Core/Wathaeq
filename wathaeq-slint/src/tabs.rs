@@ -4,8 +4,10 @@
 //! again when another tab is chosen.
 
 use super::{
-    bind_session, markup, read_bounded_local_file,
-    update::{saved_as, take_saved_as, WindowUpdaterBinding},
+    bind_session, forms, markup, read_bounded_local_file,
+    update::{
+        restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
+    },
     CloseQuestion, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, SaveSink,
     Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
 };
@@ -13,8 +15,11 @@ use slint::{ComponentHandle, VecModel, Weak};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc, Arc,
+};
+use std::time::{Duration, Instant};
 use wathaeq_core::{Error, Limits};
 
 type Save = Rc<dyn Fn(Vec<u8>, bool, &[PathBuf]) -> Result<String, String>>;
@@ -57,15 +62,43 @@ struct Tab {
     saved: Option<PathBuf>,
     held: Held,
     view: Option<View>,
+    /// Where the reader was before an update closed the file, until the file shows again.
+    back: Option<String>,
+    /// The same for the next update, from when another tab was chosen.
+    place: String,
+    /// The changes are not wanted when the update that asked about them goes on.
+    let_go: bool,
 }
 
 impl Tab {
+    fn new(path: PathBuf, held: Held) -> Self {
+        Self {
+            path,
+            saved: None,
+            held,
+            view: None,
+            back: None,
+            place: String::new(),
+            let_go: false,
+        }
+    }
+
+    /// Whether an update would lose something here.
+    fn asks_before_update(&self) -> bool {
+        let queued =
+            matches!(&self.held, Held::Open(o) if !o.state.borrow().merge_queue().is_empty());
+        !self.let_go && (queued || self.unsaved())
+    }
+
     fn name(&self) -> String {
         name(&self.path)
     }
 
     fn unsaved(&self) -> bool {
-        matches!(&self.held, Held::Open(o) if o.state.borrow().edit.is_dirty())
+        matches!(&self.held, Held::Open(o) if {
+            let session = o.state.borrow();
+            session.edit.is_dirty() || session.has_words_aside()
+        })
     }
 }
 
@@ -80,6 +113,14 @@ fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// What came of looking for the next tab an update has to ask about.
+pub(crate) enum NextTab {
+    None,
+    Shown,
+    /// Something in the tab that is showing has to be settled first.
+    Stuck,
+}
+
 /// The files open in one window.
 pub struct TabSet {
     weak: Weak<ViewerWindow>,
@@ -92,6 +133,8 @@ pub struct TabSet {
     items: Rc<VecModel<TabItem>>,
     /// The window is closing, so tabs that go now still come back the next time.
     closing: Cell<bool>,
+    /// The tab that was showing before an update asked about the others.
+    asked_from: Cell<Option<usize>>,
     /// Why a file of the last time did not come back, said once another one shows.
     problem: RefCell<String>,
 }
@@ -114,8 +157,10 @@ impl TabSet {
             current: Cell::new(None),
             items: Rc::default(),
             closing: Cell::new(false),
+            asked_from: Cell::new(None),
             problem: RefCell::default(),
         });
+        *set.binding.tabs.borrow_mut() = Rc::downgrade(&set);
         let ui = win.global::<Tabs>();
         ui.set_available(true);
         ui.set_items(Rc::clone(&set.items).into());
@@ -232,6 +277,7 @@ impl TabSet {
     /// Show a session that is already open, as the file it came from, in the window it opened.
     pub fn open_session(self: &Rc<Self>, path: PathBuf, session: Session) {
         self.set_reopen(false);
+        self.binding.opened_by_hand(&path);
         if self.leave() {
             self.drop_question();
             let held = self.held(&path, session);
@@ -243,26 +289,126 @@ impl TabSet {
     pub fn restore(self: &Rc<Self>, paths: Vec<PathBuf>, current: usize) {
         self.tabs
             .borrow_mut()
-            .extend(paths.into_iter().map(|path| Tab {
-                path,
-                held: Held::Waiting,
-                saved: None,
-                view: None,
-            }));
+            .extend(paths.into_iter().map(|path| Tab::new(path, Held::Waiting)));
         self.show_near(current);
         self.refresh();
     }
 
-    /// Show this tab, or one near it when its file is gone. Files that are gone fall away.
-    fn show_near(self: &Rc<Self>, i: usize) {
-        while self.current.get().is_none() {
-            let left = self.tabs.borrow().len();
-            if left == 0 {
-                return;
+    /// Bring back the files of the last time that an update did not, beside those it did.
+    pub(crate) fn restore_others(self: &Rc<Self>, paths: Vec<PathBuf>, current: usize) {
+        let others = paths.into_iter().filter(|path| self.find(path).is_none());
+        self.restore(others.collect(), current);
+    }
+
+    /// Bring back the files an update closed, and return those that are gone.
+    pub(crate) fn come_back(self: &Rc<Self>, left: Left) -> Vec<PathBuf> {
+        let missing = missing(&left.files);
+        let before = missing.iter().take(left.current).filter(|m| **m).count();
+        let mut gone = Vec::new();
+        for ((path, place), missing) in left.files.into_iter().zip(missing) {
+            if missing {
+                gone.push(path);
+            } else {
+                let mut tab = Tab::new(path, Held::Waiting);
+                tab.back = Some(place);
+                self.tabs.borrow_mut().push(tab);
             }
-            self.go(i.min(left - 1));
-            if self.tabs.borrow().len() == left {
-                return;
+        }
+        self.show_near(left.current - before.min(left.current));
+        self.refresh();
+        gone
+    }
+
+    /// The files of this window as they are on disk, for an update that closes it.
+    pub(crate) fn left(&self) -> Left {
+        let Some(win) = self.weak.upgrade() else {
+            return Left::default();
+        };
+        let mut window = view(&win);
+        if win.global::<Tabs>().get_reopen() {
+            window += NEXT_TIME;
+        }
+        let current = self.current.get();
+        let files = self.tabs.borrow();
+        let files = files.iter().enumerate().map(|(i, tab)| {
+            let file = tab.saved.as_ref().unwrap_or(&tab.path);
+            let place = match &tab.back {
+                Some(back) => back,
+                None if Some(i) == current => &window,
+                None => &tab.place,
+            };
+            let file = std::path::absolute(file).unwrap_or_else(|_| file.clone());
+            (file, place.clone())
+        });
+        let files = files.collect();
+        Left {
+            window,
+            files,
+            current: self.asked_from.get().or(current).unwrap_or(0),
+        }
+    }
+
+    /// Show the next tab an update has to ask about.
+    pub(crate) fn show_next_for_update(self: &Rc<Self>) -> NextTab {
+        let current = self.current.get();
+        let next = self
+            .tabs
+            .borrow()
+            .iter()
+            .enumerate()
+            .position(|(i, tab)| Some(i) != current && tab.asks_before_update());
+        let Some(next) = next else {
+            return NextTab::None;
+        };
+        if self.asked_from.get().is_none() {
+            self.asked_from.set(current);
+        }
+        self.closing.set(true);
+        self.go(next);
+        if self.current.get() == Some(next) {
+            NextTab::Shown
+        } else {
+            NextTab::Stuck
+        }
+    }
+
+    /// The user does not want the changes of the tab that is showing.
+    pub(crate) fn let_go(&self) {
+        if let Some(i) = self.current.get() {
+            self.tabs.borrow_mut()[i].let_go = true;
+        }
+    }
+
+    pub(crate) fn is_let_go(&self) -> bool {
+        let tabs = self.tabs.borrow();
+        self.current.get().is_some_and(|i| tabs[i].let_go)
+    }
+
+    /// The update did not happen, so every change is still there.
+    pub(crate) fn stay_after_update(&self) {
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            tab.let_go = false;
+        }
+        self.asked_from.set(None);
+        if self.closing.take() {
+            self.store();
+        }
+    }
+
+    /// Show this tab, or one near it when its file cannot be read. Files that are gone fall away.
+    fn show_near(self: &Rc<Self>, i: usize) {
+        let mut tried = vec![false; self.tabs.borrow().len()];
+        let mut at = i;
+        while self.current.get().is_none() {
+            at = at.min(tried.len().saturating_sub(1));
+            let next = (at..tried.len()).chain(0..at).find(|n| !tried[*n]);
+            let Some(next) = next else { return };
+            at = next;
+            self.go(at);
+            if self.tabs.borrow().len() < tried.len() {
+                tried.remove(at);
+            } else {
+                tried[at] = true;
             }
         }
     }
@@ -295,6 +441,7 @@ impl TabSet {
         };
         win.global::<CloseQuestion>().set_open(false);
         win.global::<Tabs>().set_closing_tab(false);
+        self.asked_from.set(None);
         if self.closing.take() {
             self.store();
         }
@@ -346,12 +493,7 @@ impl TabSet {
     fn add(self: &Rc<Self>, path: PathBuf, held: Held) {
         let at = {
             let mut tabs = self.tabs.borrow_mut();
-            tabs.push(Tab {
-                path,
-                held,
-                saved: None,
-                view: None,
-            });
+            tabs.push(Tab::new(path, held));
             tabs.len() - 1
         };
         self.show(at);
@@ -366,12 +508,17 @@ impl TabSet {
         if !matches!(self.tabs.borrow()[i].held, Held::Open(_)) {
             return true;
         }
-        if win.invoke_finish_typing() || !win.global::<Markup>().get_question().is_empty() {
+        let let_go = self.tabs.borrow()[i].let_go;
+        if !let_go && win.invoke_finish_typing()
+            || !win.global::<Markup>().get_question().is_empty()
+        {
             return false;
         }
         let layout = win.global::<PageLayout>();
+        let place = view(&win);
         let mut tabs = self.tabs.borrow_mut();
         let tab = &mut tabs[i];
+        tab.place = place;
         tab.view = Some(View {
             zoom: win.get_zoom(),
             page: win.get_current_page(),
@@ -386,6 +533,10 @@ impl TabSet {
             decrypt: win.get_allow_decrypt_save(),
         });
         if let Held::Open(open) = &tab.held {
+            if let_go {
+                // The update can still be cancelled.
+                forms::set_aside(&win, &mut open.state.borrow_mut());
+            }
             // Pictures of the pages are quick to make again and large to keep.
             open.state.borrow_mut().page_cache = LruCache::new(PAGE_CACHE_BYTES);
         }
@@ -402,8 +553,13 @@ impl TabSet {
     pub fn select(self: &Rc<Self>, i: usize) {
         let before = self.current.get();
         self.go(i);
-        if self.current.get() != before {
+        let now = self.current.get();
+        if now != before {
             self.drop_question();
+            // Whoever comes back to a tab may change it again.
+            if let Some(i) = now {
+                self.tabs.borrow_mut()[i].let_go = false;
+            }
         }
     }
 
@@ -425,9 +581,12 @@ impl TabSet {
                 }
                 Err(err) => {
                     let text = format!("\u{2068}{}\u{2069}: {err}", name(&path));
-                    self.tabs.borrow_mut().remove(i);
-                    if let Some(c) = self.current.get().filter(|c| *c > i) {
-                        self.current.set(Some(c - 1));
+                    // A drive can be connected again, and then the tab opens.
+                    if !offline(&path) {
+                        self.tabs.borrow_mut().remove(i);
+                        if let Some(c) = self.current.get().filter(|c| *c > i) {
+                            self.current.set(Some(c - 1));
+                        }
                     }
                     self.refresh();
                     win.set_error_text(text.as_str().into());
@@ -497,6 +656,10 @@ impl TabSet {
                 win.set_allow_decrypt_save(view.decrypt);
                 win.set_current_page(view.page);
                 win.set_scroll_y(view.scroll);
+            }
+            let back = self.tabs.borrow_mut()[i].back.take();
+            if let Some(back) = back {
+                restore_place(&win, &back);
             }
         }
         let problem = self.problem.take();
@@ -610,6 +773,7 @@ impl TabSet {
     }
 
     fn remove(self: &Rc<Self>, i: usize) {
+        self.asked_from.set(None);
         self.tabs.borrow_mut().remove(i);
         match self.current.get() {
             Some(c) if c == i => {
@@ -699,8 +863,42 @@ impl TabSet {
     }
 }
 
+/// Whether the drive, share or mount of a file that cannot be read is itself missing.
+fn offline(path: &Path) -> bool {
+    let missing = |dir: Option<&Path>| dir.is_none_or(|dir| dir.metadata().is_err());
+    if cfg!(windows) {
+        return missing(path.ancestors().last());
+    }
+    ["/media", "/run/media", "/mnt", "/Volumes"].iter().any(|mounts| path.starts_with(mounts))
+        && missing(path.parent())
+}
+
+/// Which of these files are gone. Files on a drive that is missing or does not answer soon count
+/// as there, and say what is wrong once they are chosen.
+fn missing(files: &[(PathBuf, String)]) -> Vec<bool> {
+    let mut missing = vec![false; files.len()];
+    let (tx, rx) = mpsc::channel();
+    for (i, (path, _)) in files.iter().enumerate() {
+        let (tx, path) = (tx.clone(), path.clone());
+        let _ = std::thread::Builder::new().spawn(move || {
+            let gone = path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && !offline(&path);
+            let _ = tx.send((i, gone));
+        });
+    }
+    drop(tx);
+    let end = Instant::now() + Duration::from_millis(1500);
+    while let Ok((i, gone)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        missing[i] = gone;
+    }
+    missing
+}
+
 /// Take away what belongs to the last file, and go to the place kept for the next one.
 fn clear(win: &ViewerWindow, view: Option<View>) {
+    win.invoke_forget_place();
     win.set_error_text("".into());
     win.set_status("".into());
     win.set_password_error("".into());

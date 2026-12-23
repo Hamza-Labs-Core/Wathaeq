@@ -522,6 +522,8 @@ export component WathaeqViewer inherits Rectangle {
         root.back-invert = invert;
         root.go-back();
     }
+    // Another file shows before the last one was back in its place.
+    public function forget-place() { root.back-page = 0; }
     function go-back() {
         root.current-page = root.back-page;
         root.invert-paper = root.back-invert;

@@ -9,7 +9,10 @@
 //!   closes until all of them have agreed
 //! - Install-directory guards that keep saves and exports out of the managed installation folder
 
-use crate::{CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, UpdatePhase, ViewerWindow};
+use crate::{
+    tabs::NextTab, CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, TabSet, Tabs,
+    UpdatePhase, ViewerWindow,
+};
 use maktab_kit::update::{
     awake, clock, decode_hex, default_install_dir,
     peers::{self, Answer, Handoff, Initiator, Progress, Request, Stopped},
@@ -22,7 +25,7 @@ use slint::{CloseRequestResponse, ComponentHandle, Model};
 use std::{
     cell::{Cell, RefCell},
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -920,6 +923,10 @@ struct UpdateRuntime {
     spawner: WorkerSpawner,
     /// Keeps this window known to updates started in other windows.
     watch: RefCell<Option<peers::Watch>>,
+    /// The files of this window, when it can hold several.
+    tabs: SharedTabs,
+    /// The list of tabs written for an update that waits for the other windows.
+    kept: RefCell<Option<PathBuf>>,
     /// Typed words that don't fit their field when the question opened. Closing drops them.
     stuck: Cell<bool>,
     asked: RefCell<Option<Asked>>,
@@ -929,6 +936,10 @@ struct UpdateRuntime {
 }
 
 impl UpdateRuntime {
+    fn tabs(&self) -> Option<Rc<TabSet>> {
+        self.tabs.borrow().upgrade()
+    }
+
     fn shutdown(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.shutdown.store(true, Ordering::SeqCst);
@@ -986,6 +997,12 @@ impl UpdateRuntime {
             }
             Request::Release => {
                 self.refuse_update();
+                if let Some(list) = self.kept.take() {
+                    let _ = fs::remove_file(list);
+                }
+                if let Some(tabs) = self.tabs() {
+                    tabs.stay_after_update();
+                }
                 self.freeze(false);
             }
             Request::Close => self.leave("closing for an update started in another window"),
@@ -1009,8 +1026,11 @@ impl UpdateRuntime {
         if exporting {
             return;
         }
+        let tabs = self.tabs();
+        // The user let the changes of this tab go when the update asked about them.
+        let let_go = tabs.as_ref().is_some_and(|tabs| tabs.is_let_go());
         let question = ui.global::<CloseQuestion>();
-        if !(question.get_open() && question.get_updating()) {
+        if !let_go && !(question.get_open() && question.get_updating()) {
             // The words of an open note belong to the file as well.
             self.stuck.set(ui.invoke_finish_typing());
             if !ui.global::<Markup>().get_question().is_empty() {
@@ -1022,11 +1042,20 @@ impl UpdateRuntime {
                 return;
             }
         }
-        let changes = crate::close::has_changes(&ui) || self.stuck.get();
-        if !changes && !has_unapplied(&ui) {
-            self.agree_to_update();
+        let changes = !let_go && (ui.get_dirty() || self.stuck.get());
+        if !changes && (let_go || !has_unapplied(&ui)) {
+            // The other tabs come one at a time. The timer asks about the one that shows now.
+            question.set_open(false);
+            match tabs.map_or(NextTab::None, |tabs| tabs.show_next_for_update()) {
+                NextTab::None => self.agree_to_update(),
+                NextTab::Shown => {}
+                // The window says why. Other windows must not wait for an answer to nothing.
+                NextTab::Stuck => self.refuse_update(),
+            }
             return;
         }
+        // The answer is about the update, also when closing the tab had asked before.
+        ui.global::<Tabs>().set_closing_tab(false);
         question.set_updating(true);
         question.set_warning(ui.invoke_save_warning());
         question.set_unapplied(!changes);
@@ -1045,7 +1074,14 @@ impl UpdateRuntime {
             return false;
         }
         match answer {
-            CloseAnswer::Discard => self.agree_to_update(),
+            CloseAnswer::Discard => match self.tabs() {
+                Some(tabs) => {
+                    ui.global::<CloseQuestion>().set_open(false);
+                    tabs.let_go();
+                    self.consider();
+                }
+                None => self.agree_to_update(),
+            },
             CloseAnswer::Cancel => {
                 self.refuse_update();
                 // Leaving a field would drop letters that are still being composed.
@@ -1058,7 +1094,7 @@ impl UpdateRuntime {
                 // The question already said what saving does to a signed file.
                 let saved =
                     ui.invoke_save_answered(ui.get_save_compact(), ui.get_allow_decrypt_save());
-                if !saved || crate::close::has_changes(&ui) {
+                if !saved || ui.get_dirty() {
                     // Not saved. The window stays, with the reason shown.
                     self.refuse_update();
                     ui.invoke_focus_viewer();
@@ -1070,22 +1106,52 @@ impl UpdateRuntime {
         true
     }
 
-    /// The window may close. Its document comes back as it is on disk.
+    /// The window may close. Its documents come back as they are on disk.
     fn agree_to_update(&self) {
         let Some(ui) = self.window.upgrade() else {
             return;
         };
         if let Some(Asked(answer)) = self.asked.take() {
             self.end_question(&ui);
-            let shown = ui.get_pages() > 0 || ui.get_password_required();
-            let file = self
-                .state
-                .lock()
-                .ok()
-                .and_then(|state| state.document.clone());
-            let document = file.filter(|_| shown).map(|file| (file, view(&ui)));
+            let document = match self.tabs() {
+                Some(tabs) => self.keep(tabs.left()),
+                None => {
+                    let shown = ui.get_pages() > 0 || ui.get_password_required();
+                    let file = self
+                        .state
+                        .lock()
+                        .ok()
+                        .and_then(|state| state.document.clone());
+                    file.filter(|_| shown).map(|file| (file, view(&ui)))
+                }
+            };
             self.freeze(true);
             answer.ready(document);
+        }
+    }
+
+    /// What the update brings back for this window: its one file, or a list of its tabs.
+    fn keep(&self, left: Left) -> Option<(PathBuf, String)> {
+        let (file, place) = left.files.get(left.current)?.clone();
+        if left.files.len() == 1 && place == left.window {
+            return Some((file, place));
+        }
+        let folder = {
+            let state = self.state.lock().ok()?;
+            state.model.config().staging_dir.join(TABS_FOLDER)
+        };
+        match write_left(&folder, &left) {
+            Ok(list) => {
+                self.kept.replace(Some(list.clone()));
+                Some((list, String::new()))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not keep the list of tabs for the update");
+                // The window that comes back says that others are missing.
+                let next_time = if left.window.ends_with(NEXT_TIME) { NEXT_TIME } else { "" };
+                let place = if place.is_empty() { &left.window } else { &place };
+                Some((file, format!("{place}{TABS_LOST}{next_time}")))
+            }
         }
     }
 
@@ -1093,6 +1159,9 @@ impl UpdateRuntime {
     fn refuse_update(&self) {
         if let Some(Asked(answer)) = self.asked.take() {
             answer.refuse();
+            if let Some(tabs) = self.tabs() {
+                tabs.stay_after_update();
+            }
             if let Some(ui) = self.window.upgrade() {
                 self.end_question(&ui);
             }
@@ -1606,6 +1675,8 @@ impl Drop for UpdateRuntime {
     }
 }
 
+pub(crate) type SharedTabs = Rc<RefCell<std::rc::Weak<TabSet>>>;
+
 /// Shows how the exports of one file ended.
 pub(crate) type Drain = Rc<dyn Fn()>;
 
@@ -1616,6 +1687,8 @@ pub(crate) struct WindowUpdaterBinding {
     pub(crate) active_exports: Arc<AtomicUsize>,
     /// Tell the window how exports ended, also those of files that are not showing now.
     pub(crate) export_drains: Rc<RefCell<Vec<Drain>>>,
+    /// Set by a window that holds several files.
+    pub(crate) tabs: SharedTabs,
     state: Option<Arc<Mutex<UpdateState>>>,
 }
 
@@ -1633,7 +1706,11 @@ impl WindowUpdaterBinding {
     pub(crate) fn opened_by_hand(&self, path: &Path) {
         if let Some(state) = &self.state {
             if let Ok(state) = state.lock() {
-                reopen::opened(state.model.config(), path);
+                let config = state.model.config();
+                reopen::opened(config, path);
+                for list in take_from_lists(&config.staging_dir.join(TABS_FOLDER), path) {
+                    reopen::opened(config, &list);
+                }
             }
         }
     }
@@ -1653,15 +1730,11 @@ pub(crate) fn take_saved_as() -> Option<PathBuf> {
     SAVED_AS.take()
 }
 
-/// Where the user is in the document and how it looks, for [`restore_view`]: page, how far into
-/// it, zoom, sideways position, rotation, one page at a time, sidebar, organizer, theme,
-/// language, inverted paper, page appearance and whether it applies to all pages, two pages with
-/// their cover and direction, selection.
-fn view(ui: &ViewerWindow) -> String {
-    let waiting = ui.get_pending_view();
-    if !waiting.is_empty() {
-        return waiting.into();
-    }
+/// Where the user is in the document and how it looks: page, how far into it, zoom, sideways
+/// position, rotation, one page at a time, sidebar, organizer, theme, language, inverted paper,
+/// page appearance and whether it applies to all pages, two pages with their cover and direction,
+/// selection. [`restore_window`] and [`restore_place`] bring it back.
+pub(crate) fn view(ui: &ViewerWindow) -> String {
     let page = ui.global::<PageView>();
     let layout = ui.global::<PageLayout>();
     format!(
@@ -1686,74 +1759,89 @@ fn view(ui: &ViewerWindow) -> String {
     )
 }
 
-/// Bring back what [`view`] saved. A document that still needs its password gets the rest once it
-/// is open. Damaged data changes nothing.
-pub(crate) fn restore_view(ui: &ViewerWindow, data: &str) {
-    fn next<T: std::str::FromStr>(parts: &mut std::str::Split<'_, char>) -> Option<T> {
-        parts.next()?.parse().ok()
-    }
-    let mut parts = data.split(' ');
-    let p = &mut parts;
-    let (Some(page), Some(offset), Some(zoom), Some(sideways), Some(rotation)) = (
-        next::<i32>(p),
-        next::<f32>(p).filter(|v| v.is_finite()),
-        next::<f32>(p).filter(|v| v.is_finite()),
-        next::<f32>(p).filter(|v| v.is_finite()),
-        next::<i32>(p).filter(|r| [0, 90, 180, 270].contains(r)),
-    ) else {
-        return;
-    };
-    let (Some(single), Some(sidebar), Some(organize), Some(dark), Some(rtl), Some(invert)) = (
-        next::<bool>(p),
-        next::<bool>(p),
-        next::<bool>(p),
-        next::<bool>(p),
-        next::<bool>(p),
-        next::<bool>(p),
-    ) else {
-        return;
-    };
-    let (Some(paper), Some(force)) = (
-        next::<i32>(p)
-            .filter(|id| id.checked_abs().and_then(maktab_kit::paper::theme).is_some()),
-        next::<bool>(p),
-    ) else {
-        return;
-    };
+/// What [`view`] wrote.
+struct Seen {
+    page: i32,
+    offset: f32,
+    zoom: f32,
+    sideways: f32,
+    rotation: i32,
+    single: bool,
+    sidebar: bool,
+    organize: bool,
+    dark: bool,
+    rtl: bool,
+    invert: bool,
+    paper: i32,
+    force: bool,
+    /// Two pages, with a cover, from the right. Versions before two pages did not save these.
+    layout: Option<(bool, bool, bool)>,
+    selection: Option<(i32, i32, i32)>,
+}
 
-    // Versions before two pages did not save these.
-    let mut ahead = p.clone();
-    let layout = (
-        next::<bool>(&mut ahead),
-        next::<bool>(&mut ahead),
-        next::<bool>(&mut ahead),
-    );
-    let (two, cover, from_right) = match layout {
-        (Some(two), Some(cover), Some(from_right)) => {
-            *p = ahead;
-            (two, cover, from_right)
+impl Seen {
+    /// `None` for damaged data, which changes nothing.
+    fn read(data: &str) -> Option<Self> {
+        fn next<T: std::str::FromStr>(parts: &mut std::str::Split<'_, char>) -> Option<T> {
+            parts.next()?.parse().ok()
         }
-        _ => (false, false, false),
-    };
+        let mut parts = data.split(' ');
+        let p = &mut parts;
+        let mut seen = Self {
+            page: next(p)?,
+            offset: next::<f32>(p).filter(|v| v.is_finite())?,
+            zoom: next::<f32>(p).filter(|v| v.is_finite())?,
+            sideways: next::<f32>(p).filter(|v| v.is_finite())?,
+            rotation: next::<i32>(p).filter(|r| [0, 90, 180, 270].contains(r))?,
+            single: next(p)?,
+            sidebar: next(p)?,
+            organize: next(p)?,
+            dark: next(p)?,
+            rtl: next(p)?,
+            invert: next(p)?,
+            paper: next::<i32>(p)
+                .filter(|id| id.checked_abs().and_then(maktab_kit::paper::theme).is_some())?,
+            force: next(p)?,
+            layout: None,
+            selection: None,
+        };
+        let mut ahead = p.clone();
+        let layout = (next(&mut ahead), next(&mut ahead), next(&mut ahead));
+        if let (Some(two), Some(cover), Some(from_right)) = layout {
+            *p = ahead;
+            seen.layout = Some((two, cover, from_right));
+        }
+        if let (Some(page), Some(from), Some(to)) = (next(p), next(p), next(p)) {
+            seen.selection = Some((page, from, to));
+        }
+        Some(seen)
+    }
+}
 
-    ui.set_dark(dark);
-    ui.set_rtl(rtl);
+/// Bring back what all files of a window share: language, theme and the look of the pages.
+pub(crate) fn restore_window(ui: &ViewerWindow, data: &str) {
+    let Some(seen) = Seen::read(data) else { return };
+    ui.set_dark(seen.dark);
+    ui.set_rtl(seen.rtl);
+    ui.set_invert_paper(seen.invert);
     let appearance = ui.global::<PageView>();
-    appearance.set_choice(paper);
-    appearance.set_force(force);
+    appearance.set_choice(seen.paper);
+    appearance.set_force(seen.force);
+}
+
+/// Bring back where the user was in the file that is showing.
+pub(crate) fn restore_place(ui: &ViewerWindow, data: &str) {
+    let Some(seen) = Seen::read(data) else { return };
     if ui.get_pages() == 0 {
-        let waits = if ui.get_password_required() { data } else { "" };
-        ui.set_pending_view(waits.into());
         return;
     }
-    ui.set_pending_view("".into());
     // Zero fits the width of the window, and less than that the whole page.
-    ui.set_zoom(match zoom {
+    ui.set_zoom(match seen.zoom {
         z if z > 0. => z.clamp(0.25, 8.),
         z if z < 0. => -1.,
         _ => 0.,
     });
-    if two {
+    if let Some((true, cover, from_right)) = seen.layout {
         let layout = ui.global::<PageLayout>();
         layout.set_two(true);
         // The first time asks the document how it reads, which must not win here.
@@ -1762,35 +1850,207 @@ pub(crate) fn restore_view(ui: &ViewerWindow, data: &str) {
         layout.set_from_right(from_right);
         layout.invoke_changed_layout();
     }
-    ui.set_rotation(rotation);
-    ui.set_single_page_mode(single);
-    ui.set_sidebar_open(sidebar);
-    ui.set_organize_mode(organize);
+    ui.set_rotation(seen.rotation);
+    ui.set_single_page_mode(seen.single);
+    ui.set_sidebar_open(seen.sidebar);
+    ui.set_organize_mode(seen.organize);
     ui.invoke_come_back(
-        page.clamp(1, ui.get_pages()),
-        offset.clamp(-1e6, 1e6),
-        sideways.clamp(0., 1.),
-        invert,
+        seen.page.clamp(1, ui.get_pages()),
+        seen.offset.clamp(-1e6, 1e6),
+        seen.sideways.clamp(0., 1.),
+        ui.get_invert_paper(),
     );
-    if let (Some(page), Some(from), Some(to)) = (next(p), next(p), next(p)) {
+    if let Some((page, from, to)) = seen.selection {
         ui.invoke_select_range_again(page, from, to);
     }
 }
 
-/// What the window says when an update could not bring a document back.
-pub(crate) fn not_reopened(file: Option<&Path>, rtl: bool) -> String {
-    let name = file.and_then(Path::file_name).map(|n| n.to_string_lossy());
-    // Isolate the name so its own direction cannot reorder the sentence.
-    match (name, rtl) {
-        (Some(name), true) => {
-            format!("تعذّر فتح «\u{2068}{name}\u{2069}» من جديد بعد التحديث.")
-        }
-        (Some(name), false) => {
-            format!("Could not reopen “\u{2068}{name}\u{2069}” after the update.")
-        }
-        (None, true) => "تعذّر فتح بعض المستندات من جديد بعد التحديث.".into(),
-        (None, false) => "Some documents could not be reopened after the update.".into(),
+/// What the window says when an update could not bring documents back. Without names, it is not
+/// known which.
+pub(crate) fn not_reopened(files: &[PathBuf], rtl: bool) -> String {
+    // Isolate each name so its own direction cannot reorder the sentence.
+    let names: Vec<_> = files
+        .iter()
+        .filter_map(|file| file.file_name())
+        .map(|name| {
+            let name = name.to_string_lossy();
+            if rtl {
+                format!("«\u{2068}{name}\u{2069}»")
+            } else {
+                format!("“\u{2068}{name}\u{2069}”")
+            }
+        })
+        .collect();
+    match (names.is_empty(), rtl) {
+        (false, true) => format!("تعذّر فتح {} من جديد بعد التحديث.", names.join(" و")),
+        (false, false) => format!("Could not reopen {} after the update.", names.join(", ")),
+        (true, true) => "تعذّر فتح بعض المستندات من جديد بعد التحديث.".into(),
+        (true, false) => "Some documents could not be reopened after the update.".into(),
     }
+}
+
+/// The files of a window that closes for an update.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Left {
+    /// The [`view`] of the window, for what its files share. Ends with [`NEXT_TIME`] if the
+    /// window also opens its files again the next time.
+    pub window: String,
+    /// Each file with the [`view`] of it, in the order of the tabs.
+    pub files: Vec<(PathBuf, String)>,
+    pub current: usize,
+}
+
+pub(crate) const NEXT_TIME: &str = " next-time";
+/// In the [`view`] of a window whose other files could not be kept.
+pub(crate) const TABS_LOST: &str = " tabs-lost";
+
+/// The Kit keeps one file for each window. For a window with several, that file is a list in this
+/// folder beside its own records.
+const TABS_FOLDER: &str = "open-tabs";
+const TABS_LIST: &str = "tabs";
+/// Far more than any list of tabs.
+const MOST_LIST: u64 = 1024 * 1024;
+
+/// A link could lead reading and deleting to other files.
+fn own_folder(folder: &Path) -> bool {
+    use maktab_kit::update::owned_tree::is_symlink_or_reparse;
+    folder.symlink_metadata().is_ok_and(|m| m.is_dir() && !is_symlink_or_reparse(&m))
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Option<&[u8]> {
+    Some(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
+}
+#[cfg(unix)]
+fn bytes_path(bytes: &[u8]) -> Option<PathBuf> {
+    let name: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(bytes);
+    Some(name.into())
+}
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Option<&[u8]> {
+    path.to_str().map(str::as_bytes)
+}
+#[cfg(not(unix))]
+fn bytes_path(bytes: &[u8]) -> Option<PathBuf> {
+    std::str::from_utf8(bytes).ok().map(PathBuf::from)
+}
+
+/// No path holds a zero byte, so one stands between the parts.
+fn list_bytes(left: &Left) -> std::io::Result<Vec<u8>> {
+    let mut data = format!("{}\0{}", left.current, left.window).into_bytes();
+    for (path, place) in &left.files {
+        let path = path_bytes(path).ok_or(std::io::ErrorKind::InvalidInput)?;
+        for part in [path, place.as_bytes()] {
+            data.push(0);
+            data.extend(part);
+        }
+    }
+    if data.len() as u64 > MOST_LIST {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(data)
+}
+
+fn write_left(folder: &Path, left: &Left) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(folder)?;
+    if !own_folder(folder) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // The Kit forgets a record after a day.
+    let old = Duration::from_secs(48 * 60 * 60);
+    for entry in folder.read_dir()?.flatten() {
+        let age = entry.metadata().and_then(|m| m.modified()).ok();
+        if age.is_some_and(|at| at.elapsed().is_ok_and(|age| age > old)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let data = list_bytes(left)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let name = format!("{}-{}.{TABS_LIST}", std::process::id(), now.as_nanos());
+    let list = folder.join(name);
+    wathaeq_core::write_atomic(&list, &data)?;
+    Ok(list)
+}
+
+/// Whether this is a list of tabs, and not a document.
+fn is_list(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e == TABS_LIST)
+        && file.parent().and_then(Path::file_name).is_some_and(|f| f == TABS_FOLDER)
+}
+
+fn read_list(file: &Path) -> Option<Left> {
+    use maktab_kit::update::owned_tree::is_symlink_or_reparse;
+    let usual = |m: fs::Metadata| m.is_file() && !is_symlink_or_reparse(&m);
+    if !own_folder(file.parent()?) || !file.symlink_metadata().is_ok_and(usual) {
+        return None;
+    }
+    let mut data = Vec::new();
+    fs::File::open(file).ok()?.take(MOST_LIST + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > MOST_LIST {
+        return None;
+    }
+    let mut parts = data.split(|b| *b == 0);
+    let mut text = || parts.next().and_then(|t| std::str::from_utf8(t).ok());
+    let current = text()?.parse().ok()?;
+    let window = text()?.to_owned();
+    let mut files = Vec::new();
+    while let (Some(path), Some(place)) = (parts.next(), parts.next()) {
+        files.push((bytes_path(path)?, std::str::from_utf8(place).ok()?.to_owned()));
+    }
+    Some(Left {
+        window,
+        files,
+        current,
+    })
+}
+
+/// The files that the record of an update stands for. `None` for a list that cannot be read.
+/// A list is read once.
+pub(crate) fn read_left(file: PathBuf, view: String) -> Option<Left> {
+    if !is_list(&file) {
+        return Some(Left {
+            window: view.clone(),
+            files: vec![(file, view)],
+            current: 0,
+        });
+    }
+    let left = read_list(&file);
+    if file.parent().is_some_and(own_folder) {
+        let _ = fs::remove_file(&file);
+    }
+    left
+}
+
+/// The user opened this file by hand, so no list that still waits opens it a second time.
+/// Returns the lists that had no other file.
+fn take_from_lists(folder: &Path, path: &Path) -> Vec<PathBuf> {
+    let Ok(path) = std::path::absolute(path) else {
+        return vec![];
+    };
+    if !own_folder(folder) {
+        return vec![];
+    }
+    let mut empty = Vec::new();
+    for list in folder.read_dir().into_iter().flatten().flatten() {
+        let list = list.path();
+        let Some(mut left) = is_list(&list).then(|| read_list(&list)).flatten() else {
+            continue;
+        };
+        let Some(at) = left.files.iter().position(|(file, _)| *file == path) else {
+            continue;
+        };
+        left.files.remove(at);
+        if at < left.current {
+            left.current -= 1;
+        }
+        if let Ok(data) = list_bytes(&left) {
+            let _ = wathaeq_core::write_atomic(&list, &data);
+        }
+        if left.files.is_empty() {
+            empty.push(list);
+        }
+    }
+    empty
 }
 
 /// Configuration choice for the single production window binding path.
@@ -1832,6 +2092,7 @@ pub(crate) fn bind_window_updater_with_spawner(
                         installing_flag,
                         active_exports,
                         export_drains: Rc::default(),
+                        tabs: Rc::default(),
                         state: None,
                     };
                 }
@@ -1870,11 +2131,14 @@ pub(crate) fn bind_window_updater_with_spawner(
         backend,
     }));
 
+    let tabs = SharedTabs::default();
     let runtime = Rc::new(UpdateRuntime {
         window: ui.as_weak(),
         state: Arc::clone(&state),
         spawner,
         watch: RefCell::new(None),
+        tabs: Rc::clone(&tabs),
+        kept: RefCell::new(None),
         stuck: Cell::new(false),
         asked: RefCell::new(None),
         asked_timer: slint::Timer::default(),
@@ -1960,6 +2224,7 @@ pub(crate) fn bind_window_updater_with_spawner(
         installing_flag,
         active_exports,
         export_drains: Rc::default(),
+        tabs,
         state: Some(state),
     }
 }
@@ -1999,6 +2264,52 @@ mod tests {
         );
         cfg.authenticode_policy = AuthenticodePolicy::RequireValid;
         cfg
+    }
+
+    #[test]
+    fn a_list_of_tabs_is_read_once_and_only_from_its_own_folder() {
+        let root = std::env::temp_dir().join(format!("wathaeq-lists-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let folder = root.join(TABS_FOLDER);
+        let file = |name: &str| std::path::absolute(root.join(name)).unwrap();
+        let left = Left {
+            window: "1 0".into(),
+            files: vec![(file("a.pdf"), "2 0".into()), (file("عقد.pdf"), String::new())],
+            current: 1,
+        };
+        let list = write_left(&folder, &left).unwrap();
+        assert_eq!(read_left(list.clone(), String::new()), Some(left.clone()));
+        assert!(!list.exists());
+        assert_eq!(read_left(list, String::new()), None);
+
+        // A file opened by hand is taken out, and the tab that was showing stays the same.
+        let list = write_left(&folder, &left).unwrap();
+        assert!(take_from_lists(&folder, &file("other.pdf")).is_empty());
+        assert!(take_from_lists(&folder, &file("a.pdf")).is_empty());
+        let rest = read_list(&list).unwrap();
+        assert_eq!((rest.files, rest.current), (left.files[1..].to_vec(), 0));
+        assert_eq!(take_from_lists(&folder, &file("عقد.pdf")), std::slice::from_ref(&list));
+        assert!(read_list(&list).unwrap().files.is_empty());
+
+        // Neither too large nor through a link.
+        fs::write(&list, vec![b'1'; MOST_LIST as usize + 1]).unwrap();
+        assert_eq!(read_list(&list), None);
+        let large = Left {
+            window: "1".repeat(MOST_LIST as usize),
+            ..Left::default()
+        };
+        assert!(write_left(&folder, &large).is_err());
+        #[cfg(unix)]
+        {
+            let list = write_left(&folder, &left).unwrap();
+            let other = root.join("other");
+            fs::rename(&folder, &other).unwrap();
+            std::os::unix::fs::symlink(&other, &folder).unwrap();
+            assert_eq!(read_left(list.clone(), String::new()), None);
+            assert!(list.exists());
+            assert!(write_left(&folder, &left).is_err());
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

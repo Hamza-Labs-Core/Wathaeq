@@ -2046,9 +2046,11 @@ fn run() -> ExitCode {
             Err(code) => return code,
         };
         // What an update closed comes back in any case, the other files only if that was asked.
+        // Read before any file opens, because that writes the list again.
+        let last_time = open_files::last_time();
         if reopen.is_some() || failed {
-            after_update(&win, &tabs, reopen, failed);
-        } else if let Some((paths, current)) = open_files::last_time() {
+            after_update(&win, &tabs, reopen, failed, last_time);
+        } else if let Some((paths, current)) = last_time {
             tabs.restore(paths, current);
         }
         return show(&win);

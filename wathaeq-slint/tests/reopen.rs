@@ -24,8 +24,8 @@ use wathaeq_slint::{
     new_window_with_update_backend,
     update::{parse_release_public_key, saved_as, UpdateBackend, RELEASE_PUB_HEX},
     window_after_update, window_editable_with_update_backend,
-    window_locked_editable_with_update_backend, CloseAnswer, CloseQuestion, ExportTarget, Forms,
-    Markup, PageLayout, PageView, Session, ViewerWindow,
+    window_locked_editable_with_update_backend, window_with_tabs_and_update_backend, CloseAnswer,
+    CloseQuestion, ExportTarget, Forms, Markup, PageLayout, PageView, Session, Tabs, ViewerWindow,
 };
 
 /// What a window process should do: its part, its name, the test folder and the file it opens,
@@ -132,11 +132,20 @@ fn sinks(
     })
 }
 
-/// A window of the old version, with a file or empty.
+/// A window of the old version, with a file, with several (`a.pdf|b.pdf`) or empty.
 fn open(root: &Path, file: &str, config: UpdateConfig) -> ViewerWindow {
     let backend = Arc::new(Installer(root.into()));
     if file.is_empty() {
         return new_window_with_update_backend(config, true, None, backend).unwrap();
+    }
+    if file.contains('|') {
+        let limits = Limits::standalone();
+        let sinks = |path, _| sinks(path);
+        let made =
+            window_with_tabs_and_update_backend(false, limits, sinks, |_| {}, config, true, backend);
+        let (ui, tabs) = made.unwrap();
+        file.split('|').for_each(|file| tabs.open(root.join(file)));
+        return ui;
     }
     let path = root.join(file);
     let bytes = std::fs::read(&path).unwrap();
@@ -167,10 +176,13 @@ fn state(ui: &ViewerWindow) -> String {
     let question = ui.global::<CloseQuestion>();
     let paper = ui.global::<PageView>();
     let layout = ui.global::<PageLayout>();
+    let tabs = ui.global::<Tabs>();
+    let names: Vec<_> = tabs.get_items().iter().map(|t| t.title).collect();
+    let words = question.get_open().then(|| question.get_text());
     format!(
         "{:?} [{}] file=[{}] pages={} page={} into={:.0} zoom={} turned={} single={} dark={} \
          rtl={} paper={} all={} selected=[{}] locked={} dirty={} asked={} waits={} frozen={} \
-         two={}/{}/{} error=[{}]",
+         two={}/{}/{} tabs=[{}] tab={} question=[{}] typed=[{}] error=[{}]",
         ui.get_update_phase(),
         ui.get_update_message(),
         ui.get_doc_title(),
@@ -193,6 +205,10 @@ fn state(ui: &ViewerWindow) -> String {
         layout.get_two(),
         layout.get_cover(),
         layout.get_from_right(),
+        names.join("|"),
+        tabs.get_current(),
+        words.unwrap_or_default(),
+        ui.global::<Forms>().get_draft(),
         ui.get_error_text(),
     )
 }
@@ -236,6 +252,7 @@ fn obey(ui: &ViewerWindow, order: &str) {
             ui.global::<Markup>().set_draft("new words".into());
         }
         "agree" => ui.global::<Markup>().invoke_answer(1),
+        "tab" => ui.global::<Tabs>().invoke_select(number(0) as i32),
         "misfit" => {
             // Not a date, in a field for one.
             let label = sample_form::words(false).birth;
@@ -475,6 +492,13 @@ impl App {
             .collect()
     }
 
+    /// The window that holds these tabs.
+    fn with_tabs(&self, tabs: &str) -> String {
+        let states = self.states();
+        let found = states.iter().find(|(_, s)| s.contains(tabs));
+        found.unwrap_or_else(|| panic!("{tabs} in {states:#?}")).0.clone()
+    }
+
     /// Start the app once, as from its shortcut, and list the documents that come back. A second
     /// start must bring back none of them again.
     fn come_back(&mut self, count: usize) -> Vec<String> {
@@ -688,6 +712,200 @@ fn two_pages_side_by_side_come_back() {
     let back = app.come_back(1);
     let layout = "two=true/true/true";
     has(&back, &["pages=6 page=4 ", "zoom=-1 ", layout]);
+}
+
+#[test]
+fn every_tab_of_every_window_comes_back() {
+    let Some(mut app) = app("tabs") else { return };
+    app.open("many", "a.pdf|عقد جديد.pdf|locked.pdf");
+    app.open("two", "locked.pdf|a.pdf");
+    app.until("many", &["tabs=[a.pdf|عقد جديد.pdf|locked.pdf] tab=2", "locked=true"]);
+    app.tell("many", "unlock secret");
+    app.until("many", &["pages=3", "locked=false"]);
+    app.tell("many", "zoom 6");
+    app.tell("many", "go 3 40");
+    app.until("many", &["page=3 into=40 zoom=6"]);
+    app.tell("many", "tab 0");
+    app.until("many", &["tab=0 ", ENGLISH]);
+    app.tell("many", "zoom 6");
+    app.tell("many", "go 1 100");
+    app.until("many", &["page=1 into=100 zoom=6"]);
+    app.tell("many", "tab 1");
+    app.until("many", &["tab=1 ", ARABIC]);
+    app.tell("many", "turn 90");
+    app.tell("many", "dark");
+    app.until("many", &["turned=90", "dark=true"]);
+    app.tell("two", "tab 0");
+    app.until("two", &["tab=0 ", "locked=true"]);
+    app.update_from("many");
+    app.all_closed();
+
+    let back = app.come_back(2);
+    let many = "tabs=[a.pdf|عقد جديد.pdf|locked.pdf] tab=1 ";
+    has(&back, &[many, ARABIC, "turned=90", "dark=true", "error=[]"]);
+    let two = "tabs=[locked.pdf|a.pdf] tab=0 ";
+    has(&back, &[two, "locked=true", "dark=false", "error=[]"]);
+    // The other tabs go on where they were as well, once they show.
+    let many = app.with_tabs(many);
+    app.tell(&many, "tab 0");
+    let place = "page=1 into=100 zoom=6 turned=0";
+    app.until(&many, &["tab=0 ", ENGLISH, place, "dark=true"]);
+    app.tell(&many, "tab 2");
+    app.until(&many, &["tab=2 ", "locked=true"]);
+    app.tell(&many, "unlock secret");
+    app.until(&many, &["page=3 into=40 zoom=6", "locked=false"]);
+}
+
+#[test]
+fn each_changed_tab_is_asked_about_before_the_update() {
+    let Some(mut app) = app("asked") else { return };
+    app.open("a", "a.pdf");
+    app.open("b", "a.pdf|عقد جديد.pdf|locked.pdf");
+    for tab in ["0", "1"] {
+        app.tell("b", &format!("tab {tab}"));
+        app.until("b", &[&format!("tab={tab} "), "dirty=false"]);
+        app.tell("b", "edit");
+        app.until("b", &["dirty=true"]);
+    }
+    app.tell("b", "tab 2");
+    app.until("b", &["tab=2 ", "dirty=false"]);
+
+    // Cancelled at the second one: no change is lost, not even the one that was let go.
+    app.update_from("a");
+    let first = [
+        "tab=0 ",
+        "asked=true",
+        "Save your changes to “\u{2068}a.pdf\u{2069}” before updating?",
+    ];
+    let second = [
+        "tab=1 ",
+        "asked=true",
+        "Save your changes to “\u{2068}عقد جديد.pdf\u{2069}” before updating?",
+    ];
+    app.until("b", &first);
+    app.tell("b", "discard");
+    app.until("b", &second);
+    app.tell("b", "cancel");
+    app.until("a", &["Blocked", "frozen=false"]);
+    app.until("b", &["asked=false", "tab=1 ", "dirty=true"]);
+    app.tell("b", "tab 0");
+    app.until("b", &["tab=0 ", "dirty=true", "asked=false"]);
+    app.tell("b", "tab 2");
+    app.until("b", &["tab=2 "]);
+    app.all_open();
+
+    // One saved and one let go. The tab that was showing shows again.
+    app.tell("a", "retry");
+    app.until("b", &first);
+    app.tell("b", "save");
+    app.until("b", &second);
+    app.tell("b", "discard");
+    app.all_closed();
+    let back = app.come_back(2);
+    let tabs = "tabs=[a-edited.pdf|عقد جديد.pdf|locked.pdf] tab=2 ";
+    has(&back, &[tabs, "locked=true", "error=[]"]);
+    let b = app.with_tabs(tabs);
+    app.tell(&b, "tab 0");
+    app.until(&b, &["tab=0 ", ENGLISH, "pages=2 ", "dirty=false"]);
+    app.tell(&b, "tab 1");
+    app.until(&b, &["tab=1 ", ARABIC, "pages=1 ", "dirty=false"]);
+}
+
+#[test]
+fn a_tab_with_words_that_do_not_fit_does_not_stall_the_update() {
+    let Some(mut app) = app("misfit-tab") else { return };
+    std::fs::write(app.root.join("form.pdf"), sample_form::bytes(false, 0)).unwrap();
+    app.open("a", "a.pdf");
+    app.open("b", "form.pdf|a.pdf");
+    app.tell("b", "edit");
+    app.until("b", &["tab=1 ", "dirty=true"]);
+    app.tell("b", "tab 0");
+    app.until("b", &["tab=0 ", "dirty=false"]);
+    app.tell("b", "misfit");
+    app.update_from("a");
+    app.until("b", &["tab=0 ", "asked=true"]);
+    // They cannot be saved, so the window stays.
+    app.tell("b", "save");
+    app.until("a", &["Blocked", "frozen=false"]);
+    app.until("b", &["tab=0 ", "asked=false"]);
+    app.all_open();
+    // Let go, but the update is cancelled at the next tab: the words are still there.
+    app.tell("a", "retry");
+    app.until("b", &["tab=0 ", "asked=true"]);
+    app.tell("b", "discard");
+    app.until("b", &["tab=1 ", "asked=true"]);
+    app.tell("b", "cancel");
+    app.until("a", &["Blocked", "frozen=false"]);
+    app.until("b", &["tab=1 ", "asked=false"]);
+    app.tell("b", "tab 0");
+    app.until("b", &["tab=0 ", "typed=[soon]"]);
+    app.all_open();
+    // The same from the other tab, which nobody left in between.
+    app.tell("a", "retry");
+    app.until("b", &["tab=0 ", "asked=true"]);
+    app.tell("b", "discard");
+    app.until("b", &["tab=1 ", "asked=true"]);
+    app.tell("b", "cancel");
+    app.until("a", &["Blocked", "frozen=false"]);
+    app.until("b", &["tab=1 ", "asked=false"]);
+    app.tell("a", "retry");
+    app.until("b", &["tab=1 ", "asked=true"]);
+    app.tell("b", "discard");
+    app.until("b", &["tab=0 ", "asked=true", "typed=[soon]"]);
+    app.tell("b", "cancel");
+    app.until("a", &["Blocked", "frozen=false"]);
+    app.until("b", &["tab=0 ", "asked=false", "typed=[soon]"]);
+    // Letting them go does not keep the update from the next tab.
+    app.tell("a", "retry");
+    app.until("b", &["tab=0 ", "asked=true"]);
+    app.tell("b", "discard");
+    app.until("b", &["tab=1 ", "asked=true"]);
+    app.tell("b", "discard");
+    app.all_closed();
+    let back = app.come_back(2);
+    has(&back, &["tabs=[form.pdf|a.pdf] tab=0 ", "error=[]"]);
+}
+
+#[test]
+fn a_missing_tab_is_named_and_the_others_still_come_back() {
+    let Some(mut app) = app("gone-tab") else { return };
+    app.open("b", "a.pdf|عقد جديد.pdf|locked.pdf");
+    app.tell("b", "tab 1");
+    app.until("b", &["tab=1 "]);
+    app.update_from("b");
+    app.all_closed();
+    std::fs::remove_file(app.root.join("a.pdf")).unwrap();
+    let back = app.come_back(1);
+    let gone = "error=[Could not reopen “\u{2068}a.pdf\u{2069}” after the update.]";
+    has(&back, &["tabs=[عقد جديد.pdf|locked.pdf] tab=0 ", ARABIC, gone]);
+}
+
+#[test]
+fn a_tab_opened_by_hand_first_does_not_open_again() {
+    let Some(mut app) = app("hand-tab") else { return };
+    app.open("b", "a.pdf|عقد جديد.pdf");
+    app.until("b", &["tab=1 "]);
+    app.update_from("b");
+    app.all_closed();
+    app.start("new", "by-hand", "locked.pdf|a.pdf");
+    app.until("by-hand", &["tabs=[locked.pdf|a.pdf] tab=1 "]);
+    app.tell("by-hand", "quit");
+    let back = app.come_back(1);
+    has(&back, &["tabs=[عقد جديد.pdf] tab=0 ", ARABIC, "error=[]"]);
+}
+
+#[test]
+fn a_window_says_when_its_other_tabs_could_not_be_kept() {
+    let Some(mut app) = app("unkept") else { return };
+    app.open("b", "a.pdf|عقد جديد.pdf");
+    app.until("b", &["tab=1 "]);
+    // The folder for the list cannot be made.
+    std::fs::write(app.root.join("staging/open-tabs"), "").unwrap();
+    app.update_from("b");
+    app.all_closed();
+    let back = app.come_back(1);
+    let lost = "error=[Some documents could not be reopened after the update.]";
+    has(&back, &["tabs=[عقد جديد.pdf] tab=0 ", ARABIC, lost]);
 }
 
 /// A page with a note, certified so that any change breaks the certification.

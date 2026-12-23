@@ -149,6 +149,7 @@ pub fn tabbed(rtl: bool) -> (ViewerWindow, Rc<TabSet>, SavedFiles, Kept) {
         },
         move |files| *keep.borrow_mut() = files.map(|(paths, i)| (paths.to_vec(), i)),
         update_config(),
+        false,
         Arc::new(NoUpdates),
     )
     .unwrap();
