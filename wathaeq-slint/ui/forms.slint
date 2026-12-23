@@ -2,7 +2,7 @@
 // Filling in form fields: the boxes on the page, their lists and calendar, and the bar.
 import { ListView } from "std-widgets.slint";
 import {
-    Tokens, Icon, IconShape, IconButton, AppIcons, NavIcons,
+    Tokens, Icon, IconShape, IconButton, AppIcons, EditIcons, NavIcons,
 } from "@maktab-kit/kit.slint";
 
 export struct FormBox {
@@ -427,7 +427,7 @@ export component FormBar inherits Rectangle {
             Icon {
                 width: 16px;
                 height: 16px;
-                icon: Forms.problem != "" ? AppIcons.error : AppIcons.edit;
+                icon: Forms.problem != "" ? AppIcons.error : EditIcons.edit;
                 color: Forms.problem != "" ? Tokens.err-ink : Tokens.info-ink;
             }
         }
