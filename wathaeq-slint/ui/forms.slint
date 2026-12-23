@@ -123,16 +123,37 @@ export component FormField inherits Rectangle {
     border-color: root.active ? Tokens.focus : Tokens.err-ink;
     border-radius: 2px;
 
-    accessible-role: root.box.typed ? AccessibleRole.text-input
-        : root.box.kind == 2 ? AccessibleRole.checkbox
-        : root.box.kind == 3 ? AccessibleRole.radio-button
-        : AccessibleRole.combobox;
-    accessible-label: root.spoken;
-    accessible-value: root.box.kind == 2 || root.box.kind == 3 ? "" : root.box.text;
-    accessible-checkable: root.box.kind == 2 || root.box.kind == 3;
-    accessible-checked: root.box.on;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { root.press(); }
+    // A role has to be fixed, so each kind has its own element for screen readers.
+    if root.box.typed && !root.typing: Rectangle {
+        accessible-role: text-input;
+        accessible-label: root.spoken;
+        accessible-enabled: root.enabled;
+        accessible-value: root.box.text;
+        accessible-action-default => { root.press(); }
+    }
+    if root.box.kind == 2: Rectangle {
+        accessible-role: checkbox;
+        accessible-label: root.spoken;
+        accessible-enabled: root.enabled;
+        accessible-checkable: true;
+        accessible-checked: root.box.on;
+        accessible-action-default => { root.press(); }
+    }
+    if root.box.kind == 3: Rectangle {
+        accessible-role: radio-button;
+        accessible-label: root.spoken;
+        accessible-enabled: root.enabled;
+        accessible-checkable: true;
+        accessible-checked: root.box.on;
+        accessible-action-default => { root.press(); }
+    }
+    if root.box.kind >= 4 && !root.box.typed: Rectangle {
+        accessible-role: combobox;
+        accessible-label: root.spoken;
+        accessible-enabled: root.enabled;
+        accessible-value: root.box.text;
+        accessible-action-default => { root.press(); }
+    }
 
     function press() {
         if !root.enabled { return; }
