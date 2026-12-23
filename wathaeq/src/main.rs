@@ -29,6 +29,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod edited_copy;
+mod signing;
 
 use edited_copy::EditedCopy;
 use slint::ComponentHandle;
@@ -1978,6 +1979,7 @@ fn run() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        signing::wire(&win);
         win.on_link(|target| {
             open_external_link_safely(target.as_str());
         });
@@ -2135,6 +2137,7 @@ fn run() -> ExitCode {
         }
     };
 
+    signing::wire(&win);
     win.on_link(|target| {
         open_external_link_safely(target.as_str());
     });

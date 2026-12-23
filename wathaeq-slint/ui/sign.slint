@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: MPL-2.0
+// Putting a picture of a signature on a page: the panel where it is made, and the frame that
+// moves and resizes it afterwards.
+import { CheckBox, LineEdit } from "std-widgets.slint";
+import {
+    Tokens, IconButton, IconLabelButton, AppIcons, EditIcons, InsertIcons,
+} from "@maktab-kit/kit.slint";
+import { ColorDot, Markup, MarkBox } from "markup.slint";
+import "../assets/fonts/ArefRuqaa-Regular.ttf";
+
+export global Signing {
+    in-out property <bool> open: false;
+    // 0 draw, 1 type, 2 picture
+    in-out property <int> mode: 0;
+    in-out property <int> ink: 0;
+    // Black and blue, and how they look on a dark page.
+    out property <[color]> inks: [#1b1b1f, #1f3fa8];
+    out property <[color]> night-inks: [#ececf0, #8fb0ff];
+    // What is drawn, as path commands in the pad's units.
+    in property <string> strokes;
+    in-out property <string> typed;
+    in property <image> picture;
+    in property <bool> has-picture: false;
+    in-out property <string> problem;
+    // Set by an app that can ask for a file. It answers `pick-picture` with `picture-chosen`.
+    in property <bool> can-pick: false;
+    // Where the app may keep a signature on this computer. Empty when it may not.
+    in property <string> keep-file;
+    in-out property <bool> keep: false;
+    out property <bool> ready: self.mode == 0 ? self.strokes != ""
+        : self.mode == 1 ? self.typed != "" : self.has-picture;
+
+    // The selected signature on the page.
+    in property <bool> placed: false;
+    in property <int> page: -1;
+    in property <MarkBox> box;
+    // The frame takes the keyboard when it appears.
+    in-out property <bool> grab: false;
+
+    // Open the panel, unless this file takes no signature.
+    callback start();
+    // 0 a new stroke, 1 further along it, 2 its end
+    callback pen(int, float, float);
+    callback clear();
+    callback pick-picture();
+    callback picture-chosen(string);
+    callback keep-changed(bool);
+    // On this page, with its middle at this height.
+    callback add(int, float);
+    callback move(float, float, float, float);
+    callback remove();
+}
+
+export component SignPanel inherits Rectangle {
+    in property <bool> rtl;
+    in property <bool> enabled: true;
+    // Pages are shown dark, so the pad is too.
+    in property <bool> night;
+    callback add();
+    callback done();
+
+    private property <bool> dark-pad: root.night && Signing.mode != 2;
+    private property <color> ink: (root.dark-pad ? Signing.night-inks : Signing.inks)[Signing.ink];
+
+    background: Tokens.popover;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Tokens.border-control;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 6px;
+    drop-shadow-color: #00000055;
+    accessible-role: groupbox;
+    accessible-label: root.rtl ? "توقيع" : "Signature";
+
+    // Clicks beside the controls stay in the panel.
+    TouchArea { }
+    keys := FocusScope {
+        focus-on-click: false;
+        init => { self.focus(); }
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.done();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 4px;
+                Text {
+                    text: root.rtl ? "توقيع" : "Signature";
+                    horizontal-stretch: 1;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Tokens.ink;
+                    vertical-alignment: center;
+                }
+                IconButton {
+                    icon: AppIcons.close;
+                    text: root.rtl ? "إغلاق" : "Close";
+                    clicked => { root.done(); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                IconButton {
+                    icon: AppIcons.sign;
+                    text: root.rtl ? "رسم" : "Draw";
+                    checked: Signing.mode == 0;
+                    clicked => { Signing.problem = ""; Signing.mode = 0; }
+                }
+                IconButton {
+                    icon: InsertIcons.text-box;
+                    text: root.rtl ? "كتابة" : "Type";
+                    checked: Signing.mode == 1;
+                    clicked => { Signing.problem = ""; Signing.mode = 1; }
+                }
+                if Signing.can-pick: IconButton {
+                    icon: InsertIcons.image;
+                    text: root.rtl ? "صورة" : "Picture";
+                    checked: Signing.mode == 2;
+                    clicked => { Signing.problem = ""; Signing.mode = 2; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if Signing.mode != 2: HorizontalLayout {
+                    accessible-role: groupbox;
+                    accessible-label: root.rtl ? "اللون" : "Colour";
+                    for ink[i] in root.dark-pad ? Signing.night-inks : Signing.inks: ColorDot {
+                        ink: ink;
+                        name: i == 0 ? (root.rtl ? "أسود" : "Black") : (root.rtl ? "أزرق" : "Blue");
+                        chosen: Signing.ink == i;
+                        clicked => { Signing.ink = i; }
+                    }
+                }
+                IconButton {
+                    icon: EditIcons.delete;
+                    text: root.rtl ? "مسح" : "Clear";
+                    enabled: Signing.ready;
+                    clicked => { Signing.clear(); }
+                }
+            }
+            pad := Rectangle {
+                vertical-stretch: 1;
+                min-height: 60px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Tokens.border-strong;
+                background: root.dark-pad ? #1c1e1d : #ffffff;
+                clip: true;
+                if Signing.mode != 2: Rectangle {
+                    x: 24px;
+                    y: parent.height * 0.76;
+                    width: parent.width - 48px;
+                    height: 1px;
+                    background: root.dark-pad ? #4a4d4c : #c9ccd1;
+                }
+                if Signing.mode == 0 && Signing.strokes == "": Text {
+                    width: 100%;
+                    height: 100%;
+                    text: root.rtl ? "وقّع هنا بالفأرة أو القلم أو الإصبع" : "Sign here with a mouse, pen or finger";
+                    color: root.dark-pad ? #9a9e9c : #6a6f76;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if Signing.mode == 0: Path {
+                    width: 100%;
+                    height: 100%;
+                    viewbox-width: self.width / 1px;
+                    viewbox-height: self.height / 1px;
+                    commands: Signing.strokes;
+                    stroke: root.ink;
+                    stroke-width: 2.4px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                }
+                if Signing.mode == 0: pen := TouchArea {
+                    enabled: root.enabled;
+                    mouse-cursor: crosshair;
+                    accessible-role: image;
+                    accessible-label: root.rtl
+                        ? "مساحة الرسم. لكتابة التوقيع من لوحة المفاتيح اختر «كتابة»."
+                        : "Drawing area. To sign with the keyboard, choose Type.";
+                    function at(step: int) {
+                        Signing.pen(step,
+                            clamp(self.mouse-x, 2px, self.width - 2px) / 1px,
+                            clamp(self.mouse-y, 2px, self.height - 2px) / 1px);
+                    }
+                    pointer-event(e) => {
+                        if e.button == PointerEventButton.left {
+                            if e.kind == PointerEventKind.down { self.at(0); }
+                            else if e.kind == PointerEventKind.up { self.at(2); }
+                        }
+                    }
+                    moved => { self.at(1); }
+                }
+                if Signing.mode == 1: Text {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    height: 100%;
+                    text: Signing.typed != "" ? Signing.typed : (root.rtl ? "اسمك" : "Your name");
+                    opacity: Signing.typed != "" ? 1 : 0.35;
+                    color: root.ink;
+                    font-family: "Aref Ruqaa";
+                    font-size: Signing.typed == "" || self.wide <= 0 ? 44px
+                        : 44px * min(1, (parent.width - 24px) / 1px / self.wide);
+                    // About how wide the name is at 44px.
+                    private property <float> wide: ruler.preferred-width / 1px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                    ruler := Text {
+                        visible: false;
+                        text: Signing.typed;
+                        font-family: "Aref Ruqaa";
+                        font-size: 44px;
+                        accessible-role: none;
+                    }
+                }
+                if Signing.mode == 2 && Signing.has-picture: Image {
+                    x: 8px;
+                    y: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height - 16px;
+                    source: Signing.picture;
+                    image-fit: contain;
+                    accessible-role: image;
+                    accessible-label: root.rtl ? "صورة توقيعك" : "Your signature picture";
+                }
+                if Signing.mode == 2 && !Signing.has-picture: Text {
+                    width: 100%;
+                    height: 100%;
+                    text: root.rtl ? "اختر صورة لتوقيعك من هذا الجهاز" : "Choose a picture of your signature";
+                    color: #6a6f76;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            if Signing.mode == 1: LineEdit {
+                height: 30px;
+                enabled: root.enabled;
+                text <=> Signing.typed;
+                placeholder-text: root.rtl ? "اسمك" : "Your name";
+                accessible-label: root.rtl ? "اسمك" : "Your name";
+                init => { self.focus(); }
+                edited => { Signing.problem = ""; }
+                accepted => { if Signing.ready { root.add(); } }
+            }
+            if Signing.mode == 2: HorizontalLayout {
+                alignment: start;
+                IconLabelButton {
+                    icon: InsertIcons.image;
+                    label: root.rtl ? "اختيار صورة" : "Choose a picture";
+                    enabled: root.enabled;
+                    clicked => { Signing.pick-picture(); }
+                }
+            }
+            if Signing.problem != "": Text {
+                text: Signing.problem;
+                font-size: 12px;
+                color: Tokens.err-ink;
+                wrap: word-wrap;
+                accessible-role: text;
+            }
+            Text {
+                text: root.rtl
+                    ? "هذه صورة لتوقيعك وليست توقيعًا بشهادة رقمية، ولا تُثبت هوية من وقّع."
+                    : "This is a picture of your signature, not a certificate signature. It doesn't prove who signed.";
+                font-size: 11px;
+                color: Tokens.ink-body;
+                wrap: word-wrap;
+            }
+            if Signing.keep-file != "": CheckBox {
+                text: root.rtl ? "احتفظ به للمرة القادمة على هذا الجهاز فقط" : "Keep it for next time, only on this computer";
+                enabled: root.enabled;
+                checked <=> Signing.keep;
+                toggled => { Signing.keep-changed(self.checked); }
+            }
+            HorizontalLayout {
+                alignment: end;
+                IconLabelButton {
+                    icon: AppIcons.check;
+                    label: root.rtl ? "إضافة إلى الصفحة" : "Add to the page";
+                    primary: true;
+                    enabled: root.enabled && Signing.ready;
+                    clicked => { root.add(); }
+                }
+            }
+        }
+    }
+}
+
+component Corner inherits Rectangle {
+    // 0 at the left or top, 1 at the right or bottom
+    in property <int> across;
+    in property <int> down;
+    in property <bool> enabled;
+    callback start();
+    // Where the corner is pulled to, in the parent's coordinates.
+    callback pull(length, length);
+    callback drop();
+
+    width: 14px;
+    height: 14px;
+    Rectangle {
+        width: 10px;
+        height: 10px;
+        border-radius: 5px;
+        background: Tokens.focus;
+        border-width: 1.5px;
+        border-color: #ffffff;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.across == root.down ? nwse-resize : nesw-resize;
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left {
+                if e.kind == PointerEventKind.down { root.start(); }
+                else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel { root.drop(); }
+            }
+        }
+        moved => {
+            root.pull(root.x + self.mouse-x - self.pressed-x + root.width / 2,
+                root.y + self.mouse-y - self.pressed-y + root.height / 2);
+        }
+    }
+}
+
+// Lies over the whole page. The signature follows the pointer and is written when let go.
+export component SignFrame inherits Rectangle {
+    in property <bool> rtl;
+    in property <bool> enabled: true;
+    in property <float> scale;
+    // The page as it is drawn now, to show the signature while it moves.
+    in property <image> sheet;
+    callback done();
+
+    private property <length> unit: root.scale * 1px;
+    private property <float> ratio: Signing.box.h / max(0.01, Signing.box.w);
+    private property <bool> moving: false;
+    private property <length> new-x;
+    private property <length> new-y;
+    private property <length> new-w;
+    private property <length> now-x: root.moving ? root.new-x : Signing.box.x * root.unit;
+    private property <length> now-y: root.moving ? root.new-y : Signing.box.y * root.unit;
+    private property <length> now-w: root.moving ? root.new-w : Signing.box.w * root.unit;
+    private property <length> now-h: root.now-w * root.ratio;
+    private property <length> least: min(12 * root.unit, Signing.box.w * root.unit);
+
+    function begin() {
+        if !root.moving {
+            root.new-x = Signing.box.x * root.unit;
+            root.new-y = Signing.box.y * root.unit;
+            root.new-w = Signing.box.w * root.unit;
+            root.moving = true;
+        }
+    }
+    function put(x: length, y: length) {
+        root.new-x = max(0px, min(x, root.width - root.new-w));
+        root.new-y = max(0px, min(y, root.height - root.new-w * root.ratio));
+    }
+    function write() {
+        if root.moving {
+            root.moving = false;
+            if root.new-x != Signing.box.x * root.unit || root.new-y != Signing.box.y * root.unit
+                || root.new-w != Signing.box.w * root.unit {
+                Signing.move(root.new-x / root.unit, root.new-y / root.unit,
+                    root.new-w / root.unit, root.new-w * root.ratio / root.unit);
+            }
+        }
+    }
+    // Resize from a corner. The opposite one stays where it is.
+    function stretch(across: int, down: int, w: length) {
+        let right = root.new-x + root.new-w;
+        let bottom = root.new-y + root.new-w * root.ratio;
+        let wide = across == 1 ? root.width - root.new-x : right;
+        let tall = down == 1 ? root.height - root.new-y : bottom;
+        root.new-w = max(root.least, min(w, min(wide, tall / root.ratio)));
+        if across == 0 { root.new-x = right - root.new-w; }
+        if down == 0 { root.new-y = bottom - root.new-w * root.ratio; }
+    }
+
+    if root.moving: Image {
+        x: root.now-x;
+        y: root.now-y;
+        width: root.now-w;
+        height: root.now-h;
+        opacity: 0.8;
+        source: root.sheet;
+        source-clip-x: Signing.box.x * root.unit / root.width * root.sheet.width;
+        source-clip-y: Signing.box.y * root.unit / root.height * root.sheet.height;
+        source-clip-width: max(1, Signing.box.w * root.unit / root.width * root.sheet.width);
+        source-clip-height: max(1, Signing.box.h * root.unit / root.height * root.sheet.height);
+        image-fit: fill;
+        accessible-role: none;
+    }
+    Rectangle {
+        x: root.now-x - 2px;
+        y: root.now-y - 2px;
+        width: root.now-w + 4px;
+        height: root.now-h + 4px;
+        border-width: keys.has-focus ? 2px : 1px;
+        border-color: Tokens.focus;
+        accessible-role: image;
+        accessible-label: root.rtl
+            ? "توقيع. الأسهم تنقله، وزائد وناقص يغيّران حجمه، و Delete يحذفه."
+            : "Signature. Arrow keys move it, plus and minus resize it, Delete removes it.";
+        keys := FocusScope {
+            enabled: root.enabled;
+            init => {
+                if Signing.grab {
+                    Signing.grab = false;
+                    self.focus();
+                }
+            }
+            private property <bool> asked: Signing.grab;
+            changed asked => {
+                if self.asked {
+                    Signing.grab = false;
+                    self.focus();
+                }
+            }
+            key-pressed(e) => {
+                if e.modifiers.control || e.modifiers.alt || e.modifiers.meta { return reject; }
+                let step = e.modifiers.shift ? root.unit : 6 * root.unit;
+                if e.text == Key.LeftArrow {
+                    root.begin();
+                    root.put(root.new-x - step, root.new-y);
+                    return accept;
+                }
+                if e.text == Key.RightArrow {
+                    root.begin();
+                    root.put(root.new-x + step, root.new-y);
+                    return accept;
+                }
+                if e.text == Key.UpArrow {
+                    root.begin();
+                    root.put(root.new-x, root.new-y - step);
+                    return accept;
+                }
+                if e.text == Key.DownArrow {
+                    root.begin();
+                    root.put(root.new-x, root.new-y + step);
+                    return accept;
+                }
+                if e.text == "+" || e.text == "=" {
+                    root.begin();
+                    root.stretch(1, 1, root.new-w * 1.08);
+                    return accept;
+                }
+                if e.text == "-" {
+                    root.begin();
+                    root.stretch(1, 1, root.new-w / 1.08);
+                    return accept;
+                }
+                if e.text == Key.Delete || e.text == Key.Backspace {
+                    root.moving = false;
+                    Signing.remove();
+                    root.done();
+                    return accept;
+                }
+                if e.text == Key.Escape {
+                    if root.moving {
+                        root.moving = false;
+                    } else {
+                        Markup.select(-1);
+                        root.done();
+                    }
+                    return accept;
+                }
+                return reject;
+            }
+            key-released(e) => {
+                root.write();
+                return reject;
+            }
+            changed has-focus => { if !self.has-focus { root.write(); } }
+            body := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: move;
+                pointer-event(e) => {
+                    if e.button == PointerEventButton.left {
+                        if e.kind == PointerEventKind.down {
+                            keys.focus();
+                        } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                            root.write();
+                        }
+                    }
+                }
+                moved => {
+                    // The frame moves under the pointer, so each move adds to the last.
+                    if root.moving || abs(self.mouse-x - self.pressed-x) > 2px
+                        || abs(self.mouse-y - self.pressed-y) > 2px {
+                        root.begin();
+                        root.put(root.new-x + self.mouse-x - self.pressed-x,
+                            root.new-y + self.mouse-y - self.pressed-y);
+                    }
+                }
+            }
+        }
+    }
+    for corner in [{ a: 0, d: 0 }, { a: 1, d: 0 }, { a: 0, d: 1 }, { a: 1, d: 1 }]: Corner {
+        across: corner.a;
+        down: corner.d;
+        enabled: root.enabled;
+        x: root.now-x + corner.a * root.now-w - self.width / 2;
+        y: root.now-y + corner.d * root.now-h - self.height / 2;
+        start => { keys.focus(); root.begin(); }
+        pull(px, py) => {
+            // Follow whichever way the corner is pulled further.
+            let across = corner.a == 1 ? px - root.new-x : root.new-x + root.new-w - px;
+            let down = (corner.d == 1 ? py - root.new-y
+                : root.new-y + root.new-w * root.ratio - py) / root.ratio;
+            root.stretch(corner.a, corner.d, max(across, down));
+        }
+        drop => { root.write(); }
+    }
+    if !root.moving: IconButton {
+        x: max(0px, min(root.now-x + (root.now-w - self.width) / 2, root.width - self.width));
+        y: root.now-y >= self.height + 10px ? root.now-y - self.height - 10px
+            : min(root.now-y + root.now-h + 10px, root.height - self.height);
+        icon: EditIcons.delete;
+        destructive: true;
+        text: root.rtl ? "حذف" : "Delete";
+        enabled: root.enabled;
+        clicked => {
+            Signing.remove();
+            root.done();
+        }
+    }
+}

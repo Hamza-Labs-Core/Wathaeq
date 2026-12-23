@@ -27,6 +27,7 @@ unicode-casefold = "0.2"
 unicode-normalization = "0.1"
 arboard = { version = "3", default-features = false }
 url = "2.5"
+rfd = "0.18"
 pdf-writer = "0.16.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 wathaeq-core = { version = "0.1.2", path = "wathaeq-core", default-features = false }

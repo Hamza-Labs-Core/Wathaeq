@@ -11,7 +11,7 @@ import {
 export struct MarkCard {
     id: int,
     page: int,
-    // 1 highlight, 2 underline, 3 strike, 4 note, 5 text box, 6 other
+    // 1 highlight, 2 underline, 3 strike, 4 note, 5 text box, 6 other, 7 signature picture
     kind: int,
     ink: color,
     has-ink: bool,
@@ -93,6 +93,7 @@ export global Markup {
             : kind == 3 ? (rtl ? "يتوسطه خط" : "Strikethrough")
             : kind == 4 ? (rtl ? "ملاحظة" : "Note")
             : kind == 5 ? (rtl ? "مربع نص" : "Text box")
+            : kind == 7 ? (rtl ? "توقيع" : "Signature")
             : (rtl ? "رسم أو ختم" : "Drawing or stamp");
     }
     // Press a tool: mark what is selected at once, or pick the tool up and put it down.
@@ -111,6 +112,7 @@ global MarkIcons {
             : kind == 3 ? FormatIcons.strikethrough
             : kind == 4 ? InsertIcons.comment
             : kind == 5 ? InsertIcons.text-box
+            : kind == 7 ? AppIcons.sign
             : InsertIcons.stamp;
     }
 }
@@ -123,7 +125,7 @@ export component HighlightButton inherits IconButton {
     clicked => { Markup.press(1); }
 }
 
-component ColorDot inherits Rectangle {
+export component ColorDot inherits Rectangle {
     in property <color> ink;
     in property <string> name;
     in property <bool> chosen;
@@ -190,8 +192,10 @@ export component MarkupBar inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> can-undo;
     in property <bool> can-redo;
+    in property <bool> signing;
     callback undo();
     callback redo();
+    callback sign();
 
     height: 44px;
     background: Tokens.base;
@@ -212,6 +216,13 @@ export component MarkupBar inherits Rectangle {
                 enabled: root.enabled;
                 checked: Markup.tool == kind;
                 clicked => { Markup.press(kind); }
+            }
+            IconButton {
+                icon: AppIcons.sign;
+                text: Markup.kind-name(7, root.rtl);
+                enabled: root.enabled;
+                checked: root.signing;
+                clicked => { root.sign(); }
             }
         }
         Rectangle { width: 1px; background: Tokens.border-card; }

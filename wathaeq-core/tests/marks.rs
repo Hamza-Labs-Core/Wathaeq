@@ -4,7 +4,9 @@
 use wathaeq_core::text::SourcePaint;
 use wathaeq_core::{
     Document, EditNotice, EditSession, Limits, MarkKind, NewMark, PageSize, Rect, SaveMode,
+    SignPicture,
 };
+use std::sync::Arc;
 
 /// A small PDF from object bodies 1.., with a classic xref table.
 fn pdf(objects: &[&str]) -> Vec<u8> {
@@ -379,4 +381,147 @@ fn nothing_is_marked_without_an_area_or_page() {
     bad.kind = MarkKind::Other;
     assert!(edit.add_mark(0, bad).is_err());
     assert!(!edit.is_dirty() && !edit.can_undo());
+}
+
+const HAND: &[u8] = include_bytes!("../../wathaeq-slint/assets/fonts/ArefRuqaa-Regular.ttf");
+
+fn drawn() -> Arc<SignPicture> {
+    Arc::new(
+        SignPicture::Drawn {
+            strokes: vec![
+                vec![(10., 40.), (30., 10.), (50., 50.), (90., 20.)],
+                vec![(f32::NAN, 1.)],
+                vec![(100., 30.)],
+            ],
+            width: 2.4,
+            ink: [31, 63, 168],
+        }
+        .checked()
+        .unwrap(),
+    )
+}
+
+fn typed(text: &str) -> wathaeq_core::Result<SignPicture> {
+    SignPicture::Typed {
+        text: text.into(),
+        font: HAND.into(),
+        ink: [0; 3],
+    }
+    .checked()
+}
+
+/// Two by one pixels, half clear.
+fn png() -> Vec<u8> {
+    wathaeq_core::encode_png(2, 1, &[255, 0, 0, 255, 0, 0, 0, 0]).unwrap()
+}
+
+#[test]
+fn every_kind_of_signature_is_placed_saved_moved_and_kept() {
+    let arts = [
+        drawn(),
+        Arc::new(typed("  Sara Haddad\n").unwrap()),
+        Arc::new(typed("سارة حدّاد").unwrap()),
+        Arc::new(SignPicture::image(png(), Limits::standalone()).unwrap()),
+    ];
+    for art in arts {
+        // Kept for next time, it is the same signature.
+        let font: Arc<[u8]> = HAND.into();
+        let kept = SignPicture::from_bytes(&art.to_bytes(), &font, Limits::standalone()).unwrap();
+        assert!(kept == *art);
+        let (w, h) = art.size().unwrap();
+        assert!(w > 1.0 && h >= 1.0);
+        assert!(Document::open(art.page(Limits::standalone()).unwrap(), Limits::standalone()).is_ok());
+
+        let base = simple();
+        let mut edit = open(&base);
+        let doc = edit.live_document().unwrap();
+        let quad = doc.display_quad(0, WORD).unwrap();
+        let id = edit
+            .add_signature(0, quad, Arc::clone(&art), "Reader", "D:20261223101500Z")
+            .unwrap();
+        let mark = edit.marks().0.remove(0);
+        assert!(mark.can_move && !mark.can_recolor && mark.kind == MarkKind::Signature);
+
+        // Saved, opened again, moved, saved once more: only ever added to the end.
+        let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+        assert!(saved.starts_with(&base));
+        assert!(contains(&saved[base.len()..], "/Subtype /Stamp"));
+        assert!(!contains(&saved[base.len()..], "/Sig"), "it is only a picture");
+        let mut again = open(&saved);
+        let mark = again.marks().0.remove(0);
+        assert!(mark.can_move && mark.kind == MarkKind::Signature);
+        let to = Rect {
+            x: 200.0,
+            y: 100.0,
+            w: 140.0,
+            h: 48.0,
+        };
+        let quad = doc.display_quad(0, to).unwrap();
+        assert!(again.move_mark(mark.id, quad, "D:2027").unwrap());
+        assert!(!again.move_mark(mark.id, quad, "D:2028").unwrap());
+        let twice = again.save_bytes(SaveMode::Incremental).unwrap();
+        assert!(twice.starts_with(&saved));
+        let last = open(&twice);
+        let mark = last.marks().0.remove(0);
+        let r = last.live_document().unwrap().quad_display(0, &mark.quads[0]).unwrap();
+        assert!((r.x - 200.0).abs() < 0.1 && (r.y - 100.0).abs() < 0.1);
+        assert!((r.w - 140.0).abs() < 0.1 && (r.h - 48.0).abs() < 0.1);
+        assert!(again.undo());
+        assert!(!again.is_dirty());
+
+        edit.delete_mark(id).unwrap();
+        assert!(edit.marks().0.is_empty());
+    }
+}
+
+#[test]
+fn an_empty_or_unwritable_signature_is_refused() {
+    assert!(typed(" \n ").is_err());
+    assert!(typed("署名").is_err(), "the font has no such letters");
+    let nothing = SignPicture::Drawn {
+        strokes: vec![vec![], vec![(f32::INFINITY, 0.)]],
+        width: 2.0,
+        ink: [0; 3],
+    };
+    assert!(nothing.checked().is_err());
+    assert!(SignPicture::image(b"not a picture".to_vec(), Limits::standalone()).is_err());
+    let font: Arc<[u8]> = HAND.into();
+    for bytes in [
+        &b""[..],
+        b"wathaeq-signature 1 drawn",
+        b"wathaeq-signature 1 drawn 1 2 3 x\n1 2",
+        b"wathaeq-signature 1 drawn 1 2 3 2\n1 two",
+        b"wathaeq-signature 1 image\nbroken",
+        b"wathaeq-signature 9 typed 1 2 3\nSara",
+    ] {
+        assert!(SignPicture::from_bytes(bytes, &font, Limits::standalone()).is_err());
+    }
+}
+
+#[test]
+fn a_photo_taken_sideways_stands_upright() {
+    let plain = wathaeq_core::encode_jpeg(16, 8, &[200; 16 * 8 * 4], 90).unwrap();
+    for (big, turn, size) in [(true, 6, (8., 16.)), (false, 8, (8., 16.)), (true, 3, (16., 8.))] {
+        let mut exif = b"Exif\0\0".to_vec();
+        let n16 = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+        let n32 = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+        exif.extend(if big { b"MM" } else { b"II" });
+        exif.extend(n16(42));
+        exif.extend(n32(8));
+        exif.extend(n16(1));
+        exif.extend(n16(0x0112));
+        exif.extend(n16(3));
+        exif.extend(n32(1));
+        exif.extend(n16(turn));
+        exif.extend([0; 6]);
+        let mut photo = plain[..2].to_vec();
+        photo.extend([0xFF, 0xE1]);
+        photo.extend((exif.len() as u16 + 2).to_be_bytes());
+        photo.extend(exif);
+        photo.extend(&plain[2..]);
+        let art = SignPicture::image(photo, Limits::standalone()).unwrap();
+        assert_eq!(art.size().unwrap(), size);
+    }
+    let art = SignPicture::image(plain, Limits::standalone()).unwrap();
+    assert_eq!(art.size().unwrap(), (16., 8.));
 }

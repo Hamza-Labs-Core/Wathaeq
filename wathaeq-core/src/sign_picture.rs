@@ -44,6 +44,8 @@ pub enum SignPicture {
         file: Arc<[u8]>,
         /// Its decoded pixels.
         image: Arc<DecodedImage>,
+        /// How a camera was held, 1 to 8 as in EXIF.
+        turn: u8,
     },
 }
 
@@ -58,6 +60,41 @@ pub(crate) struct Drawing {
     pub(crate) content: Vec<u8>,
     pub(crate) resources: PdfVal,
     pub(crate) size: (f64, f64),
+}
+
+/// How to turn a photo so that it stands upright: its EXIF orientation, or 1.
+fn upright(jpeg: &[u8]) -> u8 {
+    fn find(jpeg: &[u8]) -> Option<u8> {
+        let mut at = 2;
+        loop {
+            let head = jpeg.get(at..at + 4)?;
+            // Segments up to the picture itself.
+            if head[0] != 0xFF || matches!(head[1], 0xD9 | 0xDA) {
+                return None;
+            }
+            let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+            let body = jpeg.get(at + 4..at + 2 + len)?;
+            at += 2 + len;
+            let Some(tiff) = body.strip_prefix(b"Exif\0\0").filter(|_| head[1] == 0xE1) else {
+                continue;
+            };
+            let big = tiff.starts_with(b"MM");
+            let n16 = |at: usize| {
+                let b = [*tiff.get(at)?, *tiff.get(at + 1)?];
+                Some(if big { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) })
+            };
+            let (a, b) = (usize::from(n16(4)?), usize::from(n16(6)?));
+            let table = if big { (a << 16) | b } else { (b << 16) | a };
+            if table > tiff.len() {
+                return None;
+            }
+            return (0..usize::from(n16(table)?))
+                .map(|i| table + 2 + i * 12)
+                .find(|e| n16(*e) == Some(0x0112))
+                .and_then(|e| u8::try_from(n16(e + 8)?).ok());
+        }
+    }
+    find(jpeg).filter(|t| (1..=8).contains(t)).unwrap_or(1)
 }
 
 fn nothing() -> Error {
@@ -113,9 +150,11 @@ impl SignPicture {
     /// A signature from an image file: PNG, JPEG, WebP or TIFF.
     pub fn image(file: Vec<u8>, limits: Limits) -> Result<Self> {
         let image = Arc::new(decode_image(&file, limits)?);
+        let turn = if image.raw_jpeg.is_some() { upright(&file) } else { 1 };
         Ok(Self::Image {
             file: file.into(),
             image,
+            turn,
         })
     }
 
@@ -177,7 +216,10 @@ impl SignPicture {
                 let [x0, y0, x1, y1] = bounds(strokes).ok_or_else(nothing)?;
                 Ok((x1 - x0 + width * 2.0, y1 - y0 + width * 2.0))
             }
-            Self::Image { image, .. } => Ok((image.width as f32, image.height as f32)),
+            Self::Image { image, turn, .. } => {
+                let (w, h) = (image.width as f32, image.height as f32);
+                Ok(if *turn > 4 { (h, w) } else { (w, h) })
+            }
             Self::Typed { .. } => {
                 let size = self.draw(&mut PdfBuilder::try_with_start_after(0)?)?.size;
                 Ok((size.0 as f32, size.1 as f32))
@@ -239,17 +281,64 @@ impl SignPicture {
                     size: (x1 - x0 + 2.0 * MARGIN, y1 - y0 + 2.0 * MARGIN),
                 })
             }
-            Self::Image { image, .. } => {
+            Self::Image { image, turn, .. } => {
                 let id = builder.try_embed_image_xobject(image)?;
-                let (w, h) = (f64::from(image.width), f64::from(image.height));
+                let (w, h) = self.size()?;
+                let cm = match turn {
+                    2 => [-w, 0., 0., h, w, 0.],
+                    3 => [-w, 0., 0., -h, w, h],
+                    4 => [w, 0., 0., -h, 0., h],
+                    5 => [0., -h, -w, 0., w, h],
+                    6 => [0., -h, w, 0., 0., h],
+                    7 => [0., h, w, 0., 0., 0.],
+                    8 => [0., h, -w, 0., w, 0.],
+                    _ => [w, 0., 0., h, 0., 0.],
+                }
+                .map(|v| v.to_string())
+                .join(" ");
                 let images = PdfVal::Dict(vec![(b"Im0".to_vec(), PdfVal::obj_ref(id))]);
                 Ok(Drawing {
-                    content: format!("q\n{w} 0 0 {h} 0 0 cm\n/Im0 Do\nQ").into_bytes(),
+                    content: format!("q\n{cm} cm\n/Im0 Do\nQ").into_bytes(),
                     resources: PdfVal::Dict(vec![(b"XObject".to_vec(), images)]),
-                    size: (w, h),
+                    size: (f64::from(w), f64::from(h)),
                 })
             }
         }
+    }
+
+    /// A PDF of one page that is just the signature, to look at before it is placed.
+    pub fn page(&self, limits: Limits) -> Result<Vec<u8>> {
+        let mut pdf = PdfBuilder::new();
+        let drawing = self.draw(&mut pdf)?;
+        let content = pdf.try_add_object(PdfVal::Stream {
+            dict: Vec::new(),
+            data: drawing.content,
+        })?;
+        let pages = pdf.try_alloc_id()?;
+        let page = pdf.try_add_object(PdfVal::Dict(vec![
+            (b"Type".to_vec(), PdfVal::name(b"Page")),
+            (b"Parent".to_vec(), PdfVal::obj_ref(pages)),
+            (
+                b"MediaBox".to_vec(),
+                PdfVal::rect(0.0, 0.0, drawing.size.0, drawing.size.1),
+            ),
+            (b"Resources".to_vec(), drawing.resources),
+            (b"Contents".to_vec(), PdfVal::obj_ref(content)),
+        ]))?;
+        pdf.set_object(
+            pages,
+            PdfVal::Dict(vec![
+                (b"Type".to_vec(), PdfVal::name(b"Pages")),
+                (b"Kids".to_vec(), PdfVal::Array(vec![PdfVal::obj_ref(page)])),
+                (b"Count".to_vec(), PdfVal::Int(1)),
+            ]),
+        );
+        let root = pdf.try_add_object(PdfVal::Dict(vec![
+            (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+            (b"Pages".to_vec(), PdfVal::obj_ref(pages)),
+        ]))?;
+        pdf.set_catalog_id(root);
+        pdf.finish_compact(limits)
     }
 
     /// The signature as a file to keep.
