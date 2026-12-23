@@ -10,8 +10,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
-    after_update, window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, ExportQuestion,
-    ExportTarget, Forms, Markup, Splitting, TabItem, Tabs, ViewerWindow,
+    after_update, save_target, update::saved_as, window_with_tabs_and_update_backend, CloseAnswer,
+    CloseQuestion, ExportQuestion, ExportTarget, Forms, Markup, Splitting, TabItem, TabSet, Tabs,
+    ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -402,6 +403,7 @@ fn screenshots() {
             tabs.open(folder.file(names[1], &sample_book::bytes(rtl, 6, "")));
             tabs.open(folder.file(names[2], &agreement));
             settle(ui.window());
+            ui.global::<Tabs>().set_can_save_as(true);
             let paper = ui.global::<wathaeq_slint::PageView>();
             paper.on_remember(|_| {});
             for part in ["", "-list"] {
@@ -570,6 +572,187 @@ fn saving_never_writes_over_a_file_open_in_another_tab() {
         settle(ui.window());
         assert!(!ui.get_dirty());
         assert_eq!(*kept_out.borrow(), [copy]);
+        let _ = ui.hide();
+    });
+}
+
+/// A window whose saves go where Save As says, or beside the file.
+fn saving(limits: Limits) -> (ViewerWindow, Rc<TabSet>, Rc<RefCell<Vec<PathBuf>>>) {
+    let kept_out = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&kept_out);
+    let (ui, tabs) = window_with_tabs_and_update_backend(
+        false,
+        limits,
+        move |path: PathBuf, _| {
+            let seen = Rc::clone(&seen);
+            let base = RefCell::new(path.with_extension("edited.pdf"));
+            (
+                move |bytes: Vec<u8>, _: bool, inputs: &[PathBuf]| {
+                    *seen.borrow_mut() = inputs.to_vec();
+                    if let Some(target) = save_target() {
+                        base.replace(target);
+                    }
+                    let out = base.borrow();
+                    std::fs::write(&*out, bytes).map_err(|_| "Save failed".to_string())?;
+                    saved_as(&out);
+                    Ok("Saved".to_string())
+                },
+                |_, _: &ExportTarget| Ok(String::new()),
+            )
+        },
+        |_| {},
+        common::update_config(),
+        false,
+        Arc::new(common::NoUpdates),
+    )
+    .unwrap();
+    ui.show().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1440., 900.));
+    settle(ui.window());
+    (ui, tabs, kept_out)
+}
+
+#[test]
+fn save_as_moves_the_tab_to_the_chosen_file() {
+    on_ui_thread(|| {
+        let folder = Folder::new("save-as");
+        let (ui, tabs, kept_out) = saving(Limits::attachment());
+        let original = folder.form("a.pdf");
+        let before = std::fs::read(&original).unwrap();
+        let other = folder.book("b.pdf");
+        assert!(tabs.name_to_save().is_none());
+        tabs.open(other.clone());
+        tabs.open(original.clone());
+        settle(ui.window());
+        let offered = folder.0.join("a-edited.pdf");
+        assert_eq!(tabs.name_to_save(), Some((original.clone(), offered)));
+
+        fill(&ui, "سارة");
+        let chosen = folder.0.join("عقد جديد.pdf");
+        tabs.save_as(&original, chosen.clone());
+        settle(ui.window());
+        assert_eq!(ui.get_error_text(), "");
+        assert_eq!(*kept_out.borrow(), std::slice::from_ref(&other));
+        assert_eq!(name_in(&std::fs::read(&chosen).unwrap()), "سارة");
+        assert_eq!(std::fs::read(&original).unwrap(), before);
+        assert_eq!(titles(&ui), ["b.pdf", "عقد جديد.pdf"]);
+        assert_eq!(ui.get_doc_title(), "عقد جديد.pdf");
+        assert!(!ui.get_dirty() && !items(&ui)[1].unsaved);
+        assert_eq!(tabs.path(), Some(chosen.clone()));
+        let own = Some((chosen.clone(), chosen.clone()));
+        assert_eq!(tabs.name_to_save(), own);
+
+        // The next save updates the same file, and undo still reaches back.
+        ui.invoke_organize_undo();
+        ui.invoke_organize_save(false, false);
+        settle(ui.window());
+        assert_eq!(name_in(&std::fs::read(&chosen).unwrap()), "");
+
+        // The dialog was open for a file that no longer shows.
+        let late = folder.0.join("late.pdf");
+        tabs.select(0);
+        tabs.save_as(&chosen, late.clone());
+        settle(ui.window());
+        assert!(!late.exists());
+        // The other tab keeps its hands off the file, and a save that fails changes no name.
+        tabs.save_as(&other, folder.0.join("none").join("c.pdf"));
+        settle(ui.window());
+        assert_eq!(ui.get_error_text(), "Save failed");
+        assert!(kept_out.borrow().contains(&chosen));
+        assert_eq!(titles(&ui), ["b.pdf", "عقد جديد.pdf"]);
+
+        // The chosen file is open already, the original is not.
+        tabs.open(chosen.clone());
+        assert_eq!(items(&ui).len(), 2);
+        tabs.open(original);
+        settle(ui.window());
+        assert_eq!(titles(&ui), ["b.pdf", "عقد جديد.pdf", "a.pdf"]);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn save_as_asks_about_a_certified_file_before_anything_is_written() {
+    on_ui_thread(|| {
+        let folder = Folder::new("save-as-certified");
+        let (ui, tabs, _) = saving(Limits::attachment());
+        let file = folder.file("a.pdf", &sample_form::bytes(false, 2));
+        tabs.open(file.clone());
+        settle(ui.window());
+        fill(&ui, "Sara");
+        ui.invoke_finish_typing();
+        ui.set_save_compact(true);
+        let marks = ui.global::<Markup>();
+        let chosen = folder.0.join("b.pdf");
+        for answer in [0, 1] {
+            tabs.save_as(&file, chosen.clone());
+            settle(ui.window());
+            assert!(!marks.get_question().is_empty() && !chosen.exists());
+            marks.invoke_answer(answer);
+            settle(ui.window());
+            assert_eq!(chosen.exists(), answer == 1);
+        }
+        assert_eq!(titles(&ui), ["b.pdf"]);
+
+        // The answer "no" also forgot the name: a plain save is not sent there.
+        let (ui, tabs, _) = saving(Limits::attachment());
+        tabs.open(file.clone());
+        settle(ui.window());
+        fill(&ui, "Sara");
+        ui.invoke_finish_typing();
+        ui.set_save_compact(true);
+        let never = folder.0.join("never.pdf");
+        tabs.save_as(&file, never.clone());
+        ui.global::<Markup>().invoke_answer(0);
+        ui.set_save_compact(false);
+        ui.invoke_organize_save(false, false);
+        if !ui.global::<Markup>().get_question().is_empty() {
+            ui.global::<Markup>().invoke_answer(1);
+        }
+        settle(ui.window());
+        assert!(!never.exists() && folder.0.join("a.edited.pdf").exists());
+        assert_eq!(titles(&ui), ["a.pdf"]);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn the_dialog_opens_from_the_button_the_keys_and_the_command() {
+    on_ui_thread(|| {
+        let folder = Folder::new("save-as-ways");
+        let (ui, tabs, _) = saving(Limits::attachment());
+        let asked = Rc::new(std::cell::Cell::new(0));
+        let count = Rc::clone(&asked);
+        let row = ui.global::<Tabs>();
+        row.on_save_as(move || count.set(count.get() + 1));
+        tabs.open(folder.form("a.pdf"));
+        settle(ui.window());
+        // Without a dialog there is no button.
+        assert!(find(ui.window(), "Save As").is_none());
+        row.set_can_save_as(true);
+        settle(ui.window());
+        click(ui.window(), "Save As");
+        assert_eq!(asked.get(), 1);
+        ui.invoke_run_command("save-as".into());
+        assert_eq!(asked.get(), 2);
+        ui.invoke_focus_viewer();
+        for (i, letter) in ["S", "س"].into_iter().enumerate() {
+            let held = [slint::platform::Key::Control, slint::platform::Key::Shift];
+            for key in held {
+                let text = key.into();
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text });
+            }
+            common::key(ui.window(), letter);
+            for key in held {
+                let text = key.into();
+                ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            }
+            assert_eq!(asked.get(), 3 + i);
+        }
+        ui.set_rtl(true);
+        settle(ui.window());
+        click(ui.window(), "حفظ باسم");
+        assert_eq!(asked.get(), 5);
         let _ = ui.hide();
     });
 }

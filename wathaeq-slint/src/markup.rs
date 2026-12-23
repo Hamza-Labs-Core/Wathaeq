@@ -3,13 +3,16 @@
 //! of the tool bar and the list at the side.
 
 use super::{
-    page_rect_to_view, view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session, Signing,
+    page_rect_to_view,
+    save_as::{take_chosen, with_target},
+    view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session, Signing,
     ViewerWindow,
 };
 use slint::{Color, ComponentHandle, Model, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -562,7 +565,8 @@ pub(crate) enum Action {
     /// A signature, on this page, around this height of the turned view.
     Sign(Arc<SignPicture>, usize, f32),
     Move(MarkId, Rect),
-    Save(bool, bool),
+    /// Compact, without encryption, and the file chosen for it.
+    Save(bool, bool, Option<PathBuf>),
 }
 
 /// Which question is open.
@@ -735,7 +739,7 @@ impl Desk {
         let (notice, dirty, pages, copy) = {
             let s = self.parts.state.borrow();
             let notice = match action {
-                Action::Save(compact, _) => s.edit.save_notice(compact),
+                Action::Save(compact, ..) => s.edit.save_notice(compact),
                 _ if filling => s.edit.fill_notice(),
                 _ => s.edit.comment_notice(),
             };
@@ -748,7 +752,7 @@ impl Desk {
         };
         let signed = matches!(notice, EditNotice::Signed | EditNotice::Certified(_));
         match action {
-            Action::Save(compact, _) => {
+            Action::Save(compact, ..) => {
                 if signed && dirty && (compact || pages || !self.told.get()) {
                     let text = warning(notice, pages, compact, rtl);
                     self.ask(&win, Asked::Save, action, text);
@@ -796,8 +800,8 @@ impl Desk {
                 .unwrap_or(Color::from_rgb_u8(255, 226, 102));
             [c.red(), c.green(), c.blue()]
         };
-        if let Action::Save(compact, decrypt) = action {
-            (self.parts.save)(win, compact, decrypt);
+        if let Action::Save(compact, decrypt, target) = action {
+            with_target(target, || (self.parts.save)(win, compact, decrypt));
             return true;
         }
         let mut s = self.parts.state.borrow_mut();
@@ -1107,7 +1111,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     let f = Rc::clone(&filler);
     win.on_organize_save(move |compact, decrypt| {
         if f.commit() {
-            d.request(Action::Save(compact, decrypt));
+            d.request(Action::Save(compact, decrypt, take_chosen()));
         }
     });
     let d = Rc::clone(&desk);
