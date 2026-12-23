@@ -1609,11 +1609,14 @@ fn run_platform_handoff(
 
 /// Shared updater state bound once to a [`ViewerWindow`] by the single production
 /// window constructor.
+/// Shows how the exports of one file ended.
+pub(crate) type Drain = Rc<dyn Fn()>;
+
 pub(crate) struct WindowUpdaterBinding {
     pub(crate) installing_flag: Arc<AtomicBool>,
     pub(crate) active_exports: Arc<AtomicUsize>,
     /// Tell the window how exports ended, also those of files that are not showing now.
-    pub(crate) export_drains: Rc<RefCell<Vec<Rc<dyn Fn()>>>>,
+    pub(crate) export_drains: Rc<RefCell<Vec<Drain>>>,
     state: Option<Arc<Mutex<UpdateState>>>,
 }
 
