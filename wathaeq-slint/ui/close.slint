@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// The question asked before a window with unsaved changes closes.
+// The question asked before a window with unsaved changes closes, by hand or for an update.
 
 import { Tokens, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
 
@@ -7,8 +7,17 @@ export enum CloseAnswer { save, discard, cancel }
 
 export global CloseQuestion {
     in-out property <bool> open;
+    // An update wants to close the window.
+    in-out property <bool> updating;
+    // Saving would not help: queued files or typed text are not in the document yet.
+    in-out property <bool> unapplied;
     callback answer(CloseAnswer);
-    out property <string> text: Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?";
+    out property <string> text: root.unapplied
+        ? (Tokens.rtl ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد. هل تريد التحديث على أي حال؟"
+                      : "Some files or text are not in the document yet. Update anyway?")
+        : root.updating
+        ? (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
+        : (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?");
 }
 
 export component CloseBar inherits Rectangle {
@@ -24,7 +33,7 @@ export component CloseBar inherits Rectangle {
         focus-on-tab-navigation: false;
         accessible-role: groupbox;
         accessible-label: CloseQuestion.text;
-        init => { if !root.typing { save.focus-button(); } }
+        init => { if !root.typing { first.focus-button(); } }
         key-pressed(e) => {
             if e.text == Key.Escape {
                 CloseQuestion.answer(CloseAnswer.cancel);
@@ -61,18 +70,24 @@ export component CloseBar inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
             }
-            save := IconLabelButton {
+            first := IconLabelButton {
                 primary: true;
-                icon: AppIcons.save;
-                label: Tokens.rtl ? "حفظ" : "Save";
-                clicked => { CloseQuestion.answer(CloseAnswer.save); }
+                icon: CloseQuestion.unapplied ? EditIcons.undo : AppIcons.save;
+                label: CloseQuestion.unapplied
+                    ? (Tokens.rtl ? "العودة إلى المستند" : "Go back")
+                    : (Tokens.rtl ? "حفظ" : "Save");
+                clicked => {
+                    CloseQuestion.answer(CloseQuestion.unapplied ? CloseAnswer.cancel : CloseAnswer.save);
+                }
             }
             IconLabelButton {
-                icon: EditIcons.delete;
-                label: Tokens.rtl ? "عدم الحفظ" : "Don't save";
+                icon: CloseQuestion.unapplied ? AppIcons.import : EditIcons.delete;
+                label: CloseQuestion.unapplied
+                    ? (Tokens.rtl ? "التحديث على أي حال" : "Update anyway")
+                    : (Tokens.rtl ? "عدم الحفظ" : "Don't save");
                 clicked => { CloseQuestion.answer(CloseAnswer.discard); }
             }
-            IconButton {
+            if !CloseQuestion.unapplied: IconButton {
                 icon: AppIcons.close;
                 text: Tokens.rtl ? "إلغاء" : "Cancel";
                 clicked => { CloseQuestion.answer(CloseAnswer.cancel); }
