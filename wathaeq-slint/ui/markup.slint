@@ -589,21 +589,36 @@ export component CommentsPanel inherits Rectangle {
                 // A reply stays here until something else is done, so that Tab reaches its buttons.
                 changed has-focus => { if !self.has-focus && !Markup.replying { Markup.commit(); } }
             }
-            if Markup.replying: Across {
+            // The keys of the page do not reach these buttons, so Escape is answered here.
+            if Markup.replying: FocusScope {
                 height: 28px;
-                spacing: 6px;
-                Rectangle { horizontal-stretch: 1; }
-                IconButton {
-                    icon: AppIcons.close;
-                    text: root.rtl ? "ترك الرد" : "Leave the reply";
-                    clicked => { Markup.leave-reply(); }
+                focus-on-click: false;
+                focus-on-tab-navigation: false;
+                key-pressed(e) => {
+                    if e.text == Key.Escape {
+                        Markup.leave-reply();
+                        root.done();
+                        return accept;
+                    }
+                    return reject;
                 }
-                IconButton {
-                    icon: AppIcons.check;
-                    text: root.rtl ? "إضافة الرد" : "Add the reply";
-                    primary: true;
-                    enabled: root.enabled && Markup.draft != "";
-                    clicked => { Markup.commit(); }
+                Across {
+                    width: 100%;
+                    height: 100%;
+                    spacing: 6px;
+                    Rectangle { horizontal-stretch: 1; }
+                    IconButton {
+                        icon: AppIcons.close;
+                        text: root.rtl ? "ترك الرد" : "Leave the reply";
+                        clicked => { Markup.leave-reply(); }
+                    }
+                    IconButton {
+                        icon: AppIcons.check;
+                        text: root.rtl ? "إضافة الرد" : "Add the reply";
+                        primary: true;
+                        enabled: root.enabled && Markup.draft != "";
+                        clicked => { Markup.commit(); }
+                    }
                 }
             }
             if !Markup.replying && (!root.card.can-edit || !root.card.can-delete): Text {
