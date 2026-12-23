@@ -49,6 +49,9 @@ const PAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
 /// Thumbnail cache cap (12 MiB, matching `Nosos`).
 const THUMB_CACHE_BYTES: usize = 12 * 1024 * 1024;
 
+/// Said when a page cannot be drawn, in English and Arabic.
+const RENDER_FAILED: [&str; 2] = ["Failed to render a page.", "تعذّر عرض إحدى الصفحات."];
+
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -2992,17 +2995,12 @@ fn bind_session_inner(
             if let Some(w) = weak.upgrade() {
                 if updated {
                     w.set_partial_notice(state.borrow().any_visible_partial());
-                    w.set_error_text("".into());
+                    // A page that drew takes back only what a page said, never why a save failed.
+                    if RENDER_FAILED.contains(&w.get_error_text().as_str()) {
+                        w.set_error_text("".into());
+                    }
                 } else if render_failed {
-                    let rtl_now = w.get_rtl();
-                    w.set_error_text(
-                        if rtl_now {
-                            "تعذّر عرض إحدى الصفحات."
-                        } else {
-                            "Failed to render a page."
-                        }
-                        .into(),
-                    );
+                    w.set_error_text(RENDER_FAILED[usize::from(w.get_rtl())].into());
                 }
             }
         });
