@@ -5,7 +5,7 @@
 pub mod sample_form;
 
 use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
-use maktab_kit::update::{Lang, StagedUpdate, TransferError, UpdateConfig, UpdateError};
+use maktab_kit::update::{StagedUpdate, TransferError, UpdateConfig};
 use slint::{
     platform::{PointerEventButton, WindowEvent},
     ComponentHandle, LogicalPosition, LogicalSize, SharedString,
@@ -104,15 +104,6 @@ impl UpdateBackend for NoUpdates {
         _: &AtomicBool,
     ) -> Result<Option<StagedUpdate>, TransferError> {
         Ok(None)
-    }
-    fn handoff(
-        &self,
-        _: &UpdateConfig,
-        _: &StagedUpdate,
-        _: Lang,
-        _: Option<&Path>,
-    ) -> Result<(), UpdateError> {
-        Ok(())
     }
 }
 
