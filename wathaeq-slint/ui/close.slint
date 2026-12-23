@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MPL-2.0
+// The question asked before a window with unsaved changes closes.
+
+import { Tokens, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
+
+export enum CloseAnswer { save, discard, cancel }
+
+export global CloseQuestion {
+    in-out property <bool> open;
+    callback answer(CloseAnswer);
+    out property <string> text: Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?";
+}
+
+export component CloseBar inherits Rectangle {
+    // Someone is typing in a field: taking the focus would drop letters not yet accepted.
+    in property <bool> typing;
+
+    height: CloseQuestion.open ? 42px : 0px;
+    clip: true;
+    if CloseQuestion.open: FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        accessible-role: groupbox;
+        accessible-label: CloseQuestion.text;
+        init => { if !root.typing { save.focus-button(); } }
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                CloseQuestion.answer(CloseAnswer.cancel);
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            background: Tokens.warn-bg;
+            border-width: 1px;
+            border-color: Tokens.warn-border;
+        }
+        FlexboxLayout {
+            width: 100%;
+            height: 100%;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            flex-direction: Tokens.rtl ? row-reverse : row;
+            flex-wrap: no-wrap;
+            cross-axis-alignment: center;
+            StateIcon {
+                state: StateKind.unsaved;
+                text: CloseQuestion.text;
+                size: 16px;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: CloseQuestion.text;
+                color: Tokens.ink;
+                font-size: 12.5px;
+                font-weight: 500;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            save := IconLabelButton {
+                primary: true;
+                icon: AppIcons.save;
+                label: Tokens.rtl ? "حفظ" : "Save";
+                clicked => { CloseQuestion.answer(CloseAnswer.save); }
+            }
+            IconLabelButton {
+                icon: EditIcons.delete;
+                label: Tokens.rtl ? "عدم الحفظ" : "Don't save";
+                clicked => { CloseQuestion.answer(CloseAnswer.discard); }
+            }
+            IconButton {
+                icon: AppIcons.close;
+                text: Tokens.rtl ? "إلغاء" : "Cancel";
+                clicked => { CloseQuestion.answer(CloseAnswer.cancel); }
+            }
+        }
+    }
+}

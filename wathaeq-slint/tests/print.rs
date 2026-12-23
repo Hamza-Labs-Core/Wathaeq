@@ -16,7 +16,7 @@ use wathaeq_core::{merge_sources, Document, Limits, MergeInput};
 use wathaeq_render::{render_checked, RenderOptions};
 use wathaeq_slint::print::{open, Desktop, Paper};
 use wathaeq_slint::{
-    command_name, palette_items, window_editable, PrintState, Session, ViewerWindow,
+    command_name, palette_items, window_editable, CloseQuestion, PrintState, Session, ViewerWindow,
 };
 
 fn sample(lang: &str) -> Vec<u8> {
@@ -329,6 +329,13 @@ fn ctrl_p_prints_and_saves() {
     wait(&ui, |s| s.get_can_save());
     press(&ui, Key::Escape);
     assert!(!state.get_open());
+
+    // Closing with unsaved changes asks where the question can be seen.
+    ui.set_dirty(true);
+    ctrl_p(&ui);
+    assert!(state.get_open());
+    ui.window().dispatch_event(WindowEvent::CloseRequested);
+    assert!(!state.get_open() && ui.global::<CloseQuestion>().get_open());
 }
 
 /// The print window at twice the size, in both languages and appearances.
@@ -367,7 +374,6 @@ fn print_window_captures() {
         });
         ui.invoke_focus_viewer();
         ctrl_p(&ui);
-        let state = ui.global::<PrintState>();
         for (look, dark) in [("dark", true), ("light", false)] {
             ui.set_dark(dark);
             wait(&ui, |s| {
