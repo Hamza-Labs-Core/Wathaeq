@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Tokens, IconButton, IconLabelButton, AppIcons } from "@maktab-kit/kit.slint";
+
+// Things side by side: from the left in English, from the right in Arabic.
+export component Across inherits FlexboxLayout {
+    flex-direction: Tokens.rtl ? row-reverse : row;
+    flex-wrap: no-wrap;
+    alignment: stretch;
+}
+
+// The two answers of a bar, the main one nearer to its question. The main one takes the keyboard.
+export component Answers inherits Across {
+    in property <string> label;
+    callback yes();
+    callback no();
+    spacing: 8px;
+    init => { main.focus-button(); }
+    VerticalLayout {
+        alignment: center;
+        main := IconLabelButton {
+            icon: AppIcons.check;
+            label: root.label;
+            primary: true;
+            clicked => { root.yes(); }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        IconButton {
+            icon: AppIcons.close;
+            text: Tokens.rtl ? "إلغاء" : "Cancel";
+            clicked => { root.no(); }
+        }
+    }
+}

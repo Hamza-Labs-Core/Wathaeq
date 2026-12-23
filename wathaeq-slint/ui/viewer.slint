@@ -4,6 +4,7 @@
 
 import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 import { Slide } from "slide.slint";
+import { Across } from "across.slint";
 
 // The chrome colours come from the Maktab design tokens in Maktab-Kit, which every suite app
 // shares: a host compiles this file with the kit as its `maktab-kit` library (see the README).
@@ -58,13 +59,6 @@ export struct OrganizerCard {
     label: string,
     rotation: int,
     selected: bool,
-}
-
-// Things side by side: from the left in English, from the right in Arabic.
-component Across inherits FlexboxLayout {
-    flex-direction: Tokens.rtl ? row-reverse : row;
-    flex-wrap: no-wrap;
-    alignment: stretch;
 }
 
 // A small text chip for a value, kept as text because the value is the label: an angle, a page
