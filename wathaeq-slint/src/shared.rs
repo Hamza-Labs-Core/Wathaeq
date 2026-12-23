@@ -55,11 +55,12 @@ pub fn in_arabic() -> bool {
 }
 
 /// A version from before the shared settings closed for the update to this one, with these on
-/// screen. They count only where no Maktab app has a choice yet.
+/// screen. They count only where no Maktab app has a choice yet. That version always started light
+/// and in English, whatever the system said, so only dark and Arabic were chosen by someone.
 pub(crate) fn hand_over(dark: bool, rtl: bool) {
     settings::start(Choices {
-        language: Some(if rtl { Language::Arabic } else { Language::English }),
-        theme: Some(if dark { Theme::Dark } else { Theme::Light }),
+        language: rtl.then_some(Language::Arabic),
+        theme: dark.then_some(Theme::Dark),
         ..Choices::default()
     });
 }

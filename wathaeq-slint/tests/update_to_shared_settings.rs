@@ -9,7 +9,9 @@ use wathaeq_slint::{start_settings, window_after_update, ExportTarget};
 
 /// What the versions before the shared settings wrote about a dark window in Arabic.
 const DARK_ARABIC: &str = "1 0 0 0 0 false true false true true false 1 false false false false ";
-/// The same from this version on. Nobody need have chosen what was on screen.
+/// The same about a window nobody changed: light and in English, whatever the system said.
+const UNTOUCHED: &str = "1 0 0 0 0 false true false false false false 1 false false false false ";
+/// Dark and in Arabic, from this version on. Nobody need have chosen what was on screen.
 const SHARED: &str =
     "1 0 0 0 0 false true false true true false 1 false false false false  shared-settings";
 
@@ -70,6 +72,12 @@ fn the_language_and_theme_of_an_older_version_are_handed_over() {
     assert!(arabic && dark);
     assert_eq!(kept.language, Some(Language::Arabic));
     assert_eq!(kept.theme, Some(Theme::Dark));
+}
+
+#[test]
+fn the_defaults_of_an_older_version_are_not_a_choice() {
+    let (_, _, kept) = start_after_update("untouched", None, UNTOUCHED);
+    assert_eq!((kept.language, kept.theme), (None, None));
 }
 
 #[test]
