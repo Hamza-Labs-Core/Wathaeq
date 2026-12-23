@@ -2288,7 +2288,7 @@ mod tests {
         assert!(take_from_lists(&folder, &file("a.pdf")).is_empty());
         let rest = read_list(&list).unwrap();
         assert_eq!((rest.files, rest.current), (left.files[1..].to_vec(), 0));
-        assert_eq!(take_from_lists(&folder, &file("عقد.pdf")), [list.clone()]);
+        assert_eq!(take_from_lists(&folder, &file("عقد.pdf")), std::slice::from_ref(&list));
         assert!(read_list(&list).unwrap().files.is_empty());
 
         // Neither too large nor through a link.
