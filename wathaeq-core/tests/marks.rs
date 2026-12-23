@@ -352,6 +352,95 @@ fn strange_answers_never_hide_a_comment() {
 }
 
 #[test]
+fn a_decision_about_a_new_reply_can_be_saved() {
+    let mut edit = open(&foreign());
+    let first = edit.marks().0[0].id;
+    let date = "D:20261223101500Z";
+    let reply = edit.add_reply(first, "done", "Sara", date).unwrap();
+    assert!(edit.set_review_state(reply, ReviewState::Completed, "Sara", date).unwrap());
+    edit.live_document().unwrap();
+    for mode in [SaveMode::Incremental, SaveMode::Compact] {
+        let again = open(&edit.save_bytes(mode).unwrap());
+        let mark = again.marks().0.into_iter().find(|m| m.text == "done").unwrap();
+        assert_eq!(mark.state, ReviewState::Completed);
+    }
+}
+
+#[test]
+fn a_decision_is_recorded_under_the_name_of_who_made_it() {
+    let date = "D:20261223101500Z";
+    let mut edit = open(&foreign());
+    let id = edit.marks().0[0].id;
+    let said = |edit: &EditSession| {
+        let mark = edit.marks().0.remove(0);
+        (mark.state, mark.state_by)
+    };
+    assert!(edit.set_review_state(id, ReviewState::Accepted, "Omar", date).unwrap());
+    let mut edit = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
+    let id = edit.marks().0[0].id;
+    assert!(!edit.set_review_state(id, ReviewState::Accepted, "Omar", date).unwrap());
+    for state in [ReviewState::Rejected, ReviewState::Accepted] {
+        assert!(edit.set_review_state(id, state, " Sara ", date).unwrap());
+        assert_eq!(said(&edit), (state, "Sara".into()));
+    }
+    let again = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
+    assert_eq!(said(&again), (ReviewState::Accepted, "Sara".into()));
+    // A canceled comment is written the way the standard spells it.
+    assert!(edit.set_review_state(id, ReviewState::Cancelled, "Sara", date).unwrap());
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    assert!(contains(&saved, "/State (Cancelled)"));
+    assert_eq!(said(&open(&saved)), (ReviewState::Cancelled, "Sara".into()));
+}
+
+#[test]
+fn what_the_list_shows_is_what_a_save_keeps() {
+    let text = |more: &str| {
+        format!("<< /Type /Annot /Subtype /Text /Rect [0 0 20 20] {more} >>")
+    };
+    let content = stream("BT /F1 20 Tf 40 200 Td (Marked words) Tj ET");
+    let bytes = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        PAGES,
+        &page("/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R]"),
+        &content,
+        FONT,
+        &text("/Contents (first)"),
+        &text("/IRT 6 0 R /StateModel (Review) /State (Accepted)"),
+        &text("/IRT 7 0 R /Contents (to the decision)"),
+        &text("/IRT 6 0 R /F 2 /Contents (hidden)"),
+        &text("/IRT 9 0 R /Contents (to the hidden one)"),
+        // About the hidden comment, not about the first one.
+        &text("/IRT 9 0 R /StateModel (Review) /State (Rejected)"),
+        &text("/IRT 6 0 R /RT /Group /Contents (grouped)"),
+        &text("/Contents (other)"),
+    ]);
+    let texts = |edit: &EditSession| -> Vec<String> {
+        edit.marks().0.into_iter().map(|m| m.text).collect()
+    };
+    let mut edit = open(&bytes);
+    let marks = edit.marks().0;
+    let shown = ["first", "to the decision", "to the hidden one", "grouped", "other"];
+    assert_eq!(texts(&edit), shown);
+    assert_eq!(marks[0].state, ReviewState::Accepted);
+    assert!(marks[1..3].iter().all(|m| m.answers == Some(marks[0].id)));
+    for (i, m) in marks.iter().enumerate() {
+        let reply = edit.add_reply(m.id, &format!("new {i}"), "Sara", "").unwrap();
+        edit.set_review_state(m.id, ReviewState::Rejected, "Sara", "").unwrap();
+        edit.set_review_state(reply, ReviewState::Completed, "Sara", "").unwrap();
+    }
+    assert_eq!(texts(&edit).len(), 10);
+    assert_eq!(texts(&open(&edit.save_bytes(SaveMode::Incremental).unwrap())), texts(&edit));
+    assert_eq!(edit.replies(marks[0].id).len(), 7);
+    edit.delete_mark(marks[0].id).unwrap();
+    assert_eq!(texts(&edit), ["other", "new 4"]);
+    for mode in [SaveMode::Incremental, SaveMode::Compact] {
+        assert_eq!(texts(&open(&edit.save_bytes(mode).unwrap())), ["other", "new 4"]);
+    }
+    assert!(edit.undo());
+    assert_eq!(texts(&edit).len(), 10);
+}
+
+#[test]
 fn turned_and_cropped_pages_put_marks_where_they_are_seen() {
     for rotate in [0, 90, 180, 270] {
         let content = stream("BT /F1 20 Tf 60 200 Td (Marked words) Tj ET");

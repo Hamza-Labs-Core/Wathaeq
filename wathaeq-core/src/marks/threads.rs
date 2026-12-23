@@ -8,8 +8,8 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::writer::{PdfBuilder, PdfVal};
-use hayro_syntax::object::Dict as HDict;
-use std::collections::HashMap;
+use hayro_syntax::object::{Dict as HDict, Name as HName};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// What was decided about a comment.
@@ -80,39 +80,119 @@ impl Decision {
     }
 }
 
+/// What an annotation of the page names, whatever kind it is.
+pub(super) struct Link {
+    index: usize,
+    object: Option<u32>,
+    answers: Option<u32>,
+    grouped: bool,
+    decision: bool,
+    popup: Option<u32>,
+    /// The comment this is the pop-up window of.
+    parent: Option<u32>,
+}
+
+impl Link {
+    pub(super) fn read(index: usize, object: Option<u32>, dict: &HDict<'_>) -> Self {
+        let name = |key: &[u8]| dict.get::<HName<'_>>(key);
+        let number = |key: &[u8]| dict.get_ref(key).map(|r| r.obj_number);
+        Self {
+            index,
+            object,
+            answers: number(b"IRT"),
+            grouped: name(b"RT").is_some_and(|n| n.as_ref() == b"Group"),
+            decision: dict.contains_key(b"StateModel"),
+            popup: number(b"Popup"),
+            parent: name(b"Subtype")
+                .filter(|n| n.as_ref() == b"Popup")
+                .and_then(|_| number(b"Parent")),
+        }
+    }
+}
+
+/// Every entry that goes when those at `deleted` do, themselves included: whatever answers them,
+/// also through a decision or a hidden comment, and their pop-up windows. The list and the save
+/// both go by this.
+pub(super) fn taken_along(links: &[Link], deleted: &BTreeSet<usize>) -> BTreeSet<usize> {
+    let mut answering: HashMap<u32, Vec<&Link>> = HashMap::new();
+    for link in links {
+        // An entry can be there twice, so it follows its own object as well.
+        for to in [link.object, link.answers, link.parent]
+            .into_iter()
+            .flatten()
+        {
+            answering.entry(to).or_default().push(link);
+        }
+    }
+    let mut found = deleted.clone();
+    let mut next: Vec<&Link> = links.iter().filter(|l| found.contains(&l.index)).collect();
+    while let Some(link) = next.pop() {
+        for gone in [link.object, link.popup].into_iter().flatten() {
+            for more in answering.remove(&gone).unwrap_or_default() {
+                if found.insert(more.index) {
+                    next.push(more);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// What an object of the page is, when following answers.
+enum Stop {
+    Listed(usize),
+    Decision,
+    Hidden,
+}
+
 /// Who answers whom on one page of the file.
 pub(super) struct Threads<'a> {
     comments: &'a [Existing],
     decisions: &'a [Decision],
     /// What an object number stands for, with what it answers.
-    links: HashMap<u32, (Option<usize>, Option<u32>)>,
+    links: HashMap<u32, (Stop, Option<u32>)>,
 }
 
 impl<'a> Threads<'a> {
-    pub(super) fn new(comments: &'a [Existing], decisions: &'a [Decision]) -> Self {
-        let own = comments
+    pub(super) fn new(comments: &'a [Existing], decisions: &'a [Decision], links: &[Link]) -> Self {
+        let listed: HashSet<usize> = comments.iter().map(|e| e.index).collect();
+        let links = links
             .iter()
-            .filter_map(|e| Some((e.object?, (Some(e.index), e.reply_to()))));
-        let decided = decisions
-            .iter()
-            .filter_map(|d| Some((d.object?, (None, d.answers))));
+            .filter_map(|l| {
+                let stop = if listed.contains(&l.index) {
+                    Stop::Listed(l.index)
+                } else if l.decision {
+                    Stop::Decision
+                } else {
+                    Stop::Hidden
+                };
+                let up = l.answers.filter(|_| l.decision || !l.grouped);
+                Some((l.object?, (stop, up)))
+            })
+            .collect();
         Self {
             comments,
             decisions,
-            links: own.chain(decided).collect(),
+            links,
         }
     }
 
-    /// Follow answers up from object `from`, to the next comment or to the first one. Decisions
-    /// in between count for neither. A circle leads nowhere.
+    /// Follow answers up from object `from`, to the next comment or to the first one that is
+    /// listed. Decisions in between count for neither. A circle leads nowhere.
     fn climb(&self, from: Option<u32>, first: bool) -> Option<usize> {
         let (mut at, mut found) = (from, None);
         for _ in 0..DEEPEST {
-            let Some((index, up)) = at.and_then(|n| self.links.get(&n)) else {
+            let Some((stop, up)) = at.and_then(|n| self.links.get(&n)) else {
                 return found;
             };
-            found = index.or(found);
-            if index.is_some() && !first {
+            match stop {
+                Stop::Listed(index) => found = Some(*index),
+                Stop::Decision => {}
+                // What was decided about a hidden comment says nothing about the one above it.
+                Stop::Hidden if !first => return None,
+                Stop::Hidden => {}
+            }
+            if found.is_some() && !first {
                 return found;
             }
             at = *up;
@@ -336,7 +416,8 @@ impl EditSession {
         })
     }
 
-    /// Say what was decided about a comment, as an undoable edit. Returns whether that is new.
+    /// Say what was decided about a comment, as an undoable edit. Returns whether that is new. It
+    /// is also new when somebody else had decided the same.
     pub fn set_review_state(
         &mut self,
         id: MarkId,
@@ -344,7 +425,10 @@ impl EditSession {
         author: &str,
         date: &str,
     ) -> Result<bool> {
-        if self.discussed(id)?.state == state {
+        let said = |m: &Mark| {
+            m.state == state && (state == ReviewState::None || m.state_by == author.trim())
+        };
+        if said(&self.discussed(id)?) {
             return Ok(false);
         }
         let text = match author.trim() {
@@ -365,7 +449,7 @@ impl EditSession {
             });
             marks.added.pop()
         };
-        let back = self.find_mark(id).is_some_and(|m| m.state == state);
+        let back = self.find_mark(id).is_some_and(|m| said(&m));
         if let Some(added) = before.filter(|_| !back) {
             Arc::make_mut(&mut self.current.marks).added.push(added);
         }

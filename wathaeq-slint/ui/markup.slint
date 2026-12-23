@@ -29,7 +29,7 @@ export struct MarkCard {
     can-answer: bool,
     // It answers the comment above it.
     reply: bool,
-    // 0 none, 1 accepted, 2 rejected, 3 completed, 4 cancelled
+    // 0 none, 1 accepted, 2 rejected, 3 completed, 4 canceled
     state: int,
     state-by: string,
 }
@@ -89,6 +89,7 @@ export global Markup {
     // Start a reply to a comment, or leave the one that is being written.
     callback reply(int);
     callback leave-reply();
+    // The card, and what was pressed. Pressing one's own decision again takes it back.
     callback set-state(int, int);
     // 0 cancel, 1 the main answer, 2 the other one.
     callback answer(int);
@@ -113,7 +114,7 @@ export global Markup {
         return state == 1 ? (rtl ? "مقبول" : "Accepted")
             : state == 2 ? (rtl ? "مرفوض" : "Rejected")
             : state == 3 ? (rtl ? "مكتمل" : "Completed")
-            : state == 4 ? (rtl ? "ملغى" : "Cancelled")
+            : state == 4 ? (rtl ? "ملغى" : "Canceled")
             : "";
     }
     // Press a tool: mark what is selected at once, or pick the tool up and put it down.
@@ -129,8 +130,11 @@ global MarkIcons {
     out property <IconShape> accepted: { path: "M10 2.75 A7.25 7.25 0 1 1 9.99 2.75 Z M6.5 10.25 L9 12.75 L13.5 7.75" };
     out property <IconShape> rejected: { path: "M10 2.75 A7.25 7.25 0 1 1 9.99 2.75 Z M7.25 7.25 L12.75 12.75 M12.75 7.25 L7.25 12.75" };
     out property <IconShape> completed: { path: "M2.5 10.5 L6 14 L12.5 6.5 M9.5 13 L10.5 14 L17.5 6.5" };
+    out property <IconShape> canceled: { path: "M10 2.75 A7.25 7.25 0 1 1 9.99 2.75 Z M6.75 10 H13.25" };
     pure public function state(state: int) -> IconShape {
-        return state == 1 ? self.accepted : state == 3 ? self.completed : self.rejected;
+        return state == 1 ? self.accepted
+            : state == 2 ? self.rejected
+            : state == 3 ? self.completed : self.canceled;
     }
     pure public function of(kind: int) -> IconShape {
         return kind == 1 ? self.highlight
@@ -416,7 +420,6 @@ export component CommentsPanel inherits Rectangle {
 
     private property <bool> editing: Markup.selected >= 0 && Markup.selected < Markup.cards.length;
     private property <MarkCard> card: Markup.cards[max(0, Markup.selected)];
-    private property <[int]> no-states;
 
     background: Tokens.panel;
     clip: true;
@@ -510,32 +513,12 @@ export component CommentsPanel inherits Rectangle {
                     color: Tokens.ink;
                     vertical-alignment: center;
                 }
-                if Markup.replying: IconButton {
-                    icon: AppIcons.close;
-                    text: root.rtl ? "ترك الرد" : "Leave the reply";
-                    clicked => { Markup.leave-reply(); }
-                }
-                if Markup.replying: IconButton {
-                    icon: AppIcons.check;
-                    text: root.rtl ? "إضافة الرد" : "Add the reply";
-                    primary: true;
-                    enabled: root.enabled && Markup.draft != "";
-                    clicked => { Markup.commit(); }
-                }
                 if !Markup.replying && root.card.can-answer: IconButton {
                     icon: MailIcons.reply;
                     directional: true;
                     text: root.rtl ? "رد" : "Reply";
                     enabled: root.enabled;
                     clicked => { Markup.reply(Markup.selected); }
-                }
-                for state in Markup.replying || !root.card.can-answer ? root.no-states : [1, 2, 3]: IconButton {
-                    icon: MarkIcons.state(state);
-                    text: Markup.state-name(state, root.rtl);
-                    enabled: root.enabled;
-                    checked: root.card.state == state;
-                    // A second press takes it back.
-                    clicked => { Markup.set-state(Markup.selected, root.card.state == state ? 0 : state); }
                 }
                 if !Markup.replying: IconButton {
                     icon: EditIcons.delete;
@@ -546,6 +529,18 @@ export component CommentsPanel inherits Rectangle {
                         Markup.remove(Markup.selected);
                         root.done();
                     }
+                }
+            }
+            if root.card.can-answer && !Markup.replying: Across {
+                height: 28px;
+                alignment: start;
+                spacing: 6px;
+                for state in [1, 2, 3, 4]: IconButton {
+                    icon: MarkIcons.state(state);
+                    text: Markup.state-name(state, root.rtl);
+                    enabled: root.enabled;
+                    checked: root.card.state == state;
+                    clicked => { Markup.set-state(Markup.selected, state); }
                 }
             }
             if root.card.can-recolor && !Markup.replying: Across {
@@ -580,7 +575,25 @@ export component CommentsPanel inherits Rectangle {
                     return reject;
                 }
                 changed asked => { self.focus(); }
-                changed has-focus => { if !self.has-focus { Markup.commit(); } }
+                // A reply stays here until something else is done, so that Tab reaches its buttons.
+                changed has-focus => { if !self.has-focus && !Markup.replying { Markup.commit(); } }
+            }
+            if Markup.replying: Across {
+                height: 28px;
+                spacing: 6px;
+                Rectangle { horizontal-stretch: 1; }
+                IconButton {
+                    icon: AppIcons.close;
+                    text: root.rtl ? "ترك الرد" : "Leave the reply";
+                    clicked => { Markup.leave-reply(); }
+                }
+                IconButton {
+                    icon: AppIcons.check;
+                    text: root.rtl ? "إضافة الرد" : "Add the reply";
+                    primary: true;
+                    enabled: root.enabled && Markup.draft != "";
+                    clicked => { Markup.commit(); }
+                }
             }
             if !Markup.replying && (!root.card.can-edit || !root.card.can-delete): Text {
                 horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;

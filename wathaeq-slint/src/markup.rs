@@ -1146,8 +1146,14 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     let d = Rc::clone(&desk);
     ui.on_set_state(move |row, state| {
         let state = usize::try_from(state).ok().and_then(|i| STATES.get(i));
-        if let (Some(id), Some(state)) = (d.id_at(row), state) {
-            d.request(Action::State(id, *state));
+        if let (Some(id), Some(mut state)) = (d.id_at(row), state.copied()) {
+            let Some(win) = d.weak.upgrade() else { return };
+            let author = win.global::<Markup>().get_author();
+            let own = |m: &&Mark| m.id == id && m.state == state && m.state_by == author.trim();
+            if d.parts.state.borrow().markup.list.iter().any(|m| own(&m)) {
+                state = ReviewState::None;
+            }
+            d.request(Action::State(id, state));
         }
     });
     let d = Rc::clone(&desk);
