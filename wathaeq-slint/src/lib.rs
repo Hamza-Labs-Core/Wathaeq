@@ -16,12 +16,15 @@ mod close;
 mod forms;
 mod layout;
 mod markup;
+mod numbering;
 mod paper;
+mod parts;
 mod sign;
 mod tabs;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
+pub use parts::PartsWriter;
 pub use tabs::TabSet;
 pub mod update;
 
@@ -2012,6 +2015,20 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         true,
     ),
     (
+        "page-numbers",
+        "Page numbers, headers and footers",
+        "أرقام الصفحات والترويسات والتذييلات",
+        "",
+        false,
+    ),
+    (
+        "split",
+        "Extract pages or split the file",
+        "استخراج صفحات أو تقسيم الملف",
+        "",
+        false,
+    ),
+    (
         "save-mode",
         "Switch incremental / compact save",
         "تبديل وضع الحفظ (تراكمي / مضغوط)",
@@ -2131,12 +2148,13 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 5] = [
+const TAB_COMMANDS: [&str; 6] = [
     "open",
     "close-tab",
     "next-tab",
     "previous-tab",
     "reopen-tabs",
+    "split",
 ];
 
 /// [`palette_rows`] over all of the viewer's commands.
@@ -4131,6 +4149,7 @@ fn bind_session(
         })
     };
     layout::bind(win, &state);
+    numbering::bind(win, &state, &refresh_reader, &installing_flag);
     markup::bind(
         win,
         markup::Parts {

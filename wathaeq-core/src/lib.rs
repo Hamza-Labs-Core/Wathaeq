@@ -21,7 +21,9 @@ pub mod logging;
 pub mod marks;
 pub mod outline;
 pub mod overlay;
+mod page_text;
 pub mod pages;
+pub mod parts;
 pub mod preflight;
 mod reading;
 pub mod search;
@@ -64,6 +66,7 @@ pub use pages::{
     AtomicInsertSource, BookmarkSpec, CropSpec, EditSession, EditablePageSummary, MergeInput,
     OverlayLayer, PageBoxes, PageLabelRange, PageLabelStyle, PageSize, PdfBox,
 };
+pub use parts::{plan_parts, split_document, Part, SplitBy};
 pub use preflight::{preflight_page, PreflightReport, PreflightViolation};
 pub use search::{find_matches, find_matches_bounded, normalize_for_search, SearchMatch};
 pub use security::{

@@ -30,6 +30,7 @@
 
 mod edited_copy;
 mod open_files;
+mod parts;
 mod signing;
 
 use edited_copy::EditedCopy;
@@ -1982,6 +1983,7 @@ fn run() -> ExitCode {
             Ok((win, tabs)) => {
                 signing::wire(&win);
                 open_files::wire(&win, &tabs);
+                tabs.set_parts_writer(Arc::new(parts::BesideSource));
                 win.on_link(|target| {
                     open_external_link_safely(target.as_str());
                 });
