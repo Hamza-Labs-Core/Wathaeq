@@ -350,19 +350,19 @@ fn arabic_starts_from_the_right() {
             // True when the first of two controls comes first in the reading direction.
             let before = |a, b| (x(a) < x(b)) != rtl;
             let sidebar = name("Sidebar", "الشريط الجانبي");
-            let search = name("Find in document (Ctrl+F)", "بحث في المستند (Ctrl+F)");
+            let search = name("Find in document", "بحث في المستند");
             assert!(before(sidebar, search));
             assert!(before(search, name("About Wathaeq", "حول وثائق")));
             assert!(before(
-                name("Previous page (PgUp)", "الصفحة السابقة (PgUp)"),
-                name("Next page (PgDn)", "الصفحة التالية (PgDn)")
+                name("Previous page", "الصفحة السابقة"),
+                name("Next page", "الصفحة التالية")
             ));
 
             ui.set_organize_mode(true);
             pump();
-            let undo = name("Undo (Ctrl+Z)", "تراجع (Ctrl+Z)");
+            let undo = name("Undo", "تراجع");
             assert!(before(name("Select pages", "تحديد صفحات"), undo));
-            assert!(before(undo, name("Redo (Ctrl+Y)", "إعادة (Ctrl+Y)")));
+            assert!(before(undo, name("Redo", "إعادة")));
             let (left, y, width) = widest(ui.window(), name("Opacity", "درجة العتامة"));
             assert!(width > 100., "{width}");
             // Short rows start at the same edge as the wide ones.
