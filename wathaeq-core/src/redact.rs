@@ -101,6 +101,8 @@ impl fmt::Display for RedactError {
 impl std::error::Error for RedactError {}
 
 type Outcome<T> = std::result::Result<T, RedactError>;
+/// The number of an object, if it has one of its own, and what it holds.
+type Form = (Option<(u32, u16)>, PdfVal);
 
 /// [`EditSession::redact`] for a document that is already open. The new file gets `protection`.
 pub fn redact(
@@ -481,7 +483,7 @@ impl<'a> Change<'a> {
     }
 
     /// The form of the document, and its own object number when it has one.
-    fn form(&self) -> Outcome<Option<(Option<(u32, u16)>, PdfVal)>> {
+    fn form(&self) -> Outcome<Option<Form>> {
         let root = self.xref().root_id();
         let Some(root) = self.dict(root.obj_number, checked_pdf_gen(root.gen_number)?)? else {
             return Ok(None);

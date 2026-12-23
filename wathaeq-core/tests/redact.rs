@@ -468,7 +468,8 @@ fn arabic_text_is_taken_out() {
     };
     let new = edit.redact(&[area], false).unwrap();
     assert!(new.counts.letters >= 10);
-    assert_eq!(text(&new.bytes, 0).trim(), "body");
+    // The page number at the bottom was not marked.
+    assert_eq!(text(&new.bytes, 0).trim(), "body\n1 / 1");
     assert!(!has(&new.bytes, "الحساب"));
 }
 
