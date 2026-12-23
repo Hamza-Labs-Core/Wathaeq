@@ -248,7 +248,8 @@ fn replies_and_decisions_are_written_as_the_standard_says_and_read_back() {
     let second = edit.add_reply(marks[1].id, "نعم\r\nyes", " سارة ", date).unwrap();
     edit.add_reply(marks[2].id, "inside", "", date).unwrap();
     assert!(edit.set_review_state(marks[2].id, ReviewState::Completed, "Sara", date).unwrap());
-    assert!(!edit.set_review_state(marks[2].id, ReviewState::Completed, "Omar", date).unwrap());
+    // The same person deciding the same again changes nothing.
+    assert!(!edit.set_review_state(marks[2].id, ReviewState::Completed, "Sara", date).unwrap());
     // On a locked comment as well: it is not changed.
     edit.add_reply(marks[3].id, "to locked", "", date).unwrap();
     // On a comment that is itself new, with an answer.

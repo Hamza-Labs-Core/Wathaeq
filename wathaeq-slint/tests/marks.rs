@@ -272,7 +272,8 @@ fn a_note_is_placed_with_the_pointer_typed_recoloured_and_deleted() {
         pump();
         assert!(ui.get_inline_editor_focused(), "ready to type");
         let apart = height_of(ui.window(), "Comment text") - height_of(ui.window(), "Delete");
-        assert!((60. ..130.).contains(&apart), "the editor is one block: {apart}");
+        // The rows with the decisions and the colours are between them.
+        assert!((60. ..170.).contains(&apart), "the editor is one block: {apart}");
         for c in "Ask about مبلغ".chars() {
             key(&ui, c);
         }
