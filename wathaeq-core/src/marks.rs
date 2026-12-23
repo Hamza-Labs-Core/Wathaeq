@@ -186,11 +186,13 @@ struct Change {
 pub(crate) struct Marks {
     added: Vec<Added>,
     changed: BTreeMap<(usize, usize, usize), Change>,
+    /// Values filled into form fields.
+    pub(crate) entries: crate::forms::Entries,
 }
 
 impl Marks {
     pub(crate) fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.changed.is_empty()
+        self.added.is_empty() && self.changed.is_empty() && self.entries.is_empty()
     }
 
     fn sources(&self) -> BTreeSet<usize> {
@@ -198,6 +200,7 @@ impl Marks {
             .iter()
             .map(|a| a.source)
             .chain(self.changed.keys().map(|k| k.0))
+            .chain(self.entries.sources())
             .collect()
     }
 }
@@ -807,6 +810,14 @@ fn apply_to_source(
         }
         updates.insert(page_ref.0, dict);
     }
+    crate::forms::write_entries(
+        doc,
+        source,
+        &marks.entries,
+        &mut builder,
+        &mut updates,
+        &mut gens,
+    )?;
     for (&id, val) in builder.objects() {
         updates.insert(id, val.clone());
     }
@@ -851,7 +862,7 @@ fn appendable(doc: &Document) -> bool {
 
 impl EditSession {
     /// The source page that holds the annotations of the page at `index`.
-    fn mark_target(&self, index: usize) -> Result<Option<(usize, usize)>> {
+    pub(crate) fn mark_target(&self, index: usize) -> Result<Option<(usize, usize)>> {
         let slot = self
             .current
             .pages
@@ -959,7 +970,7 @@ impl EditSession {
         self.repaired
     }
 
-    fn ensure_markable(&mut self, source: usize) -> Result<()> {
+    pub(crate) fn ensure_markable(&mut self, source: usize) -> Result<()> {
         let doc = Arc::clone(&self.sources[source]);
         ensure_not_truncated(&doc, "add comments")?;
         if doc.security_report().encryption.encrypted {

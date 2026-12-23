@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Filling in forms: what is read, what is written, what is refused.
+
+use std::sync::Arc;
+use wathaeq_core::{
+    EditNotice, EditSession, FieldFormat, FieldKind, FieldProblem, FieldValue, FormField, Limits,
+    SaveMode,
+};
+
+fn font() -> Arc<[u8]> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../wathaeq-slint/tests/NotoNaskhArabic.ttf");
+    std::fs::read(path).unwrap().into()
+}
+
+/// A small PDF from object bodies 1.., with a classic xref table.
+fn pdf(objects: &[String]) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut table = String::from("0000000000 65535 f \n");
+    for (i, body) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let (start, size) = (out.len(), objects.len() + 1);
+    out.extend_from_slice(
+        format!("xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n")
+            .as_bytes(),
+    );
+    out
+}
+
+/// One page whose fields are objects 5.. and whose AcroForm has `acro` added.
+fn form(acro: &str, page: &str, annots: usize, fields: &[&str]) -> Vec<u8> {
+    let refs: String = (0..annots).map(|i| format!("{} 0 R ", i + 5)).collect();
+    let mut objects = vec![
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{refs}] /DA (/Helv 0 Tf 0 g) \
+             /DR << /Font << /Helv 4 0 R >> >> /Kept (yes) {acro} >> >>"
+        ),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [{refs}] {page} >>"
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+    ];
+    objects.extend(fields.iter().map(|f| f.to_string()));
+    pdf(&objects)
+}
+
+fn open(bytes: &[u8]) -> EditSession {
+    EditSession::open(bytes.to_vec(), Limits::standalone()).unwrap()
+}
+
+fn field<'a>(fields: &'a [FormField], label: &str) -> &'a FormField {
+    fields
+        .iter()
+        .find(|f| f.label == label)
+        .unwrap_or_else(|| panic!("no field {label}"))
+}
+
+fn fill(edit: &mut EditSession, label: &str, value: FieldValue) -> Result<bool, FieldProblem> {
+    let id = field(&edit.form().fields, label).id;
+    edit.fill_field(id, value, &font()).unwrap()
+}
+
+fn text(t: &str) -> FieldValue {
+    FieldValue::Text(t.into())
+}
+
+fn contains(bytes: &[u8], needle: &str) -> bool {
+    bytes
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
+}
+
+const NAME: &str = "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /TU (Full name) /Ff 2 \
+     /Rect [20 250 220 270] /MK << /BC [0 0 0] /BG [1 1 1] >> /RV (old) /Custom 7 >>";
+
+fn all_kinds() -> Vec<u8> {
+    form(
+        "",
+        "",
+        9,
+        &[
+            NAME,
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (when) /Rect [20 220 220 240] \
+             /AA << /F << /S /JavaScript /JS (AFDate_FormatEx\\(\"dd/mm/yyyy\"\\);) >> >> >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [20 190 34 204] /AS /Off \
+             /AP << /N << /Ja 4 0 R /Off 4 0 R >> >> >>",
+            "<< /Type /Annot /Subtype /Widget /Parent 14 0 R /Rect [20 160 34 174] /AS /b >>",
+            "<< /Type /Annot /Subtype /Widget /Parent 14 0 R /Rect [40 160 54 174] /AS /Off >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (city) /V (dxb) \
+             /Rect [20 130 220 150] /Opt [[(dxb) (Dubai)] [(cai) (Cairo)]] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 2097152 /T (days) \
+             /Rect [20 60 120 120] /Opt [(Sunday) (Monday) (Tuesday)] /I [1] /V (Monday) >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /Ff 1 /T (locked) /V (fixed) \
+             /Rect [240 250 380 270] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /Ff 4096 /T (notes) /DV (start) /V (start) \
+             /Rect [240 60 380 240] >>",
+            "<< /FT /Btn /Ff 32768 /T (size) /V /Off /Kids [8 0 R 9 0 R] >>",
+        ],
+    )
+}
+
+#[test]
+fn every_kind_of_field_is_filled_in_and_read_back() {
+    let bytes = all_kinds();
+    let mut edit = open(&bytes);
+    let before = edit.form();
+    assert_eq!(before.fields.len(), 8);
+    let name = field(&before.fields, "Full name");
+    assert!(name.required && name.is_empty() && name.described);
+    let size = field(&before.fields, "size");
+    assert_eq!((size.kind, size.widgets.len()), (FieldKind::Radio, 2));
+    let city = field(&before.fields, "city");
+    assert_eq!((city.kind, city.text.as_str()), (FieldKind::Combo, "Dubai"));
+    assert_eq!(field(&before.fields, "days").items, [1]);
+    assert_eq!(
+        field(&before.fields, "when").format,
+        FieldFormat::Date("dd/mm/yyyy".into())
+    );
+    assert_eq!(before.order.len(), 8, "every box but the locked one");
+
+    assert_eq!(fill(&mut edit, "Full name", text("سارة Ahmed (2)")), Ok(true));
+    assert_eq!(fill(&mut edit, "when", text("5-3-27")), Ok(true));
+    assert_eq!(fill(&mut edit, "agree", FieldValue::On(Some(0))), Ok(true));
+    assert_eq!(fill(&mut edit, "size", FieldValue::On(Some(1))), Ok(true));
+    assert_eq!(fill(&mut edit, "city", text("Cairo")), Ok(true));
+    assert_eq!(fill(&mut edit, "days", FieldValue::Items(vec![2, 0])), Ok(true));
+    assert_eq!(fill(&mut edit, "notes", text("one\r\ntwo")), Ok(true));
+    assert_eq!(fill(&mut edit, "notes", text("one\ntwo")), Ok(false));
+
+    let out = edit.save_bytes(SaveMode::Incremental).unwrap();
+    assert!(out.starts_with(&bytes), "the original stays at the front");
+    let added = &out[bytes.len()..];
+    assert!(contains(added, "/Custom 7"), "what is not understood stays");
+    assert!(!contains(added, "/RV"), "the old formatted twin is gone");
+    assert!(contains(added, "(cai)"), "the stored value, not the shown one");
+    assert!(contains(added, "/Ja"), "the box's own name for on");
+    assert!(contains(added, "/FontFile2"));
+    assert!(added.len() < 40_000, "only the letters used: {}", added.len());
+
+    for saved in [out, edit.save_bytes(SaveMode::Compact).unwrap()] {
+        let form = open(&saved).form();
+        let get = |l: &str| field(&form.fields, l).clone();
+        assert_eq!(get("Full name").text, "سارة Ahmed (2)");
+        assert_eq!(get("when").text, "05/03/2027");
+        assert_eq!(get("agree").on, Some(0));
+        assert_eq!(get("size").on, Some(1));
+        assert_eq!(get("city").text, "Cairo");
+        assert_eq!(get("days").items, [0, 2]);
+        assert_eq!(get("notes").text, "one\ntwo");
+        assert_eq!(get("locked").text, "fixed");
+    }
+}
+
+#[test]
+fn wrong_values_are_explained_and_change_nothing() {
+    let mut edit = open(&all_kinds());
+    assert_eq!(
+        fill(&mut edit, "when", text("31/02/2027")),
+        Err(FieldProblem::Date("dd/mm/yyyy".into()))
+    );
+    assert_eq!(fill(&mut edit, "locked", text("x")), Err(FieldProblem::ReadOnly));
+    assert_eq!(fill(&mut edit, "city", text("Paris")), Err(FieldProblem::ReadOnly));
+    assert_eq!(fill(&mut edit, "Full name", text("漢")), Err(FieldProblem::Letter('漢')));
+    assert!(!edit.is_dirty());
+}
+
+#[test]
+fn undo_redo_and_clear_go_through_whole_steps() {
+    let mut edit = open(&all_kinds());
+    fill(&mut edit, "Full name", text("A")).unwrap();
+    fill(&mut edit, "Full name", text("B")).unwrap();
+    assert!(edit.undo());
+    assert_eq!(field(&edit.form().fields, "Full name").text, "A");
+    assert!(edit.redo());
+    fill(&mut edit, "notes", text("changed")).unwrap();
+    assert!(edit.clear_form(&font()).unwrap());
+    let form = edit.form();
+    assert!(field(&form.fields, "Full name").is_empty());
+    assert!(field(&form.fields, "city").is_empty());
+    assert_eq!(field(&form.fields, "notes").text, "start", "its starting value");
+    assert_eq!(field(&form.fields, "locked").text, "fixed");
+    assert!(!edit.clear_form(&font()).unwrap(), "nothing left to clear");
+    let again = open(&edit.save_bytes(SaveMode::Incremental).unwrap()).form();
+    assert!(field(&again.fields, "city").is_empty());
+    assert!(field(&again.fields, "days").is_empty());
+    assert!(edit.undo());
+    assert_eq!(field(&edit.form().fields, "Full name").text, "B");
+}
+
+#[test]
+fn filled_text_is_drawn_and_can_be_read_from_the_page() {
+    let mut edit = open(&all_kinds());
+    fill(&mut edit, "Full name", text("سلام")).unwrap();
+    let out = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let live = open(&out);
+    let doc = live.live_document().unwrap();
+    let info = doc.raw_pdf();
+    // The saved appearance maps its shaped letters back to the typed ones.
+    let xref = info.xref();
+    let maps: Vec<String> = (1..200)
+        .filter_map(|n| {
+            xref.get::<hayro_syntax::object::Stream<'_>>(
+                hayro_syntax::object::ObjectIdentifier::new(n, 0),
+            )
+        })
+        .filter_map(|s| s.decoded().ok().map(|d| String::from_utf8_lossy(&d).into_owned()))
+        .filter(|s| s.contains("beginbfchar"))
+        .collect();
+    assert_eq!(maps.len(), 1, "one font for the whole form");
+    for letter in ["0633", "0645"] {
+        assert!(maps[0].contains(letter), "{letter}");
+    }
+}
+
+#[test]
+fn turned_boxes_comb_cells_and_damaged_settings_are_drawn() {
+    let bytes = form(
+        "",
+        "",
+        4,
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (turned) /Rect [20 100 40 280] \
+             /MK << /R 90 >> >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /Ff 16777216 /MaxLen 4 /T (cells) \
+             /Rect [60 250 160 270] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (odd) /DA (/None -1e99 Tf x y z rg) \
+             /MK 5 /BS 6 /Q 9 /MaxLen -3 /Rect [60 200 160 220] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /Ff 4096 /T (tiny) /Rect [60 180 63 183] >>",
+        ],
+    );
+    let mut edit = open(&bytes);
+    assert_eq!(fill(&mut edit, "turned", text("sideways")), Ok(true));
+    assert_eq!(fill(&mut edit, "cells", text("12345")), Ok(true));
+    assert_eq!(field(&edit.form().fields, "cells").text, "1234", "no more than fit");
+    assert_eq!(fill(&mut edit, "odd", text("ok")), Ok(true));
+    assert_eq!(fill(&mut edit, "tiny", text(&"many words ".repeat(400))), Ok(true));
+    let out = edit.save_bytes(SaveMode::Incremental).unwrap();
+    assert!(contains(&out, "/Matrix"));
+    assert_eq!(field(&open(&out).form().fields, "odd").text, "ok");
+}
+
+#[test]
+fn boxes_of_one_name_share_a_value_and_rows_follow_the_document() {
+    let bytes = form(
+        "",
+        "/Tabs /R",
+        3,
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [200 250 300 270] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /Rect [20 251 120 271] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [20 200 120 220] >>",
+        ],
+    );
+    let mut edit = open(&bytes);
+    let form = edit.form();
+    assert_eq!(form.fields.len(), 2);
+    assert_eq!(form.order, [(1, 0), (0, 0), (0, 1)]);
+    fill(&mut edit, "a", text("both")).unwrap();
+    let out = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let added = String::from_utf8_lossy(&out[bytes.len()..]).into_owned();
+    assert_eq!(added.matches("/V (both)").count(), 2);
+}
+
+#[test]
+fn adobe_copies_are_dropped_and_adobe_only_forms_are_named() {
+    let bytes = form("/XFA (old values)", "", 1, &[NAME]);
+    let mut edit = open(&bytes);
+    assert!(edit.form().second_copy);
+    fill(&mut edit, "Full name", text("New")).unwrap();
+    let saved = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
+    assert!(!saved.form().second_copy);
+    assert_eq!(field(&saved.form().fields, "Full name").text, "New");
+    let compact = edit.save_bytes(SaveMode::Compact).unwrap();
+    assert!(contains(&bytes, "/Kept"));
+    assert!(!open(&compact).form().second_copy);
+
+    let shell = form("/XFA (all of it)", "", 0, &[]);
+    let form = open(&shell).form();
+    assert!(form.adobe_only && form.fields.is_empty());
+}
+
+#[test]
+fn certified_forms_can_be_filled_in_when_the_author_allows_it() {
+    for (level, notice) in [
+        (1, EditNotice::Certified(1)),
+        (2, EditNotice::Free),
+        (3, EditNotice::Free),
+    ] {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> \
+             /Perms << /DocMDP 5 0 R >> >>"
+                .to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [4 0 R] >>".into(),
+            NAME.into(),
+        ];
+        objects.push(format!(
+            "<< /Type /Sig /Filter /Adobe.PPKLite /Contents <3000> /ByteRange [0 0 0 0] \
+             /Reference [<< /TransformMethod /DocMDP /TransformParams << /P {level} >> >>] >>"
+        ));
+        assert_eq!(open(&pdf(&objects)).fill_notice(), notice);
+    }
+}
+
+#[test]
+fn broken_forms_are_read_without_trouble() {
+    // A field that is its own parent, one without a place, one that is not a dictionary.
+    let bytes = form(
+        "",
+        "",
+        4,
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (loop) /Parent 5 0 R /Rect [1 1 90 20] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (nowhere) >>",
+            "42",
+            "<< /Type /Annot /Subtype /Widget /FT /Ch /T (empty) /Opt [[] 3 null] /V 9 \
+             /Rect [1 30 90 90] >>",
+        ],
+    );
+    let mut edit = open(&bytes);
+    assert_eq!(edit.form().fields.len(), 2);
+    fill(&mut edit, "loop", text("fine")).unwrap();
+    fill(&mut edit, "empty", FieldValue::Items(vec![0, 99])).unwrap();
+    edit.save_bytes(SaveMode::Incremental).unwrap();
+}

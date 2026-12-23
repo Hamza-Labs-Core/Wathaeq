@@ -13,6 +13,7 @@
 pub mod document;
 pub mod error;
 pub mod export;
+pub mod forms;
 pub mod image_io;
 pub mod limits;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
@@ -33,6 +34,10 @@ pub use error::{Error, Result};
 pub use export::{
     compute_booklet_spreads, export_text, export_text_to_writer, extract_embedded_images,
     impose_for_print, ExtractedImage, NUpLayout, PrintOptions, PrintScale, TextExportFormat,
+};
+pub use forms::{
+    read_date, write_date, FieldFormat, FieldId, FieldKind, FieldProblem, FieldValue, Form, FormField,
+    FormWidget, MAX_FIELD_TEXT,
 };
 pub use image_io::{
     decode_image, encode_jpeg, encode_png, encode_webp_lossless, DecodedImage, ImageColor,

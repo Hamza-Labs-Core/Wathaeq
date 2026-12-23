@@ -15,6 +15,8 @@
 //! overlays can be cleanly inspected, toggled, stripped (globally or per-kind), or re-stamped
 //! across repeated incremental/compact saves without corrupting existing resources or layers.
 
+pub(crate) mod form_text;
+
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::image_io::decode_image;
@@ -395,7 +397,7 @@ pub fn expand_overlay_tokens(
 // ============================================================================
 
 /// Standard Helvetica AFM advance widths in 1/1000 em for printable ASCII `0x20..=0x7E`.
-const HELVETICA_WIDTHS: [u16; 95] = [
+pub(crate) const HELVETICA_WIDTHS: [u16; 95] = [
     278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
     556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
     611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
