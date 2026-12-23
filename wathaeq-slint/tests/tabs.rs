@@ -632,7 +632,7 @@ fn save_as_moves_the_tab_to_the_chosen_file() {
         tabs.save_as(&original, chosen.clone());
         settle(ui.window());
         assert_eq!(ui.get_error_text(), "");
-        assert_eq!(*kept_out.borrow(), [other.clone()]);
+        assert_eq!(*kept_out.borrow(), std::slice::from_ref(&other));
         assert_eq!(name_in(&std::fs::read(&chosen).unwrap()), "سارة");
         assert_eq!(std::fs::read(&original).unwrap(), before);
         assert_eq!(titles(&ui), ["b.pdf", "عقد جديد.pdf"]);
