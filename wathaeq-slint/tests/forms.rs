@@ -2,7 +2,9 @@
 //! Filling in a form through the real window: keyboard, pointer, dates, saving, closing.
 mod common;
 
-use common::{click, find, key, on_ui_thread, picture, pump, sample_form, type_text, wait_until};
+use common::{
+    click, find, key, on_ui_thread, picture, pump, sample_form, settle, type_text, wait_until,
+};
 use slint::{
     platform::{Key, WindowEvent},
     ComponentHandle, Model,
@@ -34,12 +36,12 @@ fn boxed(ui: &ViewerWindow, label: &str) -> FormBox {
 
 fn focus(ui: &ViewerWindow, label: &str) {
     ui.global::<Forms>().invoke_focus(boxed(ui, label).place);
-    pump();
+    settle(ui.window());
 }
 
 fn press(ui: &ViewerWindow, text: impl Into<slint::SharedString>) {
     key(ui.window(), text);
-    pump();
+    settle(ui.window());
 }
 
 fn read(bytes: &[u8]) -> Form {
@@ -106,8 +108,10 @@ fn boxes_and_lists_take_keys_and_clicks() {
         let w = sample_form::words(false);
         let (ui, _) = open(false);
         let forms = ui.global::<Forms>();
+        // Scrolls down to it.
+        focus(&ui, "Tuesday");
         click(ui.window(), "Tuesday");
-        pump();
+        settle(ui.window());
         assert!(boxed(&ui, "Tuesday").on);
         press(&ui, " ");
         assert!(!boxed(&ui, "Tuesday").on);
@@ -122,7 +126,7 @@ fn boxes_and_lists_take_keys_and_clicks() {
         let first = boxed(&ui, w.level).place;
         for (step, expected) in [(0, [true, false, false]), (2, [false, false, true])] {
             forms.invoke_focus(first + step);
-            pump();
+            settle(ui.window());
             press(&ui, " ");
             assert_eq!(on(&ui), expected);
         }
@@ -136,7 +140,7 @@ fn boxes_and_lists_take_keys_and_clicks() {
         press(&ui, Key::Return);
         assert!(forms.get_menu());
         click(ui.window(), "Rabat");
-        pump();
+        settle(ui.window());
         assert_eq!(boxed(&ui, w.city).text, "Rabat");
         assert!(!forms.get_menu());
         press(&ui, "a");
@@ -175,7 +179,7 @@ fn a_value_that_does_not_fit_is_explained_and_never_lost() {
         ui.window().dispatch_event(WindowEvent::CloseRequested);
         assert!(ui.window().is_visible() && question.get_open());
         question.invoke_answer(CloseAnswer::Save);
-        pump();
+        settle(ui.window());
         assert!(ui.window().is_visible() && saved.borrow().is_empty());
 
         // Esc puts back what was there.
@@ -191,10 +195,10 @@ fn a_value_that_does_not_fit_is_explained_and_never_lost() {
         press(&ui, Key::PageDown);
         assert_eq!(boxed(&ui, w.birth).text, "01/02/2027");
         click(ui.window(), "Choose a date");
-        pump();
+        settle(ui.window());
         assert!(forms.get_menu());
         click(ui.window(), "14 February 2027");
-        pump();
+        settle(ui.window());
         assert_eq!(boxed(&ui, w.birth).text, "14/02/2027");
 
         ui.window().dispatch_event(WindowEvent::CloseRequested);
@@ -214,7 +218,7 @@ fn required_fields_are_counted_and_found() {
         assert_eq!(forms.get_missing(), "بقيت 4 حقول مطلوبة.");
         for label in [w.name, w.email, w.level, w.agree, w.name] {
             forms.invoke_next_missing();
-            pump();
+            settle(ui.window());
             assert_eq!(forms.get_focused(), boxed(&ui, label).place, "{label}");
         }
         type_text(ui.window(), "سارة");
@@ -260,7 +264,7 @@ fn a_viewer_that_cannot_save_has_no_form() {
         let session = wathaeq_slint::Session::open(sample_form::bytes(false, 0)).unwrap();
         let ui = wathaeq_slint::window(session, false).unwrap();
         ui.show().unwrap();
-        pump();
+        settle(ui.window());
         assert!(!ui.global::<Forms>().get_available());
         assert!(find(ui.window(), "Clear form").is_none());
         let _ = ui.hide();
