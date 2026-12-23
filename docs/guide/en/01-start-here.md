@@ -1,0 +1,43 @@
+# Start here
+
+Wathaeq is the PDF app of the Maktab suite. You read PDF files, copy their text, and organize their pages.
+
+## Start the app
+
+- Start Wathaeq from its shortcut. A box says **No PDF document open**. Type the path of a PDF and click **Open**, or open a PDF with Wathaeq from its folder.
+- Double-click a PDF file that opens with Wathaeq.
+- From a terminal: `wathaeq report.pdf`. Add `--lang=ar` or `--lang=en` to choose the language.
+
+## The window
+
+- **Title bar.** The app button **Wathaeq · Switch Maktab apps**, the name of the file, the saved state, **Save**, the command field **Search or run a command…**, then the appearance button, the language button and **Minimize**, **Maximize**, **Close**.
+- **Toolbar.** **Sidebar**, the **Reader mode** and **Organize mode** switch, the page number with **Previous page** and **Next page**, the zoom, **Single page / continuous scroll**, **Rotate view**, the search field, **Previous match** and **Next match**, the protection shield, **Copy** and **About Wathaeq**.
+- **Side pane.** **Page thumbnails**, **Outline**, **Attached files** and **Signatures**.
+- **Status bar.** The PDF version and the page count, or the result of what you did.
+
+Hold the pointer over an icon button to see its name.
+
+## Two modes
+
+- **Reader mode** shows the pages one under the other, or one at a time. You read, find and copy.
+- **Organize mode** shows every page as a card in a grid. You select pages, rotate, move, delete and insert them, add a watermark, crop and export.
+
+Click **Reader mode** or **Organize mode** to switch.
+
+## Run any command by name
+
+1. Click the command field, or press <kbd>Ctrl+K</kbd>.
+2. Type part of a command, in Arabic or English, or its shortcut. The first row searches the document for what you typed.
+3. Choose with <kbd>↑</kbd> and <kbd>↓</kbd>, then press <kbd>Enter</kbd>. Press <kbd>Esc</kbd> to close the list.
+
+## Where to go next
+
+- [Open a PDF](02-open-a-pdf.md#open-a-pdf)
+- [Read a PDF](03-read-a-pdf.md#read-a-pdf)
+- [Find in the document](04-find-in-the-document.md#find-in-the-document)
+- [Select and organize pages](05-select-and-organize-pages.md#select-and-organize-pages)
+- [Save](10-save.md#save)
+- [Export pages as images](11-export-pages-as-images.md#export-pages-as-images)
+- [Settings and themes](12-settings-and-themes.md#settings-and-themes)
+- [Keyboard shortcuts](13-keyboard-shortcuts.md#keyboard-shortcuts)
+- [Fix problems](15-fix-problems.md#fix-problems)

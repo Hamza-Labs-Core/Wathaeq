@@ -1,0 +1,43 @@
+# Select and organize pages
+
+Switch to **Organize mode**. Every page is a card in a grid, with its number and its label. A line above the grid shows how many pages are selected, and whether all changes are saved.
+
+## Select pages
+
+- Click a card to select that page alone.
+- Hold <kbd>Ctrl</kbd> and click to add a page or to take it off the selection.
+- Hold <kbd>Shift</kbd> and click to select the pages from the last one you clicked to this one.
+- Click the small box at the corner of a card to tick that page.
+- Type pages in the range field, like `1-3, 5`, then press <kbd>Enter</kbd>. Arabic digits and the Arabic comma work too: `١-٣، ٥`.
+- Click **All**, **Even**, **Odd** or **None** for a quick selection. **All** is also <kbd>Ctrl+A</kbd>.
+
+## Rotate pages
+
+The bar of actions works on the selected pages. With nothing selected, it works on all pages.
+
+- Click **Rotate 90° CW** or **Rotate 90° CCW**.
+- To turn one page, use the buttons on its card.
+
+## Move pages
+
+- Select the pages, then click **Move earlier** or **Move later**.
+- Or drag a card to another place. A drag moves the whole selection.
+
+## Insert a blank page
+
+Select a page, then click **Insert blank page**. A blank A4 page is added after the last selected page. With nothing selected, it is added at the end.
+
+## Delete pages
+
+- Select the pages, then click **Delete selected pages**.
+- To delete one page, use the delete button on its card.
+
+One page must stay. Wathaeq refuses to delete all the pages.
+
+## Undo and redo
+
+Click **Undo** or **Redo**, or press <kbd>Ctrl+Z</kbd> and <kbd>Ctrl+Y</kbd>. Every action above is one step.
+
+## Save your changes
+
+Nothing is written until you save. See [Save](10-save.md#save).
