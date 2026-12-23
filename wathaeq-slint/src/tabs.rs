@@ -459,7 +459,10 @@ impl TabSet {
         if !matches!(self.tabs.borrow()[i].held, Held::Open(_)) {
             return true;
         }
-        if win.invoke_finish_typing() || !win.global::<Markup>().get_question().is_empty() {
+        let let_go = self.tabs.borrow()[i].let_go;
+        if !let_go && win.invoke_finish_typing()
+            || !win.global::<Markup>().get_question().is_empty()
+        {
             return false;
         }
         let layout = win.global::<PageLayout>();

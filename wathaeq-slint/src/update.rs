@@ -23,7 +23,7 @@ use maktab_kit::update::{
 pub use maktab_kit::update::{path_is_inside_dir, scan_install_dir_safety, InstallDirSafety};
 use slint::{CloseRequestResponse, ComponentHandle, Model};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -927,6 +927,8 @@ struct UpdateRuntime {
     tabs: SharedTabs,
     /// The list of tabs written for an update that waits for the other windows.
     kept: RefCell<Option<PathBuf>>,
+    /// Typed words that don't fit their field when the question opened. Closing drops them.
+    stuck: Cell<bool>,
     asked: RefCell<Option<Asked>>,
     asked_timer: slint::Timer,
     startup_timer: RefCell<Option<slint::Timer>>,
@@ -1028,9 +1030,9 @@ impl UpdateRuntime {
         // The user let the changes of this tab go when the update asked about them.
         let let_go = tabs.as_ref().is_some_and(|tabs| tabs.is_let_go());
         let question = ui.global::<CloseQuestion>();
-        if !question.get_open() && !let_go {
+        if !let_go && !(question.get_open() && question.get_updating()) {
             // The words of an open note belong to the file as well.
-            ui.invoke_finish_typing();
+            self.stuck.set(ui.invoke_finish_typing());
             if !ui.global::<Markup>().get_question().is_empty() {
                 // A comment still waits for an answer about a signed file.
                 if !question.get_updating() {
@@ -1040,7 +1042,7 @@ impl UpdateRuntime {
                 return;
             }
         }
-        let changes = ui.get_dirty() && !let_go;
+        let changes = !let_go && (ui.get_dirty() || self.stuck.get());
         if !changes && (let_go || !has_unapplied(&ui)) {
             // The other tabs come one at a time. The timer asks about the one that shows now.
             question.set_open(false);
@@ -2055,6 +2057,7 @@ pub(crate) fn bind_window_updater_with_spawner(
         watch: RefCell::new(None),
         tabs: Rc::clone(&tabs),
         kept: RefCell::new(None),
+        stuck: Cell::new(false),
         asked: RefCell::new(None),
         asked_timer: slint::Timer::default(),
         startup_timer: RefCell::new(None),

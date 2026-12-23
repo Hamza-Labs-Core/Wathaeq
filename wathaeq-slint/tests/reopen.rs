@@ -2,6 +2,9 @@
 //! "Update now" with several windows open. Every window is a real process of its own, as in the
 //! app: this test program, copied into an install folder and drawn without a display. Only the
 //! installer is replaced.
+mod common;
+
+use common::sample_form;
 use maktab_kit::update::{
     command_without_console,
     peers::{Handoff, Initiator, Progress, Stopped},
@@ -22,7 +25,7 @@ use wathaeq_slint::{
     update::{parse_release_public_key, saved_as, UpdateBackend, RELEASE_PUB_HEX},
     window_after_update, window_editable_with_update_backend,
     window_locked_editable_with_update_backend, window_with_tabs_and_update_backend, CloseAnswer,
-    CloseQuestion, ExportTarget, Markup, PageLayout, PageView, Session, Tabs, ViewerWindow,
+    CloseQuestion, ExportTarget, Forms, Markup, PageLayout, PageView, Session, Tabs, ViewerWindow,
 };
 
 /// What a window process should do: its part, its name, the test folder and the file it opens,
@@ -249,6 +252,15 @@ fn obey(ui: &ViewerWindow, order: &str) {
         }
         "agree" => ui.global::<Markup>().invoke_answer(1),
         "tab" => ui.global::<Tabs>().invoke_select(number(0) as i32),
+        "misfit" => {
+            // Not a date, in a field for one.
+            let label = sample_form::words(false).birth;
+            let forms = ui.global::<Forms>();
+            let boxes = forms.invoke_boxes(0, forms.get_version());
+            let place = boxes.iter().find(|b| b.label == label).unwrap().place;
+            forms.invoke_focus(place);
+            forms.set_draft("soon".into());
+        }
         "check" => ui.invoke_check_updates(),
         "update" => ui.invoke_install_update(),
         "retry" => ui.invoke_retry_update(),
@@ -795,6 +807,35 @@ fn each_changed_tab_is_asked_about_before_the_update() {
     app.until(&b, &["tab=0 ", ENGLISH, "pages=2 ", "dirty=false"]);
     app.tell(&b, "tab 1");
     app.until(&b, &["tab=1 ", ARABIC, "pages=1 ", "dirty=false"]);
+}
+
+#[test]
+fn words_that_do_not_fit_their_field_are_asked_about() {
+    let Some(mut app) = app("misfit") else { return };
+    std::fs::write(app.root.join("form.pdf"), sample_form::bytes(false, 0)).unwrap();
+    app.open("a", "a.pdf");
+    app.open("b", "form.pdf|a.pdf");
+    app.tell("b", "edit");
+    app.until("b", &["tab=1 ", "dirty=true"]);
+    app.tell("b", "tab 0");
+    app.until("b", &["tab=0 ", "dirty=false"]);
+    app.tell("b", "misfit");
+    app.update_from("a");
+    app.until("b", &["tab=0 ", "asked=true"]);
+    // They cannot be saved, so the window stays.
+    app.tell("b", "save");
+    app.until("a", &["Blocked", "frozen=false"]);
+    app.until("b", &["tab=0 ", "asked=false"]);
+    app.all_open();
+    // Letting them go does not keep the update from the next tab.
+    app.tell("a", "retry");
+    app.until("b", &["tab=0 ", "asked=true"]);
+    app.tell("b", "discard");
+    app.until("b", &["tab=1 ", "asked=true"]);
+    app.tell("b", "discard");
+    app.all_closed();
+    let back = app.come_back(2);
+    has(&back, &["tabs=[form.pdf|a.pdf] tab=0 ", "error=[]"]);
 }
 
 #[test]
