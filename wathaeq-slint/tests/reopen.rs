@@ -267,6 +267,9 @@ fn window() {
     while ui.window().is_visible() && Instant::now() < end {
         let _ = slint::quit_event_loop();
         slint::run_event_loop().unwrap();
+        // Lay the pages out as drawing them would. Until then the list keeps its old height,
+        // and scrolls back to within it.
+        i_slint_core::window::WindowInner::from_pub(ui.window()).ensure_tree_instantiated();
         if let Ok(order) = std::fs::read_to_string(path("do")) {
             obey(&ui, &order);
             std::fs::remove_file(path("do")).unwrap();
@@ -492,7 +495,7 @@ fn every_document_comes_back_once_where_the_reader_was() {
     app.open("locked", "locked.pdf");
     app.open("unlocked", "locked.pdf");
     app.open("empty", "");
-    // Large, so that there is something to scroll: the test fonts make the page area tall.
+    // Large, so that there is something to scroll.
     app.tell("a", "zoom 6");
     app.tell("a", "select 0");
     app.tell("a", "go 1 100");
