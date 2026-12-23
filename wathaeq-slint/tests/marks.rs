@@ -377,6 +377,19 @@ fn closing_with_unsaved_changes_asks_first() {
 }
 
 #[test]
+fn a_viewer_that_cannot_save_offers_no_comments() {
+    on_ui_thread(|| {
+        let session = Session::open(agreement("en")).unwrap();
+        let ui = wathaeq_slint::window(session, false).unwrap();
+        let marks = ui.global::<Markup>();
+        assert!(!marks.get_available());
+        ui.invoke_run_command("note".into());
+        ui.invoke_run_command("comments".into());
+        assert!(!marks.get_open() && !ui.get_dirty());
+    });
+}
+
+#[test]
 #[ignore = "writes headless PNGs to WATHAEQ_SHOTS"]
 fn screenshots() {
     let Some(dir) = std::env::var_os("WATHAEQ_SHOTS").map(PathBuf::from) else {

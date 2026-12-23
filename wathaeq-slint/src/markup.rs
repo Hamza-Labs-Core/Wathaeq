@@ -767,7 +767,8 @@ impl Desk {
 /// here as well, so a signed file is never written without saying what that does.
 pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     let ui = win.global::<Markup>();
-    ui.set_available(true);
+    // A host that only shows files has nowhere to put a comment.
+    ui.set_available(can_save);
     ui.set_cards(Rc::new(VecModel::<MarkCard>::default()).into());
     ui.set_question("".into());
     let desk = Rc::new(Desk {
