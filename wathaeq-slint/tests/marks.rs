@@ -203,6 +203,9 @@ fn tap(ui: &ViewerWindow, x: f32, y: f32) {
     }
 }
 
+/// The sample agreements already hold a highlight and a text box from another app.
+const OWN: usize = 2;
+
 #[test]
 fn a_selection_is_marked_listed_undone_and_saved_in_both_languages() {
     on_ui_thread(|| {
@@ -215,25 +218,25 @@ fn a_selection_is_marked_listed_undone_and_saved_in_both_languages() {
             drag_word(&ui, a, b);
             ui.invoke_focus_viewer();
             with_keys(&ui, &[Key::Control, Key::Shift], "H");
-            assert_eq!(marks.get_cards().row_count(), 1, "{lang}");
-            let card = marks.get_cards().row_data(0).unwrap();
+            assert_eq!(marks.get_cards().row_count(), OWN + 1, "{lang}");
+            let card = marks.get_cards().row_data(OWN).unwrap();
             assert_eq!((card.kind, card.page), (1, 0));
             assert_eq!(card.excerpt.as_str(), text, "the word that was dragged over");
             assert!(ui.get_dirty());
 
             ui.invoke_organize_undo();
-            assert_eq!(marks.get_cards().row_count(), 0);
+            assert_eq!(marks.get_cards().row_count(), OWN);
             assert!(!ui.get_dirty());
             ui.invoke_organize_redo();
-            assert_eq!(marks.get_cards().row_count(), 1);
+            assert_eq!(marks.get_cards().row_count(), OWN + 1);
 
             ui.invoke_organize_save(false, false);
             let out = saved.borrow().last().cloned().expect("written once");
             assert!(out.starts_with(&bytes), "the original stays at the front");
             assert!(!ui.get_dirty());
             let mut again = Session::open(out).unwrap();
-            assert_eq!(again.comments().len(), 1);
-            assert_eq!(again.comments()[0].kind, MarkKind::Highlight);
+            assert_eq!(again.comments().len(), OWN + 1);
+            assert_eq!(again.comments()[OWN].kind, MarkKind::Highlight);
             let _ = ui.hide();
         }
     });
@@ -249,9 +252,9 @@ fn a_note_is_placed_with_the_pointer_typed_recoloured_and_deleted() {
         assert!(marks.get_open());
         pump();
         tap(&ui, 640., 500.);
-        assert_eq!(marks.get_cards().row_count(), 1);
+        assert_eq!(marks.get_cards().row_count(), OWN + 1);
         assert_eq!(marks.get_tool(), 0, "one press, one note");
-        assert_eq!(marks.get_selected(), 0);
+        assert_eq!(marks.get_selected(), OWN as i32);
         pump();
         assert!(ui.get_inline_editor_focused(), "ready to type");
         for c in "Ask about مبلغ".chars() {
@@ -259,17 +262,17 @@ fn a_note_is_placed_with_the_pointer_typed_recoloured_and_deleted() {
         }
         // Saving keeps what is being typed.
         with_keys(&ui, &[Key::Control], "s");
-        assert_eq!(marks.get_cards().row_data(0).unwrap().text, "Ask about مبلغ");
+        assert_eq!(marks.get_cards().row_data(OWN).unwrap().text, "Ask about مبلغ");
         let mut again = Session::open(saved.borrow().last().unwrap().clone()).unwrap();
-        assert_eq!(again.comments()[0].text, "Ask about مبلغ");
+        assert_eq!(again.comments()[OWN].text, "Ask about مبلغ");
 
-        marks.invoke_recolor(0, 2);
-        assert_eq!(marks.get_cards().row_data(0).unwrap().ink_index, 2);
-        marks.invoke_remove(0);
-        assert_eq!(marks.get_cards().row_count(), 0);
+        marks.invoke_recolor(OWN as i32, 2);
+        assert_eq!(marks.get_cards().row_data(OWN).unwrap().ink_index, 2);
+        marks.invoke_remove(OWN as i32);
+        assert_eq!(marks.get_cards().row_count(), OWN);
         assert_eq!(marks.get_selected(), -1);
         ui.invoke_organize_undo();
-        assert_eq!(marks.get_cards().row_data(0).unwrap().ink_index, 2);
+        assert_eq!(marks.get_cards().row_data(OWN).unwrap().ink_index, 2);
         let _ = ui.hide();
     });
 }
@@ -282,13 +285,13 @@ fn free_areas_and_keyboard_notes_do_not_need_text() {
         for tool in 1..=3 {
             marks.invoke_free(0, tool, 20., 20., 90., 40.);
         }
-        assert_eq!(marks.get_cards().row_count(), 3);
+        assert_eq!(marks.get_cards().row_count(), OWN + 3);
         // Too small to have been meant.
         marks.invoke_free(0, 1, 20., 20., 21., 21.);
-        assert_eq!(marks.get_cards().row_count(), 3);
+        assert_eq!(marks.get_cards().row_count(), OWN + 3);
         ui.invoke_run_command("note".into());
         ui.invoke_run_command("note".into());
-        assert_eq!(marks.get_cards().row_count(), 5);
+        assert_eq!(marks.get_cards().row_count(), OWN + 5);
         // A click finds the topmost mark and selects it.
         assert!(marks.invoke_pick(0, 30., 30.));
         assert_eq!(marks.get_cards().row_data(marks.get_selected() as usize).unwrap().kind, 3);
@@ -406,7 +409,7 @@ fn screenshots() {
                 .into(),
             );
             marks.invoke_commit();
-            assert_eq!(marks.get_cards().row_count(), 4);
+            assert_eq!(marks.get_cards().row_count(), OWN + 4);
             let size = LogicalSize::new(1440., 900.);
             let scale_factor = 2.;
             ui.window()
