@@ -4,7 +4,7 @@
 //! installer is replaced.
 mod common;
 
-use common::sample_form;
+use common::{sample_book, sample_form};
 use maktab_kit::update::{
     command_without_console,
     peers::{Handoff, Initiator, Progress, Stopped},
@@ -676,17 +676,18 @@ fn a_note_still_being_typed_is_asked_about() {
 #[test]
 fn two_pages_side_by_side_come_back() {
     let Some(mut app) = app("two") else { return };
-    app.open("a", "a.pdf");
+    std::fs::write(app.root.join("book.pdf"), sample_book::bytes(false, 6, "")).unwrap();
+    app.open("a", "book.pdf");
     app.tell("a", "two");
     // The whole page in the window.
     app.tell("a", "zoom -1");
-    app.tell("a", "go 2 0");
-    app.until("a", &["page=2 ", "zoom=-1 ", "two=true/true/true"]);
+    app.tell("a", "go 4 0");
+    app.until("a", &["page=4 ", "zoom=-1 ", "two=true/true/true"]);
     app.update_from("a");
     app.all_closed();
     let back = app.come_back(1);
     let layout = "two=true/true/true";
-    has(&back, &[ENGLISH, "page=2 ", "zoom=-1 ", layout]);
+    has(&back, &["pages=6 page=4 ", "zoom=-1 ", layout]);
 }
 
 /// A page with a note, certified so that any change breaks the certification.
