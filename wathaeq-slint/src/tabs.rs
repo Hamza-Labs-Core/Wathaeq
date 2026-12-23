@@ -462,7 +462,6 @@ impl TabSet {
         if win.invoke_finish_typing() || !win.global::<Markup>().get_question().is_empty() {
             return false;
         }
-        win.invoke_flush_inline_edits();
         let layout = win.global::<PageLayout>();
         let place = view(&win);
         let mut tabs = self.tabs.borrow_mut();
