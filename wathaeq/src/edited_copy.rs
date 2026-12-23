@@ -105,7 +105,7 @@ impl EditedCopy {
         }
         // Nobody agreed to replace a file that came after the choice.
         let write = if *new { create_new } else { write_atomic };
-        write(target, bytes).map_err(|e| failure(target, &e, rtl))?;
+        write(target, bytes).map_err(|e| failure(target, &e, Chosen::ByHand, rtl))?;
         *self.last.borrow_mut() = Some(Saved::new(target.clone(), false, bytes));
         *lock(&self.base) = target.clone();
         Ok(())
@@ -150,43 +150,87 @@ impl EditedCopy {
     }
 }
 
-/// Why `path` could not be written, in words for the window.
-pub(crate) fn failure(path: &Path, err: &Error, rtl: bool) -> String {
-    let (english, arabic) = match err.kind() {
+/// Who chose the file that could not be written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chosen {
+    /// The person did, with Save As.
+    ByHand,
+    /// A plain save did, so there was nothing to choose yet.
+    ByItself,
+}
+
+/// Why `path` could not be written and what to do, in words for the window.
+pub(crate) fn failure(path: &Path, err: &Error, chosen: Chosen, rtl: bool) -> String {
+    let name = ("Choose another name.", "اختر اسمًا آخر.");
+    let folder = ("Choose another folder.", "اختر مجلدًا آخر.");
+    let (reason, advice) = match err.kind() {
         // Also what Windows says about a file that another program holds.
         ErrorKind::PermissionDenied if can_write_beside(path) => (
-            "This file is protected or open in another program. Close it there, or choose another name.",
-            "هذا الملف محمي أو مفتوح في برنامج آخر. أغلقه هناك أو اختر اسمًا آخر.",
+            (
+                "This file is protected or open in another program. If it is open there, close it.",
+                "هذا الملف محمي أو مفتوح في برنامج آخر. إن كان مفتوحًا هناك فأغلقه.",
+            ),
+            name,
         ),
         ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => (
-            "You can't write in this folder. Choose another one.",
-            "لا يمكنك الكتابة في هذا المجلد. اختر مجلدًا آخر.",
+            (
+                "You can't write in this folder.",
+                "لا يمكنك الكتابة في هذا المجلد.",
+            ),
+            folder,
         ),
         ErrorKind::NotFound | ErrorKind::NotADirectory => (
-            "This folder is not there. Choose another one.",
-            "هذا المجلد غير موجود. اختر مجلدًا آخر.",
+            ("This folder is not there.", "هذا المجلد غير موجود."),
+            folder,
         ),
         ErrorKind::IsADirectory => (
-            "There is a folder with this name. Choose another name.",
-            "يوجد مجلد بهذا الاسم. اختر اسمًا آخر.",
+            ("There is a folder with this name.", "يوجد مجلد بهذا الاسم."),
+            name,
+        ),
+        ErrorKind::InvalidFilename => (
+            (
+                "The file can't have this name here.",
+                "لا يمكن استخدام هذا الاسم للملف هنا.",
+            ),
+            name,
         ),
         ErrorKind::AlreadyExists => (
-            "Another program has just made a file with this name. It was not replaced. Choose another name.",
-            "أنشأ برنامج آخر ملفًا بهذا الاسم للتو، ولم يُستبدل. اختر اسمًا آخر.",
+            (
+                "Another program has just made a file with this name. It was not replaced.",
+                "أنشأ برنامج آخر ملفًا بهذا الاسم للتو، ولم يُستبدل.",
+            ),
+            name,
         ),
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (
-            "There is not enough space here. Make room, or choose another folder.",
-            "لا توجد مساحة كافية هنا. أفسح مكانًا أو اختر مجلدًا آخر.",
+            (
+                "There is not enough space here.",
+                "لا توجد مساحة كافية هنا.",
+            ),
+            folder,
         ),
         kind => {
             tracing::warn!(?kind, "could not write the saved file");
             (
-                "The file could not be written here. Choose another folder.",
-                "تعذّرت كتابة الملف هنا. اختر مجلدًا آخر.",
+                (
+                    "The file could not be written here.",
+                    "تعذّرت كتابة الملف هنا.",
+                ),
+                folder,
             )
         }
     };
-    if rtl { arabic } else { english }.into()
+    let advice = match chosen {
+        Chosen::ByHand => advice,
+        Chosen::ByItself => (
+            "Use Save As to save it under another name or in another folder.",
+            "استخدم «حفظ باسم» لحفظه باسم آخر أو في مجلد آخر.",
+        ),
+    };
+    if rtl {
+        format!("{} {}", reason.1, advice.1)
+    } else {
+        format!("{} {}", reason.0, advice.0)
+    }
 }
 
 /// The folder takes new files, so only the file itself refuses.
@@ -386,11 +430,17 @@ mod tests {
             new: true,
         };
         let said = |rtl| copy.save_as(&gone, &[], None, rtl, b"x").unwrap_err();
-        assert_eq!(said(false), "This folder is not there. Choose another one.");
+        assert_eq!(said(false), "This folder is not there. Choose another folder.");
         assert_eq!(said(true), "هذا المجلد غير موجود. اختر مجلدًا آخر.");
         // The folder can be written, so the file itself is the reason.
         let denied = Error::from(ErrorKind::PermissionDenied);
-        assert!(failure(&dir.join("b.pdf"), &denied, false).contains("open in another program"));
+        let said = |chosen| failure(&dir.join("b.pdf"), &denied, chosen, false);
+        assert!(said(Chosen::ByHand).contains("open in another program"));
+        assert!(said(Chosen::ByHand).ends_with("Choose another name."));
+        assert!(said(Chosen::ByItself).contains("Use Save As"));
+        let long = Error::from(ErrorKind::InvalidFilename);
+        let said = failure(&dir.join("b.pdf"), &long, Chosen::ByHand, false);
+        assert!(said.ends_with("Choose another name."), "{said}");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -414,14 +464,14 @@ mod tests {
                 let said = |rtl| chosen.save_as(&target, &[], None, rtl, b"x").unwrap_err();
                 assert_eq!(
                     said(false),
-                    "You can't write in this folder. Choose another one."
+                    "You can't write in this folder. Choose another folder."
                 );
                 assert_eq!(said(true), "لا يمكنك الكتابة في هذا المجلد. اختر مجلدًا آخر.");
             }
             // The plain save says the same, and the next choice works.
             let beside = EditedCopy::new(closed.join("a.pdf"));
             let said = beside.save(&[], None, None, false, b"x").unwrap_err();
-            assert_eq!(said, "You can't write in this folder. Choose another one.");
+            assert_eq!(said, "You can't write in this folder. Choose another folder.");
             let open = replacing(&dir.join("c.pdf"));
             beside.save_as(&open, &[], None, false, b"x").unwrap();
             assert_eq!(save(&beside, &[], b"y"), open.path);

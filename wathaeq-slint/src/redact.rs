@@ -379,6 +379,9 @@ fn report(name: &str, done: &Redacted, rtl: bool) -> String {
         whole_drawings,
         comments,
         fields,
+        emptied,
+        outside,
+        through,
     } = done.counts;
     let kinds = [
         (letters, "letters", "الحروف"),
@@ -390,10 +393,16 @@ fn report(name: &str, done: &Redacted, rtl: bool) -> String {
     let list: Vec<String> = kinds
         .into_iter()
         .filter(|(n, ..)| *n > 0)
-        .map(|(n, en, ar)| format!("{} {n}", if rtl { ar } else { en }))
+        .map(|(n, en, ar)| format!("{}: {n}", if rtl { ar } else { en }))
         .collect();
     let list = list.join(if rtl { "، " } else { ", " });
     let mut text = match (rtl, list.is_empty()) {
+        (false, true) if through > 0 => {
+            format!("Saved as {name}. Under the marks there are only surfaces or lines that go on beyond them. They stay, with black boxes on top.")
+        }
+        (true, true) if through > 0 => {
+            format!("حُفظ الملف باسم {name}. ليس تحت التحديدات إلا مساحات أو خطوط تمتد خارجها، فبقيت كما هي وفوقها مربعات سوداء.")
+        }
         (false, false) => format!("Saved as {name}. Removed: {list}."),
         (true, false) => format!("حُفظ الملف باسم {name}. حُذف منه: {list}."),
         (false, true) => {
@@ -420,14 +429,24 @@ fn report(name: &str, done: &Redacted, rtl: bool) -> String {
         "حُذف كاملًا رسم حُدد جزء منه فقط.",
     );
     add(
+        emptied > 0,
+        "A removed form field is also shown in another place, where it is empty now.",
+        "يظهر حقل مما حُذف في موضع آخر أيضًا، وقد أُفرغ هناك.",
+    );
+    add(
+        outside > 0,
+        "What lay outside the visible part of these pages was removed too.",
+        "حُذف أيضًا ما كان خارج الجزء الظاهر من هذه الصفحات.",
+    );
+    add(
         done.elsewhere,
         "A removed picture or drawing is also used in another place of the file, where it stays.",
         "توجد صورة أو رسم مما حُذف في موضع آخر من الملف، وهو باقٍ هناك.",
     );
     add(
         true,
-        "Look through the new file before you share it: its title, outline and attachments were not searched.",
-        "راجع الملف الجديد قبل مشاركته، فالعنوان والفهرس والمرفقات لم تُفحص.",
+        "The new file has no title, author, scripts or reading structure for screen readers. Look through it before you share it: its outline and attachments were not searched.",
+        "ليس في الملف الجديد عنوان ولا اسم مؤلف ولا نصوص برمجية ولا بنية قراءة لقارئات الشاشة. راجعه قبل مشاركته، فالفهرس والمرفقات لم تُفحص.",
     );
     text
 }

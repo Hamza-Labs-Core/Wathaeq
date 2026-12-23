@@ -23,17 +23,23 @@ For `report.pdf` the new file is `report-redacted.pdf`, in the same folder. If t
 
 - Letters that are in a mark or reach into it, also invisible ones, such as the text behind a scan.
 - The marked part of a picture. A picture that Wathaeq cannot change in part is removed whole, and the line at the top says so.
-- Lines and shapes. A shape that is only partly marked may be removed whole.
-- Comments, links and form fields that a mark touches, with the replies and the values.
+- Lines and shapes. A shape that ends in a mark is removed whole, and the line at the top says so.
+- What a cropped page hides beyond its edges, on the pages with a mark.
+- Comments, links and form fields that a mark touches, with the replies and the values. If a field is also shown in another place, it is empty there afterwards.
 - Earlier versions of the file that were still inside it.
+- The title, author and other document information of the whole file, its scripts, and the names of places that links go to. The links still work.
+- The reading structure of the whole file, which can repeat removed words. Screen readers can then find it harder to read the new file in order.
 
 Wathaeq reads the marked pages again before it saves. If it cannot be sure that everything under the marks is gone, it tells you and makes no file.
 
 ## What to check yourself
 
-- The title of the file, its outline and its attached files are not searched. A name can still be there.
+- The outline of the file and its attached files are not searched. A name can still be there.
 - A page that has no mark stays as it is, also when the same words are on it.
-- The length of a black box shows about how long the word was.
+- The length of a black box shows about how long the word was. The words after it stay in place, or move by half a point at most.
+- A plain surface or a line that runs through a mark and goes on beyond it stays, with the black box on top. An example is the background of a page.
+- The font inside the file can still have the shapes of removed letters, but not their order.
+- When a page is cropped through the middle of a picture, the hidden part of that picture stays, unless you mark it.
 
 ## Good to know
 

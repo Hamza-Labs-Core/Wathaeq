@@ -106,7 +106,7 @@ fn finish(ui: &ViewerWindow) {
 #[test]
 fn marked_words_are_gone_from_the_copy_and_the_file_stays() {
     on_ui_thread(|| {
-        for (rtl, word) in [(false, "equipment"), (true, "المختبر")] {
+        for (rtl, word) in [(false, "equipment"), (true, "توريد")] {
             let bytes = sample(rtl);
             let before = text(&open(bytes.clone()));
             let times = before.matches(word).count();
@@ -256,7 +256,7 @@ fn screenshots() {
     std::fs::create_dir_all(&dir).unwrap();
     on_ui_thread(move || {
         for (lang, rtl, words) in [
-            ("ar", true, ["المختبر", "التوريد"]),
+            ("ar", true, ["توريد", "التوريد"]),
             ("en", false, ["Studio", "deposit"]),
         ] {
             let bytes = sample(rtl);

@@ -2,9 +2,10 @@
 //! Take what lies in some areas out of a content stream.
 //!
 //! The stream is read into operators, the operators that draw in an area are changed or dropped,
-//! and the rest is written again as it was. Where letters go, a gap of the same width stays, so
-//! the letters after them do not move.
+//! and the rest is written again. Where letters go, what stays beside them says itself where it is,
+//! on a whole point: a gap as wide as each letter would give the word away.
 
+use super::tidy::{cut, short, tidy, Line, Pen, Piece};
 use super::{Counts, RedactError};
 use crate::image_io::{encode_jpeg, DecodedImage, ImageColor};
 use crate::limits::Limits;
@@ -28,24 +29,24 @@ use std::collections::{BTreeSet, HashSet};
 type Outcome<T> = std::result::Result<T, RedactError>;
 
 /// One operator with what it is given.
-struct Op {
-    name: Vec<u8>,
-    args: Vec<PdfVal>,
+pub(super) struct Op {
+    pub(super) name: Vec<u8>,
+    pub(super) args: Vec<PdfVal>,
 }
 
 impl Op {
-    fn new(name: &[u8], args: Vec<PdfVal>) -> Self {
+    pub(super) fn new(name: &[u8], args: Vec<PdfVal>) -> Self {
         Self {
             name: name.to_vec(),
             args,
         }
     }
 
-    fn number(&self, at: usize) -> f64 {
+    pub(super) fn number(&self, at: usize) -> f64 {
         self.args.get(at).and_then(PdfVal::as_f64).unwrap_or(0.0)
     }
 
-    fn numbers<const N: usize>(&self) -> Option<[f64; N]> {
+    pub(super) fn numbers<const N: usize>(&self) -> Option<[f64; N]> {
         let mut out = [0.0; N];
         for (i, slot) in out.iter_mut().enumerate() {
             *slot = self.args.get(i)?.as_f64()?;
@@ -54,7 +55,7 @@ impl Op {
     }
 
     /// The last thing it is given, when that is a name.
-    fn called(&self) -> Option<&[u8]> {
+    pub(super) fn called(&self) -> Option<&[u8]> {
         match self.args.last() {
             Some(PdfVal::Name(n)) => Some(n),
             _ => None,
@@ -63,6 +64,63 @@ impl Op {
 
     fn shows_text(&self) -> bool {
         matches!(self.name.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"")
+    }
+
+    /// The begin of a layer, which can be shown and hidden.
+    pub(super) fn is_layer(&self) -> bool {
+        matches!(self.args.first(), Some(PdfVal::Name(n)) if n == b"OC")
+    }
+
+    /// Whether it can put anything on the page.
+    pub(super) fn draws(&self) -> bool {
+        self.shows_text()
+            || matches!(
+                self.name.as_slice(),
+                b"S" | b"s"
+                    | b"f"
+                    | b"F"
+                    | b"f*"
+                    | b"B"
+                    | b"B*"
+                    | b"b"
+                    | b"b*"
+                    | b"sh"
+                    | b"Do"
+                    | b"BI"
+            )
+    }
+
+    /// Whether it only sets how the next things are drawn.
+    pub(super) fn sets(&self) -> bool {
+        matches!(
+            self.name.as_slice(),
+            b"w" | b"J"
+                | b"j"
+                | b"M"
+                | b"d"
+                | b"ri"
+                | b"i"
+                | b"gs"
+                | b"Tc"
+                | b"Tw"
+                | b"Tz"
+                | b"TL"
+                | b"Tf"
+                | b"Tr"
+                | b"Ts"
+                | b"CS"
+                | b"cs"
+                | b"SC"
+                | b"SCN"
+                | b"sc"
+                | b"scn"
+                | b"G"
+                | b"g"
+                | b"RG"
+                | b"rg"
+                | b"K"
+                | b"k"
+        )
     }
 
     fn write(&self, out: &mut Vec<u8>) {
@@ -139,40 +197,56 @@ pub(super) fn balanced(data: &[u8], limits: Limits) -> Result<Vec<u8>> {
 
 /// What the names used in a stream stand for.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
+pub(super) enum Kind {
     XObject,
     State,
     Properties,
+    Font,
+    Color,
+    Pattern,
+    Shading,
 }
+
+type Used = BTreeSet<(Kind, Vec<u8>)>;
 
 /// A stream after the change, and what changed in its resources.
 pub(super) struct Changed {
     pub(super) content: Vec<u8>,
-    used: BTreeSet<(Kind, Vec<u8>)>,
-    dropped: BTreeSet<(Kind, Vec<u8>)>,
+    /// Something is still drawn.
+    draws: bool,
+    used: Used,
     added: Vec<(Kind, Vec<u8>, PdfVal)>,
 }
 
 #[derive(Clone)]
 pub(super) struct State {
-    ctm: Affine,
-    size: f64,
+    pub(super) ctm: Affine,
+    /// The same in the new stream. Things that follow a removed word can move a little.
+    pub(super) drawn: Affine,
+    /// What lies outside is not shown.
+    clip: Option<Rect>,
+    /// A shape in an area or on its edge limits what is shown.
+    clip_marked: bool,
+    pub(super) size: f64,
     char_space: f64,
     word_space: f64,
     stretch: f64,
     leading: f64,
-    rise: f64,
+    pub(super) rise: f64,
     mode: f64,
     line_width: f64,
     /// Painted with a repeated drawing, which can hold anything.
-    fill_tiled: bool,
-    stroke_tiled: bool,
+    fill_tile: Option<u32>,
+    stroke_tile: Option<u32>,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
             ctm: Affine::IDENTITY,
+            drawn: Affine::IDENTITY,
+            clip: None,
+            clip_marked: false,
             size: 1.0,
             char_space: 0.0,
             word_space: 0.0,
@@ -181,8 +255,8 @@ impl Default for State {
             rise: 0.0,
             mode: 0.0,
             line_width: 1.0,
-            fill_tiled: false,
-            stroke_tiled: false,
+            fill_tile: None,
+            stroke_tile: None,
         }
     }
 }
@@ -190,6 +264,14 @@ impl Default for State {
 struct Subpath {
     ops: Vec<Op>,
     path: BezPath,
+}
+
+/// What became of the text of one operator.
+enum Shown {
+    AsItWas,
+    /// Only written in another way.
+    Moved,
+    Cut,
 }
 
 enum Picture {
@@ -204,13 +286,19 @@ pub(super) struct Eraser<'a, 'b> {
     pub(super) limits: Limits,
     pub(super) page: usize,
     pub(super) areas: &'b [Rect],
+    /// The part of the page that is shown.
+    pub(super) visible: Rect,
     pub(super) builder: &'b mut PdfBuilder,
     pub(super) counts: &'b mut Counts,
     /// The objects that were taken out or replaced by a copy.
     pub(super) removed: &'b mut BTreeSet<u32>,
+    /// The objects that a changed stream listed and does not use any more.
+    pub(super) unused: &'b mut BTreeSet<u32>,
     /// Pictures too large to be opened.
     pub(super) refused: &'b HashSet<u32>,
     pub(super) names: usize,
+    /// Where text was taken out last.
+    pub(super) line: Option<Line>,
 }
 
 impl<'a> Eraser<'a, '_> {
@@ -236,33 +324,50 @@ impl<'a> Eraser<'a, '_> {
         // The marked parts around the current place, and those with something taken out.
         let mut around: Vec<usize> = Vec::new();
         let mut touched: BTreeSet<usize> = BTreeSet::new();
-        let mut dropped = BTreeSet::new();
         let mut added = Vec::new();
         let mut changed = false;
+        let mut pen = Pen::new(self.line.take());
 
         for op in ops {
             let mut here = false;
             match op.name.as_slice() {
                 b"q" => {
+                    pen.flush(&mut out);
                     saved.push(state.clone());
                     out.push(op);
                 }
                 b"Q" => {
+                    pen.flush(&mut out);
                     if let Some(s) = saved.pop() {
                         state = s;
                     }
                     out.push(op);
                 }
                 b"cm" => {
-                    if let Some(m) = op.numbers::<6>() {
-                        state.ctm *= Affine::new(m);
-                    }
+                    pen.flush(&mut out);
+                    out.push(pen.matrix(op, &mut state));
+                }
+                b"BT" => {
+                    pen.flush(&mut out);
+                    pen.begin();
+                    out.push(op);
+                }
+                b"ET" => {
+                    pen.flush(&mut out);
+                    pen.begin();
                     out.push(op);
                 }
                 b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" => extend(&mut path, op),
                 b"W" | b"W*" => clip = Some(op),
                 b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" => {
-                    here = self.paint(std::mem::take(&mut path), clip.take(), op, &state, &mut out);
+                    pen.flush(&mut out);
+                    let path = std::mem::take(&mut path);
+                    here = self.paint(path, clip.take(), op, &mut state, &mut out);
+                }
+                b"sh" => {
+                    pen.flush(&mut out);
+                    here = self.shade(&op, res, &state);
+                    out.push(if here { cut() } else { op });
                 }
                 b"Tj" | b"TJ" | b"'" | b"\"" => {
                     if let (b"\"", Some([word, char])) = (op.name.as_slice(), op.numbers::<2>()) {
@@ -270,9 +375,14 @@ impl<'a> Eraser<'a, '_> {
                         state.char_space = char;
                     }
                     let run = runs.next().flatten();
-                    here = self.show(op, run, &state, &mut out)?;
+                    match self.show(op, run, &state, &mut pen, &mut out)? {
+                        Shown::AsItWas => {}
+                        Shown::Moved => changed = true,
+                        Shown::Cut => here = true,
+                    }
                 }
                 b"Do" => {
+                    pen.flush(&mut out);
                     let name = op.called().map(<[u8]>::to_vec).unwrap_or_default();
                     let object = res.x_objects.get::<Stream<'a>>(&name);
                     let id = res.x_objects.get_ref(&name).map(|r| r.obj_number);
@@ -281,35 +391,46 @@ impl<'a> Eraser<'a, '_> {
                         continue;
                     };
                     let new = match object.dict().get::<Name<'_>>(b"Subtype").as_deref() {
-                        Some(b"Form") => self.form(&object, res, &state, depth)?,
+                        Some(b"Form") => {
+                            self.line = pen.line.take();
+                            let new = self.form(&object, res, &state, depth, false)?;
+                            pen.line = self.line.take();
+                            new
+                        }
                         Some(b"Image") => {
                             let mut one = Vec::new();
                             op.write(&mut one);
                             self.picture(&object, id, &one, res, &state)?
                         }
-                        _ => Picture::Keep,
+                        // Nobody shows it, but it can hold anything.
+                        _ => return Err(RedactError::Unreadable(self.page)),
                     };
                     match new {
                         Picture::Keep => out.push(op),
                         Picture::Remove | Picture::Replace(_) => {
                             here = true;
-                            dropped.insert((Kind::XObject, name));
                             self.removed.extend(id);
                             if let Picture::Replace(id) = new {
                                 let name = self.name(&res.x_objects);
                                 added.push((Kind::XObject, name.clone(), PdfVal::obj_ref(id)));
                                 out.push(Op::new(b"Do", vec![PdfVal::Name(name)]));
+                            } else {
+                                out.push(cut());
                             }
                         }
                     }
                 }
                 b"BI" => {
+                    pen.flush(&mut out);
                     let mut one = Vec::new();
                     op.write(&mut one);
                     // Read again, because the operator does not keep the stream itself.
                     match self.inline_picture(&one, res, &state)? {
                         Picture::Keep => out.push(op),
-                        Picture::Remove => here = true,
+                        Picture::Remove => {
+                            here = true;
+                            out.push(cut());
+                        }
                         Picture::Replace(id) => {
                             here = true;
                             let name = self.name(&res.x_objects);
@@ -321,15 +442,14 @@ impl<'a> Eraser<'a, '_> {
                 b"gs" => {
                     let name = op.called().map(<[u8]>::to_vec).unwrap_or_default();
                     match self.graphics_state(&name, res, &mut state, depth)? {
-                        None => out.push(op),
+                        None => pen.set(op),
                         Some(val) => {
                             changed = true;
-                            dropped.insert((Kind::State, name.clone()));
                             self.removed
                                 .extend(res.ext_g_states.get_ref(&name).map(|r| r.obj_number));
                             let name = self.name(&res.ext_g_states);
                             added.push((Kind::State, name.clone(), val));
-                            out.push(Op::new(b"gs", vec![PdfVal::Name(name)]));
+                            pen.set(Op::new(b"gs", vec![PdfVal::Name(name)]));
                         }
                     }
                 }
@@ -341,51 +461,50 @@ impl<'a> Eraser<'a, '_> {
                     around.pop();
                     out.push(op);
                 }
-                _ => {
+                b"Td" | b"TD" | b"Tm" | b"T*" => {
                     follow(&mut state, &op, res);
-                    out.push(op);
+                    if let (b"Tm", Some([a, b, c, d])) = (op.name.as_slice(), op.numbers::<4>()) {
+                        pen.turned([a, b, c, d]);
+                    }
+                    pen.go(op);
                 }
+                _ if op.sets() => {
+                    follow(&mut state, &op, res);
+                    pen.set(op);
+                }
+                // Marks for other apps, which can hold words, and what nobody knows.
+                _ => {}
             }
             if here {
                 changed = true;
                 touched.extend(&around);
             }
         }
-        for sub in path {
-            out.extend(sub.ops);
-        }
+        pen.flush(&mut out);
+        self.line = pen.line.take();
         if !changed {
             return Ok(None);
         }
+        out.extend((0..open).map(|_| Op::new(b"Q", Vec::new())));
 
         // Words kept beside the drawing, for reading aloud and copying, may repeat what went.
-        for at in touched {
+        for &at in &touched {
             let op = &mut out[at];
-            let layer = matches!(op.args.first(), Some(PdfVal::Name(n)) if n == b"OC");
-            if op.name == b"BDC" && !layer {
-                if let Some(name) = op.called().filter(|_| op.args.len() > 1) {
-                    dropped.insert((Kind::Properties, name.to_vec()));
-                    self.removed
-                        .extend(res.properties.get_ref(name).map(|r| r.obj_number));
-                }
+            if op.name == b"BDC" && !op.is_layer() {
                 op.name = b"BMC".to_vec();
                 op.args.truncate(1);
             }
         }
 
+        let out = tidy(out, &touched);
         let mut content = Vec::with_capacity(data.len());
-        let mut used = BTreeSet::new();
         for op in &out {
-            used.extend(use_of(op));
             op.write(&mut content);
-        }
-        for _ in 0..open {
-            content.extend_from_slice(b"Q\n");
         }
         Ok(Some(Changed {
             content,
-            used,
-            dropped,
+            draws: out.iter().any(Op::draws),
+            used: out.iter().filter_map(use_of).collect(),
             added,
         }))
     }
@@ -447,6 +566,7 @@ impl<'a> Eraser<'a, '_> {
         }
         let mut probe = Probe {
             areas: self.areas,
+            visible: self.visible,
             runs: Vec::with_capacity(texts),
             on: false,
         };
@@ -454,14 +574,16 @@ impl<'a> Eraser<'a, '_> {
         probe.runs
     }
 
-    /// Writes a text operator without the letters in an area. True when some were.
+    /// Writes a text operator without the letters in an area.
     fn show(
         &mut self,
         op: Op,
         run: Option<Vec<Letter>>,
         state: &State,
+        pen: &mut Pen,
         out: &mut Vec<Op>,
-    ) -> Outcome<bool> {
+    ) -> Outcome<Shown> {
+        let unreadable = RedactError::Unreadable(self.page);
         let strings: Vec<PdfVal> = match op.args.last() {
             Some(PdfVal::Array(items)) => items.clone(),
             Some(val) => vec![val.clone()],
@@ -472,18 +594,58 @@ impl<'a> Eraser<'a, '_> {
             .map(|s| if let PdfVal::Str(s) = s { s.len() } else { 0 })
             .sum();
         let letters = run.unwrap_or_default();
+        let next_line = matches!(op.name.as_slice(), b"'" | b"\"");
+        let spaces = [(b"Tw", state.word_space), (b"Tc", state.char_space)]
+            .map(|(name, value)| Op::new(name, vec![PdfVal::Real(value)]));
         if bytes == 0 {
-            out.push(op);
-            return Ok(false);
+            // It only goes to another place.
+            if op.name == b"\"" {
+                spaces.into_iter().for_each(|op| pen.set(op));
+            }
+            pen.go(if next_line {
+                Op::new(b"T*", Vec::new())
+            } else {
+                op
+            });
+            return Ok(Shown::AsItWas);
         }
-        if letters.is_empty() {
+        let Some(first) = letters.first() else {
             // Nobody can say where these letters are.
-            return Err(RedactError::Unreadable(self.page));
-        }
-        if !letters.iter().any(|l| l.hit) {
+            return Err(unreadable);
+        };
+        let gone = |l: &Letter| l.hit || l.outside;
+        let cuts = letters.iter().any(gone);
+        if !cuts && !pen.own && !pen.follows(first.at, state) {
+            pen.flush(out);
             out.push(op);
-            return Ok(false);
+            return Ok(Shown::AsItWas);
         }
+        // Lines from top to bottom, and letters that limit what is shown after them.
+        if letters.iter().any(|l| l.vertical) || cuts && state.mode >= 4.0 {
+            return Err(unreadable);
+        }
+        pen.take_over();
+        if op.name == b"\"" {
+            spaces.into_iter().for_each(|op| pen.set(op));
+        }
+        if !cuts {
+            let items = strings
+                .into_iter()
+                .skip_while(|s| !matches!(s, PdfVal::Str(s) if !s.is_empty()))
+                .collect();
+            let piece = Piece {
+                from: first.at,
+                items,
+            };
+            return if pen.write(piece, state, out) {
+                Ok(Shown::Moved)
+            } else {
+                Err(unreadable)
+            };
+        }
+
+        self.removed.extend(state.fill_tile);
+        self.removed.extend(state.stroke_tile);
         let all: Vec<u8> = strings
             .iter()
             .filter_map(|s| {
@@ -496,55 +658,53 @@ impl<'a> Eraser<'a, '_> {
             .flatten()
             .copied()
             .collect();
-        let lengths = code_lengths(&all, &letters).ok_or(RedactError::Unreadable(self.page))?;
+        let lengths = code_lengths(&all, &letters).ok_or(unreadable.clone())?;
 
-        let mut items: Vec<PdfVal> = Vec::new();
+        let mut piece: Option<Piece> = None;
         let mut next = letters.iter().zip(lengths);
         for part in strings {
             let PdfVal::Str(text) = part else {
-                items.push(part);
+                if let Some(piece) = &mut piece {
+                    piece.items.push(part);
+                }
                 continue;
             };
-            let mut kept: Vec<u8> = Vec::new();
             let mut at = 0;
+            let mut joined = false;
             while at < text.len() {
-                let Some((letter, len)) = next.next() else {
-                    return Err(RedactError::Unreadable(self.page));
-                };
-                let code = text
-                    .get(at..at + len)
-                    .ok_or(RedactError::Unreadable(self.page))?;
+                let (letter, len) = next.next().ok_or(unreadable.clone())?;
+                let code = text.get(at..at + len).ok_or(unreadable.clone())?;
                 at += len;
-                if !letter.hit {
-                    kept.extend_from_slice(code);
+                if gone(letter) {
+                    if letter.hit {
+                        self.counts.letters += 1;
+                    } else {
+                        self.counts.outside += 1;
+                    }
+                    if piece.take().is_some_and(|p| !pen.write(p, state, out)) {
+                        return Err(unreadable);
+                    }
+                    pen.took(letter.at, state);
+                    joined = false;
                     continue;
                 }
-                self.counts.letters += 1;
-                if !kept.is_empty() {
-                    items.push(PdfVal::Str(std::mem::take(&mut kept)));
+                let items = &mut piece
+                    .get_or_insert_with(|| Piece {
+                        from: letter.at,
+                        items: Vec::new(),
+                    })
+                    .items;
+                match items.last_mut() {
+                    Some(PdfVal::Str(before)) if joined => before.extend_from_slice(code),
+                    _ => items.push(PdfVal::Str(code.to_vec())),
                 }
-                if state.size != 0.0 {
-                    let word = if code == b" " { state.word_space } else { 0.0 };
-                    let gap =
-                        f64::from(letter.width) + (state.char_space + word) * 1000.0 / state.size;
-                    items.push(PdfVal::Real(-gap));
-                }
-            }
-            if !kept.is_empty() {
-                items.push(PdfVal::Str(kept));
+                joined = true;
             }
         }
-        match op.name.as_slice() {
-            b"'" => out.push(Op::new(b"T*", Vec::new())),
-            b"\"" => {
-                out.push(Op::new(b"Tw", vec![PdfVal::Real(state.word_space)]));
-                out.push(Op::new(b"Tc", vec![PdfVal::Real(state.char_space)]));
-                out.push(Op::new(b"T*", Vec::new()));
-            }
-            _ => {}
+        if piece.is_some_and(|p| !pen.write(p, state, out)) {
+            return Err(unreadable);
         }
-        out.push(Op::new(b"TJ", vec![PdfVal::Array(items)]));
-        Ok(true)
+        Ok(Shown::Cut)
     }
 
     /// Writes a path without the parts in an area. True when some were.
@@ -553,53 +713,70 @@ impl<'a> Eraser<'a, '_> {
         path: Vec<Subpath>,
         clip: Option<Op>,
         paint: Op,
-        state: &State,
+        state: &mut State,
         out: &mut Vec<Op>,
     ) -> bool {
         let name = paint.name.as_slice();
         let strokes = matches!(name, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
         let fills = !matches!(name, b"S" | b"s" | b"n");
         let half = if strokes {
-            let [a, b, c, d, ..] = state.ctm.as_coeffs();
-            state.line_width.abs() * a.hypot(b).max(c.hypot(d)) / 2.0
+            state.line_width.abs() * scale_of(state.ctm) / 2.0
         } else {
             0.0
         };
-        let tiled = fills && state.fill_tiled || strokes && state.stroke_tiled;
-        let verdicts: Vec<Verdict> = path
+        let tiled = fills && state.fill_tile.is_some() || strokes && state.stroke_tile.is_some();
+        let shown: Vec<BezPath> = path
             .iter()
-            .map(|sub| {
-                verdict(
-                    &(state.ctm * sub.path.clone()),
-                    self.areas,
-                    half,
-                    fills,
-                    tiled,
-                )
-            })
+            .map(|sub| state.ctm * sub.path.clone())
             .collect();
         let paints = name != b"n";
-        let removes = paints && verdicts.iter().any(|v| *v != Verdict::Keep);
+        let verdicts: Vec<Verdict> = shown
+            .iter()
+            .map(|path| match paints {
+                true => verdict(path, self.areas, &self.visible, half, fills, tiled),
+                false => Verdict::Keep,
+            })
+            .collect();
         // What a clip shows through is taken out by itself, but its shape can be a word.
-        let shapes = clip.is_some() && verdicts.contains(&Verdict::Inside);
-        if !removes && !shapes {
+        let clips: Vec<Verdict> = shown
+            .iter()
+            .filter(|_| clip.is_some())
+            .map(|path| verdict(path, self.areas, &self.visible, 0.0, true, false))
+            .collect();
+        let shape_goes = clips.contains(&Verdict::Inside);
+        if clip.is_some() {
+            state.clip_marked |= shape_goes || clips.contains(&Verdict::Crosses);
+            if let Some(all) = shown
+                .iter()
+                .map(Shape::bounding_box)
+                .reduce(|a, b| a.union(b))
+            {
+                state.clip = Some(state.clip.map_or(all, |before| before.intersect(all)));
+            }
+        }
+        let kept = |v: &Verdict| matches!(v, Verdict::Keep | Verdict::Through);
+        self.counts.through += verdicts.iter().filter(|v| **v == Verdict::Through).count();
+        let removes = !verdicts.iter().all(kept);
+        if !removes && !shape_goes {
             out.extend(path.into_iter().flat_map(|s| s.ops));
             out.extend(clip);
             out.push(paint);
             return false;
         }
+        if removes {
+            self.removed.extend(state.fill_tile.filter(|_| fills));
+            self.removed.extend(state.stroke_tile.filter(|_| strokes));
+        }
         let mut clipped: Vec<Op> = Vec::new();
         let mut painted: Vec<Op> = Vec::new();
-        for (sub, verdict) in path.into_iter().zip(&verdicts) {
+        let mut whole: Vec<Rect> = Vec::new();
+        for (i, sub) in path.into_iter().enumerate() {
             if clip.is_some() {
-                if *verdict == Verdict::Inside {
-                    let r = sub.path.bounding_box();
-                    clipped.push(Op::new(
-                        b"re",
-                        [r.x0, r.y0, r.width(), r.height()]
-                            .map(PdfVal::Real)
-                            .to_vec(),
-                    ));
+                if clips[i] == Verdict::Inside {
+                    // The area instead, once, however many letters there were.
+                    let bounds = shown[i].bounding_box();
+                    let area = self.areas.iter().find(|a| contains(a, &bounds));
+                    whole.extend(area.filter(|a| !whole.contains(a)));
                 } else {
                     clipped.extend(sub.ops.iter().map(|o| Op::new(&o.name, o.args.clone())));
                 }
@@ -607,24 +784,55 @@ impl<'a> Eraser<'a, '_> {
             if !paints {
                 continue;
             }
-            match verdict {
-                Verdict::Keep => painted.extend(sub.ops),
+            match verdicts[i] {
+                Verdict::Keep | Verdict::Through => painted.extend(sub.ops),
                 Verdict::Inside => self.counts.drawings += 1,
                 Verdict::Crosses => {
                     self.counts.drawings += 1;
                     self.counts.whole_drawings += 1;
                 }
+                Verdict::Outside => self.counts.outside += 1,
             }
         }
-        if !painted.is_empty() {
+        if painted.is_empty() {
+            out.push(cut());
+        } else {
             out.extend(painted);
             out.push(paint);
         }
         if let Some(clip) = clip {
+            for area in whole {
+                clipped.extend(outline(&area, state.drawn));
+            }
             out.extend(clipped);
             out.push(clip);
             out.push(Op::new(b"n", Vec::new()));
         }
+        true
+    }
+
+    /// Whether a surface that fills all that can be seen must go.
+    fn shade(&mut self, op: &Op, res: &Resources<'a>, state: &State) -> bool {
+        const ALL: Rect = Rect::new(-1e7, -1e7, 1e7, 1e7);
+        let region = state.clip.unwrap_or(ALL);
+        if !overlap(&region, &self.visible) {
+            self.counts.outside += 1;
+            return true;
+        }
+        if !self.areas.iter().any(|a| overlap(&region, a)) {
+            return false;
+        }
+        // Colours given point by point can draw anything.
+        let drawn = op
+            .called()
+            .is_some_and(|name| res.shadings.get::<Stream<'a>>(name).is_some());
+        let inside = self.areas.iter().any(|a| contains(a, &region));
+        if !(inside || drawn || state.clip_marked) {
+            self.counts.through += 1;
+            return false;
+        }
+        self.counts.drawings += 1;
+        self.counts.whole_drawings += usize::from(!inside);
         true
     }
 
@@ -634,6 +842,7 @@ impl<'a> Eraser<'a, '_> {
         outer: &Resources<'a>,
         state: &State,
         depth: usize,
+        mask: bool,
     ) -> Outcome<Picture> {
         let data = object
             .decoded_data()
@@ -646,6 +855,7 @@ impl<'a> Eraser<'a, '_> {
         let mut inner = state.clone();
         if let Some(m) = object.dict().get::<[f64; 6]>(b"Matrix") {
             inner.ctm *= Affine::new(m);
+            inner.drawn *= Affine::new(m);
         }
         let changed = match self.erase(&data, res, &inner, depth + 1) {
             // Text that cannot be read does not matter in a drawing somewhere else.
@@ -655,6 +865,10 @@ impl<'a> Eraser<'a, '_> {
         let Some(changed) = changed else {
             return Ok(Picture::Keep);
         };
+        // An empty mask still hides everything, but an empty drawing is nothing.
+        if !changed.draws && !mask {
+            return Ok(Picture::Remove);
+        }
         let mut dict = convert_dict_preserving_refs(
             object.dict(),
             self.limits.max_depth,
@@ -713,9 +927,10 @@ impl<'a> Eraser<'a, '_> {
         };
         let fresh = State {
             ctm: state.ctm,
+            drawn: state.drawn,
             ..State::default()
         };
-        let Picture::Replace(id) = self.form(&group, res, &fresh, depth)? else {
+        let Picture::Replace(id) = self.form(&group, res, &fresh, depth, true)? else {
             return Ok(None);
         };
         let mut new_mask = convert_dict_preserving_refs(&mask, self.limits.max_depth, &[])?;
@@ -744,6 +959,10 @@ impl<'a> Eraser<'a, '_> {
     ) -> Outcome<Picture> {
         if id.is_some_and(|id| self.refused.contains(&id)) {
             let r = state.ctm.transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0));
+            if !overlap(&r, &self.visible) {
+                self.counts.outside += 1;
+                return Ok(Picture::Remove);
+            }
             if !self.areas.iter().any(|a| overlap(&r, a)) {
                 return Ok(Picture::Keep);
             }
@@ -768,6 +987,10 @@ impl<'a> Eraser<'a, '_> {
     ) -> Outcome<Picture> {
         let unit = Rect::new(0.0, 0.0, 1.0, 1.0);
         let shown = state.ctm.transform_rect_bbox(unit);
+        if !overlap(&shown, &self.visible) {
+            self.counts.outside += 1;
+            return Ok(Picture::Remove);
+        }
         let areas: Vec<Rect> = self
             .areas
             .iter()
@@ -808,19 +1031,24 @@ impl<'a> Eraser<'a, '_> {
     }
 
     /// The resources of a changed stream, without what it no longer uses.
-    pub(super) fn resources(&self, res: &Resources<'a>, changed: &Changed) -> Result<PdfVal> {
+    pub(super) fn resources(&mut self, res: &Resources<'a>, changed: &Changed) -> Result<PdfVal> {
+        let mut used = changed.used.clone();
+        reach(&mut used, res, self.limits)?;
         let mut out = Vec::new();
         for (key, dict, kind) in tables(res) {
             let mut table = convert_dict_preserving_refs(dict, self.limits.max_depth, &[])?;
-            if let (Some(kind), Some(entries)) = (kind, table.dict_entries_mut()) {
+            if let Some(entries) = table.dict_entries_mut() {
                 entries.retain(|(name, val)| {
-                    let entry = (kind, name.clone());
-                    changed.used.contains(&entry)
-                        || !changed.dropped.contains(&entry)
-                            && !val.as_ref_num().is_some_and(|n| self.removed.contains(&n))
+                    let stays = kind.keeps(name, &used);
+                    if !stays {
+                        self.unused.extend(val.as_ref_num());
+                    }
+                    stays
                 });
                 for (_, name, val) in changed.added.iter().filter(|a| a.0 == kind) {
-                    entries.push((name.clone(), val.clone()));
+                    if used.contains(&(kind, name.clone())) {
+                        entries.push((name.clone(), val.clone()));
+                    }
                 }
             }
             if table.dict_entries().is_some_and(|e| !e.is_empty()) {
@@ -831,17 +1059,25 @@ impl<'a> Eraser<'a, '_> {
     }
 }
 
-type Table<'r, 'a> = (&'static [u8], &'r Dict<'a>, Option<Kind>);
+impl Kind {
+    fn keeps(self, name: &[u8], used: &Used) -> bool {
+        // These stand for the plain colours without being named.
+        let plain = self == Self::Color && name.starts_with(b"Default");
+        plain || used.contains(&(self, name.to_vec()))
+    }
+}
+
+type Table<'r, 'a> = (&'static [u8], &'r Dict<'a>, Kind);
 
 fn tables<'r, 'a>(res: &'r Resources<'a>) -> [Table<'r, 'a>; 7] {
     [
-        (b"ExtGState", &res.ext_g_states, Some(Kind::State)),
-        (b"Font", &res.fonts, None),
-        (b"Properties", &res.properties, Some(Kind::Properties)),
-        (b"ColorSpace", &res.color_spaces, None),
-        (b"XObject", &res.x_objects, Some(Kind::XObject)),
-        (b"Pattern", &res.patterns, None),
-        (b"Shading", &res.shadings, None),
+        (b"ExtGState", &res.ext_g_states, Kind::State),
+        (b"Font", &res.fonts, Kind::Font),
+        (b"Properties", &res.properties, Kind::Properties),
+        (b"ColorSpace", &res.color_spaces, Kind::Color),
+        (b"XObject", &res.x_objects, Kind::XObject),
+        (b"Pattern", &res.patterns, Kind::Pattern),
+        (b"Shading", &res.shadings, Kind::Shading),
     ]
 }
 
@@ -850,35 +1086,33 @@ fn tables<'r, 'a>(res: &'r Resources<'a>) -> [Table<'r, 'a>; 7] {
 pub(super) fn tidied(
     data: &[u8],
     res: &Resources<'_>,
-    removed: &BTreeSet<u32>,
+    gone: &BTreeSet<u32>,
     limits: Limits,
 ) -> Result<Option<PdfVal>> {
-    let lists = tables(res).iter().any(|(_, dict, kind)| {
-        kind.is_some()
-            && dict.keys().any(|k| {
-                dict.get_ref(&k)
-                    .is_some_and(|r| removed.contains(&r.obj_number))
-            })
+    let is_gone = |val: &PdfVal| val.as_ref_num().is_some_and(|n| gone.contains(&n));
+    let lists = tables(res).iter().any(|(_, dict, _)| {
+        dict.keys().any(|k| {
+            dict.get_ref(&k)
+                .is_some_and(|r| gone.contains(&r.obj_number))
+        })
     });
     if !lists {
         return Ok(None);
     }
-    let used: BTreeSet<_> = parse(data, limits)?.iter().filter_map(use_of).collect();
-    let mut gone = false;
+    let mut used: Used = parse(data, limits)?.iter().filter_map(use_of).collect();
+    reach(&mut used, res, limits)?;
+    let mut changed = false;
     let mut out = Vec::new();
     for (key, dict, kind) in tables(res) {
         let mut table = convert_dict_preserving_refs(dict, limits.max_depth, &[])?;
-        if let (Some(kind), Some(entries)) = (kind, table.dict_entries_mut()) {
+        if let Some(entries) = table.dict_entries_mut() {
             let before = entries.len();
-            entries.retain(|(name, val)| {
-                used.contains(&(kind, name.clone()))
-                    || !val.as_ref_num().is_some_and(|n| removed.contains(&n))
-            });
-            gone |= entries.len() != before;
+            entries.retain(|(name, val)| kind.keeps(name, &used) || !is_gone(val));
+            changed |= entries.len() != before;
         }
         out.push((key.to_vec(), table));
     }
-    Ok(gone.then_some(PdfVal::Dict(out)))
+    Ok(changed.then_some(PdfVal::Dict(out)))
 }
 
 fn use_of(op: &Op) -> Option<(Kind, Vec<u8>)> {
@@ -886,9 +1120,66 @@ fn use_of(op: &Op) -> Option<(Kind, Vec<u8>)> {
         b"Do" => Kind::XObject,
         b"gs" => Kind::State,
         b"BDC" | b"DP" => Kind::Properties,
+        b"cs" | b"CS" => Kind::Color,
+        b"scn" | b"SCN" => Kind::Pattern,
+        b"sh" => Kind::Shading,
+        b"Tf" => match op.args.first() {
+            Some(PdfVal::Name(name)) => return Some((Kind::Font, name.clone())),
+            _ => return None,
+        },
+        b"BI" => {
+            let dict = op.args.first()?;
+            let color = dict.dict_get(b"CS").or(dict.dict_get(b"ColorSpace"));
+            return match color {
+                Some(PdfVal::Name(name)) => Some((Kind::Color, name.clone())),
+                _ => None,
+            };
+        }
         _ => return None,
     };
     Some((kind, op.called()?.to_vec()))
+}
+
+/// Adds what the used drawings use themselves. One without lists of its own uses those around it.
+fn reach(used: &mut Used, res: &Resources<'_>, limits: Limits) -> Result<()> {
+    let mut todo: Vec<_> = used.iter().cloned().collect();
+    while let Some((kind, name)) = todo.pop() {
+        let mut inner: Vec<Stream<'_>> = Vec::new();
+        match kind {
+            Kind::XObject => inner.extend(res.x_objects.get::<Stream<'_>>(&name).filter(|s| {
+                s.dict().get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form".as_slice())
+            })),
+            Kind::Pattern => inner.extend(res.patterns.get::<Stream<'_>>(&name)),
+            Kind::State => inner.extend(
+                res.ext_g_states
+                    .get::<Dict<'_>>(&name)
+                    .and_then(|d| d.get::<Dict<'_>>(b"SMask"))
+                    .and_then(|d| d.get::<Stream<'_>>(b"G")),
+            ),
+            Kind::Font => {
+                let font = res.fonts.get::<Dict<'_>>(&name);
+                let font = font.filter(|f| !f.contains_key(b"Resources"));
+                if let Some(letters) = font.and_then(|f| f.get::<Dict<'_>>(b"CharProcs")) {
+                    inner.extend(letters.keys().filter_map(|k| letters.get::<Stream<'_>>(&k)));
+                }
+            }
+            Kind::Properties | Kind::Color | Kind::Shading => {}
+        }
+        for stream in inner {
+            if stream.dict().contains_key(b"Resources") {
+                continue;
+            }
+            let data = stream
+                .decoded_data()
+                .map_err(|_| Error::InvalidPdf("a drawing cannot be read".into()))?;
+            for one in parse(&data, limits)?.iter().filter_map(use_of) {
+                if used.insert(one.clone()) {
+                    todo.push(one);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A stream, compressed unless that would look like an attack to a careful reader.
@@ -924,22 +1215,49 @@ fn follow(state: &mut State, op: &Op, res: &Resources<'_>) {
         b"Ts" => state.rise = op.number(0),
         b"Tr" => state.mode = op.number(0),
         b"Tf" => state.size = op.number(1),
-        b"g" | b"rg" | b"k" | b"cs" | b"sc" => state.fill_tiled = false,
-        b"G" | b"RG" | b"K" | b"CS" | b"SC" => state.stroke_tiled = false,
-        b"scn" => state.fill_tiled = tiles(op, res),
-        b"SCN" => state.stroke_tiled = tiles(op, res),
+        b"g" | b"rg" | b"k" | b"cs" | b"sc" => state.fill_tile = None,
+        b"G" | b"RG" | b"K" | b"CS" | b"SC" => state.stroke_tile = None,
+        b"scn" => state.fill_tile = tile(op, res),
+        b"SCN" => state.stroke_tile = tile(op, res),
         _ => {}
     }
 }
 
-fn tiles(op: &Op, res: &Resources<'_>) -> bool {
-    op.called().is_some_and(|name| {
-        let kind = match res.patterns.get::<Stream<'_>>(name) {
-            Some(s) => s.dict().get::<i32>(b"PatternType"),
-            None => return false,
-        };
-        kind != Some(2)
-    })
+fn tile(op: &Op, res: &Resources<'_>) -> Option<u32> {
+    let pattern = res.patterns.get::<Stream<'_>>(op.called()?)?;
+    let smooth = pattern.dict().get::<i32>(b"PatternType") == Some(2);
+    (!smooth).then(|| pattern.obj_id().obj_number)
+}
+
+fn scale_of(m: Affine) -> f64 {
+    let [a, b, c, d, ..] = m.as_coeffs();
+    a.hypot(b).max(c.hypot(d))
+}
+
+/// A part of the page as a path in the space of `m`.
+fn outline(area: &Rect, m: Affine) -> Vec<Op> {
+    let corners = [
+        (area.x0, area.y0),
+        (area.x1, area.y0),
+        (area.x1, area.y1),
+        (area.x0, area.y1),
+    ];
+    let scale = scale_of(m);
+    let mut ops = Vec::new();
+    for (i, corner) in corners.into_iter().enumerate() {
+        let p = m.inverse() * Point::from(corner);
+        // Nothing is shown through a flat one.
+        let p = if p.is_finite() { p } else { Point::ZERO };
+        ops.push(Op::new(
+            if i == 0 { b"m" } else { b"l" },
+            vec![
+                PdfVal::Real(short(p.x, scale)),
+                PdfVal::Real(short(p.y, scale)),
+            ],
+        ));
+    }
+    ops.push(Op::new(b"h", Vec::new()));
+    ops
 }
 
 fn extend(path: &mut Vec<Subpath>, op: Op) {
@@ -976,14 +1294,26 @@ fn extend(path: &mut Vec<Subpath>, op: Op) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verdict {
-    /// Outside, or it runs through as a plain edge or an even surface that tells nothing.
+    /// It is somewhere else.
     Keep,
+    /// It runs through an area from one side to another, as a plain edge or an even surface, so
+    /// that what is beside the area shows all of it.
+    Through,
     Inside,
-    /// Its outline runs through an area.
+    /// It ends in an area, or its outline draws something there.
     Crosses,
+    /// Not in the part of the page that is shown.
+    Outside,
 }
 
-fn verdict(path: &BezPath, areas: &[Rect], half: f64, fills: bool, tiled: bool) -> Verdict {
+fn verdict(
+    path: &BezPath,
+    areas: &[Rect],
+    visible: &Rect,
+    half: f64,
+    fills: bool,
+    tiled: bool,
+) -> Verdict {
     let mut path = path.clone();
     if fills && !path.elements().is_empty() {
         path.close_path();
@@ -992,29 +1322,38 @@ fn verdict(path: &BezPath, areas: &[Rect], half: f64, fills: bool, tiled: bool) 
         return Verdict::Keep;
     }
     let bounds = path.bounding_box().inflate(half, half);
+    if !overlap(&bounds, visible) {
+        return Verdict::Outside;
+    }
     if areas.iter().any(|a| contains(a, &bounds)) {
         return Verdict::Inside;
     }
-    let crosses = areas.iter().filter(|a| overlap(&bounds, a)).any(|a| {
-        let a = a.inflate(half, half);
-        tiled
+    let mut verdict = Verdict::Keep;
+    for area in areas.iter().filter(|a| overlap(&bounds, a)) {
+        let a = area.inflate(half, half);
+        // An end on the very edge does not tell anything.
+        let near = 0.3f64.min(a.width() / 4.0).min(a.height() / 4.0);
+        let core = a.inflate(-near, -near);
+        let crosses = tiled
             || path.segments().any(|seg| match seg {
                 PathSeg::Line(l) => {
                     let plain = (l.p0.x - l.p1.x).abs() < 0.01 || (l.p0.y - l.p1.y).abs() < 0.01;
                     !plain && line_crosses(l.p0, l.p1, &a)
+                        || core.contains(l.p0)
+                        || core.contains(l.p1)
                 }
                 curve => {
                     const STEPS: u32 = 24;
                     let point = |i: u32| curve.eval(f64::from(i) / f64::from(STEPS));
                     (0..STEPS).any(|i| line_crosses(point(i), point(i + 1), &a))
                 }
-            })
-    });
-    if crosses {
-        Verdict::Crosses
-    } else {
-        Verdict::Keep
+            });
+        if crosses {
+            return Verdict::Crosses;
+        }
+        verdict = Verdict::Through;
     }
+    verdict
 }
 
 fn line_crosses(p: Point, q: Point, r: &Rect) -> bool {
@@ -1079,9 +1418,12 @@ fn code_lengths(bytes: &[u8], letters: &[Letter]) -> Option<Vec<usize>> {
 
 struct Letter {
     code: u32,
-    /// In thousandths of the size.
-    width: f32,
+    /// Where it is for the text, before the page is placed.
+    at: Point,
+    vertical: bool,
     hit: bool,
+    /// Not in the part of the page that is shown.
+    outside: bool,
 }
 
 /// Runs a content stream through the interpreter.
@@ -1136,13 +1478,15 @@ pub(super) fn letter_hit(glyph: &PositionedGlyph<'_>, page: Affine, areas: &[Rec
 
 struct Probe<'p> {
     areas: &'p [Rect],
+    visible: Rect,
     runs: Vec<Option<Vec<Letter>>>,
     on: bool,
 }
 
 impl<'a> Device<'a> for Probe<'_> {
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
-        let areas = self.areas;
+        let (areas, visible) = (self.areas, self.visible);
+        let vertical = run.writing_mode() != Default::default();
         // Filled and outlined text comes twice.
         if let Some(slot @ None) = self.runs.last_mut().filter(|_| self.on) {
             *slot = Some(
@@ -1150,8 +1494,10 @@ impl<'a> Device<'a> for Probe<'_> {
                     .iter()
                     .map(|g| Letter {
                         code: g.char_code(),
-                        width: width_of(g),
+                        at: g.transform() * Point::ZERO,
+                        vertical,
                         hit: letter_hit(g, props.transform, areas),
+                        outside: !letter_hit(g, props.transform, &[visible]),
                     })
                     .collect(),
             );
@@ -1180,9 +1526,10 @@ impl<'a> Device<'a> for Probe<'_> {
     fn pop_transparency_group(&mut self) {}
 }
 
-/// Every letter a page draws: its code, its place, its size, and whether it is in an area.
+/// Every letter a page draws: its code, its place, its size, and whether it must go.
 pub(super) struct Seen<'p> {
     pub(super) areas: &'p [Rect],
+    pub(super) visible: Rect,
     pub(super) letters: Vec<(u32, Point, f64, bool)>,
 }
 
@@ -1195,7 +1542,8 @@ impl<'a> Device<'a> for Seen<'_> {
                 glyph.char_code(),
                 place * Point::ZERO,
                 c.hypot(d) * 1000.0,
-                letter_hit(glyph, props.transform, self.areas),
+                letter_hit(glyph, props.transform, self.areas)
+                    || !letter_hit(glyph, props.transform, &[self.visible]),
             ));
         }
     }
