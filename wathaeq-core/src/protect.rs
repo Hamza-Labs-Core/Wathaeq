@@ -15,6 +15,7 @@ use aes::cipher::{
 };
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::fmt;
+use unicode_bidi::{bidi_class, BidiClass};
 use unicode_normalization::UnicodeNormalization;
 
 /// Longer passwords are cut off by readers, so they are refused here.
@@ -122,9 +123,6 @@ impl Protection {
     ) -> std::result::Result<Self, PasswordProblem> {
         let open = prepare(open)?;
         let mut owner = prepare(owner)?;
-        if open.is_empty() && owner.is_empty() {
-            return Err(PasswordProblem::Missing);
-        }
         if !allowed.everything() {
             if owner.is_empty() {
                 return Err(PasswordProblem::LimitsNeedOwner);
@@ -132,6 +130,9 @@ impl Protection {
             if owner == open {
                 return Err(PasswordProblem::Same);
             }
+        }
+        if open.is_empty() && owner.is_empty() {
+            return Err(PasswordProblem::Missing);
         }
         if owner.is_empty() {
             owner.clone_from(&open);
@@ -305,6 +306,23 @@ pub(crate) fn prepare(password: &str) -> std::result::Result<Vec<u8>, PasswordPr
     Ok(out.into_bytes())
 }
 
+/// Whether some other apps may not take this password: SASLprep lets a password with letters
+/// written from right to left have no others, and start and end with one. Such a password still
+/// works here and in most apps.
+pub fn may_be_refused(password: &str) -> bool {
+    let from_right = |c: char| matches!(bidi_class(c), BidiClass::R | BidiClass::AL);
+    let Some(word) = prepare(password)
+        .ok()
+        .and_then(|w| String::from_utf8(w).ok())
+    else {
+        return false;
+    };
+    word.chars().any(from_right)
+        && (word.chars().any(|c| bidi_class(c) == BidiClass::L)
+            || !word.starts_with(from_right)
+            || !word.ends_with(from_right))
+}
+
 /// `/U` and `/UE`, or `/O` and `/OE` with the `/U` they also depend on.
 fn entry(password: &[u8], salts: &[u8], user: &[u8], key: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
     let (check, wrap) = salts.split_at(8);
@@ -407,7 +425,9 @@ impl PdfBuilder {
         let table = out.len();
         // The most a compact save writes too.
         if u32::try_from(table).is_err() {
-            return Err(Error::BudgetExceeded("the locked file exceeds 4 GiB".into()));
+            return Err(Error::BudgetExceeded(
+                "the locked file exceeds 4 GiB".into(),
+            ));
         }
         out.extend_from_slice(
             format!("xref\n0 {}\n0000000000 65535 f\r\n", offsets.len() + 1).as_bytes(),

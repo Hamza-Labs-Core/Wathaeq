@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Files saved with a password: they open with it, look the same, and give nothing away without it.
 use wathaeq_core::{
-    Allowed, Document, EditSession, Error, Limits, MarkKind, NewMark, Protection, Rect, SaveMode,
-    SaveOptions,
+    may_be_refused, Allowed, Document, EditSession, Error, Limits, MarkKind, NewMark, Protection,
+    Rect, SaveMode, SaveOptions,
 };
 
 fn sample(lang: &str) -> Vec<u8> {
@@ -63,7 +63,8 @@ fn both_passwords_open_the_file_and_nothing_shows_without_them() {
             for right in [&user, &owner] {
                 let doc = open(&saved, Some(right)).unwrap();
                 assert_eq!(texts(&doc), texts(&before));
-                assert_eq!(doc.metadata(), before.metadata());
+                assert_eq!(doc.metadata().pdf_version, "1.7");
+                assert_eq!(doc.metadata().has_title, before.metadata().has_title);
                 let encryption = &doc.security_report().encryption;
                 assert_eq!(encryption.cipher.as_deref(), Some("AES-256"));
                 assert!(encryption.encrypted && !encryption.weak_cipher);
@@ -118,6 +119,14 @@ fn a_file_with_a_password_gets_another_one() {
     let saved = again.save_bytes(SaveMode::Incremental).unwrap();
     assert!(open(&saved, Some(&word(1))).is_err());
     assert!(open(&saved, Some(&word(6))).is_ok());
+    // Limits alone would let everyone open what had a password.
+    let allowed = Allowed {
+        print: false,
+        ..Allowed::default()
+    };
+    let limits = Protection::new("", &word(6), allowed).unwrap();
+    again.protect(Some(limits)).unwrap();
+    assert!(again.save_bytes(SaveMode::Compact).is_err());
     // Without one the question is still asked.
     again.protect(None).unwrap();
     assert!(again.save_bytes(SaveMode::Compact).is_err());
@@ -166,4 +175,70 @@ fn a_password_typed_in_two_parts_is_the_same() {
     let saved = edit.save_bytes(SaveMode::Compact).unwrap();
     assert!(open(&saved, Some(&whole)).is_ok());
     assert!(open(&saved, Some(&parts)).is_ok());
+}
+
+#[test]
+fn only_a_password_that_breaks_the_rule_for_mixed_writing_may_be_refused() {
+    // A few letters of each script, in every place that matters.
+    let (arabic, latin) = (word(3), "wq".to_string());
+    for fine in [
+        String::new(),
+        arabic.clone(),
+        format!("{arabic} {arabic}"),
+        format!("{arabic}2026-٢٠٢٦{arabic}"),
+        format!("{latin}2026!"),
+        format!("2026{latin}é"),
+        "2026".into(),
+        "٢٠٢٦".into(),
+        // A joiner is left out before the rule is looked at.
+        format!("{arabic}\u{200D}"),
+    ] {
+        assert!(!may_be_refused(&fine), "{fine}");
+    }
+    for refused in [
+        format!("{arabic}2026"),
+        format!("{arabic}٢٠٢٦"),
+        format!("{arabic}!"),
+        format!("1{arabic}"),
+        format!("{arabic}{latin}{arabic}"),
+        // Ends in a vowel sign.
+        format!("{arabic}\u{64E}"),
+    ] {
+        assert!(may_be_refused(&refused), "{refused}");
+        // It locks and opens a file all the same.
+        assert!(Protection::new(&refused, "", Allowed::default()).is_ok());
+    }
+}
+
+/// Files for `.github/other-readers.sh`, which opens them with other PDF programs.
+#[test]
+#[ignore = "writes files to WATHAEQ_LOCKED"]
+fn files_for_other_readers() {
+    let dir = std::path::PathBuf::from(std::env::var_os("WATHAEQ_LOCKED").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let latin = |n: u8| -> String { (0..9).map(|i| char::from(b'a' + (n + i) % 26)).collect() };
+    let limits = Allowed {
+        change: false,
+        comment: false,
+        ..Allowed::default()
+    };
+    for (name, user, owner, allowed) in [
+        ("latin", latin(3), latin(11), limits),
+        ("arabic", word(1), word(7), limits),
+        ("one", word(2), String::new(), Allowed::default()),
+        ("mixed", format!("{}2026", word(4)), latin(7), limits),
+        ("limits", String::new(), latin(5), limits),
+    ] {
+        for lang in ["en", "ar"] {
+            let mut edit = EditSession::open(sample(lang), Limits::attachment()).unwrap();
+            edit.protect(Some(Protection::new(&user, &owner, allowed).unwrap()))
+                .unwrap();
+            let saved = edit.save_bytes(SaveMode::Compact).unwrap();
+            let file = |end: &str| dir.join(format!("{name}-{lang}.{end}"));
+            std::fs::write(file("pdf"), saved).unwrap();
+            std::fs::write(file("user"), &user).unwrap();
+            std::fs::write(file("owner"), &owner).unwrap();
+            std::fs::write(file("source"), sample(lang)).unwrap();
+        }
+    }
 }

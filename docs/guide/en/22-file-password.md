@@ -8,11 +8,13 @@ Give the file you save a password. Without it nobody can open the file, in Watha
 2. Type the password twice under **Password to open the file**.
 3. Click **Save with a password**.
 
-The new file goes where [Save](10-save.md#where-the-file-goes) puts it. **The file you opened has no password.** If it is private, delete it or keep it in a safe place.
+The new file goes where [Save](10-save.md#where-the-file-goes) puts it. **The file you opened has no password.** Neither has a copy you saved on an earlier day, such as `report-edited.pdf`. If they are private, delete them or keep them in a safe place.
 
 As long as the file stays open in the window, every later save has the same password.
 
 **Wathaeq does not keep the password.** If you forget it, nobody can open the file, and we cannot help. Don't send the password in the same message as the file.
+
+If a note says that some other apps may not open the file with your password, choose another one: only Arabic letters, or only Latin letters and digits. The note appears for an Arabic password that ends in a digit or a sign, or that has Latin letters in it. Wathaeq itself opens the file.
 
 ## Limit what people may do
 
@@ -23,7 +25,7 @@ Take a tick away under **People who open it may**:
 - **Change the pages and what is on them**
 - **Add comments and fill in forms**
 
-Two more fields appear. Type another password there. With that password a PDF app can lift the limits. To let everyone open the file, but with limits, leave the password for opening empty.
+Two more fields appear. Type another password there. With that password a PDF app can lift the limits. To let everyone open the file, but with limits, leave the password for opening empty. If the file already has a password for opening, type it again, or remove it first.
 
 The limits are a request to the app that opens the file, and some apps don't follow them. Only the password for opening keeps people out.
 

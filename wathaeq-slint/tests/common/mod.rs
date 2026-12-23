@@ -161,10 +161,16 @@ pub fn tabbed(rtl: bool) -> (ViewerWindow, Rc<TabSet>, SavedFiles, Kept) {
 
 /// An editable window that keeps what it saves.
 pub fn window(bytes: Vec<u8>, title: &str, rtl: bool) -> (ViewerWindow, Saved) {
+    let session = Session::open_with_limits(bytes, Limits::attachment(), title.into());
+    window_of(session.unwrap(), rtl)
+}
+
+/// The same for a file that is open already.
+pub fn window_of(session: Session, rtl: bool) -> (ViewerWindow, Saved) {
     let saved = Saved::default();
     let sink = Rc::clone(&saved);
     let ui = window_editable_with_update_backend(
-        Session::open_with_limits(bytes, Limits::attachment(), title.into()).unwrap(),
+        session,
         rtl,
         None,
         move |bytes, _, _| {

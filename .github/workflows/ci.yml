@@ -109,6 +109,26 @@ jobs:
           path: |
             reading-order.md
             not-exact.tsv
+  other-readers:
+    # Other PDF programs open what is saved with a password, and only with that password.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install qpdf and poppler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qpdf poppler-utils
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Save files with passwords
+        env:
+          WATHAEQ_LOCKED: ${{ runner.temp }}/locked
+        run: cargo test --locked -j 4 -p wathaeq-core --test protect files_for_other_readers -- --ignored
+      - name: Open them with qpdf and pdftotext
+        run: bash .github/other-readers.sh "$RUNNER_TEMP/locked"
   wasm32-check:
     runs-on: ubuntu-latest
     steps:

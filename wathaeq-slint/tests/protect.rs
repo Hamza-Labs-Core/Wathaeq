@@ -3,7 +3,10 @@
 mod common;
 
 use common::{click, find, key, on_ui_thread, picture, settle, type_text};
-use slint::{platform::Key, ComponentHandle};
+use slint::{
+    platform::{Key, WindowEvent},
+    ComponentHandle, LogicalSize,
+};
 use std::path::PathBuf;
 use wathaeq_core::{Allowed, Document, EditSession, Error, Limits, Protection, SaveMode};
 use wathaeq_slint::{Protecting, Session, ViewerWindow};
@@ -146,6 +149,151 @@ fn limits_need_their_own_password_and_escape_forgets_what_was_typed() {
         ui.global::<wathaeq_slint::Signing>().invoke_start();
         settle(ui.window());
         assert!(!panel.get_open());
+    });
+}
+
+fn all_locked(saved: &common::Saved) -> bool {
+    let refused = |bytes: &Vec<u8>| matches!(opened(bytes, None), Err(Error::PasswordRequired));
+    saved.borrow().iter().all(refused)
+}
+
+#[test]
+fn new_limits_do_not_drop_the_password_for_opening() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, saved) = open(rtl);
+            let panel = ui.global::<Protecting>();
+            ui.invoke_run_command("password".into());
+            settle(ui.window());
+            panel.set_password(word(1).into());
+            panel.set_password_again(word(1).into());
+            panel.invoke_apply();
+            settle(ui.window());
+            assert_eq!(saved.borrow().len(), 1);
+
+            ui.invoke_run_command("password".into());
+            settle(ui.window());
+            click(ui.window(), if rtl { "الطباعة" } else { "Print" });
+            settle(ui.window());
+            panel.set_owner(word(4).into());
+            panel.set_owner_again(word(4).into());
+            panel.invoke_apply();
+            settle(ui.window());
+            let problem = panel.get_problem();
+            if rtl {
+                assert!(problem.contains("أزل كلمة المرور أولًا"), "{problem}");
+            } else {
+                assert_eq!(
+                    problem,
+                    "Type the password for opening again, or remove the password first."
+                );
+            }
+            ui.invoke_run_command("save".into());
+            assert!(panel.get_open() && all_locked(&saved));
+
+            // With both it is saved, and still asks.
+            panel.set_password(word(1).into());
+            panel.set_password_again(word(1).into());
+            panel.invoke_apply();
+            settle(ui.window());
+            assert!(!panel.get_open() && all_locked(&saved));
+            let doc = opened(saved.borrow().last().unwrap(), Some(&word(1))).unwrap();
+            let p = doc.security_report().encryption.permissions.unwrap();
+            assert_eq!(p & 4, 0);
+        }
+    });
+}
+
+#[test]
+fn limits_alone_do_not_open_a_file_that_had_a_password() {
+    on_ui_thread(|| {
+        let mut edit = EditSession::open(sample(false), Limits::attachment()).unwrap();
+        let lock = Protection::new(&word(1), "", Allowed::default()).unwrap();
+        edit.protect(Some(lock)).unwrap();
+        let locked = edit.save_bytes(SaveMode::Compact).unwrap();
+        let limits = Limits::attachment();
+        let session = Session::open_with(locked, Some(&word(1)), limits, "a.pdf".into());
+        let (ui, saved) = common::window_of(session.unwrap(), false);
+        ui.invoke_focus_viewer();
+        let panel = ui.global::<Protecting>();
+        ui.invoke_run_command("password".into());
+        settle(ui.window());
+        panel.set_print(false);
+        panel.set_owner(word(4).into());
+        panel.set_owner_again(word(4).into());
+        panel.invoke_apply();
+        assert!(panel
+            .get_problem()
+            .contains("Type one to open the new file too"));
+        assert!(saved.borrow().is_empty());
+        // Agreed to: an open copy, with limits.
+        ui.set_allow_decrypt_save(true);
+        panel.invoke_apply();
+        settle(ui.window());
+        assert!(opened(&saved.borrow()[0], None).is_ok());
+    });
+}
+
+#[test]
+fn a_password_other_apps_may_refuse_is_said_and_still_works() {
+    const NOTE: &str = "Some other apps may not open the file with this password. To be safe, use only Arabic letters, or only Latin letters and digits.";
+    const NOTE_AR: &str = "قد لا تفتح بعض التطبيقات الأخرى الملف بكلمة المرور هذه. لتجنب ذلك، استخدم حروفًا عربية فقط، أو حروفًا لاتينية وأرقامًا فقط.";
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, saved) = open(rtl);
+            let panel = ui.global::<Protecting>();
+            let note = if rtl { NOTE_AR } else { NOTE };
+            let arabic: String = ('س'..='ل').collect();
+            let mixed = format!("{arabic}2026");
+            ui.invoke_run_command("password".into());
+            settle(ui.window());
+            assert!(find(ui.window(), note).is_none());
+            type_text(ui.window(), &arabic);
+            settle(ui.window());
+            assert!(find(ui.window(), note).is_none());
+            type_text(ui.window(), "2026");
+            settle(ui.window());
+            assert!(find(ui.window(), note).is_some());
+            panel.set_password_again(mixed.clone().into());
+            panel.invoke_apply();
+            settle(ui.window());
+            assert!(!panel.get_open() && all_locked(&saved));
+            assert!(opened(&saved.borrow()[0], Some(&mixed)).is_ok());
+        }
+    });
+}
+
+#[test]
+fn the_button_and_every_field_are_reached_in_a_small_window() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        let size = LogicalSize::new(900., 420.);
+        ui.window().set_size(size);
+        ui.window().dispatch_event(WindowEvent::Resized { size });
+        let panel = ui.global::<Protecting>();
+        ui.invoke_run_command("password".into());
+        panel.set_print(false);
+        settle(ui.window());
+        let save = find(ui.window(), "Save with a password").unwrap();
+        assert!(save.1 < 410., "{save:?}");
+        // Password, its repeat, four ticks, then the password that lifts the limits.
+        type_text(ui.window(), &word(1));
+        key(ui.window(), Key::Tab);
+        type_text(ui.window(), &word(1));
+        for _ in 0..5 {
+            key(ui.window(), Key::Tab);
+            settle(ui.window());
+        }
+        type_text(ui.window(), &word(4));
+        assert_eq!(panel.get_owner(), word(4).as_str());
+        let field = find(ui.window(), "Password to lift the limits").unwrap();
+        assert!(field.1 < save.1 && field.1 > 60., "{field:?} {save:?}");
+        key(ui.window(), Key::Tab);
+        type_text(ui.window(), &word(4));
+        click(ui.window(), "Save with a password");
+        settle(ui.window());
+        assert_eq!(panel.get_problem(), "");
+        assert!(!panel.get_open() && saved.borrow().len() == 1 && all_locked(&saved));
     });
 }
 

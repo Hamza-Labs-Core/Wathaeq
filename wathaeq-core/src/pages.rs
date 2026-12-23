@@ -2750,8 +2750,12 @@ impl EditSession {
             && active_sources
                 .iter()
                 .any(|&idx| match protection {
-                    // What was locked stays locked.
-                    Some(_) => self.is_restricted(idx),
+                    // What was locked stays locked, and does not open for everyone.
+                    Some(protection) => {
+                        self.is_restricted(idx)
+                            || !protection.asks_to_open()
+                                && self.sources[idx].security_report().encryption.encrypted
+                    }
                     None => self.sources[idx].security_report().encryption.encrypted,
                 })
         {

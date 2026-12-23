@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use wathaeq_core::{Allowed, PasswordProblem, Protection};
+use wathaeq_core::{may_be_refused, Allowed, PasswordProblem, Protection};
 
 const NOT_ALLOWED: (&str, &str) = (
     "The author of this file limits what may be done with it, so its passwords can't be changed here.",
@@ -64,8 +64,13 @@ fn show(ui: &Protecting<'_>, session: &Session) {
     ui.set_comment(allowed.comment);
 }
 
-/// The passwords in the panel, or what is wrong with them.
-fn read(ui: &Protecting<'_>) -> Result<Protection, (&'static str, &'static str)> {
+/// The passwords in the panel, or what is wrong with them. `open_copy` says that the person agreed
+/// to a copy of a locked file that everyone can open.
+fn read(
+    ui: &Protecting<'_>,
+    session: &Session,
+    open_copy: bool,
+) -> Result<Protection, (&'static str, &'static str)> {
     let limits = ui.get_limits();
     if ui.get_password() != ui.get_password_again()
         || (limits && ui.get_owner() != ui.get_owner_again())
@@ -74,6 +79,22 @@ fn read(ui: &Protecting<'_>) -> Result<Protection, (&'static str, &'static str)>
             "The password and its repeat differ.",
             "كلمة المرور وتكرارها مختلفان.",
         ));
+    }
+    // Limits alone would let everyone open what needs a password so far.
+    if limits && ui.get_password().is_empty() {
+        let edit = session.edit_session();
+        if edit.protection().is_some_and(Protection::asks_to_open) {
+            return Err((
+                "Type the password for opening again, or remove the password first.",
+                "اكتب كلمة المرور لفتح الملف مرة أخرى، أو أزل كلمة المرور أولًا.",
+            ));
+        }
+        if edit.requires_decrypt_consent() && !open_copy {
+            return Err((
+                "The file you opened has a password. Type one to open the new file too.",
+                "للملف الذي فتحته كلمة مرور. اكتب كلمة مرور لفتح الملف الجديد أيضًا.",
+            ));
+        }
     }
     // Typed before the limits were taken away again.
     let owner = if limits { ui.get_owner() } else { "".into() };
@@ -98,6 +119,7 @@ pub(crate) fn bind(
     ui.set_open(false);
     ui.set_available(can_save);
     show(&ui, &state.borrow());
+    ui.on_may_be_refused(|word| may_be_refused(&word));
 
     let weak = win.as_weak();
     let session = Rc::clone(state);
@@ -136,7 +158,9 @@ pub(crate) fn bind(
         }
         let rtl = win.get_rtl();
         let ui = win.global::<Protecting>();
-        let protection = match read(&ui) {
+        let open_copy = win.get_allow_decrypt_save();
+        let protection = read(&ui, &session.borrow(), open_copy);
+        let protection = match protection {
             Ok(protection) => protection,
             Err(what) => {
                 ui.set_problem(say(what, rtl));
