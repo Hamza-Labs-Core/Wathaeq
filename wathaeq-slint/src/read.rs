@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
-use wathaeq_core::{Document, PageText, Rect};
+use wathaeq_core::{text::SourcePaint, Document, PageText, Rect};
 
 /// Elements for one page. A page with more lines gets several lines in each element.
 const MOST_ELEMENTS: usize = 400;
@@ -75,13 +75,26 @@ fn around(a: Rect, b: Rect) -> Rect {
 
 fn name(page: usize, text: Option<&PageText>, rtl: bool) -> String {
     let n = page + 1;
-    match (text, rtl) {
-        (Some(t), true) if t.truncated => format!("صفحة {n}، تعذّرت قراءة بعض نصها"),
-        (Some(t), false) if t.truncated => format!("Page {n}, some of its text could not be read"),
-        (Some(t), true) if t.text.trim().is_empty() => format!("صفحة {n}، لا نص فيها"),
-        (Some(t), false) if t.text.trim().is_empty() => format!("Page {n}, no text"),
-        (_, true) => format!("صفحة {n}"),
-        (_, false) => format!("Page {n}"),
+    // Some files draw letters without saying which ones they are.
+    let letters = |t: &PageText| {
+        let text = |paint: &SourcePaint| matches!(paint, SourcePaint::Text(_) | SourcePaint::Type3(_));
+        t.paints.iter().any(|(_, paint)| text(paint))
+    };
+    let (en, ar) = match text {
+        Some(t) if t.text.trim().is_empty() && (t.truncated || letters(t)) => {
+            (", its text could not be read", "، تعذّرت قراءة نصها")
+        }
+        Some(t) if t.text.trim().is_empty() => (", no text", "، لا نص فيها"),
+        Some(t) if t.truncated => (
+            ", some of its text could not be read",
+            "، تعذّرت قراءة بعض نصها",
+        ),
+        _ => ("", ""),
+    };
+    if rtl {
+        format!("صفحة {n}{ar}")
+    } else {
+        format!("Page {n}{en}")
     }
 }
 
@@ -237,5 +250,12 @@ mod tests {
         assert_eq!(name(2, Some(&page(&[])), true), "صفحة 3، لا نص فيها");
         assert!(name(2, Some(&cut), false).contains("could not be read"));
         assert!(name(2, Some(&cut), true).contains("تعذّرت"));
+        // Letters are drawn, but not known.
+        let mut drawn = page(&[]);
+        let place = around(full.glyphs[0].rect, full.glyphs[1].rect);
+        drawn.paints.push((place, SourcePaint::Text([0; 3])));
+        let unread = "Page 3, its text could not be read";
+        assert_eq!(name(2, Some(&drawn), false), unread);
+        assert_eq!(name(2, Some(&drawn), true), "صفحة 3، تعذّرت قراءة نصها");
     }
 }

@@ -67,7 +67,10 @@ fn heard(ui: &ViewerWindow) -> Vec<(bool, String, f32)> {
         }
     }
     let mut out = Vec::new();
-    let root = ItemRc::new_root(WindowInner::from_pub(ui.window()).component());
+    let window = WindowInner::from_pub(ui.window());
+    // Slint does this as well before it tells a screen reader what is in the window.
+    window.ensure_tree_instantiated();
+    let root = ItemRc::new_root(window.component());
     walk(&root, &mut out);
     out
 }

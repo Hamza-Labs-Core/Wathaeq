@@ -25,7 +25,8 @@ fn sheet(ui: &ViewerWindow, page: usize) -> Option<(f32, f32, f32, f32)> {
     ItemRc::new_root(WindowInner::from_pub(ui.window()).component()).visit_descendants(|item| {
         let named = item
             .accessible_string_property(AccessibleStringProperty::Label)
-            .is_some_and(|l| l == label.as_str());
+            .and_then(|l| l.strip_prefix(&label).map(|rest| rest.is_empty() || rest.starts_with(',')))
+            .unwrap_or(false);
         if named && item.is_visible() {
             let g = item.geometry();
             let at = item.map_to_native_window(g.origin);
