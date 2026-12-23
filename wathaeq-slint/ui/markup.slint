@@ -8,6 +8,7 @@ import {
     AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons,
 } from "@maktab-kit/kit.slint";
 import { Across, Answers } from "across.slint";
+import { RedactIcons, Redacting } from "redact.slint";
 
 export struct MarkCard {
     id: int,
@@ -46,7 +47,7 @@ export global Markup {
     in property <bool> available: false;
     // The bar and the list are showing.
     in-out property <bool> open: false;
-    // 0 none, 1 highlight, 2 underline, 3 strike, 4 note
+    // 0 none, 1 highlight, 2 underline, 3 strike, 4 note, 5 black out
     in-out property <int> tool: 0;
     in-out property <int> last-tool: 1;
     // Colour position chosen for each tool.
@@ -226,6 +227,7 @@ export component MarkupBar inherits Rectangle {
     callback undo();
     callback redo();
     callback sign();
+    callback redact();
 
     height: 44px;
     background: Tokens.base;
@@ -253,6 +255,15 @@ export component MarkupBar inherits Rectangle {
                 enabled: root.enabled;
                 checked: root.signing;
                 clicked => { root.sign(); }
+            }
+            if Redacting.available: IconButton {
+                icon: RedactIcons.black-out;
+                text: root.rtl ? "حجب نهائي" : "Black out for good";
+                enabled: root.enabled;
+                checked: Redacting.open;
+                clicked => {
+                    if Redacting.open { Redacting.close(); } else { root.redact(); }
+                }
             }
         }
         Rectangle { width: 1px; background: Tokens.border-card; }

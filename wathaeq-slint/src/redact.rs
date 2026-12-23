@@ -1,0 +1,618 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Blacking out: the places marked on the pages, and the copy that no longer has what is there.
+//! The open file is never written to.
+
+use super::parts::{failed, name_of, not_written, say, PartsWriter, Said};
+use super::{
+    page_rect_to_view, tabs::TabSet, ExportFlightGuard, Markup, RedactBox, Redacting, Session,
+    ViewerWindow,
+};
+use slint::{ComponentHandle, Model, VecModel};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use wathaeq_core::redact::{redact, Counts};
+use wathaeq_core::{Error, Rect, RedactArea, RedactError, Redacted};
+
+/// The tool in the window that marks what to black out.
+const TOOL: i32 = 5;
+/// Smallest free area worth marking, in points.
+const MIN_AREA: f32 = 3.0;
+
+/// The part of a [`Session`] that belongs to blacking out.
+#[derive(Default)]
+pub(crate) struct Marked {
+    areas: Vec<RedactArea>,
+    /// How many places each press marked, so that one press takes them away again.
+    steps: Vec<usize>,
+    /// The pages changed, so the places were no longer where they had been marked.
+    dropped: bool,
+}
+
+impl Marked {
+    /// Marks lie on the pages as they were.
+    pub(crate) fn pages_changed(&mut self) {
+        self.dropped |= !self.areas.is_empty();
+        self.clear();
+    }
+
+    fn clear(&mut self) {
+        self.areas.clear();
+        self.steps.clear();
+    }
+
+    /// Add what is not marked yet. False when that is nothing.
+    fn add(&mut self, new: Vec<RedactArea>) -> bool {
+        let before = self.areas.len();
+        for area in new {
+            if !self.areas.contains(&area) {
+                self.areas.push(area);
+            }
+        }
+        let added = self.areas.len() - before;
+        if added > 0 {
+            self.steps.push(added);
+        }
+        added > 0
+    }
+
+    fn undo(&mut self) {
+        if let Some(last) = self.steps.pop() {
+            let keep = self.areas.len().saturating_sub(last);
+            self.areas.truncate(keep);
+        }
+    }
+
+    fn remove(&mut self, i: usize) {
+        if i >= self.areas.len() {
+            return;
+        }
+        self.areas.remove(i);
+        let mut end = 0;
+        for step in &mut self.steps {
+            end += *step;
+            if i < end {
+                *step -= 1;
+                break;
+            }
+        }
+        self.steps.retain(|step| *step > 0);
+    }
+}
+
+impl Session {
+    /// The places of some text on its page.
+    fn text_areas(&self, page: usize, start: usize, end: usize) -> Vec<RedactArea> {
+        let (Ok(info), Ok(text)) = (self.doc.page_info(page), self.doc.page_text(page)) else {
+            return Vec::new();
+        };
+        let upright = matches!(info.rotation % 360, 0 | 180);
+        text.selection_rects(start..end)
+            .into_iter()
+            .map(|r| {
+                // Lines that are set close reach into each other. A bit less than the whole line
+                // still touches each of its own letters.
+                let less = if upright { r.w.min(r.h) * 0.12 } else { 0.0 };
+                RedactArea {
+                    page,
+                    rect: Rect {
+                        y: r.y + less,
+                        h: r.h - 2.0 * less,
+                        ..r
+                    },
+                }
+            })
+            .collect()
+    }
+
+    fn boxes_to_black_out(&self, page: usize) -> Vec<RedactBox> {
+        let Ok(info) = self.doc.page_info(page) else {
+            return Vec::new();
+        };
+        self.marked
+            .areas
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.page == page)
+            .map(|(i, a)| {
+                let r = page_rect_to_view(info, self.options.rotation, a.rect);
+                RedactBox {
+                    id: i as i32,
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Show the marks of the session. Called after every edit as well.
+pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
+    let ui = win.global::<Redacting>();
+    ui.set_count(session.marked.areas.len() as i32);
+    ui.set_version(ui.get_version().wrapping_add(1));
+    if std::mem::take(&mut session.marked.dropped) && ui.get_open() {
+        win.set_status(
+            if win.get_rtl() {
+                "تغيّرت الصفحات، فأُزيلت تحديدات الحجب. حددها من جديد."
+            } else {
+                "The pages changed, so the marks to black out were removed. Mark them again."
+            }
+            .into(),
+        );
+    }
+}
+
+struct Pen {
+    weak: slint::Weak<ViewerWindow>,
+    state: Rc<RefCell<Session>>,
+    installing: Arc<AtomicBool>,
+}
+
+impl Pen {
+    /// The window, unless something is being made of the marks or an update is being installed.
+    fn window(&self) -> Option<ViewerWindow> {
+        self.weak.upgrade().filter(|win| {
+            !self.installing.load(Ordering::SeqCst) && !win.global::<Redacting>().get_busy()
+        })
+    }
+
+    fn change(&self, act: impl FnOnce(&mut Session) -> bool) -> bool {
+        let Some(win) = self.window() else {
+            return false;
+        };
+        let mut s = self.state.borrow_mut();
+        let changed = act(&mut s);
+        sync(&win, &mut s);
+        changed
+    }
+
+    /// Mark the selected text, or nothing if there is none.
+    fn add_selection(&self) -> bool {
+        let page = self.state.borrow().selection_page();
+        let added = self.change(|s| {
+            let Some((page, start, end)) = s.selection.take() else {
+                return false;
+            };
+            s.selection_anchor = None;
+            let areas = s.text_areas(page, start, end);
+            s.marked.add(areas)
+        });
+        // The marks take the place of the selection.
+        if let (Some(win), Some(page)) = (self.weak.upgrade(), page) {
+            let shown = win.get_marks();
+            if let Some(v) = shown.row_data(page) {
+                shown.set_row_data(page, v.wrapping_add(1));
+            }
+        }
+        added
+    }
+
+    /// Mark the selected text or the search result that is showing.
+    fn add_at_once(&self) -> bool {
+        self.add_selection()
+            || self.change(|s| {
+                let Some(m) = s.active_match.and_then(|i| s.matches.get(i)).cloned() else {
+                    return false;
+                };
+                let areas = s.text_areas(m.page, m.start, m.end);
+                s.marked.add(areas)
+            })
+    }
+
+    fn start(&self) {
+        let Some(win) = self.window() else { return };
+        let ui = win.global::<Redacting>();
+        if !ui.get_available() || win.get_pages() == 0 {
+            return;
+        }
+        {
+            let s = self.state.borrow();
+            if !s.edit.can_protect() {
+                say(
+                    &win,
+                    failed(
+                        "The author of this file limits what may be done with it, so nothing can be blacked out here.",
+                        "وضع صاحب هذا الملف قيودًا على استخدامه، لذلك لا يمكن حجب شيء منه هنا.",
+                    ),
+                );
+                return;
+            }
+            let signatures = &s.edit.base_document().security_report().signatures;
+            ui.set_signed(!signatures.is_empty());
+        }
+        ui.set_report("".into());
+        ui.set_open(true);
+        win.global::<Markup>().set_tool(TOOL);
+        self.add_at_once();
+    }
+
+    fn close(&self) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        win.global::<Redacting>().set_open(false);
+        let marks = win.global::<Markup>();
+        if marks.get_tool() == TOOL {
+            marks.set_tool(0);
+        }
+    }
+}
+
+/// Wire the marks of `win` to its session.
+pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing: &Arc<AtomicBool>) {
+    let ui = win.global::<Redacting>();
+    let pen = Rc::new(Pen {
+        weak: win.as_weak(),
+        state: Rc::clone(state),
+        installing: Arc::clone(installing),
+    });
+    let p = Rc::clone(&pen);
+    ui.on_boxes(move |page, _| {
+        let boxes = p.state.borrow().boxes_to_black_out(page.max(0) as usize);
+        Rc::new(VecModel::from(boxes)).into()
+    });
+    let p = Rc::clone(&pen);
+    ui.on_start(move || p.start());
+    let p = Rc::clone(&pen);
+    ui.on_close(move || p.close());
+    let p = Rc::clone(&pen);
+    ui.on_mark(move || {
+        if p.add_at_once() {
+            return;
+        }
+        if let Some(win) = p.window() {
+            let marks = win.global::<Markup>();
+            marks.set_tool(if marks.get_tool() == TOOL { 0 } else { TOOL });
+        }
+    });
+    let p = Rc::clone(&pen);
+    ui.on_mark_found(move || {
+        if p.state.borrow().matches.is_empty() {
+            if let Some(win) = p.window() {
+                win.set_status(
+                    if win.get_rtl() {
+                        "ابحث عن شيء أولًا، ثم حدد نتائجه."
+                    } else {
+                        "Search for something first, then mark its results."
+                    }
+                    .into(),
+                );
+            }
+            return;
+        }
+        p.change(|s| {
+            let areas = s
+                .matches
+                .iter()
+                .flat_map(|m| s.text_areas(m.page, m.start, m.end))
+                .collect();
+            s.marked.add(areas)
+        });
+        let capped = p.state.borrow().matches_capped;
+        if let Some(win) = p.window().filter(|_| capped) {
+            say(
+                &win,
+                failed(
+                    "The search has more results than can be shown. Only those shown are marked, so search again in the new file.",
+                    "نتائج البحث أكثر مما يمكن عرضه، وقد حُدد المعروض منها فقط. ابحث مرة أخرى في الملف الجديد.",
+                ),
+            );
+        }
+    });
+    let p = Rc::clone(&pen);
+    ui.on_add_dragged(move || {
+        p.add_selection();
+    });
+    let p = Rc::clone(&pen);
+    ui.on_add_area(move |page, x0, y0, x1, y1| {
+        let page = page.max(0) as usize;
+        p.change(|s| match s.page_rect(page, (x0, y0), (x1, y1)) {
+            Ok(rect) if rect.w >= MIN_AREA && rect.h >= MIN_AREA => {
+                s.marked.add(vec![RedactArea { page, rect }])
+            }
+            _ => false,
+        });
+    });
+    let p = Rc::clone(&pen);
+    ui.on_remove(move |i| {
+        p.change(|s| {
+            s.marked.remove(usize::try_from(i).unwrap_or(usize::MAX));
+            true
+        });
+    });
+    let p = Rc::clone(&pen);
+    ui.on_undo(move || {
+        p.change(|s| {
+            s.marked.undo();
+            true
+        });
+    });
+    ui.on_clear(move || {
+        pen.change(|s| {
+            s.marked.clear();
+            true
+        });
+    });
+    sync(win, &mut state.borrow_mut());
+}
+
+fn refused(why: &RedactError) -> Said {
+    match why {
+        RedactError::Nothing => failed("Mark what to black out first.", "حدد أولًا ما تريد حجبه."),
+        RedactError::Unreadable(page) => {
+            let n = page + 1;
+            failed(
+                &format!("Page {n} can't be read well enough to be sure that everything under the marks is removed. No file was made."),
+                &format!("تتعذر قراءة الصفحة {n} بما يكفي للتأكد من حذف كل ما تحت التحديدات. لم يُنشأ أي ملف."),
+            )
+        }
+        RedactError::Unsure(page) => {
+            let n = page + 1;
+            failed(
+                &format!("Page {n} didn't come out right when the new file was checked. No file was made."),
+                &format!("لم تظهر الصفحة {n} كما يجب عند فحص الملف الجديد. لم يُنشأ أي ملف."),
+            )
+        }
+        RedactError::Other(Error::EncryptionUnsupported(_)) => failed(
+            "This file is locked in a way that doesn't allow a changed copy. No file was made.",
+            "هذا الملف مقفل بطريقة لا تسمح بإنشاء نسخة معدّلة. لم يُنشأ أي ملف.",
+        ),
+        other => failed(
+            &format!("Nothing could be blacked out, and no file was made ({other})."),
+            "تعذّر الحجب، ولم يُنشأ أي ملف.",
+        ),
+    }
+}
+
+/// What was taken out, and what the person should still look at.
+fn report(name: &str, done: &Redacted, rtl: bool) -> String {
+    let Counts {
+        letters,
+        pictures,
+        whole_pictures,
+        drawings,
+        whole_drawings,
+        comments,
+        fields,
+    } = done.counts;
+    let kinds = [
+        (letters, "letters", "الحروف"),
+        (pictures, "pictures", "الصور"),
+        (drawings, "drawings", "الرسوم"),
+        (comments, "comments and links", "التعليقات والروابط"),
+        (fields, "form fields", "حقول النموذج"),
+    ];
+    let list: Vec<String> = kinds
+        .into_iter()
+        .filter(|(n, ..)| *n > 0)
+        .map(|(n, en, ar)| format!("{} {n}", if rtl { ar } else { en }))
+        .collect();
+    let list = list.join(if rtl { "، " } else { ", " });
+    let mut text = match (rtl, list.is_empty()) {
+        (false, false) => format!("Saved as {name}. Removed: {list}."),
+        (true, false) => format!("حُفظ الملف باسم {name}. حُذف منه: {list}."),
+        (false, true) => {
+            format!("Saved as {name}. There was nothing under the marks to remove, so they are only black boxes.")
+        }
+        (true, true) => {
+            format!("حُفظ الملف باسم {name}. لم يكن تحت التحديدات ما يُحذف، فهي مربعات سوداء فقط.")
+        }
+    };
+    let mut add = |on: bool, en: &str, ar: &str| {
+        if on {
+            text.push(' ');
+            text.push_str(if rtl { ar } else { en });
+        }
+    };
+    add(
+        whole_pictures > 0,
+        "A picture that can't be changed in part was removed whole.",
+        "حُذفت كاملةً صورة لا يمكن تغيير جزء منها.",
+    );
+    add(
+        whole_drawings > 0,
+        "A drawing that was only partly marked was removed whole.",
+        "حُذف كاملًا رسم حُدد جزء منه فقط.",
+    );
+    add(
+        done.elsewhere,
+        "A removed picture or drawing is also used in another place of the file, where it stays.",
+        "توجد صورة أو رسم مما حُذف في موضع آخر من الملف، وهو باقٍ هناك.",
+    );
+    add(
+        true,
+        "Look through the new file before you share it: its title, outline and attachments were not searched.",
+        "راجع الملف الجديد قبل مشاركته، فالعنوان والفهرس والمرفقات لم تُفحص.",
+    );
+    text
+}
+
+type Made = std::result::Result<(PathBuf, Redacted), Said>;
+
+/// What is being made, and from what.
+struct Running {
+    source: PathBuf,
+    state: Rc<RefCell<Session>>,
+    areas: Vec<RedactArea>,
+}
+
+struct Maker {
+    tabs: std::rc::Weak<TabSet>,
+    weak: slint::Weak<ViewerWindow>,
+    writer: Arc<dyn PartsWriter>,
+    running: RefCell<Option<Running>>,
+    made: Arc<Mutex<Option<Made>>>,
+}
+
+impl Maker {
+    fn apply(&self) -> std::result::Result<(), Option<Said>> {
+        let win = self.weak.upgrade().ok_or(None)?;
+        let tabs = self.tabs.upgrade().ok_or(None)?;
+        let ui = win.global::<Redacting>();
+        if ui.get_busy() {
+            return Err(None);
+        }
+        let (source, state) = tabs.showing().ok_or(None)?;
+        if win.invoke_finish_typing() || !win.global::<Markup>().get_question().is_empty() {
+            return Err(None);
+        }
+        let consent = win.get_allow_decrypt_save();
+        let (doc, areas, protection) = {
+            let mut s = state.borrow_mut();
+            let protection = s.edit.protection().cloned();
+            if s.edit.requires_decrypt_consent() && !consent && protection.is_none() {
+                return Err(Some(failed(
+                    "This file is encrypted and the new file would not be. Give it a password with “File password”, or turn on “Confirm saving an unencrypted Compact copy”.",
+                    "هذا الملف مشفّر، والملف الجديد لن يكون مشفّرًا. عيّن له كلمة مرور من «كلمة مرور للملف»، أو فعّل «تأكيد حفظ نسخة غير مشفرة بوضع مضغوط».",
+                )));
+            }
+            s.sync_live_document()
+                .map_err(|err| Some(refused(&err.into())))?;
+            sync(&win, &mut s);
+            (Arc::clone(&s.doc), s.marked.areas.clone(), protection)
+        };
+        if areas.is_empty() {
+            return Err(Some(refused(&RedactError::Nothing)));
+        }
+        ui.set_report("".into());
+        ui.set_busy(true);
+        win.set_error_text("".into());
+        win.set_status("".into());
+        self.running.replace(Some(Running {
+            source: source.clone(),
+            state,
+            areas: areas.clone(),
+        }));
+        // An update waits until the file is written.
+        let flight = ExportFlightGuard::enter(tabs.exports());
+        let writer = Arc::clone(&self.writer);
+        let made = Arc::clone(&self.made);
+        let weak = self.weak.clone();
+        let spawned = std::thread::Builder::new()
+            .name("wathaeq-redact".into())
+            .spawn(move || {
+                let allow = consent || protection.is_some();
+                // Whatever happens, the window must not wait for ever.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let new = redact(doc, &areas, protection, allow).map_err(|e| refused(&e))?;
+                    match writer.redacted(&source, &new.bytes) {
+                        Ok(path) => Ok((path, new)),
+                        Err(err) => Err(not_written(&err)),
+                    }
+                }))
+                .unwrap_or_else(|_| Err(refused(&RedactError::Unsure(areas[0].page))));
+                if let Ok(mut slot) = made.lock() {
+                    *slot = Some(result);
+                }
+                drop(flight);
+                let _ = weak.upgrade_in_event_loop(|win| {
+                    win.global::<Redacting>().invoke_finished();
+                });
+            });
+        if spawned.is_err() {
+            ui.set_busy(false);
+            self.running.replace(None);
+            return Err(Some(failed(
+                "The new file couldn't be made: the computer is too busy.",
+                "تعذّر إنشاء الملف الجديد لأن الجهاز مشغول.",
+            )));
+        }
+        Ok(())
+    }
+
+    fn finished(&self) {
+        let made = self.made.lock().ok().and_then(|mut slot| slot.take());
+        let (Some(win), Some(tabs), Some(running), Some(made)) = (
+            self.weak.upgrade(),
+            self.tabs.upgrade(),
+            self.running.take(),
+            made,
+        ) else {
+            return;
+        };
+        let ui = win.global::<Redacting>();
+        ui.set_busy(false);
+        let (path, new) = match made {
+            Ok(made) => made,
+            Err(said) => return say(&win, said),
+        };
+        // Marks that were done with, unless they were changed meanwhile.
+        {
+            let mut s = running.state.borrow_mut();
+            if s.marked.areas == running.areas {
+                s.marked.clear();
+            }
+        }
+        let still = tabs.path().as_ref() == Some(&running.source);
+        if still {
+            sync(&win, &mut running.state.borrow_mut());
+            ui.invoke_close();
+            // Whoever is reading another file by now is not taken away from it.
+            tabs.open(path.clone());
+        }
+        win.set_error_text("".into());
+        ui.set_report(report(&name_of(&path), &new, win.get_rtl()).into());
+    }
+}
+
+/// Let the window make copies without what is marked, written by `writer`.
+pub(crate) fn set_writer(tabs: &Rc<TabSet>, win: &ViewerWindow, writer: Arc<dyn PartsWriter>) {
+    let maker = Rc::new(Maker {
+        tabs: Rc::downgrade(tabs),
+        weak: win.as_weak(),
+        writer,
+        running: RefCell::default(),
+        made: Arc::default(),
+    });
+    let ui = win.global::<Redacting>();
+    ui.set_available(true);
+    let m = Rc::clone(&maker);
+    ui.on_apply(move || {
+        if let (Err(Some(said)), Some(win)) = (m.apply(), m.weak.upgrade()) {
+            say(&win, said);
+        }
+    });
+    ui.on_finished(move || maker.finished());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(n: u8) -> RedactArea {
+        RedactArea {
+            page: 0,
+            rect: Rect {
+                x: f32::from(n),
+                y: 0.0,
+                w: 5.0,
+                h: 5.0,
+            },
+        }
+    }
+
+    #[test]
+    fn one_press_takes_back_what_one_press_marked() {
+        let mut marked = Marked::default();
+        assert!(marked.add(vec![area(1)]));
+        assert!(marked.add(vec![area(2), area(3), area(1)]));
+        assert!(!marked.add(vec![area(2)]));
+        marked.remove(1);
+        assert_eq!(marked.areas, [area(1), area(3)]);
+        marked.undo();
+        assert_eq!(marked.areas, [area(1)]);
+        marked.undo();
+        marked.undo();
+        assert!(marked.areas.is_empty());
+        marked.pages_changed();
+        assert!(!marked.dropped, "there was nothing to lose");
+        marked.add(vec![area(1)]);
+        marked.pages_changed();
+        assert!(marked.dropped && marked.areas.is_empty());
+    }
+}

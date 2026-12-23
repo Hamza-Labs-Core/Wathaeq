@@ -20,6 +20,7 @@ import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
+import { RedactBar, RedactMark, RedactReport, Redacting } from "redact.slint";
 import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
 
 export struct PageMetrics {
@@ -555,7 +556,10 @@ export component WathaeqViewer inherits Rectangle {
     }
     changed single-page-mode => { root.report(); }
     // The comment editor closes, and its words are kept.
-    changed organize-mode => { Markup.commit(); }
+    changed organize-mode => {
+        Markup.commit();
+        if root.organize-mode && Markup.tool == 5 { Markup.tool = 0; }
+    }
     changed rtl => {
         // The kit's controls mirror their directional icons from `Tokens.rtl`.
         Tokens.rtl = root.rtl;
@@ -677,6 +681,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "sign" { root.sign(); }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
         else if id == "password" { root.security-popover-open = false; Protecting.start(); }
+        else if id == "redact" { root.redact(); }
         else if id == "night-paper" { root.invert-paper = !root.invert-paper; }
         else if id == "theme" { root.dark = !root.dark; }
         else if id == "language" { root.rtl = !root.rtl; }
@@ -748,6 +753,14 @@ export component WathaeqViewer inherits Rectangle {
         } else {
             Markup.press(tool);
         }
+    }
+
+    // Choose what to black out in a copy.
+    function redact() {
+        if root.pages == 0 || root.update-installing { return; }
+        root.organize-mode = false;
+        Signing.open = false;
+        Redacting.start();
     }
 
     // Open or close the signature panel.
@@ -859,6 +872,12 @@ export component WathaeqViewer inherits Rectangle {
                 root.zoom = max(0.25, root.scale / 1.2);
                 return accept;
             }
+            if e.modifiers.control && !e.modifiers.shift && (e.text == "z" || e.text == "Z")
+                && Redacting.open && Redacting.count > 0 && !root.organize-mode
+            {
+                Redacting.undo();
+                return accept;
+            }
             if e.modifiers.control && (e.text == "z" || e.text == "Z") {
                 if !root.update-installing {
                     if e.modifiers.shift {
@@ -929,6 +948,10 @@ export component WathaeqViewer inherits Rectangle {
                 }
                 if Markup.question != "" {
                     Markup.answer(0);
+                    return accept;
+                }
+                if Redacting.open && !root.organize-mode {
+                    Redacting.close();
                     return accept;
                 }
                 if Markup.tool != 0 {
@@ -1533,6 +1556,7 @@ export component WathaeqViewer inherits Rectangle {
             redo => { root.organize-redo(); }
             signing: Signing.open;
             sign => { root.sign(); }
+            redact => { root.redact(); }
         }
         if root.comments-open: Rectangle {
             height: 1px;
@@ -1542,6 +1566,15 @@ export component WathaeqViewer inherits Rectangle {
         if Forms.bar && (Forms.available || Forms.note != "") && !root.organize-mode && root.pages > 0: FormBar {
             rtl: root.rtl;
             enabled: !root.update-installing;
+        }
+
+        if Redacting.open && !root.organize-mode && root.pages > 0: RedactBar {
+            marking: Markup.tool == 5;
+            enabled: !root.update-installing;
+            done => { keys.focus(); }
+        }
+        if Redacting.report != "": RedactReport {
+            done => { keys.focus(); }
         }
 
         // What a change does to a signed file, or whether to save before closing.
@@ -1706,7 +1739,7 @@ export component WathaeqViewer inherits Rectangle {
                             height: abs(hit.mouse-y - hit.down-y);
                             border-width: 1px;
                             border-color: Tokens.focus;
-                            background: Markup.colors[Markup.chosen[Markup.tool]].with-alpha(0.4);
+                            background: Markup.tool == 5 ? #00000099 : Markup.colors[Markup.chosen[Markup.tool]].with-alpha(0.4);
                         }
 
                         // Pointer interaction for selection & link clicks
@@ -1736,11 +1769,21 @@ export component WathaeqViewer inherits Rectangle {
                                             Markup.place-note(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
                                         } else if self.boxing {
                                             self.boxing = false;
+                                            if Markup.tool == 5 {
+                                                Redacting.add-area(
+                                                    page-idx,
+                                                    self.down-x / 1px / root.scale, self.down-y / 1px / root.scale,
+                                                    self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale
+                                                );
+                                                return;
+                                            }
                                             Markup.free(
                                                 page-idx, Markup.tool,
                                                 self.down-x / 1px / root.scale, self.down-y / 1px / root.scale,
                                                 self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale
                                             );
+                                        } else if Markup.tool == 5 {
+                                            Redacting.add-dragged();
                                         } else {
                                             Markup.mark-dragged(Markup.tool);
                                         }
@@ -1754,6 +1797,22 @@ export component WathaeqViewer inherits Rectangle {
                             moved => {
                                 if self.dragging && !self.boxing && !(self.marking && Markup.tool == 4) {
                                     root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, true);
+                                }
+                            }
+                        }
+
+                        // What will be blacked out in the copy
+                        if Redacting.open: Rectangle {
+                            for box in Redacting.boxes(page-idx, Redacting.version + root.rotation): RedactMark {
+                                x: box.x * root.scale * 1px;
+                                y: box.y * root.scale * 1px;
+                                width: box.w * root.scale * 1px;
+                                height: box.h * root.scale * 1px;
+                                page: page-idx;
+                                enabled: !root.update-installing && !Redacting.busy;
+                                remove => {
+                                    Redacting.remove(box.id);
+                                    keys.focus();
                                 }
                             }
                         }

@@ -13,6 +13,7 @@ use crate::document::{Document, Rect};
 use crate::limits::Limits;
 use crate::marks::with_followers;
 use crate::pages::EditSession;
+use crate::protect::Protection;
 use crate::writer::{
     checked_pdf_gen, convert_dict_preserving_refs, convert_maybe_ref_preserving,
     inspect_pdf_base_xref, IncrementalWriter, PdfBuilder, PdfVal, SaveMode, SaveOptions,
@@ -25,6 +26,7 @@ use hayro_syntax::xref::XRef;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 /// A part of a page to be removed, as it is shown.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,7 +59,7 @@ pub struct Counts {
 /// A document without what was marked.
 #[derive(Debug, Clone)]
 pub struct Redacted {
-    /// The new file. It has no password.
+    /// The new file. It has the passwords of the session, or none.
     pub bytes: Vec<u8>,
     /// What was taken out.
     pub counts: Counts,
@@ -99,6 +101,18 @@ impl fmt::Display for RedactError {
 impl std::error::Error for RedactError {}
 
 type Outcome<T> = std::result::Result<T, RedactError>;
+
+/// [`EditSession::redact`] for a document that is already open. The new file gets `protection`.
+pub fn redact(
+    doc: Arc<Document>,
+    areas: &[RedactArea],
+    protection: Option<Protection>,
+    allow_decrypt: bool,
+) -> Outcome<Redacted> {
+    let mut edit = EditSession::try_from_document(doc, Vec::new())?;
+    edit.protect(protection)?;
+    edit.redact(areas, allow_decrypt)
+}
 
 impl EditSession {
     /// A new file of the document as it is now, without what is in `areas`. This session and its
@@ -155,6 +169,14 @@ impl EditSession {
                 .objects()
                 .into_iter()
                 .any(|o| matches!(o, Object::Stream(s) if removed.contains(&print(&s))));
+        let bytes = match self.protection() {
+            Some(protection) => {
+                let mut edit = EditSession::try_from_document(new.into(), bytes)?;
+                edit.protect(Some(protection.clone()))?;
+                edit.save_bytes_with_options(options)?
+            }
+            None => bytes,
+        };
         Ok(Redacted {
             bytes,
             counts,

@@ -572,6 +572,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     ui.set_selected(index.map_or(-1, |i| i as i32));
     ui.set_version(ui.get_version().wrapping_add(1));
     super::sign::sync(win, session);
+    super::redact::sync(win, session);
     if more {
         let weak = win.as_weak();
         slint::Timer::single_shot(Duration::from_millis(60), move || {

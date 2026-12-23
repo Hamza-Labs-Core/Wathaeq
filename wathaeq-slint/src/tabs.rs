@@ -8,8 +8,8 @@ use super::{
     update::{
         restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
     },
-    CloseQuestion, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, SaveSink,
-    Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
+    CloseQuestion, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, Redacting,
+    SaveSink, Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
 };
 use slint::{ComponentHandle, VecModel, Weak};
 use std::cell::{Cell, RefCell};
@@ -925,6 +925,10 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     let marks = win.global::<Markup>();
     marks.set_tool(0);
     win.global::<Signing>().set_open(false);
+    let redacting = win.global::<Redacting>();
+    redacting.set_open(false);
+    redacting.set_report("".into());
+    redacting.set_count(0);
     // Page numbers written for the last file.
     let splitting = win.global::<Splitting>();
     splitting.set_pages("".into());

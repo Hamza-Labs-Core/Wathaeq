@@ -20,6 +20,7 @@ mod numbering;
 mod paper;
 mod parts;
 mod protect;
+mod redact;
 mod save_as;
 mod sign;
 mod tabs;
@@ -428,6 +429,7 @@ pub struct Session {
     collapsed_outline: HashSet<usize>,
     markup: markup::MarkState,
     forms: forms::FormState,
+    marked: redact::Marked,
 }
 
 impl Session {
@@ -497,6 +499,7 @@ impl Session {
             collapsed_outline: HashSet::new(),
             markup: markup::MarkState::default(),
             forms: forms::FormState::default(),
+            marked: redact::Marked::default(),
         };
         session.note_opened();
         session
@@ -521,6 +524,7 @@ impl Session {
             self.selection_anchor = None;
             return Ok(true);
         }
+        self.marked.pages_changed();
         self.page_cache.clear();
         self.thumb_cache.clear();
         self.partial_pages.clear();
@@ -1999,6 +2003,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     ("password", "File password", "كلمة مرور للملف", "", false),
+    (
+        "redact",
+        "Black out for good",
+        "حجب نهائي",
+        "",
+        false,
+    ),
     ("theme", "Appearance", "المظهر", "", false),
     ("language", "Language", "اللغة", "", false),
     ("save", "Save", "حفظ", "Ctrl+S", false),
@@ -2127,14 +2138,14 @@ pub fn palette_rows(
             return false;
         };
         (organize || !organize_only)
-            && (can_save || !matches!(name, "save" | "save-as" | "password"))
+            && (can_save || !matches!(name, "save" | "save-as" | "password" | "redact"))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
     out
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 7] = [
+const TAB_COMMANDS: [&str; 8] = [
     "open",
     "close-tab",
     "next-tab",
@@ -2142,6 +2153,7 @@ const TAB_COMMANDS: [&str; 7] = [
     "reopen-tabs",
     "save-as",
     "split",
+    "redact",
 ];
 
 /// [`palette_rows`] over all of the viewer's commands.
@@ -4306,6 +4318,7 @@ fn bind_session(
     layout::bind(win, &state);
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
     protect::bind(win, &state, &installing_flag, can_save);
+    redact::bind(win, &state, &installing_flag);
     markup::bind(
         win,
         markup::Parts {
