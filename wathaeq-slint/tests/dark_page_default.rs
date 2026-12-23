@@ -127,3 +127,24 @@ fn dark_pages_are_readable_and_leave_pictures_alone() {
         assert!(pixels(&file, 1) == pixels(&file, 0));
     }
 }
+
+#[test]
+fn an_empty_page_goes_dark_too() {
+    let mut pdf = Pdf::new();
+    let [root, pages, page] = [1, 2, 3].map(Ref::new);
+    pdf.catalog(root).pages(pages);
+    pdf.pages(pages).kids([page]).count(1);
+    pdf.page(page)
+        .parent(pages)
+        .media_box(Rect::new(0., 0., 200., 200.));
+    let mut session = Session::open(pdf.finish()).unwrap();
+    for mode in 1..=3 {
+        session.set_reading_paper(mode);
+        let page = maktab_kit::paper::theme(mode).unwrap().page;
+        for thumbnail in [false, true] {
+            let image = session.raster_sync(0, 1., thumbnail).unwrap();
+            let image = image.to_rgba8().unwrap();
+            assert!(image.as_bytes().as_chunks::<4>().0.iter().all(|px| px[..3] == page));
+        }
+    }
+}

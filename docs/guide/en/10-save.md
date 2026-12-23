@@ -47,3 +47,5 @@ With unsaved changes, a bar asks **Save your changes before closing?**
 - **Save** saves the document, then closes the window. If the save does not work, the window stays open and shows the reason.
 - **Don't save** closes the window without your changes.
 - **Cancel**, or <kbd>Esc</kbd>, keeps the window open.
+
+On a Mac, <kbd>Cmd+Q</kbd> asks the same question. Quitting from the Dock, or shutting down the Mac, does not ask: save first.

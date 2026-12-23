@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Exporting page images: one question before files are replaced, and the version in About.
 use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
-use maktab_kit::update::{Lang, StagedUpdate, TransferError, UpdateConfig, UpdateError};
+use maktab_kit::update::{StagedUpdate, TransferError, UpdateConfig};
 use slint::{
     platform::{Key, PointerEventButton, WindowEvent},
     ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString,
@@ -10,7 +10,7 @@ use std::{
     cell::RefCell,
     ops::ControlFlow,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -90,15 +90,6 @@ impl UpdateBackend for NoUpdates {
         _: &AtomicBool,
     ) -> Result<Option<StagedUpdate>, TransferError> {
         Ok(None)
-    }
-    fn handoff(
-        &self,
-        _: &UpdateConfig,
-        _: &StagedUpdate,
-        _: Lang,
-        _: Option<&Path>,
-    ) -> Result<(), UpdateError> {
-        Ok(())
     }
 }
 
@@ -332,6 +323,80 @@ fn about_shows_the_version_and_copies_it() {
     });
 }
 
+/// The widest control with this name: a slider rather than the text above it.
+fn widest(window: &slint::Window, label: &str) -> (f32, f32, f32) {
+    let mut best = (0., 0., 0.);
+    ItemRc::new_root(WindowInner::from_pub(window).component()).visit_descendants(|item| {
+        let named = item
+            .accessible_string_property(AccessibleStringProperty::Label)
+            .is_some_and(|l| l == label);
+        let area = item.geometry();
+        if named && item.is_visible() && area.width() > best.2 {
+            let at = item.map_to_native_window(area.origin);
+            best = (at.x, at.y + area.height() / 2., area.width());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    best
+}
+
+#[test]
+fn arabic_starts_from_the_right() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _) = window(rtl);
+            let name = |en, ar| if rtl { ar } else { en };
+            let x = |label| find(ui.window(), label).unwrap_or_else(|| panic!("no {label}")).0;
+            // True when the first of two controls comes first in the reading direction.
+            let before = |a, b| (x(a) < x(b)) != rtl;
+            let sidebar = name("Sidebar", "الشريط الجانبي");
+            let search = name("Find in document (Ctrl+F)", "بحث في المستند (Ctrl+F)");
+            assert!(before(sidebar, search));
+            assert!(before(search, name("About Wathaeq", "حول وثائق")));
+            assert!(before(
+                name("Previous page (PgUp)", "الصفحة السابقة (PgUp)"),
+                name("Next page (PgDn)", "الصفحة التالية (PgDn)")
+            ));
+
+            ui.set_organize_mode(true);
+            pump();
+            let undo = name("Undo (Ctrl+Z)", "تراجع (Ctrl+Z)");
+            assert!(before(name("Select pages", "تحديد صفحات"), undo));
+            assert!(before(undo, name("Redo (Ctrl+Y)", "إعادة (Ctrl+Y)")));
+            let (left, y, width) = widest(ui.window(), name("Opacity", "درجة العتامة"));
+            assert!(width > 100., "{width}");
+            // Short rows start at the same edge as the wide ones.
+            let (at, _, wide) = widest(ui.window(), name("Apply Watermark", "تطبيق العلامة"));
+            let gap = if rtl { left + width - at - wide } else { at - left };
+            assert!(gap.abs() < 24., "{gap}");
+            tap(ui.window(), (left + 12., y));
+            let near_left = ui.get_watermark_opacity();
+            tap(ui.window(), (left + width - 12., y));
+            let near_right = ui.get_watermark_opacity();
+            assert!((near_left - near_right).abs() > 0.9);
+            assert_eq!(near_left > near_right, rtl);
+            ui.hide().unwrap();
+        }
+    });
+}
+
+#[test]
+fn the_first_watermark_follows_the_language() {
+    on_ui_thread(|| {
+        let (ui, _) = window(true);
+        assert_eq!(ui.get_watermark_text(), "سري");
+        ui.set_rtl(false);
+        assert_eq!(ui.get_watermark_text(), "CONFIDENTIAL");
+        assert!(!ui.get_inline_edit_dirty());
+        // What the reader wrote stays, and counts as not applied yet.
+        ui.set_watermark_text("Draft".into());
+        assert!(ui.get_inline_edit_dirty());
+        ui.set_rtl(true);
+        assert_eq!(ui.get_watermark_text(), "Draft");
+        ui.hide().unwrap();
+    });
+}
+
 /// `retina-{ar,en}-export-{dark,light}.png`, made on CI beside the other pictures.
 #[test]
 #[ignore = "writes pictures to WATHAEQ_SHOTS"]
@@ -347,6 +412,8 @@ fn screenshots() {
             paper.on_remember(|_| {});
             ui.set_organize_mode(true);
             ui.global::<ExportQuestion>().on_taken(|_, _| 1);
+            let watermark = ui.get_watermark_text();
+            ui.invoke_organize_apply_watermark(watermark, 0.4, 45, false, false);
             export(&ui);
             assert!(asking(&ui));
             let size = LogicalSize::new(1440., 900.);

@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Highlights and notes: what is written, what is kept, what is refused.
+
+use wathaeq_core::text::SourcePaint;
+use wathaeq_core::{
+    Document, EditNotice, EditSession, Limits, MarkKind, NewMark, PageSize, Rect, SaveMode,
+};
+
+/// A small PDF from object bodies 1.., with a classic xref table.
+fn pdf(objects: &[&str]) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn stream(data: &str) -> String {
+    format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len())
+}
+
+const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+const PAGES: &str = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+
+fn page(extra: &str) -> String {
+    format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> /Custom (kept) /UserUnit 1.00000012 {extra} >>"
+    )
+}
+
+fn simple() -> Vec<u8> {
+    let content = stream("BT /F1 20 Tf 40 200 Td (Marked words) Tj ET");
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        PAGES,
+        &page(""),
+        &content,
+        FONT,
+    ])
+}
+
+fn open(bytes: &[u8]) -> EditSession {
+    EditSession::open(bytes.to_vec(), Limits::standalone()).unwrap()
+}
+
+fn mark(doc: &Document, page: usize, kind: MarkKind, r: Rect) -> NewMark {
+    NewMark {
+        kind,
+        quads: vec![doc.display_quad(page, r).unwrap()],
+        color: [255, 226, 102],
+        text: "ملاحظة: check this".into(),
+        author: "Reader".into(),
+        date: "D:20261223101500Z".into(),
+    }
+}
+
+const WORD: Rect = Rect {
+    x: 40.0,
+    y: 80.0,
+    w: 70.0,
+    h: 24.0,
+};
+
+fn contains(bytes: &[u8], needle: &str) -> bool {
+    bytes
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
+}
+
+#[test]
+fn marks_are_appended_as_standard_annotations_and_read_back() {
+    let base = simple();
+    let mut edit = open(&base);
+    let doc = edit.live_document().unwrap();
+    for kind in [
+        MarkKind::Highlight,
+        MarkKind::Underline,
+        MarkKind::StrikeOut,
+        MarkKind::Note,
+    ] {
+        edit.add_mark(0, mark(&doc, 0, kind, WORD)).unwrap();
+    }
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    assert!(saved.starts_with(&base), "the original bytes must stay");
+    let tail = &saved[base.len()..];
+    for needle in [
+        "/Subtype /Highlight",
+        "/Subtype /Underline",
+        "/Subtype /StrikeOut",
+        "/Subtype /Text",
+        "/QuadPoints",
+        "/AP << /N",
+        "/BM /Multiply",
+        "/Custom (kept)",
+        "/UserUnit 1.00000012",
+    ] {
+        assert!(contains(tail, needle), "missing {needle}");
+    }
+    // A blend inside a transparency group would not reach the text below.
+    assert!(!contains(tail, "/Group"));
+
+    for bytes in [saved, edit.save_bytes(SaveMode::Compact).unwrap()] {
+        let again = open(&bytes);
+        let (marks, capped) = again.marks();
+        assert!(!capped);
+        assert_eq!(marks.len(), 4);
+        for m in &marks {
+            assert_eq!(m.text, "ملاحظة: check this");
+            assert_eq!(m.author, "Reader");
+            assert_eq!(m.color, Some([255, 226, 102]));
+            assert!(m.can_delete && m.can_edit_text && m.can_recolor);
+            let shown = again.live_document().unwrap().quad_display(0, &m.quads[0]).unwrap();
+            assert!((shown.x - WORD.x).abs() < 0.1 && (shown.y - WORD.y).abs() < 0.1);
+            assert!((shown.w - WORD.w).abs() < 0.1 && (shown.h - WORD.h).abs() < 0.1);
+        }
+    }
+}
+
+#[test]
+fn undo_redo_edit_and_delete_leave_nothing_behind() {
+    let base = simple();
+    let mut edit = open(&base);
+    let doc = edit.live_document().unwrap();
+    let id = edit
+        .add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD))
+        .unwrap();
+    assert!(edit.is_dirty());
+    assert!(edit
+        .edit_mark(id, Some([1, 2, 3]), Some("second\r\nline\u{7}"), "D:2027")
+        .unwrap());
+    assert!(!edit
+        .edit_mark(id, Some([1, 2, 3]), Some("second\nline"), "D:2028")
+        .unwrap());
+    let (marks, _) = edit.marks();
+    assert_eq!((marks[0].color, marks[0].text.as_str()), (Some([1, 2, 3]), "second\nline"));
+    assert!(edit.undo());
+    assert_eq!(edit.marks().0[0].color, Some([255, 226, 102]));
+    assert!(edit.redo());
+    edit.delete_mark(id).unwrap();
+    assert!(edit.marks().0.is_empty());
+    assert!(edit.delete_mark(id).is_err());
+    assert!(edit.save_bytes(SaveMode::Incremental).is_ok());
+    while edit.undo() {}
+    assert!(!edit.is_dirty());
+    assert!(edit.marks().0.is_empty());
+    assert!(std::sync::Arc::ptr_eq(&edit.live_document().unwrap(), edit.base_document()));
+}
+
+fn foreign() -> Vec<u8> {
+    let content = stream("BT /F1 20 Tf 40 200 Td (Marked words) Tj ET");
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        PAGES,
+        &page("/Annots 6 0 R"),
+        &content,
+        FONT,
+        "[7 0 R 8 0 R 9 0 R 10 0 R 11 0 R << /Type /Annot /Subtype /Square /Rect [5 5 50 50] /C [0 0 1] /Contents (direct) >> 12 0 R 13 0 R]",
+        // Written around the box, from the bottom left, as the standard's figure shows.
+        "<< /Type /Annot /Subtype /Highlight /Rect [40 196 110 220] /QuadPoints [40 196 110 196 110 220 40 220] /C [1 1 0] /CA 0.5 /Contents (old) /RC (<b>old</b>) /T (Someone) /Popup 8 0 R /XYZ_Private [1 2 3] >>",
+        "<< /Type /Annot /Subtype /Popup /Rect [200 200 300 280] /Parent 7 0 R >>",
+        "<< /Type /Annot /Subtype /Text /Rect [40 196 60 216] /IRT 7 0 R /Contents (a reply) >>",
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 40 40] /A << /S /URI /URI (https://example.com) >> >>",
+        "<< /Type /Annot /Subtype /VendorThing /Rect [1 1 2 2] /Blob (keep me) >>",
+        "<< /Type /Annot /Subtype /Underline /Rect [40 100 90 120] /F 132 /Contents (locked) >>",
+        "<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /IRT 7 0 R /StateModel (Review) /State (Accepted) >>",
+    ])
+}
+
+#[test]
+fn comments_from_other_apps_are_listed_changed_and_deleted_without_losing_anything() {
+    let base = foreign();
+    let mut edit = open(&base);
+    let (marks, _) = edit.marks();
+    let texts: Vec<&str> = marks.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(texts, ["old", "a reply", "direct", "locked"]);
+    assert_eq!(marks[0].color, Some([255, 255, 0]));
+    let shown = edit
+        .live_document()
+        .unwrap()
+        .quad_display(0, &marks[0].quads[0])
+        .unwrap();
+    assert!((shown.y - 80.0).abs() < 0.01 && (shown.h - 24.0).abs() < 0.01);
+    // Normalized: the first corner is the top left one.
+    assert_eq!(marks[0].quads[0][..2], [40.0, 220.0]);
+    assert!(!marks[3].can_delete && !marks[3].can_edit_text && !marks[3].can_recolor);
+    assert!(edit.delete_mark(marks[3].id).is_err());
+    assert!(!marks[2].can_recolor && marks[2].can_edit_text);
+
+    edit.edit_mark(marks[0].id, Some([0, 255, 0]), Some("new"), "D:2027")
+        .unwrap();
+    edit.edit_mark(marks[2].id, None, Some("direct too"), "D:2027")
+        .unwrap();
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let tail = &saved[base.len()..];
+    assert!(contains(tail, "/XYZ_Private [1 2 3]"));
+    assert!(contains(tail, "/ca 0.5"));
+    assert!(!contains(tail, "/RC"));
+    assert!(contains(tail, "/Popup 8 0 R"));
+    assert!(contains(tail, "11 0 R"));
+    let again = open(&saved);
+    let texts: Vec<String> = again.marks().0.into_iter().map(|m| m.text).collect();
+    assert_eq!(texts, ["new", "a reply", "direct too", "locked"]);
+    assert_eq!(again.marks().0[0].author, "Someone");
+
+    // Deleting takes the pop-up and the reply along, and only those.
+    assert_eq!(edit.replies(marks[0].id), [marks[1].id]);
+    assert!(edit.replies(marks[1].id).is_empty() && edit.replies(marks[2].id).is_empty());
+    edit.delete_mark(marks[0].id).unwrap();
+    let left: Vec<String> = edit.marks().0.into_iter().map(|m| m.text).collect();
+    assert_eq!(left, ["direct too", "locked"], "the list is what a save keeps");
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let again = open(&saved);
+    let texts: Vec<String> = again.marks().0.into_iter().map(|m| m.text).collect();
+    assert_eq!(texts, ["direct too", "locked"]);
+    let tail = &saved[base.len()..];
+    assert!(contains(tail, "/Annots [10 0 R 11 0 R"));
+    assert_eq!(again.live_document().unwrap().page_links(0).unwrap().len(), 1);
+}
+
+#[test]
+fn turned_and_cropped_pages_put_marks_where_they_are_seen() {
+    for rotate in [0, 90, 180, 270] {
+        let content = stream("BT /F1 20 Tf 60 200 Td (Marked words) Tj ET");
+        let bytes = pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            PAGES,
+            &page(&format!("/CropBox [30 20 330 280] /Rotate {rotate}")),
+            &content,
+            FONT,
+        ]);
+        let mut edit = open(&bytes);
+        let doc = edit.live_document().unwrap();
+        edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD)).unwrap();
+        edit.add_mark(0, mark(&doc, 0, MarkKind::Note, WORD)).unwrap();
+        for m in edit.marks().0 {
+            let r = edit.live_document().unwrap().quad_display(0, &m.quads[0]).unwrap();
+            assert!(
+                (r.x - WORD.x).abs() < 0.01
+                    && (r.y - WORD.y).abs() < 0.01
+                    && (r.w - WORD.w).abs() < 0.01
+                    && (r.h - WORD.h).abs() < 0.01,
+                "{rotate}: {r:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn marks_follow_their_pages_and_blank_pages_can_be_marked() {
+    let mut edit = open(&simple());
+    let doc = edit.live_document().unwrap();
+    edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD)).unwrap();
+    edit.insert_blank_pages(0, 1, PageSize::A4).unwrap();
+    assert_eq!(edit.marks().0[0].page, 1);
+    let doc = edit.live_document().unwrap();
+    edit.add_mark(0, mark(&doc, 0, MarkKind::Note, WORD)).unwrap();
+    edit.rotate_pages(&[1], 90).unwrap();
+    for mode in [SaveMode::Incremental, SaveMode::Compact] {
+        let again = open(&edit.save_bytes(mode).unwrap());
+        let (marks, _) = again.marks();
+        assert_eq!(again.page_count(), 2);
+        let kinds: Vec<_> = marks.iter().map(|m| (m.page, m.kind)).collect();
+        assert_eq!(kinds, [(0, MarkKind::Note), (1, MarkKind::Highlight)]);
+    }
+    edit.delete_pages(&[1]).unwrap();
+    assert_eq!(edit.marks().0.len(), 1);
+    assert!(edit.undo());
+    assert_eq!(edit.marks().0.len(), 2);
+}
+
+#[test]
+fn a_file_saved_many_times_still_opens_with_every_mark() {
+    let mut bytes = simple();
+    for i in 0..40 {
+        let mut edit = EditSession::open(bytes, Limits::attachment()).unwrap();
+        let doc = edit.live_document().unwrap();
+        let mut m = mark(&doc, 0, MarkKind::Highlight, WORD);
+        m.text = format!("{i}");
+        edit.add_mark(0, m).unwrap();
+        bytes = edit.save_bytes(SaveMode::Incremental).unwrap();
+    }
+    let marks = EditSession::open(bytes, Limits::attachment()).unwrap().marks().0;
+    let texts: Vec<String> = marks.into_iter().map(|m| m.text).collect();
+    assert_eq!(texts, (0..40).map(|i| i.to_string()).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_damaged_file_is_marked_in_a_repaired_copy() {
+    let mut bytes = foreign();
+    let at = bytes
+        .windows(9)
+        .rposition(|w| w == b"startxref")
+        .unwrap();
+    bytes.truncate(at);
+    bytes.extend_from_slice(b"startxref\n99999999\n%%EOF\n");
+    let Ok(mut edit) = EditSession::open(bytes, Limits::standalone()) else {
+        panic!("this damaged file opens for reading");
+    };
+    let doc = edit.live_document().unwrap();
+    edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD)).unwrap();
+    assert!(edit.was_repaired());
+    let again = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
+    assert_eq!(again.marks().0.len(), 5);
+    assert!(edit.undo());
+    assert_eq!(edit.marks().0.len(), 4);
+}
+
+#[test]
+fn certified_files_say_what_the_author_allows() {
+    for (params, level) in [("/P 1", 1), ("/P 2", 2), ("/P 3", 3), ("", 2)] {
+        let content = stream("BT /F1 20 Tf 40 200 Td (Marked words) Tj ET");
+        let sig = format!(
+            "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Contents <3000> \
+             /ByteRange [0 0 0 0] /Reference [<< /Type /SigRef /TransformMethod /DocMDP \
+             /TransformParams << /Type /TransformParams {params} >> >>] >>"
+        );
+        let bytes = pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 6 0 R >> >>",
+            PAGES,
+            &page(""),
+            &content,
+            FONT,
+            &sig,
+        ]);
+        let edit = open(&bytes);
+        assert_eq!(edit.comment_notice(), EditNotice::Certified(level));
+        assert!(!edit.comment_notice().is_refusal());
+    }
+    assert_eq!(open(&simple()).comment_notice(), EditNotice::Free);
+}
+
+#[test]
+fn a_highlight_keeps_the_page_ready_for_dark_reading() {
+    let mut edit = open(&simple());
+    let doc = edit.live_document().unwrap();
+    assert!(!doc.page_text(0).unwrap().complex_paint);
+    edit.add_mark(0, mark(&doc, 0, MarkKind::Highlight, WORD)).unwrap();
+    let live = edit.live_document().unwrap();
+    let text = live.page_text(0).unwrap();
+    assert!(!text.complex_paint);
+    assert_eq!(text.text, doc.page_text(0).unwrap().text);
+    let fill = text
+        .paints
+        .iter()
+        .position(|(_, p)| matches!(p, SourcePaint::Fill([255, 226, 102])))
+        .expect("the band is recorded");
+    let first = text
+        .paints
+        .iter()
+        .position(|(_, p)| matches!(p, SourcePaint::Text(_)))
+        .unwrap();
+    assert!(fill <= first, "the band lies beneath the letters");
+}
+
+#[test]
+fn nothing_is_marked_without_an_area_or_page() {
+    let mut edit = open(&simple());
+    let doc = edit.live_document().unwrap();
+    let good = mark(&doc, 0, MarkKind::Highlight, WORD);
+    assert!(edit.add_mark(7, good.clone()).is_err());
+    let mut bad = good.clone();
+    bad.quads.clear();
+    assert!(edit.add_mark(0, bad).is_err());
+    let mut bad = good.clone();
+    bad.quads[0][3] = f64::NAN;
+    assert!(edit.add_mark(0, bad).is_err());
+    let mut bad = good;
+    bad.kind = MarkKind::Other;
+    assert!(edit.add_mark(0, bad).is_err());
+    assert!(!edit.is_dirty() && !edit.can_undo());
+}

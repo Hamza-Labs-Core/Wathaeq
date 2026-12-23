@@ -36,6 +36,7 @@ Click **Reader mode** or **Organize mode** to switch.
 - [Read a PDF](03-read-a-pdf.md#read-a-pdf)
 - [Find in the document](04-find-in-the-document.md#find-in-the-document)
 - [Select and organize pages](05-select-and-organize-pages.md#select-and-organize-pages)
+- [Highlights and notes](16-highlights-and-notes.md#highlights-and-notes)
 - [Save](10-save.md#save)
 - [Export pages as images](11-export-pages-as-images.md#export-pages-as-images)
 - [Settings and themes](12-settings-and-themes.md#settings-and-themes)
