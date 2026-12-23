@@ -52,7 +52,11 @@ fn marked(text: &str, angle_deg: f32, font_bytes: Option<Vec<u8>>, mode: SaveMod
 fn found(bytes: &[u8], text: &str) -> usize {
     let doc = Document::open(bytes.to_vec(), Limits::standalone()).unwrap();
     let page = doc.page_text(0).unwrap();
-    find_matches(0, &page.text, text).len()
+    let found = find_matches(0, &page.text, text).len();
+    if found == 0 {
+        eprintln!("{text} is not in {:?}", page.text);
+    }
+    found
 }
 
 /// Left, top, right and bottom of the letters on the first page.
