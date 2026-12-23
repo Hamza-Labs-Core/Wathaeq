@@ -810,8 +810,8 @@ fn each_changed_tab_is_asked_about_before_the_update() {
 }
 
 #[test]
-fn words_that_do_not_fit_their_field_are_asked_about() {
-    let Some(mut app) = app("misfit") else { return };
+fn a_tab_with_words_that_do_not_fit_does_not_stall_the_update() {
+    let Some(mut app) = app("misfit-tab") else { return };
     std::fs::write(app.root.join("form.pdf"), sample_form::bytes(false, 0)).unwrap();
     app.open("a", "a.pdf");
     app.open("b", "form.pdf|a.pdf");
@@ -923,6 +923,29 @@ fn a_comment_that_breaks_a_certification_is_answered_before_the_update() {
     let back = app.come_back(2);
     has(&back, &[ENGLISH, "error=[]"]);
     has(&back, &["file=[certified-edited.pdf]", "dirty=false", "error=[]"]);
+}
+
+#[test]
+fn words_that_do_not_fit_their_field_are_asked_about() {
+    let Some(mut app) = app("misfit") else { return };
+    std::fs::write(app.root.join("form.pdf"), sample_form::bytes(false, 0)).unwrap();
+    app.open("a", "a.pdf");
+    app.open("b", "form.pdf");
+    app.tell("b", "misfit");
+    app.update_from("a");
+    app.until("b", &["asked=true"]);
+    // They cannot be saved, so the window stays.
+    app.tell("b", "save");
+    app.until("a", &["Blocked", "frozen=false"]);
+    app.until("b", &["asked=false"]);
+    app.all_open();
+    app.tell("a", "retry");
+    app.until("b", &["asked=true"]);
+    app.tell("b", "discard");
+    app.all_closed();
+    let back = app.come_back(2);
+    has(&back, &[ENGLISH, "error=[]"]);
+    has(&back, &["pages=1 ", "dirty=false", "error=[]"]);
 }
 
 #[test]
