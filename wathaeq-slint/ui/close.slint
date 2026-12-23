@@ -7,12 +7,12 @@ export enum CloseAnswer { save, discard, cancel }
 
 export global CloseQuestion {
     in-out property <bool> open;
-    // What saving does to a signed or certified file.
-    in property <string> warning;
     // An update wants to close the window.
     in-out property <bool> updating;
     // Saving would not help: queued files or typed text are not in the document yet.
     in-out property <bool> unapplied;
+    // What saving does to a signed or certified file.
+    in property <string> warning;
     callback answer(CloseAnswer);
     out property <string> text: root.unapplied
         ? (Tokens.rtl ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد. هل تريد التحديث على أي حال؟"
@@ -20,7 +20,7 @@ export global CloseQuestion {
         : (root.updating
             ? (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
             : (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?"))
-            + (root.warning == "" ? "" : " " + root.warning);
+        + (self.warning == "" ? "" : " " + self.warning);
 }
 
 export component CloseBar inherits Rectangle {

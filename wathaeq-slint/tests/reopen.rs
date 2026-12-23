@@ -165,7 +165,8 @@ fn state(ui: &ViewerWindow) -> String {
     let paper = ui.global::<PageView>();
     format!(
         "{:?} [{}] file=[{}] pages={} page={} into={:.0} zoom={} turned={} single={} dark={} \
-         rtl={} paper={} all={} selected=[{}] locked={} dirty={} asked={} frozen={} error=[{}]",
+         rtl={} paper={} all={} selected=[{}] locked={} dirty={} asked={} waits={} frozen={} \
+         error=[{}]",
         ui.get_update_phase(),
         ui.get_update_message(),
         ui.get_doc_title(),
@@ -183,6 +184,7 @@ fn state(ui: &ViewerWindow) -> String {
         ui.get_password_required(),
         ui.get_dirty(),
         question.get_open() && question.get_updating(),
+        !ui.global::<Markup>().get_question().is_empty(),
         ui.get_update_installing(),
         ui.get_error_text(),
     )
@@ -214,6 +216,11 @@ fn obey(ui: &ViewerWindow, order: &str) {
             ui.invoke_organize_save(false, false);
             marks.set_draft("Still being typed".into());
         }
+        "reword" => {
+            ui.global::<Markup>().invoke_select(0);
+            ui.global::<Markup>().set_draft("new words".into());
+        }
+        "agree" => ui.global::<Markup>().invoke_answer(1),
         "check" => ui.invoke_check_updates(),
         "update" => ui.invoke_install_update(),
         "retry" => ui.invoke_retry_update(),
@@ -640,6 +647,51 @@ fn a_note_still_being_typed_is_asked_about() {
     app.tell("b", "cancel");
     app.until("a", &["frozen=false"]);
     app.all_open();
+}
+
+/// A page with a note, certified so that any change breaks the certification.
+fn certified() -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 4 0 R >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Annots [5 0 R] >>",
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
+         /Contents <3000> /ByteRange [0 0 0 0] /Reference [<< /TransformMethod /DocMDP \
+         /TransformParams << /P 1 >> >>] >>",
+        "<< /Type /Annot /Subtype /Text /Rect [20 260 40 280] /Contents (old) /C [1 1 0] /F 4 >>",
+    ];
+    let mut out = "%PDF-1.7\n".to_string();
+    let mut table = "0000000000 65535 f \n".to_string();
+    for (i, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+    }
+    let (start, size) = (out.len(), objects.len() + 1);
+    out += &format!(
+        "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+    );
+    out.into_bytes()
+}
+
+#[test]
+fn a_comment_that_breaks_a_certification_is_answered_before_the_update() {
+    let Some(mut app) = app("certified") else { return };
+    std::fs::write(app.root.join("certified.pdf"), certified()).unwrap();
+    app.open("a", "a.pdf");
+    app.open("b", "certified.pdf");
+    app.tell("b", "reword");
+    app.update_from("a");
+    // First what the comment breaks, then whether to save it.
+    app.until("b", &["waits=true", "asked=false", "dirty=false"]);
+    app.tell("b", "agree");
+    app.until("b", &["waits=false", "asked=true", "dirty=true"]);
+    app.tell("b", "save");
+    app.all_closed();
+    let saved = std::fs::read(app.root.join("certified-edited.pdf")).unwrap();
+    assert_eq!(Session::open(saved).unwrap().comments()[0].text, "new words");
+    let back = app.come_back(2);
+    has(&back, &[ENGLISH, "error=[]"]);
+    has(&back, &["pages=1", "dirty=false", "error=[]"]);
 }
 
 #[test]

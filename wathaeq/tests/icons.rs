@@ -171,8 +171,8 @@ fn icon_controls_are_named_by_their_tooltips() {
             let name = if rtl { ar } else { en };
             bed.element(name);
         }
-        // The organize view's primary action keeps its word.
-        bed.below_title_bar(if rtl { "حفظ" } else { "Save" });
+        let save = bed.below_title_bar(if rtl { "حفظ" } else { "Save" });
+        assert_eq!(save.size().width, 28., "Save is an icon");
         bed.ui.window().set_size(LogicalSize::new(1440., 900.));
         bed.ui.set_organize_mode(false);
         bed.wait(1);
