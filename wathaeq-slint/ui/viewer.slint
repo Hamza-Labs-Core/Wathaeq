@@ -342,6 +342,8 @@ export component WathaeqViewer inherits Rectangle {
     callback select(int, float, float, bool);
     callback select-all(int);
     callback copy();
+    // Only the standalone app prints.
+    callback print();
     callback find(string, bool) -> int;
     callback activate(int, float, float);
     callback rotate-changed(int);
@@ -529,7 +531,8 @@ export component WathaeqViewer inherits Rectangle {
                 return;
             }
         }
-        if id == "find" { query.focus(); }
+        if id == "print" { root.request-print(); }
+        else if id == "find" { query.focus(); }
         else if id == "find-next" { root.search(false); }
         else if id == "find-previous" { root.search(true); }
         else if id == "copy" { root.copy(); }
@@ -604,6 +607,11 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    function request-print() {
+        if root.standalone && root.pages > 0 && !root.password-required && !root.update-installing {
+            root.print();
+        }
+    }
     function step-rotation(ccw: bool) {
         if ccw {
             root.rotation = root.rotation <= 0 ? 270 : root.rotation - 90;
@@ -632,6 +640,10 @@ export component WathaeqViewer inherits Rectangle {
             }
             if e.modifiers.control && (e.text == "f" || e.text == "F" || e.text == "ب") {
                 query.focus();
+                return accept;
+            }
+            if root.standalone && e.modifiers.control && (e.text == "p" || e.text == "P" || e.text == "ح") {
+                root.request-print();
                 return accept;
             }
             if e.modifiers.control && (e.text == "c" || e.text == "C" || e.text == "ؤ") {
@@ -989,6 +1001,12 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.security-popover-open = !root.security-popover-open; }
                     }
 
+                    if root.standalone: IconButton {
+                        icon: MailIcons.print;
+                        text: root.rtl ? "طباعة" : "Print";
+                        enabled: root.pages > 0 && !root.password-required && !root.update-installing;
+                        clicked => { root.request-print(); }
+                    }
                     IconButton {
                         icon: EditIcons.copy;
                         text: root.rtl ? "نسخ" : "Copy";

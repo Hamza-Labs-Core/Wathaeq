@@ -16,6 +16,7 @@ mod paper;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
+pub mod print;
 pub mod update;
 
 use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
@@ -41,6 +42,7 @@ use wathaeq_render::{
 pub use wathaeq_render::{PARTIAL_NOTICE, PARTIAL_NOTICE_AR};
 
 slint::include_modules!();
+maktab_kit::print_window!(ViewerWindow);
 
 /// Page cache cap (96 MiB, matching `Nosos`).
 const PAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
@@ -1818,6 +1820,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     ("select-all", "Select all", "تحديد الكل", "Ctrl+A", false),
+    (
+        "print",
+        "Print or save as PDF…",
+        "طباعة أو حفظ بصيغة PDF…",
+        "Ctrl+P",
+        false,
+    ),
     ("next-page", "Next page", "الصفحة التالية", "PgDn", false),
     (
         "previous-page",
@@ -2777,6 +2786,7 @@ fn bind_session_inner(
 
     let state = Rc::new(RefCell::new(session));
     state.borrow_mut().paper = win.get_paper_mode();
+    print::bind(win, Rc::clone(&state));
     let done_rx = Rc::new(RefCell::new(done_rx));
 
     // Background search coordination (cancels superseded queries cleanly).

@@ -21,6 +21,7 @@ pub mod outline;
 pub mod overlay;
 pub mod pages;
 pub mod preflight;
+pub mod print;
 pub mod search;
 pub mod security;
 pub mod signature;

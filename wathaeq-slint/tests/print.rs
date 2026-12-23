@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Printing and "Save as PDF" from the viewer. The printers only take notes.
+use maktab_kit::print::{
+    session::Printers,
+    setup::{Orientation, Paper as Sized, Scale},
+    system::{JobOptions, Printer, Sides},
+    Cancel, Error, Printout, Result, Setup, Source,
+};
+use slint::platform::{Key, WindowEvent};
+use slint::{ComponentHandle, LogicalSize};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use wathaeq_core::{merge_sources, Document, Limits, MergeInput};
+use wathaeq_render::{render_checked, RenderOptions};
+use wathaeq_slint::print::{open, Desktop, Paper};
+use wathaeq_slint::{
+    command_name, palette_items, window_editable, PrintState, Session, ViewerWindow,
+};
+
+fn sample(lang: &str) -> Vec<u8> {
+    let path = format!("../docs/samples/agreement-{lang}.pdf");
+    std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap()
+}
+
+/// The agreement in this language, this many times.
+fn copies(lang: &str, count: usize) -> Session {
+    let bytes = sample(lang);
+    let bytes = if count == 1 {
+        bytes
+    } else {
+        let doc = Document::open(bytes, Limits::standalone()).unwrap();
+        let one = || MergeInput::Pdf {
+            doc: &doc,
+            pages: None,
+            bookmark_title: String::new(),
+        };
+        let inputs: Vec<_> = (0..count).map(|_| one()).collect();
+        merge_sources(&inputs, Limits::standalone()).unwrap()
+    };
+    Session::open_with_limits(bytes, Limits::standalone(), "Agreement.pdf".into()).unwrap()
+}
+
+fn build(paper: &Paper, setup: &Setup) -> Printout {
+    paper.build(setup, &Cancel::default()).unwrap()
+}
+
+fn with(id: &'static str, index: usize) -> Setup {
+    let mut setup = Setup::default();
+    setup.options.insert(id, index);
+    setup
+}
+
+/// Keeps the file for other PDF readers, with the text they must find.
+fn keep(name: &str, job: &Printout, pages: &[&[&str]]) {
+    let Some(folder) = std::env::var_os("WATHAEQ_PRINT_OUT") else {
+        return;
+    };
+    let folder = PathBuf::from(folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(name).with_extension("pdf"), &job.pdf).unwrap();
+    let pages: Vec<String> = pages.iter().map(|lines| lines.join("\n")).collect();
+    std::fs::write(
+        folder.join(name).with_extension("txt"),
+        pages.join("\n\u{c}\n"),
+    )
+    .unwrap();
+}
+
+fn pixels(doc: &Document, page: usize) -> (u32, u32, Vec<u8>) {
+    let stop = AtomicBool::new(false);
+    let page = render_checked(doc, page, 1.5, RenderOptions::default(), &stop).unwrap();
+    (page.width, page.height, page.rgba)
+}
+
+const ENGLISH: &[&str] = &["Recording equipment agreement", "Tern Hollow Audio"];
+
+/// A page comes out as it is on screen, with the same text.
+#[test]
+fn a_page_is_printed_as_it_is() {
+    for lang in ["en", "ar"] {
+        let session = copies(lang, 1);
+        let paper = Paper::new(&session, 0);
+        let job = build(&paper, &Setup::default());
+        assert!(!job.partial && job.sides.is_none());
+        let printed = Document::open(job.pdf.clone(), Limits::standalone()).unwrap();
+        let (w, h, before) = pixels(session.document(), 0);
+        let (pw, ph, after) = pixels(&printed, 0);
+        assert_eq!((w, h), (pw, ph));
+        let far = before
+            .iter()
+            .zip(&after)
+            .filter(|(a, b)| a.abs_diff(**b) > 60)
+            .count();
+        assert!(far * 1000 < before.len(), "{lang}: {far}");
+        assert_eq!(
+            session.document().page_text(0).unwrap().text,
+            printed.page_text(0).unwrap().text
+        );
+        assert_eq!(printed.metadata().title.as_deref(), Some("Agreement"));
+        keep(
+            &format!("agreement-{lang}"),
+            &job,
+            if lang == "en" { &[ENGLISH] } else { &[] },
+        );
+    }
+}
+
+#[test]
+fn several_pages_and_booklets_share_sheets() {
+    let session = copies("en", 5);
+    let paper = Paper::new(&session, 2);
+    let mut setup = with("layout", 1);
+    setup.paper = Sized::A4;
+    let two = build(&paper, &setup);
+    assert_eq!(two.sheets.len(), 3);
+    assert!(two.sheets[0].0 > two.sheets[0].1, "lies on its side");
+    keep("two", &two, &[ENGLISH, ENGLISH, ENGLISH]);
+
+    setup.options.insert("layout", 6);
+    let booklet = build(&paper, &setup);
+    assert_eq!(booklet.sheets.len(), 4);
+    assert_eq!(booklet.sides, Some(Sides::ShortEdge));
+    keep("booklet", &booklet, &[ENGLISH, ENGLISH, ENGLISH, &[]]);
+    setup.options.insert("layout", 7);
+    let fronts = build(&paper, &setup);
+    assert_eq!((fronts.sheets.len(), fronts.sides), (2, None));
+
+    // The current page, and pages by number.
+    assert_eq!(build(&paper, &with("what", 1)).sheets.len(), 1);
+    let some = Setup {
+        pages: "4-, 1".into(),
+        ..Setup::default()
+    };
+    assert_eq!(build(&paper, &some).sheets.len(), 3);
+    let none = Setup {
+        pages: "9".into(),
+        ..Setup::default()
+    };
+    assert_eq!(paper.build(&none, &Cancel::default()), Err(Error::NoPages));
+    let cancel = Cancel::default();
+    cancel.cancel();
+    assert_eq!(
+        paper.build(&Setup::default(), &cancel),
+        Err(Error::Cancelled)
+    );
+}
+
+/// An Arabic booklet is bound on the right without being told: its first
+/// page is on the left half of the outer side.
+#[test]
+fn an_arabic_booklet_is_bound_on_the_right() {
+    for (lang, rtl) in [("en", false), ("ar", true)] {
+        let session = copies(lang, 1);
+        let paper = Paper::new(&session, 0);
+        let setup = Setup {
+            paper: Sized::A4,
+            ..with("layout", 6)
+        };
+        let job = build(&paper, &setup);
+        assert_eq!(job.sheets.len(), 2);
+        let doc = Document::open(job.pdf, Limits::standalone()).unwrap();
+        let (w, h, rgba) = pixels(&doc, 0);
+        let ink = |half: std::ops::Range<u32>| {
+            half.flat_map(|x| (0..h).map(move |y| (x, y)))
+                .filter(|(x, y)| rgba[((y * w + x) * 4) as usize] < 128)
+                .count()
+        };
+        let (left, right) = (ink(0..w / 2), ink(w / 2 + 1..w));
+        assert_eq!(left > right, rtl, "{lang}: {left} {right}");
+        assert_eq!(left.min(right), 0);
+    }
+}
+
+/// What is not saved yet is printed too: pages turned, moved and deleted.
+#[test]
+fn unsaved_changes_are_printed() {
+    let mut session = copies("en", 3);
+    let (w, h) = {
+        let page = session.document().page_info(0).unwrap();
+        (page.width, page.height)
+    };
+    session.toggle_organizer_page(1, false, false);
+    session.organize_rotate(90).unwrap();
+    session.organize_delete_single(2).unwrap();
+    let paper = Paper::new(&session, 0);
+    let job = build(&paper, &Setup::default());
+    assert_eq!(job.sheets, [(w, h), (h, w)]);
+    // On upright paper the turned page is smaller, not cut.
+    let setup = Setup {
+        paper: Sized::A5,
+        orientation: Orientation::Portrait,
+        ..Setup::default()
+    };
+    assert!(build(&paper, &setup).sheets.iter().all(|s| s.0 < s.1));
+    for scale in [Scale::Actual, Scale::Percent(10), Scale::Percent(400)] {
+        for layout in 0..9 {
+            let setup = Setup {
+                scale,
+                ..with("layout", layout)
+            };
+            assert!(!build(&paper, &setup).sheets.is_empty());
+        }
+    }
+}
+
+static JOBS: Mutex<Vec<(usize, JobOptions)>> = Mutex::new(vec![]);
+struct Notes;
+impl Printers for Notes {
+    fn list(&self) -> Result<Vec<Printer>> {
+        Ok(vec![Printer {
+            name: "Office".into(),
+            title: "Office".into(),
+            default: true,
+            duplex: true,
+            color: true,
+        }])
+    }
+    fn print(&self, job: &Printout, options: &JobOptions, _: &Cancel) -> Result<()> {
+        JOBS.lock()
+            .unwrap()
+            .push((job.sheets.len(), options.clone()));
+        Ok(())
+    }
+}
+
+fn saved_to() -> PathBuf {
+    std::env::temp_dir().join(format!("wathaeq-print-{}.pdf", std::process::id()))
+}
+
+fn press(ui: &ViewerWindow, text: impl Into<slint::SharedString>) {
+    let text = text.into();
+    let window = ui.window();
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn ctrl_p(ui: &ViewerWindow) {
+    let text: slint::SharedString = Key::Control.into();
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    press(ui, "p");
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn wait(ui: &ViewerWindow, ready: impl Fn(&PrintState<'_>) -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    let state = ui.global::<PrintState>();
+    loop {
+        // The panel comes with the next turn of the event loop.
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+        state.invoke_refresh();
+        if ready(&state) {
+            return;
+        }
+        assert!(Instant::now() < end, "never ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn ctrl_p_prints_and_saves() {
+    i_slint_backend_testing::init_no_event_loop();
+    let nothing = |_: Vec<u8>, _: bool, _: &[PathBuf]| Ok(String::new());
+    let ui = window_editable(copies("en", 5), false, nothing, |_, _| Ok(String::new())).unwrap();
+    // The same document, with a desktop that only takes notes.
+    let desktop = Desktop {
+        save_pdf: |suggested, arabic| {
+            let name = suggested.file_name().unwrap();
+            assert_eq!(
+                (name.to_str(), arabic),
+                (Some("Agreement (print).pdf"), false)
+            );
+            Some(saved_to())
+        },
+        printers: || Arc::new(Notes),
+    };
+    let session = copies("en", 5);
+    let weak = ui.as_weak();
+    ui.on_print(move || open(&weak.unwrap(), &session, desktop));
+    ui.window().set_size(LogicalSize::new(1120., 820.));
+    ui.set_dark(true);
+    ui.show().unwrap();
+    ui.invoke_focus_viewer();
+    let state = ui.global::<PrintState>();
+    ctrl_p(&ui);
+    assert!(state.get_open());
+    wait(&ui, |s| {
+        !s.get_busy() && s.get_can_print() && s.get_preview().size().width > 0
+    });
+    // The dark page is only for the screen.
+    let corner = state.get_preview().to_rgba8().unwrap().as_slice()[0];
+    assert_eq!((corner.r, corner.g, corner.b), (255, 255, 255));
+    // A booklet is printed on both sides without asking.
+    state.invoke_choose("layout".into(), 6);
+    state.invoke_write("copies".into(), "2".into());
+    state.invoke_print();
+    wait(&ui, |s| !s.get_open());
+    assert_eq!(ui.get_status(), "Sent to the printer.");
+    let jobs = JOBS.lock().unwrap();
+    assert_eq!((jobs.len(), jobs[0].0, jobs[0].1.copies), (1, 4, 2));
+    assert_eq!(jobs[0].1.sides, Sides::ShortEdge);
+    drop(jobs);
+    assert!(ui.get_viewer_has_focus());
+
+    // From the command field, whose own focus must not come back.
+    let print = palette_items()
+        .into_iter()
+        .find(|item| command_name(item.id) == Some("print"))
+        .unwrap();
+    ui.invoke_command(print.id);
+    assert!(state.get_open());
+    wait(&ui, |s| s.get_can_save());
+    state.invoke_save();
+    wait(&ui, |s| !s.get_open());
+    let pdf = std::fs::read(saved_to()).unwrap();
+    std::fs::remove_file(saved_to()).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert!(ui.get_status().starts_with("Saved as "));
+
+    ctrl_p(&ui);
+    wait(&ui, |s| s.get_can_save());
+    press(&ui, Key::Escape);
+    assert!(!state.get_open());
+}

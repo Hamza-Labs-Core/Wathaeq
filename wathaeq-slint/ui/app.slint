@@ -14,11 +14,12 @@ import {
 import {
     TitleBar, ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons,
+    PrintState, PrintRow, PrintRowKind, PrintPanel,
 } from "@maktab-kit/kit.slint";
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, PrintState, PrintRow, PrintRowKind }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -242,6 +243,8 @@ export component ViewerWindow inherits Window {
     callback select <=> view.select;
     callback select-all <=> view.select-all;
     callback copy <=> view.copy;
+    // Open the print window over the document.
+    callback print <=> view.print;
     callback copy-text(string);
     callback find <=> view.find;
     callback activate <=> view.activate;
@@ -313,7 +316,7 @@ export component ViewerWindow inherits Window {
             }
             command(id) => {
                 root.command(id);
-                if !root.update-installing {
+                if !root.update-installing && !PrintState.open {
                     view.focus();
                 }
             }
@@ -451,6 +454,12 @@ export component ViewerWindow inherits Window {
         }
     }
 
+    // Over the document and under the title bar, which still moves the window.
+    if PrintState.open: PrintPanel {
+        y: root.custom-chrome ? Tokens.titlebar-height : 0px;
+        width: parent.width;
+        height: parent.height - self.y;
+    }
     // Last, so the edges lie above the content.
     if root.custom-chrome && !root.maximized: Rectangle {
         border-width: 1px;

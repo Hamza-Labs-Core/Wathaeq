@@ -1546,7 +1546,7 @@ pub fn impose_for_print(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_placed_form_ops(
+pub(crate) fn append_placed_form_ops(
     ops: &mut String,
     xobj_name: &str,
     src_w: f64,
@@ -1574,7 +1574,7 @@ fn append_placed_form_ops(
     ));
 }
 
-fn finish_imposed_sheet(
+pub(crate) fn finish_imposed_sheet(
     builder: &mut PdfBuilder,
     pages_id: u32,
     sw: f32,
