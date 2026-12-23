@@ -2466,8 +2466,12 @@ fn number_first(items: &[RawCluster], in_cells: bool) -> Vec<bool> {
         }
         // The decimal point of "6.25" can be a string of its own.
         let mut end = number.end;
+        let mut digit_by_digit = false;
         for next in strings[n + 1..].iter().take(8) {
             let part = &items[next.clone()];
+            if far(&items[next.start - 1], &part[0]) {
+                break;
+            }
             if !part.iter().all(|c| {
                 !c.in_reversed_chars
                     && (kind(c) == ClusterKind::Num || is_common_numeric_separator(&c.text))
@@ -2475,9 +2479,14 @@ fn number_first(items: &[RawCluster], in_cells: bool) -> Vec<bool> {
             {
                 break;
             }
+            digit_by_digit |= kind(&items[next.start - 1]) == ClusterKind::Num
+                && kind(&part[0]) == ClusterKind::Num;
             if kind(&part[part.len() - 1]) == ClusterKind::Num {
                 end = next.end;
             }
+        }
+        if digit_by_digit {
+            continue;
         }
         // Up to two strings of spaces and symbols, then the Latin one.
         let between = strings[..n]
@@ -2498,14 +2507,15 @@ fn number_first(items: &[RawCluster], in_cells: bool) -> Vec<bool> {
         let middle = strings[first].end..number.start;
         let price = middle.start.checked_sub(3).filter(|&at| {
             let code: String = items[at..middle.start].iter().map(|c| c.text.as_str()).collect();
-            CURRENCY_CODES.contains(&code.as_str()) && items[middle.clone()].iter().all(blank)
+            CURRENCY_CODES.contains(&code.as_str())
+                && items[middle.clone()].iter().all(blank)
+                && items[at..middle.start].windows(2).any(|w| w[0].run_id == w[1].run_id)
         });
         let latin = word.iter().all(|c| !c.in_reversed_chars && kind(c) != ClusterKind::Rtl)
             && word.iter().any(|c| kind(c) == ClusterKind::Ltr);
         // Letters drawn one by one: "A", " ", "5".
         let letter = word.len() == 1
-            && items[middle.clone()].iter().all(blank)
-            && !matches!(word[0].text.as_str(), "m" | "g");
+            && !matches!(word[0].text.as_str(), "m" | "g" | "C" | "F");
         let last = &word[word.len() - 1];
         // "VPN\u{60c} 9", ".", "75" is one number.
         let decimal =

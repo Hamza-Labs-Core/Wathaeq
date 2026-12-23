@@ -1302,6 +1302,7 @@ fn split_strings_do_not_separate_a_name_from_its_number() {
         (&["PM", " ", "3:45"], "3:45 PM"),
         (&["P", "M", " ", "2", ".", "5"], "PM 2.5"),
         (&["A", " ", "4"], "A 4"),
+        (&["S", "A", "R", " ", "2", "5", "0"], "SAR 250"),
     ] {
         let line: Vec<_> = ["ديدج "].iter().chain(strings).chain(&[" باتك"]).copied().collect();
         check_copy_search(&chrome_line(&line), &format!("كتاب {phrase} جديد"), phrase, 1);
