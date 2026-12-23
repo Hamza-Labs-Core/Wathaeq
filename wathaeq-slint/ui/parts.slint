@@ -2,6 +2,7 @@
 // Page numbers, headers and footers, and making new files out of some of the pages.
 import { ComboBox, LineEdit } from "std-widgets.slint";
 import { Tokens, IconButton, IconLabelButton, AppIcons, EditIcons, InsertIcons } from "@maktab-kit/kit.slint";
+import { Across } from "across.slint";
 
 export global Numbering {
     // 0 no number, then top left, center and right, and bottom left, center and right.
@@ -130,7 +131,7 @@ export component NumberingPanel inherits VerticalLayout {
         placeholder-text: Tokens.rtl ? "نص التذييل" : "Footer text";
         accessible-label: Tokens.rtl ? "نص التذييل" : "Footer text";
     }
-    HorizontalLayout {
+    Across {
         spacing: 6px;
         IconLabelButton {
             horizontal-stretch: 1;
@@ -218,7 +219,7 @@ export component SplittingPanel inherits VerticalLayout {
         label: Tokens.rtl ? "تقسيم إلى ملفات جديدة" : "Split into New Files";
         clicked => { Splitting.split(); }
     }
-    if Splitting.busy: HorizontalLayout {
+    if Splitting.busy: Across {
         spacing: 6px;
         VerticalLayout {
             horizontal-stretch: 1;
