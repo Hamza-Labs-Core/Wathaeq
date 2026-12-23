@@ -45,7 +45,7 @@ pub fn words(rtl: bool) -> Words {
     } else {
         Words {
             title: "Calligraphy course registration",
-            place: "Oasis Arts Centre",
+            place: "Oasis Arts Center",
             you: "About you",
             name: "Full name",
             birth: "Date of birth",

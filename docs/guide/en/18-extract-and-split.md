@@ -13,12 +13,14 @@ For `report.pdf` the new file is `report-pages.pdf`, in the same folder. If that
 
 ## Split the file
 
-1. Choose where to split:
-   - **Every few pages.** Type how many pages each file gets.
-   - **At outline titles.** Each file starts at a title of the outline and has its name.
-   - **By file size.** Type the largest size in megabytes. A single page that is larger gets a file of its own.
-   - **By page ranges.** Type the pages of each file with semicolons between, like `1-3; 4-9`.
-2. Click **Split into New Files**.
+Choose where to split:
+
+- **Every few pages.** Type how many pages each file gets.
+- **At outline titles.** Each file starts at a title of the outline and has its name.
+- **By file size.** Type the largest size in megabytes. A single page that is larger gets a file of its own.
+- **By page ranges.** Type the pages of each file with semicolons between, like `1-3; 4-9`.
+
+Then click **Split into New Files**.
 
 The files go in a new folder next to the PDF, such as `report-parts`. While they are written you can keep reading. **Stop** ends the work and removes the files made so far.
 

@@ -270,7 +270,7 @@ export component MarkupBar inherits Rectangle {
         Across {
             spacing: 2px;
             accessible-role: groupbox;
-            accessible-label: root.rtl ? "اللون" : "Colour";
+            accessible-label: root.rtl ? "اللون" : "Color";
             for ink[i] in Markup.colors: ColorDot {
                 ink: ink;
                 name: Markup.color-name(i, root.rtl);

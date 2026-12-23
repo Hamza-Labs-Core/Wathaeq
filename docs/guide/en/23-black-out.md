@@ -38,5 +38,5 @@ Wathaeq reads the marked pages again before it saves. If it cannot be sure that 
 ## Good to know
 
 - The new file is not signed, because its contents differ from what was signed.
-- If the file is encrypted, [give the new one a password](22-file-password.md#file-password), or turn on **Confirm saving an unencrypted Compact copy** first.
+- If the file is encrypted, [give the new one a password](19-file-password.md), or turn on **Confirm saving an unencrypted Compact copy** first.
 - If the author of a file limits what may be done with it, Wathaeq does not black out anything in it.

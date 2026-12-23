@@ -28,4 +28,4 @@ Click **Undo** or press <kbd>Ctrl+Z</kbd>.
 
 ## Save
 
-The labels are in the document, not in a file, until you save. See [Save](10-save.md#save).
+The labels are in the document, not in a file, until you save. See [Save](10-save.md).

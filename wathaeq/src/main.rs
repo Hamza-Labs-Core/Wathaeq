@@ -537,18 +537,9 @@ where
     })
 }
 
-fn detect_rtl(cli_lang: Option<&str>) -> bool {
-    if let Some(l) = cli_lang {
-        return l.to_ascii_lowercase().starts_with("ar");
-    }
-    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(key) {
-            if !val.trim().is_empty() {
-                return val.to_ascii_lowercase().starts_with("ar");
-            }
-        }
-    }
-    false
+/// Whether `--lang` asked for Arabic. `None` without it: the shared settings decide.
+fn asked_for_arabic(lang: Option<&str>) -> Option<bool> {
+    lang.map(|lang| lang.to_ascii_lowercase().starts_with("ar"))
 }
 
 /// Read an input file strictly bounded by `max_bytes` before loading it into RAM.
@@ -1895,6 +1886,81 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
     }
 }
 
+/// Write the edited copy of `original`, and say where in the language of the app at that moment.
+fn save_sink(
+    base: Arc<Mutex<PathBuf>>,
+    original: PathBuf,
+) -> impl Fn(Vec<u8>, bool, &[PathBuf]) -> Result<String, String> {
+    let copy = EditedCopy::beside(base, original);
+    move |pdf_bytes: Vec<u8>, compact: bool, extra_inputs: &[PathBuf]| {
+        let rtl = wathaeq_slint::in_arabic();
+        let install_dir = default_managed_install_dir();
+        let install_dir = install_dir.as_deref();
+        let (out, redirected) = match save_target() {
+            Some(target) => {
+                copy.save_as(&target, extra_inputs, install_dir, rtl, &pdf_bytes)?;
+                (target.path, false)
+            }
+            None => copy.save(extra_inputs, install_dir, None, rtl, &pdf_bytes)?,
+        };
+        saved_as(&out);
+        let mode_tag = if compact { "compact" } else { "incremental" };
+        let chosen_display = out.display();
+        tracing::info!(
+            bytes = pdf_bytes.len(),
+            mode = mode_tag,
+            redirected,
+            output = %chosen_display,
+            "saved edited PDF atomically"
+        );
+        Ok(if redirected {
+            if rtl {
+                format!("حُفظ الملف ({mode_tag}): {chosen_display}")
+            } else {
+                format!("Saved ({mode_tag}): {chosen_display}")
+            }
+        } else {
+            let name = out.file_name().unwrap_or_default().to_string_lossy();
+            if rtl {
+                format!("حُفظ الملف ({mode_tag}): {name}")
+            } else {
+                format!("Saved ({mode_tag}): {name}")
+            }
+        })
+    }
+}
+
+/// Write one exported page image beside the document.
+fn export_sink(
+    base: Arc<Mutex<PathBuf>>,
+) -> impl Fn(wathaeq_render::ExportedPageImage, &ExportTarget) -> Result<String, String> + Send + Sync {
+    move |img: wathaeq_render::ExportedPageImage,
+          target: &ExportTarget|
+          -> std::result::Result<String, String> {
+        let base_path = edited_copy::lock(&base).clone();
+        let install_dir = default_managed_install_dir();
+        let (out, redirected) = publish_safe_export_page_in_dir(
+            &base_path,
+            img.page,
+            img.format.extension(),
+            &target.inputs,
+            install_dir.as_deref(),
+            None,
+            target.rtl,
+            target.replace,
+            &img.bytes,
+        )?;
+        let chosen_display = out.display().to_string();
+        tracing::info!(
+            page = img.page,
+            redirected,
+            output = %chosen_display,
+            "exported page image atomically"
+        );
+        Ok(chosen_display)
+    }
+}
+
 fn run() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = raw_args.first() {
@@ -1941,84 +2007,15 @@ fn run() -> ExitCode {
     };
 
     let limits = Limits::standalone();
-    let rtl = detect_rtl(cli.lang.as_deref());
-
-    let make_save_sink = |base: Arc<Mutex<PathBuf>>, original: PathBuf, rtl: bool| {
-        let copy = EditedCopy::beside(base, original);
-        move |pdf_bytes: Vec<u8>, compact: bool, extra_inputs: &[PathBuf]| {
-            let install_dir = default_managed_install_dir();
-            let install_dir = install_dir.as_deref();
-            let (out, redirected) = match save_target() {
-                Some(target) => {
-                    copy.save_as(&target, extra_inputs, install_dir, rtl, &pdf_bytes)?;
-                    (target.path, false)
-                }
-                None => copy.save(extra_inputs, install_dir, None, rtl, &pdf_bytes)?,
-            };
-            saved_as(&out);
-            let mode_tag = if compact { "compact" } else { "incremental" };
-            let chosen_display = out.display();
-            tracing::info!(
-                bytes = pdf_bytes.len(),
-                mode = mode_tag,
-                redirected,
-                output = %chosen_display,
-                "saved edited PDF atomically"
-            );
-            Ok(if redirected {
-                if rtl {
-                    format!("حُفظ الملف ({mode_tag}): {chosen_display}")
-                } else {
-                    format!("Saved ({mode_tag}): {chosen_display}")
-                }
-            } else {
-                let name = out.file_name().unwrap_or_default().to_string_lossy();
-                if rtl {
-                    format!("حُفظ الملف ({mode_tag}): {name}")
-                } else {
-                    format!("Saved ({mode_tag}): {name}")
-                }
-            })
-        }
-    };
-    let make_export_sink = |base: Arc<Mutex<PathBuf>>, rtl: bool| {
-        move |img: wathaeq_render::ExportedPageImage,
-              target: &ExportTarget|
-              -> std::result::Result<String, String> {
-            let base_path = edited_copy::lock(&base).clone();
-            let install_dir = default_managed_install_dir();
-            let (out, redirected) = publish_safe_export_page_in_dir(
-                &base_path,
-                img.page,
-                img.format.extension(),
-                &target.inputs,
-                install_dir.as_deref(),
-                None,
-                rtl,
-                target.replace,
-                &img.bytes,
-            )?;
-            let chosen_display = out.display().to_string();
-            tracing::info!(
-                page = img.page,
-                redirected,
-                output = %chosen_display,
-                "exported page image atomically"
-            );
-            Ok(chosen_display)
-        }
-    };
+    let arabic = asked_for_arabic(cli.lang.as_deref());
 
     let tabbed = move || {
         let made = window_with_tabs(
-            rtl,
+            wathaeq_slint::start_settings(arabic),
             limits,
-            move |path: PathBuf, doc_rtl| {
+            |path: PathBuf, _| {
                 let base = Arc::new(Mutex::new(path.clone()));
-                (
-                    make_save_sink(Arc::clone(&base), path, doc_rtl),
-                    make_export_sink(base, doc_rtl),
-                )
+                (save_sink(Arc::clone(&base), path), export_sink(base))
             },
             open_files::remember,
         );
@@ -2232,6 +2229,32 @@ mod cli_tests {
         // --help and --render-png without input PDF must still report usage error.
         assert!(parse(&["--help"]).unwrap_err().contains("Usage:"));
         assert!(parse(&["--render-png", "out.png"]).is_err());
+    }
+
+    #[test]
+    fn a_save_is_reported_in_the_language_of_that_moment() {
+        use maktab_kit::settings;
+        use maktab_kit::shared::{Choices, Language};
+        let folder = std::env::temp_dir().join(format!("wathaeq-save-words-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.pdf");
+        std::fs::write(&file, "original").unwrap();
+        wathaeq_slint::start_settings(None);
+        // The sink of one open file, through a change of the language in Settings.
+        let save = save_sink(Arc::new(Mutex::new(file.clone())), file);
+        for (language, word) in [
+            (Language::English, "Saved ("),
+            (Language::Arabic, "حُفظ الملف ("),
+            (Language::English, "Saved ("),
+        ] {
+            settings::change(Choices {
+                language: Some(language),
+                ..Choices::default()
+            });
+            let said = save(b"edited".to_vec(), false, &[]).unwrap();
+            assert!(said.starts_with(word), "{said}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
