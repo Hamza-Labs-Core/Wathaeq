@@ -32,7 +32,7 @@ Replies stand under their comment in the list, with your name if you gave one. T
 
 ## Say what was decided
 
-Select a comment and click **Accepted**, **Rejected** or **Completed**. The list shows the decision, and your name if you gave one. Click the same button again to take it back.
+Select a comment and click **Accepted**, **Rejected**, **Completed** or **Canceled**. The list shows the decision, and your name if you gave one. Click the same button again to take it back. If someone else made the same decision, the first click records yours.
 
 Replies and decisions are saved as the PDF standard describes, so other PDF apps can show them.
 

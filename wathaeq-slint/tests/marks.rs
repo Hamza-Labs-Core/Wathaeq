@@ -295,9 +295,12 @@ fn a_note_is_placed_with_the_pointer_typed_recoloured_and_deleted() {
 
 #[test]
 fn a_comment_is_answered_and_marked_as_done() {
-    for (lang, rtl, reply, add, done, field) in [
-        ("en", false, "Reply", "Add the reply", "Completed", "Reply text"),
-        ("ar", true, "رد", "إضافة الرد", "مكتمل", "نص الرد"),
+    for (lang, rtl, reply, add, leave, done, canceled, field) in [
+        (
+            "en", false, "Reply", "Add the reply", "Leave the reply", "Completed", "Canceled",
+            "Reply text",
+        ),
+        ("ar", true, "رد", "إضافة الرد", "ترك الرد", "مكتمل", "ملغى", "نص الرد"),
     ] {
         on_ui_thread(move || {
             let (ui, saved) = window(agreement(lang), "Agreement.pdf", rtl);
@@ -317,6 +320,18 @@ fn a_comment_is_answered_and_marked_as_done() {
             assert!(!marks.get_replying() && marks.get_cards().row_count() == OWN + 1);
             assert_eq!(marks.get_draft(), "Check it");
 
+            // Tab reaches the button that leaves the reply, and adds nothing on the way.
+            click(ui.window(), reply);
+            pump();
+            type_words(&ui, "not this");
+            key(&ui, Key::Tab);
+            pump();
+            assert!(marks.get_replying() && find(ui.window(), leave).is_some());
+            assert_eq!(marks.get_draft(), "not this");
+            key(&ui, Key::Return);
+            pump();
+            assert!(!marks.get_replying() && marks.get_cards().row_count() == OWN + 1);
+
             click(ui.window(), reply);
             pump();
             assert!(find(ui.window(), field).is_some());
@@ -334,6 +349,16 @@ fn a_comment_is_answered_and_marked_as_done() {
             pump();
             click(ui.window(), done);
             assert_eq!((card(OWN).state, card(OWN).state_by.as_str()), (3, "Sara"));
+            click(ui.window(), done);
+            assert_eq!(card(OWN).state, 0);
+            click(ui.window(), canceled);
+            assert_eq!((card(OWN).state, card(OWN).state_by.as_str()), (4, "Sara"));
+            click(ui.window(), done);
+            assert_eq!(card(OWN).state, 3);
+            // The same decision of somebody else is one more, not a way to take the first back.
+            marks.set_author("Omar".into());
+            click(ui.window(), done);
+            assert_eq!((card(OWN).state, card(OWN).state_by.as_str()), (3, "Omar"));
             click(ui.window(), done);
             assert_eq!(card(OWN).state, 0);
             ui.invoke_organize_undo();
@@ -556,6 +581,14 @@ fn screenshots() {
                 .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
             ui.window().set_size(size.to_physical(scale_factor));
             ui.window().dispatch_event(WindowEvent::Resized { size });
+            // The list, from its last card up: the note and the reply to it.
+            pump();
+            ui.window().take_snapshot().unwrap();
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(if rtl { 130. } else { 1310. }, 400.),
+                delta_x: 0.,
+                delta_y: -2000.,
+            });
             for (theme, dark) in [("dark", true), ("light", false)] {
                 ui.set_dark(dark);
                 paper.set_choice(if dark { 1 } else { -1 });
