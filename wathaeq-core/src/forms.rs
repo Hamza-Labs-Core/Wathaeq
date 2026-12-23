@@ -189,7 +189,6 @@ struct RawWidget {
 }
 
 struct RawField {
-    name: String,
     label: String,
     described: bool,
     kind: FieldKind,
@@ -541,7 +540,7 @@ fn read_form(doc: &Document) -> Vec<RawField> {
             } else {
                 names.join(".")
             };
-            let index = *by_name.entry((name.clone(), kind)).or_insert_with(|| {
+            let index = *by_name.entry((name, kind)).or_insert_with(|| {
                 let options = read_options(&chain, cap);
                 let (format, scripted) = if kind == FieldKind::Text || kind == FieldKind::Combo {
                     read_format(&chain, cap)
@@ -562,7 +561,6 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                         .or_else(|| names.last().cloned())
                         .unwrap_or_default(),
                     described: described.is_some_and(|t| !t.trim().is_empty()),
-                    name,
                     kind,
                     flags,
                     ids: Vec::new(),

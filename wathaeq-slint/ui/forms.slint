@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: MPL-2.0
+// Filling in form fields: the boxes on the page, their lists and calendar, and the bar.
+import { ListView } from "std-widgets.slint";
+import {
+    Tokens, Icon, IconShape, IconButton, AppIcons, NavIcons,
+} from "@maktab-kit/kit.slint";
+
+export struct FormBox {
+    // Position in the Tab order.
+    place: int,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    // 1 text, 2 check box, 3 radio button, 4 list, 5 drop-down list
+    kind: int,
+    label: string,
+    text: string,
+    on: bool,
+    required: bool,
+    empty: bool,
+    multiline: bool,
+    // Text can be typed.
+    typed: bool,
+    date: bool,
+    // Text size in points, 0 to fit the box.
+    size: float,
+}
+
+export struct FormOption {
+    text: string,
+    chosen: bool,
+}
+
+export struct FormMonth {
+    title: string,
+    // Column of the first day, and how many days there are.
+    first: int,
+    days: int,
+}
+
+export global Forms {
+    // The document has fields that can be filled in here.
+    in property <bool> available: false;
+    in property <int> version;
+    // Tab position of the field being filled in, or -1.
+    in property <int> focused: -1;
+    in-out property <string> draft;
+    in property <string> problem;
+    // Something to know about this form, such as totals that are not worked out.
+    in property <string> note;
+    in property <string> missing;
+    in-out property <bool> bar: true;
+
+    in property <[FormOption]> options;
+    in property <bool> multiple;
+    in-out property <int> cursor: -1;
+    in-out property <bool> menu: false;
+    // Window position of the field, for its list or calendar.
+    in-out property <length> menu-x;
+    in-out property <length> menu-y;
+    in-out property <length> menu-w;
+    in-out property <length> field-h;
+    in property <int> year;
+    in property <int> month;
+    in property <int> day;
+
+    pure callback boxes(int, int) -> [FormBox];
+    pure callback month-of(int, int, bool) -> FormMonth;
+    callback focus(int);
+    // Next or previous field. False at either end, where the keyboard goes on to the window.
+    callback go(int) -> bool;
+    // Keep what was typed. False when it does not fit the field.
+    callback commit() -> bool;
+    // Put the old text back and leave the field.
+    callback revert();
+    callback leave(int);
+    callback toggle(int);
+    callback choose(int);
+    callback step(int);
+    callback find(string);
+    callback move-date(int, int);
+    callback pick-day(int);
+    callback next-missing();
+    callback clear();
+}
+
+global FormIcons {
+    // Drawn on the kit's 20 unit grid until the kit has them.
+    out property <IconShape> calendar: { path: "M4 5.5 H16 V16.5 H4 Z M4 9 H16 M7 3.5 V6.5 M13 3.5 V6.5" };
+    out property <IconShape> clear: { path: "M7.5 16 L3.5 12 L11 4.5 L16 9.5 L9.5 16 Z M7 8.5 L12 13.5 M9.5 16 H17" };
+}
+
+export component FormField inherits Rectangle {
+    in property <FormBox> box;
+    in property <float> scale;
+    in property <bool> enabled;
+    in property <bool> rtl;
+    in property <length> origin-x;
+    in property <length> origin-y;
+    // Scroll so that this field is in view.
+    callback reveal(length, length);
+
+    private property <bool> active: Forms.focused == root.box.place;
+    private property <bool> typing: root.active && root.box.typed;
+    private property <string> spoken: root.box.label + (root.box.required ? (root.rtl ? "، مطلوب" : ", required") : "");
+
+    function settle() {
+        Forms.menu-x = root.absolute-position.x - root.origin-x;
+        Forms.menu-y = root.absolute-position.y - root.origin-y;
+        Forms.menu-w = root.width;
+        Forms.field-h = root.height;
+    }
+    function take() {
+        root.reveal(root.absolute-position.y, root.height);
+        if !root.box.typed { keys.focus(); }
+    }
+    changed active => { if root.active { root.take(); } }
+    init => { if root.active { root.take(); } }
+
+    background: root.active || !root.enabled ? transparent : Tokens.focus.with-alpha(area.has-hover ? 0.22 : 0.12);
+    border-width: root.active ? 2px : root.box.required && root.box.empty ? 1px : 0px;
+    border-color: root.active ? Tokens.focus : Tokens.err-ink;
+    border-radius: 2px;
+
+    accessible-role: root.box.typed ? AccessibleRole.text-input
+        : root.box.kind == 2 ? AccessibleRole.checkbox
+        : root.box.kind == 3 ? AccessibleRole.radio-button
+        : AccessibleRole.combobox;
+    accessible-label: root.spoken;
+    accessible-value: root.box.kind == 2 || root.box.kind == 3 ? "" : root.box.text;
+    accessible-checkable: root.box.kind == 2 || root.box.kind == 3;
+    accessible-checked: root.box.on;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.press(); }
+
+    function press() {
+        if !root.enabled { return; }
+        if !root.active { Forms.focus(root.box.place); }
+        if root.box.kind == 2 || root.box.kind == 3 {
+            Forms.toggle(root.box.place);
+        } else if !root.box.typed {
+            root.settle();
+            Forms.menu = !Forms.menu;
+        }
+    }
+
+    area := TouchArea {
+        enabled: root.enabled && !root.typing;
+        mouse-cursor: root.box.typed ? text : pointer;
+        clicked => { root.press(); }
+    }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        enabled: root.enabled;
+        changed has-focus => { if !self.has-focus && !root.typing { Forms.leave(root.box.place); } }
+        capture-key-pressed(e) => {
+            if !root.active { return reject; }
+            if e.text == Key.Tab || e.text == Key.Backtab {
+                return Forms.go(e.text == Key.Backtab || e.modifiers.shift ? -1 : 1) ? accept : reject;
+            }
+            if e.text == Key.Escape {
+                if Forms.menu { Forms.menu = false; } else { Forms.revert(); }
+                return accept;
+            }
+            if root.box.kind == 2 || root.box.kind == 3 {
+                if e.text == " " {
+                    Forms.toggle(root.box.place);
+                    return accept;
+                }
+                return reject;
+            }
+            if e.modifiers.alt && (e.text == Key.DownArrow || e.text == Key.UpArrow) {
+                if root.box.date || root.box.kind >= 4 {
+                    root.settle();
+                    Forms.menu = !Forms.menu;
+                    return accept;
+                }
+            }
+            if root.box.date && !e.modifiers.control {
+                if e.text == Key.UpArrow { Forms.move-date(1, 0); return accept; }
+                if e.text == Key.DownArrow { Forms.move-date(-1, 0); return accept; }
+                if e.text == Key.PageUp { Forms.move-date(0, 1); return accept; }
+                if e.text == Key.PageDown { Forms.move-date(0, -1); return accept; }
+            }
+            if root.box.kind >= 4 {
+                if e.text == Key.UpArrow { Forms.step(-1); return accept; }
+                if e.text == Key.DownArrow { Forms.step(1); return accept; }
+                if !root.box.typed && e.text == " " && Forms.multiple && Forms.cursor >= 0 {
+                    Forms.choose(Forms.cursor);
+                    return accept;
+                }
+                if !root.box.typed && (e.text == " " || e.text == Key.Return) {
+                    root.settle();
+                    Forms.menu = !Forms.menu;
+                    return accept;
+                }
+                if !root.box.typed && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta
+                    && e.text != "" && e.text != Key.Shift && e.text != Key.Backspace && e.text != Key.Delete {
+                    Forms.find(e.text);
+                    return accept;
+                }
+            }
+            if root.typing && !root.box.multiline && e.text == Key.Return {
+                if Forms.menu { Forms.menu = false; }
+                Forms.commit();
+                return accept;
+            }
+            return reject;
+        }
+
+        if root.typing: Rectangle {
+            x: 2px;
+            y: 2px;
+            width: root.width - 4px;
+            height: root.height - 4px;
+            background: Tokens.card;
+            clip: true;
+            private property <length> tools: root.box.date || root.box.kind == 5 ? min(24px, root.height) : 0px;
+
+            input := TextInput {
+                x: root.rtl ? tools + 2px : 2px;
+                width: parent.width - tools - 4px;
+                height: parent.height;
+                text <=> Forms.draft;
+                enabled: root.enabled;
+                single-line: !root.box.multiline;
+                wrap: root.box.multiline ? word-wrap : no-wrap;
+                vertical-alignment: root.box.multiline ? top : center;
+                font-size: clamp(
+                    root.box.size > 0 ? root.box.size * root.scale * 1px
+                        : root.box.multiline ? 12 * root.scale * 1px : root.height * 0.55,
+                    8px, max(8px, root.height * 0.75));
+                color: Tokens.ink;
+                selection-background-color: Tokens.focus;
+                selection-foreground-color: #ffffff;
+                accessible-role: text-input;
+                accessible-label: root.spoken;
+                init => { self.focus(); self.select-all(); }
+                changed has-focus => { if !self.has-focus { Forms.leave(root.box.place); } }
+            }
+            if tools > 0px: TouchArea {
+                x: root.rtl ? 0px : parent.width - self.width;
+                width: tools;
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: root.box.date
+                    ? (root.rtl ? "اختيار التاريخ" : "Choose a date")
+                    : (root.rtl ? "عرض الخيارات" : "Show the options");
+                accessible-action-default => { self.clicked(); }
+                clicked => {
+                    root.settle();
+                    Forms.menu = !Forms.menu;
+                }
+                Icon {
+                    width: min(16px, parent.height * 0.8);
+                    height: self.width;
+                    icon: root.box.date ? FormIcons.calendar : NavIcons.expand;
+                    color: Tokens.ink-body;
+                }
+            }
+        }
+    }
+}
+
+// The list or calendar of the field being filled in, over the page.
+export component FormMenu inherits Rectangle {
+    in property <bool> rtl;
+    in property <bool> date;
+    private property <length> row: 28px;
+
+    // A click anywhere else closes it.
+    TouchArea {
+        clicked => { Forms.menu = false; }
+        scroll-event(e) => { Forms.menu = false; return reject; }
+    }
+
+    Rectangle {
+        width: root.date ? 252px : max(140px, Forms.menu-w);
+        height: root.date ? 262px : min(Forms.options.length * root.row + 8px, 260px);
+        x: clamp(root.rtl ? Forms.menu-x + Forms.menu-w - self.width : Forms.menu-x, 4px, max(4px, root.width - self.width - 4px));
+        y: Forms.menu-y + Forms.field-h + 2px + self.height <= root.height
+            ? Forms.menu-y + Forms.field-h + 2px
+            : max(4px, Forms.menu-y - self.height - 2px);
+        background: Tokens.popover;
+        border-width: 1px;
+        border-color: Tokens.border-card;
+        border-radius: Tokens.radius;
+        drop-shadow-blur: 14px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #00000055;
+        clip: true;
+        TouchArea { }
+
+        if !root.date: ListView {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: parent.height - 8px;
+            accessible-role: list;
+            accessible-label: root.rtl ? "الخيارات" : "Options";
+            for option[i] in Forms.options: Rectangle {
+                height: root.row;
+                border-radius: 4px;
+                background: Forms.cursor == i ? Tokens.control : touch.has-hover ? Tokens.surface : transparent;
+                accessible-role: list-item;
+                accessible-label: option.text;
+                accessible-item-selectable: true;
+                accessible-item-selected: option.chosen;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        Forms.choose(i);
+                        if !Forms.multiple { Forms.menu = false; }
+                    }
+                }
+                Icon {
+                    visible: option.chosen;
+                    x: root.rtl ? parent.width - self.width - 6px : 6px;
+                    width: 14px;
+                    height: 14px;
+                    icon: AppIcons.check;
+                    color: Tokens.accent-ink;
+                }
+                Text {
+                    x: root.rtl ? 6px : 26px;
+                    width: parent.width - 32px;
+                    height: parent.height;
+                    text: option.text;
+                    font-size: 13px;
+                    color: Tokens.ink;
+                    vertical-alignment: center;
+                    horizontal-alignment: root.rtl ? right : left;
+                    overflow: elide;
+                }
+            }
+        }
+        if root.date: VerticalLayout {
+            private property <FormMonth> shown: Forms.month-of(Forms.year, Forms.month, root.rtl);
+            padding: 6px;
+            spacing: 4px;
+            alignment: start;
+            HorizontalLayout {
+                height: 32px;
+                IconButton {
+                    icon: NavIcons.previous;
+                    directional: true;
+                    text: root.rtl ? "الشهر السابق" : "Previous month";
+                    clicked => { Forms.move-date(0, -1); }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: shown.title;
+                    color: Tokens.ink;
+                    font-size: 13px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                IconButton {
+                    icon: NavIcons.next;
+                    directional: true;
+                    text: root.rtl ? "الشهر التالي" : "Next month";
+                    clicked => { Forms.move-date(0, 1); }
+                }
+            }
+            Rectangle {
+                height: 20px;
+                for name[i] in root.rtl ? ["ح", "ن", "ث", "ر", "خ", "ج", "س"] : ["S", "M", "T", "W", "T", "F", "S"]: Text {
+                    x: (root.rtl ? 6 - i : i) * 34px;
+                    width: 34px;
+                    height: 20px;
+                    text: name;
+                    font-size: 11px;
+                    color: Tokens.ink-body;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                height: 186px;
+                for d in shown.days: Rectangle {
+                    private property <int> column: mod(d + shown.first, 7);
+                    x: (root.rtl ? 6 - self.column : self.column) * 34px + 2px;
+                    y: floor((d + shown.first) / 7) * 31px;
+                    width: 30px;
+                    height: 28px;
+                    border-radius: 4px;
+                    background: Forms.day == d + 1 ? Tokens.accent : day-touch.has-hover ? Tokens.surface : transparent;
+                    accessible-role: button;
+                    accessible-label: (d + 1) + " " + shown.title;
+                    accessible-action-default => { day-touch.clicked(); }
+                    day-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            Forms.pick-day(d + 1);
+                            Forms.menu = false;
+                        }
+                    }
+                    Text {
+                        text: d + 1;
+                        font-size: 12px;
+                        color: Forms.day == d + 1 ? Tokens.primary-ink : Tokens.ink;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Says that the document is a form, what is left to fill in and what went wrong.
+export component FormBar inherits Rectangle {
+    in property <bool> rtl;
+    in property <bool> enabled: true;
+    height: 36px;
+    background: Forms.problem != "" ? Tokens.err-bg : Tokens.focus.with-alpha(Tokens.dark ? 0.14 : 0.1);
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 8px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                width: 16px;
+                height: 16px;
+                icon: Forms.problem != "" ? AppIcons.error : AppIcons.edit;
+                color: Forms.problem != "" ? Tokens.err-ink : Tokens.info-ink;
+            }
+        }
+        words := Text {
+            horizontal-stretch: 1;
+            text: Forms.problem != "" ? Forms.problem
+                : (Forms.available ? (root.rtl ? "هذا نموذج يمكنك تعبئته هنا." : "This is a form you can fill in here.") : "")
+                    + (Forms.missing != "" ? " " + Forms.missing : "")
+                    + (Forms.note != "" ? " " + Forms.note : "");
+            color: Forms.problem != "" ? Tokens.err-ink : Tokens.ink;
+            font-size: 12px;
+            font-weight: 500;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: 4px;
+                if Forms.available && Forms.missing != "": IconButton {
+                    icon: NavIcons.next;
+                    directional: true;
+                    text: root.rtl ? "الحقل المطلوب التالي" : "Next required field";
+                    enabled: root.enabled;
+                    clicked => { Forms.next-missing(); }
+                }
+                if Forms.available: IconButton {
+                    icon: FormIcons.clear;
+                    text: root.rtl ? "مسح النموذج" : "Clear form";
+                    enabled: root.enabled;
+                    clicked => { Forms.clear(); }
+                }
+                IconButton {
+                    icon: AppIcons.close;
+                    text: root.rtl ? "إغلاق" : "Close";
+                    clicked => { Forms.bar = false; }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,769 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Filling in forms in the window: the boxes over the page, what is typed into them, and the
+//! bar that says what is left.
+
+use super::markup::{refusal, Action, Desk};
+use super::{page_rect_to_view, FormBox, FormMonth, FormOption, Forms, Session, ViewerWindow};
+use maktab_kit::plural::ArabicForms;
+use slint::{ComponentHandle, Model, VecModel};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+use wathaeq_core::{
+    read_date, write_date, EditNotice, FieldFormat, FieldKind, FieldProblem, FieldValue, Form,
+    FormField, Rect,
+};
+
+/// Letters the file's own fonts do not have, such as Arabic, are drawn with this one.
+fn font() -> &'static Arc<[u8]> {
+    static FONT: OnceLock<Arc<[u8]>> = OnceLock::new();
+    FONT.get_or_init(|| Arc::from(&include_bytes!("../assets/fonts/Alexandria-UI.ttf")[..]))
+}
+
+type Boxes = Rc<RefCell<HashMap<usize, Rc<VecModel<FormBox>>>>>;
+
+/// The part of a [`Session`] that belongs to the form.
+#[derive(Default)]
+pub(crate) struct FormState {
+    form: Form,
+    read_revision: Option<u64>,
+    /// Tab position of the field being filled in.
+    focused: Option<usize>,
+    /// One lasting model per page, so a box keeps the keyboard when its value changes.
+    boxes: Boxes,
+}
+
+fn kind_number(kind: FieldKind) -> i32 {
+    match kind {
+        FieldKind::Text => 1,
+        FieldKind::CheckBox => 2,
+        FieldKind::Radio => 3,
+        FieldKind::List => 4,
+        FieldKind::Combo => 5,
+    }
+}
+
+fn typed(field: &FormField) -> bool {
+    field.kind == FieldKind::Text || field.kind == FieldKind::Combo && field.editable
+}
+
+impl Session {
+    /// The form in the document, as it is now.
+    pub fn form(&mut self) -> &Form {
+        let revision = self.edit.revision();
+        if self.forms.read_revision != Some(revision) {
+            self.forms.form = self.edit.form();
+            self.forms.read_revision = Some(revision);
+            if self
+                .forms
+                .focused
+                .is_some_and(|p| p >= self.forms.form.order.len())
+            {
+                self.forms.focused = None;
+            }
+        }
+        &self.forms.form
+    }
+
+    /// Mix what the fields of each page show into `looks`, to know which pages to draw again.
+    pub(crate) fn mix_form_looks(&mut self, looks: &mut [u64]) {
+        for field in &self.form().fields {
+            let mut h = std::hash::DefaultHasher::new();
+            (&field.text, field.on, &field.items).hash(&mut h);
+            for page in field.widgets.iter().filter_map(|w| w.page) {
+                if let Some(slot) = looks.get_mut(page) {
+                    *slot = slot.rotate_left(7) ^ h.finish();
+                }
+            }
+        }
+    }
+
+    fn field_at(&self, place: usize) -> Option<(&FormField, usize)> {
+        let &(f, w) = self.forms.form.order.get(place)?;
+        Some((self.forms.form.fields.get(f)?, w))
+    }
+
+    fn box_rect(&self, field: &FormField, widget: usize) -> Option<(usize, Rect)> {
+        let w = field.widgets.get(widget)?;
+        let page = w.page?;
+        let info = self.doc.page_info(page).ok()?;
+        let r = self.doc.quad_display(page, &w.quad).ok()?;
+        Some((page, page_rect_to_view(info, self.options.rotation, r)))
+    }
+
+    fn form_boxes(&self) -> HashMap<usize, Vec<FormBox>> {
+        let mut out: HashMap<usize, Vec<FormBox>> = HashMap::new();
+        for place in 0..self.forms.form.order.len() {
+            let Some((field, widget)) = self.field_at(place) else {
+                continue;
+            };
+            let Some((page, r)) = self.box_rect(field, widget) else {
+                continue;
+            };
+            let on = field.on.is_some_and(|i| {
+                i == widget || field.kind == FieldKind::CheckBox && field.widgets.len() == 1
+            });
+            out.entry(page).or_default().push(FormBox {
+                place: place as i32,
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+                kind: kind_number(field.kind),
+                label: field.label.as_str().into(),
+                text: if field.kind == FieldKind::List {
+                    field
+                        .items
+                        .iter()
+                        .filter_map(|i| field.options.get(*i))
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                        .into()
+                } else {
+                    field.text.as_str().into()
+                },
+                on,
+                required: field.required,
+                empty: field.is_empty(),
+                multiline: field.multiline,
+                typed: typed(field),
+                date: matches!(field.format, FieldFormat::Date(_)),
+                size: field.font_size,
+            });
+        }
+        out
+    }
+
+    fn missing(&self) -> impl Iterator<Item = usize> + '_ {
+        self.forms
+            .form
+            .order
+            .iter()
+            .enumerate()
+            .filter(|(_, (f, w))| {
+                // A group of radio buttons counts once.
+                *w == 0 && self.forms.form.fields[*f].required && self.forms.form.fields[*f].is_empty()
+            })
+            .map(|(place, _)| place)
+    }
+}
+
+fn missing_text(n: usize, rtl: bool) -> String {
+    match (n, rtl) {
+        (0, _) => String::new(),
+        (1, false) => "1 required field is empty.".into(),
+        (_, false) => format!("{n} required fields are empty."),
+        _ => {
+            const FORMS: ArabicForms<'static> = ArabicForms {
+                zero: "",
+                one: "بقي حقل مطلوب واحد.",
+                two: "بقي حقلان مطلوبان.",
+                few: "بقيت {n} حقول مطلوبة.",
+                many: "بقي {n} حقلًا مطلوبًا.",
+                other: "بقي {n} حقل مطلوب.",
+            };
+            FORMS.format(n as u64)
+        }
+    }
+}
+
+/// What to know about this form before relying on it.
+fn note(form: &Form, notice: EditNotice, rtl: bool) -> String {
+    if form.adobe_only {
+        return if rtl {
+            "هذا النموذج بصيغة أدوبي XFA ولا يمكن تعبئته هنا."
+        } else {
+            "This form uses Adobe's XFA format and can't be filled in here."
+        }
+        .into();
+    }
+    if form.order.is_empty() {
+        return String::new();
+    }
+    if notice.is_refusal() {
+        return if rtl {
+            "هذا النموذج محمي ولا يمكن تعبئته هنا."
+        } else {
+            "This form is protected and can't be filled in here."
+        }
+        .into();
+    }
+    let mut out = Vec::new();
+    if form.scripted > 0 {
+        out.push(if rtl {
+            "بعض القيم يحسبها برنامج داخل الملف لا يعمل هنا، فراجعها بنفسك."
+        } else {
+            "Some values depend on a script that doesn't run here, so check them yourself."
+        });
+    }
+    if form.second_copy {
+        out.push(if rtl {
+            "تُحذف نسخة أدوبي XFA من النموذج عند الحفظ لأنها ستبقى بالقيم القديمة."
+        } else {
+            "Saving drops the form's Adobe XFA copy, which would keep the old values."
+        });
+    }
+    out.join(" ")
+}
+
+fn problem_text(problem: &FieldProblem, rtl: bool) -> String {
+    match (problem, rtl) {
+        (FieldProblem::ReadOnly, false) => "This field doesn't accept that value.".into(),
+        (FieldProblem::ReadOnly, true) => "لا يقبل هذا الحقل هذه القيمة.".into(),
+        (FieldProblem::Date(p), false) => {
+            format!("Write a date here as {}.", write_date(p, 2027, 3, 25))
+        }
+        (FieldProblem::Date(p), true) => {
+            format!(
+                "اكتب التاريخ هنا بهذا الشكل: \u{2066}{}\u{2069}.",
+                write_date(p, 2027, 3, 25)
+            )
+        }
+        (FieldProblem::Number, false) => "Write a number here.".into(),
+        (FieldProblem::Number, true) => "اكتب رقمًا هنا.".into(),
+        (FieldProblem::Digits(n), false) => format!("This field needs {n} digits."),
+        (FieldProblem::Digits(n), true) => format!("عدد الأرقام المطلوب في هذا الحقل: {n}."),
+        (FieldProblem::Letter(c), false) => format!("“{c}” can't be written in this form."),
+        (FieldProblem::Letter(c), true) => format!("لا يمكن كتابة «{c}» في هذا النموذج."),
+    }
+}
+
+/// Show the session's form in the window. Called after every edit, undo and redo.
+pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
+    if !win.get_can_save() {
+        return;
+    }
+    let ui = win.global::<Forms>();
+    let rtl = win.get_rtl();
+    session.form();
+    let notice = session.edit.fill_notice();
+    let form = &session.forms.form;
+    let available = !form.order.is_empty() && !notice.is_refusal();
+    ui.set_note(note(form, notice, rtl).into());
+    ui.set_available(available);
+    if !available {
+        session.forms.focused = None;
+        ui.set_focused(-1);
+        ui.set_menu(false);
+        return;
+    }
+    ui.set_missing(missing_text(session.missing().count(), rtl).into());
+    let mut fresh = session.form_boxes();
+    let models = Rc::clone(&session.forms.boxes);
+    let mut added = false;
+    for (page, model) in models.borrow().iter() {
+        super::markup::sync_rows(model, fresh.remove(page).unwrap_or_default());
+    }
+    for (page, rows) in fresh {
+        models.borrow_mut().insert(page, Rc::new(VecModel::from(rows)));
+        added = true;
+    }
+    if added {
+        ui.set_version(ui.get_version().wrapping_add(1));
+    }
+    show_focused(win, session);
+}
+
+/// Show the value and choices of the field being filled in.
+fn show_focused(win: &ViewerWindow, session: &Session) {
+    let ui = win.global::<Forms>();
+    let Some((field, _)) = session.forms.focused.and_then(|p| session.field_at(p)) else {
+        ui.set_focused(-1);
+        ui.set_menu(false);
+        return;
+    };
+    if ui.get_draft() != field.text.as_str() {
+        ui.set_draft(field.text.as_str().into());
+    }
+    let chosen = |i: usize| match field.kind {
+        FieldKind::List => field.items.contains(&i),
+        _ => field.options[i] == field.text,
+    };
+    let rows: Vec<FormOption> = if matches!(field.kind, FieldKind::List | FieldKind::Combo) {
+        field
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, text)| FormOption {
+                text: text.as_str().into(),
+                chosen: chosen(i),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let model = ui.get_options();
+    match model.as_any().downcast_ref::<VecModel<FormOption>>() {
+        Some(model) => super::markup::sync_rows(model, rows),
+        None => ui.set_options(Rc::new(VecModel::from(rows)).into()),
+    }
+    ui.set_multiple(field.multiple);
+    if let FieldFormat::Date(pattern) = &field.format {
+        let (y, m, d) = read_date(pattern, &field.text).unwrap_or_else(|| {
+            let (y, m, d) = super::markup::today();
+            (y, m, d)
+        });
+        ui.set_year(y);
+        ui.set_month(m as i32);
+        ui.set_day(d as i32);
+    }
+    ui.set_focused(session.forms.focused.map_or(-1, |p| p as i32));
+}
+
+/// Put a value into a field, or clear the form. Runs once any question is answered.
+pub(crate) fn run(desk: &Desk, win: &ViewerWindow, action: &Action) -> bool {
+    let rtl = win.get_rtl();
+    let ui = win.global::<Forms>();
+    let mut s = desk.parts.state.borrow_mut();
+    let result = match action {
+        Action::Fill(id, value) => s.edit.fill_field(*id, value.clone(), font()),
+        Action::ClearForm => s.edit.clear_form(font()).map(Ok),
+        _ => return false,
+    };
+    match result {
+        Ok(Ok(changed)) => {
+            ui.set_problem("".into());
+            win.set_error_text("".into());
+            if changed {
+                (desk.parts.refresh)(win, &mut s);
+            }
+            true
+        }
+        Ok(Err(problem)) => {
+            ui.set_problem(problem_text(&problem, rtl).into());
+            ui.set_bar(true);
+            false
+        }
+        Err(err) => {
+            drop(s);
+            win.set_error_text(
+                if rtl {
+                    "تعذّرت تعبئة هذا الملف.".to_string()
+                } else {
+                    format!("This file couldn't be filled in ({err}).")
+                }
+                .into(),
+            );
+            false
+        }
+    }
+}
+
+/// Everything the boxes on the page can ask for.
+pub(crate) struct Filler {
+    desk: Rc<Desk>,
+    /// Focus is moving, so losing it is not leaving the form.
+    moving: Cell<bool>,
+}
+
+impl Filler {
+    fn window(&self) -> Option<ViewerWindow> {
+        self.desk.weak.upgrade()
+    }
+
+    fn fill(&self, place: usize, value: FieldValue) -> bool {
+        let id = {
+            let s = self.desk.parts.state.borrow();
+            s.field_at(place).map(|(f, _)| f.id)
+        };
+        id.is_some_and(|id| self.desk.request(Action::Fill(id, value)))
+    }
+
+    /// Keep what was typed into the field being filled in.
+    pub(crate) fn commit(&self) -> bool {
+        let Some(win) = self.window() else {
+            return true;
+        };
+        let ui = win.global::<Forms>();
+        let draft = ui.get_draft().to_string();
+        let place = {
+            let s = self.desk.parts.state.borrow();
+            s.forms.focused.filter(|p| {
+                s.field_at(*p)
+                    .is_some_and(|(f, _)| typed(f) && f.text != draft)
+            })
+        };
+        match place {
+            Some(place) => self.fill(place, FieldValue::Text(draft)),
+            None => {
+                ui.set_problem("".into());
+                true
+            }
+        }
+    }
+
+    fn focus(&self, place: Option<usize>) -> bool {
+        let Some(win) = self.window() else {
+            return false;
+        };
+        if !self.commit() {
+            return false;
+        }
+        let ui = win.global::<Forms>();
+        ui.set_menu(false);
+        self.moving.set(true);
+        let jump = {
+            let mut s = self.desk.parts.state.borrow_mut();
+            s.forms.focused = place;
+            let first = place.and_then(|p| s.field_at(p)).map_or(-1, |(f, _)| {
+                let at = match f.kind {
+                    FieldKind::List => f.items.first().copied(),
+                    _ => f.options.iter().position(|o| *o == f.text),
+                };
+                at.map_or(-1, |i| i as i32)
+            });
+            ui.set_cursor(first);
+            show_focused(&win, &s);
+            place
+                .and_then(|p| s.field_at(p))
+                .and_then(|(f, w)| s.box_rect(f, w))
+                .filter(|(page, _)| !s.visible_pages.contains(page))
+        };
+        if let Some((page, r)) = jump {
+            win.invoke_jump(page as i32, r.y);
+        }
+        self.moving.set(false);
+        true
+    }
+
+    fn go(&self, by: i32) -> bool {
+        let Some(win) = self.window() else {
+            return false;
+        };
+        let next = {
+            let s = self.desk.parts.state.borrow();
+            let count = s.forms.form.order.len();
+            match s.forms.focused {
+                Some(p) => p.checked_add_signed(by as isize).filter(|n| *n < count),
+                // Start with the page being read.
+                None => {
+                    let page = (win.get_current_page().max(1) - 1) as usize;
+                    s.forms.form.order.iter().position(|(f, w)| {
+                        s.forms.form.fields[*f].widgets[*w]
+                            .page
+                            .is_some_and(|p| p >= page)
+                    })
+                }
+            }
+        };
+        match next {
+            // Stay on a value that does not fit, with the reason shown.
+            Some(place) => {
+                self.focus(Some(place));
+                true
+            }
+            None => !self.focus(None),
+        }
+    }
+
+    fn choose(&self, option: usize) {
+        let value = {
+            let s = self.desk.parts.state.borrow();
+            let Some(place) = s.forms.focused else { return };
+            let Some((f, _)) = s.field_at(place) else {
+                return;
+            };
+            let Some(text) = f.options.get(option) else {
+                return;
+            };
+            let value = if f.kind == FieldKind::List {
+                let mut items = f.items.clone();
+                match items.iter().position(|i| *i == option) {
+                    Some(at) if f.multiple => {
+                        items.remove(at);
+                    }
+                    _ if f.multiple => items.push(option),
+                    _ => items = vec![option],
+                }
+                FieldValue::Items(items)
+            } else {
+                FieldValue::Text(text.clone())
+            };
+            (place, value)
+        };
+        if let Some(win) = self.window() {
+            win.global::<Forms>().set_cursor(option as i32);
+        }
+        self.fill(value.0, value.1);
+    }
+
+    /// Move to an option, which also chooses it unless several can be chosen.
+    fn step_to(&self, option: usize) {
+        let Some(win) = self.window() else { return };
+        let ui = win.global::<Forms>();
+        ui.set_cursor(option as i32);
+        if !ui.get_multiple() {
+            self.choose(option);
+        }
+    }
+
+    fn set_date(&self, year: i32, month: u32, day: u32) {
+        let filled = {
+            let s = self.desk.parts.state.borrow();
+            let Some(place) = s.forms.focused else { return };
+            match s.field_at(place).map(|(f, _)| &f.format) {
+                Some(FieldFormat::Date(p)) => (place, write_date(p, year, month, day)),
+                _ => return,
+            }
+        };
+        self.fill(filled.0, FieldValue::Text(filled.1));
+    }
+}
+
+/// Days from 1970 of a date, and back (Howard Hinnant's algorithms).
+fn days_from(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (i64::from(m) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+fn month_length(y: i32, m: u32) -> u32 {
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    (days_from(ny, nm, 1) - days_from(y, m, 1)) as u32
+}
+
+fn moved(date: (i32, u32, u32), days: i32, months: i32) -> (i32, u32, u32) {
+    let (y, m, d) = date;
+    if months != 0 {
+        let at = y * 12 + m as i32 - 1 + months;
+        let (y, m) = (at.div_euclid(12), at.rem_euclid(12) as u32 + 1);
+        return (y.clamp(1, 9999), m, d.min(month_length(y, m)));
+    }
+    let next = super::markup::civil(days_from(y, m, d) + i64::from(days));
+    if (1..=9999).contains(&next.0) {
+        next
+    } else {
+        date
+    }
+}
+
+fn month(y: i32, m: i32, rtl: bool) -> FormMonth {
+    const EN: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const AR: [&str; 12] = [
+        "يناير",
+        "فبراير",
+        "مارس",
+        "أبريل",
+        "مايو",
+        "يونيو",
+        "يوليو",
+        "أغسطس",
+        "سبتمبر",
+        "أكتوبر",
+        "نوفمبر",
+        "ديسمبر",
+    ];
+    let m = m.clamp(1, 12) as u32;
+    let y = y.clamp(1, 9999);
+    let names = if rtl { AR } else { EN };
+    FormMonth {
+        title: format!("{} {y}", names[m as usize - 1]).into(),
+        // 1970 began on a Thursday; the week starts on Sunday.
+        first: (days_from(y, m, 1) + 4).rem_euclid(7) as i32,
+        days: month_length(y, m) as i32,
+    }
+}
+
+/// Wire the form of `win` to its session.
+pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Filler> {
+    let filler = Rc::new(Filler {
+        desk: Rc::clone(desk),
+        moving: Cell::new(false),
+    });
+    if !can_save {
+        return filler;
+    }
+    let ui = win.global::<Forms>();
+    ui.set_options(Rc::new(VecModel::<FormOption>::default()).into());
+    ui.on_month_of(month);
+    let boxes = Rc::clone(&desk.parts.state.borrow().forms.boxes);
+    ui.on_boxes(move |page, _| {
+        let page = page.max(0) as usize;
+        match boxes.borrow().get(&page) {
+            Some(model) => Rc::clone(model).into(),
+            None => Rc::new(VecModel::default()).into(),
+        }
+    });
+    let f = Rc::clone(&filler);
+    ui.on_focus(move |place| {
+        f.focus(usize::try_from(place).ok());
+    });
+    let f = Rc::clone(&filler);
+    ui.on_go(move |by| f.go(by));
+    let f = Rc::clone(&filler);
+    ui.on_commit(move || f.commit());
+    let f = Rc::clone(&filler);
+    ui.on_revert(move || {
+        let Some(win) = f.window() else { return };
+        {
+            let s = f.desk.parts.state.borrow();
+            show_focused(&win, &s);
+        }
+        f.focus(None);
+        win.invoke_focus_viewer();
+    });
+    let f = Rc::clone(&filler);
+    ui.on_leave(move |place| {
+        let still = usize::try_from(place).ok() == f.desk.parts.state.borrow().forms.focused;
+        if still && !f.moving.get() {
+            f.focus(None);
+        }
+    });
+    let f = Rc::clone(&filler);
+    ui.on_toggle(move |place| {
+        let Ok(place) = usize::try_from(place) else {
+            return;
+        };
+        let on = {
+            let s = f.desk.parts.state.borrow();
+            let Some((field, widget)) = s.field_at(place) else {
+                return;
+            };
+            (field.on != Some(widget)).then_some(widget)
+        };
+        let Some(win) = f.window() else { return };
+        // Pressing a button that must stay on changes nothing, and is no mistake.
+        f.fill(place, FieldValue::On(on));
+        if on.is_none() {
+            win.global::<Forms>().set_problem("".into());
+        }
+    });
+    let f = Rc::clone(&filler);
+    ui.on_choose(move |option| {
+        if let Ok(option) = usize::try_from(option) {
+            f.choose(option);
+        }
+    });
+    let f = Rc::clone(&filler);
+    ui.on_step(move |by| {
+        let Some(win) = f.window() else { return };
+        let ui = win.global::<Forms>();
+        let count = ui.get_options().row_count() as i32;
+        if count > 0 {
+            f.step_to((ui.get_cursor() + by).clamp(0, count - 1) as usize);
+        }
+    });
+    let f = Rc::clone(&filler);
+    ui.on_find(move |letter| {
+        let Some(win) = f.window() else { return };
+        let ui = win.global::<Forms>();
+        let options = ui.get_options();
+        let letter = letter.to_lowercase();
+        let count = options.row_count();
+        let start = (ui.get_cursor() + 1).max(0) as usize;
+        let found = (0..count).map(|i| (start + i) % count).find(|i| {
+            options
+                .row_data(*i)
+                .is_some_and(|o| o.text.trim_start().to_lowercase().starts_with(&letter))
+        });
+        if let Some(i) = found {
+            f.step_to(i);
+        }
+    });
+    let f = Rc::clone(&filler);
+    ui.on_move_date(move |days, months| {
+        let Some(win) = f.window() else { return };
+        // Start from what is typed, if it is a date already.
+        if !f.commit() {
+            return;
+        }
+        let ui = win.global::<Forms>();
+        let empty = ui.get_draft().is_empty();
+        let now = (ui.get_year(), ui.get_month() as u32, ui.get_day() as u32);
+        let (y, m, d) = if empty { now } else { moved(now, days, months) };
+        f.set_date(y, m, d);
+    });
+    let f = Rc::clone(&filler);
+    ui.on_pick_day(move |day| {
+        let Some(win) = f.window() else { return };
+        let ui = win.global::<Forms>();
+        f.set_date(
+            ui.get_year(),
+            ui.get_month() as u32,
+            day.clamp(1, 31) as u32,
+        );
+    });
+    let f = Rc::clone(&filler);
+    ui.on_next_missing(move || {
+        let next = {
+            let s = f.desk.parts.state.borrow();
+            let from = s.forms.focused.map_or(0, |p| p + 1);
+            let next = s.missing().find(|p| *p >= from).or_else(|| s.missing().next());
+            next
+        };
+        if next.is_some() {
+            f.focus(next);
+        }
+    });
+    let f = Rc::clone(&filler);
+    ui.on_clear(move || {
+        let Some(win) = f.window() else { return };
+        // What is being typed goes too, so it need not fit its field.
+        {
+            let mut s = f.desk.parts.state.borrow_mut();
+            show_focused(&win, &s);
+            s.forms.focused = None;
+        }
+        let ui = win.global::<Forms>();
+        ui.set_focused(-1);
+        ui.set_menu(false);
+        ui.set_problem("".into());
+        f.desk.request(Action::ClearForm);
+    });
+    sync(win, &mut desk.parts.state.borrow_mut());
+    filler
+}
+
+/// Say why a protected form cannot be filled in, or `None` when it can.
+pub(crate) fn refused(notice: EditNotice, rtl: bool) -> Option<&'static str> {
+    notice.is_refusal().then(|| refusal(notice, rtl))
+}
+
+/// Values are not changed while an update is being installed.
+pub(crate) fn frozen(desk: &Desk) -> bool {
+    desk.parts.installing.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn months_and_moves_follow_the_calendar() {
+        let m = month(2027, 3, false);
+        assert_eq!((m.title.as_str(), m.first, m.days), ("March 2027", 1, 31));
+        assert_eq!(month(2028, 2, true).days, 29);
+        assert_eq!(moved((2027, 12, 31), 1, 0), (2028, 1, 1));
+        assert_eq!(moved((2027, 3, 31), 0, -1), (2027, 2, 28));
+        assert_eq!(moved((2027, 1, 15), 0, -1), (2026, 12, 15));
+        assert_eq!(moved((1, 1, 1), -1, 0), (1, 1, 1));
+    }
+
+    #[test]
+    fn the_bar_counts_in_both_languages() {
+        assert_eq!(missing_text(0, true), "");
+        assert_eq!(missing_text(1, false), "1 required field is empty.");
+        assert_eq!(missing_text(2, true), "بقي حقلان مطلوبان.");
+        assert_eq!(missing_text(5, true), "بقيت 5 حقول مطلوبة.");
+    }
+}
