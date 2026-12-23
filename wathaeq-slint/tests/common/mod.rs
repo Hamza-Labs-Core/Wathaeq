@@ -2,6 +2,7 @@
 //! A real window to test, with nothing behind it but memory.
 #![allow(dead_code)] // Each test program uses its own part of this.
 
+pub mod sample_book;
 pub mod sample_form;
 
 use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};

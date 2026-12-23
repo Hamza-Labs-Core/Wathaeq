@@ -110,10 +110,7 @@ const READER: &[(&str, &str)] = &[
     ("Zoom out (Ctrl+-)", "تصغير (Ctrl+-)"),
     ("Fit width (Ctrl+0)", "ملاءمة العرض (Ctrl+0)"),
     ("Zoom in (Ctrl++)", "تكبير (Ctrl++)"),
-    (
-        "Single page / continuous scroll",
-        "صفحة واحدة / تمرير متواصل",
-    ),
+    ("Page layout", "تخطيط الصفحات"),
     ("Rotate view (Ctrl+R)", "تدوير العرض (Ctrl+R)"),
     ("Previous match", "النتيجة السابقة"),
     ("Next match (Enter)", "النتيجة التالية (Enter)"),

@@ -2,7 +2,7 @@
 //! A course registration form in either language, with every kind of field.
 use std::fmt::Write;
 
-const FONT: &[u8] = include_bytes!("../../assets/fonts/Alexandria-UI.ttf");
+pub(super) const FONT: &[u8] = include_bytes!("../../assets/fonts/Alexandria-UI.ttf");
 const PAGE: (f32, f32) = (595., 842.);
 
 pub struct Words {
@@ -63,10 +63,10 @@ pub fn words(rtl: bool) -> Words {
     }
 }
 
-struct Page {
-    rtl: bool,
-    content: String,
-    fields: Vec<String>,
+pub(super) struct Page {
+    pub(super) rtl: bool,
+    pub(super) content: String,
+    pub(super) fields: Vec<String>,
 }
 
 impl Page {
@@ -79,7 +79,7 @@ impl Page {
         }
     }
 
-    fn text(&mut self, x: f32, y: f32, size: f32, ink: &str, text: &str) {
+    pub(super) fn text(&mut self, x: f32, y: f32, size: f32, ink: &str, text: &str) {
         let face = harfrust::FontRef::new(FONT).unwrap();
         let data = harfrust::ShaperData::new(&face);
         let shaper = data.shaper(&face).build();

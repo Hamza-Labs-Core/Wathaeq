@@ -14,6 +14,7 @@
 
 mod close;
 mod forms;
+mod layout;
 mod markup;
 mod paper;
 mod sign;
@@ -412,6 +413,9 @@ pub struct Session {
     active_match: Option<usize>,
     last_query: String,
     visible_pages: Vec<usize>,
+    rows: layout::Rows,
+    /// The document was asked which way its pages turn.
+    asked_direction: bool,
     partial_pages: HashMap<usize, bool>,
     collapsed_outline: HashSet<usize>,
     markup: markup::MarkState,
@@ -470,6 +474,8 @@ impl Session {
             active_match: None,
             last_query: String::new(),
             visible_pages: vec![0],
+            rows: layout::Rows::default(),
+            asked_direction: false,
             partial_pages: HashMap::new(),
             collapsed_outline: HashSet::new(),
             markup: markup::MarkState::default(),
@@ -1237,7 +1243,6 @@ impl Session {
     /// Compute cumulative page metrics in points (accounting for current view rotation).
     pub fn page_metrics(&self) -> Vec<PageMetrics> {
         let swap = matches!(self.options.rotation, 90 | 270);
-        let mut offset = 0.0f32;
         let mut out = Vec::with_capacity(self.doc.page_count());
         for p in self.doc.pages() {
             let (w, h) = if swap {
@@ -1245,18 +1250,21 @@ impl Session {
             } else {
                 (p.width, p.height)
             };
-            out.push(PageMetrics { w, h, offset });
-            offset += h;
+            out.push(PageMetrics { w, h, offset: 0.0 });
         }
+        self.rows.lay_out(&mut out);
         out
     }
 
-    /// Widest rotated page width across the document (for mixed-width fit & horizontal panning).
+    /// Widest rotated row of pages across the document (for mixed-width fit & horizontal
+    /// panning). Two pages meet in the middle, so a row is as wide as twice the widest page.
     pub fn max_page_width(&self) -> f32 {
-        self.page_metrics()
+        let widest = self
+            .page_metrics()
             .iter()
             .map(|m| m.w)
-            .fold(1.0f32, f32::max)
+            .fold(1.0f32, f32::max);
+        if self.rows.two { widest * 2.0 } else { widest }
     }
 
     /// Clamp a requested render scale strictly downward so the resulting RGBA bitmap fits
@@ -1782,12 +1790,23 @@ pub fn compute_visible_pages(
     scale: f32,
     gap: f32,
 ) -> (Vec<usize>, Option<usize>) {
+    visible_in_rows(metrics, layout::Rows::default(), view_top, view_h, scale, gap)
+}
+
+fn visible_in_rows(
+    metrics: &[PageMetrics],
+    rows: layout::Rows,
+    view_top: f32,
+    view_h: f32,
+    scale: f32,
+    gap: f32,
+) -> (Vec<usize>, Option<usize>) {
     let view_bottom = view_top + view_h.max(1.0);
     let mut visible = Vec::new();
     let mut best: Option<(usize, f32)> = None;
 
     for (idx, m) in metrics.iter().enumerate() {
-        let row_top = m.offset * scale + (idx as f32) * gap;
+        let row_top = m.offset * scale + (rows.of(idx) as f32) * gap;
         let sheet_top = row_top + gap * 0.5;
         let sheet_bottom = sheet_top + m.h * scale;
         let overlap = sheet_bottom.min(view_bottom) - sheet_top.max(view_top);
@@ -1864,6 +1883,8 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("zoom-in", "Zoom in", "تكبير", "Ctrl+=", false),
     ("zoom-out", "Zoom out", "تصغير", "Ctrl+-", false),
     ("fit-width", "Fit width", "ملاءمة العرض", "Ctrl+0", false),
+    ("fit-page", "Fit whole page", "ملاءمة الصفحة كاملة", "Ctrl+9", false),
+    ("two-pages", "Two pages side by side", "صفحتان متجاورتان", "Ctrl+2", false),
     (
         "rotate-cw",
         "Rotate view clockwise",
@@ -2678,19 +2699,10 @@ fn bind_session_inner(
     win.set_rtl(rtl);
 
     let page_count = session.document().page_count();
-    let metrics = session.page_metrics();
-    let max_w = session.max_page_width();
-    let (paper_w, paper_h) = metrics
-        .first()
-        .map(|m| (m.w, m.h))
-        .unwrap_or((612.0, 792.0));
 
     win.set_doc_title(session.title().into());
     win.set_pages(page_count as i32);
-    win.set_paper_width(paper_w);
-    win.set_paper_height(paper_h);
-    win.set_max_paper_width(max_w);
-    win.set_sizes(Rc::new(VecModel::from(metrics)).into());
+    layout::show_sizes(win, &session);
 
     let versions = Rc::new(VecModel::from(vec![0i32; page_count * 2]));
     let marks = Rc::new(VecModel::from(vec![0i32; page_count]));
@@ -3128,10 +3140,11 @@ fn bind_session_inner(
 
             let visible = if single_mode {
                 let idx = (cur_page_1based.max(1) as usize - 1).min(total - 1);
-                vec![idx]
+                s.row_mates(idx)
             } else {
                 let metrics = s.page_metrics();
-                let (vis, dominant) = compute_visible_pages(&metrics, view_top, view_h, scale, gap);
+                let (vis, dominant) = 
+                    visible_in_rows(&metrics, s.rows, view_top, view_h, scale, gap);
                 if let Some(best_page) = dominant {
                     if let Some(w) = weak.upgrade() {
                         w.set_current_page((best_page + 1) as i32);
@@ -3412,15 +3425,8 @@ fn bind_session_inner(
             }
             let mut s = state.borrow_mut();
             s.set_rotation(rot.max(0) as u16);
-            let metrics = s.page_metrics();
-            let max_w = s.max_page_width();
             if let Some(w) = weak.upgrade() {
-                if let Some(first) = metrics.first() {
-                    w.set_paper_width(first.w);
-                    w.set_paper_height(first.h);
-                }
-                w.set_max_paper_width(max_w);
-                w.set_sizes(Rc::new(VecModel::from(metrics)).into());
+                layout::show_sizes(&w, &s);
                 w.set_partial_notice(false);
                 forms::sync(&w, &mut s);
                 sign::sync(&w, &s);
@@ -3489,20 +3495,11 @@ fn bind_session_inner(
                         1
                     };
                     let new_count = s.document().page_count();
-                    let metrics = s.page_metrics();
-                    let max_w = s.max_page_width();
-                    let (paper_w, paper_h) = metrics
-                        .first()
-                        .map(|m| (m.w, m.h))
-                        .unwrap_or((612.0, 792.0));
                     let rtl_now = w.get_rtl();
                     versions.set_vec(vec![ver_base; new_count * 2]);
                     marks.set_vec(vec![ver_base; new_count]);
                     w.set_pages(new_count as i32);
-                    w.set_paper_width(paper_w);
-                    w.set_paper_height(paper_h);
-                    w.set_max_paper_width(max_w);
-                    w.set_sizes(Rc::new(VecModel::from(metrics)).into());
+                    layout::show_sizes(w, s);
                     w.set_outline(Rc::new(VecModel::from(s.visible_outline())).into());
                     w.set_footer_meta(s.footer_meta(rtl_now).into());
                     w.set_partial_notice(false);
@@ -4122,6 +4119,7 @@ fn bind_session_inner(
             w.invoke_save_requested(compact);
         })
     };
+    layout::bind(win, &state);
     markup::bind(
         win,
         markup::Parts {

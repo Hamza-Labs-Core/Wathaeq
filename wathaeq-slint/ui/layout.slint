@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: MPL-2.0
+// How pages are laid out: one or two side by side, fitted to the width or whole.
+import { Tokens, Icon, AppIcons } from "@maktab-kit/kit.slint";
+
+export global PageLayout {
+    // Two pages side by side.
+    in-out property <bool> two: false;
+    // The first page stands alone, like a cover.
+    in-out property <bool> cover: false;
+    // The first of two pages is on the right.
+    in-out property <bool> from-right: false;
+    // Tallest page, in points.
+    in property <float> tallest: 0;
+    // Between two pages.
+    out property <length> spine: 4px;
+    // One of the three switches above changed.
+    callback changed-layout();
+
+    // Rows of pages, and which pages are in each.
+    public pure function rows(pages: int) -> int {
+        return !self.two ? pages : pages <= 0 ? 0
+            : self.cover ? 1 + floor(pages / 2) : ceil(pages / 2);
+    }
+    public pure function row-of(page: int) -> int {
+        return !self.two ? page : floor((page + (self.cover ? 1 : 0)) / 2);
+    }
+    public pure function first-of(row: int) -> int {
+        return !self.two ? row : max(0, 2 * row - (self.cover ? 1 : 0));
+    }
+    public pure function count-of(row: int, pages: int) -> int {
+        return !self.two ? 1 : self.cover && row == 0 ? 1 : min(2, pages - self.first-of(row));
+    }
+    // Whether a page lies right of the middle.
+    public pure function on-right(page: int) -> bool {
+        return (mod(page + (self.cover ? 1 : 0), 2) == 1) != self.from-right;
+    }
+}
+
+component Choice inherits Rectangle {
+    in property <string> label;
+    in property <bool> chosen;
+    in property <bool> enabled: true;
+    callback pick();
+    callback go(int);
+    public function take() { keys.focus(); }
+
+    height: 30px;
+    border-radius: 4px;
+    background: area.has-hover && root.enabled ? Tokens.surface : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.pick(); } }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                if root.enabled { root.pick(); }
+                return accept;
+            }
+            if e.text == Key.UpArrow { root.go(-1); return accept; }
+            if e.text == Key.DownArrow { root.go(1); return accept; }
+            return reject;
+        }
+    }
+    if keys.has-focus: Rectangle {
+        border-radius: 4px;
+        border-width: 2px;
+        border-color: Tokens.focus;
+    }
+    area := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if root.enabled { root.pick(); } }
+    }
+    if root.chosen: Icon {
+        x: Tokens.rtl ? parent.width - 24px : 8px;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        icon: AppIcons.check;
+        color: Tokens.accent-ink;
+    }
+    Text {
+        x: Tokens.rtl ? 10px : 32px;
+        width: parent.width - 42px;
+        height: 100%;
+        text: root.label;
+        font-size: 12.5px;
+        color: Tokens.ink;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+export component LayoutMenu inherits Rectangle {
+    // -1 whole page, 0 page width, otherwise a scale
+    in property <float> zoom;
+    in property <bool> single;
+    callback fit-width();
+    callback fit-page();
+    callback toggle-single();
+    callback toggle-two();
+    callback toggle-cover();
+    callback toggle-side();
+    callback done();
+
+    background: Tokens.popover;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Tokens.border-control;
+    accessible-role: groupbox;
+    accessible-label: Tokens.rtl ? "تخطيط الصفحات" : "Page layout";
+
+    function focus-row(row: int) {
+        if row <= 0 { a.take(); }
+        else if row == 1 { b.take(); }
+        else if row == 2 { c.take(); }
+        else if row == 3 || !PageLayout.two { d.take(); }
+        else if row == 4 { e.take(); }
+        else { f.take(); }
+    }
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.done();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 6px;
+            a := Choice {
+                init => { self.take(); }
+                label: Tokens.rtl ? "ملاءمة العرض" : "Fit width";
+                chosen: root.zoom == 0;
+                pick => { root.fit-width(); }
+                go(by) => { root.focus-row(0 + by); }
+            }
+            b := Choice {
+                label: Tokens.rtl ? "ملاءمة الصفحة كاملة" : "Fit whole page";
+                chosen: root.zoom < 0;
+                pick => { root.fit-page(); }
+                go(by) => { root.focus-row(1 + by); }
+            }
+            Rectangle {
+                height: 9px;
+                Rectangle { height: 1px; background: Tokens.border-card; }
+            }
+            c := Choice {
+                label: Tokens.rtl ? "صفحة بعد صفحة" : "One page at a time";
+                chosen: root.single;
+                pick => { root.toggle-single(); }
+                go(by) => { root.focus-row(2 + by); }
+            }
+            d := Choice {
+                label: Tokens.rtl ? "صفحتان متجاورتان" : "Two pages side by side";
+                chosen: PageLayout.two;
+                pick => { root.toggle-two(); }
+                go(by) => { root.focus-row(3 + by); }
+            }
+            e := Choice {
+                label: Tokens.rtl ? "الصفحة الأولى وحدها" : "First page alone";
+                chosen: PageLayout.two && PageLayout.cover;
+                enabled: PageLayout.two;
+                pick => { root.toggle-cover(); }
+                go(by) => { root.focus-row(4 + by); }
+            }
+            f := Choice {
+                label: Tokens.rtl ? "البدء من اليمين" : "Start on the right";
+                chosen: PageLayout.two && PageLayout.from-right;
+                enabled: PageLayout.two;
+                pick => { root.toggle-side(); }
+                go(by) => { root.focus-row(5 + by); }
+            }
+        }
+    }
+}
