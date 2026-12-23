@@ -32,17 +32,18 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -j 4
-      - run: cargo test --release --locked -j 4
+      - run: cargo test --release --locked -j 4 --no-fail-fast
       - name: Compare cold white and Graphite renders
+        if: ${{ !cancelled() }}
         env:
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --features slint/renderer-software,test-probe -- --include-ignored --nocapture --test-threads=1 cold_raster_timing cached_repaints_skip_mapping
+        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --no-fail-fast --features slint/renderer-software,test-probe -- --include-ignored --nocapture --test-threads=1 cold_raster_timing cached_repaints_skip_mapping
       - name: Render website samples at 1x and 2x
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test marks --test close --test forms --features slint/renderer-software,test-probe screenshots -- --ignored
+        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --test marks --test forms --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: runner.os == 'Linux'
         with:
@@ -55,7 +56,55 @@ jobs:
             ${{ runner.temp }}/website/retina-??-*.png
             ${{ runner.temp }}/website/detail-??-*.png
           if-no-files-found: error
-      - run: cargo clippy --release --locked -j 4 --workspace --all-targets -- -D warnings
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        # What Wathaeq asks before it closes: English and Arabic, dark and light.
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        with:
+          name: wathaeq-close-question
+          path: ${{ runner.temp }}/website/retina-??-close-*.png
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        # What Wathaeq asks before an export replaces images: English and Arabic, dark and light.
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        with:
+          name: wathaeq-export-question
+          path: ${{ runner.temp }}/website/retina-??-export-*.png
+          if-no-files-found: error
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --release --locked -j 4 --workspace --all-targets -- -D warnings
+  reading-order:
+    # No line of the sample PDFs may read worse than on the target branch.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the reader of both versions
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add ../base "$BASE"
+          for tree in ../base "$PWD"; do
+            mkdir -p "$tree/wathaeq-core/examples" ../bin
+            cp .github/reading-order/read.rs "$tree/wathaeq-core/examples/"
+            (cd "$tree" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --release --locked -j 4 -p wathaeq-core --example read)
+            cp target/release/examples/read "../bin/read-$([ "$tree" = ../base ] && echo main || echo new)"
+          done
+      - name: Compare
+        run: |
+          mkdir ../corpus && tar -xJf .github/reading-order/corpus.tar.xz -C ../corpus
+          python3 .github/reading-order/compare.py ../bin/read-main ../bin/read-new ../corpus
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: reading-order
+          path: reading-order.md
   wasm32-check:
     runs-on: ubuntu-latest
     steps:

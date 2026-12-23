@@ -563,8 +563,9 @@ fn cold_raster_timing() {
     }
     // Time mapping against the render of the very same Graphite frame.
     // This excludes buffer allocation and copy costs, which can otherwise
-    // hide a slower map. CI map/render ratios are about 0.6 on macOS,
-    // 0.35 on Windows and 0.24 on Linux for this fixture.
+    // hide a slower map. CI map/render ratios are about 0.6 on macOS and
+    // 0.35 on Windows for this fixture. Linux runners come in two speeds: the
+    // render takes about 15 ms (0.24) or 5 ms (0.48), the map 2 ms on the latter.
     #[cfg(feature = "test-probe")]
     {
         let map_ratio = median(
@@ -577,6 +578,8 @@ fn cold_raster_timing() {
             0.80
         } else if cfg!(target_os = "windows") {
             0.50
+        } else if median(stages[1].iter().map(|s| s[0].as_secs_f64()).collect()) < 0.008 {
+            0.65
         } else {
             0.375
         };
