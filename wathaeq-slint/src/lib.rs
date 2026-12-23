@@ -3145,7 +3145,11 @@ fn bind_session_inner(
                 let metrics = s.page_metrics();
                 let (vis, dominant) = 
                     visible_in_rows(&metrics, s.rows, view_top, view_h, scale, gap);
-                if let Some(best_page) = dominant {
+                // A page keeps being the current one while its row is, first in it or not.
+                let current = cur_page_1based.max(1) as usize - 1;
+                let row = |page| s.rows.of(page);
+                let moved = |best: &usize| current >= total || row(*best) != row(current);
+                if let Some(best_page) = dominant.filter(moved) {
                     if let Some(w) = weak.upgrade() {
                         w.set_current_page((best_page + 1) as i32);
                     }
