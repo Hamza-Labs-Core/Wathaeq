@@ -2006,6 +2006,15 @@ impl EditSession {
         }
     }
 
+    /// What saving the changes made so far does to the file's signatures.
+    pub fn save_notice(&self, compact: bool) -> EditNotice {
+        if !compact && self.pages_untouched() && self.current.marks.only_entries() {
+            self.fill_notice()
+        } else {
+            self.comment_notice()
+        }
+    }
+
     /// Put `value` into a field, drawn with `font` where the file's own fonts lack letters.
     /// Returns whether anything changed.
     pub fn fill_field(

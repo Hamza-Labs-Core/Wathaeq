@@ -198,6 +198,11 @@ impl Marks {
         self.added.is_empty() && self.changed.is_empty() && self.entries.is_empty()
     }
 
+    /// Form values are the only change.
+    pub(crate) fn only_entries(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty()
+    }
+
     fn sources(&self) -> BTreeSet<usize> {
         self.added
             .iter()

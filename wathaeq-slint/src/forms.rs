@@ -2,7 +2,7 @@
 //! Filling in forms in the window: the boxes over the page, what is typed into them, and the
 //! bar that says what is left.
 
-use super::markup::{refusal, Action, Desk};
+use super::markup::{Action, Desk};
 use super::{page_rect_to_view, FormBox, FormMonth, FormOption, Forms, Session, ViewerWindow};
 use maktab_kit::plural::ArabicForms;
 use slint::{ComponentHandle, Model, VecModel};
@@ -10,7 +10,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use wathaeq_core::{
     read_date, write_date, EditNotice, FieldFormat, FieldKind, FieldProblem, FieldValue, Form,
@@ -732,16 +731,6 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
     });
     sync(win, &mut desk.parts.state.borrow_mut());
     filler
-}
-
-/// Say why a protected form cannot be filled in, or `None` when it can.
-pub(crate) fn refused(notice: EditNotice, rtl: bool) -> Option<&'static str> {
-    notice.is_refusal().then(|| refusal(notice, rtl))
-}
-
-/// Values are not changed while an update is being installed.
-pub(crate) fn frozen(desk: &Desk) -> bool {
-    desk.parts.installing.load(Ordering::SeqCst)
 }
 
 #[cfg(test)]
