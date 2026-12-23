@@ -690,7 +690,7 @@ fn apply_to_source(
         let read = |val: &PdfVal| -> Result<Option<(PdfVal, Option<(u32, u16)>)>> {
             match val {
                 PdfVal::Ref(n, g) => {
-                    let id = ObjectIdentifier::new(*n as i32, i32::from(*g));
+                    let id = ObjectIdentifier::new(*n, i32::from(*g));
                     match xref.get::<HDict<'_>>(id) {
                         Some(d) => Ok(Some((
                             convert_dict_preserving_refs(&d, limits.max_depth, &[])?,

@@ -414,7 +414,7 @@ fn screenshots() {
             ui.window().set_size(size.to_physical(scale_factor));
             ui.window().dispatch_event(WindowEvent::Resized { size });
             for (theme, dark) in [("dark", true), ("light", false)] {
-                ui.global::<wathaeq_slint::Tokens>().set_dark(dark);
+                ui.set_dark(dark);
                 paper.set_choice(if dark { 1 } else { -1 });
                 // Draw, let the page worker finish, draw again until nothing moves.
                 let mut last = Vec::new();
