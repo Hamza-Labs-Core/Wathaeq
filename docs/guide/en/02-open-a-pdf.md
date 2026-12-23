@@ -30,4 +30,4 @@ A very large or very complex file can reach a safety limit, such as 20,000 pages
 
 ## Close a file
 
-Click **Close** in the title bar. **Wathaeq closes without a question, and changes that you did not save are lost.** Save first with <kbd>Ctrl+S</kbd>. See [Save](10-save.md#save).
+Click **Close** in the title bar. If you have unsaved changes, a bar asks **Save your changes before closing?** Choose **Save**, **Don't save** or **Cancel**. See [Save](10-save.md).

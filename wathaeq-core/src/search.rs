@@ -56,7 +56,25 @@ fn normalize_for_search_cancellable(
         }
 
         let cluster = &input[byte_idx..group_end];
-        for nfc_ch in cluster.nfc() {
+        let has_pres = cluster
+            .chars()
+            .any(|c| matches!(c, '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'));
+        let expanded: String = if has_pres {
+            let mut buf = String::with_capacity(cluster.len());
+            for ch in cluster.chars() {
+                if matches!(ch, '\u{FE70}'..='\u{FE7F}' | '\u{FC5E}'..='\u{FC63}') {
+                    continue;
+                }
+                let mut tmp = [0u8; 4];
+                for c in ch.encode_utf8(&mut tmp).nfkc() {
+                    buf.push(c);
+                }
+            }
+            buf
+        } else {
+            cluster.nfc().collect()
+        };
+        for nfc_ch in expanded.chars() {
             if is_ignored_arabic_mark(nfc_ch) {
                 continue;
             }
@@ -79,9 +97,14 @@ fn is_combining_mark(ch: char) -> bool {
     matches!(
         ch,
         '\u{0300}'..='\u{036F}'
+            | '\u{0610}'..='\u{061A}'
             | '\u{064B}'..='\u{065F}'
             | '\u{0670}'
             | '\u{06D6}'..='\u{06ED}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -89,9 +112,14 @@ fn is_ignored_arabic_mark(ch: char) -> bool {
     matches!(
         ch,
         '\u{0640}'              // Tatweel
+        | '\u{0610}'..='\u{061A}' // Arabic honorifics
         | '\u{064B}'..='\u{065F}' // Harakat / tashkeel
         | '\u{0670}'            // Superscript alef
         | '\u{06D6}'..='\u{06ED}' // Quranic annotation marks
+        | '\u{200B}'..='\u{200F}' // ZWSP, ZWNJ, ZWJ, LRM, RLM
+        | '\u{202A}'..='\u{202E}' // BiDi embeddings/overrides
+        | '\u{2066}'..='\u{2069}' // BiDi isolates
+        | '\u{FEFF}'            // BOM / ZWNBSP
     )
 }
 
@@ -103,6 +131,7 @@ fn fold_arabic_char(ch: char) -> char {
         '\u{0624}' => '\u{0648}',                                        // ؤ -> و
         '\u{0660}'..='\u{0669}' => char::from(b'0' + (ch as u32 - 0x0660) as u8),
         '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (ch as u32 - 0x06F0) as u8),
+        '\u{00A0}' | '\u{202F}' | '\u{2007}' | '\u{2009}' => ' ',
         other => other,
     }
 }

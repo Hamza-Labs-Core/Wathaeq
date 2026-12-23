@@ -6,7 +6,9 @@ use common::{click, find, on_ui_thread, picture, sample_book, sample_form, settl
 use slint::{platform::WindowEvent, ComponentHandle, Model};
 use std::path::{Path, PathBuf};
 use wathaeq_core::{EditSession, Limits};
-use wathaeq_slint::{CloseAnswer, CloseQuestion, Forms, Markup, TabItem, Tabs, ViewerWindow};
+use wathaeq_slint::{
+    CloseAnswer, CloseQuestion, ExportQuestion, Forms, Markup, TabItem, Tabs, ViewerWindow,
+};
 
 struct Folder(PathBuf);
 impl Drop for Folder {
@@ -125,6 +127,31 @@ fn every_tab_keeps_its_own_changes_and_place() {
         settle(ui.window());
         assert_eq!(titles(&ui), ["form.pdf", "book.pdf"]);
         assert_eq!(ui.get_doc_title(), "form.pdf");
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn the_question_about_images_goes_with_its_tab() {
+    on_ui_thread(|| {
+        let folder = Folder::new("images");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        let (form, book) = (folder.form("form.pdf"), folder.book("book.pdf"));
+        tabs.open(form.clone());
+        tabs.open(book.clone());
+        settle(ui.window());
+        assert_eq!(tabs.path(), Some(book));
+        let question = ui.global::<ExportQuestion>();
+        question.on_taken(|pages, _| pages.row_count() as i32);
+        ui.invoke_organize_export_images(0, 72, false, false);
+        assert!(question.get_open());
+
+        tabs.select(0);
+        settle(ui.window());
+        assert!(!question.get_open());
+        assert_eq!(tabs.path(), Some(form));
+        // Not answered, so nothing was exported.
+        assert_eq!(ui.get_status(), "");
         let _ = ui.hide();
     });
 }

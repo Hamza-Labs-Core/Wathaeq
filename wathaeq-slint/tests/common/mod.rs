@@ -23,8 +23,8 @@ use std::{
 use wathaeq_core::Limits;
 use wathaeq_slint::{
     update::{parse_release_public_key, UpdateBackend, RELEASE_PUB_HEX},
-    window_editable_with_update_backend, window_with_tabs_and_update_backend, Session, TabSet,
-    ViewerWindow,
+    window_editable_with_update_backend, window_with_tabs_and_update_backend, ExportTarget, Session,
+    TabSet, ViewerWindow,
 };
 
 type UiJob = Box<dyn FnOnce() + Send>;
@@ -153,7 +153,7 @@ pub fn tabbed(rtl: bool) -> (ViewerWindow, Rc<TabSet>, SavedFiles, Kept) {
                     sink.borrow_mut().push((name.clone(), bytes));
                     Ok("Saved".to_string())
                 },
-                |_, _: &[PathBuf]| Ok(String::new()),
+                |_, _: &ExportTarget| Ok(String::new()),
             )
         },
         move |files| *keep.borrow_mut() = files.map(|(paths, i)| (paths.to_vec(), i)),
