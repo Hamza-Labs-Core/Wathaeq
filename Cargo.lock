@@ -5691,7 +5691,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -5704,7 +5704,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "hayro-interpret",
  "hayro-syntax",
@@ -5721,7 +5721,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "hayro",
  "image",
@@ -5732,7 +5732,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "arboard",
  "harfrust",
