@@ -151,8 +151,8 @@ pub fn arrange(sizes: &[(f32, f32)], chosen: &[usize], options: &SheetOptions) -
             let sides = compute_booklet_spreads(chosen.len(), options.rtl);
             let wanted = |side: usize| match faces {
                 Faces::Both => true,
-                Faces::Fronts => side % 2 == 0,
-                Faces::Backs => side % 2 == 1,
+                Faces::Fronts => side.is_multiple_of(2),
+                Faces::Backs => !side.is_multiple_of(2),
             };
             sides
                 .into_iter()
