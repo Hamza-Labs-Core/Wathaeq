@@ -448,6 +448,7 @@ export component FormBar inherits Rectangle {
         padding-left: 12px;
         padding-right: 8px;
         spacing: 8px;
+        cross-axis-alignment: center;
         VerticalLayout {
             alignment: center;
             Icon {
@@ -472,29 +473,23 @@ export component FormBar inherits Rectangle {
             accessible-role: text;
             accessible-label: self.text;
         }
-        VerticalLayout {
-            alignment: center;
-            Across {
-                spacing: 4px;
-                if Forms.available && Forms.missing != "": IconButton {
-                    icon: NavIcons.next;
-                    directional: true;
-                    text: root.rtl ? "الحقل المطلوب التالي" : "Next required field";
-                    enabled: root.enabled;
-                    clicked => { Forms.next-missing(); }
-                }
-                if Forms.available: IconButton {
-                    icon: FormIcons.clear;
-                    text: root.rtl ? "مسح النموذج" : "Clear form";
-                    enabled: root.enabled;
-                    clicked => { Forms.clear(); }
-                }
-                IconButton {
-                    icon: AppIcons.close;
-                    text: root.rtl ? "إغلاق" : "Close";
-                    clicked => { Forms.bar = false; }
-                }
-            }
+        if Forms.available && Forms.missing != "": IconButton {
+            icon: NavIcons.next;
+            directional: true;
+            text: root.rtl ? "الحقل المطلوب التالي" : "Next required field";
+            enabled: root.enabled;
+            clicked => { Forms.next-missing(); }
+        }
+        if Forms.available: IconButton {
+            icon: FormIcons.clear;
+            text: root.rtl ? "مسح النموذج" : "Clear form";
+            enabled: root.enabled;
+            clicked => { Forms.clear(); }
+        }
+        IconButton {
+            icon: AppIcons.close;
+            text: root.rtl ? "إغلاق" : "Close";
+            clicked => { Forms.bar = false; }
         }
     }
 }

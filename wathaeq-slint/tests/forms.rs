@@ -230,6 +230,25 @@ fn required_fields_are_counted_and_found() {
 }
 
 #[test]
+fn the_buttons_of_the_form_bar_are_at_its_end() {
+    on_ui_thread(|| {
+        for (rtl, labels) in [
+            (false, ["Next required field", "Clear form"]),
+            (true, ["الحقل المطلوب التالي", "مسح النموذج"]),
+        ] {
+            let (ui, _) = open(rtl);
+            let wide = ui.window().size().width as f32 / ui.window().scale_factor();
+            for label in labels {
+                let (x, _) = find(ui.window(), label).expect(label);
+                let from_end = if rtl { x } else { wide - x };
+                assert!(from_end < 140., "{label} is {from_end} from the end");
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
 fn a_certified_form_says_first_what_filling_in_breaks() {
     on_ui_thread(|| {
         let w = sample_form::words(false);
