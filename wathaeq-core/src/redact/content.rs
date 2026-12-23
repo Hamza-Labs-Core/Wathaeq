@@ -98,8 +98,7 @@ fn parse(data: &[u8], limits: Limits) -> Result<Vec<Op>> {
             return Err(Error::BudgetExceeded("too much on one page".into()));
         }
         let args = next
-            .operands
-            .iter()
+            .operands()
             .map(|o| convert_maybe_ref_preserving(MaybeRef::NotRef(o.clone()), 0, limits.max_depth))
             .collect::<Result<Vec<_>>>()?;
         ops.push(Op::new(next.operator, args));
