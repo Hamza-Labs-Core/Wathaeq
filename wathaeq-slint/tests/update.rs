@@ -1227,7 +1227,7 @@ fn inline_edit_ime_composition_blocks_handoff_and_organizer_controls_freeze() {
         ui.set_organize_mode(true);
         ui.set_inspector_open(true);
         ui.show().unwrap();
-        ui.window().set_size(LogicalSize::new(1280., 1600.));
+        ui.window().set_size(LogicalSize::new(1280., 2400.));
 
         ui.invoke_check_updates();
         wait_until(Duration::from_secs(5), || {

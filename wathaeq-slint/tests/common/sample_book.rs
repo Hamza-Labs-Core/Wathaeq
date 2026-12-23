@@ -93,6 +93,13 @@ pub fn bytes(rtl: bool, pages: usize, asks: &str) -> Vec<u8> {
         objects.push(stream("", p.content.as_bytes()));
     }
 
+    if asks.contains("/Outlines") {
+        // Two chapters, right after the pages.
+        let next = objects.len() + 2;
+        objects.push(format!("<< /Title (Pen: and ink) /Dest [9 0 R /Fit] /Next {next} 0 R >>").into());
+        objects.push("<< /Title (Composing) /Dest [15 0 R /Fit] >>".into());
+    }
+
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut table = String::from("0000000000 65535 f \n");
     for (i, body) in objects.iter().enumerate() {

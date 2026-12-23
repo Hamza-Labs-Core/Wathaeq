@@ -67,8 +67,8 @@ impl Drop for Folder {
     }
 }
 
-const TWO_CHAPTERS: &str = "/Outlines << /First << /Title (Pen: and ink) /Dest [9 0 R /Fit] \
-    /Next << /Title (Composing) /Dest [15 0 R /Fit] >> >> >>";
+/// The sample book adds the chapters themselves after its six pages.
+const TWO_CHAPTERS: &str = "/Outlines << /First 19 0 R >>";
 
 fn window(
     name: &str,
