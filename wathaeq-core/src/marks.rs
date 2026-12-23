@@ -242,8 +242,7 @@ impl Marks {
 /// An annotation read from a source page.
 struct Existing {
     index: usize,
-    /// Its own object, and the comment it answers.
-    object: Option<u32>,
+    /// The comment it answers.
     answers: Option<u32>,
     /// It only belongs together with that comment, and is no reply.
     grouped: bool,
@@ -522,7 +521,6 @@ fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
         }
         out.push(Existing {
             index,
-            object,
             answers: dict.get_ref(b"IRT").map(|r| r.obj_number),
             grouped: dict
                 .get::<HName<'_>>(b"RT")
