@@ -1294,13 +1294,14 @@ fn split_strings_do_not_separate_a_name_from_its_number() {
         (&["Airbus A", " 320"], "Airbus A 320"),
         (&["Physics ", "101"], "Physics 101"),
         (&["SA44 ", "2000 ", "0001 ", "2345 ", "6789"], "SA44 2000 0001 2345 6789"),
-        (&["Wi-Fi", " ", "6"], "Wi-Fi 6"),
+        (&["Wi-Fi 6"], "Wi-Fi 6"),
         (&["PDF ", "(2 ", "MB)"], "PDF (2 MB)"),
         (&["5 ", "GHz"], "5 GHz"),
         (&["mAh", " ", "5000"], "5000 mAh"),
         (&["km/h", " ", "120"], "120 km/h"),
         (&["PM", " ", "3:45"], "3:45 PM"),
-        (&["PM", " ", "2.5"], "PM 2.5"),
+        (&["P", "M", " ", "2", ".", "5"], "PM 2.5"),
+        (&["A", " ", "4"], "A 4"),
     ] {
         let line: Vec<_> = ["ديدج "].iter().chain(strings).chain(&[" باتك"]).copied().collect();
         check_copy_search(&chrome_line(&line), &format!("كتاب {phrase} جديد"), phrase, 1);
@@ -1308,11 +1309,16 @@ fn split_strings_do_not_separate_a_name_from_its_number() {
 }
 
 #[test]
-fn an_amount_drawn_apart_from_its_currency_is_read_first() {
+fn a_number_drawn_apart_from_the_latin_text_on_its_left_is_read_first() {
     for (strings, logical) in [
         (&["ديدج ", "EUR", " ", "86", " باتك"][..], "كتاب 86 EUR جديد"),
         (&["ديدج ", "USD", " ", "2,450", " باتك"], "كتاب 2,450 USD جديد"),
         (&["ديدج ", "SAR", " ", "2029"], "2029 SAR جديد"),
+        (&["ديدج ", "Wi-Fi", " ", "6", " باتك"], "كتاب 6 Wi-Fi جديد"),
+        (&["ديدج ", "King St, London W1", " ", "12", " باتك"], "كتاب 12 King St, London W1 جديد"),
+        (&["ديدج ", "Galaxy ", "S24", " ", "1,300/25", " باتك"], "كتاب 1,300/25 Galaxy S24 جديد"),
+        (&["ديدج ", "C", "°", "21.5", " باتك"], "كتاب 21.5°C جديد"),
+        (&["\u{201c}", "kg", " ", "18", "\u{201d} باتك"], "كتاب \u{201d}18 kg\u{201c}"),
         // One string is read as it stands.
         (&["ديدج ", "SAR 2,340.50", " باتك"], "كتاب SAR 2,340.50 جديد"),
         // Every word is drawn apart, so the lone space proves nothing.
@@ -1356,8 +1362,15 @@ fn a_number_reads_after_the_arabic_name_or_before_the_list_item() {
     ] {
         assert_reads(&chrome_line(strings), logical);
     }
-    // Kept as drawn: the ratio may belong to either word.
-    assert_reads(&chrome_line(&["Vue.js", " ", "3/4", " ملق"]), "Vue.js 3/4 قلم");
+    // What is reversed, or drawn apart, between the strings shows that the line starts on the right.
+    for (strings, logical) in [
+        (&["Vue.js", " ", "3/4", " ملق"][..], "قلم 3/4 Vue.js"),
+        (&["MHz (VPN)", " ", "2031", " :ملق"], "قلم: 2031 MHz (VPN)"),
+        (&["PowerPoint = 86", " = ملق"], "قلم = PowerPoint = 86"),
+        (&["Visa / 305", " / ملق"], "قلم / Visa / 305"),
+    ] {
+        assert_reads(&chrome_line(strings), logical);
+    }
 }
 
 #[test]
@@ -1476,6 +1489,7 @@ fn text_drawn_in_reading_order_keeps_its_spaces_signs_and_lists() {
         (&[(178, 710, "ةرارح"), (172, 710, " "), (148, 710, "21.5"), (130, 710, "°C "), (118, 710, "يف")][..], "حرارة 21.5°C في"),
         (&[(166, 710, "عبات"), (160, 710, " "), (124, 710, "@madar"), (118, 710, " "), (100, 710, "آلا")][..], "تابع @madar الآ"),
         (&[(166, 710, "راعسأ"), (160, 710, " "), (118, 710, "Netflix"), (112, 710, "،"), (106, 710, " "), (64, 710, "Disney+")][..], "أسعار Netflix، Disney+"),
+        (&[(166, 710, "راعسأ"), (118, 710, " "), (124, 710, "Netflix"), (112, 710, "،")][..], "أسعار Netflix،"),
         (&[(132, 710, "بتكم"), (126, 710, " "), (60, 710, "-"), (66, 710, " "), (72, 710, "iPhone 15")][..], "مكتب - iPhone 15"),
         (&[(136, 710, "2,450) "), (118, 710, "بلط"), (112, 710, " "), (76, 710, "Google")][..], "2,450) طلب Google"),
     ] {
