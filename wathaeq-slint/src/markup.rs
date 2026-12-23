@@ -1144,7 +1144,11 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     });
 
     let state = Rc::clone(&desk.parts.state);
-    sync(win, &mut state.borrow_mut());
+    let mut s = state.borrow_mut();
+    // Nobody is typing yet. A file that shows again must not take the words in the editor for its
+    // own, because they were typed in another file.
+    s.markup.edited = None;
+    sync(win, &mut s);
 }
 
 #[cfg(test)]
