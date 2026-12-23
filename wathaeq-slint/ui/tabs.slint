@@ -57,6 +57,10 @@ export global Tabs {
     }
 }
 
+global Strip {
+    in-out property <bool> focused: false;
+}
+
 component Tab inherits Rectangle {
     in property <TabItem> tab;
     in property <int> index;
@@ -151,74 +155,6 @@ component Tab inherits Rectangle {
         border-width: 2px;
         border-color: Tokens.focus;
         border-radius: 4px;
-    }
-}
-
-global Strip {
-    in-out property <bool> focused: false;
-}
-
-export component TabStrip inherits Rectangle {
-    in property <bool> enabled: true;
-    // The list has been left: the page takes the keyboard.
-    callback done();
-
-    private property <int> count: Tabs.items.length;
-    private property <length> room: max(0px, root.width - 88px);
-    private property <length> each: clamp(root.room / max(1, root.count), 120px, 240px);
-    // Keeps the current tab in view when they do not all fit.
-    private property <length> skipped: clamp(
-        (Tabs.current + 0.5) * root.each - root.room / 2, 0px, max(0px, root.count * root.each - root.room));
-
-    height: root.count > 1 ? 36px : 0px;
-    background: Tokens.base;
-    clip: true;
-
-    if root.count > 1: Rectangle {
-        x: Tokens.rtl ? parent.width - self.width - 8px : 8px;
-        width: root.room;
-        clip: true;
-        accessible-role: tab-list;
-        accessible-label: Tokens.rtl ? "الملفات المفتوحة" : "Open files";
-        accessible-item-count: root.count;
-        for tab[i] in Tabs.items: Tab {
-            tab: tab;
-            index: i;
-            enabled: root.enabled;
-            y: 4px;
-            height: parent.height - 4px;
-            width: root.each - 2px;
-            x: Tokens.rtl
-                ? parent.width - (i + 1) * root.each + root.skipped + 2px
-                : i * root.each - root.skipped;
-            move(by) => { Tabs.step(by); }
-        }
-    }
-    if root.count > 1: IconButton {
-        x: Tokens.rtl ? 40px : parent.width - self.width - 40px;
-        y: 5px;
-        enabled: root.enabled;
-        icon: EditIcons.new;
-        text: Tokens.rtl ? "فتح ملف" : "Open a file";
-        clicked => { Tabs.pick(); }
-    }
-    if root.count > 1: IconButton {
-        x: Tokens.rtl ? 8px : parent.width - self.width - 8px;
-        y: 5px;
-        enabled: root.enabled;
-        icon: NavIcons.expand;
-        text: Tokens.rtl ? "كل الملفات المفتوحة" : "All open files";
-        clicked => { all.show(); }
-        all := PopupWindow {
-            x: Tokens.rtl ? 0px : parent.width - self.width;
-            y: parent.height + 6px;
-            width: 300px;
-            height: min(8, root.count) * 32px + 57px;
-            close-policy: close-on-click-outside;
-            TabList {
-                done => { all.close(); root.done(); }
-            }
-        }
     }
 }
 
@@ -329,6 +265,70 @@ component TabList inherits Rectangle {
             text: Tokens.rtl ? "فتح هذه الملفات في المرة القادمة" : "Open these files next time";
             checked: Tabs.reopen;
             toggled => { Tabs.set-reopen(self.checked); }
+        }
+    }
+}
+
+export component TabStrip inherits Rectangle {
+    in property <bool> enabled: true;
+    // The list has been left: the page takes the keyboard.
+    callback done();
+
+    private property <int> count: Tabs.items.length;
+    private property <length> room: max(0px, root.width - 88px);
+    private property <length> each: clamp(root.room / max(1, root.count), 120px, 240px);
+    // Keeps the current tab in view when they do not all fit.
+    private property <length> skipped: clamp(
+        (Tabs.current + 0.5) * root.each - root.room / 2, 0px, max(0px, root.count * root.each - root.room));
+
+    height: root.count > 1 ? 36px : 0px;
+    background: Tokens.base;
+    clip: true;
+
+    if root.count > 1: Rectangle {
+        x: Tokens.rtl ? parent.width - self.width - 8px : 8px;
+        width: root.room;
+        clip: true;
+        accessible-role: tab-list;
+        accessible-label: Tokens.rtl ? "الملفات المفتوحة" : "Open files";
+        accessible-item-count: root.count;
+        for tab[i] in Tabs.items: Tab {
+            tab: tab;
+            index: i;
+            enabled: root.enabled;
+            y: 4px;
+            height: parent.height - 4px;
+            width: root.each - 2px;
+            x: Tokens.rtl
+                ? parent.width - (i + 1) * root.each + root.skipped + 2px
+                : i * root.each - root.skipped;
+            move(by) => { Tabs.step(by); }
+        }
+    }
+    if root.count > 1: IconButton {
+        x: Tokens.rtl ? 40px : parent.width - self.width - 40px;
+        y: 5px;
+        enabled: root.enabled;
+        icon: EditIcons.new;
+        text: Tokens.rtl ? "فتح ملف" : "Open a file";
+        clicked => { Tabs.pick(); }
+    }
+    if root.count > 1: IconButton {
+        x: Tokens.rtl ? 8px : parent.width - self.width - 8px;
+        y: 5px;
+        enabled: root.enabled;
+        icon: NavIcons.expand;
+        text: Tokens.rtl ? "كل الملفات المفتوحة" : "All open files";
+        clicked => { all.show(); }
+        all := PopupWindow {
+            x: Tokens.rtl ? 0px : parent.width - self.width;
+            y: parent.height + 6px;
+            width: 300px;
+            height: min(8, root.count) * 32px + 57px;
+            close-policy: close-on-click-outside;
+            TabList {
+                done => { all.close(); root.done(); }
+            }
         }
     }
 }
