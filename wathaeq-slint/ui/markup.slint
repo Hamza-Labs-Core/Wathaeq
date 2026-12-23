@@ -437,6 +437,7 @@ export component CommentsPanel inherits Rectangle {
             padding: 12px;
             spacing: 8px;
             Across {
+                height: 28px;
                 spacing: 6px;
                 Text {
                     horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
@@ -459,6 +460,7 @@ export component CommentsPanel inherits Rectangle {
                 }
             }
             if root.card.can-recolor: Across {
+                height: 28px;
                 alignment: start;
                 spacing: 2px;
                 for ink[i] in Markup.colors: ColorDot {
