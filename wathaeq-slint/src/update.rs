@@ -20,7 +20,7 @@ use maktab_kit::update::{
 pub use maktab_kit::update::{path_is_inside_dir, scan_install_dir_safety, InstallDirSafety};
 use slint::{CloseRequestResponse, ComponentHandle, Model};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -920,6 +920,8 @@ struct UpdateRuntime {
     spawner: WorkerSpawner,
     /// Keeps this window known to updates started in other windows.
     watch: RefCell<Option<peers::Watch>>,
+    /// Typed words that don't fit their field when the question opened. Closing drops them.
+    stuck: Cell<bool>,
     asked: RefCell<Option<Asked>>,
     asked_timer: slint::Timer,
     startup_timer: RefCell<Option<slint::Timer>>,
@@ -1008,9 +1010,9 @@ impl UpdateRuntime {
             return;
         }
         let question = ui.global::<CloseQuestion>();
-        if !question.get_open() {
+        if !(question.get_open() && question.get_updating()) {
             // The words of an open note belong to the file as well.
-            ui.invoke_finish_typing();
+            self.stuck.set(ui.invoke_finish_typing());
             if !ui.global::<Markup>().get_question().is_empty() {
                 // A comment still waits for an answer about a signed file.
                 if !question.get_updating() {
@@ -1020,7 +1022,7 @@ impl UpdateRuntime {
                 return;
             }
         }
-        let changes = crate::close::has_changes(&ui);
+        let changes = crate::close::has_changes(&ui) || self.stuck.get();
         if !changes && !has_unapplied(&ui) {
             self.agree_to_update();
             return;
@@ -1053,9 +1055,10 @@ impl UpdateRuntime {
             }
             CloseAnswer::Save => {
                 ui.global::<CloseQuestion>().set_open(false);
-                // The question carried the warning about a signed file.
-                ui.invoke_save_answered(ui.get_save_compact(), ui.get_allow_decrypt_save());
-                if crate::close::has_changes(&ui) {
+                // The question already said what saving does to a signed file.
+                let saved =
+                    ui.invoke_save_answered(ui.get_save_compact(), ui.get_allow_decrypt_save());
+                if !saved || crate::close::has_changes(&ui) {
                     // Not saved. The window stays, with the reason shown.
                     self.refuse_update();
                     ui.invoke_focus_viewer();
@@ -1833,6 +1836,7 @@ pub(crate) fn bind_window_updater_with_spawner(
         state: Arc::clone(&state),
         spawner,
         watch: RefCell::new(None),
+        stuck: Cell::new(false),
         asked: RefCell::new(None),
         asked_timer: slint::Timer::default(),
         startup_timer: RefCell::new(None),

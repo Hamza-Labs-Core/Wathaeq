@@ -13,6 +13,7 @@
 #![deny(unsafe_code)]
 
 mod close;
+mod forms;
 mod markup;
 mod paper;
 #[cfg(feature = "test-probe")]
@@ -413,6 +414,7 @@ pub struct Session {
     partial_pages: HashMap<usize, bool>,
     collapsed_outline: HashSet<usize>,
     markup: markup::MarkState,
+    forms: forms::FormState,
 }
 
 impl Session {
@@ -470,6 +472,7 @@ impl Session {
             partial_pages: HashMap::new(),
             collapsed_outline: HashSet::new(),
             markup: markup::MarkState::default(),
+            forms: forms::FormState::default(),
         };
         session.note_opened();
         session
@@ -3520,6 +3523,7 @@ fn bind_session_inner(
                 w.set_max_paper_width(max_w);
                 w.set_sizes(Rc::new(VecModel::from(metrics)).into());
                 w.set_partial_notice(false);
+                forms::sync(&w, &mut s);
             }
             for i in 0..versions.row_count() {
                 if let Some(v) = versions.row_data(i) {
@@ -3616,6 +3620,7 @@ fn bind_session_inner(
             }
             sync_organizer_ui(w, s);
             markup::sync(w, s);
+            forms::sync(w, s);
         })
     };
 

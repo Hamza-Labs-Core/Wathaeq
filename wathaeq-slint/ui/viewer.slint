@@ -16,6 +16,7 @@ import {
     AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
 } from "@maktab-kit/kit.slint";
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
+import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 
 export struct PageMetrics {
     w: float,
@@ -290,7 +291,9 @@ export component WathaeqViewer inherits Rectangle {
         || root.insert-source-path != root.applied-insert-source-path
         || root.insert-page-range != root.applied-insert-page-range
         || root.range-edit-dirty
-        || Markup.question != "";
+        || Markup.question != ""
+        // A value that does not fit its field is only on the screen.
+        || Forms.problem != "";
 
     out property <bool> has-unresolved-inline-edits:
         root.inline-editor-focused || root.inline-edit-dirty;
@@ -665,6 +668,19 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    // Bring a form field at this window position into view.
+    function reveal(top: length, tall: length) {
+        let y = top - book.absolute-position.y;
+        if y < 24px {
+            book.content-y = min(0px, book.content-y - y + 48px);
+        } else if y + tall > book.height - 24px {
+            book.content-y = max(
+                min(0px, book.height - book.content-height),
+                book.content-y - min(y - 48px, y + tall - book.height + 48px)
+            );
+        }
+    }
+
     function toggle-comments() {
         if Markup.open { Markup.commit(); }
         Markup.tool = 0;
@@ -789,6 +805,11 @@ export component WathaeqViewer inherits Rectangle {
             }
             if e.modifiers.control && (e.text == "0") {
                 root.zoom = 0;
+                return accept;
+            }
+            // Tab goes into the form.
+            if e.text == Key.Tab && !e.modifiers.shift && Forms.available && !root.organize-mode
+                && !root.update-installing && Forms.go(1) {
                 return accept;
             }
             if e.text == Key.PageDown {
@@ -1376,6 +1397,11 @@ export component WathaeqViewer inherits Rectangle {
             background: root.border-hairline;
         }
 
+        if Forms.bar && (Forms.available || Forms.note != "") && !root.organize-mode && root.pages > 0: FormBar {
+            rtl: root.rtl;
+            enabled: !root.update-installing;
+        }
+
         // What a change does to a signed file, or whether to save before closing.
         if Markup.question != "": QuestionBar {
             rtl: root.rtl;
@@ -1541,6 +1567,7 @@ export component WathaeqViewer inherits Rectangle {
                             pointer-event(e) => {
                                 if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
                                     keys.focus();
+                                    Forms.menu = false;
                                     self.dragging = true;
                                     self.down-x = self.mouse-x;
                                     self.down-y = self.mouse-y;
@@ -1576,8 +1603,32 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
                         }
+
+                        // Fields to fill in, in Tab order
+                        if Forms.available && Markup.tool == 0: Rectangle {
+                            for field in Forms.boxes(page-idx, Forms.version): FormField {
+                                box: field;
+                                scale: root.scale;
+                                enabled: !root.update-installing;
+                                rtl: root.rtl;
+                                x: field.x * root.scale * 1px;
+                                y: field.y * root.scale * 1px;
+                                width: field.w * root.scale * 1px;
+                                height: field.h * root.scale * 1px;
+                                origin-x: area.absolute-position.x;
+                                origin-y: area.absolute-position.y;
+                                reveal(top, tall) => { root.reveal(top, tall); }
+                            }
+                        }
                     }
                 }
+            }
+
+            if Forms.menu && Forms.focused >= 0 && !root.organize-mode: FormMenu {
+                width: 100%;
+                height: 100%;
+                rtl: root.rtl;
+                date: Forms.options.length == 0;
             }
 
             // Empty viewer welcome state when launched with no document (e.g. Start menu or update relaunch)

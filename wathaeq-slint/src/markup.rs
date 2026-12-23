@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wathaeq_core::{
-    EditNotice, Error, Mark, MarkId, MarkKind, NewMark, Quad, Rect, Result, NOTE_SIZE,
+    EditNotice, Error, FieldId, FieldValue, Mark, MarkId, MarkKind, NewMark, Quad, Rect, Result, NOTE_SIZE,
 };
 
 /// Smallest free area worth marking, in points.
@@ -44,13 +44,15 @@ pub(crate) struct MarkState {
     pub(crate) stale: HashMap<(usize, bool), Pixels>,
 }
 
-/// Current time as a PDF date in UTC.
-fn pdf_date() -> String {
-    let secs = SystemTime::now()
+/// Seconds since 1970, in UTC.
+fn now() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Civil date from days since 1970 (Howard Hinnant's algorithm).
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Year, month and day of a number of days since 1970 (Howard Hinnant's algorithm).
+pub(crate) fn civil(days: i64) -> (i32, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -60,6 +62,18 @@ fn pdf_date() -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
+    (year as i32, month as u32, day as u32)
+}
+
+pub(crate) fn today() -> (i32, u32, u32) {
+    civil(now().div_euclid(86_400))
+}
+
+/// Current time as a PDF date in UTC.
+fn pdf_date() -> String {
+    let now = now();
+    let (year, month, day) = civil(now.div_euclid(86_400));
+    let rest = now.rem_euclid(86_400);
     format!(
         "D:{year:04}{month:02}{day:02}{:02}{:02}{:02}Z",
         rest / 3600,
@@ -146,6 +160,7 @@ impl Session {
                 *slot = slot.rotate_left(5) ^ h.finish();
             }
         }
+        self.mix_form_looks(&mut looks);
         let untouched = self.edit.pages_untouched();
         let kept = untouched && self.markup.untouched && self.markup.looks.len() == pages;
         if kept {
@@ -441,7 +456,7 @@ fn shorten(text: &str) -> String {
 }
 
 /// Bring `model` in line with `rows` in place, so a card keeps the keyboard focus.
-fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+pub(crate) fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     while model.row_count() > rows.len() {
         model.remove(model.row_count() - 1);
     }
@@ -524,14 +539,28 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
 
 /// What a person asked for, kept while a question about a signed file is open.
 #[derive(Debug, Clone, PartialEq)]
-enum Action {
+pub(crate) enum Action {
     Selection(i32),
     Area(usize, i32, (f32, f32), (f32, f32)),
     Note(usize, Option<(f32, f32)>),
     Recolor(MarkId, [u8; 3]),
     Text(MarkId, String),
     Remove(MarkId),
+    Fill(FieldId, FieldValue),
+    ClearForm,
     Save(bool, bool),
+}
+
+/// Which question is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Asked {
+    /// What a change does to the signatures.
+    #[default]
+    Signed,
+    /// That filling in drops Adobe's copy of the form.
+    Copy,
+    /// What saving does to the signatures.
+    Save,
 }
 
 /// Why comments cannot be added, for the message bar.
@@ -619,11 +648,14 @@ pub(crate) struct Parts {
     pub save: Saver,
 }
 
-struct Desk {
-    parts: Parts,
-    weak: slint::Weak<ViewerWindow>,
+pub(crate) struct Desk {
+    pub(crate) parts: Parts,
+    pub(crate) weak: slint::Weak<ViewerWindow>,
     /// What waits for the answer, in the order it was asked for.
     pending: RefCell<Vec<Action>>,
+    asked: Cell<Asked>,
+    /// The person was told that filling in drops Adobe's copy of the form.
+    told_copy: Cell<bool>,
     /// The person was told what comments do to the signatures of this file.
     told: Cell<bool>,
 }
@@ -632,79 +664,102 @@ impl Desk {
     /// Keep `action` until the open question is answered.
     fn wait(&self, action: Action) {
         let mut pending = self.pending.borrow_mut();
-        let known = pending.iter().position(|old| match (old, &action) {
+        let known = pending.iter().rposition(|old| match (old, &action) {
             (Action::Text(old, _), Action::Text(new, _)) => old == new,
+            (Action::Fill(old, _), Action::Fill(new, _)) => old == new,
             (Action::Save(..), Action::Save(..)) => true,
             (old, new) => old == new,
         });
-        match known {
+        // A value typed after the form was cleared comes after that.
+        let cleared = pending.iter().rposition(|a| *a == Action::ClearForm);
+        match known.filter(|i| cleared.is_none_or(|c| *i >= c)) {
             Some(i) => pending[i] = action,
             None => pending.push(action),
         }
     }
 
-    fn ask(&self, win: &ViewerWindow, action: Action, question: &str, answer: &str) {
+    fn ask(&self, win: &ViewerWindow, asked: Asked, action: Action, question: &str) {
         self.wait(action);
+        self.asked.set(asked);
+        let answer = if win.get_rtl() { "متابعة" } else { "Continue" };
         let ui = win.global::<Markup>();
         ui.set_question_action(answer.into());
         ui.set_question(question.into());
     }
 
-    /// Do what was asked, after saying what it does to a signed file.
-    fn request(&self, action: Action) {
+    /// Do what was asked, after saying what it does to a signed file. False when a value did
+    /// not fit its field.
+    pub(crate) fn request(&self, action: Action) -> bool {
         // Showing the change would empty the editor.
         if !matches!(action, Action::Text(..)) {
             self.commit();
         }
-        self.request_now(action);
+        self.request_now(action)
     }
 
-    fn request_now(&self, action: Action) {
+    fn request_now(&self, action: Action) -> bool {
         let Some(win) = self.weak.upgrade() else {
-            return;
+            return false;
         };
         if self.parts.installing.load(Ordering::SeqCst) {
-            return;
+            return false;
+        }
+        // Said while the text can still be corrected, not after a question.
+        if !super::forms::fits(self, &win, &action) {
+            return false;
         }
         // The question already open covers this too, and a save must not overtake it.
         if !self.pending.borrow().is_empty() {
             self.wait(action);
-            return;
+            return true;
         }
+        let filling = matches!(action, Action::Fill(..) | Action::ClearForm);
         let rtl = win.get_rtl();
-        let (notice, dirty, pages) = {
+        let (notice, dirty, pages, copy) = {
             let s = self.parts.state.borrow();
+            let notice = match action {
+                Action::Save(compact, _) => s.edit.save_notice(compact),
+                _ if filling => s.edit.fill_notice(),
+                _ => s.edit.comment_notice(),
+            };
             (
-                s.edit.comment_notice(),
+                notice,
                 s.edit.is_dirty(),
                 !s.edit.pages_untouched(),
+                s.has_adobe_copy(),
             )
         };
         let signed = matches!(notice, EditNotice::Signed | EditNotice::Certified(_));
-        let go = if rtl { "متابعة" } else { "Continue" };
         match action {
             Action::Save(compact, _) => {
                 if signed && dirty && (compact || pages || !self.told.get()) {
                     let text = warning(notice, pages, compact, rtl);
-                    self.ask(&win, action, text, go);
-                    return;
+                    self.ask(&win, Asked::Save, action, text);
+                    return true;
                 }
             }
             _ if notice.is_refusal() => {
                 win.set_error_text(refusal(notice, rtl).into());
-                return;
+                return false;
             }
             _ if signed && !self.told.get() => {
                 let text = warning(notice, false, false, rtl);
-                self.ask(&win, action, text, go);
-                return;
+                self.ask(&win, Asked::Signed, action, text);
+                return true;
+            }
+            _ if filling && copy && !self.told_copy.get() => {
+                self.ask(&win, Asked::Copy, action, super::forms::copy_warning(rtl));
+                return true;
             }
             _ => {}
         }
-        self.run(&win, action);
+        self.run(&win, action)
     }
 
-    fn run(&self, win: &ViewerWindow, action: Action) {
+    fn run(&self, win: &ViewerWindow, action: Action) -> bool {
+        if matches!(action, Action::Fill(..) | Action::ClearForm) {
+            return super::forms::run(self, win, &action);
+        }
         let ui = win.global::<Markup>();
         let rtl = win.get_rtl();
         let author = ui.get_author().to_string();
@@ -718,7 +773,7 @@ impl Desk {
         };
         if let Action::Save(compact, decrypt) = action {
             (self.parts.save)(win, compact, decrypt);
-            return;
+            return true;
         }
         let mut s = self.parts.state.borrow_mut();
         let before = s.edit.was_repaired();
@@ -743,7 +798,7 @@ impl Desk {
                 replies = s.edit.replies(*id).len();
                 s.edit.delete_mark(*id).map(|()| true)
             }
-            Action::Save(..) => Ok(false),
+            Action::Fill(..) | Action::ClearForm | Action::Save(..) => Ok(false),
         };
         match result {
             Ok(changed) => {
@@ -776,6 +831,7 @@ impl Desk {
                 win.set_error_text(failure(&err, rtl).into());
             }
         }
+        true
     }
 
     /// Keep what is in the comment editor.
@@ -829,6 +885,8 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         parts,
         weak: win.as_weak(),
         pending: RefCell::new(Vec::new()),
+        asked: Cell::default(),
+        told_copy: Cell::new(false),
         told: Cell::new(false),
     });
 
@@ -956,23 +1014,33 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     ui.on_answer(move |answer| {
         let Some(win) = d.weak.upgrade() else { return };
         win.global::<Markup>().set_question("".into());
-        let mut waiting = d.pending.take().into_iter();
+        let waiting = d.pending.take();
+        let asked = d.asked.take();
         if answer == 0 {
-            if waiting.any(|a| matches!(a, Action::Text(..))) {
-                // Put the old words back, or the same question returns.
-                let mut s = d.parts.state.borrow_mut();
-                s.markup.edited = None;
-                sync(&win, &mut s);
-            }
+            // Put the old words back, or the same question returns.
+            let mut s = d.parts.state.borrow_mut();
+            s.markup.edited = None;
+            sync(&win, &mut s);
+            super::forms::put_back(&win, &mut s);
             return;
         }
-        let Some(first) = waiting.next() else { return };
-        if !matches!(first, Action::Save(..)) {
-            d.told.set(true);
+        match asked {
+            Asked::Signed => d.told.set(true),
+            Asked::Copy => d.told_copy.set(true),
+            Asked::Save => {}
         }
-        d.run(&win, first);
+        let mut answered = asked == Asked::Save;
+        let mut fits = true;
         for action in waiting {
-            d.request_now(action);
+            if matches!(action, Action::Save(..)) && !fits {
+                break;
+            }
+            // Only a save was agreed to for good. Anything else may bring one more question.
+            fits &= if std::mem::take(&mut answered) {
+                d.run(&win, action)
+            } else {
+                d.request_now(action)
+            };
         }
     });
     let d = Rc::clone(&desk);
@@ -986,18 +1054,26 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         }
     });
     let d = Rc::clone(&desk);
+    let filler = super::forms::bind(win, &desk, can_save);
+    let f = Rc::clone(&filler);
     win.on_organize_save(move |compact, decrypt| {
-        d.request(Action::Save(compact, decrypt));
+        if f.commit() {
+            d.request(Action::Save(compact, decrypt));
+        }
     });
     let d = Rc::clone(&desk);
-    win.on_finish_typing(move || d.commit());
+    let f = Rc::clone(&filler);
+    win.on_finish_typing(move || {
+        d.commit();
+        !f.commit()
+    });
     let d = Rc::clone(&desk);
     win.on_save_warning(move || {
         let Some(win) = d.weak.upgrade() else {
             return SharedString::new();
         };
         let s = d.parts.state.borrow();
-        let notice = s.edit.comment_notice();
+        let notice = s.edit.save_notice(win.get_save_compact());
         if !matches!(notice, EditNotice::Signed | EditNotice::Certified(_)) {
             return SharedString::new();
         }
@@ -1006,9 +1082,16 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     });
     let d = Rc::clone(&desk);
     win.on_save_answered(move |compact, decrypt| {
-        if let Some(win) = d.weak.upgrade() {
-            (d.parts.save)(&win, compact, decrypt);
+        let Some(win) = d.weak.upgrade() else {
+            return false;
+        };
+        d.commit();
+        // A change that waits for an answer is not in the file yet.
+        if !filler.settle() || !d.pending.borrow().is_empty() {
+            return false;
         }
+        (d.parts.save)(&win, compact, decrypt);
+        true
     });
 
     let state = Rc::clone(&desk.parts.state);

@@ -71,12 +71,12 @@ impl CloseGuard {
         if self.discard.take() {
             return CloseRequestResponse::HideWindow;
         }
-        ui.invoke_finish_typing();
+        let stuck = ui.invoke_finish_typing();
         if !ui.global::<Markup>().get_question().is_empty() {
-            // A comment still waits for an answer about a signed file.
+            // A change still waits for an answer about a signed file.
             return CloseRequestResponse::KeepWindowShown;
         }
-        if !has_changes(&ui) {
+        if !stuck && !has_changes(&ui) {
             return CloseRequestResponse::HideWindow;
         }
         show(&ui);
@@ -102,13 +102,14 @@ impl CloseGuard {
                 request_close(&ui);
             }
             CloseAnswer::Save => {
-                ui.invoke_save_answered(ui.get_save_compact(), ui.get_allow_decrypt_save());
+                let saved =
+                    ui.invoke_save_answered(ui.get_save_compact(), ui.get_allow_decrypt_save());
                 // Saving clears the changes only once the file is on disk. Until then the
                 // window stays, with the reason shown.
-                if has_changes(&ui) {
-                    ui.invoke_focus_viewer();
-                } else {
+                if saved && !has_changes(&ui) {
                     request_close(&ui);
+                } else {
+                    ui.invoke_focus_viewer();
                 }
             }
         }
