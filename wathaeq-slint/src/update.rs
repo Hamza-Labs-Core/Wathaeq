@@ -9,7 +9,7 @@
 //!   closes until all of them have agreed
 //! - Install-directory guards that keep saves and exports out of the managed installation folder
 
-use crate::{CloseAnswer, CloseQuestion, PageView, UpdatePhase, ViewerWindow};
+use crate::{CloseAnswer, CloseQuestion, Markup, PageView, UpdatePhase, ViewerWindow};
 use maktab_kit::update::{
     awake, clock, decode_hex, default_install_dir,
     peers::{self, Answer, Handoff, Initiator, Progress, Request, Stopped},
@@ -1007,13 +1007,26 @@ impl UpdateRuntime {
         if exporting {
             return;
         }
+        let question = ui.global::<CloseQuestion>();
+        if !question.get_open() {
+            // The words of an open note belong to the file as well.
+            ui.invoke_finish_typing();
+            if !ui.global::<Markup>().get_question().is_empty() {
+                // A comment still waits for an answer about a signed file.
+                if !question.get_updating() {
+                    question.set_updating(true);
+                    crate::close::raise(&ui);
+                }
+                return;
+            }
+        }
         let changes = crate::close::has_changes(&ui);
         if !changes && !has_unapplied(&ui) {
             self.agree_to_update();
             return;
         }
-        let question = ui.global::<CloseQuestion>();
         question.set_updating(true);
+        question.set_warning(ui.invoke_save_warning());
         question.set_unapplied(!changes);
         if !question.get_open() {
             question.set_open(true);
@@ -1040,7 +1053,8 @@ impl UpdateRuntime {
             }
             CloseAnswer::Save => {
                 ui.global::<CloseQuestion>().set_open(false);
-                ui.invoke_organize_save(ui.get_save_compact(), ui.get_allow_decrypt_save());
+                // The question carried the warning about a signed file.
+                ui.invoke_save_answered(ui.get_save_compact(), ui.get_allow_decrypt_save());
                 if crate::close::has_changes(&ui) {
                     // Not saved. The window stays, with the reason shown.
                     self.refuse_update();

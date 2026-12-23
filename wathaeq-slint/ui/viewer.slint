@@ -2,7 +2,9 @@
 // Wathaeq (وثائق) embeddable read-only PDF viewer component.
 // Built from the Wathaeq warm paper-and-ink design system (light & dark, EN LTR & AR RTL).
 
-import { LineEdit, ListView, Palette, ScrollView, Slider } from "std-widgets.slint";
+import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
+import { Slide } from "slide.slint";
+import { Across } from "across.slint";
 
 // The chrome colours come from the Maktab design tokens in Maktab-Kit, which every suite app
 // shares: a host compiles this file with the kit as its `maktab-kit` library (see the README).
@@ -13,6 +15,7 @@ import {
     Tokens, Accents, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, Tooltip,
     AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
 } from "@maktab-kit/kit.slint";
+import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
 
 export struct PageMetrics {
     w: float,
@@ -221,7 +224,9 @@ export component WathaeqViewer inherits Rectangle {
     in property <bool> can-redo: false;
     in-out property <bool> save-compact: false;
     in-out property <bool> allow-decrypt-save: false;
-    in-out property <string> watermark-text: "CONFIDENTIAL";
+    // The word before anything is typed, in the language of the window.
+    private property <string> first-watermark: root.rtl ? "سري" : "CONFIDENTIAL";
+    in-out property <string> watermark-text: root.first-watermark;
     in-out property <float> watermark-opacity: 0.25;
     in-out property <int> watermark-angle: 45;
     in-out property <bool> watermark-behind: false;
@@ -267,7 +272,7 @@ export component WathaeqViewer inherits Rectangle {
 
     // Explicit inline-editor focus & unapplied-edit tracking so update handoff never steals focus
     // (dropping IME preedit) or exits while inline text edits are unresolved.
-    private property <string> applied-watermark-text: "CONFIDENTIAL";
+    private property <string> applied-watermark-text: "";
     private property <string> applied-bates-prefix: "DOC-";
     private property <string> applied-label-prefix: "";
     private property <string> applied-insert-source-path: "";
@@ -279,12 +284,13 @@ export component WathaeqViewer inherits Rectangle {
     out property <bool> inline-editor-focused: TextInputInterface.text-input-focused;
 
     out property <bool> inline-edit-dirty:
-        root.watermark-text != root.applied-watermark-text
+        (root.watermark-text != root.applied-watermark-text && root.watermark-text != root.first-watermark)
         || root.bates-prefix != root.applied-bates-prefix
         || root.label-prefix != root.applied-label-prefix
         || root.insert-source-path != root.applied-insert-source-path
         || root.insert-page-range != root.applied-insert-page-range
-        || root.range-edit-dirty;
+        || root.range-edit-dirty
+        || Markup.question != "";
 
     out property <bool> has-unresolved-inline-edits:
         root.inline-editor-focused || root.inline-edit-dirty;
@@ -412,7 +418,11 @@ export component WathaeqViewer inherits Rectangle {
 
     private property <bool> compact: root.width < 760px;
     private property <length> gap: 18px;
-    private property <length> sidebar-w: root.sidebar-open ? (root.compact ? 184px : 224px) : 0px;
+    // The comments at the end side of the page. In a narrow window they take the sidebar's place.
+    private property <bool> comments-open: Markup.available && Markup.open && !root.organize-mode && root.pages > 0;
+    private property <length> comments-w: root.comments-open ? (root.compact ? 232px : 272px) : 0px;
+    private property <bool> show-sidebar: root.sidebar-open && !(root.compact && root.comments-open);
+    private property <length> sidebar-w: root.show-sidebar ? (root.compact ? 184px : 224px) : 0px;
     private property <length> inspector-w: (root.organize-mode && root.inspector-open) ? (root.compact ? 236px : 288px) : 0px;
     private property <int> grid-cols: root.compact ? 2 : 4;
     private property <length> card-w: 176px;
@@ -492,6 +502,8 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
     changed single-page-mode => { root.report(); }
+    // The comment editor closes, and its words are kept.
+    changed organize-mode => { Markup.commit(); }
     changed rtl => {
         // The kit's controls mirror their directional icons from `Tokens.rtl`.
         Tokens.rtl = root.rtl;
@@ -603,6 +615,11 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "signatures" { root.sidebar-open = true; root.sidebar-tab = 3; }
         else if id == "reader" { root.organize-mode = false; }
         else if id == "organize" { root.organize-mode = true; }
+        else if id == "comments" { if Markup.available { root.toggle-comments(); } }
+        else if id == "highlight" { root.mark(1); }
+        else if id == "underline" { root.mark(2); }
+        else if id == "strike" { root.mark(3); }
+        else if id == "note" { root.mark(4); }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
         else if id == "night-paper" { root.invert-paper = !root.invert-paper; }
         else if id == "theme" { root.dark = !root.dark; }
@@ -648,6 +665,22 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    function toggle-comments() {
+        if Markup.open { Markup.commit(); }
+        Markup.tool = 0;
+        Markup.open = !Markup.open;
+    }
+
+    // Mark with a tool from the keyboard or the command field.
+    function mark(tool: int) {
+        if !Markup.available || root.pages == 0 || root.update-installing || root.organize-mode { return; }
+        if tool == 4 {
+            Markup.place-note(max(0, root.current-page - 1), -1, -1);
+        } else {
+            Markup.press(tool);
+        }
+    }
+
     function step-rotation(ccw: bool) {
         if ccw {
             root.rotation = root.rotation <= 0 ? 270 : root.rotation - 90;
@@ -676,6 +709,30 @@ export component WathaeqViewer inherits Rectangle {
             }
             if e.modifiers.control && (e.text == "f" || e.text == "F" || e.text == "ب") {
                 query.focus();
+                return accept;
+            }
+            if e.modifiers.control && e.modifiers.shift {
+                if e.text == "h" || e.text == "H" || e.text == "ا" || e.text == "أ" {
+                    root.mark(1);
+                    return accept;
+                }
+                if e.text == "u" || e.text == "U" || e.text == "ع" || e.text == "÷" {
+                    root.mark(2);
+                    return accept;
+                }
+                if e.text == "x" || e.text == "X" || e.text == "ء" || e.text == "ْ" {
+                    root.mark(3);
+                    return accept;
+                }
+                if e.text == "m" || e.text == "M" || e.text == "ة" || e.text == "’" {
+                    root.mark(4);
+                    return accept;
+                }
+            }
+            if (e.text == Key.Delete || e.text == Key.Backspace) && root.comments-open
+                && Markup.selected >= 0 && !root.update-installing
+            {
+                Markup.remove(Markup.selected);
                 return accept;
             }
             if e.modifiers.control && (e.text == "c" || e.text == "C" || e.text == "ؤ") {
@@ -759,6 +816,19 @@ export component WathaeqViewer inherits Rectangle {
                     root.pending-link-url = "";
                     return accept;
                 }
+                if Markup.question != "" {
+                    Markup.answer(0);
+                    return accept;
+                }
+                if Markup.tool != 0 {
+                    Markup.tool = 0;
+                    return accept;
+                }
+                if Markup.selected >= 0 {
+                    Markup.select(-1);
+                    keys.focus();
+                    return accept;
+                }
             }
             return reject;
         }
@@ -774,7 +844,7 @@ export component WathaeqViewer inherits Rectangle {
             background: root.bg-toolbar;
             border-width: 0px;
 
-            HorizontalLayout {
+            Across {
                 x: 0px;
                 y: 0px;
                 width: parent.width;
@@ -787,7 +857,7 @@ export component WathaeqViewer inherits Rectangle {
                 alignment: space-between;
 
                 // Leading group: sidebar, app name and title (without a host title bar), mode
-                HorizontalLayout {
+                Across {
                     spacing: 6px;
                     alignment: start;
 
@@ -819,7 +889,7 @@ export component WathaeqViewer inherits Rectangle {
 
                     // Unsaved edits (the host title bar shows this itself)
                     if !root.hosted-chrome && root.dirty: StateIcon {
-                        y: (parent.height - self.height) / 2;
+                        cross-axis-self-alignment: center;
                         state: StateKind.unsaved;
                     }
 
@@ -831,7 +901,7 @@ export component WathaeqViewer inherits Rectangle {
                         border-width: 1px;
                         border-color: root.border-hairline;
 
-                        HorizontalLayout {
+                        Across {
                             padding: 1px;
                             spacing: 2px;
                             IconButton {
@@ -851,7 +921,7 @@ export component WathaeqViewer inherits Rectangle {
                 }
 
                 // Center group: Page nav + Zoom + View mode + Rotate + Search
-                HorizontalLayout {
+                Across {
                     spacing: 5px;
                     alignment: center;
 
@@ -863,7 +933,7 @@ export component WathaeqViewer inherits Rectangle {
                         border-width: 1px;
                         border-color: root.border-hairline;
 
-                        HorizontalLayout {
+                        Across {
                             padding-left: 1px;
                             padding-right: 1px;
                             spacing: 4px;
@@ -901,7 +971,7 @@ export component WathaeqViewer inherits Rectangle {
                         border-width: 1px;
                         border-color: root.border-hairline;
 
-                        HorizontalLayout {
+                        Across {
                             padding-left: 1px;
                             padding-right: 1px;
                             spacing: 2px;
@@ -990,6 +1060,7 @@ export component WathaeqViewer inherits Rectangle {
                     }
 
                     query := LineEdit {
+                        horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                         // Flexible so the wider Alexandria UI labels never push the trailing toolbar
                         // buttons off-screen, but never narrower than its whole placeholder.
                         min-width: root.compact ? 120px : 150px;
@@ -1016,7 +1087,7 @@ export component WathaeqViewer inherits Rectangle {
                 }
 
                 // Trailing group: protection, copy, theme, night paper, language, about
-                HorizontalLayout {
+                Across {
                     spacing: 4px;
                     alignment: end;
 
@@ -1031,6 +1102,17 @@ export component WathaeqViewer inherits Rectangle {
                             : (root.security-state == 1 ? root.accent-amber : root.accent-green);
                         text: root.security-text;
                         clicked => { root.security-popover-open = !root.security-popover-open; }
+                    }
+
+                    if Markup.available && !root.organize-mode && root.pages > 0 && root.width >= 900px: HighlightButton {
+                        rtl: root.rtl;
+                        enabled: !root.update-installing;
+                    }
+                    if Markup.available && !root.organize-mode && root.pages > 0: IconButton {
+                        icon: InsertIcons.comment;
+                        text: root.rtl ? "التعليقات" : "Comments";
+                        checked: Markup.open;
+                        clicked => { root.toggle-comments(); }
                     }
 
                     IconButton {
@@ -1079,7 +1161,7 @@ export component WathaeqViewer inherits Rectangle {
             height: 44px;
             background: root.bg-toolbar;
 
-            HorizontalLayout {
+            Across {
                 x: 0px;
                 y: 0px;
                 width: parent.width;
@@ -1092,11 +1174,12 @@ export component WathaeqViewer inherits Rectangle {
                 alignment: space-between;
 
                 // Selection range picker + quick presets (their names are the choice, so text)
-                HorizontalLayout {
+                Across {
                     spacing: 4px;
                     alignment: start;
 
                     range-input := LineEdit {
+                        horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                         width: root.compact ? 84px : 112px;
                         height: 28px;
                         enabled: !root.update-installing;
@@ -1152,7 +1235,7 @@ export component WathaeqViewer inherits Rectangle {
                 }
 
                 // Page actions: Undo/Redo, Rotate, Move, Insert Blank, Delete
-                HorizontalLayout {
+                Across {
                     spacing: 4px;
                     alignment: center;
 
@@ -1214,7 +1297,7 @@ export component WathaeqViewer inherits Rectangle {
                 }
 
                 // Inspector, save mode and decryption toggles, then the primary Save
-                HorizontalLayout {
+                Across {
                     spacing: 5px;
                     alignment: end;
 
@@ -1271,11 +1354,12 @@ export component WathaeqViewer inherits Rectangle {
                 padding-left: 12px;
                 padding-right: 12px;
                 spacing: 8px;
-                StateIcon {
+                if !root.rtl: StateIcon {
                     state: StateKind.warning;
                     text: root.truncation-notice;
                 }
                 Text {
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                     text: root.truncation-notice;
                     horizontal-stretch: 1;
                     color: Tokens.ink;
@@ -1284,7 +1368,29 @@ export component WathaeqViewer inherits Rectangle {
                     wrap: word-wrap;
                     accessible-label: root.truncation-notice;
                 }
+                if root.rtl: StateIcon {
+                    state: StateKind.warning;
+                    text: root.truncation-notice;
+                }
             }
+        }
+
+        if root.comments-open: MarkupBar {
+            rtl: root.rtl;
+            enabled: !root.update-installing;
+            can-undo: root.can-undo;
+            can-redo: root.can-redo;
+            undo => { root.organize-undo(); }
+            redo => { root.organize-redo(); }
+        }
+        if root.comments-open: Rectangle {
+            height: 1px;
+            background: root.border-hairline;
+        }
+
+        // What a change does to a signed file, or whether to save before closing.
+        if Markup.question != "": QuestionBar {
+            rtl: root.rtl;
         }
 
         // Safe link confirmation bar (when user clicks an external link in standalone mode)
@@ -1294,7 +1400,7 @@ export component WathaeqViewer inherits Rectangle {
                 : Tokens.focus.with-alpha(Tokens.dark ? 0.14 : 0.1);
             border-width: 1px;
             border-color: root.pending-link-warning ? root.accent-coral : root.accent-blue;
-            HorizontalLayout {
+            Across {
                 padding: 6px;
                 padding-left: 12px;
                 padding-right: 12px;
@@ -1305,6 +1411,7 @@ export component WathaeqViewer inherits Rectangle {
                     text: root.rtl ? "رابط غير آمن" : "Unsafe link";
                 }
                 Text {
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                     horizontal-stretch: 1;
                     text: (root.rtl ? "فتح رابط خارجي: " : "Open external link: ")
                         + (root.pending-link-host != "" ? root.pending-link-host : root.pending-link-url);
@@ -1314,7 +1421,7 @@ export component WathaeqViewer inherits Rectangle {
                     vertical-alignment: center;
                     overflow: elide;
                 }
-                HorizontalLayout {
+                Across {
                     spacing: 6px;
                     // The bar's primary action keeps its label; Cancel is an icon.
                     IconLabelButton {
@@ -1347,6 +1454,7 @@ export component WathaeqViewer inherits Rectangle {
                 padding-left: 12px;
                 padding-right: 12px;
                 Text {
+                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                     text: root.error-text;
                     color: Tokens.err-ink;
                     font-size: 12px;
@@ -1363,8 +1471,8 @@ export component WathaeqViewer inherits Rectangle {
             // Main scrollable PDF canvas (Continuous or Single-Page — visible in Reader mode)
             book := ListView {
                 visible: !root.organize-mode;
-                x: root.rtl ? 0px : root.sidebar-w;
-                width: max(0px, parent.width - root.sidebar-w);
+                x: root.rtl ? root.comments-w : root.sidebar-w;
+                width: max(0px, parent.width - root.sidebar-w - root.comments-w);
                 height: max(0px, parent.height - (pan-bar.visible ? pan-bar.height : 0px));
 
                 for page[i] in (root.single-page-mode ? (root.pages > 0 ? 1 : 0) : root.pages): Rectangle {
@@ -1413,11 +1521,36 @@ export component WathaeqViewer inherits Rectangle {
                             background: mark.active ? #f8dc69aa : #1676b64d;
                         }
 
+                        // The selected comment
+                        for box in Markup.boxes(page-idx, Markup.version + root.rotation): Rectangle {
+                            x: box.x * root.scale * 1px - 2px;
+                            y: box.y * root.scale * 1px - 2px;
+                            width: box.w * root.scale * 1px + 4px;
+                            height: box.h * root.scale * 1px + 4px;
+                            border-radius: 3px;
+                            border-width: 2px;
+                            border-color: Tokens.focus;
+                        }
+                        // The area being marked
+                        if hit.boxing: Rectangle {
+                            x: min(hit.down-x, hit.mouse-x);
+                            y: min(hit.down-y, hit.mouse-y);
+                            width: abs(hit.mouse-x - hit.down-x);
+                            height: abs(hit.mouse-y - hit.down-y);
+                            border-width: 1px;
+                            border-color: Tokens.focus;
+                            background: Markup.colors[Markup.chosen[Markup.tool]].with-alpha(0.4);
+                        }
+
                         // Pointer interaction for selection & link clicks
                         hit := TouchArea {
+                            private property <bool> marking: Markup.tool > 0 && !root.update-installing;
+                            // Drawing a free area, because the drag began away from text.
+                            property <bool> boxing: false;
+                            mouse-cursor: self.marking ? crosshair : default;
                             private property <bool> dragging: false;
-                            private property <length> down-x: 0px;
-                            private property <length> down-y: 0px;
+                            property <length> down-x: 0px;
+                            property <length> down-y: 0px;
                             pointer-event(e) => {
                                 if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
                                     keys.focus();
@@ -1425,16 +1558,33 @@ export component WathaeqViewer inherits Rectangle {
                                     self.down-x = self.mouse-x;
                                     self.down-y = self.mouse-y;
                                     root.current-page = page-idx + 1;
+                                    self.boxing = self.marking && Markup.tool != 4
+                                        && !Markup.on-text(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
                                     root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, false);
                                 } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging {
                                     self.dragging = false;
-                                    if abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px {
-                                        root.activate(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
+                                    if self.marking {
+                                        if Markup.tool == 4 {
+                                            Markup.place-note(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
+                                        } else if self.boxing {
+                                            self.boxing = false;
+                                            Markup.free(
+                                                page-idx, Markup.tool,
+                                                self.down-x / 1px / root.scale, self.down-y / 1px / root.scale,
+                                                self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale
+                                            );
+                                        } else {
+                                            Markup.mark-dragged(Markup.tool);
+                                        }
+                                    } else if abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px {
+                                        if !Markup.available || !Markup.pick(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale) {
+                                            root.activate(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
+                                        }
                                     }
                                 }
                             }
                             moved => {
-                                if self.dragging {
+                                if self.dragging && !self.boxing && !(self.marking && Markup.tool == 4) {
                                     root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, true);
                                 }
                             }
@@ -1485,9 +1635,10 @@ export component WathaeqViewer inherits Rectangle {
                             horizontal-alignment: center;
                             wrap: word-wrap;
                         }
-                        HorizontalLayout {
+                        Across {
                             spacing: 6px;
                             open-path-input := LineEdit {
+                                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                                 horizontal-stretch: 1;
                                 height: 32px;
                                 enabled: !root.update-installing;
@@ -1525,7 +1676,10 @@ export component WathaeqViewer inherits Rectangle {
                 width: book.width;
                 height: 22px;
                 background: root.bg-toolbar;
-                pan := Slider {
+                pan := Slide {
+                    label: root.rtl ? "التحريك أفقيًا" : "Scroll sideways";
+                    filled: false;
+                    from-right: false;
                     x: 12px;
                     width: max(0px, parent.width - 24px);
                     height: 22px;
@@ -1536,7 +1690,7 @@ export component WathaeqViewer inherits Rectangle {
             }
 
             // Collapsible Sidebar: Thumbnails | Outline | Attachments | Signatures (Reader mode)
-            if !root.organize-mode && root.sidebar-open: Rectangle {
+            if !root.organize-mode && root.show-sidebar: Rectangle {
                 x: root.rtl ? parent.width - root.sidebar-w : 0px;
                 width: root.sidebar-w;
                 height: parent.height;
@@ -1551,10 +1705,10 @@ export component WathaeqViewer inherits Rectangle {
                     Rectangle {
                         height: 36px;
                         background: root.bg-sidebar;
-                        HorizontalLayout {
+                        Across {
                             padding: 4px;
                             spacing: 2px;
-                            alignment: root.rtl ? LayoutAlignment.end : LayoutAlignment.start;
+                            alignment: start;
                             IconButton {
                                 icon: NavIcons.thumbnails;
                                 text: root.rtl ? "مصغرات الصفحات" : "Page thumbnails";
@@ -1605,45 +1759,48 @@ export component WathaeqViewer inherits Rectangle {
                                 spacing: 4px;
                                 alignment: center;
 
-                                Rectangle {
-                                    width: 108px;
-                                    height: 132px;
-                                    border-radius: 4px;
-                                    background: root.bg-thumb;
-                                    border-width: root.current-page == i + 1 ? 2px : 1px;
-                                    border-color: root.current-page == i + 1 ? root.accent-label : root.border-thumb;
-                                    clip: true;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 108px;
+                                        height: 132px;
+                                        border-radius: 4px;
+                                        background: root.bg-thumb;
+                                        border-width: root.current-page == i + 1 ? 2px : 1px;
+                                        border-color: root.current-page == i + 1 ? root.accent-label : root.border-thumb;
+                                        clip: true;
 
-                                    Image {
-                                        width: parent.width;
-                                        height: parent.height;
-                                        source: root.raster(
+                                        Image {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            source: root.raster(
+                                                i,
+                                                0.30 * root.dpr,
+                                                true,
+                                                2 * i + 1 < root.versions.length ? root.versions[2 * i + 1] : 0
+                                            );
+                                            image-fit: contain;
+                                        }
+
+                                        // Partial page warning pill on thumbnail (synced with page partial state)
+                                        if root.partial(
                                             i,
-                                            0.30 * root.dpr,
+                                            0.22 * root.dpr,
                                             true,
                                             2 * i + 1 < root.versions.length ? root.versions[2 * i + 1] : 0
-                                        );
-                                        image-fit: contain;
-                                    }
-
-                                    // Partial page warning pill on thumbnail (synced with page partial state)
-                                    if root.partial(
-                                        i,
-                                        0.22 * root.dpr,
-                                        true,
-                                        2 * i + 1 < root.versions.length ? root.versions[2 * i + 1] : 0
-                                    ): Rectangle {
-                                        x: 4px;
-                                        y: 4px;
-                                        width: 22px;
-                                        height: 22px;
-                                        border-radius: 11px;
-                                        background: Tokens.popover;
-                                        border-width: 1px;
-                                        border-color: Tokens.warn-ink;
-                                        StateIcon {
-                                            state: StateKind.warning;
-                                            text: root.incomplete-text(i);
+                                        ): Rectangle {
+                                            x: 4px;
+                                            y: 4px;
+                                            width: 22px;
+                                            height: 22px;
+                                            border-radius: 11px;
+                                            background: Tokens.popover;
+                                            border-width: 1px;
+                                            border-color: Tokens.warn-ink;
+                                            StateIcon {
+                                                state: StateKind.warning;
+                                                text: root.incomplete-text(i);
+                                            }
                                         }
                                     }
                                 }
@@ -1724,7 +1881,7 @@ export component WathaeqViewer inherits Rectangle {
                             VerticalLayout {
                                 padding: 8px;
                                 spacing: 2px;
-                                HorizontalLayout {
+                                Across {
                                     spacing: 4px;
                                     if file.warning: StateIcon {
                                         state: StateKind.warning;
@@ -1740,6 +1897,7 @@ export component WathaeqViewer inherits Rectangle {
                                     }
                                 }
                                 Text {
+                                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                                     text: file.detail;
                                     font-size: 10px;
                                     color: root.ink-muted;
@@ -1758,7 +1916,7 @@ export component WathaeqViewer inherits Rectangle {
                             VerticalLayout {
                                 padding: 8px;
                                 spacing: 2px;
-                                HorizontalLayout {
+                                Across {
                                     spacing: 4px;
                                     // Never a check for a signature that was not verified.
                                     StateIcon {
@@ -1780,12 +1938,14 @@ export component WathaeqViewer inherits Rectangle {
                                     }
                                 }
                                 Text {
+                                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                                     text: root.signature-state(sig.verified, sig.whole-doc);
                                     font-size: 10px;
                                     color: root.ink-secondary;
                                     overflow: elide;
                                 }
                                 if sig.detail != "": Text {
+                                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                                     text: sig.detail;
                                     font-size: 10px;
                                     color: root.ink-muted;
@@ -1795,6 +1955,15 @@ export component WathaeqViewer inherits Rectangle {
                         }
                     }
                 }
+            }
+
+            if root.comments-open: CommentsPanel {
+                x: root.rtl ? 0px : parent.width - root.comments-w;
+                width: root.comments-w;
+                height: parent.height;
+                rtl: root.rtl;
+                enabled: !root.update-installing;
+                done => { keys.focus(); }
             }
 
             // Phase 2 Spacious Page Organizer Grid Viewport (visible in Organize mode)
@@ -1817,13 +1986,13 @@ export component WathaeqViewer inherits Rectangle {
                     y: 12px;
                     width: max(0px, parent.width - 48px);
                     height: 26px;
-                    HorizontalLayout {
+                    Across {
                         alignment: space-between;
                         Rectangle {
                             height: 24px;
                             border-radius: 12px;
                             background: root.accent-blue-soft;
-                            HorizontalLayout {
+                            Across {
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 Text {
@@ -1838,7 +2007,7 @@ export component WathaeqViewer inherits Rectangle {
                             }
                         }
                         StateIcon {
-                            y: (parent.height - self.height) / 2;
+                            cross-axis-self-alignment: center;
                             state: root.dirty ? StateKind.unsaved : StateKind.saved;
                             text: root.dirty
                                 ? (root.rtl ? "تعديلات غير محفوظة" : "Unsaved changes")
@@ -1957,7 +2126,7 @@ export component WathaeqViewer inherits Rectangle {
                             background: Tokens.popover;
                             border-width: 1px;
                             border-color: root.border-hairline;
-                            HorizontalLayout {
+                            Across {
                                 padding: 2px;
                                 spacing: 2px;
                                 alignment: center;
@@ -1985,7 +2154,7 @@ export component WathaeqViewer inherits Rectangle {
                     }
 
                     // Page label chip + physical page index + rotation badge
-                    HorizontalLayout {
+                    Across {
                         x: 0px;
                         y: 220px;
                         width: parent.width;
@@ -1999,7 +2168,7 @@ export component WathaeqViewer inherits Rectangle {
                             background: card.selected ? root.accent-blue : root.bg-chip;
                             border-width: 1px;
                             border-color: card.selected ? root.accent-blue : root.border-hairline;
-                            HorizontalLayout {
+                            Across {
                                 padding-left: 7px;
                                 padding-right: 7px;
                                 Text {
@@ -2043,6 +2212,7 @@ export component WathaeqViewer inherits Rectangle {
                         spacing: 12px;
 
                         Text {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             text: root.rtl ? "العلامة المائية والترقيم والتصدير" : "Overlays & Export";
                             font-size: 13px;
                             font-weight: 700;
@@ -2051,19 +2221,21 @@ export component WathaeqViewer inherits Rectangle {
 
                         // Watermark section
                         Text {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             text: root.rtl ? "علامة مائية" : "Watermark";
                             font-size: 11px;
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
                         wm-input := LineEdit {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
                             text <=> root.watermark-text;
                             placeholder-text: root.rtl ? "نص العلامة المائية" : "Watermark text";
                             accessible-label: root.rtl ? "نص العلامة المائية" : "Watermark text";
                         }
-                        HorizontalLayout {
+                        Across {
                             alignment: space-between;
                             Text {
                                 text: root.rtl ? "درجة العتامة" : "Opacity";
@@ -2077,13 +2249,15 @@ export component WathaeqViewer inherits Rectangle {
                                 color: root.ink-primary;
                             }
                         }
-                        Slider {
+                        Slide {
+                            label: root.rtl ? "درجة العتامة" : "Opacity";
                             minimum: 0.05;
                             maximum: 1.0;
                             enabled: !root.update-installing;
                             value <=> root.watermark-opacity;
                         }
-                        HorizontalLayout {
+                        Across {
+                            alignment: start;
                             spacing: 4px;
                             ToolBtn {
                                 label: "-45°";
@@ -2121,7 +2295,8 @@ export component WathaeqViewer inherits Rectangle {
                                 checked <=> root.watermark-tile;
                             }
                         }
-                        HorizontalLayout {
+                        Across {
+                            alignment: start;
                             spacing: 6px;
                             IconLabelButton {
                                 icon: InsertIcons.stamp;
@@ -2156,25 +2331,29 @@ export component WathaeqViewer inherits Rectangle {
 
                         // Bates numbering section
                         Text {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             text: root.rtl ? "ترقيم بيتس (Bates)" : "Bates Numbering";
                             font-size: 11px;
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
                         bates-input := LineEdit {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
                             text <=> root.bates-prefix;
                             placeholder-text: "DOC-";
                             accessible-label: root.rtl ? "بادئة ترقيم بيتس" : "Bates prefix";
                         }
-                        IconLabelButton {
-                            icon: InsertIcons.page-numbers;
-                            enabled: !root.update-installing;
-                            label: root.rtl ? "تطبيق ترقيم بيتس" : "Apply Bates Stamp";
-                            clicked => {
-                                if !root.update-installing {
-                                    root.organize-apply-bates(root.bates-prefix, root.bates-start);
+                        Across {
+                            IconLabelButton {
+                                icon: InsertIcons.page-numbers;
+                                enabled: !root.update-installing;
+                                label: root.rtl ? "تطبيق ترقيم بيتس" : "Apply Bates Stamp";
+                                clicked => {
+                                    if !root.update-installing {
+                                        root.organize-apply-bates(root.bates-prefix, root.bates-start);
+                                    }
                                 }
                             }
                         }
@@ -2183,6 +2362,7 @@ export component WathaeqViewer inherits Rectangle {
 
                         // Interactive 4-Edge Visual Crop Box & Uniform Inset section
                         Text {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             text: root.rtl ? "قص بصري للصفحات" : "Visual Page Crop";
                             font-size: 11px;
                             font-weight: 600;
@@ -2408,14 +2588,17 @@ export component WathaeqViewer inherits Rectangle {
                             }
                         }
                         Text {
-                            text: "L " + Math.round(root.crop-left * 100) + "% · T "
-                                + Math.round(root.crop-top * 100) + "% · R "
-                                + Math.round((1.0 - root.crop-right) * 100) + "% · B "
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                            text: (root.rtl ? "يسار " : "Left ") + Math.round(root.crop-left * 100)
+                                + (root.rtl ? "% · أعلى " : "% · Top ") + Math.round(root.crop-top * 100)
+                                + (root.rtl ? "% · يمين " : "% · Right ") + Math.round((1.0 - root.crop-right) * 100)
+                                + (root.rtl ? "% · أسفل " : "% · Bottom ")
                                 + Math.round((1.0 - root.crop-bottom) * 100) + "%";
                             font-size: 10px;
                             color: root.ink-muted;
                         }
-                        HorizontalLayout {
+                        Across {
+                            alignment: start;
                             spacing: 6px;
                             IconLabelButton {
                                 icon: EditIcons.crop;
@@ -2442,7 +2625,7 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
                         }
-                        HorizontalLayout {
+                        Across {
                             alignment: space-between;
                             Text {
                                 text: root.rtl ? "هامش موحّد" : "Uniform Inset";
@@ -2456,29 +2639,35 @@ export component WathaeqViewer inherits Rectangle {
                                 color: root.ink-primary;
                             }
                         }
-                        Slider {
+                        Slide {
+                            label: root.rtl ? "هامش موحّد" : "Uniform Inset";
+                            step: 1;
                             minimum: 0.0;
                             maximum: 144.0;
                             enabled: !root.update-installing;
                             value <=> root.crop-margin-pt;
                         }
-                        IconLabelButton {
-                            icon: FormatIcons.margins;
-                            enabled: !root.update-installing;
-                            label: root.rtl ? "قص بالهامش الموحّد" : "Apply Uniform Margin";
-                            clicked => { root.organize-crop-margins(root.crop-margin-pt); }
+                        Across {
+                            IconLabelButton {
+                                icon: FormatIcons.margins;
+                                enabled: !root.update-installing;
+                                label: root.rtl ? "قص بالهامش الموحّد" : "Apply Uniform Margin";
+                                clicked => { root.organize-crop-margins(root.crop-margin-pt); }
+                            }
                         }
 
                         Rectangle { height: 1px; background: root.border-hairline; }
 
                         // Cross-Document Insert & Merge Order section
                         Text {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             text: root.rtl ? "إدراج ودمج مستندات" : "Insert & Merge Documents";
                             font-size: 11px;
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
                         insert-path-input := LineEdit {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
                             text <=> root.insert-source-path;
@@ -2486,13 +2675,15 @@ export component WathaeqViewer inherits Rectangle {
                             accessible-label: root.rtl ? "مسار ملف الإدراج أو الدمج" : "Insert or merge file path";
                         }
                         insert-range-input := LineEdit {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 28px;
                             enabled: !root.update-installing;
                             text <=> root.insert-page-range;
                             placeholder-text: root.rtl ? "نطاق صفحات اختياري (مثال: 1-3)" : "Optional page range (e.g. 1-3)";
                             accessible-label: root.rtl ? "نطاق صفحات الإدراج" : "Insert page range";
                         }
-                        HorizontalLayout {
+                        Across {
+                            alignment: start;
                             spacing: 6px;
                             IconLabelButton {
                                 icon: AppIcons.import;
@@ -2524,7 +2715,7 @@ export component WathaeqViewer inherits Rectangle {
                             border-radius: 4px;
                             background: row-drag.dragging ? root.accent-blue-soft : transparent;
 
-                            HorizontalLayout {
+                            Across {
                                 spacing: 4px;
                                 padding-left: 4px;
                                 padding-right: 2px;
@@ -2572,7 +2763,8 @@ export component WathaeqViewer inherits Rectangle {
                                         vertical-alignment: center;
                                     }
                                 }
-                                HorizontalLayout {
+                                Across {
+                                    alignment: start;
                                     spacing: 2px;
                                     IconButton {
                                         icon: EditIcons.move-up;
@@ -2596,23 +2788,27 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
                         }
-                        if root.merge-sources.length > 0: IconLabelButton {
-                            icon: EditIcons.merge;
-                            enabled: !root.update-installing;
-                            label: root.rtl ? "دمج الملفات بالترتيب" : "Merge Queued In Order";
-                            clicked => { root.organize-merge-apply(); }
+                        if root.merge-sources.length > 0: Across {
+                            IconLabelButton {
+                                icon: EditIcons.merge;
+                                enabled: !root.update-installing;
+                                label: root.rtl ? "دمج الملفات بالترتيب" : "Merge Queued In Order";
+                                clicked => { root.organize-merge-apply(); }
+                            }
                         }
 
                         Rectangle { height: 1px; background: root.border-hairline; }
 
                         // Interactive Page Labels section
                         Text {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             text: root.rtl ? "تسميات الصفحات" : "Page Labels";
                             font-size: 11px;
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
-                        HorizontalLayout {
+                        Across {
+                            alignment: start;
                             spacing: 4px;
                             ToolBtn {
                                 label: "1,2";
@@ -2644,19 +2840,22 @@ export component WathaeqViewer inherits Rectangle {
                             }
                         }
                         label-prefix-input := LineEdit {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
                             text <=> root.label-prefix;
                             placeholder-text: root.rtl ? "بادئة اختيارية (مثال: ص-)" : "Optional prefix (e.g. A-)";
                             accessible-label: root.rtl ? "بادئة تسميات الصفحات" : "Page label prefix";
                         }
-                        IconLabelButton {
-                            icon: InsertIcons.label;
-                            enabled: !root.update-installing;
-                            label: root.rtl ? "تطبيق التسميات" : "Apply Page Labels";
-                            clicked => {
-                                if !root.update-installing {
-                                    root.organize-set-labels(root.label-style, root.label-prefix);
+                        Across {
+                            IconLabelButton {
+                                icon: InsertIcons.label;
+                                enabled: !root.update-installing;
+                                label: root.rtl ? "تطبيق التسميات" : "Apply Page Labels";
+                                clicked => {
+                                    if !root.update-installing {
+                                        root.organize-set-labels(root.label-style, root.label-prefix);
+                                    }
                                 }
                             }
                         }
@@ -2665,12 +2864,14 @@ export component WathaeqViewer inherits Rectangle {
 
                         // Export Images section
                         Text {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             text: root.rtl ? "تصدير الصفحات كصور" : "Export Pages as Images";
                             font-size: 11px;
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
-                        HorizontalLayout {
+                        Across {
+                            alignment: start;
                             spacing: 4px;
                             ToolBtn {
                                 label: "PNG";
@@ -2694,7 +2895,8 @@ export component WathaeqViewer inherits Rectangle {
                                 clicked => { if !root.update-installing { root.export-format = 2; } }
                             }
                         }
-                        HorizontalLayout {
+                        Across {
+                            alignment: start;
                             spacing: 4px;
                             ToolBtn {
                                 label: "72";
@@ -2725,7 +2927,8 @@ export component WathaeqViewer inherits Rectangle {
                                 clicked => { if !root.update-installing { root.export-dpi = 600; } }
                             }
                         }
-                        HorizontalLayout {
+                        Across {
+                            alignment: start;
                             spacing: 6px;
                             IconButton {
                                 icon: FormatIcons.transparent;
@@ -2742,19 +2945,21 @@ export component WathaeqViewer inherits Rectangle {
                                 checked <=> root.export-grayscale;
                             }
                         }
-                        IconLabelButton {
-                            icon: AppIcons.export;
-                            label: root.rtl ? "تصدير الصور" : "Export Images";
-                            primary: true;
-                            enabled: !root.update-installing;
-                            size: 32px;
-                            clicked => {
-                                root.organize-export-images(
-                                    root.export-format,
-                                    root.export-dpi,
-                                    root.export-transparent,
-                                    root.export-grayscale
-                                );
+                        Across {
+                            IconLabelButton {
+                                icon: AppIcons.export;
+                                label: root.rtl ? "تصدير الصور" : "Export Images";
+                                primary: true;
+                                enabled: !root.update-installing;
+                                size: 32px;
+                                clicked => {
+                                    root.organize-export-images(
+                                        root.export-format,
+                                        root.export-dpi,
+                                        root.export-transparent,
+                                        root.export-grayscale
+                                    );
+                                }
                             }
                         }
                     }
@@ -2783,12 +2988,14 @@ export component WathaeqViewer inherits Rectangle {
                         padding: 16px;
                         spacing: 10px;
                         Text {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             text: root.rtl ? "المستند محمي بكلمة مرور" : "Password-Protected Document";
                             font-size: 14px;
                             font-weight: 700;
                             color: root.ink-primary;
                         }
                         pw-input := LineEdit {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             input-type: InputType.password;
                             enabled: !root.update-installing;
                             placeholder-text: root.rtl ? "أدخل كلمة المرور" : "Enter document password";
@@ -2799,12 +3006,13 @@ export component WathaeqViewer inherits Rectangle {
                             }
                         }
                         if root.password-error != "": Text {
+                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             text: root.password-error;
                             font-size: 11px;
                             color: root.accent-coral;
                             wrap: word-wrap;
                         }
-                        HorizontalLayout {
+                        Across {
                             alignment: end;
                             spacing: 6px;
                             // The dialog's primary action keeps its label.
@@ -2834,7 +3042,7 @@ export component WathaeqViewer inherits Rectangle {
                 drop-shadow-offset-y: 3px;
                 drop-shadow-color: #00000022;
 
-                HorizontalLayout {
+                Across {
                     padding-left: 12px;
                     padding-right: 12px;
                     alignment: center;
@@ -2867,7 +3075,7 @@ export component WathaeqViewer inherits Rectangle {
                     padding: 14px;
                     spacing: 8px;
 
-                    HorizontalLayout {
+                    Across {
                         alignment: space-between;
                         Text {
                             text: root.rtl ? "حماية المستند" : "Document Protection";
@@ -2885,6 +3093,7 @@ export component WathaeqViewer inherits Rectangle {
                     }
 
                     Text {
+                        horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                         text: root.security-summary;
                         font-size: 11px;
                         color: root.ink-secondary;
@@ -2903,7 +3112,7 @@ export component WathaeqViewer inherits Rectangle {
             height: 26px;
             background: root.bg-toolbar;
 
-            HorizontalLayout {
+            Across {
                 x: 0px;
                 y: 0px;
                 width: parent.width;
@@ -2919,11 +3128,11 @@ export component WathaeqViewer inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                HorizontalLayout {
+                Across {
                     spacing: 6px;
                     // The safe mode is a state: an icon with a tooltip. The zoom is content.
-                    StateIcon {
-                        y: (parent.height - self.height) / 2;
+                    if !Markup.available: StateIcon {
+                        cross-axis-self-alignment: center;
                         state: StateKind.custom;
                         icon: StateIcons.read-only;
                         color: root.ink-muted;

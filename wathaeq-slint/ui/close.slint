@@ -11,20 +11,23 @@ export global CloseQuestion {
     in-out property <bool> updating;
     // Saving would not help: queued files or typed text are not in the document yet.
     in-out property <bool> unapplied;
+    // What saving does to a signed or certified file.
+    in property <string> warning;
     callback answer(CloseAnswer);
     out property <string> text: root.unapplied
         ? (Tokens.rtl ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد. هل تريد التحديث على أي حال؟"
                       : "Some files or text are not in the document yet. Update anyway?")
-        : root.updating
-        ? (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
-        : (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?");
+        : (root.updating
+            ? (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
+            : (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?"))
+        + (self.warning == "" ? "" : " " + self.warning);
 }
 
 export component CloseBar inherits Rectangle {
     // Someone is typing in a field: taking the focus would drop letters not yet accepted.
     in property <bool> typing;
 
-    height: CloseQuestion.open ? 42px : 0px;
+    height: !CloseQuestion.open ? 0px : CloseQuestion.warning == "" ? 42px : 58px;
     clip: true;
     if CloseQuestion.open: FocusScope {
         width: 100%;
@@ -68,6 +71,7 @@ export component CloseBar inherits Rectangle {
                 font-weight: 500;
                 horizontal-alignment: Tokens.rtl ? right : left;
                 vertical-alignment: center;
+                wrap: word-wrap;
                 overflow: elide;
             }
             first := IconLabelButton {
