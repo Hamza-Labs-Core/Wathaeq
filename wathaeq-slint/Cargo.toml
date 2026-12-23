@@ -10,6 +10,8 @@ license.workspace = true
 default = ["desktop-clipboard"]
 # Desktop clipboard fallback (`arboard`). Mobile hosts disable this and handle `copy-text`.
 desktop-clipboard = ["dep:arboard"]
+# Bring a desktop window to the front when an update asks about its changes.
+winit = ["slint/unstable-winit-030", "maktab-kit/winit"]
 # Exposes worker/testing hooks for workspace tests. Not for external hosts.
 test-probe = []
 

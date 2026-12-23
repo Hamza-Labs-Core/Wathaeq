@@ -233,8 +233,8 @@ fn turned_boxes_comb_cells_and_damaged_settings_are_drawn() {
     );
     let mut edit = open(&bytes);
     assert_eq!(fill(&mut edit, "turned", text("sideways")), Ok(true));
-    assert_eq!(fill(&mut edit, "cells", text("12345")), Ok(true));
-    assert_eq!(field(&edit.form().fields, "cells").text, "1234", "no more than fit");
+    assert_eq!(fill(&mut edit, "cells", text("12345")), Err(FieldProblem::TooLong(4)));
+    assert_eq!(fill(&mut edit, "cells", text("1234")), Ok(true));
     assert_eq!(fill(&mut edit, "odd", text("ok")), Ok(true));
     assert_eq!(fill(&mut edit, "tiny", text(&"many words ".repeat(400))), Ok(true));
     let out = edit.save_bytes(SaveMode::Incremental).unwrap();
@@ -325,4 +325,80 @@ fn broken_forms_are_read_without_trouble() {
     fill(&mut edit, "loop", text("fine")).unwrap();
     fill(&mut edit, "empty", FieldValue::Items(vec![0, 99])).unwrap();
     edit.save_bytes(SaveMode::Incremental).unwrap();
+}
+
+#[test]
+fn a_list_in_any_script_can_be_chosen_from_and_saved() {
+    let bytes = form(
+        "",
+        "",
+        1,
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Ch /T (country) /Rect [20 60 220 120] \
+             /Opt [(Egypt) <FEFF0420043E044104410438044F>] >>",
+        ],
+    );
+    let mut edit = open(&bytes);
+    // The bundled font of the app, which has no Cyrillic letters.
+    let bundled: Arc<[u8]> = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../wathaeq-slint/assets/fonts/Alexandria-UI.ttf"),
+    )
+    .unwrap()
+    .into();
+    let id = field(&edit.form().fields, "country").id;
+    // Taken or refused with a reason, it must never stop the file from being saved.
+    let _ = edit.fill_field(id, FieldValue::Items(vec![0]), &bundled).unwrap();
+    assert!(edit.live_document().is_ok());
+    assert!(edit.save_bytes(SaveMode::Incremental).is_ok());
+}
+
+#[test]
+fn a_shared_list_of_choices_is_not_copied_for_every_field() {
+    const FIELDS: usize = 200;
+    let mut objects: Vec<String> = (0..FIELDS)
+        .map(|i| {
+            format!(
+                "<< /Type /Annot /Subtype /Widget /FT /Ch /T (f{i}) /Rect [1 1 90 20] \
+                 /Opt {} 0 R >>",
+                5 + FIELDS
+            )
+        })
+        .collect();
+    objects.push(format!("[{}]", "(x)".repeat(4_096)));
+    let fields: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let edit = open(&form("", "", FIELDS, &fields));
+    let options: usize = edit.form().fields.iter().map(|f| f.options.len()).sum();
+    assert!(options <= 100_000, "{options} choices were kept");
+}
+
+#[test]
+fn filling_in_a_certified_form_that_was_also_signed_is_asked_about() {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 6 0 R] /SigFlags 3 >> \
+         /Perms << /DocMDP 5 0 R >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [4 0 R 6 0 R] >>",
+        NAME,
+        "<< /Type /Sig /Filter /Adobe.PPKLite /Contents <3000> /ByteRange [0 0 0 0] \
+         /Reference [<< /TransformMethod /DocMDP /TransformParams << /P 2 >> >>] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Sig /T (second) /V 7 0 R /Rect [0 0 0 0] >>",
+        "<< /Type /Sig /Filter /Adobe.PPKLite /Contents <3000> /ByteRange [0 0 0 0] \
+         /Reference [<< /TransformMethod /FieldMDP /TransformParams << /Action /All >> >>] >>",
+    ]
+    .map(String::from);
+    assert_ne!(open(&pdf(&objects)).fill_notice(), EditNotice::Free);
+}
+
+#[test]
+fn text_longer_than_the_field_is_never_cut_in_silence() {
+    let bytes = form(
+        "",
+        "",
+        1,
+        &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (code) /MaxLen 4 /Rect [20 60 220 80] >>"],
+    );
+    let mut edit = open(&bytes);
+    assert!(fill(&mut edit, "code", text("12345")).is_err());
+    assert_eq!(field(&edit.form().fields, "code").text, "");
 }

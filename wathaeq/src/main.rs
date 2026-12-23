@@ -58,11 +58,12 @@ use wathaeq_render::{
     export_pages_to_images_with, render_checked, ImageExportOptions, RenderOptions,
 };
 use wathaeq_slint::update::{
-    default_managed_install_dir, is_path_inside_dir, safe_default_output_dir,
+    default_managed_install_dir, default_update_config, is_path_inside_dir,
+    safe_default_output_dir, saved_as,
     validate_output_path_outside_install_dir,
 };
 use wathaeq_slint::{
-    window_editable_for_file, window_empty_editable, window_locked_editable_for_file,
+    window_after_update, window_editable_for_file, window_locked_editable_for_file,
     ExportQuestion, ExportTarget, Session, ViewerWindow,
 };
 
@@ -1927,6 +1928,10 @@ fn run() -> ExitCode {
         }
     };
 
+    // Only a start without arguments brings back what an update closed.
+    let (reopen, failed) =
+        maktab_kit::update::reopen::plain_start(&raw_args, default_update_config);
+
     let cli = match parse_args_from(raw_args) {
         Ok(c) => c,
         Err(msg) => {
@@ -1949,6 +1954,7 @@ fn run() -> ExitCode {
                 rtl,
                 &pdf_bytes,
             )?;
+            saved_as(&out);
             let mode_tag = if compact { "compact" } else { "incremental" };
             let chosen_display = out.display();
             tracing::info!(
@@ -2004,7 +2010,7 @@ fn run() -> ExitCode {
     let Some(file_path) = cli.file else {
         let opened = Rc::new(RefCell::new(None));
         let opening = Rc::clone(&opened);
-        let win = match window_empty_editable(rtl, limits, move |path, doc_rtl| {
+        let win = match window_after_update(reopen, failed, rtl, limits, move |path, doc_rtl| {
             *opening.borrow_mut() = Some(path.clone());
             (
                 make_save_sink(path.clone(), doc_rtl),

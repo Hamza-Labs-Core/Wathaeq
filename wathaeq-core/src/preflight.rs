@@ -79,6 +79,8 @@ pub enum PreflightViolation {
 pub struct PreflightReport {
     /// Distinct budget violations encountered while scanning reachable page content.
     pub violations: Vec<PreflightViolation>,
+    /// Pictures with an object of their own that cause violations.
+    pub refused_images: Vec<ObjectIdentifier>,
     /// Total reachable content-stream operators counted (up to `max_ops_per_page + 1`).
     pub total_ops: usize,
     /// Total decoded stream bytes charged across stream invocations on this page.
@@ -1554,7 +1556,27 @@ fn inspect_form_stream<'a>(
 /// detection, depth enforcement, subtree-height memoization keyed by `(id, resources_key)`,
 /// `/W`/`/H` & `/Width`/`/Height`, `/CS`/`/ColorSpace` (including named resource lookup),
 /// CCITT columns/rows, JPX multi-codestream/channel caps, and `/JBIG2Globals` accounting.
+/// Lists the picture when it causes a violation.
 fn inspect_image_stream(
+    stream: &Stream<'_>,
+    resources: &Resources<'_>,
+    depth: usize,
+    ctx: &mut PreflightCtx<'_>,
+) -> Result<(usize, usize)> {
+    let before = std::mem::take(&mut ctx.report.violations);
+    let result = inspect_image(stream, resources, depth, ctx);
+    let own = std::mem::replace(&mut ctx.report.violations, before);
+    let id = stream.obj_id();
+    if !own.is_empty() && id.obj_number != 0 && !ctx.report.refused_images.contains(&id) {
+        ctx.report.refused_images.push(id);
+    }
+    for violation in own {
+        ctx.report.record(violation);
+    }
+    result
+}
+
+fn inspect_image(
     stream: &Stream<'_>,
     resources: &Resources<'_>,
     depth: usize,

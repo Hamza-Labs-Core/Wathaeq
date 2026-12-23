@@ -291,7 +291,10 @@ export component WathaeqViewer inherits Rectangle {
         || root.label-prefix != root.applied-label-prefix
         || root.insert-source-path != root.applied-insert-source-path
         || root.insert-page-range != root.applied-insert-page-range
-        || root.range-edit-dirty;
+        || root.range-edit-dirty
+        || Markup.question != ""
+        // A value that does not fit its field is only on the screen.
+        || Forms.problem != "";
 
     out property <bool> has-unresolved-inline-edits:
         root.inline-editor-focused || root.inline-edit-dirty;
@@ -321,7 +324,7 @@ export component WathaeqViewer inherits Rectangle {
     private property <string> security-text: root.security-label != ""
         ? root.security-label
         : (root.rtl ? "محمي" : "Protected");
-    private property <string> fit-width-text: root.rtl ? "ملاءمة العرض (Ctrl+0)" : "Fit width (Ctrl+0)";
+    private property <string> fit-width-text: root.rtl ? "ملاءمة العرض" : "Fit width";
 
     pure function signature-state(verified: bool, whole-doc: bool) -> string {
         return verified
@@ -453,12 +456,58 @@ export component WathaeqViewer inherits Rectangle {
     changed view-top => { root.report(); }
     changed view-height => { root.report(); }
     changed scale => { root.report(); }
+
+    pure function page-top(page: int) -> float {
+        return root.single-page-mode || page < 0 || page >= sizes.length ? 0
+            : sizes[page].offset * root.scale + page * root.gap / 1px;
+    }
+    // Where a page ends. The list only knows its full height after it has been drawn.
+    pure function page-end(page: int) -> float {
+        return root.page-top(page) + root.page-height(page) * root.scale + root.gap / 1px;
+    }
+    // How far the view is into the current page, in page points.
+    out property <float> page-offset: (root.view-top - root.page-top(root.current-page - 1)) / root.scale;
+    out property <float> sideways: pan.value;
+
+    // Return to a place saved by an earlier window. The pages must have been laid out at the
+    // window's own size first, so this is done again shortly after the window appears.
+    private property <int> back-page;
+    private property <float> back-offset;
+    private property <float> back-sideways;
+    private property <bool> back-invert;
+    public function come-back(page: int, offset: float, sideways: float, invert: bool) {
+        root.back-page = page;
+        root.back-offset = offset;
+        root.back-sideways = sideways;
+        root.back-invert = invert;
+        root.go-back();
+    }
+    function go-back() {
+        root.current-page = root.back-page;
+        root.invert-paper = root.back-invert;
+        pan.value = root.back-sideways;
+        book.content-y = -max(0px, min(
+            (root.page-top(root.back-page - 1) + root.back-offset * root.scale) * 1px,
+            root.page-end((root.single-page-mode ? root.back-page : sizes.length) - 1) * 1px
+                - book.height
+        ));
+    }
+    Timer {
+        interval: 200ms;
+        running: root.back-page > 0 && root.view-height > 0;
+        triggered => {
+            root.go-back();
+            root.back-page = 0;
+        }
+    }
     changed current-page => {
         if root.single-page-mode {
             root.report();
         }
     }
     changed single-page-mode => { root.report(); }
+    // The comment editor closes, and its words are kept.
+    changed organize-mode => { Markup.commit(); }
     changed rtl => {
         // The kit's controls mirror their directional icons from `Tokens.rtl`.
         Tokens.rtl = root.rtl;
@@ -939,7 +988,6 @@ export component WathaeqViewer inherits Rectangle {
                                 icon: NavIcons.previous;
                                 directional: true;
                                 text: root.rtl ? "الصفحة السابقة" : "Previous page";
-                                shortcut: "PgUp";
                                 clicked => { root.jump(max(0, root.current-page - 2), 0); }
                             }
                             Text {
@@ -955,7 +1003,6 @@ export component WathaeqViewer inherits Rectangle {
                                 icon: NavIcons.next;
                                 directional: true;
                                 text: root.rtl ? "الصفحة التالية" : "Next page";
-                                shortcut: "PgDn";
                                 clicked => { root.jump(min(root.pages - 1, root.current-page), 0); }
                             }
                         }
@@ -975,8 +1022,7 @@ export component WathaeqViewer inherits Rectangle {
                             spacing: 2px;
                             IconButton {
                                 icon: AppIcons.zoom-out;
-                                text: root.rtl ? "تصغير" : "Zoom out";
-                                shortcut: "Ctrl+-";
+                                text: root.rtl ? "تصغير العرض" : "Zoom out";
                                 clicked => { root.zoom = max(0.25, root.scale / 1.2); }
                             }
                             // Fixed-width zoom indicator so scale text never feeds back into layout width.
@@ -1036,8 +1082,7 @@ export component WathaeqViewer inherits Rectangle {
                             }
                             IconButton {
                                 icon: AppIcons.zoom-in;
-                                text: root.rtl ? "تكبير" : "Zoom in";
-                                shortcut: "Ctrl++";
+                                text: root.rtl ? "تكبير العرض" : "Zoom in";
                                 clicked => { root.zoom = min(8.0, root.scale * 1.2); }
                             }
                         }
@@ -1045,7 +1090,7 @@ export component WathaeqViewer inherits Rectangle {
 
                     IconButton {
                         icon: NavIcons.single-page;
-                        text: root.rtl ? "صفحة واحدة / تمرير متواصل" : "Single page / continuous scroll";
+                        text: root.rtl ? "صفحة واحدة" : "Single page";
                         checkable: true;
                         checked <=> root.single-page-mode;
                     }
@@ -1053,7 +1098,6 @@ export component WathaeqViewer inherits Rectangle {
                     IconButton {
                         icon: EditIcons.rotate-cw;
                         text: root.rtl ? "تدوير العرض" : "Rotate view";
-                        shortcut: "Ctrl+R";
                         clicked => { root.step-rotation(false); }
                     }
 
@@ -1067,7 +1111,7 @@ export component WathaeqViewer inherits Rectangle {
                         height: 30px;
                         enabled: !root.update-installing;
                         placeholder-text: root.rtl ? "بحث في المستند" : "Find in document";
-                        accessible-label: root.rtl ? "بحث في المستند (Ctrl+F)" : "Find in document (Ctrl+F)";
+                        accessible-label: root.rtl ? "بحث في المستند" : "Find in document";
                         accepted => { root.search(false); }
                     }
 
@@ -1079,7 +1123,6 @@ export component WathaeqViewer inherits Rectangle {
                     IconButton {
                         icon: EditIcons.move-down;
                         text: root.rtl ? "النتيجة التالية" : "Next match";
-                        shortcut: "Enter";
                         clicked => { root.search(false); }
                     }
                 }
@@ -1123,13 +1166,12 @@ export component WathaeqViewer inherits Rectangle {
                     IconButton {
                         icon: EditIcons.copy;
                         text: root.rtl ? "نسخ" : "Copy";
-                        shortcut: "Ctrl+C";
                         clicked => { root.copy(); }
                     }
 
                     if !root.hosted-chrome: IconButton {
                         icon: root.dark ? AppIcons.sun : AppIcons.moon;
-                        text: root.rtl ? "المظهر" : "Toggle dark theme";
+                        text: root.rtl ? "المظهر" : "Appearance";
                         clicked => { root.dark = !root.dark; }
                     }
 
@@ -1142,7 +1184,7 @@ export component WathaeqViewer inherits Rectangle {
 
                     if !root.hosted-chrome: IconButton {
                         icon: AppIcons.language;
-                        text: root.rtl ? "Switch to English" : "التبديل إلى العربية";
+                        text: root.rtl ? "اللغة" : "Language";
                         clicked => { root.rtl = !root.rtl; }
                     }
 
@@ -1199,7 +1241,7 @@ export component WathaeqViewer inherits Rectangle {
                     }
                     ToolBtn {
                         label: root.rtl ? "الكل" : "All";
-                        tip: root.rtl ? "تحديد كل الصفحات (Ctrl+A)" : "Select all pages (Ctrl+A)";
+                        tip: root.rtl ? "تحديد كل الصفحات" : "Select all pages";
                         enabled: !root.update-installing;
                         clicked => {
                             if !root.update-installing {
@@ -1249,7 +1291,6 @@ export component WathaeqViewer inherits Rectangle {
                         directional: true;
                         enabled: root.can-undo && !root.update-installing;
                         text: root.rtl ? "تراجع" : "Undo";
-                        shortcut: "Ctrl+Z";
                         clicked => { root.organize-undo(); }
                     }
                     IconButton {
@@ -1257,7 +1298,6 @@ export component WathaeqViewer inherits Rectangle {
                         directional: true;
                         enabled: root.can-redo && !root.update-installing;
                         text: root.rtl ? "إعادة" : "Redo";
-                        shortcut: "Ctrl+Y";
                         clicked => { root.organize-redo(); }
                     }
                     IconButton {
@@ -1308,17 +1348,16 @@ export component WathaeqViewer inherits Rectangle {
 
                     IconButton {
                         icon: AppIcons.inspector;
-                        text: root.rtl ? "خصائص: العلامة المائية والترقيم والتصدير" : "Inspector: overlays and export";
+                        text: root.rtl ? "لوحة الخصائص" : "Inspector";
                         checkable: true;
                         checked <=> root.inspector-open;
                     }
                     IconButton {
                         icon: root.save-compact ? AppIcons.save-compact : AppIcons.save-incremental;
                         enabled: !root.update-installing;
-                        text: root.save-compact
-                            ? (root.rtl ? "وضع الحفظ: مضغوط (التبديل إلى تراكمي)" : "Save mode: Compact (switch to Incremental)")
-                            : (root.rtl ? "وضع الحفظ: تراكمي (التبديل إلى مضغوط)" : "Save mode: Incremental (switch to Compact)");
-                        clicked => { root.save-compact = !root.save-compact; }
+                        text: root.rtl ? "حفظ مضغوط" : "Compact save";
+                        checkable: true;
+                        checked <=> root.save-compact;
                     }
                     if root.doc-encrypted: IconButton {
                         icon: root.allow-decrypt-save ? AppIcons.unlock : AppIcons.lock;
@@ -1336,7 +1375,6 @@ export component WathaeqViewer inherits Rectangle {
                     IconLabelButton {
                         icon: AppIcons.save;
                         label: root.rtl ? "حفظ" : "Save";
-                        shortcut: "Ctrl+S";
                         primary: true;
                         enabled: !root.update-installing;
                         clicked => { root.organize-save(root.save-compact, root.allow-decrypt-save); }
@@ -1385,7 +1423,7 @@ export component WathaeqViewer inherits Rectangle {
             enabled: !root.update-installing;
             can-undo: root.can-undo;
             can-redo: root.can-redo;
-            undo => { Markup.commit(); root.organize-undo(); }
+            undo => { root.organize-undo(); }
             redo => { root.organize-redo(); }
             signing: Signing.open;
             sign => { root.sign(); }
@@ -1449,7 +1487,6 @@ export component WathaeqViewer inherits Rectangle {
                     IconButton {
                         icon: AppIcons.close;
                         text: root.rtl ? "إلغاء" : "Cancel";
-                        shortcut: "Esc";
                         clicked => { root.pending-link-url = ""; }
                     }
                 }
@@ -3150,7 +3187,6 @@ export component WathaeqViewer inherits Rectangle {
                         IconButton {
                             icon: AppIcons.close;
                             text: root.rtl ? "إغلاق" : "Close";
-                            shortcut: "Esc";
                             clicked => { root.security-popover-open = false; }
                         }
                     }

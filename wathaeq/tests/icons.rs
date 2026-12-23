@@ -11,7 +11,7 @@ use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
-use wathaeq_slint::{new_window, TooltipState, ViewerWindow};
+use wathaeq_slint::{new_window, PageView, TooltipState, ViewerWindow};
 
 struct Bed {
     ui: ViewerWindow,
@@ -105,20 +105,17 @@ const READER: &[(&str, &str)] = &[
     ("Sidebar", "الشريط الجانبي"),
     ("Reader mode", "وضع القراءة"),
     ("Organize mode", "وضع التنظيم"),
-    ("Previous page (PgUp)", "الصفحة السابقة (PgUp)"),
-    ("Next page (PgDn)", "الصفحة التالية (PgDn)"),
-    ("Zoom out (Ctrl+-)", "تصغير (Ctrl+-)"),
-    ("Fit width (Ctrl+0)", "ملاءمة العرض (Ctrl+0)"),
-    ("Zoom in (Ctrl++)", "تكبير (Ctrl++)"),
-    (
-        "Single page / continuous scroll",
-        "صفحة واحدة / تمرير متواصل",
-    ),
-    ("Rotate view (Ctrl+R)", "تدوير العرض (Ctrl+R)"),
+    ("Previous page", "الصفحة السابقة"),
+    ("Next page", "الصفحة التالية"),
+    ("Zoom out", "تصغير العرض"),
+    ("Fit width", "ملاءمة العرض"),
+    ("Zoom in", "تكبير العرض"),
+    ("Single page", "صفحة واحدة"),
+    ("Rotate view", "تدوير العرض"),
     ("Previous match", "النتيجة السابقة"),
-    ("Next match (Enter)", "النتيجة التالية (Enter)"),
+    ("Next match", "النتيجة التالية"),
     ("Protected · No scripts", "Protected · No scripts"),
-    ("Copy (Ctrl+C)", "نسخ (Ctrl+C)"),
+    ("Copy", "نسخ"),
     ("Night paper contrast", "ورق ليلي"),
     ("About Wathaeq", "حول وثائق"),
     ("Page thumbnails", "مصغرات الصفحات"),
@@ -129,23 +126,17 @@ const READER: &[(&str, &str)] = &[
 
 /// The organize bar, English then Arabic.
 const ORGANIZE: &[(&str, &str)] = &[
-    ("Undo (Ctrl+Z)", "تراجع (Ctrl+Z)"),
-    ("Redo (Ctrl+Y)", "إعادة (Ctrl+Y)"),
+    ("Undo", "تراجع"),
+    ("Redo", "إعادة"),
     ("Rotate 90° CCW", "تدوير يسار 90°"),
     ("Rotate 90° CW", "تدوير يمين 90°"),
     ("Move earlier", "نقل الصفحة إلى موضع أسبق"),
     ("Move later", "نقل الصفحة إلى موضع لاحق"),
     ("Insert blank page", "إدراج صفحة فارغة"),
     ("Delete selected pages", "حذف الصفحات المحددة"),
-    (
-        "Inspector: overlays and export",
-        "خصائص: العلامة المائية والترقيم والتصدير",
-    ),
-    (
-        "Save mode: Incremental (switch to Compact)",
-        "وضع الحفظ: تراكمي (التبديل إلى مضغوط)",
-    ),
-    ("Select all pages (Ctrl+A)", "تحديد كل الصفحات (Ctrl+A)"),
+    ("Inspector", "لوحة الخصائص"),
+    ("Compact save", "حفظ مضغوط"),
+    ("Select all pages", "تحديد كل الصفحات"),
     ("Behind content", "خلف المحتوى"),
     ("Tile across the page", "تكرار على الصفحة"),
     ("Clear all added overlays", "إزالة كل العلامات المضافة"),
@@ -168,16 +159,7 @@ fn icon_controls_are_named_by_their_tooltips() {
             assert!(e.size().width > 0., "{name:?} is laid out");
         }
         // The old text labels are gone from the toolbar.
-        for old in [
-            "Copy",
-            "نسخ",
-            "Reader",
-            "قراءة",
-            "Organize",
-            "تنظيم",
-            "Pages",
-            "Signs",
-        ] {
+        for old in ["Reader", "قراءة", "Organize", "تنظيم", "Pages", "Signs"] {
             assert!(bed.all(old).is_empty(), "no text button {old:?} left");
         }
 
@@ -189,29 +171,51 @@ fn icon_controls_are_named_by_their_tooltips() {
             let name = if rtl { ar } else { en };
             bed.element(name);
         }
-        // The organize view's primary action keeps its label; its tooltip adds the shortcut.
-        let save = bed.below_title_bar(if rtl { "حفظ" } else { "Save" });
-        assert_eq!(
-            save.accessible_description().as_deref(),
-            Some(if rtl {
-                "حفظ (Ctrl+S)"
-            } else {
-                "Save (Ctrl+S)"
-            })
-        );
+        // The organize view's primary action keeps its word.
+        bed.below_title_bar(if rtl { "حفظ" } else { "Save" });
         bed.ui.window().set_size(LogicalSize::new(1440., 900.));
         bed.ui.set_organize_mode(false);
         bed.wait(1);
     }
 }
 
+/// Every title bar button is an icon, and its tooltip is its name alone.
+#[test]
+fn title_bar_buttons_are_icons_named_only() {
+    let bed = bed();
+    bed.ui.set_dark(true);
+    for width in [1000., 1440., 2200.] {
+        bed.ui.window().set_size(LogicalSize::new(width, 900.));
+        for (rtl, names) in [
+            (
+                false,
+                ["Save", "White page", "Page view", "Appearance", "Language"],
+            ),
+            (true, ["حفظ", "صفحة بيضاء", "عرض الصفحة", "المظهر", "اللغة"]),
+        ] {
+            bed.set_rtl(rtl);
+            bed.ui.global::<PageView>().set_choice(1);
+            bed.wait(1);
+            for name in names {
+                let e = bed.element(name);
+                assert!(
+                    e.absolute_position().y < 40.,
+                    "{name:?} is in the title bar"
+                );
+                assert_eq!(e.size().width, 28., "{name:?} is an icon at {width}");
+                bed.hover(name);
+                bed.wait(700);
+                assert_eq!(bed.tip().as_deref(), Some(name));
+            }
+        }
+    }
+}
+
 #[test]
 fn tooltip_shows_after_the_hover_delay_and_hides_on_leave() {
     let bed = bed();
-    for (rtl, copy, about) in [
-        (false, "Copy (Ctrl+C)", "About Wathaeq"),
-        (true, "نسخ (Ctrl+C)", "حول وثائق"),
-    ] {
+    for (rtl, copy, about) in [(false, "Copy", "About Wathaeq"), (true, "نسخ", "حول وثائق")]
+    {
         bed.set_rtl(rtl);
         bed.hover(copy);
         assert_eq!(bed.tip(), None, "no tooltip before the delay");
@@ -242,7 +246,7 @@ fn tooltip_shows_after_the_hover_delay_and_hides_on_leave() {
 #[test]
 fn tooltip_shows_at_once_on_keyboard_focus() {
     let bed = bed();
-    for (rtl, copy) in [(false, "Copy (Ctrl+C)"), (true, "نسخ (Ctrl+C)")] {
+    for (rtl, copy) in [(false, "Copy"), (true, "نسخ")] {
         bed.set_rtl(rtl);
         bed.ui.window().dispatch_event(WindowEvent::PointerExited);
         let mut seen = Vec::new();
@@ -279,7 +283,7 @@ fn icon_controls_run_the_viewer_commands() {
         bed.take();
         let pick = |en: &'static str, ar: &'static str| if rtl { ar } else { en };
 
-        bed.element(pick("Copy (Ctrl+C)", "نسخ (Ctrl+C)"))
+        bed.element(pick("Copy", "نسخ"))
             .invoke_accessible_default_action();
         assert_eq!(bed.take(), ["copy"]);
 
@@ -305,7 +309,7 @@ fn icon_controls_run_the_viewer_commands() {
         assert!(bed.ui.get_organize_mode());
 
         // Undo is disabled with nothing to undo, enabled once there is.
-        let undo = pick("Undo (Ctrl+Z)", "تراجع (Ctrl+Z)");
+        let undo = pick("Undo", "تراجع");
         assert_eq!(bed.element(undo).accessible_enabled(), Some(false));
         bed.element(undo).invoke_accessible_default_action();
         assert!(bed.take().is_empty(), "a disabled Undo does nothing");
@@ -320,19 +324,14 @@ fn icon_controls_run_the_viewer_commands() {
         assert_eq!(bed.take(), ["undo", "delete", "save"]);
         bed.ui.set_can_undo(false);
 
-        // Save mode: the icon's tooltip names the current mode and the one a press switches to.
-        bed.element(pick(
-            "Save mode: Incremental (switch to Compact)",
-            "وضع الحفظ: تراكمي (التبديل إلى مضغوط)",
-        ))
-        .invoke_accessible_default_action();
+        // The save mode is a toggle.
+        let compact = bed.element(pick("Compact save", "حفظ مضغوط"));
+        assert_eq!(compact.accessible_checked(), Some(false));
+        compact.invoke_accessible_default_action();
         bed.wait(1);
         assert!(bed.ui.get_save_compact());
-        bed.element(pick(
-            "Save mode: Compact (switch to Incremental)",
-            "وضع الحفظ: مضغوط (التبديل إلى تراكمي)",
-        ))
-        .invoke_accessible_default_action();
+        assert_eq!(compact.accessible_checked(), Some(true));
+        compact.invoke_accessible_default_action();
         assert!(!bed.ui.get_save_compact());
 
         bed.element(pick("Reader mode", "وضع القراءة"))
@@ -367,12 +366,8 @@ fn protection_state_is_an_icon_that_opens_the_details() {
             "Document Protection"
         };
         assert!(!bed.all(title).is_empty(), "the details open");
-        bed.element(if rtl {
-            "إغلاق (Esc)"
-        } else {
-            "Close (Esc)"
-        })
-        .invoke_accessible_default_action();
+        bed.below_title_bar(if rtl { "إغلاق" } else { "Close" })
+            .invoke_accessible_default_action();
         bed.wait(1);
         assert!(bed.all(title).is_empty(), "and close");
     }

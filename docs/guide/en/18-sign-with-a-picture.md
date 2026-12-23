@@ -8,6 +8,8 @@ Put a picture of your signature on a page: drawn, typed, or from an image file. 
 2. Choose **Draw**, **Type** or **Picture**. Choose black or blue for a drawn or typed signature. **Clear** starts again.
 3. Click **Add to the page**.
 
+A picture can be a PNG, JPEG, WebP or TIFF file. If the handwriting font lacks a letter of a typed name, the panel names that letter. Draw the signature then.
+
 ## Place it
 
 - Drag the signature to move it, and drag a corner to resize it.

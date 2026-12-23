@@ -229,6 +229,9 @@ impl Marks {
 /// An annotation read from a source page.
 struct Existing {
     index: usize,
+    /// Its own object, and the comment it answers.
+    object: Option<u32>,
+    answers: Option<u32>,
     kind: MarkKind,
     quads: Vec<Quad>,
     color: Option<[u8; 3]>,
@@ -443,10 +446,10 @@ fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
         .take(limits.max_page_annotations)
         .enumerate()
     {
-        let dict = match item {
-            MaybeRef::Ref(r) => xref.get::<HDict<'_>>(r.into()),
-            MaybeRef::NotRef(HObject::Dict(d)) => Some(d),
-            MaybeRef::NotRef(_) => None,
+        let (dict, object) = match item {
+            MaybeRef::Ref(r) => (xref.get::<HDict<'_>>(r.into()), Some(r.obj_number)),
+            MaybeRef::NotRef(HObject::Dict(d)) => (Some(d), None),
+            MaybeRef::NotRef(_) => (None, None),
         };
         let Some(dict) = dict else { continue };
         let Some(kind) = dict
@@ -473,6 +476,8 @@ fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
         }
         out.push(Existing {
             index,
+            object,
+            answers: dict.get_ref(b"IRT").map(|r| r.obj_number),
             kind,
             quads,
             color: read_color(&dict),
@@ -665,6 +670,24 @@ fn new_annotation(
 // Writing one source document's marks
 // ---------------------------------------------------------------------------
 
+/// The sides of a box a line of writing runs along, as the cosine and sine of its angle.
+fn direction(quad: &Quad) -> (f64, f64) {
+    let [ax, ay, bx, by, ..] = *quad;
+    let long = (bx - ax).hypot(by - ay).max(f64::EPSILON);
+    (((bx - ax) / long).round(), ((by - ay) / long).round())
+}
+
+/// The box `r` with its writing running like that of `old`.
+fn along(old: &[Quad], r: [f64; 4]) -> Quad {
+    let [x0, y0, x1, y1] = r;
+    match old.first().map(direction) {
+        Some((c, _)) if c < 0.0 => [x1, y0, x0, y0, x1, y1, x0, y1],
+        Some((_, s)) if s > 0.0 => [x0, y0, x0, y1, x1, y0, x1, y1],
+        Some((_, s)) if s < 0.0 => [x1, y1, x1, y0, x0, y1, x0, y0],
+        _ => [x0, y1, x1, y1, x0, y0, x1, y0],
+    }
+}
+
 /// A stamp that shows a signature. The page may be turned, so the picture is too.
 fn signature_annotation(
     mark: &NewMark,
@@ -675,9 +698,7 @@ fn signature_annotation(
 ) -> Result<PdfVal> {
     let rect = quads_bounds(&mark.quads);
     let drawing = art.draw(builder)?;
-    let [ax, ay, bx, by, ..] = mark.quads[0];
-    let long = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt().max(f64::EPSILON);
-    let (cos, sin) = (((bx - ax) / long).round(), ((by - ay) / long).round());
+    let (cos, sin) = direction(&mark.quads[0]);
     let ap = builder.try_add_object(PdfVal::Stream {
         dict: vec![
             (b"Type".to_vec(), PdfVal::name(b"XObject")),
@@ -1158,7 +1179,8 @@ impl EditSession {
         self.add_any(index, mark, Some(art))
     }
 
-    /// Move or resize a signature. Returns whether it changed.
+    /// Move or resize a signature. It keeps its direction, also when the page was turned
+    /// since. Returns whether it changed.
     pub fn move_mark(&mut self, id: MarkId, quad: Quad, date: &str) -> Result<bool> {
         let Some(old) = self.find_mark(id) else {
             return Err(Error::InvalidPdf("that comment no longer exists".into()));
@@ -1176,7 +1198,7 @@ impl EditSession {
         match id.mark {
             MarkRef::New(n) => {
                 if let Some(a) = marks.added.iter_mut().find(|a| a.id == n) {
-                    a.mark.quads = vec![quad];
+                    a.mark.quads = vec![along(&a.mark.quads, b)];
                     a.mark.date = date.to_string();
                 }
             }
@@ -1294,6 +1316,46 @@ impl EditSession {
         Ok(true)
     }
 
+    /// The replies to a comment, and the replies to those. They go when it is deleted.
+    pub fn replies(&self, id: MarkId) -> Vec<MarkId> {
+        let (MarkRef::Existing(index), Some(doc)) = (id.mark, self.sources.get(id.source)) else {
+            return Vec::new();
+        };
+        let all = read_existing(doc, id.page);
+        let mut gone: BTreeSet<u32> = all
+            .iter()
+            .filter(|e| e.index == index)
+            .filter_map(|e| e.object)
+            .collect();
+        let mut found = BTreeSet::new();
+        loop {
+            let before = found.len();
+            for e in &all {
+                if e.index != index
+                    && e.answers.is_some_and(|to| gone.contains(&to))
+                    && found.insert(e.index)
+                {
+                    gone.extend(e.object);
+                }
+            }
+            if found.len() == before {
+                break;
+            }
+        }
+        let marks = &self.current.marks;
+        found
+            .into_iter()
+            .filter(|index| {
+                let key = (id.source, id.page, *index);
+                !marks.changed.get(&key).is_some_and(|c| c.deleted)
+            })
+            .map(|index| MarkId {
+                mark: MarkRef::Existing(index),
+                ..id
+            })
+            .collect()
+    }
+
     /// Delete a mark, with its pop-up window and replies.
     pub fn delete_mark(&mut self, id: MarkId) -> Result<()> {
         let Some(old) = self.find_mark(id) else {
@@ -1303,18 +1365,21 @@ impl EditSession {
             return Err(Error::InvalidPdf("that comment is locked".into()));
         }
         self.ensure_markable(id.source)?;
+        let replies = self.replies(id);
         self.push_undo_checkpoint();
         let marks = Arc::make_mut(&mut self.current.marks);
-        match id.mark {
-            MarkRef::New(n) => marks.added.retain(|a| a.id != n),
-            MarkRef::Existing(n) => {
-                marks.changed.insert(
-                    (id.source, id.page, n),
-                    Change {
-                        deleted: true,
-                        ..Change::default()
-                    },
-                );
+        for id in replies.into_iter().chain([id]) {
+            match id.mark {
+                MarkRef::New(n) => marks.added.retain(|a| a.id != n),
+                MarkRef::Existing(n) => {
+                    marks.changed.insert(
+                        (id.source, id.page, n),
+                        Change {
+                            deleted: true,
+                            ..Change::default()
+                        },
+                    );
+                }
             }
         }
         Ok(())
