@@ -235,7 +235,7 @@ fn publish_safe_edited_pdf_in_dir(
             match edited_copy::create_new(&first, pdf_bytes) {
                 Ok(()) => return Ok((first, redirected)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(format!("Save failed ({:?})", e.kind())),
+                Err(e) => return Err(edited_copy::failure(&first, &e, rtl)),
             }
         }
     }
@@ -252,7 +252,7 @@ fn publish_safe_edited_pdf_in_dir(
         match edited_copy::create_new(&candidate, pdf_bytes) {
             Ok(()) => return Ok((candidate, redirected)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Save failed ({:?})", e.kind())),
+            Err(e) => return Err(edited_copy::failure(&candidate, &e, rtl)),
         }
     }
     Err("Refusing to overwrite any existing or contributing file".to_string())
@@ -1951,7 +1951,7 @@ fn run() -> ExitCode {
             let (out, redirected) = match save_target() {
                 Some(target) => {
                     copy.save_as(&target, extra_inputs, install_dir, rtl, &pdf_bytes)?;
-                    (target, false)
+                    (target.path, false)
                 }
                 None => copy.save(extra_inputs, install_dir, None, rtl, &pdf_bytes)?,
             };

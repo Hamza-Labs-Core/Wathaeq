@@ -7,24 +7,32 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// A file chosen in the dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveTarget {
+    pub path: PathBuf,
+    /// No file had this name when it was chosen, so nobody agreed to replace one.
+    pub new: bool,
+}
+
 thread_local! {
     /// The file chosen in the dialog, until the window asks what it has to ask.
-    static CHOSEN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static CHOSEN: RefCell<Option<SaveTarget>> = const { RefCell::new(None) };
     /// The file the save that runs now goes to.
-    static TARGET: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static TARGET: RefCell<Option<SaveTarget>> = const { RefCell::new(None) };
 }
 
 /// The file a save sink writes instead of one it names itself.
-pub fn save_target() -> Option<PathBuf> {
+pub fn save_target() -> Option<SaveTarget> {
     TARGET.with_borrow(Clone::clone)
 }
 
-pub(crate) fn take_chosen() -> Option<PathBuf> {
+pub(crate) fn take_chosen() -> Option<SaveTarget> {
     CHOSEN.take()
 }
 
 /// Run a save that goes to `target`, or where the sink likes.
-pub(crate) fn with_target<R>(target: Option<PathBuf>, save: impl FnOnce() -> R) -> R {
+pub(crate) fn with_target<R>(target: Option<SaveTarget>, save: impl FnOnce() -> R) -> R {
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
@@ -37,15 +45,25 @@ pub(crate) fn with_target<R>(target: Option<PathBuf>, save: impl FnOnce() -> R) 
 }
 
 impl TabSet {
-    /// Save the file that is showing as `to`, which it is from then on. Nothing happens when
-    /// another file than `from` shows by now.
+    /// Save the file that is showing as `to`, which it is from then on. When another file than
+    /// `from` shows by now, or an update is being installed, the window says that nothing was saved.
     pub fn save_as(self: &Rc<Self>, from: &Path, to: PathBuf) {
+        let Some(win) = self.window() else { return };
         let shows = self.showing().is_some_and(|(path, _)| path == from);
-        if let Some(win) = self.window().filter(|_| shows) {
-            CHOSEN.set(Some(to));
-            save(&win);
-            CHOSEN.set(None);
+        if !shows {
+            let said = match (self.installing(), win.get_rtl()) {
+                (true, false) => "Nothing was saved, because an update is being installed.",
+                (true, true) => "لم يُحفظ شيء لأن تحديثًا يُثبَّت الآن.",
+                (false, false) => "Nothing was saved, because another file is showing now. Go back to the file and save it again.",
+                (false, true) => "لم يُحفظ شيء لأن ملفًا آخر معروض الآن. ارجع إلى الملف واحفظه من جديد.",
+            };
+            win.set_error_text(said.into());
+            return;
         }
+        let new = to.symlink_metadata().is_err();
+        CHOSEN.set(Some(SaveTarget { path: to, new }));
+        save(&win);
+        CHOSEN.set(None);
     }
 
     /// The file that is showing, and the name to offer for it: its own once it was saved, and

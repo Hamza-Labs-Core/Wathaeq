@@ -9,10 +9,11 @@ use super::{
 use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::hash::{DefaultHasher, Hasher};
-use std::io::ErrorKind;
+use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use wathaeq_core::{write_atomic, write_atomic_create_new};
+use wathaeq_slint::SaveTarget;
 
 struct Saved {
     path: PathBuf,
@@ -76,12 +77,13 @@ impl EditedCopy {
     /// the files this window uses stay as they are, whatever was chosen.
     pub(crate) fn save_as(
         &self,
-        target: &Path,
+        target: &SaveTarget,
         inputs: &[PathBuf],
         install_dir: Option<&Path>,
         rtl: bool,
         bytes: &[u8],
     ) -> Result<(), String> {
+        let SaveTarget { path: target, new } = target;
         if same_file_target(&self.original, target) {
             return Err(if rtl {
                 "هذا هو الملف الذي فتحته، ويبقى كما هو. اختر اسمًا آخر."
@@ -101,9 +103,11 @@ impl EditedCopy {
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(target, managed, rtl)?;
         }
-        write_atomic(target, bytes).map_err(|e| format!("Save failed ({:?})", e.kind()))?;
-        *self.last.borrow_mut() = Some(Saved::new(target.to_path_buf(), false, bytes));
-        *lock(&self.base) = target.to_path_buf();
+        // Nobody agreed to replace a file that came after the choice.
+        let write = if *new { create_new } else { write_atomic };
+        write(target, bytes).map_err(|e| failure(target, &e, rtl))?;
+        *self.last.borrow_mut() = Some(Saved::new(target.clone(), false, bytes));
+        *lock(&self.base) = target.clone();
         Ok(())
     }
 
@@ -146,6 +150,55 @@ impl EditedCopy {
     }
 }
 
+/// Why `path` could not be written, in words for the window.
+pub(crate) fn failure(path: &Path, err: &Error, rtl: bool) -> String {
+    let (english, arabic) = match err.kind() {
+        // Also what Windows says about a file that another program holds.
+        ErrorKind::PermissionDenied if can_write_beside(path) => (
+            "This file is protected or open in another program. Close it there, or choose another name.",
+            "هذا الملف محمي أو مفتوح في برنامج آخر. أغلقه هناك أو اختر اسمًا آخر.",
+        ),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => (
+            "You can't write in this folder. Choose another one.",
+            "لا يمكنك الكتابة في هذا المجلد. اختر مجلدًا آخر.",
+        ),
+        ErrorKind::NotFound | ErrorKind::NotADirectory => (
+            "This folder is not there. Choose another one.",
+            "هذا المجلد غير موجود. اختر مجلدًا آخر.",
+        ),
+        ErrorKind::IsADirectory => (
+            "There is a folder with this name. Choose another name.",
+            "يوجد مجلد بهذا الاسم. اختر اسمًا آخر.",
+        ),
+        ErrorKind::AlreadyExists => (
+            "Another program has just made a file with this name. It was not replaced. Choose another name.",
+            "أنشأ برنامج آخر ملفًا بهذا الاسم للتو، ولم يُستبدل. اختر اسمًا آخر.",
+        ),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (
+            "There is not enough space here. Make room, or choose another folder.",
+            "لا توجد مساحة كافية هنا. أفسح مكانًا أو اختر مجلدًا آخر.",
+        ),
+        kind => {
+            tracing::warn!(?kind, "could not write the saved file");
+            (
+                "The file could not be written here. Choose another folder.",
+                "تعذّرت كتابة الملف هنا. اختر مجلدًا آخر.",
+            )
+        }
+    };
+    if rtl { arabic } else { english }.into()
+}
+
+/// The folder takes new files, so only the file itself refuses.
+fn can_write_beside(path: &Path) -> bool {
+    let probe = path.with_file_name(format!(".wathaeq-probe-{}", std::process::id()));
+    let made = OpenOptions::new().write(true).create_new(true).open(&probe);
+    made.is_ok_and(|file| {
+        drop(file);
+        std::fs::remove_file(&probe).is_ok()
+    })
+}
+
 /// Write a file that must not exist yet. Some disks (exFAT sticks, some network folders) cannot
 /// do that in one step, so there the name is taken with an empty file first.
 pub(crate) fn create_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -175,6 +228,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A choice the person confirmed, whether or not the file is there.
+    fn replacing(path: &Path) -> SaveTarget {
+        SaveTarget {
+            path: path.to_path_buf(),
+            new: false,
+        }
     }
 
     fn save(copy: &EditedCopy, inputs: &[PathBuf], bytes: &[u8]) -> PathBuf {
@@ -249,7 +310,8 @@ mod tests {
         let base = Arc::new(Mutex::new(dir.join("a.pdf")));
         let copy = EditedCopy::beside(Arc::clone(&base), dir.join("a.pdf"));
         let beside = save(&copy, &[], b"zero");
-        copy.save_as(&chosen, &[], None, false, b"one").unwrap();
+        copy.save_as(&replacing(&chosen), &[], None, false, b"one")
+            .unwrap();
         assert_eq!(*lock(&base), chosen);
         assert_eq!(save(&copy, &[], b"two"), chosen);
         assert_eq!(std::fs::read(&chosen).unwrap(), b"two");
@@ -273,7 +335,7 @@ mod tests {
         let copy = EditedCopy::new(original.clone());
         let try_save = |target: &Path| {
             let used = [used.clone()];
-            copy.save_as(target, &used, Some(&program), false, b"new")
+            copy.save_as(&replacing(target), &used, Some(&program), false, b"new")
         };
         assert!(try_save(&original).unwrap_err().contains("you opened"));
         assert!(try_save(&used).unwrap_err().contains("in use"));
@@ -289,6 +351,108 @@ mod tests {
             assert_eq!(std::fs::read(file).unwrap(), b"keep");
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_came_after_the_choice_is_not_replaced() {
+        let dir = folder("free");
+        let copy = EditedCopy::new(dir.join("a.pdf"));
+        let path = dir.join("b.pdf");
+        let free = SaveTarget {
+            path: path.clone(),
+            new: true,
+        };
+        std::fs::write(&path, b"another program").unwrap();
+        for (rtl, says) in [(false, "It was not replaced"), (true, "ولم يُستبدل")] {
+            let said = copy.save_as(&free, &[], None, rtl, b"new").unwrap_err();
+            assert!(said.contains(says), "{said}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"another program");
+        // A plain save still goes beside the original.
+        assert_eq!(save(&copy, &[], b"plain"), dir.join("a-edited.pdf"));
+        std::fs::remove_file(&path).unwrap();
+        copy.save_as(&free, &[], None, false, b"new").unwrap();
+        assert_eq!(save(&copy, &[], b"later"), path);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_went_wrong_is_said_in_both_languages() {
+        let dir = folder("words");
+        let copy = EditedCopy::new(dir.join("a.pdf"));
+        let gone = SaveTarget {
+            path: dir.join("gone").join("b.pdf"),
+            new: true,
+        };
+        let said = |rtl| copy.save_as(&gone, &[], None, rtl, b"x").unwrap_err();
+        assert_eq!(said(false), "This folder is not there. Choose another one.");
+        assert_eq!(said(true), "هذا المجلد غير موجود. اختر مجلدًا آخر.");
+        // The folder can be written, so the file itself is the reason.
+        let denied = Error::from(ErrorKind::PermissionDenied);
+        assert!(failure(&dir.join("b.pdf"), &denied, false).contains("open in another program"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_written_is_named_as_the_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("read-only");
+        let closed = dir.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("there.pdf"), b"keep").unwrap();
+        let mode = |bits| std::fs::set_permissions(&closed, PermissionsExt::from_mode(bits));
+        mode(0o555).unwrap();
+        // Nothing is closed to the administrator.
+        if !can_write_beside(&closed.join("x.pdf")) {
+            let chosen = EditedCopy::new(dir.join("a.pdf"));
+            for (path, new) in [("b.pdf", true), ("there.pdf", false)] {
+                let path = closed.join(path);
+                let target = SaveTarget { path, new };
+                let said = |rtl| chosen.save_as(&target, &[], None, rtl, b"x").unwrap_err();
+                assert_eq!(
+                    said(false),
+                    "You can't write in this folder. Choose another one."
+                );
+                assert_eq!(said(true), "لا يمكنك الكتابة في هذا المجلد. اختر مجلدًا آخر.");
+            }
+            // The plain save says the same, and the next choice works.
+            let beside = EditedCopy::new(closed.join("a.pdf"));
+            let said = beside.save(&[], None, None, false, b"x").unwrap_err();
+            assert_eq!(said, "You can't write in this folder. Choose another one.");
+            let open = replacing(&dir.join("c.pdf"));
+            beside.save_as(&open, &[], None, false, b"x").unwrap();
+            assert_eq!(save(&beside, &[], b"y"), open.path);
+        }
+        mode(0o755).unwrap();
+        assert_eq!(std::fs::read(closed.join("there.pdf")).unwrap(), b"keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_to_the_original_is_the_original() {
+        let dir = folder("links");
+        let original = dir.join("a.pdf");
+        std::fs::write(&original, b"keep").unwrap();
+        let copy = EditedCopy::new(original.clone());
+        let mut links = vec![];
+        #[cfg(unix)]
+        {
+            let hard = dir.join("hard.pdf");
+            std::fs::hard_link(&original, &hard).unwrap();
+            let soft = dir.join("soft.pdf");
+            std::os::unix::fs::symlink(&original, &soft).unwrap();
+            links.extend([hard, soft]);
+        }
+        links.push(dir.join("folder").join("..").join("a.pdf"));
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        for link in links {
+            let said = copy.save_as(&replacing(&link), &[], None, false, b"new");
+            assert!(said.unwrap_err().contains("you opened"), "{link:?}");
+        }
+        assert_eq!(std::fs::read(&original).unwrap(), b"keep");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
