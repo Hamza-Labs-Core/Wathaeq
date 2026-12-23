@@ -73,7 +73,7 @@ component Tab inherits Rectangle {
     background: root.chosen ? Tokens.card : area.has-hover ? Tokens.surface : transparent;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
-    accessible-role: tab;
+    accessible-role: AccessibleRole.tab;
     accessible-label: root.spoken;
     accessible-item-index: root.index;
     accessible-item-selected: root.chosen;
@@ -237,7 +237,7 @@ component TabList inherits Rectangle {
             y: 6px;
             width: parent.width - 12px;
             height: parent.height - 53px;
-            accessible-role: list;
+            accessible-role: AccessibleRole.list;
             accessible-label: Tokens.rtl ? "الملفات المفتوحة" : "Open files";
             for tab[i] in Tabs.items: row := TabRow {
                 private property <bool> here: root.at == i;
