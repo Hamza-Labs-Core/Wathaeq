@@ -32,4 +32,3 @@ These things do not work in this version of Wathaeq.
 
 - **Printing.** The window has no Print command.
 - **Several files in one window.** Each window holds one file.
-- **A question before closing.** Wathaeq closes even with unsaved changes. Save before you close. See [Save](10-save.md#close-the-file).

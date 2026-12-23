@@ -983,7 +983,7 @@ impl UpdateState {
 }
 
 fn ui_is_dirty_or_blocking(ui: &ViewerWindow, active_exports: &AtomicUsize) -> bool {
-    ui.get_dirty()
+    crate::close::has_changes(ui)
         || ui.get_password_required()
         || ui.get_merge_sources().row_count() > 0
         || ui.get_has_unresolved_inline_edits()
@@ -1647,6 +1647,7 @@ pub(crate) fn bind_window_updater_with_spawner(
     setup: UpdaterSetup,
     spawner: WorkerSpawner,
 ) -> WindowUpdaterBinding {
+    let close_guard = crate::close::CloseGuard::bind(ui);
     let installing_flag = Arc::new(AtomicBool::new(false));
     let active_exports = Arc::new(AtomicUsize::new(0));
 
@@ -1763,8 +1764,8 @@ pub(crate) fn bind_window_updater_with_spawner(
         }
     });
 
-    // Freeze window close while `update-installing` is true (return KeepWindowShown);
-    // otherwise cancel any in-flight update workers cleanly before closing.
+    // Freeze window close while `update-installing` is true (return KeepWindowShown), and ask
+    // about unsaved changes; otherwise cancel any in-flight update workers cleanly before closing.
     let close_rt = Rc::clone(&runtime);
     let close_installing = Arc::clone(&installing_flag);
     let close_shutdown = Arc::clone(&shutdown);
@@ -1780,8 +1781,11 @@ pub(crate) fn bind_window_updater_with_spawner(
             }
             return CloseRequestResponse::KeepWindowShown;
         }
-        close_rt.shutdown();
-        CloseRequestResponse::HideWindow
+        let response = close_guard.response();
+        if response == CloseRequestResponse::HideWindow {
+            close_rt.shutdown();
+        }
+        response
     });
 
     WindowUpdaterBinding {

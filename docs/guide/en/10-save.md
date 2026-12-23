@@ -6,13 +6,13 @@ Your changes are in the document, not in a file, until you save. The line above 
 
 Press <kbd>Ctrl+S</kbd>, click **Save** in the title bar, or click **Save** at the end of the actions bar.
 
-The status bar then says **Saved (incremental)** or **Saved (compact)**. You do not choose a name or a folder. The line above the grid says **All changes saved**.
+The status bar then says **Saved (incremental)** or **Saved (compact)**, with the name of the file. You do not choose a name or a folder. The line above the grid says **All changes saved**.
 
 ## Where the file goes
 
 Wathaeq never changes the file you opened. It writes a new file beside it, with `-edited` added to the name. For `report.pdf` it writes `report-edited.pdf`.
 
-**If a file with that name is already there, Wathaeq replaces it without asking.** This also happens when you open `report.pdf` again on another day: the new save replaces the earlier `report-edited.pdf`. To keep an earlier copy, rename it or move it before you save.
+If a file with that name is already there, Wathaeq keeps it and picks a free name: `report-edited-2.pdf`, then `report-edited-3.pdf`, and so on. While the window stays open, each new save updates the file that this window made.
 
 If the PDF is in the Wathaeq program folder, the new file goes to your Documents folder instead. The status bar shows the path.
 
@@ -37,8 +37,13 @@ Wathaeq cannot save an encrypted file as an encrypted file. **Save** shows an er
 ## What Wathaeq does not write over
 
 - The file you opened.
-- A file that you inserted or merged into the document. A new name gets `-2`, `-3`, and so on.
+- A file that you inserted or merged into the document.
+- An edited copy from an earlier day, or one that another program changed since you saved it.
 
 ## Close the file
 
-**Wathaeq closes without a question, and changes that you did not save are lost.** Save before you click **Close**.
+With unsaved changes, a bar asks **Save your changes before closing?**
+
+- **Save** saves the document, then closes the window. If the save does not work, the window stays open and shows the reason.
+- **Don't save** closes the window without your changes.
+- **Cancel**, or <kbd>Esc</kbd>, keeps the window open.
