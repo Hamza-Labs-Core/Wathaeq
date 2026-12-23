@@ -3598,7 +3598,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
             return;
         }
         let colour = self.solid(&props);
-        self.style = run_style(&*glyphs[0], colour);
+        self.style = run_style(&glyphs[0], colour);
         if !matches!(mode, DrawMode::Invisible) {
             if let Some(rgb) = colour {
                 let (mut bounds, _, em) = run_bounds(props.transform, glyphs);
