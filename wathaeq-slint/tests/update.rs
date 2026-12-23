@@ -1433,10 +1433,12 @@ fn worker_spawn_failure_recovers_synchronously_without_freezing() {
         ui.invoke_organize_insert_blank();
         assert_eq!(ui.get_pages(), 3);
 
-        // CloseRequested is NOT blocked after spawn failure recovery!
+        // CloseRequested is NOT blocked after spawn failure recovery! Only the unsaved page
+        // is asked about.
         ui.window().dispatch_event(WindowEvent::CloseRequested);
-        pump();
-        assert!(!ui.window().is_visible());
+        assert!(ui.window().is_visible());
+        ui.global::<wathaeq_slint::Markup>().invoke_answer(2);
+        wait_until(Duration::from_secs(5), || !ui.window().is_visible());
 
         let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
         assert!(log_text.contains("check_spawn_failed"), "log: {log_text}");
