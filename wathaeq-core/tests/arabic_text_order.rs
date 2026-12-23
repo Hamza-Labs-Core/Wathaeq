@@ -1318,6 +1318,9 @@ fn a_number_drawn_apart_from_the_latin_text_on_its_left_is_read_first() {
         (&["ديدج ", "King St, London W1", " ", "12", " باتك"], "كتاب 12 King St, London W1 جديد"),
         (&["ديدج ", "Galaxy ", "S24", " ", "1,300/25", " باتك"], "كتاب 1,300/25 Galaxy S24 جديد"),
         (&["ديدج ", "C", "°", "21.5", " باتك"], "كتاب 21.5°C جديد"),
+        (&["ديدج ", "lb", " ", "6", ".", "25", " باتك"], "كتاب 6.25 lb جديد"),
+        (&["(", "mg", " ", "86", ") باتك"], "كتاب (86 mg)"),
+        (&["ديدج ،", "VPN, 9", ".", "75", " ،باتك"], "كتاب، VPN, 9.75، جديد"),
         (&["\u{201c}", "kg", " ", "18", "\u{201d} باتك"], "كتاب \u{201d}18 kg\u{201c}"),
         // One string is read as it stands.
         (&["ديدج ", "SAR 2,340.50", " باتك"], "كتاب SAR 2,340.50 جديد"),
@@ -1356,7 +1359,7 @@ fn a_number_reads_after_the_arabic_name_or_before_the_list_item() {
     for (strings, logical) in [
         (&["Name: ", "25", " ,ملق"][..], "Name: قلم, 25"),
         (&["Hotel ", "5", " ,قدنف", " stars"], "Hotel فندق, 5 stars"),
-        (&["From ", "باتك", " to ", "3", " ", ":", "ملق", " kg"], "From كتاب to قلم: 3 kg"),
+        (&["From ", "باتك", " to ", "3", " ", ":ملق", " kg"], "From كتاب to قلم: 3 kg"),
         (&["خبطم ", "WhatsApp", " ", ".", "7"], "7. WhatsApp مطبخ"),
         (&["خبطم ", "WhatsApp", " ", ".", "2031"], "2031. WhatsApp مطبخ"),
     ] {

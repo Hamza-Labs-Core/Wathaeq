@@ -2031,7 +2031,7 @@ fn schedule_runs(
                     start == 0 || items[start - 1].run_id != items[start].run_id
                 });
             let mut word = i + 1;
-            while own_string {
+            while kind_of(word).is_some() {
                 let blank = kind_of(word) == Some(ClusterKind::Space);
                 if blank && kind_of(word + 1) == Some(ClusterKind::Rtl) {
                     word += 1;
@@ -2041,7 +2041,10 @@ fn schedule_runs(
                 let group = kind_of(word) == Some(ClusterKind::Num)
                     || (blank
                         && opt_runs[word].as_ref().is_some_and(|r| {
+                            let (first, last) = (r.items.start, r.items.end - 1);
                             items[r.items.clone()].iter().all(|c| c.in_reversed_chars)
+                                || (items[first].run_id != items[first - 1].run_id
+                                    && items.get(last + 1).is_some_and(|c| c.run_id != items[last].run_id))
                         }));
                 if !group {
                     break;
@@ -2195,8 +2198,8 @@ fn bracket_faults(text: &[char]) -> (usize, usize) {
 
 /// Count the units that stand before their number, as in "kg 12".
 fn units_before_numbers(text: &str) -> usize {
-    // Without the mark that opens a quotation, as in "\"4 ml\"".
-    let opens = ['"', '\'', '\u{ab}', '\u{bb}', '\u{201c}', '\u{201d}', '\u{2018}', '\u{2019}'];
+    // Without the mark that opens a quotation or bracket, as in "\"4 ml\"".
+    let opens = ['(', '[', '{', '~', '\u{b1}', '"', '\'', '\u{ab}', '\u{bb}', '\u{201c}', '\u{201d}', '\u{2018}', '\u{2019}'];
     let words: Vec<&str> =
         text.split_whitespace().map(|w| w.trim_start_matches(opens)).collect();
     let number = |w: &str| w.chars().next().is_some_and(|c| char_class(c) == BidiClass::EN);
@@ -2459,6 +2462,21 @@ fn number_first(items: &[RawCluster], in_cells: bool) -> Vec<bool> {
         if !whole || kind(&digits[0]) != ClusterKind::Num {
             continue;
         }
+        // The decimal point of "6.25" can be a string of its own.
+        let mut end = number.end;
+        for next in strings[n + 1..].iter().take(8) {
+            let part = &items[next.clone()];
+            if !part.iter().all(|c| {
+                !c.in_reversed_chars
+                    && (kind(c) == ClusterKind::Num || is_common_numeric_separator(&c.text))
+            }) || next.len() > 8
+            {
+                break;
+            }
+            if kind(&part[part.len() - 1]) == ClusterKind::Num {
+                end = next.end;
+            }
+        }
         // Up to two strings of spaces and symbols, then the Latin one.
         let between = strings[..n]
             .iter()
@@ -2486,7 +2504,11 @@ fn number_first(items: &[RawCluster], in_cells: bool) -> Vec<bool> {
         let letter = word.len() == 1
             && items[middle.clone()].iter().all(blank)
             && !matches!(word[0].text.as_str(), "m" | "g");
-        if price.is_none() && (!latin || letter || blank(&word[word.len() - 1])) {
+        let last = &word[word.len() - 1];
+        // "VPN\u{60c} 9", ".", "75" is one number.
+        let decimal =
+            kind(last) == ClusterKind::Num && !items[middle.clone()].iter().any(blank);
+        if price.is_none() && (!latin || letter || blank(last) || decimal) {
             continue;
         }
         // Justified text starts a new string after each space.
@@ -2504,11 +2526,11 @@ fn number_first(items: &[RawCluster], in_cells: bool) -> Vec<bool> {
         }
         let start = price.unwrap_or(strings[first].start);
         let before = start.checked_sub(1).map(|i| &items[i]);
-        let after = items.get(number.end);
+        let after = items.get(end);
         let cell_starts = before.is_none_or(|c| far(c, &items[start]));
-        let cell_ends = after.is_none_or(|c| far(&items[number.end - 1], c));
+        let cell_ends = after.is_none_or(|c| far(&items[end - 1], c));
         let one_style =
-            items[start..number.end].iter().all(|c| c.style == items[number.start].style);
+            items[start..end].iter().all(|c| c.style == items[number.start].style);
         found[middle].fill(
             (in_cells && price.is_some() && cell_starts && cell_ends && after.is_some())
                 || (one_style
@@ -3203,18 +3225,21 @@ fn assemble_logical_page_text(
                     while i < len && kinds[i] == ClusterKind::Num {
                         i += 1;
                     }
+                    let apart = start > 0 && number_first[start - 1];
                     let drawn_after = latin.is_some_and(|j| {
                         drawn_in_order(j, start)
                             && !line.items[start].in_reversed_chars
                             && (logical_stream || !ends_with_unit(&line.items, j))
-                            && !number_first[start - 1]
+                            && !apart
                             && !(marked_spans && i == len && line.items[start - 1].text == ".")
                     });
                     let bridges = previous == Some(ClusterKind::Ltr)
+                        && !apart
                         && (i..len).find(|&j| kinds[j] != ClusterKind::Space).is_some_and(|j| {
                             kinds[j] == ClusterKind::Ltr
-                                || classify_bracket_char(&line.items[j].text)
+                                || (classify_bracket_char(&line.items[j].text)
                                     .is_some_and(|(_, open)| !open)
+                                    && !latin.is_some_and(|j| ends_with_unit(&line.items, j)))
                         });
                     latin = None;
                     if drawn_after || bridges {
