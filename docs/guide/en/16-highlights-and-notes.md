@@ -23,7 +23,22 @@ You can add your name under the list. It is optional and is saved with each comm
 - Click **Delete** to remove it. Replies to it go with it, and the line at the bottom says so.
 - **Undo** and **Redo** take back one change at a time.
 
-The list also shows comments made in other apps. Some of them can only be edited in the app that made them, and a locked comment cannot be changed.
+## Reply to a comment
+
+1. Select the comment and click **Reply**.
+2. Write the reply and click **Add the reply**. It is also kept when you do something else. Press <kbd>Esc</kbd> to leave it.
+
+Replies stand under their comment in the list, with your name if you gave one. They are not drawn on the page.
+
+## Say what was decided
+
+Select a comment and click **Accepted**, **Rejected**, **Completed** or **Canceled**. The list shows the decision, and your name if you gave one. Click the same button again to take it back. If someone else made the same decision, the first click records yours.
+
+Replies and decisions are saved as the PDF standard describes, so other PDF apps can show them.
+
+## Comments from other apps
+
+The list also shows comments made in other apps. Some of them can only be edited in the app that made them, and a locked comment cannot be changed. You can still reply to it.
 
 ## Signed and protected files
 
