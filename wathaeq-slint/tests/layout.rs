@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MPL-2.0
+//! One page or two side by side, fitted to the width or whole, through the real window.
+mod common;
+
+use common::{click, key, on_ui_thread, picture, sample_book, settle};
+use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
+use slint::{platform::Key, ComponentHandle};
+use std::{ops::ControlFlow, path::PathBuf};
+use wathaeq_slint::{PageLayout, ViewerWindow};
+
+const FROM_RIGHT: &str = "/ViewerPreferences << /Direction /R2L >> /PageLayout /TwoPageRight";
+
+fn open(pages: usize, asks: &str) -> ViewerWindow {
+    let (ui, _) = common::window(sample_book::bytes(false, pages, asks), "Book.pdf", false);
+    settle(ui.window());
+    ui.invoke_focus_viewer();
+    settle(ui.window());
+    ui
+}
+
+/// Left, top, width and height of a page on the screen. Thumbnails are smaller.
+fn sheet(ui: &ViewerWindow, page: usize) -> Option<(f32, f32, f32, f32)> {
+    let label = format!("Page {page}");
+    let mut best: Option<(f32, f32, f32, f32)> = None;
+    ItemRc::new_root(WindowInner::from_pub(ui.window()).component()).visit_descendants(|item| {
+        let named = item
+            .accessible_string_property(AccessibleStringProperty::Label)
+            .is_some_and(|l| l == label.as_str());
+        if named && item.is_visible() {
+            let g = item.geometry();
+            let at = item.map_to_native_window(g.origin);
+            if best.is_none_or(|b| b.2 < g.width()) {
+                best = Some((at.x, at.y, g.width(), g.height()));
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    best
+}
+
+fn ctrl(ui: &ViewerWindow, text: &str) {
+    use slint::platform::WindowEvent;
+    let control: slint::SharedString = Key::Control.into();
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: control.clone(),
+    });
+    key(ui.window(), text);
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: control });
+    settle(ui.window());
+}
+
+#[test]
+fn two_pages_share_a_row_and_turn_together() {
+    on_ui_thread(|| {
+        let ui = open(5, "");
+        let one = sheet(&ui, 1).unwrap();
+        ctrl(&ui, "2");
+        let layout = ui.global::<PageLayout>();
+        assert!(layout.get_two() && !layout.get_cover() && !layout.get_from_right());
+        let (left, right) = (sheet(&ui, 1).unwrap(), sheet(&ui, 2).unwrap());
+        assert!(left.2 < one.2, "both fit in the width");
+        assert_eq!(left.1, right.1);
+        assert!(
+            (right.0 - left.0 - left.2 - 4.).abs() < 1.,
+            "{left:?} {right:?}"
+        );
+
+        // Whole rows go by, and the last one holds a single page.
+        for expected in [3, 5, 5] {
+            key(ui.window(), Key::PageDown);
+            settle(ui.window());
+            assert_eq!(ui.get_current_page(), expected);
+        }
+        let last = sheet(&ui, 5).unwrap();
+        assert!((last.0 - left.0).abs() < 1., "{last:?}");
+        key(ui.window(), Key::PageUp);
+        settle(ui.window());
+        assert_eq!(ui.get_current_page(), 3);
+
+        // Back to one page in a row, at the same page.
+        ctrl(&ui, "2");
+        assert_eq!(ui.get_current_page(), 3);
+        assert_eq!(sheet(&ui, 3).unwrap().2, one.2);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn an_arabic_book_opens_with_its_first_page_on_the_right() {
+    on_ui_thread(|| {
+        let ui = open(4, "/ViewerPreferences << /Direction /R2L >>");
+        ctrl(&ui, "2");
+        assert!(ui.global::<PageLayout>().get_from_right());
+        assert!(sheet(&ui, 1).unwrap().0 > sheet(&ui, 2).unwrap().0);
+        let _ = ui.hide();
+
+        // A cover stands alone, on the side where the book opens.
+        let ui = open(4, FROM_RIGHT);
+        ctrl(&ui, "2");
+        assert!(ui.global::<PageLayout>().get_cover());
+        ctrl(&ui, "9");
+        let cover = sheet(&ui, 1).unwrap();
+        key(ui.window(), Key::PageDown);
+        settle(ui.window());
+        assert_eq!(ui.get_current_page(), 2);
+        let (second, third) = (sheet(&ui, 2).unwrap(), sheet(&ui, 3).unwrap());
+        assert!(
+            second.0 > third.0 && cover.0 == third.0,
+            "{cover:?} {third:?}"
+        );
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_whole_page_fits_the_window() {
+    on_ui_thread(|| {
+        let ui = open(3, "");
+        assert!(sheet(&ui, 1).unwrap().3 > 900.);
+        ctrl(&ui, "9");
+        for page in 1..=3 {
+            let (_, top, _, tall) = sheet(&ui, page).unwrap();
+            assert!(top > 0. && top + tall < 900., "page {page}: {top} {tall}");
+            key(ui.window(), Key::PageDown);
+            settle(ui.window());
+        }
+        // Zooming in from there keeps working, and so does the width.
+        let whole = sheet(&ui, 3).unwrap().2;
+        ctrl(&ui, "=");
+        assert!(ui.get_zoom() > 0.);
+        assert!(sheet(&ui, 3).unwrap().2 > whole);
+        ctrl(&ui, "0");
+        assert_eq!(ui.get_zoom(), 0.);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn the_menu_works_with_the_keyboard() {
+    on_ui_thread(|| {
+        let ui = open(3, "");
+        let layout = ui.global::<PageLayout>();
+        click(ui.window(), "Page layout");
+        settle(ui.window());
+        // Down to "Two pages side by side", then to "First page alone".
+        for _ in 0..3 {
+            key(ui.window(), Key::DownArrow);
+        }
+        key(ui.window(), " ");
+        settle(ui.window());
+        assert!(layout.get_two());
+        key(ui.window(), Key::DownArrow);
+        key(ui.window(), " ");
+        settle(ui.window());
+        assert!(layout.get_cover());
+        key(ui.window(), Key::Escape);
+        settle(ui.window());
+        // The page has the keyboard again.
+        key(ui.window(), Key::End);
+        settle(ui.window());
+        assert_eq!(ui.get_current_page(), 3);
+        let _ = ui.hide();
+    });
+}
+
+/// `retina-{ar,en}-two{,-menu}-{dark,light}.png`, made on CI beside the other pictures.
+#[test]
+#[ignore = "writes pictures to WATHAEQ_SHOTS"]
+fn screenshots() {
+    let Some(dir) = std::env::var_os("WATHAEQ_SHOTS").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    on_ui_thread(move || {
+        for (lang, rtl) in [("ar", true), ("en", false)] {
+            let asks = if rtl {
+                FROM_RIGHT
+            } else {
+                "/PageLayout /TwoPageRight"
+            };
+            let title = if rtl {
+                "فن الخط.pdf"
+            } else {
+                "Calligraphy.pdf"
+            };
+            let (ui, _) = common::window(sample_book::bytes(rtl, 6, asks), title, rtl);
+            settle(ui.window());
+            ui.invoke_focus_viewer();
+            ctrl(&ui, "2");
+            ctrl(&ui, "9");
+            ui.invoke_jump(1, 0.);
+            let paper = ui.global::<wathaeq_slint::PageView>();
+            paper.on_remember(|_| {});
+            for part in ["", "-menu"] {
+                for (theme, dark) in [("dark", true), ("light", false)] {
+                    ui.set_dark(dark);
+                    paper.set_choice(if dark { 1 } else { -1 });
+                    let name = format!("retina-{lang}-two{part}-{theme}.png");
+                    picture(&ui, &dir.join(name));
+                }
+                let button = if rtl {
+                    "تخطيط الصفحات"
+                } else {
+                    "Page layout"
+                };
+                if part.is_empty() {
+                    click(ui.window(), button);
+                }
+            }
+            let _ = ui.hide();
+        }
+    });
+}

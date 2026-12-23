@@ -17,6 +17,7 @@ import {
 } from "@maktab-kit/kit.slint";
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
 import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
+import { LayoutMenu, PageLayout } from "layout.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 
 export struct PageMetrics {
@@ -443,12 +444,49 @@ export component WathaeqViewer inherits Rectangle {
     }
 
     private property <float> fit-width-ref: max(1, max(root.paper-width, root.max-paper-width));
-    private property <float> scale: zoom > 0
-        ? zoom
-        : max(0.1, floor((book.width / 1px - 44) * 64 / fit-width-ref) / 64);
-    private property <length> stride: paper-height * scale * 1px + root.gap;
+    private property <float> fit-width-scale:
+        max(0.1, floor((book.width / 1px - 44 - (PageLayout.two ? PageLayout.spine / 1px : 0)) * 64 / fit-width-ref) / 64);
+    private property <float> fit-page-scale:
+        max(0.1, floor((area.height - root.gap) / 1px * 64 / max(1, max(paper-height, PageLayout.tallest))) / 64);
+    // 0 fits the width, a negative zoom fits the whole page.
+    private property <float> scale: zoom > 0 ? zoom
+        : zoom < 0 ? min(root.fit-width-scale, root.fit-page-scale)
+        : root.fit-width-scale;
     private property <float> view-top: -book.content-y / 1px;
     private property <float> view-height: book.visible-height / 1px;
+
+    // Where the row of a page begins.
+    pure function page-top(page: int) -> length {
+        return PageLayout.row-of(page) * root.gap
+            + (page < sizes.length ? sizes[page].offset : PageLayout.row-of(page) * paper-height) * root.scale * 1px;
+    }
+
+    pure function row-height(first: int) -> float {
+        return PageLayout.count-of(PageLayout.row-of(first), root.pages) > 1
+            ? max(root.page-height(first), root.page-height(first + 1)) : root.page-height(first);
+    }
+
+    // Where the last row ends. The list only knows this after it was laid out again.
+    pure function book-end() -> length {
+        let last = PageLayout.first-of(PageLayout.rows(root.pages) - 1);
+        return root.page-top(last) + root.row-height(last) * root.scale * 1px + root.gap;
+    }
+
+    // Go on by whole rows.
+    function turn(by: int) {
+        let row = PageLayout.row-of(max(0, root.current-page - 1)) + by;
+        root.jump(PageLayout.first-of(max(0, min(PageLayout.rows(root.pages) - 1, row))), 0);
+    }
+
+    function fit(zoom: float) {
+        root.zoom = zoom;
+        if zoom < 0 { root.jump(max(0, root.current-page - 1), 0); }
+    }
+
+    function toggle-two() {
+        PageLayout.two = !PageLayout.two;
+        PageLayout.changed-layout();
+    }
 
     function report() {
         root.scrolled(root.view-top, root.view-height, root.scale, root.gap / 1px);
@@ -457,16 +495,12 @@ export component WathaeqViewer inherits Rectangle {
     changed view-height => { root.report(); }
     changed scale => { root.report(); }
 
-    pure function page-top(page: int) -> float {
-        return root.single-page-mode || page < 0 || page >= sizes.length ? 0
-            : sizes[page].offset * root.scale + page * root.gap / 1px;
-    }
-    // Where a page ends. The list only knows its full height after it has been drawn.
-    pure function page-end(page: int) -> float {
-        return root.page-top(page) + root.page-height(page) * root.scale + root.gap / 1px;
+    // Where the current page begins in the list, which holds only its row in single page mode.
+    pure function seen-top(page: int) -> length {
+        return root.single-page-mode || page < 0 ? 0px : root.page-top(page);
     }
     // How far the view is into the current page, in page points.
-    out property <float> page-offset: (root.view-top - root.page-top(root.current-page - 1)) / root.scale;
+    out property <float> page-offset: (root.view-top - root.seen-top(root.current-page - 1) / 1px) / root.scale;
     out property <float> sideways: pan.value;
 
     // Return to a place saved by an earlier window. The pages must have been laid out at the
@@ -486,10 +520,12 @@ export component WathaeqViewer inherits Rectangle {
         root.current-page = root.back-page;
         root.invert-paper = root.back-invert;
         pan.value = root.back-sideways;
+        let row = PageLayout.first-of(PageLayout.row-of(max(0, root.back-page - 1)));
+        let end = root.single-page-mode
+            ? root.row-height(row) * root.scale * 1px + root.gap : root.book-end();
         book.content-y = -max(0px, min(
-            (root.page-top(root.back-page - 1) + root.back-offset * root.scale) * 1px,
-            root.page-end((root.single-page-mode ? root.back-page : sizes.length) - 1) * 1px
-                - book.height
+            root.seen-top(root.back-page - 1) + root.back-offset * root.scale * 1px,
+            end - book.height
         ));
     }
     Timer {
@@ -602,13 +638,15 @@ export component WathaeqViewer inherits Rectangle {
                 root.select-all(max(0, root.current-page - 1));
             }
         }
-        else if id == "next-page" { root.jump(min(root.pages - 1, root.current-page), 0); }
-        else if id == "previous-page" { root.jump(max(0, root.current-page - 2), 0); }
+        else if id == "next-page" { root.turn(1); }
+        else if id == "previous-page" { root.turn(-1); }
         else if id == "first-page" { root.jump(0, 0); }
         else if id == "last-page" { root.jump(max(0, root.pages - 1), 0); }
         else if id == "zoom-in" { root.zoom = min(8.0, root.scale * 1.2); }
         else if id == "zoom-out" { root.zoom = max(0.25, root.scale / 1.2); }
         else if id == "fit-width" { root.zoom = 0; }
+        else if id == "fit-page" { root.fit(-1); }
+        else if id == "two-pages" { root.toggle-two(); }
         else if id == "rotate-cw" { root.step-rotation(false); }
         else if id == "rotate-ccw" { root.step-rotation(true); }
         else if id == "single-page" { root.single-page-mode = !root.single-page-mode; }
@@ -653,11 +691,9 @@ export component WathaeqViewer inherits Rectangle {
                 );
             } else {
                 book.content-y = -min(
-                    (page < sizes.length
-                        ? sizes[page].offset * root.scale * 1px + page * root.gap
-                        : page * stride)
+                    root.page-top(page)
                     + max(0px, y * root.scale * 1px - book.height / 3),
-                    max(0px, book.content-height - book.height)
+                    max(0px, root.book-end() - book.height)
                 );
             }
         }
@@ -714,9 +750,7 @@ export component WathaeqViewer inherits Rectangle {
     // Put the signature in the middle of what is seen of the current page.
     function add-signature() {
         let page = max(0, min(root.pages - 1, root.current-page - 1));
-        let top = root.single-page-mode ? 0px
-            : page < sizes.length ? sizes[page].offset * root.scale * 1px + page * root.gap
-            : page * stride;
+        let top = root.single-page-mode ? 0px : root.page-top(page);
         let tall = root.page-height(page) * root.scale * 1px;
         let from = max(0px, -book.content-y - top);
         let to = min(tall, -book.content-y - top + book.height);
@@ -796,7 +830,7 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.modifiers.control && (e.text == "g" || e.text == "G" || e.text == "ل") {
-                root.jump(min(root.pages - 1, root.current-page), 0);
+                root.turn(1);
                 return accept;
             }
             if e.modifiers.control && (e.text == "+" || e.text == "=") {
@@ -833,17 +867,25 @@ export component WathaeqViewer inherits Rectangle {
                 root.zoom = 0;
                 return accept;
             }
+            if e.modifiers.control && !e.modifiers.shift && e.text == "9" {
+                root.fit(-1);
+                return accept;
+            }
+            if e.modifiers.control && !e.modifiers.shift && e.text == "2" {
+                root.toggle-two();
+                return accept;
+            }
             // Tab goes into the form.
             if e.text == Key.Tab && !e.modifiers.shift && Forms.available && !root.organize-mode
                 && !root.update-installing && Forms.go(1) {
                 return accept;
             }
             if e.text == Key.PageDown {
-                root.jump(min(root.pages - 1, root.current-page), 0);
+                root.turn(1);
                 return accept;
             }
             if e.text == Key.PageUp {
-                root.jump(max(0, root.current-page - 2), 0);
+                root.turn(-1);
                 return accept;
             }
             if e.text == Key.Home {
@@ -988,7 +1030,7 @@ export component WathaeqViewer inherits Rectangle {
                                 icon: NavIcons.previous;
                                 directional: true;
                                 text: root.rtl ? "الصفحة السابقة" : "Previous page";
-                                clicked => { root.jump(max(0, root.current-page - 2), 0); }
+                                clicked => { root.turn(-1); }
                             }
                             Text {
                                 text: root.pages > 0
@@ -1003,7 +1045,7 @@ export component WathaeqViewer inherits Rectangle {
                                 icon: NavIcons.next;
                                 directional: true;
                                 text: root.rtl ? "الصفحة التالية" : "Next page";
-                                clicked => { root.jump(min(root.pages - 1, root.current-page), 0); }
+                                clicked => { root.turn(1); }
                             }
                         }
                     }
@@ -1088,11 +1130,38 @@ export component WathaeqViewer inherits Rectangle {
                         }
                     }
 
-                    IconButton {
+                    layout-button := IconButton {
                         icon: NavIcons.single-page;
-                        text: root.rtl ? "صفحة واحدة" : "Single page";
-                        checkable: true;
-                        checked <=> root.single-page-mode;
+                        text: root.rtl ? "تخطيط الصفحات" : "Page layout";
+                        checked: root.single-page-mode || PageLayout.two || root.zoom < 0;
+                        clicked => { layout-menu.show(); }
+                        layout-menu := PopupWindow {
+                            x: (parent.width - self.width) / 2;
+                            y: parent.height + 8px;
+                            width: 236px;
+                            height: 201px;
+                            close-policy: close-on-click-outside;
+                            LayoutMenu {
+                                zoom: root.zoom;
+                                single: root.single-page-mode;
+                                fit-width => { root.fit(0); }
+                                fit-page => { root.fit(-1); }
+                                toggle-single => { root.single-page-mode = !root.single-page-mode; }
+                                toggle-two => { root.toggle-two(); }
+                                toggle-cover => {
+                                    PageLayout.cover = !PageLayout.cover;
+                                    PageLayout.changed-layout();
+                                }
+                                toggle-side => {
+                                    PageLayout.from-right = !PageLayout.from-right;
+                                    PageLayout.changed-layout();
+                                }
+                                done => {
+                                    layout-menu.close();
+                                    keys.focus();
+                                }
+                            }
+                        }
                     }
 
                     IconButton {
@@ -1523,16 +1592,27 @@ export component WathaeqViewer inherits Rectangle {
                 width: max(0px, parent.width - root.sidebar-w - root.comments-w);
                 height: max(0px, parent.height - (pan-bar.visible ? pan-bar.height : 0px));
 
-                for page[i] in (root.single-page-mode ? (root.pages > 0 ? 1 : 0) : root.pages): Rectangle {
-                    private property <int> page-idx: root.single-page-mode ? max(0, min(root.pages - 1, root.current-page - 1)) : i;
-                    height: root.page-height(page-idx) * root.scale * 1px + root.gap;
+                for row[i] in (root.single-page-mode ? min(1, root.pages) : PageLayout.rows(root.pages)): Rectangle {
+                    // A row holds one page, or two side by side.
+                    private property <int> row-idx: root.single-page-mode
+                        ? PageLayout.row-of(max(0, min(root.pages - 1, root.current-page - 1))) : i;
+                    private property <int> first: PageLayout.first-of(self.row-idx);
+                    height: root.row-height(self.first) * root.scale * 1px + root.gap;
                     width: book.width;
                     clip: true;
+                    // Middle of the row, moved when it is wider than the window.
+                    private property <length> wide: root.fit-width-ref * root.scale * 1px + PageLayout.spine;
+                    private property <length> middle: max(self.width, self.wide) / 2
+                        - pan.value * max(0px, self.wide - self.width);
 
                     // Elevated PDF sheet container
-                    sheet-frame := Rectangle {
-                        x: max(0px, (parent.width - self.width) / 2)
-                            - pan.value * max(0px, self.width - parent.width);
+                    for side in PageLayout.count-of(row-idx, root.pages): sheet-frame := Rectangle {
+                        private property <int> page-idx: first + side;
+                        x: !PageLayout.two
+                            ? max(0px, (parent.width - self.width) / 2)
+                                - pan.value * max(0px, self.width - parent.width)
+                            : PageLayout.on-right(page-idx) ? parent.middle + PageLayout.spine / 2
+                            : parent.middle - PageLayout.spine / 2 - self.width;
                         y: root.gap / 2;
                         width: root.page-width(page-idx) * root.scale * 1px;
                         height: root.page-height(page-idx) * root.scale * 1px;

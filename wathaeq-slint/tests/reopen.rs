@@ -4,7 +4,7 @@
 //! installer is replaced.
 mod common;
 
-use common::sample_form;
+use common::{sample_book, sample_form};
 use maktab_kit::update::{
     command_without_console,
     peers::{Handoff, Initiator, Progress, Stopped},
@@ -25,7 +25,7 @@ use wathaeq_slint::{
     update::{parse_release_public_key, saved_as, UpdateBackend, RELEASE_PUB_HEX},
     window_after_update, window_editable_with_update_backend,
     window_locked_editable_with_update_backend, CloseAnswer, CloseQuestion, ExportTarget, Forms,
-    Markup, PageView, Session, ViewerWindow,
+    Markup, PageLayout, PageView, Session, ViewerWindow,
 };
 
 /// What a window process should do: its part, its name, the test folder and the file it opens,
@@ -166,10 +166,11 @@ fn open(root: &Path, file: &str, config: UpdateConfig) -> ViewerWindow {
 fn state(ui: &ViewerWindow) -> String {
     let question = ui.global::<CloseQuestion>();
     let paper = ui.global::<PageView>();
+    let layout = ui.global::<PageLayout>();
     format!(
         "{:?} [{}] file=[{}] pages={} page={} into={:.0} zoom={} turned={} single={} dark={} \
          rtl={} paper={} all={} selected=[{}] locked={} dirty={} asked={} waits={} frozen={} \
-         error=[{}]",
+         two={}/{}/{} error=[{}]",
         ui.get_update_phase(),
         ui.get_update_message(),
         ui.get_doc_title(),
@@ -189,6 +190,9 @@ fn state(ui: &ViewerWindow) -> String {
         question.get_open() && question.get_updating(),
         !ui.global::<Markup>().get_question().is_empty(),
         ui.get_update_installing(),
+        layout.get_two(),
+        layout.get_cover(),
+        layout.get_from_right(),
         ui.get_error_text(),
     )
 }
@@ -204,6 +208,14 @@ fn obey(ui: &ViewerWindow, order: &str) {
         "go" => ui.invoke_come_back(number(0) as i32, number(1), 0., false),
         "turn" => ui.set_rotation(number(0) as i32),
         "single" => ui.set_single_page_mode(true),
+        "two" => {
+            let layout = ui.global::<PageLayout>();
+            layout.set_two(true);
+            layout.invoke_changed_layout();
+            layout.set_cover(true);
+            layout.set_from_right(true);
+            layout.invoke_changed_layout();
+        }
         "dark" => ui.set_dark(true),
         "paper" => {
             ui.global::<PageView>().set_choice(number(0) as i32);
@@ -659,6 +671,23 @@ fn a_note_still_being_typed_is_asked_about() {
     app.tell("b", "cancel");
     app.until("a", &["frozen=false"]);
     app.all_open();
+}
+
+#[test]
+fn two_pages_side_by_side_come_back() {
+    let Some(mut app) = app("two") else { return };
+    std::fs::write(app.root.join("book.pdf"), sample_book::bytes(false, 6, "")).unwrap();
+    app.open("a", "book.pdf");
+    app.tell("a", "two");
+    // The whole page in the window.
+    app.tell("a", "zoom -1");
+    app.tell("a", "go 4 0");
+    app.until("a", &["page=4 ", "zoom=-1 ", "two=true/true/true"]);
+    app.update_from("a");
+    app.all_closed();
+    let back = app.come_back(1);
+    let layout = "two=true/true/true";
+    has(&back, &["pages=6 page=4 ", "zoom=-1 ", layout]);
 }
 
 /// A page with a note, certified so that any change breaks the certification.

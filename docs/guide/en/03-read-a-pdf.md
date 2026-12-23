@@ -21,7 +21,12 @@ Click **Sidebar** to show or hide the side pane.
 ## Rotate and page view
 
 - Click **Rotate view** to turn all pages 90° clockwise. Press <kbd>Ctrl+Shift+R</kbd> to turn them the other way. The file does not change.
-- Click **Single page** to show one page at a time, or all pages in a row.
+- Click **Page layout** to choose how pages are shown:
+  - **Fit width** or **Fit whole page**, also with <kbd>Ctrl+0</kbd> and <kbd>Ctrl+9</kbd>.
+  - **One page at a time**, instead of all pages in a row.
+  - **Two pages side by side**, also with <kbd>Ctrl+2</kbd>.
+  - **First page alone**, for a book with a cover.
+  - **Start on the right**, for a book that opens from the right. Wathaeq turns this on by itself for Arabic documents.
 
 ## Copy text
 

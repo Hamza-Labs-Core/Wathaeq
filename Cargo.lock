@@ -5581,7 +5581,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -5595,7 +5595,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "harfrust",
  "hayro-interpret",
@@ -5614,7 +5614,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "hayro",
  "image",
@@ -5625,7 +5625,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "arboard",
  "harfrust",

@@ -25,6 +25,7 @@ pub mod overlay;
 pub mod pages;
 mod png_rows;
 pub mod preflight;
+mod reading;
 pub mod search;
 pub mod sign_picture;
 pub mod security;

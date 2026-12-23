@@ -9,7 +9,7 @@
 //!   closes until all of them have agreed
 //! - Install-directory guards that keep saves and exports out of the managed installation folder
 
-use crate::{CloseAnswer, CloseQuestion, Markup, PageView, UpdatePhase, ViewerWindow};
+use crate::{CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, UpdatePhase, ViewerWindow};
 use maktab_kit::update::{
     awake, clock, decode_hex, default_install_dir,
     peers::{self, Answer, Handoff, Initiator, Progress, Request, Stopped},
@@ -1650,15 +1650,17 @@ pub(crate) fn take_saved_as() -> Option<PathBuf> {
 
 /// Where the user is in the document and how it looks, for [`restore_view`]: page, how far into
 /// it, zoom, sideways position, rotation, one page at a time, sidebar, organizer, theme,
-/// language, inverted paper, page appearance and whether it applies to all pages, selection.
+/// language, inverted paper, page appearance and whether it applies to all pages, two pages with
+/// their cover and direction, selection.
 fn view(ui: &ViewerWindow) -> String {
     let waiting = ui.get_pending_view();
     if !waiting.is_empty() {
         return waiting.into();
     }
     let page = ui.global::<PageView>();
+    let layout = ui.global::<PageLayout>();
     format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
         ui.get_current_page(),
         ui.get_page_offset(),
         ui.get_zoom(),
@@ -1672,6 +1674,9 @@ fn view(ui: &ViewerWindow) -> String {
         ui.get_invert_paper(),
         page.get_choice(),
         page.get_force(),
+        layout.get_two(),
+        layout.get_cover(),
+        layout.get_from_right(),
         ui.invoke_selected_range(),
     )
 }
@@ -1711,6 +1716,21 @@ pub(crate) fn restore_view(ui: &ViewerWindow, data: &str) {
         return;
     };
 
+    // Versions before two pages did not save these.
+    let mut ahead = p.clone();
+    let layout = (
+        next::<bool>(&mut ahead),
+        next::<bool>(&mut ahead),
+        next::<bool>(&mut ahead),
+    );
+    let (two, cover, from_right) = match layout {
+        (Some(two), Some(cover), Some(from_right)) => {
+            *p = ahead;
+            (two, cover, from_right)
+        }
+        _ => (false, false, false),
+    };
+
     ui.set_dark(dark);
     ui.set_rtl(rtl);
     let appearance = ui.global::<PageView>();
@@ -1722,8 +1742,21 @@ pub(crate) fn restore_view(ui: &ViewerWindow, data: &str) {
         return;
     }
     ui.set_pending_view("".into());
-    // Zero fits the page to the window.
-    ui.set_zoom(if zoom > 0. { zoom.clamp(0.25, 8.) } else { 0. });
+    // Zero fits the width of the window, and less than that the whole page.
+    ui.set_zoom(match zoom {
+        z if z > 0. => z.clamp(0.25, 8.),
+        z if z < 0. => -1.,
+        _ => 0.,
+    });
+    if two {
+        let layout = ui.global::<PageLayout>();
+        layout.set_two(true);
+        // The first time asks the document how it reads, which must not win here.
+        layout.invoke_changed_layout();
+        layout.set_cover(cover);
+        layout.set_from_right(from_right);
+        layout.invoke_changed_layout();
+    }
     ui.set_rotation(rotation);
     ui.set_single_page_mode(single);
     ui.set_sidebar_open(sidebar);
