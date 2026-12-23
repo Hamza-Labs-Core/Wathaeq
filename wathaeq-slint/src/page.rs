@@ -42,43 +42,59 @@ fn old_folder() -> Option<PathBuf> {
 /// Open with the page the reader chose last, and remember the next choice.
 pub(crate) fn remember(win: &ViewerWindow) {
     let view = win.global::<PageView>();
-    let file = data_folder().map(|folder| moved(old_folder(), &folder));
+    let file = data_folder().map(|folder| folder.join(FILE));
     let chosen = file
         .as_deref()
-        .and_then(|file| std::fs::read_to_string(file).ok())
+        .and_then(|file| kept(old_folder().as_deref(), file))
         .and_then(|saved| saved.trim().parse::<i32>().ok())
         .filter(|id| id.checked_abs().and_then(maktab_kit::paper::theme).is_some());
     view.set_choice(chosen.unwrap_or(DEFAULT_DARK_PAGE));
     view.on_remember(move |id| {
         let Some(file) = &file else { return };
-        if let Some(folder) = file.parent() {
-            let _ = std::fs::create_dir_all(folder);
-        }
-        if let Err(error) = std::fs::write(file, id.to_string()) {
+        if let Err(error) = put(file, &id.to_string(), true) {
             tracing::warn!(kind = ?error.kind(), "could not remember the page");
         }
     });
 }
 
-/// The file of the choice. One in the old folder moves to the new one, where a newer choice
-/// counts. If it cannot move, it stays in use.
-fn moved(old: Option<PathBuf>, folder: &Path) -> PathBuf {
-    let file = folder.join(FILE);
-    let Some(old) = old.filter(|old| old.join(FILE).is_file()) else {
-        return file;
+/// The choice kept last. One in the old folder moves to the new one, which always wins. No
+/// window writes to the old folder again, also when several start together. If the move fails,
+/// the old one stays for the next start.
+fn kept(old: Option<&Path>, file: &Path) -> Option<String> {
+    let read = |file: &Path| std::fs::read_to_string(file).ok();
+    let before = old.map(|old| old.join(FILE));
+    let Some(before) = before.filter(|before| before.is_file()) else {
+        return read(file);
     };
-    if !file.exists() {
-        let copied = std::fs::create_dir_all(folder)
-            .and_then(|()| std::fs::copy(old.join(FILE), &file).map(|_| ()));
-        if let Err(error) = copied {
-            tracing::warn!(kind = ?error.kind(), "could not move the page");
-            return old.join(FILE);
+    // Without a text, another window has just moved it.
+    let text = if file.exists() { None } else { read(&before) };
+    if let Some(text) = &text {
+        // Another window may be first. Its file stays, as a newer choice may be in it.
+        if let Err(error) = put(file, text, false) {
+            if !file.exists() {
+                tracing::warn!(kind = ?error.kind(), "could not move the page");
+            }
         }
     }
-    let _ = std::fs::remove_file(old.join(FILE));
-    // Only when nothing else is in it.
-    let _ = std::fs::remove_dir(old);
-    file
+    let now = read(file);
+    if now.is_some() {
+        let _ = std::fs::remove_file(&before);
+        // Only when nothing else is in it.
+        let _ = old.map(std::fs::remove_dir);
+    }
+    now.or(text)
+}
+
+/// Writes the whole file or nothing, so a full disk loses no choice.
+fn put(file: &Path, text: &str, replace: bool) -> std::io::Result<()> {
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    if replace {
+        wathaeq_core::write_atomic(file, text.as_bytes())
+    } else {
+        wathaeq_core::write_atomic_create_new(file, text.as_bytes())
+    }
 }
 
 #[cfg(test)]
@@ -86,33 +102,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_choice_moves_once_and_is_never_lost() {
-        let root = std::env::temp_dir().join(format!("wathaeq-page-move-{}", std::process::id()));
-        let (old, new) = (root.join("old"), root.join("new"));
-        let read = |file: PathBuf| std::fs::read_to_string(file).unwrap();
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join(FILE), "-2").unwrap();
-        std::fs::write(old.join("other"), "kept").unwrap();
-
-        assert_eq!(moved(Some(old.clone()), &new), new.join(FILE));
-        assert_eq!(read(new.join(FILE)), "-2");
-        assert!(!old.join(FILE).exists());
-        assert_eq!(read(old.join("other")), "kept");
-
-        // A choice made since then counts, and the empty old folder goes.
-        std::fs::remove_file(old.join("other")).unwrap();
-        std::fs::write(old.join(FILE), "3").unwrap();
-        moved(Some(old.clone()), &new);
-        assert_eq!(read(new.join(FILE)), "-2");
+    fn a_choice_in_the_old_folder_is_not_lost() {
+        let dir = std::env::temp_dir().join(format!("wathaeq-page-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (old, file) = (dir.join("old"), dir.join("new").join(FILE));
+        let before = |text: &str| {
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join(FILE), text).unwrap();
+        };
+        let read = |file: &Path| std::fs::read_to_string(file).unwrap();
+        // Nothing was chosen: nothing is made.
+        assert_eq!(kept(Some(&old), &file), None);
+        assert_eq!(kept(None, &file), None);
+        assert!(!dir.exists());
+        // The choice moves, and the empty folder goes.
+        before("-1");
+        assert_eq!(kept(Some(&old), &file).as_deref(), Some("-1"));
+        assert_eq!(read(&file), "-1");
         assert!(!old.exists());
+        // The new folder wins, and other files stay.
+        before("1");
+        std::fs::write(old.join("other"), "kept").unwrap();
+        assert_eq!(kept(Some(&old), &file).as_deref(), Some("-1"));
+        assert!(!old.join(FILE).exists());
+        assert_eq!(read(&old.join("other")), "kept");
+        // A file is where the new folder should be: the old choice counts and stays.
+        before("-1");
+        let blocked = file.join(FILE);
+        assert_eq!(kept(Some(&old), &blocked).as_deref(), Some("-1"));
+        assert_eq!(read(&old.join(FILE)), "-1");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
-        // A file is in the way of the new folder: the old choice stays in use.
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join(FILE), "3").unwrap();
-        let blocked = root.join("blocked");
-        std::fs::write(&blocked, "").unwrap();
-        assert_eq!(moved(Some(old.clone()), &blocked), old.join(FILE));
-        assert_eq!(read(old.join(FILE)), "3");
-        std::fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn windows_that_start_together_all_get_the_old_choice() {
+        let dir = std::env::temp_dir().join(format!("wathaeq-page-many-{}", std::process::id()));
+        for round in 0..20 {
+            let (old, new) = (dir.join("old"), dir.join(round.to_string()));
+            let file = new.join(FILE);
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join(FILE), "-1").unwrap();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        assert_eq!(kept(Some(&old), &file).as_deref(), Some("-1"));
+                    });
+                }
+            });
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "-1");
+            assert!(!old.join(FILE).exists());
+            assert_eq!(std::fs::read_dir(&new).unwrap().count(), 1, "nothing is left over");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
