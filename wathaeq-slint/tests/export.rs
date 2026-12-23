@@ -374,6 +374,10 @@ fn arabic_starts_from_the_right() {
             assert!(before(undo, name("Redo (Ctrl+Y)", "إعادة (Ctrl+Y)")));
             let (left, y, width) = widest(ui.window(), name("Opacity", "درجة العتامة"));
             assert!(width > 100., "{width}");
+            // Short rows start at the same edge as the wide ones.
+            let (at, _, wide) = widest(ui.window(), name("Apply Watermark", "تطبيق العلامة"));
+            let gap = if rtl { left + width - at - wide } else { at - left };
+            assert!(gap.abs() < 24., "{gap}");
             tap(ui.window(), (left + 12., y));
             let near_left = ui.get_watermark_opacity();
             tap(ui.window(), (left + width - 12., y));
