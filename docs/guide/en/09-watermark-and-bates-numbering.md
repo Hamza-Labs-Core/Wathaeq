@@ -1,6 +1,6 @@
 # Watermark and Bates numbering
 
-A watermark is a word or a phrase in grey across the pages. Bates numbering stamps a number at the bottom of each page, in order.
+A watermark is a word or a phrase in gray across the pages. Bates numbering stamps a number at the bottom of each page, in order.
 
 Both work on the selected pages. With nothing selected, they work on all pages.
 
@@ -27,7 +27,7 @@ The pages are numbered in six digits: `DOC-000001`, `DOC-000002`, and so on. The
 
 ## Remove all watermarks and numbers
 
-Click **Clear all added overlays**. It removes every watermark, Bates number, [page number and header](20-page-numbers-and-headers.md#page-numbers-and-headers) that you added since you opened the file. Text that is part of the page itself stays.
+Click **Clear all added overlays**. It removes every watermark, Bates number, [page number and header](17-page-numbers-and-headers.md) that you added since you opened the file. Text that is part of the page itself stays.
 
 ## Undo
 
@@ -35,4 +35,4 @@ Click **Undo** or press <kbd>Ctrl+Z</kbd>.
 
 ## Save
 
-The watermark and the numbers are in the document, not in a file, until you save. See [Save](10-save.md#save).
+The watermark and the numbers are in the document, not in a file, until you save. See [Save](10-save.md).

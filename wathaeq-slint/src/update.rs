@@ -1733,12 +1733,12 @@ pub(crate) fn take_saved_as() -> Option<PathBuf> {
 /// Where the user is in the document and how it looks: page, how far into it, zoom, sideways
 /// position, rotation, one page at a time, sidebar, organizer, theme, language, inverted paper,
 /// page appearance and whether it applies to all pages, two pages with their cover and direction,
-/// selection. [`restore_window`] and [`restore_place`] bring it back.
+/// selection, and [`SHARED`]. [`restore_window`] and [`restore_place`] bring it back.
 pub(crate) fn view(ui: &ViewerWindow) -> String {
     let page = ui.global::<PageView>();
     let layout = ui.global::<PageLayout>();
     format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}{SHARED}",
         ui.get_current_page(),
         ui.get_page_offset(),
         ui.get_zoom(),
@@ -1769,10 +1769,12 @@ struct Seen {
     single: bool,
     sidebar: bool,
     organize: bool,
+    // The shared settings have the theme, language and page now, and another app may have changed
+    // them during the update. These count only from a version before that.
     dark: bool,
     rtl: bool,
     invert: bool,
-    paper: i32,
+    _paper: i32,
     force: bool,
     /// Two pages, with a cover, from the right. Versions before two pages did not save these.
     layout: Option<(bool, bool, bool)>,
@@ -1799,7 +1801,7 @@ impl Seen {
             dark: next(p)?,
             rtl: next(p)?,
             invert: next(p)?,
-            paper: next::<i32>(p)
+            _paper: next::<i32>(p)
                 .filter(|id| id.checked_abs().and_then(maktab_kit::paper::theme).is_some())?,
             force: next(p)?,
             layout: None,
@@ -1818,15 +1820,17 @@ impl Seen {
     }
 }
 
-/// Bring back what all files of a window share: language, theme and the look of the pages.
+/// Bring back what all files of a window share: the look of the pages. Language, theme and dark
+/// page come from the shared settings, as in every start of the app. A version that did not have
+/// them yet hands its own over.
 pub(crate) fn restore_window(ui: &ViewerWindow, data: &str) {
     let Some(seen) = Seen::read(data) else { return };
-    ui.set_dark(seen.dark);
-    ui.set_rtl(seen.rtl);
-    ui.set_invert_paper(seen.invert);
-    let appearance = ui.global::<PageView>();
-    appearance.set_choice(seen.paper);
-    appearance.set_force(seen.force);
+    if !data.contains(SHARED) {
+        crate::shared::hand_over(seen.dark, seen.rtl);
+    }
+    // Night paper is for the light theme only.
+    ui.set_invert_paper(seen.invert && !ui.get_dark());
+    ui.global::<PageView>().set_force(seen.force);
 }
 
 /// Bring back where the user was in the file that is showing.
@@ -1900,6 +1904,9 @@ pub(crate) struct Left {
     pub current: usize,
 }
 
+/// In the [`view`] of every version with the shared settings. There the theme and language on
+/// screen can be those of the system, which nobody chose.
+const SHARED: &str = " shared-settings";
 pub(crate) const NEXT_TIME: &str = " next-time";
 /// In the [`view`] of a window whose other files could not be kept.
 pub(crate) const TABS_LOST: &str = " tabs-lost";
@@ -2445,7 +2452,7 @@ mod tests {
         model.handoff_stopped(Stopped::Cancelled, false);
         assert!(!model.is_installing());
         assert_eq!(model.banner_view().phase, UpdatePhase::Blocked);
-        assert_eq!(model.banner_view().message, "The update was cancelled.");
+        assert_eq!(model.banner_view().message, "The update was canceled.");
         model.set_lang(Lang::Ar);
         assert_eq!(model.banner_view().message, "أُلغي التحديث.");
         assert_eq!(
