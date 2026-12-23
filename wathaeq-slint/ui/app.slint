@@ -84,6 +84,9 @@ export component ViewerWindow inherits Window {
     in property <string> update-version;
     in property <bool> update-busy: false;
     in property <bool> update-installing: false;
+    private property <bool> can-stop-update: root.update-phase == UpdatePhase.waiting
+        || ((root.update-phase == UpdatePhase.checking || root.update-phase == UpdatePhase.downloading)
+            && !root.update-installing);
     out property <bool> viewer-has-focus: view.viewer-has-focus;
     out property <bool> update-banner-has-focus: banner-scope.has-focus;
     out property <bool> inline-editor-focused: view.inline-editor-focused;
@@ -102,7 +105,7 @@ export component ViewerWindow inherits Window {
     // uncommitted desktop IME preedit instead of committing it.
     public function focus-update-banner() -> bool {
         if !update-banner.shown
-            || root.update-installing
+            || (root.update-installing && root.update-phase != UpdatePhase.waiting)
             || root.inline-editor-focused
             || TextInputInterface.text-input-focused
         {
@@ -118,9 +121,16 @@ export component ViewerWindow inherits Window {
         view.focus();
     }
 
-    // Flush any active inline LineEdit / IME composition before checking clean state for update handoff.
-    public function flush-inline-edits() -> bool {
-        return view.flush-inline-edits();
+    // What an update brings back: how far the view is into the current page (in page points),
+    // the sideways position and the selected text as "page from to".
+    out property <float> page-offset: view.page-offset;
+    out property <float> sideways: view.sideways;
+    callback selected-range() -> string;
+    callback select-range-again(int, int, int);
+    // The view of a document that still needs its password.
+    in-out property <string> pending-view;
+    public function come-back(page: int, offset: float, sideways: float, invert: bool) {
+        view.come-back(page, offset, sideways, invert);
     }
 
     // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
@@ -315,7 +325,9 @@ export component ViewerWindow inherits Window {
 
     // Saved or undone while the question was open: nothing is left to ask about.
     private property <bool> has-changes: root.dirty;
-    changed has-changes => { if !self.has-changes { CloseQuestion.open = false; } }
+    changed has-changes => {
+        if !self.has-changes && !CloseQuestion.unapplied { CloseQuestion.open = false; }
+    }
 
     // Explicit geometry rather than a layout, so the viewer's own minimum sizes never
     // constrain the window. Ctrl+K opens the command field wherever focus is.
@@ -339,11 +351,7 @@ export component ViewerWindow inherits Window {
             installed: root.installed;
             maximize-hovered: root.maximize-hovered;
             maximize-pressed: root.maximize-pressed;
-            chrome(action) => {
-                if !root.update-installing || action == "minimize" || action == "maximize" {
-                    root.chrome(action);
-                }
-            }
+            chrome(action) => { root.chrome(action); }
             command(id) => {
                 root.command(id);
                 if !root.update-installing {
@@ -377,7 +385,7 @@ export component ViewerWindow inherits Window {
             y: root.custom-chrome ? Tokens.titlebar-height : 0px;
             width: root.width;
             height: update-banner.height;
-            enabled: update-banner.shown && !root.update-installing;
+            enabled: update-banner.shown && (!root.update-installing || root.can-stop-update);
             focus-on-click: false;
             accessible-role: groupbox;
             accessible-label: update-banner.display-message;
@@ -389,9 +397,7 @@ export component ViewerWindow inherits Window {
                 }
                 if e.text == Key.Escape {
                     TooltipState.hide();
-                    if (root.update-phase == UpdatePhase.checking || root.update-phase == UpdatePhase.downloading)
-                        && !root.update-installing
-                    {
+                    if root.can-stop-update {
                         root.dismiss-update();
                     }
                     root.focus-viewer();
@@ -432,13 +438,14 @@ export component ViewerWindow inherits Window {
                     root.focus-viewer();
                 }
             }
-            // User-reachable cancellation affordance during active check/download phases.
-            if (root.update-phase == UpdatePhase.checking || root.update-phase == UpdatePhase.downloading)
-                && !root.update-installing: IconButton {
+            // Stop a check or a download, or an update that still waits for the other windows.
+            if root.can-stop-update: IconButton {
                 x: Tokens.rtl ? 12px : parent.width - self.width - 12px;
                 y: (parent.height - self.height) / 2;
                 icon: AppIcons.close;
-                text: root.rtl ? "إلغاء التحقق من التحديثات" : "Cancel update check";
+                text: root.update-phase == UpdatePhase.waiting
+                    ? (root.rtl ? "إلغاء التحديث" : "Cancel update")
+                    : (root.rtl ? "إلغاء التحقق من التحديثات" : "Cancel update check");
                 clicked => {
                     root.dismiss-update();
                     root.focus-viewer();

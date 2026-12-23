@@ -291,7 +291,9 @@ export component WathaeqViewer inherits Rectangle {
         || root.insert-source-path != root.applied-insert-source-path
         || root.insert-page-range != root.applied-insert-page-range
         || root.range-edit-dirty
-        || Markup.question != "";
+        || Markup.question != ""
+        // A value that does not fit its field is only on the screen.
+        || Forms.problem != "";
 
     out property <bool> has-unresolved-inline-edits:
         root.inline-editor-focused || root.inline-edit-dirty;
@@ -453,6 +455,50 @@ export component WathaeqViewer inherits Rectangle {
     changed view-top => { root.report(); }
     changed view-height => { root.report(); }
     changed scale => { root.report(); }
+
+    pure function page-top(page: int) -> float {
+        return root.single-page-mode || page < 0 || page >= sizes.length ? 0
+            : sizes[page].offset * root.scale + page * root.gap / 1px;
+    }
+    // Where a page ends. The list only knows its full height after it has been drawn.
+    pure function page-end(page: int) -> float {
+        return root.page-top(page) + root.page-height(page) * root.scale + root.gap / 1px;
+    }
+    // How far the view is into the current page, in page points.
+    out property <float> page-offset: (root.view-top - root.page-top(root.current-page - 1)) / root.scale;
+    out property <float> sideways: pan.value;
+
+    // Return to a place saved by an earlier window. The pages must have been laid out at the
+    // window's own size first, so this is done again shortly after the window appears.
+    private property <int> back-page;
+    private property <float> back-offset;
+    private property <float> back-sideways;
+    private property <bool> back-invert;
+    public function come-back(page: int, offset: float, sideways: float, invert: bool) {
+        root.back-page = page;
+        root.back-offset = offset;
+        root.back-sideways = sideways;
+        root.back-invert = invert;
+        root.go-back();
+    }
+    function go-back() {
+        root.current-page = root.back-page;
+        root.invert-paper = root.back-invert;
+        pan.value = root.back-sideways;
+        book.content-y = -max(0px, min(
+            (root.page-top(root.back-page - 1) + root.back-offset * root.scale) * 1px,
+            root.page-end((root.single-page-mode ? root.back-page : sizes.length) - 1) * 1px
+                - book.height
+        ));
+    }
+    Timer {
+        interval: 200ms;
+        running: root.back-page > 0 && root.view-height > 0;
+        triggered => {
+            root.go-back();
+            root.back-page = 0;
+        }
+    }
     changed current-page => {
         if root.single-page-mode {
             root.report();

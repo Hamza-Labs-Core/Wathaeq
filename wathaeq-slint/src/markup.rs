@@ -1085,7 +1085,9 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         let Some(win) = d.weak.upgrade() else {
             return false;
         };
-        if !filler.settle() {
+        d.commit();
+        // A change that waits for an answer is not in the file yet.
+        if !filler.settle() || !d.pending.borrow().is_empty() {
             return false;
         }
         (d.parts.save)(&win, compact, decrypt);
