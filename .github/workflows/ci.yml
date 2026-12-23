@@ -49,6 +49,12 @@ jobs:
             "$RUNNER_TEMP/pdf/bin/python" "$check" "$file" --any-order --own-fonts \
               --lines "${file%.pdf}.txt" --png "$RUNNER_TEMP/print/pages"
           done
+      - name: Capture the print window at 2x
+        if: runner.os == 'Linux'
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+          WATHAEQ_PRINT_OUT: ${{ runner.temp }}/print
+        run: cargo test --release --locked -j 4 -p wathaeq-slint --test print print_window_captures -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && runner.os == 'Linux'
         with:
