@@ -314,9 +314,14 @@ fn cancel_keeps_the_window_and_the_changes() {
                 assert_eq!(ui.get_pages(), pages);
             }
             assert!(disk.files.borrow().is_empty());
-            // The keyboard is back in the document.
-            key(ui.window(), Key::End);
-            assert_eq!(ui.get_current_page(), pages);
+            // The keyboard is back in the document: Ctrl+S reaches it.
+            let text = SharedString::from(Key::Control);
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            key(ui.window(), "s");
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+            assert_eq!(disk.files.borrow().len(), 1);
             ui.hide().unwrap();
         }
     });
@@ -335,6 +340,12 @@ fn a_failed_save_keeps_the_window_open() {
         }
         assert!(ui.window().is_visible() && !asking(&ui));
         assert!(ui.get_dirty());
+        // The reason stays, also when a page finishes drawing meanwhile.
+        ui.window().set_size(LogicalSize::new(1300., 850.));
+        for _ in 0..20 {
+            pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(ui.get_error_text(), "Save failed (StorageFull)");
         // Room again: the same way out works.
         disk.full.set(false);
