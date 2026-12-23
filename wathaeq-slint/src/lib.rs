@@ -22,8 +22,8 @@ mod paper;
 mod parts;
 mod sign;
 mod tabs;
-#[cfg(feature = "test-probe")]
 pub use page::data_folder;
+#[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub use parts::PartsWriter;
