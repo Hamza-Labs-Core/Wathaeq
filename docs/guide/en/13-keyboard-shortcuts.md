@@ -13,6 +13,8 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+=</kbd>, <kbd>Ctrl++</kbd> | Zoom in |
 | <kbd>Ctrl+-</kbd> | Zoom out |
 | <kbd>Ctrl+0</kbd> | Fit width |
+| <kbd>Ctrl+9</kbd> | Fit whole page |
+| <kbd>Ctrl+2</kbd> | Two pages side by side, or one |
 | <kbd>Ctrl+R</kbd> | Rotate view clockwise |
 | <kbd>Ctrl+Shift+R</kbd> | Rotate view counter-clockwise |
 | <kbd>Ctrl+A</kbd> | Select all the text of the page |
@@ -43,6 +45,7 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+Z</kbd> | Undo |
 | <kbd>Ctrl+Y</kbd>, <kbd>Ctrl+Shift+Z</kbd> | Redo |
 | <kbd>Ctrl+S</kbd> | Save |
+| <kbd>Ctrl+Shift+S</kbd> | Save As |
 | <kbd>Ctrl</kbd> + click | Add a page to the selection, or take it out |
 | <kbd>Shift</kbd> + click | Select all pages from the last one you clicked |
 
@@ -50,6 +53,9 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 
 | Keys | Action |
 | --- | --- |
+| <kbd>Ctrl+O</kbd> | Open a file |
+| <kbd>Ctrl+Tab</kbd>, <kbd>Ctrl+Shift+Tab</kbd> | Next open file, or the one before |
+| <kbd>Ctrl+W</kbd> | Close this file |
 | <kbd>Ctrl+K</kbd> | Open the command field |
 | <kbd>Ctrl+P</kbd> | Print or save as PDF |
 | <kbd>↑</kbd>, <kbd>↓</kbd> then <kbd>Enter</kbd> | Choose and run a command |

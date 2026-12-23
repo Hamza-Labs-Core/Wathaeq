@@ -1,0 +1,983 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Several files in one window. Each tab keeps its own session, so edits, undo and unsaved
+//! changes stay with their file. The window shows one session at a time and is wired to it
+//! again when another tab is chosen.
+
+use super::{
+    bind_session, forms, markup, read_bounded_local_file, save_target,
+    update::{
+        restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
+    },
+    CloseQuestion, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, SaveSink,
+    Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
+};
+use slint::{ComponentHandle, VecModel, Weak};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc, Arc,
+};
+use std::time::{Duration, Instant};
+use wathaeq_core::{Error, Limits};
+
+type Save = Rc<dyn Fn(Vec<u8>, bool, &[PathBuf]) -> Result<String, String>>;
+pub(crate) type MakeSinks = Box<dyn Fn(PathBuf, bool) -> (SaveSink, ExportPageSink)>;
+/// Keeps the open files and the current one for the next start, or forgets them.
+pub(crate) type Remember = Box<dyn Fn(Option<(&[PathBuf], usize)>)>;
+
+struct Open {
+    state: Rc<RefCell<Session>>,
+    save: Save,
+    export: ExportPageSink,
+}
+
+enum Held {
+    /// From the last time, read when the tab is first shown.
+    Waiting,
+    Locked(Vec<u8>),
+    Open(Open),
+}
+
+/// Where the reader was in a file.
+#[derive(Clone, Copy, Default)]
+struct View {
+    zoom: f32,
+    page: i32,
+    scroll: f32,
+    rotation: i32,
+    single: bool,
+    organize: bool,
+    two: bool,
+    cover: bool,
+    from_right: bool,
+    compact: bool,
+    decrypt: bool,
+}
+
+struct Tab {
+    path: PathBuf,
+    /// The edited copy this tab wrote last, which an update brings back in place of `path`.
+    saved: Option<PathBuf>,
+    held: Held,
+    view: Option<View>,
+    /// Where the reader was before an update closed the file, until the file shows again.
+    back: Option<String>,
+    /// The same for the next update, from when another tab was chosen.
+    place: String,
+    /// The changes are not wanted when the update that asked about them goes on.
+    let_go: bool,
+}
+
+impl Tab {
+    fn new(path: PathBuf, held: Held) -> Self {
+        Self {
+            path,
+            saved: None,
+            held,
+            view: None,
+            back: None,
+            place: String::new(),
+            let_go: false,
+        }
+    }
+
+    /// Whether an update would lose something here.
+    fn asks_before_update(&self) -> bool {
+        let queued =
+            matches!(&self.held, Held::Open(o) if !o.state.borrow().merge_queue().is_empty());
+        !self.let_go && (queued || self.unsaved())
+    }
+
+    fn name(&self) -> String {
+        name(&self.path)
+    }
+
+    fn unsaved(&self) -> bool {
+        matches!(&self.held, Held::Open(o) if {
+            let session = o.state.borrow();
+            session.edit.is_dirty() || session.has_words_aside()
+        })
+    }
+}
+
+pub(crate) fn name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Document.pdf")
+        .to_string()
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// What came of looking for the next tab an update has to ask about.
+pub(crate) enum NextTab {
+    None,
+    Shown,
+    /// Something in the tab that is showing has to be settled first.
+    Stuck,
+}
+
+/// The files open in one window.
+pub struct TabSet {
+    weak: Weak<ViewerWindow>,
+    binding: Rc<WindowUpdaterBinding>,
+    limits: Limits,
+    make_sinks: MakeSinks,
+    remember: Remember,
+    tabs: RefCell<Vec<Tab>>,
+    current: Cell<Option<usize>>,
+    items: Rc<VecModel<TabItem>>,
+    /// The window is closing, so tabs that go now still come back the next time.
+    closing: Cell<bool>,
+    /// The tab that was showing before an update asked about the others.
+    asked_from: Cell<Option<usize>>,
+    /// Why a file of the last time did not come back, said once another one shows.
+    problem: RefCell<String>,
+}
+
+impl TabSet {
+    pub(crate) fn bind(
+        win: &ViewerWindow,
+        binding: Rc<WindowUpdaterBinding>,
+        limits: Limits,
+        make_sinks: MakeSinks,
+        remember: Remember,
+    ) -> Rc<Self> {
+        let set = Rc::new(Self {
+            weak: win.as_weak(),
+            binding,
+            limits,
+            make_sinks,
+            remember,
+            tabs: RefCell::default(),
+            current: Cell::new(None),
+            items: Rc::default(),
+            closing: Cell::new(false),
+            asked_from: Cell::new(None),
+            problem: RefCell::default(),
+        });
+        *set.binding.tabs.borrow_mut() = Rc::downgrade(&set);
+        let ui = win.global::<Tabs>();
+        ui.set_available(true);
+        ui.set_items(Rc::clone(&set.items).into());
+        let s = Rc::clone(&set);
+        ui.on_select(move |i| {
+            if let Ok(i) = usize::try_from(i) {
+                s.select(i);
+            }
+        });
+        let s = Rc::clone(&set);
+        ui.on_close(move |i| {
+            if let Ok(i) = usize::try_from(i) {
+                s.close(i);
+            }
+        });
+        let s = Rc::clone(&set);
+        ui.on_set_reopen(move |on| {
+            s.set_reopen(on);
+            if on {
+                s.store();
+            } else {
+                (s.remember)(None);
+            }
+            s.say_reopen(on);
+        });
+        let s = Rc::clone(&set);
+        ui.on_others_unsaved(move || s.other_unsaved().is_some());
+        let s = Rc::clone(&set);
+        ui.on_show_unsaved(move || {
+            let Some(i) = s.other_unsaved() else {
+                return false;
+            };
+            s.closing.set(true);
+            s.go(i);
+            let shown = s.current.get() == Some(i);
+            if !shown {
+                s.closing.set(false);
+            }
+            shown
+        });
+        let s = Rc::clone(&set);
+        ui.on_leaving(move || s.closing.set(true));
+        let s = Rc::clone(&set);
+        ui.on_drop_current(move || {
+            if let Some(i) = s.current.get() {
+                s.remove(i);
+            }
+        });
+        let s = Rc::clone(&set);
+        ui.on_stay(move || {
+            if s.closing.take() {
+                s.store();
+            }
+        });
+        let s = Rc::clone(&set);
+        win.on_open_document(move |raw| {
+            let path = raw.trim().trim_matches('"').trim_matches('\'');
+            if !path.is_empty() {
+                s.open(PathBuf::from(path));
+            }
+        });
+        set
+    }
+
+    /// Whether to open the same files the next time. A window started with one file of its own
+    /// says no here, and so leaves the list of the other window alone.
+    pub fn set_reopen(&self, on: bool) {
+        if let Some(win) = self.weak.upgrade() {
+            win.global::<Tabs>().set_reopen(on);
+        }
+    }
+
+    /// The tick alone is easy to miss when a command changes it.
+    fn say_reopen(&self, on: bool) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        win.set_status(
+            match (on, win.get_rtl()) {
+                (true, false) => "These files open again next time.",
+                (true, true) => "ستُفتح هذه الملفات من جديد في المرة القادمة.",
+                (false, false) => "Files no longer open again next time.",
+                (false, true) => "لن تُفتح الملفات من جديد في المرة القادمة.",
+            }
+            .into(),
+        );
+    }
+
+    /// Open a file in a tab of its own, or show the tab it is already open in.
+    pub fn open(self: &Rc<Self>, path: PathBuf) {
+        let Some(win) = self.free_window() else {
+            return;
+        };
+        match self.try_open(path.clone()) {
+            Ok(()) => self.binding.opened_by_hand(&path),
+            Err(err) => win.set_error_text(err.into()),
+        }
+    }
+
+    /// [`TabSet::open`], with the reason when the file cannot be read.
+    pub(crate) fn try_open(self: &Rc<Self>, path: PathBuf) -> Result<(), String> {
+        if let Some(i) = self.find(&path) {
+            self.select(i);
+            return Ok(());
+        }
+        let held = self.load(&path)?;
+        if self.leave() {
+            self.drop_question();
+            self.add(path, held);
+        }
+        Ok(())
+    }
+
+    /// Show a session that is already open, as the file it came from, in the window it opened.
+    pub fn open_session(self: &Rc<Self>, path: PathBuf, session: Session) {
+        self.set_reopen(false);
+        self.binding.opened_by_hand(&path);
+        if self.leave() {
+            self.drop_question();
+            let held = self.held(&path, session);
+            self.add(path, held);
+        }
+    }
+
+    /// Bring back the files of the last time, and show the one that was showing.
+    pub fn restore(self: &Rc<Self>, paths: Vec<PathBuf>, current: usize) {
+        self.tabs
+            .borrow_mut()
+            .extend(paths.into_iter().map(|path| Tab::new(path, Held::Waiting)));
+        self.show_near(current);
+        self.refresh();
+    }
+
+    /// Bring back the files of the last time that an update did not, beside those it did.
+    pub(crate) fn restore_others(self: &Rc<Self>, paths: Vec<PathBuf>, current: usize) {
+        let others = paths.into_iter().filter(|path| self.find(path).is_none());
+        self.restore(others.collect(), current);
+    }
+
+    /// Bring back the files an update closed, and return those that are gone.
+    pub(crate) fn come_back(self: &Rc<Self>, left: Left) -> Vec<PathBuf> {
+        let missing = missing(&left.files);
+        let before = missing.iter().take(left.current).filter(|m| **m).count();
+        let mut gone = Vec::new();
+        for ((path, place), missing) in left.files.into_iter().zip(missing) {
+            if missing {
+                gone.push(path);
+            } else {
+                let mut tab = Tab::new(path, Held::Waiting);
+                tab.back = Some(place);
+                self.tabs.borrow_mut().push(tab);
+            }
+        }
+        self.show_near(left.current - before.min(left.current));
+        self.refresh();
+        gone
+    }
+
+    /// The files of this window as they are on disk, for an update that closes it.
+    pub(crate) fn left(&self) -> Left {
+        let Some(win) = self.weak.upgrade() else {
+            return Left::default();
+        };
+        let mut window = view(&win);
+        if win.global::<Tabs>().get_reopen() {
+            window += NEXT_TIME;
+        }
+        let current = self.current.get();
+        let files = self.tabs.borrow();
+        let files = files.iter().enumerate().map(|(i, tab)| {
+            let file = tab.saved.as_ref().unwrap_or(&tab.path);
+            let place = match &tab.back {
+                Some(back) => back,
+                None if Some(i) == current => &window,
+                None => &tab.place,
+            };
+            let file = std::path::absolute(file).unwrap_or_else(|_| file.clone());
+            (file, place.clone())
+        });
+        let files = files.collect();
+        Left {
+            window,
+            files,
+            current: self.asked_from.get().or(current).unwrap_or(0),
+        }
+    }
+
+    /// Show the next tab an update has to ask about.
+    pub(crate) fn show_next_for_update(self: &Rc<Self>) -> NextTab {
+        let current = self.current.get();
+        let next = self
+            .tabs
+            .borrow()
+            .iter()
+            .enumerate()
+            .position(|(i, tab)| Some(i) != current && tab.asks_before_update());
+        let Some(next) = next else {
+            return NextTab::None;
+        };
+        if self.asked_from.get().is_none() {
+            self.asked_from.set(current);
+        }
+        self.closing.set(true);
+        self.go(next);
+        if self.current.get() == Some(next) {
+            NextTab::Shown
+        } else {
+            NextTab::Stuck
+        }
+    }
+
+    /// The user does not want the changes of the tab that is showing.
+    pub(crate) fn let_go(&self) {
+        if let Some(i) = self.current.get() {
+            self.tabs.borrow_mut()[i].let_go = true;
+        }
+    }
+
+    pub(crate) fn is_let_go(&self) -> bool {
+        let tabs = self.tabs.borrow();
+        self.current.get().is_some_and(|i| tabs[i].let_go)
+    }
+
+    /// The update did not happen, so every change is still there.
+    pub(crate) fn stay_after_update(&self) {
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            tab.let_go = false;
+        }
+        self.asked_from.set(None);
+        if self.closing.take() {
+            self.store();
+        }
+    }
+
+    /// Show this tab, or one near it when its file cannot be read. Files that are gone fall away.
+    fn show_near(self: &Rc<Self>, i: usize) {
+        let mut tried = vec![false; self.tabs.borrow().len()];
+        let mut at = i;
+        while self.current.get().is_none() {
+            at = at.min(tried.len().saturating_sub(1));
+            let next = (at..tried.len()).chain(0..at).find(|n| !tried[*n]);
+            let Some(next) = next else { return };
+            at = next;
+            self.go(at);
+            if self.tabs.borrow().len() < tried.len() {
+                tried.remove(at);
+            } else {
+                tried[at] = true;
+            }
+        }
+    }
+
+    pub(crate) fn window(&self) -> Option<ViewerWindow> {
+        self.weak.upgrade()
+    }
+
+    /// Counts the files being written, which an update waits for.
+    pub(crate) fn exports(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.binding.active_exports)
+    }
+
+    /// The file that is showing, unless it is locked or an update is being installed.
+    pub(crate) fn showing(&self) -> Option<(PathBuf, Rc<RefCell<Session>>)> {
+        self.free_window()?;
+        let tabs = self.tabs.borrow();
+        let tab = tabs.get(self.current.get()?)?;
+        match &tab.held {
+            Held::Open(open) => Some((tab.path.clone(), Rc::clone(&open.state))),
+            _ => None,
+        }
+    }
+
+    /// A question about unsaved changes is about the file that was showing. It goes away with
+    /// that file, so an answer never reaches another one. The window then stays open.
+    fn drop_question(&self) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        win.global::<CloseQuestion>().set_open(false);
+        win.global::<Tabs>().set_closing_tab(false);
+        self.asked_from.set(None);
+        if self.closing.take() {
+            self.store();
+        }
+    }
+
+    /// The window, unless an update is being installed.
+    fn free_window(&self) -> Option<ViewerWindow> {
+        self.weak
+            .upgrade()
+            .filter(|_| !self.binding.installing_flag.load(Ordering::SeqCst))
+    }
+
+    fn find(&self, path: &Path) -> Option<usize> {
+        self.tabs
+            .borrow()
+            .iter()
+            .position(|t| same_file(&t.path, path))
+    }
+
+    fn other_unsaved(&self) -> Option<usize> {
+        let current = self.current.get();
+        self.tabs
+            .borrow()
+            .iter()
+            .enumerate()
+            .position(|(i, t)| Some(i) != current && t.unsaved())
+    }
+
+    fn load(&self, path: &Path) -> Result<Held, String> {
+        let bytes = read_bounded_local_file(path, self.limits).map_err(|e| e.to_string())?;
+        match Session::open_with_limits(bytes.clone(), self.limits, name(path)) {
+            Ok(session) => Ok(self.held(path, session)),
+            Err(Error::PasswordRequired) => Ok(Held::Locked(bytes)),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn held(&self, path: &Path, session: Session) -> Held {
+        let rtl = self.weak.upgrade().is_some_and(|w| w.get_rtl());
+        let (save, export) = (self.make_sinks)(path.to_path_buf(), rtl);
+        Held::Open(Open {
+            state: Rc::new(RefCell::new(session)),
+            save: Rc::from(save),
+            export,
+        })
+    }
+
+    /// Put a file that was read in a new tab after the others. The last tab was left already.
+    fn add(self: &Rc<Self>, path: PathBuf, held: Held) {
+        let at = {
+            let mut tabs = self.tabs.borrow_mut();
+            tabs.push(Tab::new(path, held));
+            tabs.len() - 1
+        };
+        self.show(at);
+    }
+
+    /// Keep what is being typed and the place in the file before another tab shows. False when
+    /// something has to be settled first, which the window then says.
+    fn leave(&self) -> bool {
+        let (Some(win), Some(i)) = (self.weak.upgrade(), self.current.get()) else {
+            return true;
+        };
+        if !matches!(self.tabs.borrow()[i].held, Held::Open(_)) {
+            return true;
+        }
+        let let_go = self.tabs.borrow()[i].let_go;
+        if !let_go && win.invoke_finish_typing()
+            || !win.global::<Markup>().get_question().is_empty()
+        {
+            return false;
+        }
+        let layout = win.global::<PageLayout>();
+        let place = view(&win);
+        let mut tabs = self.tabs.borrow_mut();
+        let tab = &mut tabs[i];
+        tab.place = place;
+        tab.view = Some(View {
+            zoom: win.get_zoom(),
+            page: win.get_current_page(),
+            scroll: win.get_scroll_y(),
+            rotation: win.get_rotation(),
+            single: win.get_single_page_mode(),
+            organize: win.get_organize_mode(),
+            two: layout.get_two(),
+            cover: layout.get_cover(),
+            from_right: layout.get_from_right(),
+            compact: win.get_save_compact(),
+            decrypt: win.get_allow_decrypt_save(),
+        });
+        if let Held::Open(open) = &tab.held {
+            if let_go {
+                // The update can still be cancelled.
+                forms::set_aside(&win, &mut open.state.borrow_mut());
+            }
+            // Pictures of the pages are quick to make again and large to keep.
+            open.state.borrow_mut().page_cache = LruCache::new(PAGE_CACHE_BYTES);
+        }
+        true
+    }
+
+    /// The file of the tab that is showing.
+    pub fn path(&self) -> Option<PathBuf> {
+        let tabs = self.tabs.borrow();
+        Some(tabs.get(self.current.get()?)?.path.clone())
+    }
+
+    /// Show a tab, reading its file first if that has not happened yet.
+    pub fn select(self: &Rc<Self>, i: usize) {
+        let before = self.current.get();
+        self.go(i);
+        let now = self.current.get();
+        if now != before {
+            self.drop_question();
+            // Whoever comes back to a tab may change it again.
+            if let Some(i) = now {
+                self.tabs.borrow_mut()[i].let_go = false;
+            }
+        }
+    }
+
+    fn go(self: &Rc<Self>, i: usize) {
+        let Some(win) = self.free_window() else {
+            return;
+        };
+        if self.current.get() == Some(i) || i >= self.tabs.borrow().len() {
+            return;
+        }
+        let waiting = {
+            let tabs = self.tabs.borrow();
+            matches!(tabs[i].held, Held::Waiting).then(|| tabs[i].path.clone())
+        };
+        if let Some(path) = waiting {
+            match self.load(&path) {
+                Ok(held) => {
+                    self.tabs.borrow_mut()[i].held = held;
+                }
+                Err(err) => {
+                    let text = format!("\u{2068}{}\u{2069}: {err}", name(&path));
+                    // A drive can be connected again, and then the tab opens.
+                    if !offline(&path) {
+                        self.tabs.borrow_mut().remove(i);
+                        if let Some(c) = self.current.get().filter(|c| *c > i) {
+                            self.current.set(Some(c - 1));
+                        }
+                    }
+                    self.refresh();
+                    win.set_error_text(text.as_str().into());
+                    if self.current.get().is_none() {
+                        self.problem.replace(text);
+                    }
+                    return;
+                }
+            }
+        }
+        if self.leave() {
+            self.show(i);
+        }
+    }
+
+    /// Wire the window to a tab whose file was read.
+    fn show(self: &Rc<Self>, i: usize) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        self.current.set(Some(i));
+        let (view, locked, title) = {
+            let tabs = self.tabs.borrow();
+            let tab = &tabs[i];
+            let file = tab.saved.as_ref().unwrap_or(&tab.path);
+            self.binding.document_is(file.clone());
+            let locked = matches!(tab.held, Held::Locked(_));
+            (tab.view, locked, tab.name())
+        };
+        clear(&win, view);
+        if locked {
+            self.park(&win);
+            win.set_doc_title(title.into());
+            win.set_can_save(true);
+            win.set_on_device(true);
+            win.set_password_required(true);
+            let set = Rc::clone(self);
+            win.on_unlock_password(move |password| set.unlock(&password));
+        } else {
+            win.set_can_save(true);
+            win.set_on_device(true);
+            win.set_sidebar_open(true);
+            let parts = match &self.tabs.borrow()[i].held {
+                Held::Open(o) => (Rc::clone(&o.state), Rc::clone(&o.save), o.export.clone()),
+                _ => return,
+            };
+            let (state, save, export) = parts;
+            let set = Rc::downgrade(self);
+            let bound = bind_session(
+                &win,
+                state,
+                win.get_rtl(),
+                Some(Box::new(move |bytes, compact, inputs| {
+                    let Some(set) = set.upgrade() else {
+                        return save(bytes, compact, inputs);
+                    };
+                    set.save(&save, bytes, compact, inputs)
+                })),
+                Some(export),
+                Rc::clone(&self.binding),
+            );
+            if let Err(err) = bound {
+                win.set_error_text(format!("Viewer setup error: {err}").into());
+            }
+            if let Some(view) = view {
+                win.set_save_compact(view.compact);
+                win.set_allow_decrypt_save(view.decrypt);
+                win.set_current_page(view.page);
+                win.set_scroll_y(view.scroll);
+            }
+            let back = self.tabs.borrow_mut()[i].back.take();
+            if let Some(back) = back {
+                restore_place(&win, &back);
+            }
+        }
+        let problem = self.problem.take();
+        if !problem.is_empty() {
+            win.set_error_text(problem.into());
+        }
+        self.refresh();
+    }
+
+    /// Save the tab that is showing. The files of the other tabs are never written over, so a
+    /// copy saved from here earlier and then opened beside it stays as it is.
+    fn save(
+        &self,
+        save: &Save,
+        bytes: Vec<u8>,
+        compact: bool,
+        inputs: &[PathBuf],
+    ) -> Result<String, String> {
+        let mut keep = inputs.to_vec();
+        let current = self.current.get();
+        for (i, tab) in self.tabs.borrow().iter().enumerate() {
+            if Some(i) != current {
+                keep.push(tab.path.clone());
+                keep.extend(tab.saved.clone());
+            }
+        }
+        let said = save(bytes, compact, &keep)?;
+        if let Some(file) = take_saved_as() {
+            // The window reads this after the save as well.
+            saved_as(&file);
+            if let Some(i) = current {
+                let tab = &mut self.tabs.borrow_mut()[i];
+                if save_target().is_some() {
+                    tab.path = file.clone();
+                }
+                tab.saved = Some(file);
+            }
+        }
+        Ok(said)
+    }
+
+    /// What was written last for the tab that is showing.
+    pub(crate) fn saved(&self) -> Option<PathBuf> {
+        self.tabs.borrow().get(self.current.get()?)?.saved.clone()
+    }
+
+    /// Wire the window to nothing, so no key or button reaches a file that is not showing.
+    fn park(&self, win: &ViewerWindow) {
+        win.set_can_save(false);
+        win.set_on_device(false);
+        let Ok(session) = Session::open_with_limits(blank(), self.limits, String::new()) else {
+            return;
+        };
+        let state = Rc::new(RefCell::new(session));
+        let binding = Rc::clone(&self.binding);
+        let _ = bind_session(win, state, win.get_rtl(), None, None, binding);
+        win.set_pages(0);
+        win.set_footer_meta("".into());
+    }
+
+    fn unlock(self: &Rc<Self>, password: &str) {
+        let (Some(win), Some(i)) = (self.free_window(), self.current.get()) else {
+            return;
+        };
+        let (bytes, path) = match &self.tabs.borrow()[i] {
+            Tab {
+                held: Held::Locked(bytes),
+                path,
+                ..
+            } => (bytes.clone(), path.clone()),
+            _ => return,
+        };
+        match Session::open_with_password(bytes, password, self.limits, name(&path)) {
+            Ok(session) => {
+                let held = self.held(&path, session);
+                self.tabs.borrow_mut()[i].held = held;
+                self.show(i);
+            }
+            Err(Error::PasswordRequired) => win.set_password_error(
+                if win.get_rtl() {
+                    "كلمة المرور غير صحيحة. حاول مرة أخرى."
+                } else {
+                    "Incorrect password. Please try again."
+                }
+                .into(),
+            ),
+            Err(err) => win.set_password_error(err.to_string().into()),
+        }
+    }
+
+    /// Close a tab, asking first when it has unsaved changes.
+    pub fn close(self: &Rc<Self>, i: usize) {
+        let Some(win) = self.free_window() else {
+            return;
+        };
+        if i >= self.tabs.borrow().len() {
+            return;
+        }
+        if self.current.get() != Some(i) {
+            if !self.tabs.borrow()[i].unsaved() {
+                return self.remove(i);
+            }
+            self.select(i);
+            if self.current.get() != Some(i) {
+                return;
+            }
+        }
+        let open = matches!(self.tabs.borrow()[i].held, Held::Open(_));
+        let stuck = open && win.invoke_finish_typing();
+        if !win.global::<Markup>().get_question().is_empty() {
+            return;
+        }
+        // The answer is about this tab alone, also when the window asked before.
+        self.drop_question();
+        if stuck || self.tabs.borrow()[i].unsaved() {
+            win.global::<Tabs>().set_closing_tab(true);
+            win.global::<CloseQuestion>().invoke_ask();
+        } else {
+            self.remove(i);
+        }
+    }
+
+    fn remove(self: &Rc<Self>, i: usize) {
+        self.asked_from.set(None);
+        self.tabs.borrow_mut().remove(i);
+        match self.current.get() {
+            Some(c) if c == i => {
+                self.current.set(None);
+                self.show_near(i);
+                if let (None, Some(win)) = (self.current.get(), self.weak.upgrade()) {
+                    clear(&win, None);
+                    win.set_sidebar_open(false);
+                    self.park(&win);
+                    win.set_doc_title("".into());
+                    win.set_error_text(self.problem.take().into());
+                }
+            }
+            Some(c) if c > i => self.current.set(Some(c - 1)),
+            _ => {}
+        }
+        self.refresh();
+    }
+
+    /// Bring the row of tabs up to date.
+    pub(crate) fn refresh(&self) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        let rows = {
+            let tabs = self.tabs.borrow();
+            let names: Vec<String> = tabs.iter().map(Tab::name).collect();
+            tabs.iter()
+                .enumerate()
+                .map(|(i, tab)| {
+                    let twin = names
+                        .iter()
+                        .enumerate()
+                        .any(|(j, n)| j != i && *n == names[i]);
+                    let folder = tab.path.parent().and_then(Path::file_name);
+                    let title = match folder.filter(|_| twin) {
+                        Some(f) => format!(
+                            "\u{2068}{}\u{2069} · \u{2068}{}\u{2069}",
+                            names[i],
+                            f.to_string_lossy()
+                        ),
+                        None => names[i].clone(),
+                    };
+                    TabItem {
+                        title: title.into(),
+                        unsaved: tab.unsaved(),
+                    }
+                })
+                .collect()
+        };
+        markup::sync_rows(&self.items, rows);
+        let current = self.current.get().map_or(-1, |i| i as i32);
+        win.global::<Tabs>().set_current(current);
+        if !self.closing.get() {
+            self.store();
+        }
+    }
+
+    fn store(&self) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        if !win.global::<Tabs>().get_reopen() {
+            return;
+        }
+        let tabs = self.tabs.borrow();
+        let paths: Vec<PathBuf> = tabs
+            .iter()
+            .map(|t| std::path::absolute(&t.path).unwrap_or_else(|_| t.path.clone()))
+            .collect();
+        (self.remember)(Some((&paths, self.current.get().unwrap_or(0))));
+    }
+
+    /// The current file was changed, saved or undone.
+    pub(crate) fn changed(win: &ViewerWindow) {
+        use slint::Model;
+        let ui = win.global::<Tabs>();
+        let (Ok(i), items) = (usize::try_from(ui.get_current()), ui.get_items()) else {
+            return;
+        };
+        if let Some(mut item) = items.row_data(i) {
+            if item.unsaved != win.get_dirty() {
+                item.unsaved = win.get_dirty();
+                items.set_row_data(i, item);
+            }
+        }
+    }
+}
+
+/// Whether the drive, share or mount of a file that cannot be read is itself missing.
+fn offline(path: &Path) -> bool {
+    let missing = |dir: Option<&Path>| dir.is_none_or(|dir| dir.metadata().is_err());
+    if cfg!(windows) {
+        return missing(path.ancestors().last());
+    }
+    ["/media", "/run/media", "/mnt", "/Volumes"].iter().any(|mounts| path.starts_with(mounts))
+        && missing(path.parent())
+}
+
+/// Which of these files are gone. Files on a drive that is missing or does not answer soon count
+/// as there, and say what is wrong once they are chosen.
+fn missing(files: &[(PathBuf, String)]) -> Vec<bool> {
+    let mut missing = vec![false; files.len()];
+    let (tx, rx) = mpsc::channel();
+    for (i, (path, _)) in files.iter().enumerate() {
+        let (tx, path) = (tx.clone(), path.clone());
+        let _ = std::thread::Builder::new().spawn(move || {
+            let gone = path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && !offline(&path);
+            let _ = tx.send((i, gone));
+        });
+    }
+    drop(tx);
+    let end = Instant::now() + Duration::from_millis(1500);
+    while let Ok((i, gone)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        missing[i] = gone;
+    }
+    missing
+}
+
+/// Take away what belongs to the last file, and go to the place kept for the next one.
+fn clear(win: &ViewerWindow, view: Option<View>) {
+    win.invoke_forget_place();
+    win.set_error_text("".into());
+    win.set_status("".into());
+    win.set_password_error("".into());
+    win.set_password_required(false);
+    win.set_pending_link_url("".into());
+    win.set_partial_notice(false);
+    // Asked about the pages of the last file. Without an answer nothing is exported.
+    win.global::<ExportQuestion>().set_open(false);
+    let marks = win.global::<Markup>();
+    marks.set_tool(0);
+    win.global::<Signing>().set_open(false);
+    // Page numbers written for the last file.
+    let splitting = win.global::<Splitting>();
+    splitting.set_pages("".into());
+    splitting.set_lists("".into());
+    let forms = win.global::<Forms>();
+    forms.set_available(false);
+    forms.set_note("".into());
+    forms.set_focused(-1);
+    forms.set_menu(false);
+    forms.set_problem("".into());
+    forms.set_version(forms.get_version().wrapping_add(1));
+    let layout = win.global::<PageLayout>();
+    let place = view.unwrap_or(View {
+        page: 1,
+        single: win.get_single_page_mode(),
+        two: layout.get_two(),
+        ..View::default()
+    });
+    layout.set_two(place.two);
+    layout.set_cover(place.cover);
+    layout.set_from_right(place.from_right);
+    win.set_zoom(place.zoom);
+    win.set_rotation(place.rotation);
+    win.set_single_page_mode(place.single);
+    win.set_organize_mode(place.organize);
+    win.set_save_compact(place.compact);
+    win.set_allow_decrypt_save(place.decrypt);
+    win.set_current_page(place.page);
+    win.set_scroll_y(0.0);
+}
+
+/// One empty page, to have something to wire the window to.
+fn blank() -> Vec<u8> {
+    let bodies = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+    ];
+    let mut out = String::from("%PDF-1.7\n");
+    let mut table = String::from("0000000000 65535 f \n");
+    for (i, body) in bodies.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out += &format!("{} 0 obj\n{body}\nendobj\n", i + 1);
+    }
+    let start = out.len();
+    out += &format!(
+        "xref\n0 4\n{table}trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+    );
+    out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_empty_page_opens() {
+        let session = Session::open_with_limits(blank(), Limits::standalone(), String::new());
+        assert_eq!(session.unwrap().document().page_count(), 1);
+    }
+}

@@ -8,10 +8,10 @@ Wathaeq looks for a new version by itself. You can also check at any time.
 2. When a new version is ready, a bar under the title bar says **Version x.y.z is available.** Click **Update now**.
 3. Nothing is installed until you choose it. Each update is checked against the publisher's signature before it runs.
 
-- All Wathaeq windows close for the update. A window with unsaved changes first asks **Save your changes before updating?** Choose **Save**, **Don't save** or **Cancel**. If you cancel in any window, every window stays open and nothing is installed.
+- All Wathaeq windows close for the update. A window with unsaved changes first asks whether to save them, and names the file. If several files in a window have changes, it asks about each one in turn. Choose **Save**, **Don't save** or **Cancel**. If you cancel in any window, every window stays open and nothing is installed.
 - While Wathaeq waits for your answer, you can also click **Cancel update** in the bar.
 - While a check runs, click **Cancel update check** to stop it.
-- While the update installs, you cannot edit. When it is done, your documents open again on the page where you were. If you saved during the update, the saved copy opens.
+- While the update installs, you cannot edit. When it is done, your documents open again on the page where you were. A window with several files brings back all its tabs. If you saved during the update, the saved copy opens.
 - A document with a password asks for it again. If a file was moved or deleted, Wathaeq names it and opens the others.
 - To close the bar, click **Dismiss update notice**.
 
@@ -38,7 +38,7 @@ Wathaeq looks for a new version by itself. You can also check at any time.
 - An encrypted file can only be saved without its encryption. See [An encrypted file](10-save.md#an-encrypted-file).
 - A document that is shown only in part cannot be saved.
 - A file inside the Wathaeq program folder is saved to your Documents folder instead. The status bar shows the path.
-- Wathaeq never writes over the file you opened, or a file you inserted. Look for the new name beside the file.
+- Wathaeq never writes over the file you opened, or a file you inserted. Look for the new name beside the file, or choose one with [Save As](10-save.md#choose-the-name-and-the-folder).
 
 See [Save](10-save.md#save).
 

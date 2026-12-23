@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::pages::{ensure_not_truncated, EditSession, PageOrigin};
 use crate::security::decode_pdf_string_bounded;
+use crate::sign_picture::SignPicture;
 use crate::writer::{
     checked_pdf_gen, convert_dict_preserving_refs, convert_maybe_ref_preserving,
     inspect_pdf_base_xref, IncrementalWriter, PdfBuilder, PdfVal,
@@ -47,6 +48,8 @@ pub enum MarkKind {
     Note,
     /// Text typed straight onto the page by another app.
     TextBox,
+    /// A picture of a signature that this app put there.
+    Signature,
     /// Any other comment made by another app (drawing, stamp, shape…).
     Other,
 }
@@ -59,6 +62,7 @@ impl MarkKind {
             Self::StrikeOut => b"StrikeOut",
             Self::Note => b"Text",
             Self::TextBox => b"FreeText",
+            Self::Signature => b"Stamp",
             Self::Other => b"",
         }
     }
@@ -78,7 +82,7 @@ impl MarkKind {
 
     /// Kinds this app draws itself.
     fn drawn_here(self) -> bool {
-        !matches!(self, Self::TextBox | Self::Other)
+        !matches!(self, Self::TextBox | Self::Signature | Self::Other)
     }
 }
 
@@ -122,6 +126,8 @@ pub struct Mark {
     pub can_edit_text: bool,
     /// The mark can be deleted.
     pub can_delete: bool,
+    /// The mark can be moved and resized.
+    pub can_move: bool,
 }
 
 /// A mark to add. `date` is a PDF date such as `D:20261223101500Z`.
@@ -165,6 +171,9 @@ impl EditNotice {
     }
 }
 
+/// How this app names the signatures it adds, to know them again.
+const SIGNATURE_NAME: &str = "wathaeq-signature-";
+
 /// A comment's dictionary, with its object number when it has one.
 type FoundDict = (PdfVal, Option<(u32, u16)>);
 
@@ -174,10 +183,14 @@ struct Added {
     source: usize,
     page: usize,
     mark: NewMark,
+    /// What a signature looks like.
+    art: Option<Arc<SignPicture>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Change {
+    /// The new place of a signature.
+    quad: Option<Quad>,
     color: Option<[u8; 3]>,
     text: Option<String>,
     date: String,
@@ -189,10 +202,17 @@ struct Change {
 pub(crate) struct Marks {
     added: Vec<Added>,
     changed: BTreeMap<(usize, usize, usize), Change>,
+    /// Values filled into form fields.
+    pub(crate) entries: crate::forms::Entries,
 }
 
 impl Marks {
     pub(crate) fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty() && self.entries.is_empty()
+    }
+
+    /// Form values are the only change.
+    pub(crate) fn only_entries(&self) -> bool {
         self.added.is_empty() && self.changed.is_empty()
     }
 
@@ -201,6 +221,7 @@ impl Marks {
             .iter()
             .map(|a| a.source)
             .chain(self.changed.keys().map(|k| k.0))
+            .chain(self.entries.sources())
             .collect()
     }
 }
@@ -442,6 +463,13 @@ fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
         if dict.contains_key(b"StateModel") || flags & 2 != 0 {
             continue;
         }
+        let kind = if kind == MarkKind::Other
+            && read_text(&dict, b"NM", limits).starts_with(SIGNATURE_NAME)
+        {
+            MarkKind::Signature
+        } else {
+            kind
+        };
         let quads = read_quads(&dict, kind);
         if quads.is_empty() {
             continue;
@@ -642,6 +670,78 @@ fn new_annotation(
 // Writing one source document's marks
 // ---------------------------------------------------------------------------
 
+/// The sides of a box a line of writing runs along, as the cosine and sine of its angle.
+fn direction(quad: &Quad) -> (f64, f64) {
+    let [ax, ay, bx, by, ..] = *quad;
+    let long = (bx - ax).hypot(by - ay).max(f64::EPSILON);
+    (((bx - ax) / long).round(), ((by - ay) / long).round())
+}
+
+/// The box `r` with its writing running like that of `old`.
+fn along(old: &[Quad], r: [f64; 4]) -> Quad {
+    let [x0, y0, x1, y1] = r;
+    match old.first().map(direction) {
+        Some((c, _)) if c < 0.0 => [x1, y0, x0, y0, x1, y1, x0, y1],
+        Some((_, s)) if s > 0.0 => [x0, y0, x0, y1, x1, y0, x1, y1],
+        Some((_, s)) if s < 0.0 => [x1, y1, x1, y0, x0, y1, x0, y0],
+        _ => [x0, y1, x1, y1, x0, y0, x1, y0],
+    }
+}
+
+/// A stamp that shows a signature. The page may be turned, so the picture is too.
+fn signature_annotation(
+    mark: &NewMark,
+    art: &SignPicture,
+    name: &str,
+    page: (u32, u16),
+    builder: &mut PdfBuilder,
+) -> Result<PdfVal> {
+    let rect = quads_bounds(&mark.quads);
+    let drawing = art.draw(builder)?;
+    let (cos, sin) = direction(&mark.quads[0]);
+    let ap = builder.try_add_object(PdfVal::Stream {
+        dict: vec![
+            (b"Type".to_vec(), PdfVal::name(b"XObject")),
+            (b"Subtype".to_vec(), PdfVal::name(b"Form")),
+            (
+                b"BBox".to_vec(),
+                PdfVal::rect(0.0, 0.0, drawing.size.0, drawing.size.1),
+            ),
+            (
+                b"Matrix".to_vec(),
+                PdfVal::Array([cos, sin, -sin, cos, 0.0, 0.0].map(PdfVal::Real).to_vec()),
+            ),
+            (b"Resources".to_vec(), drawing.resources),
+        ],
+        data: drawing.content,
+    })?;
+    let mut d = PdfVal::Dict(vec![
+        (b"Type".to_vec(), PdfVal::name(b"Annot")),
+        (b"Subtype".to_vec(), PdfVal::name(b"Stamp")),
+        (
+            b"Rect".to_vec(),
+            PdfVal::rect(rect[0], rect[1], rect[2], rect[3]),
+        ),
+        (b"F".to_vec(), PdfVal::Int(4)),
+        (b"P".to_vec(), PdfVal::Ref(page.0, page.1)),
+        (b"NM".to_vec(), PdfVal::text_str(name)),
+        (b"Name".to_vec(), PdfVal::name(b"Signature")),
+        (b"Contents".to_vec(), PdfVal::text_str(&mark.text)),
+        (
+            b"AP".to_vec(),
+            PdfVal::Dict(vec![(b"N".to_vec(), PdfVal::obj_ref(ap))]),
+        ),
+    ]);
+    if !mark.author.is_empty() {
+        d.dict_set(b"T", PdfVal::text_str(&mark.author));
+    }
+    if !mark.date.is_empty() {
+        d.dict_set(b"M", PdfVal::text_str(&mark.date));
+        d.dict_set(b"CreationDate", PdfVal::text_str(&mark.date));
+    }
+    Ok(d)
+}
+
 fn same_ref(val: Option<&PdfVal>, id: Option<(u32, u16)>) -> bool {
     matches!((val, id), (Some(PdfVal::Ref(n, _)), Some((m, _))) if *n == m)
 }
@@ -736,6 +836,11 @@ fn apply_to_source(
                 // The formatted twin would otherwise still show the old words.
                 dict.dict_remove(b"RC");
             }
+            if let Some(quad) = change.quad {
+                // The picture is fitted to its box, so the box is all that changes.
+                let r = quads_bounds(&[quad]);
+                dict.dict_set(b"Rect", PdfVal::rect(r[0], r[1], r[2], r[3]));
+            }
             if let Some(color) = change.color {
                 let Some(old) = read_existing(doc, page).into_iter().find(|e| e.index == index)
                 else {
@@ -804,7 +909,13 @@ fn apply_to_source(
             .filter(|a| a.source == source && a.page == page)
         {
             let name = format!("wathaeq-{}-{}", added.mark.date, added.id);
-            let dict = new_annotation(&added.mark, name, page_ref, &mut builder)?;
+            let dict = match &added.art {
+                Some(art) => {
+                    let name = format!("{SIGNATURE_NAME}{}-{}", added.mark.date, added.id);
+                    signature_annotation(&added.mark, art, &name, page_ref, &mut builder)?
+                }
+                None => new_annotation(&added.mark, name, page_ref, &mut builder)?,
+            };
             items.push(Some(PdfVal::obj_ref(builder.try_add_object(dict)?)));
         }
 
@@ -815,6 +926,14 @@ fn apply_to_source(
         }
         updates.insert(page_ref.0, dict);
     }
+    crate::forms::write_entries(
+        doc,
+        source,
+        &marks.entries,
+        &mut builder,
+        &mut updates,
+        &mut gens,
+    )?;
     for (&id, val) in builder.objects() {
         updates.insert(id, val.clone());
     }
@@ -859,7 +978,7 @@ fn appendable(doc: &Document) -> bool {
 
 impl EditSession {
     /// The source page that holds the annotations of the page at `index`.
-    fn mark_target(&self, index: usize) -> Result<Option<(usize, usize)>> {
+    pub(crate) fn mark_target(&self, index: usize) -> Result<Option<(usize, usize)>> {
         let slot = self
             .current
             .pages
@@ -910,7 +1029,7 @@ impl EditSession {
                 },
                 page,
                 kind: e.kind,
-                quads: e.quads,
+                quads: change.and_then(|c| c.quad).map_or(e.quads, |q| vec![q]),
                 color: change.and_then(|c| c.color).or(e.color),
                 text: change.and_then(|c| c.text.clone()).unwrap_or(e.text),
                 author: e.author,
@@ -919,6 +1038,7 @@ impl EditSession {
                 // The words of a text box are drawn on the page by the app that made it.
                 can_edit_text: !locked && e.flags & 512 == 0 && e.kind != MarkKind::TextBox,
                 can_delete: !locked,
+                can_move: !locked && e.kind == MarkKind::Signature,
             });
         }
         out.extend(
@@ -939,9 +1059,10 @@ impl EditSession {
                     text: a.mark.text.clone(),
                     author: a.mark.author.clone(),
                     date: a.mark.date.clone(),
-                    can_recolor: true,
+                    can_recolor: a.mark.kind.drawn_here(),
                     can_edit_text: true,
                     can_delete: true,
+                    can_move: a.art.is_some(),
                 }),
         );
     }
@@ -967,7 +1088,7 @@ impl EditSession {
         self.repaired
     }
 
-    fn ensure_markable(&mut self, source: usize) -> Result<()> {
+    pub(crate) fn ensure_markable(&mut self, source: usize) -> Result<()> {
         let doc = Arc::clone(&self.sources[source]);
         ensure_not_truncated(&doc, "add comments")?;
         if doc.security_report().encryption.encrypted {
@@ -1030,9 +1151,73 @@ impl EditSession {
     }
 
     /// Add one mark to the page at `index` as an undoable edit.
-    pub fn add_mark(&mut self, index: usize, mut mark: NewMark) -> Result<MarkId> {
-        if !mark.kind.drawn_here()
-            || mark.quads.is_empty()
+    pub fn add_mark(&mut self, index: usize, mark: NewMark) -> Result<MarkId> {
+        if !mark.kind.drawn_here() {
+            return Err(Error::InvalidPdf("nothing to mark".into()));
+        }
+        self.add_any(index, mark, None)
+    }
+
+    /// Put a picture of a signature on the page at `index` as an undoable edit. `quad` is
+    /// its box as the page is shown, so that it stands upright.
+    pub fn add_signature(
+        &mut self,
+        index: usize,
+        quad: Quad,
+        art: Arc<SignPicture>,
+        author: &str,
+        date: &str,
+    ) -> Result<MarkId> {
+        let mark = NewMark {
+            kind: MarkKind::Signature,
+            quads: vec![quad],
+            color: [0; 3],
+            text: String::new(),
+            author: author.into(),
+            date: date.into(),
+        };
+        self.add_any(index, mark, Some(art))
+    }
+
+    /// Move or resize a signature. It keeps its direction, also when the page was turned
+    /// since. Returns whether it changed.
+    pub fn move_mark(&mut self, id: MarkId, quad: Quad, date: &str) -> Result<bool> {
+        let Some(old) = self.find_mark(id) else {
+            return Err(Error::InvalidPdf("that comment no longer exists".into()));
+        };
+        if !old.can_move || quad.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidPdf("that comment cannot be moved".into()));
+        }
+        let (a, b) = (quads_bounds(&old.quads), quads_bounds(&[quad]));
+        if a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01) {
+            return Ok(false);
+        }
+        self.ensure_markable(id.source)?;
+        self.push_undo_checkpoint();
+        let marks = Arc::make_mut(&mut self.current.marks);
+        match id.mark {
+            MarkRef::New(n) => {
+                if let Some(a) = marks.added.iter_mut().find(|a| a.id == n) {
+                    a.mark.quads = vec![along(&a.mark.quads, b)];
+                    a.mark.date = date.to_string();
+                }
+            }
+            MarkRef::Existing(n) => {
+                let c = marks.changed.entry((id.source, id.page, n)).or_default();
+                c.quad = Some(quad);
+                c.date = date.to_string();
+            }
+        }
+        Ok(true)
+    }
+
+    fn add_any(
+        &mut self,
+        index: usize,
+        mut mark: NewMark,
+        art: Option<Arc<SignPicture>>,
+    ) -> Result<MarkId> {
+        if mark.quads.is_empty()
             || mark.quads.iter().flatten().any(|v| !v.is_finite())
         {
             return Err(Error::InvalidPdf("nothing to mark".into()));
@@ -1070,6 +1255,7 @@ impl EditSession {
             source,
             page,
             mark,
+            art,
         });
         Ok(MarkId {
             source,

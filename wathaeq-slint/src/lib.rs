@@ -13,12 +13,22 @@
 #![deny(unsafe_code)]
 
 mod close;
+mod forms;
+mod layout;
 mod markup;
+mod numbering;
 mod paper;
+mod parts;
+mod save_as;
+mod sign;
+mod tabs;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub mod print;
+pub use parts::PartsWriter;
+pub use save_as::save_target;
+pub use tabs::TabSet;
 pub mod update;
 
 use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, VecModel};
@@ -412,9 +422,13 @@ pub struct Session {
     active_match: Option<usize>,
     last_query: String,
     visible_pages: Vec<usize>,
+    rows: layout::Rows,
+    /// The document was asked which way its pages turn.
+    asked_direction: bool,
     partial_pages: HashMap<usize, bool>,
     collapsed_outline: HashSet<usize>,
     markup: markup::MarkState,
+    forms: forms::FormState,
 }
 
 impl Session {
@@ -425,8 +439,7 @@ impl Session {
 
     /// Open a PDF document with explicit `limits` and display filename/title.
     pub fn open_with_limits(bytes: Vec<u8>, limits: Limits, filename: String) -> Result<Self> {
-        let doc = Arc::new(Document::open(bytes.clone(), limits)?);
-        Ok(Self::from_document(doc, bytes, filename))
+        Self::open_with(bytes, None, limits, filename)
     }
 
     /// Open a password-protected or unprotected PDF document with explicit `password` and `limits`.
@@ -436,7 +449,17 @@ impl Session {
         limits: Limits,
         filename: String,
     ) -> Result<Self> {
-        let doc = Arc::new(Document::open_with_password(bytes.clone(), password, limits)?);
+        Self::open_with(bytes, Some(password), limits, filename)
+    }
+
+    /// Open a PDF document with a password if there is one.
+    pub fn open_with(
+        bytes: Vec<u8>,
+        password: Option<&str>,
+        limits: Limits,
+        filename: String,
+    ) -> Result<Self> {
+        let doc = Arc::new(Document::open_with(bytes.clone(), password, limits)?);
         Ok(Self::from_document(doc, bytes, filename))
     }
 
@@ -469,9 +492,12 @@ impl Session {
             active_match: None,
             last_query: String::new(),
             visible_pages: vec![0],
+            rows: layout::Rows::default(),
+            asked_direction: false,
             partial_pages: HashMap::new(),
             collapsed_outline: HashSet::new(),
             markup: markup::MarkState::default(),
+            forms: forms::FormState::default(),
         };
         session.note_opened();
         session
@@ -755,11 +781,11 @@ impl Session {
     pub fn organize_insert_pdf_bytes(
         &mut self,
         bytes: Vec<u8>,
-        password: &str,
+        password: Option<&str>,
         pages: Option<&[usize]>,
         at: usize,
     ) -> Result<usize> {
-        let src = Arc::new(Document::open_with_password(
+        let src = Arc::new(Document::open_with(
             bytes,
             password,
             self.edit.limits(),
@@ -1014,7 +1040,7 @@ impl Session {
         self.edit.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
             content: WatermarkContent::Text {
                 text,
-                font_size: 52.0,
+                font_size: 0.0, // Span the page.
                 color: [0.45, 0.45, 0.45],
             },
             angle_deg: angle_deg as f32,
@@ -1189,6 +1215,14 @@ impl Session {
         &self.title
     }
 
+    /// The file has another name from now on. A title of its own stays.
+    pub(crate) fn renamed(&mut self, name: String) {
+        let own = self.doc.metadata().title.as_ref();
+        if own.is_none_or(|title| title.trim().is_empty()) {
+            self.title = name;
+        }
+    }
+
     /// Choose a screen palette. A negative palette id also allows artwork
     /// and scans. This never affects document, print or export options.
     pub fn set_reading_paper(&mut self, mode: i32) {
@@ -1235,7 +1269,6 @@ impl Session {
     /// Compute cumulative page metrics in points (accounting for current view rotation).
     pub fn page_metrics(&self) -> Vec<PageMetrics> {
         let swap = matches!(self.options.rotation, 90 | 270);
-        let mut offset = 0.0f32;
         let mut out = Vec::with_capacity(self.doc.page_count());
         for p in self.doc.pages() {
             let (w, h) = if swap {
@@ -1243,18 +1276,21 @@ impl Session {
             } else {
                 (p.width, p.height)
             };
-            out.push(PageMetrics { w, h, offset });
-            offset += h;
+            out.push(PageMetrics { w, h, offset: 0.0 });
         }
+        self.rows.lay_out(&mut out);
         out
     }
 
-    /// Widest rotated page width across the document (for mixed-width fit & horizontal panning).
+    /// Widest rotated row of pages across the document (for mixed-width fit & horizontal
+    /// panning). Two pages meet in the middle, so a row is as wide as twice the widest page.
     pub fn max_page_width(&self) -> f32 {
-        self.page_metrics()
+        let widest = self
+            .page_metrics()
             .iter()
             .map(|m| m.w)
-            .fold(1.0f32, f32::max)
+            .fold(1.0f32, f32::max);
+        if self.rows.two { widest * 2.0 } else { widest }
     }
 
     /// Clamp a requested render scale strictly downward so the resulting RGBA bitmap fits
@@ -1780,12 +1816,23 @@ pub fn compute_visible_pages(
     scale: f32,
     gap: f32,
 ) -> (Vec<usize>, Option<usize>) {
+    visible_in_rows(metrics, layout::Rows::default(), view_top, view_h, scale, gap)
+}
+
+fn visible_in_rows(
+    metrics: &[PageMetrics],
+    rows: layout::Rows,
+    view_top: f32,
+    view_h: f32,
+    scale: f32,
+    gap: f32,
+) -> (Vec<usize>, Option<usize>) {
     let view_bottom = view_top + view_h.max(1.0);
     let mut visible = Vec::new();
     let mut best: Option<(usize, f32)> = None;
 
     for (idx, m) in metrics.iter().enumerate() {
-        let row_top = m.offset * scale + (idx as f32) * gap;
+        let row_top = m.offset * scale + (rows.of(idx) as f32) * gap;
         let sheet_top = row_top + gap * 0.5;
         let sheet_bottom = sheet_top + m.h * scale;
         let overlap = sheet_bottom.min(view_bottom) - sheet_top.max(view_top);
@@ -1862,6 +1909,25 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("zoom-in", "Zoom in", "تكبير العرض", "Ctrl+=", false),
     ("zoom-out", "Zoom out", "تصغير العرض", "Ctrl+-", false),
     ("fit-width", "Fit width", "ملاءمة العرض", "Ctrl+0", false),
+    ("open", "Open a file", "فتح ملف", "Ctrl+O", false),
+    ("close-tab", "Close this file", "إغلاق هذا الملف", "Ctrl+W", false),
+    ("next-tab", "Next open file", "الملف المفتوح التالي", "Ctrl+Tab", false),
+    (
+        "previous-tab",
+        "Previous open file",
+        "الملف المفتوح السابق",
+        "Ctrl+Shift+Tab",
+        false,
+    ),
+    (
+        "reopen-tabs",
+        "Open these files next time, or stop",
+        "فتح هذه الملفات في المرة القادمة أو إيقاف ذلك",
+        "",
+        false,
+    ),
+    ("fit-page", "Fit whole page", "ملاءمة الصفحة كاملة", "Ctrl+9", false),
+    ("two-pages", "Two pages side by side", "صفحتان متجاورتان", "Ctrl+2", false),
     (
         "rotate-cw",
         "Rotate view clockwise",
@@ -1920,6 +1986,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     (
+        "sign",
+        "Sign with a picture of your signature",
+        "التوقيع بصورة توقيعك",
+        "",
+        false,
+    ),
+    (
         "security",
         "Document protection details",
         "تفاصيل حماية المستند",
@@ -1929,6 +2002,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("theme", "Appearance", "المظهر", "", false),
     ("language", "Language", "اللغة", "", false),
     ("save", "Save", "حفظ", "Ctrl+S", false),
+    ("save-as", "Save As", "حفظ باسم", "Ctrl+Shift+S", false),
     ("undo", "Undo", "تراجع", "Ctrl+Z", false),
     ("redo", "Redo", "إعادة", "Ctrl+Y", false),
     (
@@ -1939,6 +2013,20 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     ("inspector", "Inspector", "لوحة الخصائص", "", true),
+    (
+        "page-numbers",
+        "Page numbers, headers and footers",
+        "أرقام الصفحات والترويسات والتذييلات",
+        "",
+        false,
+    ),
+    (
+        "split",
+        "Extract pages or split the file",
+        "استخراج صفحات أو تقسيم الملف",
+        "",
+        false,
+    ),
     ("save-mode", "Compact save", "حفظ مضغوط", "", true),
     (
         "rotate-pages-cw",
@@ -2046,11 +2134,22 @@ pub fn palette_rows(
             return false;
         };
         (organize || !organize_only)
-            && (can_save || name != "save")
+            && (can_save || !matches!(name, "save" | "save-as"))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
     out
 }
+
+/// Commands about the open files, for a window with tabs.
+const TAB_COMMANDS: [&str; 7] = [
+    "open",
+    "close-tab",
+    "next-tab",
+    "previous-tab",
+    "reopen-tabs",
+    "save-as",
+    "split",
+];
 
 /// [`palette_rows`] over all of the viewer's commands.
 pub fn palette_commands(query: &str, organize: bool, can_save: bool) -> Vec<PaletteItem> {
@@ -2146,7 +2245,12 @@ fn new_window_inner_with_spawner(
     }
     win.global::<Tokens>().set_document_chrome(true);
     win.global::<Tokens>().set_accent(APP.accent());
-    win.set_commands(Rc::new(VecModel::from(palette_items())).into());
+    // A window for a single file opens no others.
+    let single: Vec<PaletteItem> = palette_items()
+        .into_iter()
+        .filter(|item| !command_name(item.id).is_some_and(|name| TAB_COMMANDS.contains(&name)))
+        .collect();
+    win.set_commands(Rc::new(VecModel::from(single)).into());
     win.set_installed(suite::installed_model(APP));
     win.set_version(env!("CARGO_PKG_VERSION").into());
     let weak = win.as_weak();
@@ -2224,8 +2328,6 @@ fn new_window_inner_with_spawner(
     Ok((win, binding))
 }
 
-type OpenFile = Rc<dyn Fn(PathBuf) -> Result<()>>;
-
 /// The window for a start of the app that names no file: the document an update closed, where the
 /// user was in it, or an empty window. `failed` says that some document did not come back.
 pub fn window_after_update<F, S, E>(
@@ -2243,24 +2345,46 @@ where
         + Sync
         + 'static,
 {
-    let (win, open) = empty_editable(rtl, limits, make_sinks)?;
-    let mut notice = failed.then(|| update::not_reopened(None, rtl));
-    if let Some((file, view)) = reopen {
-        // The language and theme first: a file that is gone leaves an empty window with them.
-        update::restore_view(&win, &view);
-        let opened = (open)(file.clone());
-        update::restore_view(&win, &view);
-        if let Err(error) = opened {
-            tracing::warn!(%error, "could not reopen a document after the update");
-            notice = Some(update::not_reopened(Some(&file), win.get_rtl()));
-        } else if failed {
-            notice = Some(update::not_reopened(None, win.get_rtl()));
-        }
-    }
-    if let Some(notice) = notice {
-        win.set_error_text(notice.into());
-    }
+    let (win, tabs) = window_with_tabs(rtl, limits, make_sinks, |_| {})?;
+    after_update(&win, &tabs, reopen, failed, None);
     Ok(win)
+}
+
+/// Bring back the files an update closed, and say when some did not come back. `last_time` are the
+/// files to open again the next time. They come back too if the update lost its own list.
+pub fn after_update(
+    win: &ViewerWindow,
+    tabs: &Rc<TabSet>,
+    reopen: Option<(PathBuf, String)>,
+    failed: bool,
+    last_time: Option<(Vec<PathBuf>, usize)>,
+) {
+    // Without a window that came back, this is a start like any other.
+    let mut use_last_time = true;
+    let (mut gone, mut failed) = (Vec::new(), failed);
+    if let Some((file, view)) = reopen {
+        let left = update::read_left(file, view).unwrap_or_else(|| {
+            failed = true;
+            update::Left::default()
+        });
+        let window = left.window.clone();
+        failed |= window.contains(update::TABS_LOST);
+        // The language and theme first: a file that is gone leaves an empty window with them.
+        update::restore_window(win, &window);
+        if !window.is_empty() {
+            let next_time = window.ends_with(update::NEXT_TIME);
+            tabs.set_reopen(next_time);
+            use_last_time = next_time && window.contains(update::TABS_LOST);
+        }
+        gone = tabs.come_back(left);
+        update::restore_window(win, &window);
+    }
+    if let Some((paths, current)) = last_time.filter(|_| failed && use_last_time) {
+        tabs.restore_others(paths, current);
+    }
+    if failed || !gone.is_empty() {
+        win.set_error_text(update::not_reopened(&gone, win.get_rtl()).into());
+    }
 }
 
 /// Create an empty `ViewerWindow` wired with the Maktab title bar, signed in-app self-updater,
@@ -2279,14 +2403,17 @@ where
         + Sync
         + 'static,
 {
-    Ok(empty_editable(rtl, limits, make_sinks)?.0)
+    window_with_tabs(rtl, limits, make_sinks, |_| {}).map(|(win, _)| win)
 }
 
-fn empty_editable<F, S, E>(
+/// An empty window for several files, each in a tab of its own. `remember` keeps the open files
+/// and the position of the current one for the next start, or forgets them when given `None`.
+pub fn window_with_tabs<F, S, E>(
     rtl: bool,
     limits: Limits,
     make_sinks: F,
-) -> std::result::Result<(ViewerWindow, OpenFile), slint::PlatformError>
+    remember: impl Fn(Option<(&[PathBuf], usize)>) + 'static,
+) -> std::result::Result<(ViewerWindow, Rc<TabSet>), slint::PlatformError>
 where
     F: Fn(PathBuf, bool) -> (S, E) + 'static,
     S: Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
@@ -2295,143 +2422,66 @@ where
         + Sync
         + 'static,
 {
-    let (win, binding) = new_window_inner(update::UpdaterSetup::Production {
+    let setup = update::UpdaterSetup::Production {
         active_doc_path: None,
-    })?;
-    win.set_rtl(rtl);
-    win.set_sidebar_open(false);
-
-    let weak = win.as_weak();
-    let installing_flag = Arc::clone(&binding.installing_flag);
-    let binding = Rc::clone(&binding);
-    let opened = Rc::clone(&binding);
-    let open: OpenFile = Rc::new(move |path| {
-        let Some(w) = weak.upgrade() else {
-            return Ok(());
-        };
-        let bytes = read_bounded_local_file(&path, limits)?;
-        let filename = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Document.pdf")
-            .to_string();
-        let rtl_now = w.get_rtl();
-        let (s_sink, e_sink) = (make_sinks)(path.clone(), rtl_now);
-        match Session::open_with_limits(bytes.clone(), limits, filename.clone()) {
-            Ok(session) => {
-                binding.document_is(path);
-                w.set_error_text("".into());
-                w.set_password_error("".into());
-                w.set_password_required(false);
-                w.set_can_save(true);
-                w.set_on_device(true);
-                w.set_sidebar_open(true);
-                if let Err(err) = bind_session_inner(
-                    &w,
-                    session,
-                    rtl_now,
-                    Some(Box::new(s_sink)),
-                    Some(Arc::new(e_sink)),
-                    Rc::clone(&binding),
-                ) {
-                    w.set_error_text(format!("Viewer setup error: {err}").into());
-                }
-            }
-            Err(Error::PasswordRequired) => {
-                binding.document_is(path);
-                w.set_error_text("".into());
-                w.set_doc_title(filename.clone().into());
-                w.set_can_save(true);
-                w.set_on_device(true);
-                w.set_password_error("".into());
-                w.set_password_required(true);
-                let weak_pw = w.as_weak();
-                let locked_bytes = Rc::new(RefCell::new(Some(bytes)));
-                let save_cell: Rc<RefCell<Option<SaveSink>>> =
-                    Rc::new(RefCell::new(Some(Box::new(s_sink))));
-                let export_cell: Rc<RefCell<Option<ExportPageSink>>> =
-                    Rc::new(RefCell::new(Some(Arc::new(e_sink))));
-                let pw_installing = Arc::clone(&binding.installing_flag);
-                let pw_binding = Rc::clone(&binding);
-                w.on_unlock_password(move |pw| {
-                    if pw_installing.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let Some(win_ref) = weak_pw.upgrade() else {
-                        return;
-                    };
-                    let rtl_cur = win_ref.get_rtl();
-                    let Some(raw) = locked_bytes.borrow().clone() else {
-                        return;
-                    };
-                    match Session::open_with_password(raw, pw.as_str(), limits, filename.clone()) {
-                        Ok(session) => {
-                            *locked_bytes.borrow_mut() = None;
-                            win_ref.set_password_error("".into());
-                            win_ref.set_password_required(false);
-                            win_ref.set_sidebar_open(true);
-                            let s_box = save_cell.borrow_mut().take();
-                            let e_box = export_cell.borrow_mut().take();
-                            if let Err(err) = bind_session_inner(
-                                &win_ref,
-                                session,
-                                rtl_cur,
-                                s_box,
-                                e_box,
-                                Rc::clone(&pw_binding),
-                            ) {
-                                win_ref.set_error_text(format!("Viewer setup error: {err}").into());
-                            }
-                        }
-                        Err(Error::PasswordRequired) => {
-                            win_ref.set_password_error(
-                                if rtl_cur {
-                                    "كلمة المرور غير صحيحة. حاول مرة أخرى."
-                                } else {
-                                    "Incorrect password. Please try again."
-                                }
-                                .into(),
-                            );
-                        }
-                        Err(err) => {
-                            win_ref.set_password_error(format!("{err}").into());
-                        }
-                    }
-                });
-            }
-            Err(err) => return Err(err),
-        }
-        Ok(())
-    });
-
-    let weak = win.as_weak();
-    let by_hand = Rc::clone(&open);
-    win.on_open_document(move |raw_path| {
-        if installing_flag.load(Ordering::SeqCst) {
-            return;
-        }
-        let trimmed = raw_path
-            .as_str()
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'');
-        if trimmed.is_empty() {
-            return;
-        }
-        let path = PathBuf::from(trimmed);
-        match (by_hand)(path.clone()) {
-            Ok(()) => opened.opened_by_hand(&path),
-            Err(err) => {
-                if let Some(w) = weak.upgrade() {
-                    w.set_error_text(format!("{err}").into());
-                }
-            }
-        }
-    });
-
-    Ok((win, open))
+    };
+    tabbed_window(setup, rtl, limits, make_sinks, remember)
 }
 
+/// [`window_with_tabs`] with a custom [`update::UpdateBackend`] for integration tests.
+#[doc(hidden)]
+pub fn window_with_tabs_and_update_backend<F, S, E>(
+    rtl: bool,
+    limits: Limits,
+    make_sinks: F,
+    remember: impl Fn(Option<(&[PathBuf], usize)>) + 'static,
+    config: maktab_kit::update::UpdateConfig,
+    installed: bool,
+    backend: Arc<dyn update::UpdateBackend>,
+) -> std::result::Result<(ViewerWindow, Rc<TabSet>), slint::PlatformError>
+where
+    F: Fn(PathBuf, bool) -> (S, E) + 'static,
+    S: Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
+    E: Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String>
+        + Send
+        + Sync
+        + 'static,
+{
+    let setup = update::UpdaterSetup::Custom {
+        config: Box::new(config),
+        installed,
+        active_doc_path: None,
+        backend,
+    };
+    tabbed_window(setup, rtl, limits, make_sinks, remember)
+}
+
+fn tabbed_window<F, S, E>(
+    setup: update::UpdaterSetup,
+    rtl: bool,
+    limits: Limits,
+    make_sinks: F,
+    remember: impl Fn(Option<(&[PathBuf], usize)>) + 'static,
+) -> std::result::Result<(ViewerWindow, Rc<TabSet>), slint::PlatformError>
+where
+    F: Fn(PathBuf, bool) -> (S, E) + 'static,
+    S: Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
+    E: Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String>
+        + Send
+        + Sync
+        + 'static,
+{
+    let (win, binding) = new_window_inner(setup)?;
+    win.set_rtl(rtl);
+    win.set_sidebar_open(false);
+    win.set_commands(Rc::new(VecModel::from(palette_items())).into());
+    let sinks = move |path, rtl| -> (SaveSink, ExportPageSink) {
+        let (save, export) = make_sinks(path, rtl);
+        (Box::new(save), Arc::new(export))
+    };
+    let tabs = TabSet::bind(&win, binding, limits, Box::new(sinks), Box::new(remember));
+    Ok((win, tabs))
+}
 
 /// Build and wire a standalone `ViewerWindow` with background worker rendering and search.
 pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, slint::PlatformError> {
@@ -2756,24 +2806,29 @@ fn bind_session_inner(
     export_sink: Option<ExportPageSink>,
     updater_binding: Rc<update::WindowUpdaterBinding>,
 ) -> std::result::Result<(), slint::PlatformError> {
+    let state = Rc::new(RefCell::new(session));
+    bind_session(win, state, rtl, save_sink, export_sink, updater_binding)
+}
+
+/// [`bind_session_inner`] for a session that outlives this binding, such as a tab's.
+fn bind_session(
+    win: &ViewerWindow,
+    state: Rc<RefCell<Session>>,
+    rtl: bool,
+    save_sink: Option<SaveSink>,
+    export_sink: Option<ExportPageSink>,
+    updater_binding: Rc<update::WindowUpdaterBinding>,
+) -> std::result::Result<(), slint::PlatformError> {
+    let session = state.borrow();
     let installing_flag = Arc::clone(&updater_binding.installing_flag);
     let active_exports = Arc::clone(&updater_binding.active_exports);
     win.set_rtl(rtl);
 
     let page_count = session.document().page_count();
-    let metrics = session.page_metrics();
-    let max_w = session.max_page_width();
-    let (paper_w, paper_h) = metrics
-        .first()
-        .map(|m| (m.w, m.h))
-        .unwrap_or((612.0, 792.0));
 
     win.set_doc_title(session.title().into());
     win.set_pages(page_count as i32);
-    win.set_paper_width(paper_w);
-    win.set_paper_height(paper_h);
-    win.set_max_paper_width(max_w);
-    win.set_sizes(Rc::new(VecModel::from(metrics)).into());
+    layout::show_sizes(win, &session);
 
     let versions = Rc::new(VecModel::from(vec![0i32; page_count * 2]));
     let marks = Rc::new(VecModel::from(vec![0i32; page_count]));
@@ -2933,9 +2988,11 @@ fn bind_session_inner(
         );
     }
 
-    let state = Rc::new(RefCell::new(session));
+    drop(session);
     state.borrow_mut().paper = win.get_paper_mode();
     print::bind(win, Rc::clone(&state));
+    // One switch for the window, whatever file shows in it.
+    state.borrow_mut().set_invert_paper(win.get_invert_paper());
     let done_rx = Rc::new(RefCell::new(done_rx));
 
     // Background search coordination (cancels superseded queries cleanly).
@@ -2955,7 +3012,7 @@ fn bind_session_inner(
         let export_gen = Rc::clone(&export_gen);
         let export_done_rx = Rc::clone(&export_done_rx);
         let weak = win.as_weak();
-        win.on_drain_export(move || {
+        let drain = move || {
             let active_gen = *export_gen.borrow();
             while let Ok(outcome) = export_done_rx.borrow().try_recv() {
                 if outcome.gen != active_gen {
@@ -2995,6 +3052,21 @@ fn bind_session_inner(
                         }
                     }
                 }
+            }
+        };
+        // Exports of files that were showing before keep running and still report here.
+        let drains = Rc::clone(&updater_binding.export_drains);
+        for earlier in drains.borrow().iter() {
+            earlier();
+        }
+        if active_exports.load(Ordering::Acquire) == 0 {
+            drains.borrow_mut().clear();
+        }
+        drains.borrow_mut().push(Rc::new(drain));
+        win.on_drain_export(move || {
+            let all = drains.borrow().clone();
+            for drain in all {
+                drain();
             }
         });
     }
@@ -3212,11 +3284,16 @@ fn bind_session_inner(
 
             let visible = if single_mode {
                 let idx = (cur_page_1based.max(1) as usize - 1).min(total - 1);
-                vec![idx]
+                s.row_mates(idx)
             } else {
                 let metrics = s.page_metrics();
-                let (vis, dominant) = compute_visible_pages(&metrics, view_top, view_h, scale, gap);
-                if let Some(best_page) = dominant {
+                let (vis, dominant) = 
+                    visible_in_rows(&metrics, s.rows, view_top, view_h, scale, gap);
+                // A page keeps being the current one while its row is, first in it or not.
+                let current = cur_page_1based.max(1) as usize - 1;
+                let row = |page| s.rows.of(page);
+                let moved = |best: &usize| current >= total || row(*best) != row(current);
+                if let Some(best_page) = dominant.filter(moved) {
                     if let Some(w) = weak.upgrade() {
                         w.set_current_page((best_page + 1) as i32);
                     }
@@ -3520,16 +3597,11 @@ fn bind_session_inner(
             }
             let mut s = state.borrow_mut();
             s.set_rotation(rot.max(0) as u16);
-            let metrics = s.page_metrics();
-            let max_w = s.max_page_width();
             if let Some(w) = weak.upgrade() {
-                if let Some(first) = metrics.first() {
-                    w.set_paper_width(first.w);
-                    w.set_paper_height(first.h);
-                }
-                w.set_max_paper_width(max_w);
-                w.set_sizes(Rc::new(VecModel::from(metrics)).into());
+                layout::show_sizes(&w, &s);
                 w.set_partial_notice(false);
+                forms::sync(&w, &mut s);
+                sign::sync(&w, &s);
             }
             for i in 0..versions.row_count() {
                 if let Some(v) = versions.row_data(i) {
@@ -3595,20 +3667,11 @@ fn bind_session_inner(
                         1
                     };
                     let new_count = s.document().page_count();
-                    let metrics = s.page_metrics();
-                    let max_w = s.max_page_width();
-                    let (paper_w, paper_h) = metrics
-                        .first()
-                        .map(|m| (m.w, m.h))
-                        .unwrap_or((612.0, 792.0));
                     let rtl_now = w.get_rtl();
                     versions.set_vec(vec![ver_base; new_count * 2]);
                     marks.set_vec(vec![ver_base; new_count]);
                     w.set_pages(new_count as i32);
-                    w.set_paper_width(paper_w);
-                    w.set_paper_height(paper_h);
-                    w.set_max_paper_width(max_w);
-                    w.set_sizes(Rc::new(VecModel::from(metrics)).into());
+                    layout::show_sizes(w, s);
                     w.set_outline(Rc::new(VecModel::from(s.visible_outline())).into());
                     w.set_footer_meta(s.footer_meta(rtl_now).into());
                     w.set_partial_notice(false);
@@ -3626,6 +3689,7 @@ fn bind_session_inner(
             }
             sync_organizer_ui(w, s);
             markup::sync(w, s);
+            forms::sync(w, s);
         })
     };
 
@@ -3846,11 +3910,11 @@ fn bind_session_inner(
                     if bytes.starts_with(b"%PDF-") {
                         let range_t = range_str.as_str().trim();
                         if range_t.is_empty() {
-                            s.organize_insert_pdf_bytes(bytes, "", None, insert_at)
+                            s.organize_insert_pdf_bytes(bytes, None, None, insert_at)
                         } else {
                             let tmp = Document::open(bytes.clone(), limits)?;
                             let parsed = parse_page_list_ordered(range_t, tmp.page_count())?;
-                            s.organize_insert_pdf_bytes(bytes, "", Some(&parsed), insert_at)
+                            s.organize_insert_pdf_bytes(bytes, None, Some(&parsed), insert_at)
                         }
                     } else {
                         s.organize_insert_image_bytes(&bytes, insert_at).map(|()| 1)
@@ -4220,11 +4284,22 @@ fn bind_session_inner(
                         // Clear dirty ONLY after durable persistence succeeds!
                         s.mark_saved();
                         if let Some(file) = update::take_saved_as() {
+                            if save_target().is_some() {
+                                s.renamed(tabs::name(&file));
+                                w.set_doc_title(s.title().into());
+                            }
                             updater_binding.document_is(file);
                         }
                         sync_organizer_ui(w, &s);
                         w.set_error_text("".into());
                         w.set_status(msg.into());
+                        drop(s);
+                        if save_target().is_some() {
+                            let tabs = updater_binding.tabs.borrow().upgrade();
+                            if let Some(tabs) = tabs {
+                                tabs.refresh();
+                            }
+                        }
                     }
                     Err(err) => w.set_error_text(err.into()),
                 }
@@ -4232,6 +4307,8 @@ fn bind_session_inner(
             w.invoke_save_requested(compact);
         })
     };
+    layout::bind(win, &state);
+    numbering::bind(win, &state, &refresh_reader, &installing_flag);
     markup::bind(
         win,
         markup::Parts {
@@ -4415,11 +4492,6 @@ fn bind_session_inner(
         });
     }
 
-    // The locked window had a view to come back to.
-    let pending = win.get_pending_view();
-    if !pending.is_empty() {
-        update::restore_view(win, &pending);
-    }
     Ok(())
 }
 
@@ -4473,6 +4545,7 @@ fn sync_organizer_ui(win: &ViewerWindow, session: &Session) {
     win.set_doc_encrypted(session.edit.requires_decrypt_consent());
     win.set_can_undo(session.edit.can_undo());
     win.set_can_redo(session.edit.can_redo());
+    TabSet::changed(win);
 }
 
 #[cfg(test)]

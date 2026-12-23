@@ -12,9 +12,11 @@ default = ["logging"]
 logging = ["dep:tracing-subscriber", "dep:tracing-appender"]
 
 [dependencies]
+harfrust.workspace = true
 hayro-interpret.workspace = true
 hayro-syntax.workspace = true
 miniz_oxide.workspace = true
+skrifa.workspace = true
 tracing.workspace = true
 unicode-bidi.workspace = true
 unicode-casefold.workspace = true

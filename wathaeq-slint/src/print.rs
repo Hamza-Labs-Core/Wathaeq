@@ -266,10 +266,10 @@ pub(crate) fn bind(win: &ViewerWindow, session: std::rc::Rc<std::cell::RefCell<S
         if win.get_update_installing() {
             return;
         }
-        // A note still being typed belongs on the paper too, unless its file
-        // asks a question first.
-        win.invoke_finish_typing();
-        if win.global::<crate::Markup>().get_question().is_empty() {
+        // What is still being typed belongs on the paper too, unless it cannot
+        // be taken as it is or its file asks a question first.
+        let stuck = win.invoke_finish_typing();
+        if !stuck && win.global::<crate::Markup>().get_question().is_empty() {
             open(&win, &session.borrow(), Desktop::default());
         }
     });

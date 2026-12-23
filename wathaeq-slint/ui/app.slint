@@ -14,6 +14,11 @@ import {
 import { TitleBar } from "titlebar.slint";
 import { CloseBar, CloseQuestion, CloseAnswer } from "close.slint";
 import { Markup, MarkBox, MarkCard } from "markup.slint";
+import { Forms, FormBox, FormOption, FormMonth } from "forms.slint";
+import { Signing } from "sign.slint";
+import { PageLayout } from "layout.slint";
+import { Tabs, TabItem, TabStrip } from "tabs.slint";
+import { Numbering, Splitting } from "parts.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
@@ -23,7 +28,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, PrintState, PrintRow, PrintRowKind }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, PageLayout, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, PrintState, PrintRow, PrintRowKind }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -128,11 +133,10 @@ export component ViewerWindow inherits Window {
     out property <float> sideways: view.sideways;
     callback selected-range() -> string;
     callback select-range-again(int, int, int);
-    // The view of a document that still needs its password.
-    in-out property <string> pending-view;
     public function come-back(page: int, offset: float, sideways: float, invert: bool) {
         view.come-back(page, offset, sideways, invert);
     }
+    public function forget-place() { view.forget-place(); }
 
     // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
     public function mark-insert-inline-applied(path: string, range: string) {
@@ -151,6 +155,22 @@ export component ViewerWindow inherits Window {
         view.mark-range-inline-applied(spec);
     }
 
+    // Keys that open, close and change files. True when one of them was pressed.
+    function file-key(e: KeyEvent) -> bool {
+        if !Tabs.available || root.update-installing || !e.modifiers.control || e.modifiers.alt {
+            return false;
+        }
+        if e.text == Key.Tab || e.text == Key.Backtab {
+            return Tabs.run(e.modifiers.shift || e.text == Key.Backtab ? "previous-tab" : "next-tab");
+        }
+        if e.modifiers.shift {
+            return (e.text == "s" || e.text == "S" || e.text == "س") && Tabs.can-save-as && Tabs.run("save-as");
+        }
+        if e.text == "o" || e.text == "خ" { return Tabs.run("open"); }
+        if e.text == "w" || e.text == "ص" { return Tabs.run("close-tab"); }
+        return false;
+    }
+
     // Open the command field (also Ctrl+K).
     public function show-palette() {
         bar.open-palette();
@@ -158,7 +178,7 @@ export component ViewerWindow inherits Window {
 
     // Run one of the viewer's existing commands by its name (see `WathaeqViewer.run-command`).
     public function run-command(id: string) {
-        view.run-command(id);
+        if root.update-installing || !Tabs.run(id) { view.run-command(id); }
     }
 
     // Find `text` in the document (the command field's in-document search).
@@ -235,6 +255,7 @@ export component ViewerWindow inherits Window {
     in-out property <float> zoom <=> view.zoom;
     in-out property <int> rotation <=> view.rotation;
     in-out property <int> current-page <=> view.current-page;
+    in-out property <length> scroll-y <=> view.scroll-y;
     in-out property <bool> single-page-mode <=> view.single-page-mode;
     in-out property <bool> sidebar-open <=> view.sidebar-open;
     in-out property <bool> password-required <=> view.password-required;
@@ -267,12 +288,13 @@ export component ViewerWindow inherits Window {
     callback drain-export();
     // Fill in the rest of the comment list.
     callback refresh-comments();
-    // Before the window asks about unsaved changes: take in the comment being typed, and say
-    // what saving does to a signed file.
-    callback finish-typing();
+    // Before the window asks about unsaved changes: take in what is being typed, and say what
+    // saving does to a signed file. True when the typed words don't fit their field.
+    callback finish-typing() -> bool;
     pure callback save-warning() -> string;
-    // Save as the close question was answered. The warning was part of that question.
-    callback save-answered(bool, bool);
+    // Save as the close question was answered. The warning was part of that question. False
+    // when nothing could be saved.
+    callback save-answered(bool, bool) -> bool;
     pure callback raster <=> view.raster;
     pure callback partial <=> view.partial;
     pure callback highlights <=> view.highlights;
@@ -382,9 +404,16 @@ export component ViewerWindow inherits Window {
                 Tokens.rtl = root.rtl;
             }
         }
-        banner-scope := FocusScope {
+        tab-strip := TabStrip {
             x: 0px;
             y: root.custom-chrome ? Tokens.titlebar-height : 0px;
+            width: root.width;
+            enabled: !root.update-installing;
+            done => { root.focus-viewer(); }
+        }
+        banner-scope := FocusScope {
+            x: 0px;
+            y: tab-strip.y + tab-strip.height;
             width: root.width;
             height: update-banner.height;
             enabled: update-banner.shown && (!root.update-installing || root.can-stop-update);
@@ -486,6 +515,9 @@ export component ViewerWindow inherits Window {
                     ExportQuestion.answer(ExportAnswer.cancel);
                     return accept;
                 }
+                if root.file-key(e) {
+                    return accept;
+                }
                 if root.inline-editor-focused || TextInputInterface.text-input-focused {
                     return reject;
                 }
@@ -502,6 +534,10 @@ export component ViewerWindow inherits Window {
             }
             view := WathaeqViewer {
                 standalone: true;
+                can-open: Tabs.available;
+                open-file => { Tabs.pick(); }
+                can-save-as: Tabs.can-save-as && root.can-save;
+                save-as => { Tabs.save-as(); }
                 width: 100%;
                 height: 100%;
                 hosted-chrome: root.custom-chrome;

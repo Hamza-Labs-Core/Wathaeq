@@ -15,7 +15,9 @@ tracing.workspace = true
 # (the `unsafe` FFI stays in Maktab-Kit, outside this crate which forbids it).
 maktab-kit = { workspace = true, features = ["winit", "console"] }
 # `accessibility` exposes viewer controls to OS screen readers (AccessKit).
-slint = { workspace = true, features = ["backend-winit", "renderer-software", "accessibility"] }
+slint = { workspace = true, features = ["backend-winit", "renderer-software", "accessibility", "raw-window-handle-06"] }
+# The system's own dialog for choosing a file.
+rfd.workspace = true
 
 [dev-dependencies]
 wathaeq-slint = { workspace = true, features = ["test-probe"] }

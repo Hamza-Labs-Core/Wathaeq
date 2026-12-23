@@ -605,7 +605,18 @@ fn render_pixmap<'a>(
         return Err(Error::Cancelled);
     }
 
-    let skip_interpret = preflight.has_render_violation();
+    // One refused picture must not hide the page: a grey box stands for it.
+    let copy = if preflight.has_render_violation() {
+        doc.without_refused_images(page, &preflight, cancel)?
+    } else {
+        None
+    };
+    let skip_interpret = preflight.has_render_violation() && copy.is_none();
+    let copy_cache = RenderCache::new();
+    let (raw_page, cache) = match copy {
+        Some(copy) => (&copy.raw_pdf().pages()[0], &copy_cache),
+        None => (raw_page, cache),
+    };
 
     let mut ctx = RenderContext::new(width, height);
     let warning_reasons: Arc<Mutex<Vec<PartialReason>>> = Arc::new(Mutex::new(Vec::new()));
@@ -915,7 +926,18 @@ pub fn render_region_checked_with_preflight<'a>(
         return Err(Error::Cancelled);
     }
 
-    let skip_interpret = preflight.has_render_violation();
+    // One refused picture must not hide the page: a grey box stands for it.
+    let copy = if preflight.has_render_violation() {
+        doc.without_refused_images(page, preflight, cancel)?
+    } else {
+        None
+    };
+    let skip_interpret = preflight.has_render_violation() && copy.is_none();
+    let copy_cache = RenderCache::new();
+    let (raw_page, cache) = match copy {
+        Some(copy) => (&copy.raw_pdf().pages()[0], &copy_cache),
+        None => (raw_page, cache),
+    };
 
     let mut ctx = RenderContext::new(exp_w, exp_h);
     let warning_reasons: Arc<Mutex<Vec<PartialReason>>> = Arc::new(Mutex::new(Vec::new()));

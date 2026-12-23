@@ -110,7 +110,7 @@ const READER: &[(&str, &str)] = &[
     ("Zoom out", "تصغير العرض"),
     ("Fit width", "ملاءمة العرض"),
     ("Zoom in", "تكبير العرض"),
-    ("Single page", "صفحة واحدة"),
+    ("Page layout", "تخطيط الصفحات"),
     ("Rotate view", "تدوير العرض"),
     ("Previous match", "النتيجة السابقة"),
     ("Next match", "النتيجة التالية"),
@@ -166,7 +166,7 @@ fn icon_controls_are_named_by_their_tooltips() {
 
         bed.ui.set_organize_mode(true);
         // Tall enough that the whole inspector pane is in view.
-        bed.ui.window().set_size(LogicalSize::new(1440., 1700.));
+        bed.ui.window().set_size(LogicalSize::new(1440., 2400.));
         bed.wait(1);
         for (en, ar) in ORGANIZE {
             let name = if rtl { ar } else { en };

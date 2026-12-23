@@ -13,9 +13,13 @@ import { Across } from "across.slint";
 // by wathaeq-render with the document's own fonts.
 import {
     Tokens, Accents, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, Tooltip,
-    AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
+    PageView, AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
 } from "@maktab-kit/kit.slint";
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
+import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
+import { LayoutMenu, PageLayout } from "layout.slint";
+import { SignFrame, SignPanel, Signing } from "sign.slint";
+import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
 
 export struct PageMetrics {
     w: float,
@@ -290,7 +294,9 @@ export component WathaeqViewer inherits Rectangle {
         || root.insert-source-path != root.applied-insert-source-path
         || root.insert-page-range != root.applied-insert-page-range
         || root.range-edit-dirty
-        || Markup.question != "";
+        || Markup.question != ""
+        // A value that does not fit its field is only on the screen.
+        || Forms.problem != "";
 
     out property <bool> has-unresolved-inline-edits:
         root.inline-editor-focused || root.inline-edit-dirty;
@@ -365,6 +371,12 @@ export component WathaeqViewer inherits Rectangle {
     callback check-updates();
     // Host-wired document open request from the empty-viewer welcome state.
     callback open-document(string);
+    // The host lets people choose files to open.
+    in property <bool> can-open: false;
+    callback open-file();
+    // The host can ask for a name and a folder to save to.
+    in property <bool> can-save-as: false;
+    callback save-as();
 
     // Phase 2 Organizer, Overlays, Save & Export callbacks
     callback toggle-page-select(int, bool, bool);
@@ -441,12 +453,51 @@ export component WathaeqViewer inherits Rectangle {
     }
 
     private property <float> fit-width-ref: max(1, max(root.paper-width, root.max-paper-width));
-    private property <float> scale: zoom > 0
-        ? zoom
-        : max(0.1, floor((book.width / 1px - 44) * 64 / fit-width-ref) / 64);
-    private property <length> stride: paper-height * scale * 1px + root.gap;
+    // How far the pages are scrolled, zero or less.
+    in-out property <length> scroll-y <=> book.content-y;
+    private property <float> fit-width-scale:
+        max(0.1, floor((book.width / 1px - 44 - (PageLayout.two ? PageLayout.spine / 1px : 0)) * 64 / fit-width-ref) / 64);
+    private property <float> fit-page-scale:
+        max(0.1, floor((area.height - root.gap) / 1px * 64 / max(1, max(paper-height, PageLayout.tallest))) / 64);
+    // 0 fits the width, a negative zoom fits the whole page.
+    private property <float> scale: zoom > 0 ? zoom
+        : zoom < 0 ? min(root.fit-width-scale, root.fit-page-scale)
+        : root.fit-width-scale;
     private property <float> view-top: -book.content-y / 1px;
     private property <float> view-height: book.visible-height / 1px;
+
+    // Where the row of a page begins.
+    pure function page-top(page: int) -> length {
+        return PageLayout.row-of(page) * root.gap
+            + (page < sizes.length ? sizes[page].offset : PageLayout.row-of(page) * paper-height) * root.scale * 1px;
+    }
+
+    pure function row-height(first: int) -> float {
+        return PageLayout.count-of(PageLayout.row-of(first), root.pages) > 1
+            ? max(root.page-height(first), root.page-height(first + 1)) : root.page-height(first);
+    }
+
+    // Where the last row ends. The list only knows this after it was laid out again.
+    pure function book-end() -> length {
+        let last = PageLayout.first-of(PageLayout.rows(root.pages) - 1);
+        return root.page-top(last) + root.row-height(last) * root.scale * 1px + root.gap;
+    }
+
+    // Go on by whole rows.
+    function turn(by: int) {
+        let row = PageLayout.row-of(max(0, root.current-page - 1)) + by;
+        root.jump(PageLayout.first-of(max(0, min(PageLayout.rows(root.pages) - 1, row))), 0);
+    }
+
+    function fit(zoom: float) {
+        root.zoom = zoom;
+        if zoom < 0 { root.jump(max(0, root.current-page - 1), 0); }
+    }
+
+    function toggle-two() {
+        PageLayout.two = !PageLayout.two;
+        PageLayout.changed-layout();
+    }
 
     function report() {
         root.scrolled(root.view-top, root.view-height, root.scale, root.gap / 1px);
@@ -455,16 +506,12 @@ export component WathaeqViewer inherits Rectangle {
     changed view-height => { root.report(); }
     changed scale => { root.report(); }
 
-    pure function page-top(page: int) -> float {
-        return root.single-page-mode || page < 0 || page >= sizes.length ? 0
-            : sizes[page].offset * root.scale + page * root.gap / 1px;
-    }
-    // Where a page ends. The list only knows its full height after it has been drawn.
-    pure function page-end(page: int) -> float {
-        return root.page-top(page) + root.page-height(page) * root.scale + root.gap / 1px;
+    // Where the current page begins in the list, which holds only its row in single page mode.
+    pure function seen-top(page: int) -> length {
+        return root.single-page-mode || page < 0 ? 0px : root.page-top(page);
     }
     // How far the view is into the current page, in page points.
-    out property <float> page-offset: (root.view-top - root.page-top(root.current-page - 1)) / root.scale;
+    out property <float> page-offset: (root.view-top - root.seen-top(root.current-page - 1) / 1px) / root.scale;
     out property <float> sideways: pan.value;
 
     // Return to a place saved by an earlier window. The pages must have been laid out at the
@@ -480,14 +527,18 @@ export component WathaeqViewer inherits Rectangle {
         root.back-invert = invert;
         root.go-back();
     }
+    // Another file shows before the last one was back in its place.
+    public function forget-place() { root.back-page = 0; }
     function go-back() {
         root.current-page = root.back-page;
         root.invert-paper = root.back-invert;
         pan.value = root.back-sideways;
+        let row = PageLayout.first-of(PageLayout.row-of(max(0, root.back-page - 1)));
+        let end = root.single-page-mode
+            ? root.row-height(row) * root.scale * 1px + root.gap : root.book-end();
         book.content-y = -max(0px, min(
-            (root.page-top(root.back-page - 1) + root.back-offset * root.scale) * 1px,
-            root.page-end((root.single-page-mode ? root.back-page : sizes.length) - 1) * 1px
-                - book.height
+            root.seen-top(root.back-page - 1) + root.back-offset * root.scale * 1px,
+            end - book.height
         ));
     }
     Timer {
@@ -601,13 +652,15 @@ export component WathaeqViewer inherits Rectangle {
                 root.select-all(max(0, root.current-page - 1));
             }
         }
-        else if id == "next-page" { root.jump(min(root.pages - 1, root.current-page), 0); }
-        else if id == "previous-page" { root.jump(max(0, root.current-page - 2), 0); }
+        else if id == "next-page" { root.turn(1); }
+        else if id == "previous-page" { root.turn(-1); }
         else if id == "first-page" { root.jump(0, 0); }
         else if id == "last-page" { root.jump(max(0, root.pages - 1), 0); }
         else if id == "zoom-in" { root.zoom = min(8.0, root.scale * 1.2); }
         else if id == "zoom-out" { root.zoom = max(0.25, root.scale / 1.2); }
         else if id == "fit-width" { root.zoom = 0; }
+        else if id == "fit-page" { root.fit(-1); }
+        else if id == "two-pages" { root.toggle-two(); }
         else if id == "rotate-cw" { root.step-rotation(false); }
         else if id == "rotate-ccw" { root.step-rotation(true); }
         else if id == "single-page" { root.single-page-mode = !root.single-page-mode; }
@@ -623,6 +676,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "underline" { root.mark(2); }
         else if id == "strike" { root.mark(3); }
         else if id == "note" { root.mark(4); }
+        else if id == "sign" { root.sign(); }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
         else if id == "night-paper" { root.invert-paper = !root.invert-paper; }
         else if id == "theme" { root.dark = !root.dark; }
@@ -632,6 +686,8 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "undo" { root.organize-undo(); }
         else if id == "redo" { root.organize-redo(); }
         else if id == "inspector" { root.organize-mode = true; root.inspector-open = !root.inspector-open; }
+        else if id == "page-numbers" { root.organize-mode = true; root.inspector-open = true; Numbering.wanted = 1; }
+        else if id == "split" { root.organize-mode = true; root.inspector-open = true; Splitting.wanted = 1; }
         else if id == "save-mode" { root.save-compact = !root.save-compact; }
         else if id == "insert-blank" { root.organize-insert-blank(); }
         else if id == "delete-pages" { root.organize-delete(); }
@@ -651,11 +707,9 @@ export component WathaeqViewer inherits Rectangle {
                 );
             } else {
                 book.content-y = -min(
-                    (page < sizes.length
-                        ? sizes[page].offset * root.scale * 1px + page * root.gap
-                        : page * stride)
+                    root.page-top(page)
                     + max(0px, y * root.scale * 1px - book.height / 3),
-                    max(0px, book.content-height - book.height)
+                    max(0px, root.book-end() - book.height)
                 );
             }
         }
@@ -674,6 +728,19 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    // Bring a form field at this window position into view.
+    function reveal(top: length, tall: length) {
+        let y = top - book.absolute-position.y;
+        if y < 24px {
+            book.content-y = min(0px, book.content-y - y + 48px);
+        } else if y + tall > book.height - 24px {
+            book.content-y = max(
+                min(0px, book.height - book.content-height),
+                book.content-y - min(y - 48px, y + tall - book.height + 48px)
+            );
+        }
+    }
+
     function toggle-comments() {
         if Markup.open { Markup.commit(); }
         Markup.tool = 0;
@@ -688,6 +755,28 @@ export component WathaeqViewer inherits Rectangle {
         } else {
             Markup.press(tool);
         }
+    }
+
+    // Open or close the signature panel.
+    function sign() {
+        if !Markup.available || root.pages == 0 || root.update-installing || root.organize-mode { return; }
+        if Signing.open {
+            Signing.open = false;
+            keys.focus();
+        } else {
+            Markup.tool = 0;
+            Signing.start();
+        }
+    }
+
+    // Put the signature in the middle of what is seen of the current page.
+    function add-signature() {
+        let page = max(0, min(root.pages - 1, root.current-page - 1));
+        let top = root.single-page-mode ? 0px : root.page-top(page);
+        let tall = root.page-height(page) * root.scale * 1px;
+        let from = max(0px, -book.content-y - top);
+        let to = min(tall, -book.content-y - top + book.height);
+        Signing.add(page, (from + max(from, to)) / 2 / 1px / root.scale);
     }
 
     function step-rotation(ccw: bool) {
@@ -767,7 +856,7 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.modifiers.control && (e.text == "g" || e.text == "G" || e.text == "ل") {
-                root.jump(min(root.pages - 1, root.current-page), 0);
+                root.turn(1);
                 return accept;
             }
             if e.modifiers.control && (e.text == "+" || e.text == "=") {
@@ -804,12 +893,25 @@ export component WathaeqViewer inherits Rectangle {
                 root.zoom = 0;
                 return accept;
             }
+            if e.modifiers.control && !e.modifiers.shift && e.text == "9" {
+                root.fit(-1);
+                return accept;
+            }
+            if e.modifiers.control && !e.modifiers.shift && e.text == "2" {
+                root.toggle-two();
+                return accept;
+            }
+            // Tab goes into the form.
+            if e.text == Key.Tab && !e.modifiers.shift && Forms.available && !root.organize-mode
+                && !root.update-installing && Forms.go(1) {
+                return accept;
+            }
             if e.text == Key.PageDown {
-                root.jump(min(root.pages - 1, root.current-page), 0);
+                root.turn(1);
                 return accept;
             }
             if e.text == Key.PageUp {
-                root.jump(max(0, root.current-page - 2), 0);
+                root.turn(-1);
                 return accept;
             }
             if e.text == Key.Home {
@@ -880,6 +982,18 @@ export component WathaeqViewer inherits Rectangle {
                         text: root.rtl ? "الشريط الجانبي" : "Sidebar";
                         checkable: true;
                         checked <=> root.sidebar-open;
+                    }
+                    if root.can-open && (root.width >= 760px || root.pages == 0): IconButton {
+                        icon: AppIcons.import;
+                        text: root.rtl ? "فتح ملف" : "Open a file";
+                        enabled: !root.update-installing;
+                        clicked => { root.open-file(); }
+                    }
+                    if root.can-save-as && root.width >= 900px: IconButton {
+                        icon: { path: "M9.5 17 H4.5 A1.5 1.5 0 0 1 3 15.5 V4.5 A1.5 1.5 0 0 1 4.5 3 H13 L16.5 6.5 V8.5 M6.5 3 V7 H12 V3 M11.5 17.5 L12 15 L16 11 L18 13 L14 17 Z" };
+                        text: root.rtl ? "حفظ باسم" : "Save As";
+                        enabled: !root.update-installing && root.pages > 0;
+                        clicked => { root.save-as(); }
                     }
 
                     if !root.hosted-chrome: Text {
@@ -954,7 +1068,7 @@ export component WathaeqViewer inherits Rectangle {
                                 icon: NavIcons.previous;
                                 directional: true;
                                 text: root.rtl ? "الصفحة السابقة" : "Previous page";
-                                clicked => { root.jump(max(0, root.current-page - 2), 0); }
+                                clicked => { root.turn(-1); }
                             }
                             Text {
                                 text: root.pages > 0
@@ -969,7 +1083,7 @@ export component WathaeqViewer inherits Rectangle {
                                 icon: NavIcons.next;
                                 directional: true;
                                 text: root.rtl ? "الصفحة التالية" : "Next page";
-                                clicked => { root.jump(min(root.pages - 1, root.current-page), 0); }
+                                clicked => { root.turn(1); }
                             }
                         }
                     }
@@ -1054,11 +1168,38 @@ export component WathaeqViewer inherits Rectangle {
                         }
                     }
 
-                    IconButton {
+                    layout-button := IconButton {
                         icon: NavIcons.single-page;
-                        text: root.rtl ? "صفحة واحدة" : "Single page";
-                        checkable: true;
-                        checked <=> root.single-page-mode;
+                        text: root.rtl ? "تخطيط الصفحات" : "Page layout";
+                        checked: root.single-page-mode || PageLayout.two || root.zoom < 0;
+                        clicked => { layout-menu.show(); }
+                        layout-menu := PopupWindow {
+                            x: (parent.width - self.width) / 2;
+                            y: parent.height + 8px;
+                            width: 236px;
+                            height: 201px;
+                            close-policy: close-on-click-outside;
+                            LayoutMenu {
+                                zoom: root.zoom;
+                                single: root.single-page-mode;
+                                fit-width => { root.fit(0); }
+                                fit-page => { root.fit(-1); }
+                                toggle-single => { root.single-page-mode = !root.single-page-mode; }
+                                toggle-two => { root.toggle-two(); }
+                                toggle-cover => {
+                                    PageLayout.cover = !PageLayout.cover;
+                                    PageLayout.changed-layout();
+                                }
+                                toggle-side => {
+                                    PageLayout.from-right = !PageLayout.from-right;
+                                    PageLayout.changed-layout();
+                                }
+                                done => {
+                                    layout-menu.close();
+                                    keys.focus();
+                                }
+                            }
+                        }
                     }
 
                     IconButton {
@@ -1121,6 +1262,13 @@ export component WathaeqViewer inherits Rectangle {
                     if Markup.available && !root.organize-mode && root.pages > 0 && root.width >= 900px: HighlightButton {
                         rtl: root.rtl;
                         enabled: !root.update-installing;
+                    }
+                    if Markup.available && !root.organize-mode && root.pages > 0 && root.width >= 960px: IconButton {
+                        icon: AppIcons.sign;
+                        text: root.rtl ? "توقيع" : "Signature";
+                        checked: Signing.open;
+                        enabled: !root.update-installing;
+                        clicked => { root.sign(); }
                     }
                     if Markup.available && !root.organize-mode && root.pages > 0: IconButton {
                         icon: InsertIcons.comment;
@@ -1390,10 +1538,17 @@ export component WathaeqViewer inherits Rectangle {
             can-redo: root.can-redo;
             undo => { root.organize-undo(); }
             redo => { root.organize-redo(); }
+            signing: Signing.open;
+            sign => { root.sign(); }
         }
         if root.comments-open: Rectangle {
             height: 1px;
             background: root.border-hairline;
+        }
+
+        if Forms.bar && (Forms.available || Forms.note != "") && !root.organize-mode && root.pages > 0: FormBar {
+            rtl: root.rtl;
+            enabled: !root.update-installing;
         }
 
         // What a change does to a signed file, or whether to save before closing.
@@ -1482,16 +1637,27 @@ export component WathaeqViewer inherits Rectangle {
                 width: max(0px, parent.width - root.sidebar-w - root.comments-w);
                 height: max(0px, parent.height - (pan-bar.visible ? pan-bar.height : 0px));
 
-                for page[i] in (root.single-page-mode ? (root.pages > 0 ? 1 : 0) : root.pages): Rectangle {
-                    private property <int> page-idx: root.single-page-mode ? max(0, min(root.pages - 1, root.current-page - 1)) : i;
-                    height: root.page-height(page-idx) * root.scale * 1px + root.gap;
+                for row[i] in (root.single-page-mode ? min(1, root.pages) : PageLayout.rows(root.pages)): Rectangle {
+                    // A row holds one page, or two side by side.
+                    private property <int> row-idx: root.single-page-mode
+                        ? PageLayout.row-of(max(0, min(root.pages - 1, root.current-page - 1))) : i;
+                    private property <int> first: PageLayout.first-of(self.row-idx);
+                    height: root.row-height(self.first) * root.scale * 1px + root.gap;
                     width: book.width;
                     clip: true;
+                    // Middle of the row, moved when it is wider than the window.
+                    private property <length> wide: root.fit-width-ref * root.scale * 1px + PageLayout.spine;
+                    private property <length> middle: max(self.width, self.wide) / 2
+                        - pan.value * max(0px, self.wide - self.width);
 
                     // Elevated PDF sheet container
-                    sheet-frame := Rectangle {
-                        x: max(0px, (parent.width - self.width) / 2)
-                            - pan.value * max(0px, self.width - parent.width);
+                    for side in PageLayout.count-of(row-idx, root.pages): sheet-frame := Rectangle {
+                        private property <int> page-idx: first + side;
+                        x: !PageLayout.two
+                            ? max(0px, (parent.width - self.width) / 2)
+                                - pan.value * max(0px, self.width - parent.width)
+                            : PageLayout.on-right(page-idx) ? parent.middle + PageLayout.spine / 2
+                            : parent.middle - PageLayout.spine / 2 - self.width;
                         y: root.gap / 2;
                         width: root.page-width(page-idx) * root.scale * 1px;
                         height: root.page-height(page-idx) * root.scale * 1px;
@@ -1537,6 +1703,7 @@ export component WathaeqViewer inherits Rectangle {
                             border-radius: 3px;
                             border-width: 2px;
                             border-color: Tokens.focus;
+                            visible: !Signing.placed;
                         }
                         // The area being marked
                         if hit.boxing: Rectangle {
@@ -1561,6 +1728,7 @@ export component WathaeqViewer inherits Rectangle {
                             pointer-event(e) => {
                                 if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
                                     keys.focus();
+                                    Forms.menu = false;
                                     self.dragging = true;
                                     self.down-x = self.mouse-x;
                                     self.down-y = self.mouse-y;
@@ -1596,7 +1764,56 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
                         }
+
+                        // Fields to fill in, in Tab order
+                        if Forms.available && Markup.tool == 0: Rectangle {
+                            for field in Forms.boxes(page-idx, Forms.version): FormField {
+                                box: field;
+                                scale: root.scale;
+                                enabled: !root.update-installing;
+                                rtl: root.rtl;
+                                x: field.x * root.scale * 1px;
+                                y: field.y * root.scale * 1px;
+                                width: field.w * root.scale * 1px;
+                                height: field.h * root.scale * 1px;
+                                origin-x: area.absolute-position.x;
+                                origin-y: area.absolute-position.y;
+                                reveal(top, tall) => { root.reveal(top, tall); }
+                            }
+                        }
+
+                        if Signing.placed && Signing.page == page-idx: SignFrame {
+                            width: 100%;
+                            height: 100%;
+                            rtl: root.rtl;
+                            enabled: !root.update-installing;
+                            scale: root.scale;
+                            sheet: sheet.source;
+                            done => { keys.focus(); }
+                        }
                     }
+                }
+            }
+
+            if Forms.menu && Forms.focused >= 0 && !root.organize-mode: FormMenu {
+                width: 100%;
+                height: 100%;
+                rtl: root.rtl;
+                date: Forms.options.length == 0;
+            }
+
+            if Signing.open && !root.organize-mode && root.pages > 0: SignPanel {
+                x: root.rtl ? 12px : parent.width - self.width - 12px;
+                y: 8px;
+                width: min(388px, parent.width - 24px);
+                height: min(self.preferred-height, parent.height - 16px);
+                rtl: root.rtl;
+                enabled: !root.update-installing;
+                night: root.invert-paper || PageView.active > 0;
+                add => { root.add-signature(); }
+                done => {
+                    Signing.open = false;
+                    keys.focus();
                 }
             }
 
@@ -2208,13 +2425,17 @@ export component WathaeqViewer inherits Rectangle {
                 border-width: 1px;
                 border-color: root.border-hairline;
 
-                ScrollView {
+                inspector := ScrollView {
                     width: parent.width;
                     height: parent.height;
                     content-width: parent.width;
-                    content-height: 1420px;
+                    content-height: max(1420px, sections.preferred-height);
 
-                    VerticalLayout {
+                    function show(top: length) {
+                        self.content-y = -clamp(top - 14px, 0px, max(0px, self.content-height - self.height));
+                    }
+
+                    sections := VerticalLayout {
                         padding: 14px;
                         spacing: 12px;
 
@@ -2366,6 +2587,16 @@ export component WathaeqViewer inherits Rectangle {
                         }
 
                         Rectangle { height: 1px; background: root.border-hairline; }
+
+                        NumberingPanel {
+                            enabled: !root.update-installing;
+                            reveal => { inspector.show(self.y); }
+                        }
+                        if Splitting.available: SplittingPanel {
+                            enabled: !root.update-installing;
+                            selected: root.selected-count;
+                            reveal => { inspector.show(self.y); }
+                        }
 
                         // Interactive 4-Edge Visual Crop Box & Uniform Inset section
                         Text {

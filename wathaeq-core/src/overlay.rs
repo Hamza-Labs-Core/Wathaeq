@@ -15,10 +15,14 @@
 //! overlays can be cleanly inspected, toggled, stripped (globally or per-kind), or re-stamped
 //! across repeated incremental/compact saves without corrupting existing resources or layers.
 
+pub(crate) mod form_text;
+
+use self::form_text::{can_write, TextFont};
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::image_io::decode_image;
 use crate::limits::Limits;
+use crate::shaping::{is_mark as is_arabic_transparent, reverse_rtl_clusters, ARABIC_FONT};
 use crate::pages::{apply_overlays_compact_preserving, to_arabic_indic, OverlayLayer};
 use crate::writer::{
     convert_maybe_ref_preserving, inspect_pdf_base_xref, PdfBuilder, PdfCopier, PdfVal,
@@ -104,7 +108,8 @@ pub struct HeaderFooterConfig {
     pub margin_y: f32,
     /// Optional explicit 0-based page indices (`None` = all pages).
     pub pages: Option<Vec<usize>>,
-    /// Starting logical page number for `<<Page>>` (default `1`).
+    /// Number of the first page of the document for `<<Page>>` (default `1`). Numbers that
+    /// start further on count back from there, wrapping below zero.
     pub start_page_num: usize,
     /// Document filename substituted for `<<Filename>>`.
     pub filename: String,
@@ -148,7 +153,8 @@ pub enum WatermarkContent {
     Text {
         /// Watermark text string (supports full Unicode & Arabic).
         text: String,
-        /// Base font size in points (default `48.0`).
+        /// Base font size in points (default `48.0`). Zero makes the text span the page,
+        /// whatever its length.
         font_size: f32,
         /// RGB fill color (`0.0..=1.0`).
         color: [f32; 3],
@@ -395,7 +401,7 @@ pub fn expand_overlay_tokens(
 // ============================================================================
 
 /// Standard Helvetica AFM advance widths in 1/1000 em for printable ASCII `0x20..=0x7E`.
-const HELVETICA_WIDTHS: [u16; 95] = [
+pub(crate) const HELVETICA_WIDTHS: [u16; 95] = [
     278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
     556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
     611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
@@ -482,23 +488,6 @@ fn arabic_forms(ch: char) -> Option<(u16, u16, u16, u16)> {
         '\u{064A}' => (0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4),
         _ => return None,
     })
-}
-
-fn is_arabic_transparent(ch: char) -> bool {
-    matches!(ch as u32, 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06ED)
-}
-
-// Reverse the clusters, preserving the logical order of marks on each base.
-fn reverse_rtl_clusters<T>(run: &mut [T], is_mark: impl Fn(&T) -> bool) {
-    run.reverse();
-    let mut start = 0;
-    for i in 0..run.len() {
-        if !is_mark(&run[i]) {
-            run[start..=i].reverse();
-            start = i + 1;
-        }
-    }
-    run[start..].reverse();
 }
 
 /// Apply Arabic contextual shaping (including Lam-Alef ligatures) returning `(visual_char, logical_unicode_str)` pairs,
@@ -1829,15 +1818,41 @@ fn parse_ttf_cmap(cmap: &[u8]) -> Result<HashMap<u32, u16>> {
     Ok(map)
 }
 
-/// Document-wide cache sharing parsed custom TrueType fonts, embedded `/FontFile2` streams,
-/// `/CIDFontType2`, and `/Type0` font objects across all overlay runs & pages (never duplicating
-/// the font program per page!).
+/// The fonts embedded by one save, each once.
 #[derive(Default)]
-struct SharedCustomFontCache {
-    entries: Vec<CachedCustomFont>,
+struct OverlayFonts {
+    fonts: Vec<TextFont>,
+    slot: usize,
 }
 
-struct CachedCustomFont {
+impl OverlayFonts {
+    /// Prepare a line with `font`, or nothing when the font lacks a letter of it.
+    fn write(
+        &mut self,
+        builder: &mut PdfBuilder,
+        font: &[u8],
+        text: &str,
+        size: f32,
+        rtl: bool,
+    ) -> Result<Option<PreparedText>> {
+        let at = match self.fonts.iter().position(|f| f.is(font)) {
+            Some(at) if self.fonts[at].has(text, rtl) => at,
+            None if can_write(font, text, rtl)? => {
+                self.fonts
+                    .push(TextFont::numbered(builder, font, &mut self.slot)?);
+                self.fonts.len() - 1
+            }
+            _ => return Ok(None),
+        };
+        self.fonts[at].prepare(text, size, rtl).map(Some)
+    }
+
+    fn finish(self, builder: &mut PdfBuilder) -> Result<()> {
+        self.fonts.into_iter().try_for_each(|f| f.finish(builder))
+    }
+}
+
+struct EmbeddedFont {
     raw_bytes: Vec<u8>,
     parsed: ParsedTtf,
     font_name: String,
@@ -1845,91 +1860,69 @@ struct CachedCustomFont {
     cid_font_id: u32,
     tounicode_id: u32,
     type0_id: u32,
-    used_gids: HashMap<u16, String>,
 }
 
-impl SharedCustomFontCache {
-    fn get_or_insert<'a>(
-        &'a mut self,
-        ttf_bytes: &[u8],
-        builder: &mut PdfBuilder,
-        font_slot_seq: &mut usize,
-    ) -> Result<&'a mut CachedCustomFont> {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.raw_bytes.as_slice() == ttf_bytes)
-        {
-            return Ok(&mut self.entries[pos]);
-        }
-        let parsed = ParsedTtf::parse(ttf_bytes)?;
-        let font_file_compressed = miniz_oxide::deflate::compress_to_vec_zlib(ttf_bytes, 6);
-        let font_file_id = builder.try_add_object(PdfVal::Stream {
-            dict: vec![
-                (b"Length1".to_vec(), PdfVal::Int(ttf_bytes.len() as i64)),
-                (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
-            ],
-            data: font_file_compressed,
-        })?;
-        let scale = 1000.0 / f64::from(parsed.units_per_em);
-        let descriptor_id = builder.try_add_object(PdfVal::Dict(vec![
-            (b"Type".to_vec(), PdfVal::name(b"FontDescriptor")),
-            (b"FontName".to_vec(), PdfVal::name(b"WathaeqEmbeddedTTF")),
-            (b"Flags".to_vec(), PdfVal::Int(32)),
-            (
-                b"FontBBox".to_vec(),
-                PdfVal::Array(vec![
-                    PdfVal::Int((f64::from(parsed.bbox[0]) * scale) as i64),
-                    PdfVal::Int((f64::from(parsed.bbox[1]) * scale) as i64),
-                    PdfVal::Int((f64::from(parsed.bbox[2]) * scale) as i64),
-                    PdfVal::Int((f64::from(parsed.bbox[3]) * scale) as i64),
-                ]),
-            ),
-            (b"ItalicAngle".to_vec(), PdfVal::Int(0)),
-            (
-                b"Ascent".to_vec(),
-                PdfVal::Int((f64::from(parsed.ascender) * scale) as i64),
-            ),
-            (
-                b"Descent".to_vec(),
-                PdfVal::Int((f64::from(parsed.descender) * scale) as i64),
-            ),
-            (
-                b"CapHeight".to_vec(),
-                PdfVal::Int((f64::from(parsed.ascender) * scale * 0.7) as i64),
-            ),
-            (b"StemV".to_vec(), PdfVal::Int(80)),
-            (b"FontFile2".to_vec(), PdfVal::obj_ref(font_file_id)),
-        ]))?;
-        let cid_font_id = builder.try_alloc_id()?;
-        let tounicode_id = builder.try_alloc_id()?;
-        let type0_id = builder.try_alloc_id()?;
-        *font_slot_seq += 1;
-        self.entries.push(CachedCustomFont {
-            raw_bytes: ttf_bytes.to_vec(),
-            parsed,
-            font_name: format!("FT{}", *font_slot_seq),
-            descriptor_id,
-            cid_font_id,
-            tounicode_id,
-            type0_id,
-            used_gids: HashMap::new(),
-        });
-        let idx = self.entries.len() - 1;
-        Ok(&mut self.entries[idx])
-    }
-
-    fn finalize(self, builder: &mut PdfBuilder) {
-        for mut entry in self.entries {
-            let mut sorted_gids: Vec<_> =
-                std::mem::take(&mut entry.used_gids).into_iter().collect();
-            sorted_gids.sort_by_key(|(g, _)| *g);
-            entry.emit(builder, &sorted_gids, PdfVal::name(b"Identity"), |cid| cid);
-        }
-    }
+/// Put `ttf_bytes` in the file and reserve the objects that describe it.
+fn embed_font(
+    ttf_bytes: &[u8],
+    builder: &mut PdfBuilder,
+    font_slot_seq: &mut usize,
+) -> Result<EmbeddedFont> {
+    let parsed = ParsedTtf::parse(ttf_bytes)?;
+    let font_file_compressed = miniz_oxide::deflate::compress_to_vec_zlib(ttf_bytes, 6);
+    let font_file_id = builder.try_add_object(PdfVal::Stream {
+        dict: vec![
+            (b"Length1".to_vec(), PdfVal::Int(ttf_bytes.len() as i64)),
+            (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
+        ],
+        data: font_file_compressed,
+    })?;
+    let scale = 1000.0 / f64::from(parsed.units_per_em);
+    let descriptor_id = builder.try_add_object(PdfVal::Dict(vec![
+        (b"Type".to_vec(), PdfVal::name(b"FontDescriptor")),
+        (b"FontName".to_vec(), PdfVal::name(b"WathaeqEmbeddedTTF")),
+        (b"Flags".to_vec(), PdfVal::Int(32)),
+        (
+            b"FontBBox".to_vec(),
+            PdfVal::Array(vec![
+                PdfVal::Int((f64::from(parsed.bbox[0]) * scale) as i64),
+                PdfVal::Int((f64::from(parsed.bbox[1]) * scale) as i64),
+                PdfVal::Int((f64::from(parsed.bbox[2]) * scale) as i64),
+                PdfVal::Int((f64::from(parsed.bbox[3]) * scale) as i64),
+            ]),
+        ),
+        (b"ItalicAngle".to_vec(), PdfVal::Int(0)),
+        (
+            b"Ascent".to_vec(),
+            PdfVal::Int((f64::from(parsed.ascender) * scale) as i64),
+        ),
+        (
+            b"Descent".to_vec(),
+            PdfVal::Int((f64::from(parsed.descender) * scale) as i64),
+        ),
+        (
+            b"CapHeight".to_vec(),
+            PdfVal::Int((f64::from(parsed.ascender) * scale * 0.7) as i64),
+        ),
+        (b"StemV".to_vec(), PdfVal::Int(80)),
+        (b"FontFile2".to_vec(), PdfVal::obj_ref(font_file_id)),
+    ]))?;
+    let cid_font_id = builder.try_alloc_id()?;
+    let tounicode_id = builder.try_alloc_id()?;
+    let type0_id = builder.try_alloc_id()?;
+    *font_slot_seq += 1;
+    Ok(EmbeddedFont {
+        raw_bytes: ttf_bytes.to_vec(),
+        parsed,
+        font_name: format!("FT{}", *font_slot_seq),
+        descriptor_id,
+        cid_font_id,
+        tounicode_id,
+        type0_id,
+    })
 }
 
-impl CachedCustomFont {
+impl EmbeddedFont {
     fn emit(
         &self,
         builder: &mut PdfBuilder,
@@ -1997,6 +1990,8 @@ struct TextSegment {
 struct PreparedText {
     fonts: Vec<(String, u32)>,
     segments: Vec<TextSegment>,
+    // What readers find and copy, when the shapes alone do not tell.
+    spoken: Option<String>,
     width_pt: f64,
     vertical: [f64; 2],
 }
@@ -2067,6 +2062,7 @@ impl TextLayout {
         PreparedText {
             fonts,
             segments: self.segments,
+            spoken: None,
             width_pt: self.pen * f64::from(font_size) / 1000.,
             vertical: [self.bottom / 1000., self.top / 1000.],
         }
@@ -2074,16 +2070,48 @@ impl TextLayout {
 }
 
 impl PreparedText {
+    /// Height of the middle of the line over the baseline, in ems.
+    fn middle(&self) -> f64 {
+        let [bottom, top] = self.vertical;
+        if top > bottom {
+            (top + bottom) * 0.5
+        } else {
+            0.35
+        }
+    }
+
+    /// The size at which a line prepared at size 1 spans a page whose short side is `side`:
+    /// two thirds of it for a long text, and no taller than a third of it for a short one.
+    /// Repeated text keeps clear of the rows around it.
+    fn size_to_span(&self, side: f64, tile: bool) -> f64 {
+        let [bottom, top] = self.vertical;
+        let tall = if top > bottom { top - bottom } else { 0.72 };
+        let room = side * if tile { 0.1 } else { 0.35 };
+        (side * 0.64 / self.width_pt.max(0.01)).min(room / tall)
+    }
+
     fn emit_bt_ops(&self, font_size: f32, x_pos: f64, y_pos: f64) -> String {
         let mut out = String::from("BT\n");
+        if let Some(text) = &self.spoken {
+            out.push_str("/Span <</ActualText <FEFF");
+            for unit in text.encode_utf16() {
+                out.push_str(&format!("{unit:04X}"));
+            }
+            out.push_str(">>> BDC\n");
+        }
         let scale = f64::from(font_size) / 1000.;
         for segment in &self.segments {
             let x = x_pos + scale * segment.x;
             let y = y_pos + scale * segment.y;
             out.push_str(&format!(
-                "1 0 0 1 {x:.3} {y:.3} Tm\n/{} {font_size:.2} Tf\n{} Tj\n",
-                segment.font, segment.token
+                "1 0 0 1 {x:.3} {y:.3} Tm\n/{} {font_size:.2} Tf\n{} {}\n",
+                segment.font,
+                segment.token,
+                if segment.token.starts_with('[') { "TJ" } else { "Tj" },
             ));
+        }
+        if self.spoken.is_some() {
+            out.push_str("EMC\n");
         }
         out.push_str("ET\n");
         out
@@ -2098,11 +2126,8 @@ impl PreparedText {
     }
 }
 
-/// The signature uses only the shaped CIDs in /W, ToUnicode and the text run.
-/// Keep the original sfnt for Identity-H: renumbering glyf would also require
-/// rewriting composite dependencies, loca, metrics, shaping tables and checksums.
-/// Verify the final GIDs (including substitutions), not just cmap coverage.
-fn glyph_bounds(entry: &CachedCustomFont, shaped: &[(u16, String)]) -> Result<Vec<[f64; 4]>> {
+/// Outlines of the final shapes, which must all be there.
+fn glyph_bounds(entry: &EmbeddedFont, shaped: &[(u16, String)]) -> Result<Vec<[f64; 4]>> {
     let tables = ParsedTtf::tables(&entry.raw_bytes)?;
     let malformed = || Error::InvalidPdf("invalid TrueType signature glyph data".into());
     let table = |tag: &[u8; 4]| tables.get(tag).copied().ok_or_else(malformed);
@@ -2156,41 +2181,12 @@ fn glyph_bounds(entry: &CachedCustomFont, shaped: &[(u16, String)]) -> Result<Ve
     Ok(bounds)
 }
 
-/// Assign a dense CID per (glyph, logical text) pair. Distinct source clusters
-/// can share one outline without losing their separate ToUnicode mappings.
+/// One line for a signature, with a font of its own.
 fn signature_ttf(builder: &mut PdfBuilder, font: &[u8], text: &str) -> Result<PreparedText> {
-    let mut cache = SharedCustomFontCache::default();
-    let entry = cache.get_or_insert(font, builder, &mut 0)?;
-    let shaped = entry.parsed.shape_and_reorder(text, false)?;
-    let bounds = glyph_bounds(entry, &shaped)?;
-    let mut cids = HashMap::new();
-    let mut gids = vec![0u16]; // CID zero is .notdef.
-    let mut mappings = Vec::new();
-    let mut layout = TextLayout::default();
-    for ((gid, logical), bbox) in shaped.into_iter().zip(bounds) {
-        let cid = *cids.entry((gid, logical.clone())).or_insert_with(|| {
-            // Signature text is bounded to 512 characters before shaping.
-            let cid = gids.len() as u16;
-            gids.push(gid);
-            mappings.push((cid, logical.clone()));
-            cid
-        });
-        layout.push(
-            &entry.font_name,
-            &format!("{cid:04X}"),
-            &logical,
-            entry.parsed.glyph_width_1000(gid),
-            bbox,
-        );
-    }
-    let map = builder.try_add_object(PdfVal::Stream {
-        dict: Vec::new(),
-        data: gids.iter().flat_map(|gid| gid.to_be_bytes()).collect(),
-    })?;
-    entry.emit(builder, &mappings, PdfVal::obj_ref(map), |cid| {
-        gids[usize::from(cid)]
-    });
-    Ok(layout.finish(vec![(entry.font_name.clone(), entry.type0_id)], 1.))
+    let mut face = TextFont::new(builder, font)?;
+    let line = face.prepare(text, 1.0, false)?;
+    face.finish(builder)?;
+    Ok(line)
 }
 
 /// Reuse the overlay shaper, glyph preflight, ToUnicode and font emitters for a
@@ -2214,17 +2210,12 @@ pub(crate) fn signature_line(
     };
     let line = if let Some(ttf) = font {
         signature_ttf(builder, ttf, text)?
+    } else if is_pure_ascii_printable(text) {
+        helvetica_text(latin, text, 1.0)
+    } else if can_write(ARABIC_FONT, text, false)? {
+        signature_ttf(builder, ARABIC_FONT, text)?
     } else {
-        prepare_overlay_text(
-            builder,
-            latin,
-            text,
-            1.0,
-            false,
-            None,
-            &mut SharedCustomFontCache::default(),
-            &mut 0,
-        )?
+        built_in_text(builder, text, 1.0, false, &mut 0)?
     };
     let mut fonts = Vec::new();
     line.push_fonts_into(&mut fonts);
@@ -2250,12 +2241,11 @@ pub(crate) fn signature_line(
     ))
 }
 
-/// Prepare `text` using either:
-/// 1. User-supplied TrueType `font_bytes` (shared `/Type0 /Identity-H` + OpenType `GSUB` shaping),
-/// 2. Standard `/Type1 /Helvetica` when `text` is pure printable ASCII, or
-/// 3. Self-contained Unicode `/Type3` font(s) split cleanly at 255 unique glyphs per font with
-///    distinct calligraphic vector `/CharProcs` and exact `/ToUnicode` CMaps.
-#[allow(clippy::too_many_arguments)]
+/// Prepare `text` with the first of these that has every letter:
+/// 1. the chosen TrueType font,
+/// 2. Helvetica, which needs no embedding, for plain ASCII,
+/// 3. the Arabic font that comes with Wathaeq,
+/// 4. the few hand-drawn shapes of [`built_in_text`].
 fn prepare_overlay_text(
     builder: &mut PdfBuilder,
     helvetica_id: u32,
@@ -2263,45 +2253,46 @@ fn prepare_overlay_text(
     font_size: f32,
     rtl_hint: bool,
     custom_ttf: Option<&[u8]>,
-    custom_fonts: &mut SharedCustomFontCache,
+    fonts: &mut OverlayFonts,
+) -> Result<PreparedText> {
+    if let Some(ttf) = custom_ttf {
+        if let Some(line) = fonts.write(builder, ttf, text, font_size, rtl_hint)? {
+            return Ok(line);
+        }
+    }
+    if is_pure_ascii_printable(text) && !rtl_hint {
+        return Ok(helvetica_text(helvetica_id, text, font_size));
+    }
+    if let Some(line) = fonts.write(builder, ARABIC_FONT, text, font_size, rtl_hint)? {
+        return Ok(line);
+    }
+    built_in_text(builder, text, font_size, rtl_hint, &mut fonts.slot)
+}
+
+fn helvetica_text(helvetica_id: u32, text: &str, font_size: f32) -> PreparedText {
+    PreparedText {
+        fonts: vec![("F1".to_string(), helvetica_id)],
+        segments: vec![TextSegment {
+            font: "F1".into(),
+            token: pdf_literal_ascii(text),
+            x: 0.,
+            y: 0.,
+        }],
+        spoken: None,
+        vertical: [0.; 2],
+        width_pt: helvetica_text_width(text, font_size),
+    }
+}
+
+/// Text in self-contained `/Type3` fonts of simple hand-drawn shapes, split at 255 unique
+/// glyphs per font.
+fn built_in_text(
+    builder: &mut PdfBuilder,
+    text: &str,
+    font_size: f32,
+    rtl_hint: bool,
     font_slot_seq: &mut usize,
 ) -> Result<PreparedText> {
-    if let Some(ttf_bytes) = custom_ttf {
-        let cached = custom_fonts.get_or_insert(ttf_bytes, builder, font_slot_seq)?;
-        let shaped = cached.parsed.shape_and_reorder(text, rtl_hint)?;
-        let bounds = if text.chars().any(is_arabic_transparent) {
-            Some(glyph_bounds(cached, &shaped)?)
-        } else {
-            None
-        };
-        let mut layout = TextLayout::default();
-        for (i, (gid, logical)) in shaped.into_iter().enumerate() {
-            layout.push(
-                &cached.font_name,
-                &format!("{gid:04X}"),
-                &logical,
-                cached.parsed.glyph_width_1000(gid),
-                bounds.as_ref().map_or([0.; 4], |boxes| boxes[i]),
-            );
-            cached.used_gids.entry(gid).or_insert(logical);
-        }
-        return Ok(layout.finish(vec![(cached.font_name.clone(), cached.type0_id)], font_size));
-    }
-
-    if is_pure_ascii_printable(text) && !rtl_hint {
-        return Ok(PreparedText {
-            fonts: vec![("F1".to_string(), helvetica_id)],
-            segments: vec![TextSegment {
-                font: "F1".into(),
-                token: pdf_literal_ascii(text),
-                x: 0.,
-                y: 0.,
-            }],
-            vertical: [0.; 2],
-            width_pt: helvetica_text_width(text, font_size),
-        });
-    }
-
     // Unicode / Arabic Type3 Font(s): split cleanly into multiple fonts whenever unique glyphs
     // exceed 255 so code 255 is NEVER reused across distinct characters!
     let visual = shape_and_reorder_visual(text, rtl_hint);
@@ -3538,8 +3529,7 @@ pub(crate) fn apply_overlays_to_builder(
     ]))?;
 
     let mut overlay_seq = 0usize;
-    let mut font_slot_seq = 0usize;
-    let mut custom_fonts = SharedCustomFontCache::default();
+    let mut custom_fonts = OverlayFonts::default();
 
     for layer in overlays {
         match layer {
@@ -3571,7 +3561,7 @@ pub(crate) fn apply_overlays_to_builder(
                     let geom = page_visual_geometry(builder, pid, base_xref, limits.max_depth);
                     let w = geom.vis_w;
                     let h = geom.vis_h;
-                    let page_num = cfg.start_page_num + idx;
+                    let page_num = cfg.start_page_num.wrapping_add(idx);
 
                     let (hl_raw, hr_raw) = if cfg.rtl {
                         (&cfg.header_right, &cfg.header_left)
@@ -3629,7 +3619,6 @@ pub(crate) fn apply_overlays_to_builder(
                             cfg.rtl,
                             cfg.font_bytes.as_deref(),
                             &mut custom_fonts,
-                            &mut font_slot_seq,
                         )?;
                         prep.push_fonts_into(&mut fonts);
                         let x_pos = match align {
@@ -3809,27 +3798,34 @@ pub(crate) fn apply_overlays_to_builder(
                             },
                             PreparedWatermarkAsset::Text,
                         ) => {
-                            let fs = (f64::from(*font_size) * scale).clamp(6.0, 240.0) as f32;
                             let [r, g, b] = [
                                 color[0].clamp(0.0, 1.0),
                                 color[1].clamp(0.0, 1.0),
                                 color[2].clamp(0.0, 1.0),
                             ];
-                            let prep = prepare_overlay_text(
+                            let mut prep = prepare_overlay_text(
                                 builder,
                                 helvetica_id,
                                 text,
-                                fs,
+                                1.0,
                                 false,
                                 cfg.font_bytes.as_deref(),
                                 &mut custom_fonts,
-                                &mut font_slot_seq,
                             )?;
+                            // Letters that climb the page look like lines of their own.
+                            if sin_a.abs() > 0.01 {
+                                prep.spoken = Some(text.clone());
+                            }
                             prep.push_fonts_into(&mut fonts);
+                            let fs = if *font_size > 0.0 {
+                                (f64::from(*font_size) * scale).clamp(6.0, 240.0)
+                            } else {
+                                (prep.size_to_span(w.min(h), cfg.tile) * scale).max(1.0)
+                            } as f32;
                             ops.push_str(&format!("{r:.3} {g:.3} {b:.3} rg\n"));
                             for (cx, cy) in centers {
-                                let ox = -prep.width_pt * 0.5;
-                                let oy = -f64::from(fs) * 0.35;
+                                let ox = -prep.width_pt * f64::from(fs) * 0.5;
+                                let oy = -f64::from(fs) * prep.middle();
                                 ops.push_str(&format!(
                                     "q\n{cos_a:.5} {sin_a:.5} {neg_sin:.5} {cos_a:.5} {cx:.2} {cy:.2} cm\n{}Q\n",
                                     prep.emit_bt_ops(fs, ox, oy),
@@ -3961,7 +3957,6 @@ pub(crate) fn apply_overlays_to_builder(
                         false,
                         cfg.font_bytes.as_deref(),
                         &mut custom_fonts,
-                        &mut font_slot_seq,
                     )?;
                     let m = f64::from(cfg.margin.max(4.0));
                     let (x_pos, y_pos) = match cfg.position {
@@ -4012,8 +4007,7 @@ pub(crate) fn apply_overlays_to_builder(
         }
     }
 
-    custom_fonts.finalize(builder);
-    Ok(())
+    custom_fonts.finish(builder)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5316,19 +5310,7 @@ mod tests {
         }
         // Also add diacritic combinations on letters to guarantee >255 unique `(vis_ch, logical)` keys.
         let mut b = PdfBuilder::new();
-        let helv = b.alloc_id();
-        let mut shared = SharedCustomFontCache::default();
-        let mut font_seq = 0usize;
-        let prep = prepare_overlay_text(
-            &mut b,
-            helv,
-            &many,
-            12.0,
-            false,
-            None,
-            &mut shared,
-            &mut font_seq,
-        )
+        let prep = built_in_text(&mut b, &many, 12.0, false, &mut 0)
         .expect("prepare >255 unique glyphs");
         assert!(
             prep.fonts.len() >= 2,
@@ -5493,7 +5475,7 @@ mod tests {
                 font_size: 24.0,
                 color: [0.0, 0.0, 0.0],
             },
-            font_bytes: Some(ttf),
+            font_bytes: Some(ttf.clone()),
             angle_deg: 0.0,
             ..Default::default()
         }))
@@ -5505,6 +5487,22 @@ mod tests {
             extracted.contains('ل') && extracted.contains('ا'),
             "extracted text must retain both Lam and Alef: {extracted}"
         );
+
+        // A font without the letters gives way to the Arabic font that comes with Wathaeq.
+        let mut sess = EditSession::open(make_pdf(&["Body"]), Limits::standalone()).unwrap();
+        sess.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+            content: WatermarkContent::Text {
+                text: "سري".to_string(),
+                font_size: 24.0,
+                color: [0.0, 0.0, 0.0],
+            },
+            font_bytes: Some(ttf),
+            ..Default::default()
+        }))
+        .unwrap();
+        let saved = sess.save_bytes(SaveMode::Compact).unwrap();
+        let reopened = Document::open(saved, Limits::standalone()).unwrap();
+        assert!(reopened.page_text(0).unwrap().text.contains("سري"));
 
         // 4. Built-in Type3 isolated vs final Lam-Alef must have distinct widths and geometry.
         let (iso_w, iso_ops) = type3_glyph_ops_and_width('\u{FEFB}').unwrap();

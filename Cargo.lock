@@ -4221,6 +4221,9 @@ dependencies = [
  "raw-window-handle",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "web-sys",
  "windows-sys 0.61.2",
 ]
@@ -4663,6 +4666,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]
@@ -5691,10 +5695,11 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.19"
+version = "0.1.27"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
+ "rfd",
  "slint",
  "tracing",
  "wathaeq-core",
@@ -5704,12 +5709,14 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.19"
+version = "0.1.27"
 dependencies = [
+ "harfrust",
  "hayro-interpret",
  "hayro-syntax",
  "miniz_oxide 0.8.9",
  "pdf-writer 0.16.0",
+ "skrifa 0.44.0",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -5721,7 +5728,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.19"
+version = "0.1.27"
 dependencies = [
  "hayro",
  "image",
@@ -5732,7 +5739,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.19"
+version = "0.1.27"
 dependencies = [
  "arboard",
  "harfrust",

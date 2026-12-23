@@ -13,6 +13,8 @@
 | <kbd>Ctrl+=</kbd>، <kbd>Ctrl++</kbd> | تكبير |
 | <kbd>Ctrl+-</kbd> | تصغير |
 | <kbd>Ctrl+0</kbd> | ملاءمة العرض |
+| <kbd>Ctrl+9</kbd> | ملاءمة الصفحة كاملة |
+| <kbd>Ctrl+2</kbd> | صفحتان متجاورتان أو صفحة واحدة |
 | <kbd>Ctrl+R</kbd> | تدوير العرض مع عقارب الساعة |
 | <kbd>Ctrl+Shift+R</kbd> | تدوير العرض عكس عقارب الساعة |
 | <kbd>Ctrl+A</kbd> | تحديد كل نص الصفحة |
@@ -43,6 +45,7 @@
 | <kbd>Ctrl+Z</kbd> | تراجع |
 | <kbd>Ctrl+Y</kbd>، <kbd>Ctrl+Shift+Z</kbd> | إعادة |
 | <kbd>Ctrl+S</kbd> | حفظ |
+| <kbd>Ctrl+Shift+S</kbd> | حفظ باسم |
 | <kbd>Ctrl</kbd> مع النقر | إضافة صفحة إلى التحديد أو إخراجها منه |
 | <kbd>Shift</kbd> مع النقر | تحديد كل الصفحات من آخر صفحة نقرت عليها |
 
@@ -50,6 +53,9 @@
 
 | المفاتيح | الإجراء |
 | --- | --- |
+| <kbd>Ctrl+O</kbd> | فتح ملف |
+| <kbd>Ctrl+Tab</kbd>، <kbd>Ctrl+Shift+Tab</kbd> | الملف المفتوح التالي أو السابق |
+| <kbd>Ctrl+W</kbd> | إغلاق هذا الملف |
 | <kbd>Ctrl+K</kbd> | فتح حقل الأوامر |
 | <kbd>Ctrl+P</kbd> | طباعة أو حفظ بصيغة PDF |
 | <kbd>↑</kbd>، <kbd>↓</kbd> ثم <kbd>Enter</kbd> | اختيار أمر وتشغيله |

@@ -13,6 +13,8 @@
 pub mod document;
 pub mod error;
 pub mod export;
+pub mod forms;
+mod handwriting;
 pub mod image_io;
 pub mod limits;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
@@ -20,20 +22,32 @@ pub mod logging;
 pub mod marks;
 pub mod outline;
 pub mod overlay;
+mod page_text;
 pub mod pages;
+pub mod parts;
+mod png_rows;
 pub mod preflight;
 pub mod print;
+mod reading;
 pub mod search;
+pub mod sign_picture;
 pub mod security;
+mod shaping;
 pub mod signature;
+mod stand_in;
 pub mod text;
 pub mod writer;
 
+pub use shaping::ARABIC_FONT;
 pub use document::{Document, Metadata, PageInfo, PageLink, Rect};
 pub use error::{Error, Result};
 pub use export::{
     compute_booklet_spreads, export_text, export_text_to_writer, extract_embedded_images,
     impose_for_print, ExtractedImage, NUpLayout, PrintOptions, PrintScale, TextExportFormat,
+};
+pub use forms::{
+    read_date, write_date, FieldFormat, FieldId, FieldKind, FieldProblem, FieldValue, Form, FormField,
+    FormWidget, MAX_FIELD_TEXT,
 };
 pub use image_io::{
     decode_image, encode_jpeg, encode_png, encode_webp_lossless, DecodedImage, ImageColor,
@@ -43,6 +57,7 @@ pub use limits::Limits;
 pub use marks::{
     EditNotice, Mark, MarkId, MarkKind, NewMark, Quad, MAX_MARK_TEXT, NOTE_SIZE,
 };
+pub use sign_picture::{stroke_commands, SignPicture};
 pub use outline::{EmbeddedFile, OutlineItem};
 pub use overlay::{
     apply_bates_batch, count_wathaeq_overlays, expand_overlay_tokens, gregorian_to_hijri,
@@ -57,6 +72,7 @@ pub use pages::{
     AtomicInsertSource, BookmarkSpec, CropSpec, EditSession, EditablePageSummary, MergeInput,
     OverlayLayer, PageBoxes, PageLabelRange, PageLabelStyle, PageSize, PdfBox,
 };
+pub use parts::{plan_parts, split_document, Part, SplitBy};
 pub use preflight::{preflight_page, PreflightReport, PreflightViolation};
 pub use search::{find_matches, find_matches_bounded, normalize_for_search, SearchMatch};
 pub use security::{
