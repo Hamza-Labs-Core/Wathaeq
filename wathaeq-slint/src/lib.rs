@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+mod markup;
 mod paper;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
@@ -154,6 +155,21 @@ impl LruCache {
             bytes,
         });
         true
+    }
+
+    /// Remove every picture of `page`, returning the most recent one.
+    fn take_page(&mut self, page: usize) -> Option<Pixels> {
+        let mut last = None;
+        let used = &mut self.used;
+        self.entries.retain(|e| {
+            if e.key.page != page {
+                return true;
+            }
+            *used = used.saturating_sub(e.bytes);
+            last = Some(e.pixels.clone());
+            false
+        });
+        last
     }
 
     fn clear(&mut self) {
@@ -392,6 +408,7 @@ pub struct Session {
     visible_pages: Vec<usize>,
     partial_pages: HashMap<usize, bool>,
     collapsed_outline: HashSet<usize>,
+    markup: markup::MarkState,
 }
 
 impl Session {
@@ -426,7 +443,7 @@ impl Session {
             .clone()
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(filename);
-        Self {
+        let mut session = Self {
             doc,
             edit,
             doc_revision,
@@ -448,7 +465,10 @@ impl Session {
             visible_pages: vec![0],
             partial_pages: HashMap::new(),
             collapsed_outline: HashSet::new(),
-        }
+            markup: markup::MarkState::default(),
+        };
+        session.note_opened();
+        session
     }
 
     /// Synchronize the live reader/export `Document` snapshot with `EditSession` whenever edits
@@ -460,14 +480,16 @@ impl Session {
         if rev == self.doc_revision {
             return Ok(false);
         }
-        let bytes = self.edit.save_bytes_with_options(SaveOptions {
-            mode: SaveMode::Compact,
-            allow_decrypt: true,
-        })?;
-        let new_doc = Arc::new(Document::open(bytes, self.edit.limits())?);
+        let new_doc = self.edit.live_document()?;
         let new_count = new_doc.page_count();
         self.doc = new_doc;
         self.doc_revision = rev;
+        if self.note_live_change() {
+            // Only comments changed: every page, search result and bookmark is where it was.
+            self.selection = None;
+            self.selection_anchor = None;
+            return Ok(true);
+        }
         self.page_cache.clear();
         self.thumb_cache.clear();
         self.partial_pages.clear();
@@ -1166,6 +1188,7 @@ impl Session {
     pub fn set_reading_paper(&mut self, mode: i32) {
         if self.paper != mode {
             self.paper = mode;
+            self.markup.stale.clear();
             self.partial_pages.clear();
         }
     }
@@ -1185,6 +1208,7 @@ impl Session {
         let norm = rotation % 360;
         if self.options.rotation != norm {
             self.options.rotation = norm;
+            self.markup.stale.clear();
             self.page_cache.clear();
             self.thumb_cache.clear();
             self.partial_pages.clear();
@@ -1195,6 +1219,7 @@ impl Session {
     pub fn set_invert_paper(&mut self, invert: bool) {
         if self.options.invert_paper != invert {
             self.options.invert_paper = invert;
+            self.markup.stale.clear();
             self.page_cache.clear();
             self.thumb_cache.clear();
             self.partial_pages.clear();
@@ -1865,6 +1890,41 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("signatures", "Signatures", "التوقيعات", "", false),
     ("reader", "Reader view", "عرض القراءة", "", false),
     ("organize", "Organize pages", "تنظيم الصفحات", "", false),
+    (
+        "comments",
+        "Show or hide comments",
+        "إظهار التعليقات أو إخفاؤها",
+        "",
+        false,
+    ),
+    (
+        "highlight",
+        "Highlight",
+        "تظليل",
+        "Ctrl+Shift+H",
+        false,
+    ),
+    (
+        "underline",
+        "Underline",
+        "تسطير",
+        "Ctrl+Shift+U",
+        false,
+    ),
+    (
+        "strike",
+        "Strikethrough",
+        "يتوسطه خط",
+        "Ctrl+Shift+X",
+        false,
+    ),
+    (
+        "note",
+        "Add a note to this page",
+        "إضافة ملاحظة إلى هذه الصفحة",
+        "Ctrl+Shift+M",
+        false,
+    ),
     (
         "security",
         "Document protection details",
@@ -2872,6 +2932,7 @@ fn bind_session_inner(
                         {
                             continue;
                         }
+                        s.markup.stale.remove(&(key.page, key.thumbnail));
                         let pinned = s.visible_pages.clone();
                         let inserted = if key.thumbnail {
                             s.thumb_cache.insert(key, pixels, partial, &pinned)
@@ -3016,7 +3077,12 @@ fn bind_session_inner(
                     let _ = wake_tx.send(());
                 }
             }
-            Image::default()
+            // Until the new picture is ready, keep the page as it was before its marks changed.
+            s.markup
+                .stale
+                .get(&(page, thumb))
+                .map(|p| Image::from_rgba8(p.clone()))
+                .unwrap_or_default()
         });
     }
 
@@ -3441,6 +3507,7 @@ fn bind_session_inner(
                 }
             }
             sync_organizer_ui(w, s);
+            markup::sync(w, s);
         })
     };
 
@@ -4013,50 +4080,48 @@ fn bind_session_inner(
             }
         });
     }
-    {
+    let can_save = save_sink.is_some();
+    let save: markup::Saver = {
         let state = Rc::clone(&state);
-        let weak = win.as_weak();
-        let installing = Arc::clone(&installing_flag);
-        win.on_organize_save(move |compact, allow_decrypt| {
-            if installing.load(Ordering::SeqCst) {
-                return;
-            }
+        Rc::new(move |w: &ViewerWindow, compact, allow_decrypt| {
             let mode = if compact {
                 SaveMode::Compact
             } else {
                 SaveMode::Incremental
             };
+            let mut saved = false;
             if let Some(sink) = &save_sink {
                 let mut s = state.borrow_mut();
-                match s.save_edited_bytes_with_options(SaveOptions { mode, allow_decrypt }) {
-                    Ok(bytes) => match sink(bytes, compact, s.contributing_paths()) {
-                        Ok(msg) => {
-                            // Clear dirty ONLY after durable persistence succeeds!
-                            s.mark_saved();
-                            if let Some(w) = weak.upgrade() {
-                                sync_organizer_ui(&w, &s);
-                                w.set_error_text("".into());
-                                w.set_status(msg.into());
-                            }
-                        }
-                        Err(err) => {
-                            if let Some(w) = weak.upgrade() {
-                                w.set_error_text(err.into());
-                            }
-                        }
-                    },
-                    Err(err) => {
-                        if let Some(w) = weak.upgrade() {
-                            w.set_error_text(format!("{err}").into());
-                        }
+                let written = s
+                    .save_edited_bytes_with_options(SaveOptions { mode, allow_decrypt })
+                    .map_err(|err| format!("{err}"))
+                    .and_then(|bytes| sink(bytes, compact, s.contributing_paths()));
+                match written {
+                    Ok(msg) => {
+                        // Clear dirty ONLY after durable persistence succeeds!
+                        s.mark_saved();
+                        sync_organizer_ui(w, &s);
+                        w.set_error_text("".into());
+                        w.set_status(msg.into());
+                        saved = true;
                     }
+                    Err(err) => w.set_error_text(err.into()),
                 }
             }
-            if let Some(w) = weak.upgrade() {
-                w.invoke_save_requested(compact);
-            }
-        });
-    }
+            w.invoke_save_requested(compact);
+            saved
+        })
+    };
+    markup::bind(
+        win,
+        markup::Parts {
+            state: Rc::clone(&state),
+            refresh: Rc::clone(&refresh_reader),
+            installing: Arc::clone(&installing_flag),
+            save,
+        },
+        can_save,
+    );
     {
         let state = Rc::clone(&state);
         let export_gen = Rc::clone(&export_gen);

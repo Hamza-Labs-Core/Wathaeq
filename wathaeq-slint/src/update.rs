@@ -1768,6 +1768,7 @@ pub(crate) fn bind_window_updater_with_spawner(
     let close_rt = Rc::clone(&runtime);
     let close_installing = Arc::clone(&installing_flag);
     let close_shutdown = Arc::clone(&shutdown);
+    let close_window = ui.as_weak();
     ui.window().on_close_requested(move || {
         if close_installing.load(Ordering::SeqCst) && !close_shutdown.load(Ordering::SeqCst) {
             if let Ok(st) = close_rt.state.try_lock() {
@@ -1779,6 +1780,14 @@ pub(crate) fn bind_window_updater_with_spawner(
                 );
             }
             return CloseRequestResponse::KeepWindowShown;
+        }
+        if let Some(win) = close_window.upgrade() {
+            if !win.get_discard_changes() {
+                win.invoke_ask_before_close();
+                if !win.global::<crate::Markup>().get_question().is_empty() {
+                    return CloseRequestResponse::KeepWindowShown;
+                }
+            }
         }
         close_rt.shutdown();
         CloseRequestResponse::HideWindow

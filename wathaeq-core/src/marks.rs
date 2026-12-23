@@ -1,0 +1,1227 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Highlights, underlines, strikes and notes as standard PDF annotations.
+//!
+//! Marks live in the undoable patch of an [`EditSession`]. When the document is saved or
+//! shown, they are written as one incremental revision on top of the source file, so its
+//! bytes stay as they were and every other entry of a page survives.
+
+use crate::document::{Document, Rect};
+use crate::error::{Error, Result};
+use crate::limits::Limits;
+use crate::pages::{ensure_not_truncated, EditSession, PageOrigin};
+use crate::security::decode_pdf_string_bounded;
+use crate::writer::{
+    checked_pdf_gen, convert_dict_preserving_refs, convert_maybe_ref_preserving,
+    inspect_pdf_base_xref, IncrementalWriter, PdfBuilder, PdfVal,
+};
+use hayro_interpret::kurbo::Point;
+use hayro_interpret::util::TransformExt;
+use hayro_syntax::object::{
+    Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
+    String as HString,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+/// Longest text kept in one note or comment, in characters.
+pub const MAX_MARK_TEXT: usize = 32_000;
+/// Most marks listed for one document. More are still drawn and kept.
+pub const MAX_LISTED_MARKS: usize = 5_000;
+/// Side of a note's icon, in points.
+pub const NOTE_SIZE: f32 = 20.0;
+
+/// Four corners in PDF user space: top left, top right, bottom left, bottom right
+/// as the reader sees the page.
+pub type Quad = [f64; 8];
+
+/// What a mark is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MarkKind {
+    /// Coloured band behind text.
+    Highlight,
+    /// Line under text.
+    Underline,
+    /// Line through text.
+    StrikeOut,
+    /// A note pinned to a place on the page.
+    Note,
+    /// Text typed straight onto the page by another app.
+    TextBox,
+    /// Any other comment made by another app (drawing, stamp, shape…).
+    Other,
+}
+
+impl MarkKind {
+    fn subtype(self) -> &'static [u8] {
+        match self {
+            Self::Highlight => b"Highlight",
+            Self::Underline => b"Underline",
+            Self::StrikeOut => b"StrikeOut",
+            Self::Note => b"Text",
+            Self::TextBox => b"FreeText",
+            Self::Other => b"",
+        }
+    }
+
+    fn from_subtype(name: &[u8]) -> Option<Self> {
+        Some(match name {
+            b"Highlight" => Self::Highlight,
+            b"Underline" => Self::Underline,
+            b"StrikeOut" => Self::StrikeOut,
+            b"Text" => Self::Note,
+            b"FreeText" => Self::TextBox,
+            b"Squiggly" | b"Ink" | b"Square" | b"Circle" | b"Line" | b"Polygon" | b"PolyLine"
+            | b"Stamp" | b"Caret" => Self::Other,
+            _ => return None,
+        })
+    }
+
+    /// Kinds this app draws itself.
+    fn drawn_here(self) -> bool {
+        !matches!(self, Self::TextBox | Self::Other)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum MarkRef {
+    /// Position in the page's `/Annots` array.
+    Existing(usize),
+    New(u64),
+}
+
+/// Stable name of a mark within one editing session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MarkId {
+    source: usize,
+    page: usize,
+    mark: MarkRef,
+}
+
+/// A mark as listed at the side of the document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mark {
+    /// Identity for later edits.
+    pub id: MarkId,
+    /// Zero-based position of its page in the edited document.
+    pub page: usize,
+    /// What it is.
+    pub kind: MarkKind,
+    /// Marked areas in PDF user space.
+    pub quads: Vec<Quad>,
+    /// Colour, if the file gives one.
+    pub color: Option<[u8; 3]>,
+    /// The comment's text.
+    pub text: String,
+    /// Author, if given.
+    pub author: String,
+    /// `D:YYYYMMDD…` date of the last change, if given.
+    pub date: String,
+    /// The colour can be changed here.
+    pub can_recolor: bool,
+    /// The text can be changed here.
+    pub can_edit_text: bool,
+    /// The mark can be deleted.
+    pub can_delete: bool,
+}
+
+/// A mark to add. `date` is a PDF date such as `D:20261223101500Z`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewMark {
+    /// Highlight, underline, strike or note.
+    pub kind: MarkKind,
+    /// One area per line of text, or one free area. A note uses its icon's area.
+    pub quads: Vec<Quad>,
+    /// Colour.
+    pub color: [u8; 3],
+    /// Comment text, may be empty.
+    pub text: String,
+    /// Author, left out when empty.
+    pub author: String,
+    /// Creation date, left out when empty.
+    pub date: String,
+}
+
+/// What a change to the file would mean, so the reader can be told first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditNotice {
+    /// Nothing special.
+    Free,
+    /// Encrypted, and its permissions do not allow comments.
+    Restricted,
+    /// Encrypted. A changed copy could not keep the protection.
+    Protected,
+    /// Only part of the document was read.
+    Truncated,
+    /// Signed: readers will report changes made after signing.
+    Signed,
+    /// Certified, with the level of changes the author allows (1 none, 2 forms, 3 comments).
+    Certified(u8),
+}
+
+impl EditNotice {
+    /// The change cannot be made at all.
+    pub fn is_refusal(self) -> bool {
+        matches!(self, Self::Restricted | Self::Protected | Self::Truncated)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Added {
+    id: u64,
+    source: usize,
+    page: usize,
+    mark: NewMark,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Change {
+    color: Option<[u8; 3]>,
+    text: Option<String>,
+    date: String,
+    deleted: bool,
+}
+
+/// Every mark change of one document state. Cheap to snapshot behind an `Arc`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Marks {
+    added: Vec<Added>,
+    changed: BTreeMap<(usize, usize, usize), Change>,
+}
+
+impl Marks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty()
+    }
+
+    fn sources(&self) -> BTreeSet<usize> {
+        self.added
+            .iter()
+            .map(|a| a.source)
+            .chain(self.changed.keys().map(|k| k.0))
+            .collect()
+    }
+}
+
+/// An annotation read from a source page.
+struct Existing {
+    index: usize,
+    kind: MarkKind,
+    quads: Vec<Quad>,
+    color: Option<[u8; 3]>,
+    text: String,
+    author: String,
+    date: String,
+    flags: i64,
+}
+
+impl Document {
+    /// Convert a displayed point (top left origin, page rotation applied) to PDF user space.
+    pub fn display_to_user(&self, page: usize, x: f32, y: f32) -> Result<(f64, f64)> {
+        self.page_info(page)?;
+        let t = self.raw_pdf().pages()[page].initial_transform(true).to_kurbo();
+        let p = t.inverse() * Point::new(f64::from(x), f64::from(y));
+        if p.x.is_finite() && p.y.is_finite() {
+            Ok((p.x, p.y))
+        } else {
+            Err(Error::InvalidPdf("page has no usable geometry".into()))
+        }
+    }
+
+    /// The user-space corners of a displayed rectangle.
+    pub fn display_quad(&self, page: usize, r: Rect) -> Result<Quad> {
+        let mut out = [0.0; 8];
+        for (i, (x, y)) in [
+            (r.x, r.y),
+            (r.x + r.w, r.y),
+            (r.x, r.y + r.h),
+            (r.x + r.w, r.y + r.h),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (ux, uy) = self.display_to_user(page, x, y)?;
+            out[i * 2] = ux;
+            out[i * 2 + 1] = uy;
+        }
+        Ok(out)
+    }
+
+    /// The displayed bounds of user-space corners.
+    pub fn quad_display(&self, page: usize, quad: &Quad) -> Result<Rect> {
+        self.page_info(page)?;
+        let t = self.raw_pdf().pages()[page].initial_transform(true).to_kurbo();
+        let [x0, y0, x1, y1] = bounds(
+            quad.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[x, y]| t * Point::new(x, y))
+                .map(|p| (p.x, p.y)),
+        );
+        Ok(Rect {
+            x: x0 as f32,
+            y: y0 as f32,
+            w: (x1 - x0) as f32,
+            h: (y1 - y0) as f32,
+        })
+    }
+
+    /// What adding comments to this document would mean.
+    pub fn comment_notice(&self) -> EditNotice {
+        let report = self.security_report();
+        if report.encryption.encrypted {
+            // Bit 6 allows comments. Revision 2 and later share its meaning.
+            let allowed = report.encryption.permissions.is_none_or(|p| p & 32 != 0);
+            return if allowed {
+                EditNotice::Protected
+            } else {
+                EditNotice::Restricted
+            };
+        }
+        if self.has_unexposed_pages() {
+            return EditNotice::Truncated;
+        }
+        if let Some(level) = certified_level(self) {
+            return EditNotice::Certified(level);
+        }
+        if report.signatures.iter().any(|s| s.contents_len > 0) {
+            return EditNotice::Signed;
+        }
+        EditNotice::Free
+    }
+}
+
+fn certified_level(doc: &Document) -> Option<u8> {
+    let xref = doc.raw_pdf().xref();
+    let sig = xref
+        .get::<HDict<'_>>(xref.root_id())?
+        .get::<HDict<'_>>(b"Perms")?
+        .get::<HDict<'_>>(b"DocMDP")?;
+    let level = sig
+        .get::<HArray<'_>>(b"Reference")
+        .and_then(|refs| {
+            refs.filter_iter::<HDict<'_>>().take(16).find(|r| {
+                r.get::<HName<'_>>(b"TransformMethod")
+                    .is_some_and(|n| n.as_ref() == b"DocMDP")
+            })
+        })
+        .and_then(|r| r.get::<HDict<'_>>(b"TransformParams"))
+        .and_then(|p| p.get::<i32>(b"P"));
+    // The standard's default is 2.
+    Some(match level {
+        Some(1) => 1,
+        Some(3) => 3,
+        _ => 2,
+    })
+}
+
+fn bounds(points: impl Iterator<Item = (f64, f64)>) -> [f64; 4] {
+    points.fold(
+        [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
+        |b, (x, y)| [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)],
+    )
+}
+
+fn quads_bounds(quads: &[Quad]) -> [f64; 4] {
+    bounds(
+        quads
+            .iter()
+            .flat_map(|q| q.as_chunks::<2>().0.iter().map(|&[x, y]| (x, y))),
+    )
+}
+
+/// Put corners in top left, top right, bottom left, bottom right order. Writers disagree:
+/// some go around the box, starting at the bottom left as the standard's figure shows.
+fn normalize_quad(q: Quad) -> Quad {
+    let [ax, ay, bx, by, cx, cy, dx, dy] = q;
+    let around = (bx - ax) * (dx - cx) + (by - ay) * (dy - cy) < 0.0;
+    if around {
+        [dx, dy, cx, cy, ax, ay, bx, by]
+    } else {
+        q
+    }
+}
+
+fn color_array([r, g, b]: [u8; 3]) -> PdfVal {
+    PdfVal::Array(
+        [r, g, b]
+            .into_iter()
+            .map(|c| PdfVal::Real((f64::from(c) / 255.0 * 10_000.0).round() / 10_000.0))
+            .collect(),
+    )
+}
+
+fn read_color(dict: &HDict<'_>) -> Option<[u8; 3]> {
+    let c: Vec<f64> = dict
+        .get::<HArray<'_>>(b"C")?
+        .iter::<f64>()
+        .take(5)
+        .map(|v| v.clamp(0.0, 1.0))
+        .collect();
+    let rgb = match c[..] {
+        [g] => [g; 3],
+        [r, g, b] => [r, g, b],
+        [c, m, y, k] => [c, m, y].map(|v| (1.0 - v) * (1.0 - k)),
+        _ => return None,
+    };
+    Some(rgb.map(|v| (v * 255.0).round() as u8))
+}
+
+fn read_text(dict: &HDict<'_>, key: &[u8], limits: Limits) -> String {
+    dict.get::<HString<'_>>(key)
+        .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes))
+        .unwrap_or_default()
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+}
+
+fn read_quads(dict: &HDict<'_>, kind: MarkKind) -> Vec<Quad> {
+    if !matches!(kind, MarkKind::Note | MarkKind::TextBox) {
+        if let Some(points) = dict.get::<HArray<'_>>(b"QuadPoints") {
+            let values: Vec<f64> = points.iter::<f64>().take(8 * 4096).collect();
+            let quads: Vec<Quad> = values
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .filter(|q| q.iter().all(|v| v.is_finite()))
+                .map(|q| normalize_quad(*q))
+                .collect();
+            if !quads.is_empty() {
+                return quads;
+            }
+        }
+    }
+    dict.get::<hayro_syntax::object::Rect>(b"Rect")
+        .map(|r| {
+            let (x0, x1) = (r.x0.min(r.x1), r.x0.max(r.x1));
+            let (y0, y1) = (r.y0.min(r.y1), r.y0.max(r.y1));
+            vec![[x0, y1, x1, y1, x0, y0, x1, y0]]
+        })
+        .unwrap_or_default()
+}
+
+fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
+    let limits = doc.limits();
+    let Some(raw) = doc.raw_pdf().pages().get(page) else {
+        return Vec::new();
+    };
+    let Some(annots) = raw.raw().get::<HArray<'_>>(b"Annots") else {
+        return Vec::new();
+    };
+    let xref = doc.raw_pdf().xref();
+    let mut out = Vec::new();
+    for (index, item) in annots
+        .raw_iter()
+        .take(limits.max_page_annotations)
+        .enumerate()
+    {
+        let dict = match item {
+            MaybeRef::Ref(r) => xref.get::<HDict<'_>>(r.into()),
+            MaybeRef::NotRef(HObject::Dict(d)) => Some(d),
+            MaybeRef::NotRef(_) => None,
+        };
+        let Some(dict) = dict else { continue };
+        let Some(kind) = dict
+            .get::<HName<'_>>(b"Subtype")
+            .and_then(|n| MarkKind::from_subtype(n.as_ref()))
+        else {
+            continue;
+        };
+        // Review states ("Accepted", "Marked") hang off a comment. They are not comments.
+        let flags = dict.get::<i32>(b"F").map_or(0, i64::from);
+        if dict.contains_key(b"StateModel") || flags & 2 != 0 {
+            continue;
+        }
+        let quads = read_quads(&dict, kind);
+        if quads.is_empty() {
+            continue;
+        }
+        out.push(Existing {
+            index,
+            kind,
+            quads,
+            color: read_color(&dict),
+            text: read_text(&dict, b"Contents", limits),
+            author: read_text(&dict, b"T", limits),
+            date: read_text(&dict, b"M", limits),
+            flags,
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Appearance
+// ---------------------------------------------------------------------------
+
+fn num(out: &mut Vec<u8>, v: f64) {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    out.extend_from_slice(if s.is_empty() || s == "-0" { b"0" } else { s.as_bytes() });
+    out.push(b' ');
+}
+
+fn fill_color(out: &mut Vec<u8>, [r, g, b]: [u8; 3]) {
+    for c in [r, g, b] {
+        num(out, f64::from(c) / 255.0);
+    }
+    out.extend_from_slice(b"rg\n");
+}
+
+/// Fill the part of `q` between the given fractions across (u) and down (v).
+fn patch(out: &mut Vec<u8>, q: &Quad, [u0, v0, u1, v1]: [f64; 4]) {
+    let at = |u: f64, v: f64| {
+        let top = (q[0] + (q[2] - q[0]) * u, q[1] + (q[3] - q[1]) * u);
+        let low = (q[4] + (q[6] - q[4]) * u, q[5] + (q[7] - q[5]) * u);
+        (
+            top.0 + (low.0 - top.0) * v,
+            top.1 + (low.1 - top.1) * v,
+        )
+    };
+    let corners = [at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)];
+    let [x0, y0, x1, y1] = bounds(corners.into_iter());
+    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+    // Upright boxes are written as rectangles, which every reader draws crisply.
+    if corners
+        .iter()
+        .all(|&(x, y)| (near(x, x0) || near(x, x1)) && (near(y, y0) || near(y, y1)))
+    {
+        for v in [x0, y0, x1 - x0, y1 - y0] {
+            num(out, v);
+        }
+        out.extend_from_slice(b"re f\n");
+        return;
+    }
+    for (i, (x, y)) in corners.into_iter().enumerate() {
+        num(out, x);
+        num(out, y);
+        out.extend_from_slice(if i == 0 { b"m " } else { b"l " });
+    }
+    out.extend_from_slice(b"h f\n");
+}
+
+fn quad_height(q: &Quad) -> f64 {
+    ((q[4] - q[0]).powi(2) + (q[5] - q[1]).powi(2)).sqrt()
+}
+
+fn darker([r, g, b]: [u8; 3]) -> [u8; 3] {
+    [r, g, b].map(|c| (u16::from(c) * 45 / 100) as u8)
+}
+
+/// Drawing operators for a mark, in page user space.
+fn appearance(kind: MarkKind, quads: &[Quad], color: [u8; 3]) -> Vec<u8> {
+    let mut out = b"q\n/G0 gs\n".to_vec();
+    fill_color(&mut out, color);
+    for q in quads {
+        let h = quad_height(q).max(0.1);
+        let line = (h * 0.07).clamp(0.6, 3.0).min(h) / h;
+        match kind {
+            MarkKind::Underline => patch(&mut out, q, [0.0, 1.0 - line, 1.0, 1.0]),
+            MarkKind::StrikeOut => {
+                patch(&mut out, q, [0.0, 0.56 - line / 2.0, 1.0, 0.56 + line / 2.0]);
+            }
+            MarkKind::Note => {
+                // A speech bubble on a 20 unit grid.
+                let edge = darker(color);
+                fill_color(&mut out, edge);
+                patch(&mut out, q, [0.05, 0.05, 0.95, 0.76]);
+                patch(&mut out, q, [0.2, 0.74, 0.36, 0.95]);
+                fill_color(&mut out, color);
+                patch(&mut out, q, [0.1, 0.1, 0.9, 0.71]);
+                fill_color(&mut out, edge);
+                for v in [0.24, 0.38, 0.52] {
+                    let end = if v > 0.5 { 0.58 } else { 0.78 };
+                    patch(&mut out, q, [0.22, v, end, v + 0.05]);
+                }
+            }
+            _ => patch(&mut out, q, [0.0, 0.0, 1.0, 1.0]),
+        }
+    }
+    out.extend_from_slice(b"Q");
+    out
+}
+
+fn appearance_stream(
+    kind: MarkKind,
+    quads: &[Quad],
+    color: [u8; 3],
+    rect: [f64; 4],
+    opacity: f64,
+) -> PdfVal {
+    let mut state = vec![
+        (b"Type".to_vec(), PdfVal::name(b"ExtGState")),
+        (b"ca".to_vec(), PdfVal::Real(opacity)),
+    ];
+    if kind == MarkKind::Highlight {
+        // Without a /Group entry, so the blend reaches the page's text.
+        state.push((b"BM".to_vec(), PdfVal::name(b"Multiply")));
+    }
+    PdfVal::Stream {
+        dict: vec![
+            (b"Type".to_vec(), PdfVal::name(b"XObject")),
+            (b"Subtype".to_vec(), PdfVal::name(b"Form")),
+            (
+                b"BBox".to_vec(),
+                PdfVal::rect(rect[0], rect[1], rect[2], rect[3]),
+            ),
+            (
+                b"Resources".to_vec(),
+                PdfVal::Dict(vec![(
+                    b"ExtGState".to_vec(),
+                    PdfVal::Dict(vec![(b"G0".to_vec(), PdfVal::Dict(state))]),
+                )]),
+            ),
+        ],
+        data: appearance(kind, quads, color),
+    }
+}
+
+fn new_annotation(
+    mark: &NewMark,
+    name: String,
+    page: (u32, u16),
+    builder: &mut PdfBuilder,
+) -> Result<PdfVal> {
+    let rect = quads_bounds(&mark.quads);
+    let ap = builder.try_add_object(appearance_stream(
+        mark.kind,
+        &mark.quads,
+        mark.color,
+        rect,
+        1.0,
+    ))?;
+    let mut d = PdfVal::Dict(vec![
+        (b"Type".to_vec(), PdfVal::name(b"Annot")),
+        (b"Subtype".to_vec(), PdfVal::name(mark.kind.subtype())),
+        (
+            b"Rect".to_vec(),
+            PdfVal::rect(rect[0], rect[1], rect[2], rect[3]),
+        ),
+    ]);
+    if mark.kind == MarkKind::Note {
+        d.dict_set(b"Name", PdfVal::name(b"Comment"));
+        d.dict_set(b"Open", PdfVal::Bool(false));
+    } else {
+        d.dict_set(
+            b"QuadPoints",
+            PdfVal::Array(mark.quads.iter().flatten().map(|&v| PdfVal::Real(v)).collect()),
+        );
+    }
+    d.dict_set(b"C", color_array(mark.color));
+    d.dict_set(b"F", PdfVal::Int(4));
+    d.dict_set(b"P", PdfVal::Ref(page.0, page.1));
+    d.dict_set(b"NM", PdfVal::text_str(&name));
+    d.dict_set(b"Contents", PdfVal::text_str(&mark.text));
+    if !mark.author.is_empty() {
+        d.dict_set(b"T", PdfVal::text_str(&mark.author));
+    }
+    if !mark.date.is_empty() {
+        d.dict_set(b"M", PdfVal::text_str(&mark.date));
+        d.dict_set(b"CreationDate", PdfVal::text_str(&mark.date));
+    }
+    d.dict_set(
+        b"AP",
+        PdfVal::Dict(vec![(b"N".to_vec(), PdfVal::obj_ref(ap))]),
+    );
+    Ok(d)
+}
+
+// ---------------------------------------------------------------------------
+// Writing one source document's marks
+// ---------------------------------------------------------------------------
+
+fn same_ref(val: Option<&PdfVal>, id: Option<(u32, u16)>) -> bool {
+    matches!((val, id), (Some(PdfVal::Ref(n, _)), Some((m, _))) if *n == m)
+}
+
+/// Append the marks of `source` to its bytes as one revision.
+fn apply_to_source(
+    doc: &Document,
+    base: &[u8],
+    source: usize,
+    marks: &Marks,
+) -> Result<Vec<u8>> {
+    let limits = doc.limits();
+    let pdf = doc.raw_pdf();
+    let info = inspect_pdf_base_xref(pdf, limits)?;
+    let xref = pdf.xref();
+    let mut builder = PdfBuilder::try_with_start_after(info.max_obj_id)?;
+    let mut updates: BTreeMap<u32, PdfVal> = BTreeMap::new();
+    let mut gens: HashMap<u32, u16> = info.obj_gens.clone();
+    let pages: BTreeSet<usize> = marks
+        .added
+        .iter()
+        .filter(|a| a.source == source)
+        .map(|a| a.page)
+        .chain(marks.changed.keys().filter(|k| k.0 == source).map(|k| k.1))
+        .collect();
+
+    for page in pages {
+        let raw = pdf
+            .pages()
+            .get(page)
+            .ok_or(Error::PageOutOfBounds {
+                page,
+                count: doc.page_count(),
+            })?
+            .raw();
+        let page_id = raw
+            .obj_id()
+            .ok_or_else(|| Error::InvalidPdf("page is not an indirect object".into()))?;
+        let page_gen = match gens.get(&page_id.obj_number) {
+            Some(g) => *g,
+            None => checked_pdf_gen(page_id.gen_number)?,
+        };
+        gens.insert(page_id.obj_number, page_gen);
+        let page_ref = (page_id.obj_number, page_gen);
+
+        // Every entry stays in place, whatever it is. `None` marks a deleted one.
+        let mut items: Vec<Option<PdfVal>> = Vec::new();
+        if let Some(annots) = raw.get::<HArray<'_>>(b"Annots") {
+            for item in annots.raw_iter() {
+                items.push(Some(convert_maybe_ref_preserving(item, 0, limits.max_depth)?));
+            }
+        }
+        // The dictionary behind an entry, with its object number when it has one.
+        let read = |val: &PdfVal| -> Result<Option<(PdfVal, Option<(u32, u16)>)>> {
+            match val {
+                PdfVal::Ref(n, g) => {
+                    let id = ObjectIdentifier::new(*n as i32, i32::from(*g));
+                    match xref.get::<HDict<'_>>(id) {
+                        Some(d) => Ok(Some((
+                            convert_dict_preserving_refs(&d, limits.max_depth, &[])?,
+                            Some((*n, *g)),
+                        ))),
+                        None => Ok(None),
+                    }
+                }
+                PdfVal::Dict(_) => Ok(Some((val.clone(), None))),
+                _ => Ok(None),
+            }
+        };
+
+        let mut removed: Vec<(u32, u16)> = Vec::new();
+        for (&(_, _, index), change) in marks
+            .changed
+            .range((source, page, 0)..=(source, page, usize::MAX))
+        {
+            let Some(Some(val)) = items.get(index).cloned() else {
+                return Err(Error::InvalidPdf("comment is no longer in the page".into()));
+            };
+            let Some((mut dict, id)) = read(&val)? else {
+                return Err(Error::InvalidPdf("comment cannot be read".into()));
+            };
+            if change.deleted {
+                if let Some(PdfVal::Ref(n, g)) = dict.dict_get(b"Popup") {
+                    removed.push((*n, *g));
+                }
+                removed.extend(id);
+                items[index] = None;
+                continue;
+            }
+            if let Some(text) = &change.text {
+                dict.dict_set(b"Contents", PdfVal::text_str(text));
+                // The formatted twin would otherwise still show the old words.
+                dict.dict_remove(b"RC");
+            }
+            if let Some(color) = change.color {
+                let Some(old) = read_existing(doc, page).into_iter().find(|e| e.index == index)
+                else {
+                    return Err(Error::InvalidPdf("comment cannot be read".into()));
+                };
+                let opacity = dict
+                    .dict_get(b"CA")
+                    .and_then(PdfVal::as_f64)
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .unwrap_or(1.0);
+                dict.dict_set(b"C", color_array(color));
+                let rect = quads_bounds(&old.quads);
+                let ap = builder.try_add_object(appearance_stream(
+                    old.kind, &old.quads, color, rect, opacity,
+                ))?;
+                dict.dict_set(b"Rect", PdfVal::rect(rect[0], rect[1], rect[2], rect[3]));
+                dict.dict_set(
+                    b"AP",
+                    PdfVal::Dict(vec![(b"N".to_vec(), PdfVal::obj_ref(ap))]),
+                );
+                dict.dict_remove(b"AS");
+            }
+            if !change.date.is_empty() {
+                dict.dict_set(b"M", PdfVal::text_str(&change.date));
+            }
+            match id {
+                Some((n, g)) => {
+                    gens.entry(n).or_insert(g);
+                    updates.insert(n, dict);
+                }
+                None => items[index] = Some(dict),
+            }
+        }
+
+        // A deleted comment takes its pop-up window and its replies with it.
+        while !removed.is_empty() {
+            let gone: BTreeSet<u32> = removed.drain(..).map(|r| r.0).collect();
+            for slot in &mut items {
+                let Some(val) = slot.as_ref() else { continue };
+                let Some((dict, id)) = read(val)? else { continue };
+                let hit = |key: &[u8]| {
+                    gone.iter()
+                        .any(|&n| same_ref(dict.dict_get(key), Some((n, 0))))
+                };
+                let named = id.is_some_and(|(n, _)| gone.contains(&n));
+                if named || hit(b"IRT") || hit(b"Parent") && is_popup(&dict) {
+                    if !named {
+                        removed.extend(id);
+                    }
+                    if let Some(PdfVal::Ref(n, g)) = dict.dict_get(b"Popup") {
+                        if !gone.contains(n) {
+                            removed.push((*n, *g));
+                        }
+                    }
+                    if let Some((n, _)) = id {
+                        updates.remove(&n);
+                    }
+                    *slot = None;
+                }
+            }
+        }
+
+        for added in marks
+            .added
+            .iter()
+            .filter(|a| a.source == source && a.page == page)
+        {
+            let name = format!("wathaeq-{}-{}", added.mark.date, added.id);
+            let dict = new_annotation(&added.mark, name, page_ref, &mut builder)?;
+            items.push(Some(PdfVal::obj_ref(builder.try_add_object(dict)?)));
+        }
+
+        let mut dict = convert_dict_preserving_refs(raw, limits.max_depth, &[b"Annots"])?;
+        let items: Vec<PdfVal> = items.into_iter().flatten().collect();
+        if !items.is_empty() {
+            dict.dict_set(b"Annots", PdfVal::Array(items));
+        }
+        updates.insert(page_ref.0, dict);
+    }
+    for (&id, val) in builder.objects() {
+        updates.insert(id, val.clone());
+    }
+
+    let root = xref.root_id();
+    let root_gen = match gens.get(&root.obj_number) {
+        Some(g) => *g,
+        None => checked_pdf_gen(root.gen_number)?,
+    };
+    let info_ref = info
+        .info_ref
+        .map(|r| Ok::<_, Error>((r.obj_number, checked_pdf_gen(r.gen_number)?)))
+        .transpose()?;
+    IncrementalWriter {
+        base_bytes: base,
+        obj_gens: &gens,
+        root_ref: (root.obj_number, root_gen),
+        info_ref,
+        prev_max_id: info.max_obj_id,
+        prev_xref_offset: info.startxref_offset,
+        base_uses_xref_stream: info.uses_xref_stream,
+        ids: info.ids.as_ref(),
+    }
+    .write_exact(&updates)
+}
+
+fn is_popup(dict: &PdfVal) -> bool {
+    matches!(dict.dict_get(b"Subtype"), Some(PdfVal::Name(n)) if n == b"Popup")
+}
+
+/// One more revision can be appended and still be opened by this app.
+fn appendable(doc: &Document) -> bool {
+    let limits = doc.limits();
+    inspect_pdf_base_xref(doc.raw_pdf(), limits)
+        .is_ok_and(|info| info.revisions.len() + 1 < limits.max_xref_prev_depth)
+        && doc.raw_pdf().pages().iter().all(|p| p.raw().obj_id().is_some())
+}
+
+// ---------------------------------------------------------------------------
+// Session operations
+// ---------------------------------------------------------------------------
+
+impl EditSession {
+    /// The source page that holds the annotations of the page at `index`.
+    fn mark_target(&self, index: usize) -> Result<Option<(usize, usize)>> {
+        let slot = self
+            .current
+            .pages
+            .get(index)
+            .ok_or(Error::PageOutOfBounds {
+                page: index,
+                count: self.current.pages.len(),
+            })?;
+        Ok(match slot.origin {
+            PageOrigin::SourcePage {
+                source_idx,
+                page_idx,
+            } => Some((source_idx, page_idx)),
+            PageOrigin::Replaced { annot_source, .. } => annot_source,
+            PageOrigin::Blank { .. } | PageOrigin::Image { .. } => None,
+        })
+    }
+
+    /// Every comment in the edited document in page order, and whether the list was cut short.
+    pub fn marks(&self) -> (Vec<Mark>, bool) {
+        let mut out = Vec::new();
+        for page in 0..self.current.pages.len() {
+            if out.len() >= MAX_LISTED_MARKS {
+                out.truncate(MAX_LISTED_MARKS);
+                return (out, true);
+            }
+            self.page_marks_into(page, &mut out);
+        }
+        (out, false)
+    }
+
+    fn page_marks_into(&self, page: usize, out: &mut Vec<Mark>) {
+        let Ok(Some((source, source_page))) = self.mark_target(page) else {
+            return;
+        };
+        let marks = &self.current.marks;
+        for e in read_existing(&self.sources[source], source_page) {
+            let change = marks.changed.get(&(source, source_page, e.index));
+            if change.is_some_and(|c| c.deleted) {
+                continue;
+            }
+            let locked = e.flags & (64 | 128) != 0;
+            out.push(Mark {
+                id: MarkId {
+                    source,
+                    page: source_page,
+                    mark: MarkRef::Existing(e.index),
+                },
+                page,
+                kind: e.kind,
+                quads: e.quads,
+                color: change.and_then(|c| c.color).or(e.color),
+                text: change.and_then(|c| c.text.clone()).unwrap_or(e.text),
+                author: e.author,
+                date: change.map_or(e.date, |c| c.date.clone()),
+                can_recolor: !locked && e.kind.drawn_here(),
+                // The words of a text box are drawn on the page by the app that made it.
+                can_edit_text: !locked && e.flags & 512 == 0 && e.kind != MarkKind::TextBox,
+                can_delete: !locked,
+            });
+        }
+        out.extend(
+            marks
+                .added
+                .iter()
+                .filter(|a| a.source == source && a.page == source_page)
+                .map(|a| Mark {
+                    id: MarkId {
+                        source,
+                        page: source_page,
+                        mark: MarkRef::New(a.id),
+                    },
+                    page,
+                    kind: a.mark.kind,
+                    quads: a.mark.quads.clone(),
+                    color: Some(a.mark.color),
+                    text: a.mark.text.clone(),
+                    author: a.mark.author.clone(),
+                    date: a.mark.date.clone(),
+                    can_recolor: true,
+                    can_edit_text: true,
+                    can_delete: true,
+                }),
+        );
+    }
+
+    /// The strictest notice among the documents that make up the current pages.
+    pub fn comment_notice(&self) -> EditNotice {
+        let mut found = EditNotice::Free;
+        for idx in self.active_source_indices() {
+            let n = self.sources[idx].comment_notice();
+            // Signatures of inserted documents never carry over, so only the base counts.
+            if n.is_refusal() || idx == 0 {
+                found = n;
+            }
+            if n.is_refusal() {
+                break;
+            }
+        }
+        found
+    }
+
+    /// Whether a damaged file was rebuilt so that comments could be added.
+    pub fn was_repaired(&self) -> bool {
+        self.repaired
+    }
+
+    fn ensure_markable(&mut self, source: usize) -> Result<()> {
+        let doc = Arc::clone(&self.sources[source]);
+        ensure_not_truncated(&doc, "add comments")?;
+        if doc.security_report().encryption.encrypted {
+            return Err(Error::EncryptionUnsupported(
+                "comments cannot be added to a protected PDF".into(),
+            ));
+        }
+        if appendable(&doc) {
+            return Ok(());
+        }
+        if doc
+            .security_report()
+            .signatures
+            .iter()
+            .any(|s| s.contents_len > 0)
+        {
+            return Err(Error::InvalidPdf(
+                "this signed PDF cannot be extended without rewriting it".into(),
+            ));
+        }
+        // Nothing can be appended to this file. Work on a rebuilt copy of it instead.
+        // Entries of /Annots keep their order; check that none went missing.
+        let bytes = EditSession::from_document(Arc::clone(&doc), Vec::new()).build_compact()?;
+        let rebuilt = Arc::new(Document::open(bytes.clone(), self.limits)?);
+        let count = |d: &Document, p: usize| {
+            d.raw_pdf().pages()[p]
+                .raw()
+                .get::<HArray<'_>>(b"Annots")
+                .map_or(0, |a| a.raw_iter().count())
+        };
+        if rebuilt.page_count() != doc.page_count()
+            || (0..doc.page_count()).any(|p| count(&rebuilt, p) != count(&doc, p))
+        {
+            return Err(Error::InvalidPdf(
+                "this PDF is damaged and cannot be changed safely".into(),
+            ));
+        }
+        if source == 0 {
+            self.base_bytes = bytes;
+        }
+        self.sources[source] = rebuilt;
+        self.repaired = true;
+        Ok(())
+    }
+
+    /// Give a blank, image or replaced page a source document of its own.
+    fn isolate_page(&self, index: usize) -> Result<Arc<Document>> {
+        let mut alone = self.with_marks(Arc::default());
+        let slot = alone.current.pages[index].clone();
+        alone.current.pages = vec![slot];
+        alone.current.page_labels = crate::pages::PageLabelsPatch::Remove;
+        alone.current.overlays.clear();
+        alone.current.overlay_slot_targets.clear();
+        alone.current.added_bookmarks.clear();
+        alone.current.structural_edit = true;
+        Ok(Arc::new(Document::open(
+            alone.build_compact()?,
+            self.limits,
+        )?))
+    }
+
+    /// Add one mark to the page at `index` as an undoable edit.
+    pub fn add_mark(&mut self, index: usize, mut mark: NewMark) -> Result<MarkId> {
+        if !mark.kind.drawn_here()
+            || mark.quads.is_empty()
+            || mark.quads.iter().flatten().any(|v| !v.is_finite())
+        {
+            return Err(Error::InvalidPdf("nothing to mark".into()));
+        }
+        mark.text = clean_text(&mark.text);
+        self.ensure_base_editable("add comments")?;
+        if self.sources[0].security_report().encryption.encrypted {
+            self.ensure_markable(0)?;
+        }
+        let (source, page) = match self.mark_target(index)? {
+            Some(target) => {
+                self.ensure_markable(target.0)?;
+                self.push_undo_checkpoint();
+                target
+            }
+            None => {
+                let doc = self.isolate_page(index)?;
+                self.push_undo_checkpoint();
+                self.sources.push(doc);
+                let source = self.sources.len() - 1;
+                let slot = &mut self.current.pages[index];
+                slot.origin = PageOrigin::SourcePage {
+                    source_idx: source,
+                    page_idx: 0,
+                };
+                slot.rotation_delta = 0;
+                slot.crop_override = None;
+                (source, 0)
+            }
+        };
+        let id = self.next_mark_id;
+        self.next_mark_id += 1;
+        Arc::make_mut(&mut self.current.marks).added.push(Added {
+            id,
+            source,
+            page,
+            mark,
+        });
+        Ok(MarkId {
+            source,
+            page,
+            mark: MarkRef::New(id),
+        })
+    }
+
+    fn find_mark(&self, id: MarkId) -> Option<Mark> {
+        let index = (0..self.current.pages.len())
+            .find(|&i| self.mark_target(i).ok().flatten() == Some((id.source, id.page)))?;
+        let mut found = Vec::new();
+        self.page_marks_into(index, &mut found);
+        found.into_iter().find(|m| m.id == id)
+    }
+
+    /// Change a mark's colour, text or both. Returns whether anything changed.
+    pub fn edit_mark(
+        &mut self,
+        id: MarkId,
+        color: Option<[u8; 3]>,
+        text: Option<&str>,
+        date: &str,
+    ) -> Result<bool> {
+        let Some(old) = self.find_mark(id) else {
+            return Err(Error::InvalidPdf("that comment no longer exists".into()));
+        };
+        let color = color.filter(|c| old.color != Some(*c));
+        let text = text.map(clean_text).filter(|t| *t != old.text);
+        if color.is_none() && text.is_none() {
+            return Ok(false);
+        }
+        if color.is_some() && !old.can_recolor || text.is_some() && !old.can_edit_text {
+            return Err(Error::InvalidPdf("that comment is locked".into()));
+        }
+        self.ensure_markable(id.source)?;
+        self.push_undo_checkpoint();
+        let marks = Arc::make_mut(&mut self.current.marks);
+        match id.mark {
+            MarkRef::New(n) => {
+                if let Some(a) = marks.added.iter_mut().find(|a| a.id == n) {
+                    if let Some(c) = color {
+                        a.mark.color = c;
+                    }
+                    if let Some(t) = text {
+                        a.mark.text = t;
+                    }
+                    a.mark.date = date.to_string();
+                }
+            }
+            MarkRef::Existing(n) => {
+                let c = marks.changed.entry((id.source, id.page, n)).or_default();
+                c.color = color.or(c.color);
+                c.text = text.or(c.text.take());
+                c.date = date.to_string();
+            }
+        }
+        Ok(true)
+    }
+
+    /// Delete a mark, with its pop-up window and replies.
+    pub fn delete_mark(&mut self, id: MarkId) -> Result<()> {
+        let Some(old) = self.find_mark(id) else {
+            return Err(Error::InvalidPdf("that comment no longer exists".into()));
+        };
+        if !old.can_delete {
+            return Err(Error::InvalidPdf("that comment is locked".into()));
+        }
+        self.ensure_markable(id.source)?;
+        self.push_undo_checkpoint();
+        let marks = Arc::make_mut(&mut self.current.marks);
+        match id.mark {
+            MarkRef::New(n) => marks.added.retain(|a| a.id != n),
+            MarkRef::Existing(n) => {
+                marks.changed.insert(
+                    (id.source, id.page, n),
+                    Change {
+                        deleted: true,
+                        ..Change::default()
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Pages, labels and overlays are exactly those of the base file.
+    pub fn pages_untouched(&self) -> bool {
+        let c = &self.current;
+        !c.structural_edit
+            && c.overlays.is_empty()
+            && c.added_bookmarks.is_empty()
+            && matches!(
+                c.page_labels,
+                crate::pages::PageLabelsPatch::Unchanged(_)
+            )
+            && c.pages.len() == self.sources[0].page_count()
+            && c.pages.iter().enumerate().all(|(i, s)| {
+                s.rotation_delta == 0
+                    && s.crop_override.is_none()
+                    && matches!(s.origin, PageOrigin::SourcePage { source_idx: 0, page_idx } if page_idx == i)
+            })
+    }
+
+    /// This session with its marks written into the source documents.
+    pub(crate) fn materialize_marks(&self) -> Result<EditSession> {
+        let mut view = self.with_marks(Arc::default());
+        for source in self.current.marks.sources() {
+            if !self.active_source_indices().contains(&source) {
+                continue;
+            }
+            let doc = &self.sources[source];
+            let bytes = if source == 0 {
+                apply_to_source(doc, &self.base_bytes, source, &self.current.marks)?
+            } else {
+                let data = doc.raw_pdf().data();
+                apply_to_source(doc, data.as_ref(), source, &self.current.marks)?
+            };
+            let patched = Document::open(bytes.clone(), self.limits)?;
+            if patched.page_count() != doc.page_count() {
+                return Err(Error::InvalidPdf(
+                    "this PDF is damaged and cannot be changed safely".into(),
+                ));
+            }
+            view.sources[source] = Arc::new(patched);
+            if source == 0 {
+                view.base_bytes = bytes;
+            }
+        }
+        Ok(view)
+    }
+
+    /// The edited document as it would be saved, for display. Unedited and marks-only
+    /// documents skip the full rewrite.
+    pub fn live_document(&self) -> Result<Arc<Document>> {
+        if self.pages_untouched() {
+            if self.current.marks.is_empty() {
+                return Ok(Arc::clone(&self.sources[0]));
+            }
+            return Ok(Arc::clone(&self.materialize_marks()?.sources[0]));
+        }
+        let bytes = self.save_bytes_with_options(crate::writer::SaveOptions {
+            mode: crate::writer::SaveMode::Compact,
+            allow_decrypt: true,
+        })?;
+        Ok(Arc::new(Document::open(bytes, self.limits)?))
+    }
+
+    /// The saved file when marks are the only change: the original plus one revision.
+    pub(crate) fn marks_only_bytes(&self, view: &EditSession) -> Option<Vec<u8>> {
+        self.pages_untouched().then(|| view.base_bytes.clone())
+    }
+}
+
+/// Text as other readers expect it: no control characters, bounded length.
+fn clean_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .take(MAX_MARK_TEXT)
+        .collect()
+}

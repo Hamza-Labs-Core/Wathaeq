@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: MPL-2.0
+// Highlights, underlines, strikes and notes: the tool bar, the list at the side of the page
+// and their state. A host that embeds the viewer leaves `Markup.available` off and sees none
+// of it.
+import { LineEdit, ListView, TextEdit } from "std-widgets.slint";
+import {
+    Tokens, Icon, IconShape, IconButton, IconLabelButton, Tooltip,
+    AppIcons, EditIcons, FormatIcons, InsertIcons,
+} from "@maktab-kit/kit.slint";
+
+export struct MarkCard {
+    id: int,
+    page: int,
+    // 1 highlight, 2 underline, 3 strike, 4 note, 5 text box, 6 other
+    kind: int,
+    ink: color,
+    has-ink: bool,
+    // Position in `Markup.colors`, or -1.
+    ink-index: int,
+    // What the mark covers, when it covers text.
+    excerpt: string,
+    text: string,
+    author: string,
+    day: string,
+    can-recolor: bool,
+    can-edit: bool,
+    can-delete: bool,
+}
+
+export struct MarkBox {
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+}
+
+export global Markup {
+    // Set by the app once a document that can be marked is open.
+    in property <bool> available: false;
+    // The bar and the list are showing.
+    in-out property <bool> open: false;
+    // 0 none, 1 highlight, 2 underline, 3 strike, 4 note
+    in-out property <int> tool: 0;
+    in-out property <int> last-tool: 1;
+    // Colour position chosen for each tool.
+    in-out property <[int]> chosen: [0, 0, 4, 4, 0];
+    // Yellow, green, blue, pink, red.
+    out property <[color]> colors: [#ffe266, #a8e6a1, #9fd3ff, #ffb3d1, #e5484d];
+
+    in property <[MarkCard]> cards;
+    // More comments are in the file than the list shows.
+    in property <bool> capped;
+    // Row of the selected comment, or -1.
+    in property <int> selected: -1;
+    in property <int> version;
+    in-out property <string> draft;
+    in-out property <string> author;
+    in-out property <int> focus-editor: 0;
+    // A question to answer before the file changes.
+    in property <string> question: "";
+    in property <string> question-action: "";
+    // A second answer, when there is one.
+    in property <string> question-other: "";
+
+    pure callback boxes(int, int) -> [MarkBox];
+    // Mark the selected text, or the current search result, with a tool.
+    callback apply(int);
+    // Mark the text a drag with a tool selected, if any.
+    callback mark-dragged(int);
+    // Whether the point is on text, which a drag then selects.
+    callback on-text(int, float, float) -> bool;
+    callback free(int, int, float, float, float, float);
+    // At a point of the page, or in a free place at its top when the point is negative.
+    callback place-note(int, float, float);
+    // Select the comment under a click, if any.
+    callback pick(int, float, float) -> bool;
+    callback select(int);
+    callback recolor(int, int);
+    callback remove(int);
+    callback commit();
+    // 0 cancel, 1 the main answer, 2 the other one.
+    callback answer(int);
+
+    public pure function color-name(i: int, rtl: bool) -> string {
+        return i == 0 ? (rtl ? "أصفر" : "Yellow")
+            : i == 1 ? (rtl ? "أخضر" : "Green")
+            : i == 2 ? (rtl ? "أزرق" : "Blue")
+            : i == 3 ? (rtl ? "وردي" : "Pink")
+            : (rtl ? "أحمر" : "Red");
+    }
+    public pure function kind-name(kind: int, rtl: bool) -> string {
+        return kind == 1 ? (rtl ? "تظليل" : "Highlight")
+            : kind == 2 ? (rtl ? "تسطير" : "Underline")
+            : kind == 3 ? (rtl ? "يتوسطه خط" : "Strikethrough")
+            : kind == 4 ? (rtl ? "ملاحظة" : "Note")
+            : kind == 5 ? (rtl ? "مربع نص" : "Text box")
+            : (rtl ? "رسم أو ختم" : "Drawing or stamp");
+    }
+    // Press a tool: mark what is selected at once, or pick the tool up and put it down.
+    public function press(which: int) {
+        self.last-tool = which;
+        self.apply(which);
+    }
+}
+
+// Drawn on the kit's 20 unit grid with its line weight, until the kit has one.
+global MarkIcons {
+    out property <IconShape> highlight: { path: "M12.5 3.5 L16.5 7.5 L10 14 H6 V10 Z M9.5 6.5 L13.5 10.5 M3.5 17 H16.5" };
+    pure public function of(kind: int) -> IconShape {
+        return kind == 1 ? self.highlight
+            : kind == 2 ? FormatIcons.underline
+            : kind == 3 ? FormatIcons.strikethrough
+            : kind == 4 ? InsertIcons.comment
+            : kind == 5 ? InsertIcons.text-box
+            : InsertIcons.stamp;
+    }
+}
+
+export component HighlightButton inherits IconButton {
+    in property <bool> rtl;
+    icon: MarkIcons.highlight;
+    text: Markup.kind-name(1, root.rtl);
+    checked: Markup.tool == 1;
+    clicked => { Markup.press(1); }
+}
+
+component ColorDot inherits Rectangle {
+    in property <color> ink;
+    in property <string> name;
+    in property <bool> chosen;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+    border-radius: Tokens.radius;
+    background: area.has-hover && root.enabled ? Tokens.surface : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+
+    accessible-role: radio-button;
+    accessible-label: root.name;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            if e.text == Key.Escape && tip.dismiss() { return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.ink;
+        border-width: 1px;
+        border-color: Tokens.border-strong;
+    }
+    if root.chosen || focus.has-focus: Rectangle {
+        width: 24px;
+        height: 24px;
+        border-radius: 12px;
+        border-width: 2px;
+        border-color: focus.has-focus ? Tokens.focus : Tokens.ink;
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(e) => { if e.kind == PointerEventKind.down { tip.hide(); } }
+        clicked => { root.clicked(); }
+    }
+    tip := Tooltip {
+        width: 100%;
+        height: 100%;
+        text: root.name;
+        hovered: area.has-hover;
+        focused: focus.has-focus;
+    }
+}
+
+export component MarkupBar inherits Rectangle {
+    in property <bool> rtl;
+    in property <bool> enabled: true;
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    callback undo();
+    callback redo();
+
+    height: 44px;
+    background: Tokens.base;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 12px;
+        alignment: start;
+
+        HorizontalLayout {
+            spacing: 4px;
+            for kind in [1, 2, 3, 4]: IconButton {
+                icon: MarkIcons.of(kind);
+                text: Markup.kind-name(kind, root.rtl);
+                enabled: root.enabled;
+                checked: Markup.tool == kind;
+                clicked => { Markup.press(kind); }
+            }
+        }
+        Rectangle { width: 1px; background: Tokens.border-card; }
+        HorizontalLayout {
+            spacing: 2px;
+            accessible-role: groupbox;
+            accessible-label: root.rtl ? "اللون" : "Colour";
+            for ink[i] in Markup.colors: ColorDot {
+                ink: ink;
+                name: Markup.color-name(i, root.rtl);
+                enabled: root.enabled;
+                chosen: Markup.chosen[Markup.last-tool] == i;
+                clicked => { Markup.chosen[Markup.last-tool] = i; }
+            }
+        }
+        Rectangle { width: 1px; background: Tokens.border-card; }
+        HorizontalLayout {
+            spacing: 4px;
+            IconButton {
+                icon: EditIcons.undo;
+                directional: true;
+                text: root.rtl ? "تراجع" : "Undo";
+                enabled: root.enabled && root.can-undo;
+                clicked => { root.undo(); }
+            }
+            IconButton {
+                icon: EditIcons.redo;
+                directional: true;
+                text: root.rtl ? "إعادة" : "Redo";
+                enabled: root.enabled && root.can-redo;
+                clicked => { root.redo(); }
+            }
+        }
+    }
+}
+
+component CardRow inherits Rectangle {
+    in property <MarkCard> card;
+    in property <bool> rtl;
+    in property <bool> chosen;
+    in property <bool> enabled;
+    callback open();
+    callback remove();
+
+    private property <string> title: Markup.kind-name(root.card.kind, root.rtl)
+        + (root.rtl ? " · صفحة " : " · page ") + (root.card.page + 1);
+    private property <string> body: root.card.text != "" ? root.card.text : root.card.excerpt;
+
+    height: 76px;
+    accessible-role: list-item;
+    accessible-label: root.title
+        + (root.card.author != "" ? ". " + root.card.author : "")
+        + (root.card.excerpt != "" ? ". " + root.card.excerpt : "")
+        + (root.card.text != "" ? ". " + root.card.text : "");
+    accessible-item-selectable: true;
+    accessible-item-selected: root.chosen;
+    accessible-action-default => { root.open(); }
+
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.open();
+                return accept;
+            }
+            if e.text == Key.Delete && root.enabled && root.card.can-delete {
+                root.remove();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    Rectangle {
+        x: 8px;
+        y: 4px;
+        width: parent.width - 16px;
+        height: parent.height - 8px;
+        border-radius: Tokens.radius;
+        clip: true;
+        background: root.chosen ? Tokens.control : area.has-hover ? Tokens.surface : Tokens.card;
+        border-width: focus.has-focus ? 2px : 1px;
+        border-color: focus.has-focus ? Tokens.focus : Tokens.border-card;
+        Rectangle {
+            x: root.rtl ? parent.width - 4px : 0px;
+            width: 4px;
+            background: root.card.has-ink ? root.card.ink : Tokens.border-strong;
+        }
+        VerticalLayout {
+            x: 12px;
+            width: parent.width - 24px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 6px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    width: 14px;
+                    height: 14px;
+                    icon: MarkIcons.of(root.card.kind);
+                    color: Tokens.ink-body;
+                }
+                Text {
+                    text: root.card.author != "" ? root.card.author : root.title;
+                    horizontal-stretch: 1;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Tokens.ink;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.card.day;
+                    font-size: 10px;
+                    color: Tokens.ink-body;
+                    vertical-alignment: center;
+                }
+            }
+            Text {
+                text: root.body != "" ? root.body : root.title;
+                font-size: 12px;
+                color: Tokens.ink-body;
+                wrap: word-wrap;
+                overflow: elide;
+                vertical-stretch: 1;
+            }
+        }
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.open(); }
+    }
+}
+
+export component CommentsPanel inherits Rectangle {
+    in property <bool> rtl;
+    in property <bool> enabled: true;
+    // Back to the page: the page takes the keyboard again.
+    callback done();
+
+    private property <bool> editing: Markup.selected >= 0 && Markup.selected < Markup.cards.length;
+    private property <MarkCard> card: Markup.cards[max(0, Markup.selected)];
+
+    background: Tokens.panel;
+    clip: true;
+
+    VerticalLayout {
+        Rectangle {
+            height: 36px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 6px;
+                spacing: 6px;
+                Text {
+                    text: root.rtl ? "التعليقات" : "Comments";
+                    horizontal-stretch: 1;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Tokens.ink;
+                    vertical-alignment: center;
+                    accessible-role: text;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: AppIcons.close;
+                        text: root.rtl ? "إغلاق" : "Close";
+                        clicked => {
+                            Markup.commit();
+                            Markup.tool = 0;
+                            Markup.open = false;
+                            root.done();
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Tokens.border-card; }
+
+        if Markup.cards.length == 0: Text {
+            vertical-stretch: 1;
+            width: root.width;
+            text: root.rtl
+                ? "حدد نصًّا ثم اضغط «تظليل»، أو اختر «ملاحظة» واضغط على الصفحة."
+                : "Select text and press Highlight, or choose Note and click the page.";
+            font-size: 12px;
+            color: Tokens.ink-body;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        if Markup.cards.length > 0: ListView {
+            vertical-stretch: 1;
+            accessible-role: list;
+            accessible-label: root.rtl ? "التعليقات" : "Comments";
+            for item[i] in Markup.cards: CardRow {
+                width: root.width - 4px;
+                card: item;
+                rtl: root.rtl;
+                enabled: root.enabled;
+                chosen: Markup.selected == i;
+                open => { Markup.select(i); }
+                remove => { Markup.remove(i); }
+            }
+        }
+        if Markup.capped: Text {
+            text: root.rtl ? "تعرض القائمة أول 5000 تعليق." : "The list shows the first 5000 comments.";
+            font-size: 11px;
+            color: Tokens.warn-ink;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+
+        if root.editing: Rectangle {
+            height: 1px;
+            background: Tokens.border-card;
+        }
+        if root.editing: VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: Markup.kind-name(root.card.kind, root.rtl);
+                    horizontal-stretch: 1;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Tokens.ink;
+                    vertical-alignment: center;
+                }
+                IconButton {
+                    icon: EditIcons.delete;
+                    destructive: true;
+                    text: root.rtl ? "حذف" : "Delete";
+                    enabled: root.enabled && root.card.can-delete;
+                    clicked => {
+                        Markup.remove(Markup.selected);
+                        root.done();
+                    }
+                }
+            }
+            if root.card.can-recolor: HorizontalLayout {
+                alignment: start;
+                spacing: 2px;
+                for ink[i] in Markup.colors: ColorDot {
+                    ink: ink;
+                    name: Markup.color-name(i, root.rtl);
+                    enabled: root.enabled;
+                    chosen: root.card.ink-index == i;
+                    clicked => { Markup.recolor(Markup.selected, i); }
+                }
+            }
+            if root.card.can-edit: box := TextEdit {
+                height: 92px;
+                font-size: 13px;
+                enabled: root.enabled;
+                text <=> Markup.draft;
+                accessible-label: root.rtl ? "نص التعليق" : "Comment text";
+                placeholder-text: root.rtl ? "اكتب تعليقًا" : "Write a comment";
+                private property <int> asked: Markup.focus-editor;
+                init => { if Markup.focus-editor > 0 { self.focus(); } }
+                changed asked => { self.focus(); }
+                changed has-focus => { if !self.has-focus { Markup.commit(); } }
+            }
+            if !root.card.can-edit || !root.card.can-delete: Text {
+                text: !root.card.can-delete
+                    ? (root.rtl ? "هذا التعليق مقفل." : "This comment is locked.")
+                    : (root.rtl ? "يُعدَّل هذا النص في التطبيق الذي أنشأه." : "Edit this text in the app that made it.");
+                font-size: 11px;
+                color: Tokens.ink-body;
+                wrap: word-wrap;
+            }
+        }
+        Rectangle { height: 1px; background: Tokens.border-card; }
+        VerticalLayout {
+            padding: 8px;
+            LineEdit {
+                height: 30px;
+                enabled: root.enabled;
+                text <=> Markup.author;
+                placeholder-text: root.rtl ? "اسمك على التعليقات (اختياري)" : "Your name on comments (optional)";
+                accessible-label: root.rtl ? "اسمك على التعليقات (اختياري)" : "Your name on comments (optional)";
+            }
+        }
+    }
+}
+
+// Asked before a signed or certified file is changed or saved.
+export component QuestionBar inherits Rectangle {
+    in property <bool> rtl;
+    background: Tokens.warn-bg;
+    border-width: 1px;
+    border-color: Tokens.warn-ink;
+    accessible-role: groupbox;
+    accessible-label: Markup.question;
+    init => { main.focus-button(); }
+    HorizontalLayout {
+        padding: 6px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Text {
+            horizontal-stretch: 1;
+            text: Markup.question;
+            color: Tokens.ink;
+            font-size: 12px;
+            font-weight: 500;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            main := IconLabelButton {
+                icon: AppIcons.check;
+                label: Markup.question-action;
+                primary: true;
+                clicked => { Markup.answer(1); }
+            }
+        }
+        if Markup.question-other != "": VerticalLayout {
+            alignment: center;
+            IconLabelButton {
+                icon: EditIcons.delete;
+                label: Markup.question-other;
+                destructive: true;
+                clicked => { Markup.answer(2); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: AppIcons.close;
+                text: root.rtl ? "إلغاء" : "Cancel";
+                clicked => { Markup.answer(0); }
+            }
+        }
+    }
+}

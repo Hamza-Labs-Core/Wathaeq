@@ -1,0 +1,1006 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Highlights and notes in the window: what the [`Session`] knows about them, and the wiring
+//! of the tool bar and the list at the side.
+
+use super::{
+    page_rect_to_view, view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session,
+    ViewerWindow,
+};
+use slint::{Color, ComponentHandle, Model, VecModel};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use wathaeq_core::{
+    EditNotice, Error, Mark, MarkId, MarkKind, NewMark, Quad, Rect, Result, NOTE_SIZE,
+};
+
+/// Smallest free area worth marking, in points.
+const MIN_AREA: f32 = 3.0;
+/// Longest piece of marked text shown on a card, in characters.
+const EXCERPT: usize = 160;
+/// Time spent per pass on finding what existing marks cover.
+const EXCERPT_BUDGET: Duration = Duration::from_millis(30);
+
+/// The part of a [`Session`] that belongs to comments.
+#[derive(Default)]
+pub(crate) struct MarkState {
+    list: Vec<Mark>,
+    capped: bool,
+    listed_revision: Option<u64>,
+    selected: Option<MarkId>,
+    /// Marked areas never move, so what they cover is read once.
+    excerpts: HashMap<MarkId, String>,
+    /// Per page: which marks it shows, in which colours.
+    looks: Vec<u64>,
+    /// The live document has the base file's pages in their places.
+    untouched: bool,
+    /// Last picture of a page whose marks changed, shown until the new one is ready.
+    pub(crate) stale: HashMap<(usize, bool), Pixels>,
+}
+
+/// Current time as a PDF date in UTC.
+fn pdf_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "D:{year:04}{month:02}{day:02}{:02}{:02}{:02}Z",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
+/// `2026-12-23` out of `D:20261223101500Z`, or nothing for anything else.
+fn day(date: &str) -> String {
+    let d = date.strip_prefix("D:").unwrap_or(date);
+    match (d.get(..4), d.get(4..6), d.get(6..8)) {
+        (Some(y), Some(m), Some(day))
+            if d.as_bytes()[..8].iter().all(u8::is_ascii_digit) =>
+        {
+            format!("{y}-{m}-{day}")
+        }
+        _ => String::new(),
+    }
+}
+
+fn tool_kind(tool: i32) -> Option<MarkKind> {
+    Some(match tool {
+        1 => MarkKind::Highlight,
+        2 => MarkKind::Underline,
+        3 => MarkKind::StrikeOut,
+        4 => MarkKind::Note,
+        _ => return None,
+    })
+}
+
+fn kind_id(kind: MarkKind) -> i32 {
+    match kind {
+        MarkKind::Highlight => 1,
+        MarkKind::Underline => 2,
+        MarkKind::StrikeOut => 3,
+        MarkKind::Note => 4,
+        MarkKind::TextBox => 5,
+        MarkKind::Other => 6,
+    }
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+impl Session {
+    /// Every comment in the document, in page order.
+    pub fn comments(&mut self) -> &[Mark] {
+        let revision = self.edit.revision();
+        if self.markup.listed_revision != Some(revision) {
+            let (list, capped) = self.edit.marks();
+            self.markup.list = list;
+            self.markup.capped = capped;
+            self.markup.listed_revision = Some(revision);
+            if let Some(id) = self.markup.selected {
+                if !self.markup.list.iter().any(|m| m.id == id) {
+                    self.markup.selected = None;
+                }
+            }
+        }
+        &self.markup.list
+    }
+
+    /// The selected comment.
+    pub fn selected_comment(&self) -> Option<MarkId> {
+        self.markup.selected
+    }
+
+    /// Select a comment, or none.
+    pub fn select_comment(&mut self, id: Option<MarkId>) {
+        self.markup.selected = id;
+    }
+
+    /// Replace the live document after an edit. Returns whether only comments changed, in
+    /// which case the pictures of the other pages were kept.
+    pub(crate) fn note_live_change(&mut self) -> bool {
+        let pages = self.doc.page_count();
+        let mut looks = vec![0u64; pages];
+        for m in self.comments() {
+            let mut h = DefaultHasher::new();
+            (m.id, m.color).hash(&mut h);
+            if let Some(slot) = looks.get_mut(m.page) {
+                *slot = slot.rotate_left(5) ^ h.finish();
+            }
+        }
+        let untouched = self.edit.pages_untouched();
+        let kept = untouched && self.markup.untouched && self.markup.looks.len() == pages;
+        if kept {
+            for (page, _) in looks
+                .iter()
+                .zip(&self.markup.looks)
+                .enumerate()
+                .filter(|(_, (new, old))| new != old)
+            {
+                for (thumb, cache) in [(false, &mut self.page_cache), (true, &mut self.thumb_cache)]
+                {
+                    if let Some(old) = cache.take_page(page) {
+                        self.markup.stale.insert((page, thumb), old);
+                    }
+                }
+                self.partial_pages.remove(&page);
+            }
+        } else {
+            self.markup.stale.clear();
+        }
+        self.markup.looks = looks;
+        self.markup.untouched = untouched;
+        kept
+    }
+
+    pub(crate) fn note_opened(&mut self) {
+        self.note_live_change();
+    }
+
+    fn page_rect(&self, page: usize, a: (f32, f32), b: (f32, f32)) -> Result<Rect> {
+        let info = self.doc.page_info(page)?;
+        let (ax, ay) = view_to_page(info, self.options.rotation, a.0, a.1);
+        let (bx, by) = view_to_page(info, self.options.rotation, b.0, b.1);
+        let x0 = ax.min(bx).clamp(0.0, info.width);
+        let y0 = ay.min(by).clamp(0.0, info.height);
+        Ok(Rect {
+            x: x0,
+            y: y0,
+            w: ax.max(bx).clamp(0.0, info.width) - x0,
+            h: ay.max(by).clamp(0.0, info.height) - y0,
+        })
+    }
+
+    /// Whether a point in the turned view lies on a letter or in the gap between two.
+    pub fn is_on_text(&self, page: usize, vx: f32, vy: f32) -> bool {
+        let Ok(info) = self.doc.page_info(page) else {
+            return false;
+        };
+        let (x, y) = view_to_page(info, self.options.rotation, vx, vy);
+        self.doc.page_text(page).is_ok_and(|t| {
+            t.glyphs.iter().any(|g| {
+                let pad = g.rect.h.min(g.rect.w.max(g.rect.h * 0.3)) * 0.4;
+                Rect {
+                    x: g.rect.x - pad,
+                    y: g.rect.y - pad * 0.5,
+                    w: g.rect.w + pad * 2.0,
+                    h: g.rect.h + pad,
+                }
+                .contains(x, y)
+            })
+        })
+    }
+
+    /// The page and text range a tool applies to without the pointer: the selection, or the
+    /// search result being shown.
+    fn markable(&self) -> Option<(usize, usize, usize)> {
+        self.selection.or_else(|| {
+            let m = self.matches.get(self.active_match?)?;
+            Some((m.page, m.start, m.end))
+        })
+    }
+
+    /// Something is selected that a highlight, underline or strike can mark at once.
+    pub fn has_markable_text(&self) -> bool {
+        self.markable().is_some()
+    }
+
+    fn add_comment(
+        &mut self,
+        page: usize,
+        kind: MarkKind,
+        rects: &[Rect],
+        color: [u8; 3],
+        author: &str,
+    ) -> Result<MarkId> {
+        let quads = rects
+            .iter()
+            .map(|r| self.doc.display_quad(page, *r))
+            .collect::<Result<Vec<Quad>>>()?;
+        let id = self.edit.add_mark(
+            page,
+            NewMark {
+                kind,
+                quads,
+                color,
+                text: String::new(),
+                author: author.trim().to_string(),
+                date: pdf_date(),
+            },
+        )?;
+        self.markup.selected = Some(id);
+        Ok(id)
+    }
+
+    /// Mark the selected text, or the search result being shown.
+    pub fn mark_selection(
+        &mut self,
+        kind: MarkKind,
+        color: [u8; 3],
+        author: &str,
+    ) -> Result<Option<MarkId>> {
+        let Some((page, start, end)) = self.markable() else {
+            return Ok(None);
+        };
+        let text = self.doc.page_text(page)?;
+        let rects: Vec<Rect> = text
+            .selection_rects(start..end)
+            .into_iter()
+            .filter(|r| r.w > 0.0 && r.h > 0.0)
+            .collect();
+        let excerpt = shorten(text.slice(start..end));
+        if rects.is_empty() {
+            return Ok(None);
+        }
+        let id = self.add_comment(page, kind, &rects, color, author)?;
+        self.markup.excerpts.insert(id, excerpt);
+        self.selection = None;
+        self.selection_anchor = None;
+        Ok(Some(id))
+    }
+
+    /// Mark the area between two points of the turned view.
+    pub fn mark_area(
+        &mut self,
+        page: usize,
+        kind: MarkKind,
+        a: (f32, f32),
+        b: (f32, f32),
+        color: [u8; 3],
+        author: &str,
+    ) -> Result<Option<MarkId>> {
+        let rect = self.page_rect(page, a, b)?;
+        if rect.w < MIN_AREA || rect.h < MIN_AREA {
+            return Ok(None);
+        }
+        self.add_comment(page, kind, &[rect], color, author).map(Some)
+    }
+
+    /// Put a note's icon at a point of the turned view, or in the first free place at the
+    /// top of the page.
+    pub fn place_note(
+        &mut self,
+        page: usize,
+        at: Option<(f32, f32)>,
+        rtl: bool,
+        color: [u8; 3],
+        author: &str,
+    ) -> Result<MarkId> {
+        let info = self.doc.page_info(page)?;
+        let size = NOTE_SIZE.min(info.width).min(info.height);
+        let mut rect = match at {
+            Some((vx, vy)) => {
+                let (x, y) = view_to_page(info, self.options.rotation, vx, vy);
+                Rect {
+                    x: x - size / 2.0,
+                    y: y - size / 2.0,
+                    w: size,
+                    h: size,
+                }
+            }
+            None => Rect {
+                x: if rtl { info.width - size - 18.0 } else { 18.0 },
+                y: 18.0,
+                w: size,
+                h: size,
+            },
+        };
+        if at.is_none() {
+            let taken: Vec<Rect> = self
+                .comments()
+                .iter()
+                .filter(|m| m.page == page && m.kind == MarkKind::Note)
+                .flat_map(|m| m.quads.clone())
+                .collect::<Vec<_>>()
+                .iter()
+                .filter_map(|q| self.doc.quad_display(page, q).ok())
+                .collect();
+            while rect.y + size * 2.0 < info.height && taken.iter().any(|t| overlaps(*t, rect)) {
+                rect.y += size + 6.0;
+            }
+        }
+        rect.x = rect.x.clamp(0.0, info.width - size);
+        rect.y = rect.y.clamp(0.0, info.height - size);
+        self.add_comment(page, MarkKind::Note, &[rect], color, author)
+    }
+
+    fn view_rects(&self, mark: &Mark) -> Vec<Rect> {
+        let Ok(info) = self.doc.page_info(mark.page) else {
+            return Vec::new();
+        };
+        mark.quads
+            .iter()
+            .filter_map(|q| self.doc.quad_display(mark.page, q).ok())
+            .map(|r| page_rect_to_view(info, self.options.rotation, r))
+            .collect()
+    }
+
+    /// The topmost comment at a point of the turned view.
+    pub fn comment_at(&mut self, page: usize, vx: f32, vy: f32) -> Option<MarkId> {
+        self.comments();
+        self.markup
+            .list
+            .iter()
+            .rev()
+            .filter(|m| m.page == page)
+            .find(|m| self.view_rects(m).iter().any(|r| r.contains(vx, vy)))
+            .map(|m| m.id)
+    }
+
+    /// Outlines of the selected comment on `page`, in the turned view.
+    fn selected_boxes(&self, page: usize) -> Vec<MarkBox> {
+        self.markup
+            .selected
+            .and_then(|id| self.markup.list.iter().find(|m| m.id == id))
+            .filter(|m| m.page == page)
+            .map(|m| self.view_rects(m))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| MarkBox {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+            })
+            .collect()
+    }
+
+    /// Read what marks cover, for up to `budget`. Returns whether some are still unread.
+    fn read_excerpts(&mut self, budget: Duration) -> bool {
+        self.comments();
+        let start = Instant::now();
+        for m in &self.markup.list {
+            let covers = matches!(
+                m.kind,
+                MarkKind::Highlight | MarkKind::Underline | MarkKind::StrikeOut
+            );
+            if !covers || self.markup.excerpts.contains_key(&m.id) {
+                continue;
+            }
+            if start.elapsed() > budget {
+                return true;
+            }
+            let areas: Vec<Rect> = m
+                .quads
+                .iter()
+                .filter_map(|q| self.doc.quad_display(m.page, q).ok())
+                .collect();
+            let mut covered = String::new();
+            if let Ok(text) = self.doc.page_text(m.page) {
+                let mut last = 0;
+                for g in &text.glyphs {
+                    let (x, y) = (g.rect.x + g.rect.w / 2.0, g.rect.y + g.rect.h / 2.0);
+                    if !areas.iter().any(|a| a.contains(x, y)) {
+                        continue;
+                    }
+                    if !covered.is_empty() {
+                        // Whatever separates two marked letters is a space at most.
+                        if g.byte_start > last {
+                            covered.push(' ');
+                        }
+                    }
+                    covered.push_str(text.slice(g.byte_start..g.byte_end));
+                    last = g.byte_end;
+                    if covered.len() > EXCERPT * 8 {
+                        break;
+                    }
+                }
+            }
+            self.markup.excerpts.insert(m.id, shorten(&covered));
+        }
+        false
+    }
+}
+
+fn shorten(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= EXCERPT {
+        return text;
+    }
+    let mut out: String = text.chars().take(EXCERPT).collect();
+    out.push('…');
+    out
+}
+
+/// Bring `model` in line with `rows` in place, so a card keeps the keyboard focus.
+fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for (i, row) in rows.into_iter().enumerate() {
+        match model.row_data(i) {
+            Some(old) if old == row => {}
+            Some(_) => model.set_row_data(i, row),
+            None => model.push(row),
+        }
+    }
+}
+
+/// Show the session's comments in the window. Called after every edit, undo and redo.
+pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
+    let ui = win.global::<Markup>();
+    if !ui.get_available() {
+        return;
+    }
+    let more = session.read_excerpts(EXCERPT_BUDGET);
+    let colors: Vec<Color> = ui.get_colors().iter().collect();
+    let state = &session.markup;
+    let rows: Vec<MarkCard> = state
+        .list
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let ink = m.color.map(|[r, g, b]| Color::from_rgb_u8(r, g, b));
+            MarkCard {
+                id: i as i32,
+                page: m.page as i32,
+                kind: kind_id(m.kind),
+                ink: ink.unwrap_or_default(),
+                has_ink: ink.is_some(),
+                ink_index: ink
+                    .and_then(|c| colors.iter().position(|&o| o == c))
+                    .map_or(-1, |i| i as i32),
+                excerpt: state.excerpts.get(&m.id).cloned().unwrap_or_default().into(),
+                text: m.text.clone().into(),
+                author: m.author.clone().into(),
+                day: day(&m.date).into(),
+                can_recolor: m.can_recolor,
+                can_edit: m.can_edit_text,
+                can_delete: m.can_delete,
+            }
+        })
+        .collect();
+    let index = state
+        .selected
+        .and_then(|id| state.list.iter().position(|m| m.id == id));
+    let model = ui.get_cards();
+    if let Some(model) = model.as_any().downcast_ref::<VecModel<MarkCard>>() {
+        sync_rows(model, rows);
+    } else {
+        ui.set_cards(Rc::new(VecModel::from(rows)).into());
+    }
+    ui.set_capped(state.capped);
+    let text = index.map_or("", |i| state.list[i].text.as_str());
+    if ui.get_draft() != text {
+        ui.set_draft(text.into());
+    }
+    ui.set_selected(index.map_or(-1, |i| i as i32));
+    ui.set_version(ui.get_version().wrapping_add(1));
+    if more {
+        let weak = win.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(60), move || {
+            if let Some(w) = weak.upgrade() {
+                w.invoke_refresh_comments();
+            }
+        });
+    }
+}
+
+/// What a person asked for, kept while a question about a signed file is open.
+#[derive(Debug, Clone)]
+enum Action {
+    Selection(i32),
+    Area(usize, i32, (f32, f32), (f32, f32)),
+    Note(usize, Option<(f32, f32)>),
+    Recolor(MarkId, [u8; 3]),
+    Text(MarkId, String),
+    Remove(MarkId),
+    Save(bool, bool),
+    Close,
+}
+
+/// Why comments cannot be added, for the message bar.
+fn refusal(notice: EditNotice, rtl: bool) -> &'static str {
+    match (notice, rtl) {
+        (EditNotice::Restricted, false) => "The owner of this file doesn't allow comments.",
+        (EditNotice::Restricted, true) => "صاحب هذا الملف لا يسمح بإضافة التعليقات.",
+        (EditNotice::Truncated, false) => {
+            "Only part of this file is open, so it can't be changed safely."
+        }
+        (EditNotice::Truncated, true) => "لم يُفتح إلا جزء من هذا الملف، لذلك لا يمكن تغييره بأمان.",
+        (_, false) => {
+            "This file is protected. Comments can't be added without removing its protection."
+        }
+        (_, true) => "هذا الملف محمي. لا يمكن إضافة التعليقات دون إزالة حمايته.",
+    }
+}
+
+/// What a change does to the signatures of the file, said before anything changes.
+fn warning(notice: EditNotice, pages: bool, compact: bool, rtl: bool) -> &'static str {
+    if compact {
+        return if rtl {
+            "هذا الملف موقّع. الحفظ المضغوط يعيد كتابته ويُبطل التوقيع."
+        } else {
+            "This file is signed. A compact save rewrites it and the signature stops being valid."
+        };
+    }
+    match (notice, pages, rtl) {
+        (EditNotice::Certified(1), _, false) => {
+            "The author certified this file and allows no changes. Any change makes the certification invalid."
+        }
+        (EditNotice::Certified(1), _, true) => {
+            "اعتمد صاحب الملف هذه النسخة ولا يسمح بأي تغيير. أي تغيير يُبطل الاعتماد."
+        }
+        (EditNotice::Certified(2), false, false) => {
+            "The author certified this file and allows only filling in and signing. A comment makes the certification invalid."
+        }
+        (EditNotice::Certified(2), false, true) => {
+            "اعتمد صاحب الملف هذه النسخة ولا يسمح إلا بالتعبئة والتوقيع. إضافة تعليق تُبطل الاعتماد."
+        }
+        (EditNotice::Certified(_), true, false) => {
+            "The author certified this file. Changing its pages makes the certification invalid."
+        }
+        (EditNotice::Certified(_), true, true) => {
+            "اعتمد صاحب الملف هذه النسخة. تغيير صفحاتها يُبطل الاعتماد."
+        }
+        (_, true, false) => "This file is signed. Changing its pages makes the signature invalid.",
+        (_, true, true) => "هذا الملف موقّع. تغيير صفحاته يُبطل التوقيع.",
+        (_, false, false) => {
+            "This file is signed. The signature stays in the copy you save, but readers will show that the file changed after signing."
+        }
+        (_, false, true) => {
+            "هذا الملف موقّع. يبقى التوقيع في النسخة التي تحفظها، لكن برامج القراءة ستُظهر أن الملف تغيّر بعد التوقيع."
+        }
+    }
+}
+
+fn failure(err: &Error, rtl: bool) -> String {
+    match err {
+        Error::EncryptionUnsupported(_) => refusal(EditNotice::Protected, rtl).to_string(),
+        _ if rtl => "تعذّر تغيير التعليقات في هذا الملف.".to_string(),
+        _ => format!("The comments in this file couldn't be changed ({err})."),
+    }
+}
+
+/// Saves the document `(compact, allow decrypt)` and says whether it was written.
+pub(crate) type Saver = Rc<dyn Fn(&ViewerWindow, bool, bool) -> bool>;
+
+pub(crate) struct Parts {
+    pub state: Rc<RefCell<Session>>,
+    pub refresh: RefreshReader,
+    pub installing: Arc<AtomicBool>,
+    pub save: Saver,
+}
+
+struct Desk {
+    parts: Parts,
+    weak: slint::Weak<ViewerWindow>,
+    pending: RefCell<Option<Action>>,
+    /// The person was told what comments do to the signatures of this file.
+    told: Cell<bool>,
+}
+
+impl Desk {
+    fn ask(&self, win: &ViewerWindow, action: Action, question: &str, answer: &str, other: &str) {
+        *self.pending.borrow_mut() = Some(action);
+        let ui = win.global::<Markup>();
+        ui.set_question_action(answer.into());
+        ui.set_question_other(other.into());
+        ui.set_question(question.into());
+    }
+
+    /// Do what was asked, after saying what it does to a signed file.
+    fn request(&self, action: Action) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        if self.parts.installing.load(Ordering::SeqCst) {
+            return;
+        }
+        let rtl = win.get_rtl();
+        let (notice, dirty, pages) = {
+            let s = self.parts.state.borrow();
+            (
+                s.edit.comment_notice(),
+                s.edit.is_dirty(),
+                !s.edit.pages_untouched(),
+            )
+        };
+        let signed = matches!(notice, EditNotice::Signed | EditNotice::Certified(_));
+        let go = if rtl { "متابعة" } else { "Continue" };
+        match action {
+            Action::Save(compact, _) => {
+                if signed && dirty && (compact || pages || !self.told.get()) {
+                    let text = warning(notice, pages, compact, rtl);
+                    self.ask(&win, action, text, go, "");
+                    return;
+                }
+            }
+            Action::Close => {}
+            _ if notice.is_refusal() => {
+                win.set_error_text(refusal(notice, rtl).into());
+                return;
+            }
+            _ if signed && !self.told.get() => {
+                let text = warning(notice, false, false, rtl);
+                self.ask(&win, action, text, go, "");
+                return;
+            }
+            _ => {}
+        }
+        self.run(&win, action);
+    }
+
+    fn run(&self, win: &ViewerWindow, action: Action) {
+        let ui = win.global::<Markup>();
+        let rtl = win.get_rtl();
+        let author = ui.get_author().to_string();
+        let ink = |tool: i32| {
+            let c = ui
+                .get_chosen()
+                .row_data(tool.max(0) as usize)
+                .and_then(|i| ui.get_colors().row_data(i.max(0) as usize))
+                .unwrap_or(Color::from_rgb_u8(255, 226, 102));
+            [c.red(), c.green(), c.blue()]
+        };
+        if let Action::Save(compact, decrypt) = action {
+            (self.parts.save)(win, compact, decrypt);
+            return;
+        }
+        let mut s = self.parts.state.borrow_mut();
+        let before = s.edit.was_repaired();
+        let mut placed = false;
+        let result = match &action {
+            Action::Selection(tool) => tool_kind(*tool).map_or(Ok(false), |kind| {
+                s.mark_selection(kind, ink(*tool), &author)
+                    .map(|m| m.is_some())
+            }),
+            Action::Area(page, tool, a, b) => tool_kind(*tool).map_or(Ok(false), |kind| {
+                s.mark_area(*page, kind, *a, *b, ink(*tool), &author)
+                    .map(|m| m.is_some())
+            }),
+            Action::Note(page, at) => {
+                placed = true;
+                s.place_note(*page, *at, rtl, ink(4), &author).map(|_| true)
+            }
+            Action::Recolor(id, color) => s.edit.edit_mark(*id, Some(*color), None, &pdf_date()),
+            Action::Text(id, text) => s.edit.edit_mark(*id, None, Some(text), &pdf_date()),
+            Action::Remove(id) => s.edit.delete_mark(*id).map(|()| true),
+            Action::Save(..) | Action::Close => Ok(false),
+        };
+        match result {
+            Ok(changed) => {
+                win.set_error_text("".into());
+                if changed {
+                    (self.parts.refresh)(win, &mut s);
+                }
+                if s.edit.was_repaired() && !before {
+                    win.set_status(
+                        if rtl {
+                            "كان هذا الملف تالفًا، لذلك تُحفظ تغييراتك في نسخة مُصلحة."
+                        } else {
+                            "This file was damaged, so your changes are saved to a repaired copy."
+                        }
+                        .into(),
+                    );
+                }
+                drop(s);
+                if placed {
+                    ui.set_open(true);
+                    ui.set_tool(0);
+                    ui.set_focus_editor(ui.get_focus_editor().wrapping_add(1).max(1));
+                }
+            }
+            Err(err) => {
+                drop(s);
+                win.set_error_text(failure(&err, rtl).into());
+            }
+        }
+    }
+
+    /// Keep what is in the comment editor.
+    fn commit(&self) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        let draft = win.global::<Markup>().get_draft().to_string();
+        let changed = {
+            let s = self.parts.state.borrow();
+            s.markup.selected.filter(|id| {
+                s.markup
+                    .list
+                    .iter()
+                    .any(|m| m.id == *id && m.can_edit_text && m.text != draft)
+            })
+        };
+        if let Some(id) = changed {
+            self.request(Action::Text(id, draft));
+        }
+    }
+
+    fn id_at(&self, row: i32) -> Option<MarkId> {
+        let s = self.parts.state.borrow();
+        s.markup
+            .list
+            .get(usize::try_from(row).ok()?)
+            .map(|m| m.id)
+    }
+
+    fn select(&self, id: Option<MarkId>) {
+        self.commit();
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        let mut s = self.parts.state.borrow_mut();
+        s.select_comment(id);
+        sync(&win, &mut s);
+    }
+}
+
+/// Wire the tools, the list and the questions of `win` to its session. Saving goes through
+/// here as well, so a signed file is never written without saying what that does.
+pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
+    let ui = win.global::<Markup>();
+    ui.set_available(true);
+    ui.set_cards(Rc::new(VecModel::<MarkCard>::default()).into());
+    ui.set_question("".into());
+    let desk = Rc::new(Desk {
+        parts,
+        weak: win.as_weak(),
+        pending: RefCell::new(None),
+        told: Cell::new(false),
+    });
+
+    let d = Rc::clone(&desk);
+    ui.on_apply(move |tool| {
+        let Some(win) = d.weak.upgrade() else { return };
+        let ui = win.global::<Markup>();
+        let (has_text, notice) = {
+            let s = d.parts.state.borrow();
+            (s.has_markable_text(), s.edit.comment_notice())
+        };
+        if notice.is_refusal() {
+            ui.set_tool(0);
+            win.set_error_text(refusal(notice, win.get_rtl()).into());
+        } else if tool != 4 && has_text {
+            d.request(Action::Selection(tool));
+        } else {
+            ui.set_tool(if ui.get_tool() == tool { 0 } else { tool });
+            ui.set_open(true);
+        }
+    });
+    let d = Rc::clone(&desk);
+    ui.on_mark_dragged(move |tool| {
+        // Only what was dragged over, never a search result.
+        if d.parts.state.borrow().selection.is_some() {
+            d.request(Action::Selection(tool));
+        }
+    });
+    let d = Rc::clone(&desk);
+    ui.on_on_text(move |page, x, y| {
+        d.parts
+            .state
+            .borrow()
+            .is_on_text(page.max(0) as usize, x, y)
+    });
+    let d = Rc::clone(&desk);
+    ui.on_free(move |page, tool, x0, y0, x1, y1| {
+        d.request(Action::Area(
+            page.max(0) as usize,
+            tool,
+            (x0, y0),
+            (x1, y1),
+        ));
+    });
+    let d = Rc::clone(&desk);
+    ui.on_place_note(move |page, x, y| {
+        let at = (x >= 0.0 && y >= 0.0).then_some((x, y));
+        d.request(Action::Note(page.max(0) as usize, at));
+    });
+    let d = Rc::clone(&desk);
+    ui.on_pick(move |page, x, y| {
+        let found = d
+            .parts
+            .state
+            .borrow_mut()
+            .comment_at(page.max(0) as usize, x, y);
+        let Some(win) = d.weak.upgrade() else {
+            return false;
+        };
+        let ui = win.global::<Markup>();
+        let speaks = {
+            let s = d.parts.state.borrow();
+            s.markup
+                .list
+                .iter()
+                .any(|m| Some(m.id) == found && (m.kind == MarkKind::Note || !m.text.is_empty()))
+        };
+        // Links under a silent highlight still open while the list is closed.
+        if !ui.get_open() && !speaks {
+            d.select(None);
+            return false;
+        }
+        d.select(found);
+        if speaks {
+            ui.set_open(true);
+        }
+        found.is_some()
+    });
+    let d = Rc::clone(&desk);
+    ui.on_select(move |row| {
+        let id = d.id_at(row);
+        d.select(id);
+        let Some(win) = d.weak.upgrade() else { return };
+        let place = {
+            let s = d.parts.state.borrow();
+            s.markup
+                .list
+                .iter()
+                .find(|m| Some(m.id) == id)
+                .and_then(|m| Some((m.page, s.view_rects(m).first()?.y)))
+        };
+        if let Some((page, y)) = place {
+            win.invoke_jump(page as i32, y);
+        }
+    });
+    let d = Rc::clone(&desk);
+    ui.on_recolor(move |row, color| {
+        d.commit();
+        let Some(win) = d.weak.upgrade() else { return };
+        let color = win
+            .global::<Markup>()
+            .get_colors()
+            .row_data(color.max(0) as usize);
+        if let (Some(id), Some(c)) = (d.id_at(row), color) {
+            d.request(Action::Recolor(id, [c.red(), c.green(), c.blue()]));
+        }
+    });
+    let d = Rc::clone(&desk);
+    ui.on_remove(move |row| {
+        if let Some(id) = d.id_at(row) {
+            d.request(Action::Remove(id));
+        }
+    });
+    let d = Rc::clone(&desk);
+    ui.on_commit(move || d.commit());
+    let d = Rc::clone(&desk);
+    ui.on_boxes(move |page, _| {
+        let boxes = d
+            .parts
+            .state
+            .borrow()
+            .selected_boxes(page.max(0) as usize);
+        Rc::new(VecModel::from(boxes)).into()
+    });
+    let d = Rc::clone(&desk);
+    ui.on_answer(move |answer| {
+        let Some(win) = d.weak.upgrade() else { return };
+        win.global::<Markup>().set_question("".into());
+        let Some(action) = d.pending.borrow_mut().take() else {
+            return;
+        };
+        let close = |win: &ViewerWindow| {
+            win.set_discard_changes(true);
+            win.invoke_chrome("close".into());
+        };
+        match (answer, action) {
+            (0, Action::Text(..)) => {
+                // Put the old words back, or the same question returns.
+                let mut s = d.parts.state.borrow_mut();
+                sync(&win, &mut s);
+            }
+            (0, _) => {}
+            (1, Action::Close) => {
+                let compact = win.get_save_compact();
+                if (d.parts.save)(&win, compact, win.get_allow_decrypt_save()) {
+                    close(&win);
+                }
+            }
+            (_, Action::Close) => close(&win),
+            (_, action) => {
+                if !matches!(action, Action::Save(..)) {
+                    d.told.set(true);
+                }
+                d.run(&win, action);
+            }
+        }
+    });
+    let d = Rc::clone(&desk);
+    win.on_refresh_comments(move || {
+        if let Some(win) = d.weak.upgrade() {
+            let mut s = d.parts.state.borrow_mut();
+            // Never replace words being typed.
+            if !win.get_inline_editor_focused() {
+                sync(&win, &mut s);
+            }
+        }
+    });
+    let d = Rc::clone(&desk);
+    win.on_organize_save(move |compact, decrypt| {
+        d.commit();
+        d.request(Action::Save(compact, decrypt));
+    });
+    let d = Rc::clone(&desk);
+    win.on_ask_before_close(move || {
+        d.commit();
+        let Some(win) = d.weak.upgrade() else { return };
+        // `commit` may have asked about a signed file already.
+        if !win.get_dirty() || !can_save || d.pending.borrow().is_some() {
+            return;
+        }
+        let rtl = win.get_rtl();
+        let notice = d.parts.state.borrow().edit.comment_notice();
+        let signed = matches!(notice, EditNotice::Signed | EditNotice::Certified(_));
+        let pages = !d.parts.state.borrow().edit.pages_untouched();
+        let mut question = if rtl {
+            "هل تريد حفظ تغييراتك قبل الإغلاق؟"
+        } else {
+            "Save your changes before closing?"
+        }
+        .to_string();
+        if signed {
+            question.push(' ');
+            question.push_str(warning(notice, pages, win.get_save_compact(), rtl));
+        }
+        let (save, discard) = if rtl {
+            ("حفظ", "إغلاق دون حفظ")
+        } else {
+            ("Save", "Close without saving")
+        };
+        d.ask(&win, Action::Close, &question, save, discard);
+    });
+
+    let state = Rc::clone(&desk.parts.state);
+    sync(win, &mut state.borrow_mut());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_are_written_and_shown() {
+        let now = pdf_date();
+        assert_eq!(now.len(), "D:20261223101500Z".len());
+        assert_eq!(day(&now).len(), 10);
+        assert_eq!(day("D:20261223101500+03'00'"), "2026-12-23");
+        assert_eq!(day("yesterday"), "");
+        assert_eq!(day(""), "");
+        assert_eq!(day("D:٢٠٢٦"), "");
+    }
+
+    #[test]
+    fn rows_change_in_place() {
+        let model = VecModel::from(vec![1, 2, 3]);
+        sync_rows(&model, vec![1, 5]);
+        assert_eq!(model.iter().collect::<Vec<_>>(), [1, 5]);
+        sync_rows(&model, vec![1, 5, 6, 7]);
+        assert_eq!(model.iter().collect::<Vec<_>>(), [1, 5, 6, 7]);
+    }
+}

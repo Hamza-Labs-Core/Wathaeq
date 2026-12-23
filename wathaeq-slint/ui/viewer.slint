@@ -13,6 +13,7 @@ import {
     Tokens, Accents, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, Tooltip,
     AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
 } from "@maktab-kit/kit.slint";
+import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
 
 export struct PageMetrics {
     w: float,
@@ -412,7 +413,11 @@ export component WathaeqViewer inherits Rectangle {
 
     private property <bool> compact: root.width < 760px;
     private property <length> gap: 18px;
-    private property <length> sidebar-w: root.sidebar-open ? (root.compact ? 184px : 224px) : 0px;
+    // The comments at the end side of the page. In a narrow window they take the sidebar's place.
+    private property <bool> comments-open: Markup.available && Markup.open && !root.organize-mode && root.pages > 0;
+    private property <length> comments-w: root.comments-open ? (root.compact ? 232px : 272px) : 0px;
+    private property <bool> show-sidebar: root.sidebar-open && !(root.compact && root.comments-open);
+    private property <length> sidebar-w: root.show-sidebar ? (root.compact ? 184px : 224px) : 0px;
     private property <length> inspector-w: (root.organize-mode && root.inspector-open) ? (root.compact ? 236px : 288px) : 0px;
     private property <int> grid-cols: root.compact ? 2 : 4;
     private property <length> card-w: 176px;
@@ -559,6 +564,11 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "signatures" { root.sidebar-open = true; root.sidebar-tab = 3; }
         else if id == "reader" { root.organize-mode = false; }
         else if id == "organize" { root.organize-mode = true; }
+        else if id == "comments" { if Markup.available { root.toggle-comments(); } }
+        else if id == "highlight" { root.mark(1); }
+        else if id == "underline" { root.mark(2); }
+        else if id == "strike" { root.mark(3); }
+        else if id == "note" { root.mark(4); }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
         else if id == "night-paper" { root.invert-paper = !root.invert-paper; }
         else if id == "theme" { root.dark = !root.dark; }
@@ -604,6 +614,22 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    function toggle-comments() {
+        if Markup.open { Markup.commit(); }
+        Markup.tool = 0;
+        Markup.open = !Markup.open;
+    }
+
+    // Mark with a tool from the keyboard or the command field.
+    function mark(tool: int) {
+        if !Markup.available || root.pages == 0 || root.update-installing || root.organize-mode { return; }
+        if tool == 4 {
+            Markup.place-note(max(0, root.current-page - 1), -1, -1);
+        } else {
+            Markup.press(tool);
+        }
+    }
+
     function step-rotation(ccw: bool) {
         if ccw {
             root.rotation = root.rotation <= 0 ? 270 : root.rotation - 90;
@@ -632,6 +658,30 @@ export component WathaeqViewer inherits Rectangle {
             }
             if e.modifiers.control && (e.text == "f" || e.text == "F" || e.text == "ب") {
                 query.focus();
+                return accept;
+            }
+            if e.modifiers.control && e.modifiers.shift {
+                if e.text == "h" || e.text == "H" || e.text == "ا" || e.text == "أ" {
+                    root.mark(1);
+                    return accept;
+                }
+                if e.text == "u" || e.text == "U" || e.text == "ع" || e.text == "÷" {
+                    root.mark(2);
+                    return accept;
+                }
+                if e.text == "x" || e.text == "X" || e.text == "ء" || e.text == "ْ" {
+                    root.mark(3);
+                    return accept;
+                }
+                if e.text == "m" || e.text == "M" || e.text == "ة" || e.text == "’" {
+                    root.mark(4);
+                    return accept;
+                }
+            }
+            if (e.text == Key.Delete || e.text == Key.Backspace) && root.comments-open
+                && Markup.selected >= 0 && !root.update-installing
+            {
+                Markup.remove(Markup.selected);
                 return accept;
             }
             if e.modifiers.control && (e.text == "c" || e.text == "C" || e.text == "ؤ") {
@@ -713,6 +763,19 @@ export component WathaeqViewer inherits Rectangle {
                 }
                 if root.pending-link-url != "" {
                     root.pending-link-url = "";
+                    return accept;
+                }
+                if Markup.question != "" {
+                    Markup.answer(0);
+                    return accept;
+                }
+                if Markup.tool != 0 {
+                    Markup.tool = 0;
+                    return accept;
+                }
+                if Markup.selected >= 0 {
+                    Markup.select(-1);
+                    keys.focus();
                     return accept;
                 }
             }
@@ -989,6 +1052,17 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.security-popover-open = !root.security-popover-open; }
                     }
 
+                    if Markup.available && !root.organize-mode && root.pages > 0 && root.width >= 900px: HighlightButton {
+                        rtl: root.rtl;
+                        enabled: !root.update-installing;
+                    }
+                    if Markup.available && !root.organize-mode && root.pages > 0: IconButton {
+                        icon: InsertIcons.comment;
+                        text: root.rtl ? "التعليقات" : "Comments";
+                        checked: Markup.open;
+                        clicked => { root.toggle-comments(); }
+                    }
+
                     IconButton {
                         icon: EditIcons.copy;
                         text: root.rtl ? "نسخ" : "Copy";
@@ -1243,6 +1317,24 @@ export component WathaeqViewer inherits Rectangle {
             }
         }
 
+        if root.comments-open: MarkupBar {
+            rtl: root.rtl;
+            enabled: !root.update-installing;
+            can-undo: root.can-undo;
+            can-redo: root.can-redo;
+            undo => { Markup.commit(); root.organize-undo(); }
+            redo => { root.organize-redo(); }
+        }
+        if root.comments-open: Rectangle {
+            height: 1px;
+            background: root.border-hairline;
+        }
+
+        // What a change does to a signed file, or whether to save before closing.
+        if Markup.question != "": QuestionBar {
+            rtl: root.rtl;
+        }
+
         // Safe link confirmation bar (when user clicks an external link in standalone mode)
         if root.pending-link-url != "": Rectangle {
             background: root.pending-link-warning
@@ -1319,8 +1411,8 @@ export component WathaeqViewer inherits Rectangle {
             // Main scrollable PDF canvas (Continuous or Single-Page — visible in Reader mode)
             book := ListView {
                 visible: !root.organize-mode;
-                x: root.rtl ? 0px : root.sidebar-w;
-                width: max(0px, parent.width - root.sidebar-w);
+                x: root.rtl ? root.comments-w : root.sidebar-w;
+                width: max(0px, parent.width - root.sidebar-w - root.comments-w);
                 height: max(0px, parent.height - (pan-bar.visible ? pan-bar.height : 0px));
 
                 for page[i] in (root.single-page-mode ? (root.pages > 0 ? 1 : 0) : root.pages): Rectangle {
@@ -1369,11 +1461,36 @@ export component WathaeqViewer inherits Rectangle {
                             background: mark.active ? #f8dc69aa : #1676b64d;
                         }
 
+                        // The selected comment
+                        for box in Markup.boxes(page-idx, Markup.version + root.rotation): Rectangle {
+                            x: box.x * root.scale * 1px - 2px;
+                            y: box.y * root.scale * 1px - 2px;
+                            width: box.w * root.scale * 1px + 4px;
+                            height: box.h * root.scale * 1px + 4px;
+                            border-radius: 3px;
+                            border-width: 2px;
+                            border-color: Tokens.focus;
+                        }
+                        // The area being marked
+                        if hit.boxing: Rectangle {
+                            x: min(hit.down-x, hit.mouse-x);
+                            y: min(hit.down-y, hit.mouse-y);
+                            width: abs(hit.mouse-x - hit.down-x);
+                            height: abs(hit.mouse-y - hit.down-y);
+                            border-width: 1px;
+                            border-color: Tokens.focus;
+                            background: Markup.colors[Markup.chosen[Markup.tool]].with-alpha(0.4);
+                        }
+
                         // Pointer interaction for selection & link clicks
                         hit := TouchArea {
+                            private property <bool> marking: Markup.tool > 0 && !root.update-installing;
+                            // Drawing a free area, because the drag began away from text.
+                            property <bool> boxing: false;
+                            mouse-cursor: self.marking ? crosshair : default;
                             private property <bool> dragging: false;
-                            private property <length> down-x: 0px;
-                            private property <length> down-y: 0px;
+                            property <length> down-x: 0px;
+                            property <length> down-y: 0px;
                             pointer-event(e) => {
                                 if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
                                     keys.focus();
@@ -1381,16 +1498,33 @@ export component WathaeqViewer inherits Rectangle {
                                     self.down-x = self.mouse-x;
                                     self.down-y = self.mouse-y;
                                     root.current-page = page-idx + 1;
+                                    self.boxing = self.marking && Markup.tool != 4
+                                        && !Markup.on-text(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
                                     root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, false);
                                 } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging {
                                     self.dragging = false;
-                                    if abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px {
-                                        root.activate(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
+                                    if self.marking {
+                                        if Markup.tool == 4 {
+                                            Markup.place-note(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
+                                        } else if self.boxing {
+                                            self.boxing = false;
+                                            Markup.free(
+                                                page-idx, Markup.tool,
+                                                self.down-x / 1px / root.scale, self.down-y / 1px / root.scale,
+                                                self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale
+                                            );
+                                        } else {
+                                            Markup.mark-dragged(Markup.tool);
+                                        }
+                                    } else if abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px {
+                                        if !Markup.available || !Markup.pick(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale) {
+                                            root.activate(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
+                                        }
                                     }
                                 }
                             }
                             moved => {
-                                if self.dragging {
+                                if self.dragging && !self.boxing && !(self.marking && Markup.tool == 4) {
                                     root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, true);
                                 }
                             }
@@ -1492,7 +1626,7 @@ export component WathaeqViewer inherits Rectangle {
             }
 
             // Collapsible Sidebar: Thumbnails | Outline | Attachments | Signatures (Reader mode)
-            if !root.organize-mode && root.sidebar-open: Rectangle {
+            if !root.organize-mode && root.show-sidebar: Rectangle {
                 x: root.rtl ? parent.width - root.sidebar-w : 0px;
                 width: root.sidebar-w;
                 height: parent.height;
@@ -1751,6 +1885,15 @@ export component WathaeqViewer inherits Rectangle {
                         }
                     }
                 }
+            }
+
+            if root.comments-open: CommentsPanel {
+                x: root.rtl ? 0px : parent.width - root.comments-w;
+                width: root.comments-w;
+                height: parent.height;
+                rtl: root.rtl;
+                enabled: !root.update-installing;
+                done => { keys.focus(); }
             }
 
             // Phase 2 Spacious Page Organizer Grid Viewport (visible in Organize mode)
@@ -2878,7 +3021,7 @@ export component WathaeqViewer inherits Rectangle {
                 HorizontalLayout {
                     spacing: 6px;
                     // The safe mode is a state: an icon with a tooltip. The zoom is content.
-                    StateIcon {
+                    if !Markup.available: StateIcon {
                         y: (parent.height - self.height) / 2;
                         state: StateKind.custom;
                         icon: StateIcons.read-only;

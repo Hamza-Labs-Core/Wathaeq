@@ -1413,7 +1413,7 @@ pub enum OverlayLayer {
 
 /// Tri-state `/PageLabels` patch distinguishing untouched labels from explicit replacement or removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PageLabelsPatch {
+pub(crate) enum PageLabelsPatch {
     /// Leave `/PageLabels` untouched in incremental saves (retains parsed ranges for UI display).
     Unchanged(Vec<PageLabelRange>),
     /// Explicitly replace `/PageLabels` with these ranges.
@@ -1459,17 +1459,19 @@ pub enum AtomicInsertSource {
 
 /// Complete undoable snapshot of document mutations (cheap to clone: only page slots & metadata).
 #[derive(Debug, Clone)]
-struct DocumentPatch {
-    pages: Vec<PageSlot>,
-    page_labels: PageLabelsPatch,
-    overlays: Vec<OverlayLayer>,
+pub(crate) struct DocumentPatch {
+    pub(crate) pages: Vec<PageSlot>,
+    pub(crate) page_labels: PageLabelsPatch,
+    pub(crate) overlays: Vec<OverlayLayer>,
     /// Parallel 1-to-1 with `overlays`: stable `slot_id` targets for overlays that specified
     /// explicit `pages: Some(...)`, or `None` for all-pages overlays.
-    overlay_slot_targets: Vec<Option<Vec<u64>>>,
+    pub(crate) overlay_slot_targets: Vec<Option<Vec<u64>>>,
     /// Top-level bookmarks automatically added by ordered merges: `(title, target_slot_id)`.
-    added_bookmarks: Vec<(String, u64)>,
+    pub(crate) added_bookmarks: Vec<(String, u64)>,
     /// True if any structural change occurred beyond in-place base-page rotation/crop/labels/overlays.
-    structural_edit: bool,
+    pub(crate) structural_edit: bool,
+    /// Highlights, notes and other comments added, changed or deleted.
+    pub(crate) marks: Arc<crate::marks::Marks>,
 }
 
 impl DocumentPatch {
@@ -1519,11 +1521,11 @@ pub struct EditablePageSummary {
 /// High-level editable session over an open PDF `Document`, providing Acrobat-parity page
 /// organization, overlays, non-destructive Undo/Redo, and Incremental or Compact/GC saving.
 pub struct EditSession {
-    sources: Vec<Arc<Document>>,
-    base_bytes: Vec<u8>,
+    pub(crate) sources: Vec<Arc<Document>>,
+    pub(crate) base_bytes: Vec<u8>,
     images: Vec<Arc<crate::image_io::DecodedImage>>,
-    limits: Limits,
-    current: DocumentPatch,
+    pub(crate) limits: Limits,
+    pub(crate) current: DocumentPatch,
     undo_stack: Vec<DocumentPatch>,
     redo_stack: Vec<DocumentPatch>,
     /// Next unique monotonic `PageSlot::slot_id`.
@@ -1537,6 +1539,9 @@ pub struct EditSession {
     /// Stack of revision IDs matching `undo_stack` and `redo_stack`.
     undo_revs: Vec<u64>,
     redo_revs: Vec<u64>,
+    pub(crate) next_mark_id: u64,
+    /// A source had to be rebuilt before comments could be added.
+    pub(crate) repaired: bool,
 }
 
 impl EditSession {
@@ -1590,6 +1595,7 @@ impl EditSession {
                 overlay_slot_targets: Vec::new(),
                 added_bookmarks: Vec::new(),
                 structural_edit: false,
+                marks: Arc::default(),
             },
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -1599,6 +1605,31 @@ impl EditSession {
             saved_revision: 0,
             undo_revs: Vec::new(),
             redo_revs: Vec::new(),
+            next_mark_id: 1,
+            repaired: false,
+        }
+    }
+
+    /// The current state over the same sources with other marks and no history.
+    pub(crate) fn with_marks(&self, marks: Arc<crate::marks::Marks>) -> Self {
+        let mut current = self.current.clone();
+        current.marks = marks;
+        Self {
+            sources: self.sources.clone(),
+            base_bytes: self.base_bytes.clone(),
+            images: self.images.clone(),
+            limits: self.limits,
+            current,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            next_slot_id: self.next_slot_id,
+            revision: self.revision,
+            next_revision: self.next_revision,
+            saved_revision: self.saved_revision,
+            undo_revs: Vec::new(),
+            redo_revs: Vec::new(),
+            next_mark_id: self.next_mark_id,
+            repaired: self.repaired,
         }
     }
 
@@ -1608,13 +1639,13 @@ impl EditSession {
         id
     }
 
-    fn ensure_base_editable(&self, op: &str) -> Result<()> {
+    pub(crate) fn ensure_base_editable(&self, op: &str) -> Result<()> {
         ensure_not_truncated(&self.sources[0], op)
     }
 
     /// Indices into `self.sources` that are actively referenced by the current patch (always
     /// includes base index `0` plus any source referenced by current page origins or annotations).
-    fn active_source_indices(&self) -> BTreeSet<usize> {
+    pub(crate) fn active_source_indices(&self) -> BTreeSet<usize> {
         let mut active = BTreeSet::new();
         active.insert(0usize);
         for slot in &self.current.pages {
@@ -1729,7 +1760,7 @@ impl EditSession {
         true
     }
 
-    fn push_undo_checkpoint(&mut self) {
+    pub(crate) fn push_undo_checkpoint(&mut self) {
         if self.undo_stack.len() >= MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
             self.undo_revs.remove(0);
@@ -2659,13 +2690,22 @@ impl EditSession {
                     .to_string(),
             ));
         }
+        if !self.current.marks.is_empty() {
+            let view = self.materialize_marks()?;
+            if options.mode == SaveMode::Incremental {
+                if let Some(bytes) = self.marks_only_bytes(&view) {
+                    return Ok(bytes);
+                }
+            }
+            return view.save_bytes_with_options(options);
+        }
         match options.mode {
             SaveMode::Compact => self.build_compact(),
             SaveMode::Incremental => self.build_incremental(),
         }
     }
 
-    fn build_compact(&self) -> Result<Vec<u8>> {
+    pub(crate) fn build_compact(&self) -> Result<Vec<u8>> {
         let mut builder = PdfBuilder::new();
         let catalog_id = builder.try_alloc_id()?;
         let pages_id = builder.try_alloc_id()?;

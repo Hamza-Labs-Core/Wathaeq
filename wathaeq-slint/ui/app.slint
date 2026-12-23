@@ -11,6 +11,7 @@ import {
     SignatureEntry,
     WathaeqViewer,
 } from "viewer.slint";
+import { Markup, MarkBox, MarkCard } from "markup.slint";
 import {
     TitleBar, ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons,
@@ -18,7 +19,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -235,6 +236,11 @@ export component ViewerWindow inherits Window {
     callback drain();
     callback drain-search();
     callback drain-export();
+    // Fill in the rest of the comment list.
+    callback refresh-comments();
+    // Closing with unsaved changes asks first, unless the person chose to drop them.
+    callback ask-before-close();
+    in-out property <bool> discard-changes: false;
     pure callback raster <=> view.raster;
     pure callback partial <=> view.partial;
     pure callback highlights <=> view.highlights;
