@@ -2916,7 +2916,7 @@ dependencies = [
 [[package]]
 name = "maktab-kit"
 version = "0.9.14"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=5967ee551c1df78385771ed2af70852dc5621669#5967ee551c1df78385771ed2af70852dc5621669"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=4960e48fdb79dfdd86418d940b6f7a94cbee5e83#4960e48fdb79dfdd86418d940b6f7a94cbee5e83"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -2940,7 +2940,7 @@ dependencies = [
 [[package]]
 name = "maktab-print"
 version = "0.9.13"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=5967ee551c1df78385771ed2af70852dc5621669#5967ee551c1df78385771ed2af70852dc5621669"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=4960e48fdb79dfdd86418d940b6f7a94cbee5e83#4960e48fdb79dfdd86418d940b6f7a94cbee5e83"
 dependencies = [
  "hayro",
  "image",
@@ -4221,9 +4221,6 @@ dependencies = [
  "raw-window-handle",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
  "web-sys",
  "windows-sys 0.61.2",
 ]

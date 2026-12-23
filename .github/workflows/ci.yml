@@ -42,8 +42,9 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y poppler-utils
           python3 -m venv "$RUNNER_TEMP/pdf"
-          "$RUNNER_TEMP/pdf/bin/pip" install --quiet pypdfium2==4.30.0 pillow==11.0.0
-          check=$(find ~/.cargo/git/checkouts/maktab-kit-*/ -path '*/.github/scripts/check_pdf.py' | head -1)
+          "$RUNNER_TEMP/pdf/bin/pip" install --quiet pypdfium2==4.30.0 pillow==12.0.0
+          kit=$(grep -om1 'Maktab-Kit?.*#[0-9a-f]\{7\}' Cargo.lock | tail -c 8)
+          check=$(ls ~/.cargo/git/checkouts/maktab-kit-*/"$kit"/.github/scripts/check_pdf.py)
           for file in "$RUNNER_TEMP"/print/*.pdf; do
             "$RUNNER_TEMP/pdf/bin/python" "$check" "$file" --any-order --own-fonts \
               --lines "${file%.pdf}.txt" --png "$RUNNER_TEMP/print/pages"
