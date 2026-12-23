@@ -1722,7 +1722,7 @@ fn keep_whole_ltr_strings(items: &[RawCluster], kinds: &mut [ClusterKind]) {
 
 /// Word draws "- iPhone 15" in Arabic text from left to right as several strings,
 /// one after the other, and so the text reads. The same goes for "2,450) " at the
-/// start of the line, where the space on the right shows the direction.
+/// start of the line, where the space on the right shows the direction, and for "(18%)".
 fn keep_ltr_sequences(items: &[RawCluster], kinds: &mut [ClusterKind]) {
     let mut start = 0;
     let arabic = |c: &RawCluster| classify_cluster(&c.text) == ClusterKind::Rtl;
@@ -1743,7 +1743,9 @@ fn keep_ltr_sequences(items: &[RawCluster], kinds: &mut [ClusterKind]) {
                     && items[from - 1].run_id == end.run_id
                     && items[from - 1].stream_idx == end.stream_idx + 1))
             && classify_cluster(&run[0].text) == ClusterKind::Num;
-        if !has(ClusterKind::Ltr) && !numbered {
+        let signed = has(ClusterKind::Num)
+            && run.iter().any(|c| !blank(c) && classify_cluster(&c.text) == ClusterKind::Neutral);
+        if !has(ClusterKind::Ltr) && !numbered && !signed {
             continue;
         }
         // "GB 256" was drawn as it looks, not as it reads.
