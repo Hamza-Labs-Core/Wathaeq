@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
@@ -4371,7 +4371,7 @@ dependencies = [
 
 [[package]]
 name = "serde_repr"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906"
 dependencies = [
@@ -5581,7 +5581,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -5595,7 +5595,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "harfrust",
  "hayro-interpret",
@@ -5614,7 +5614,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "hayro",
  "image",
@@ -5625,7 +5625,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "arboard",
  "harfrust",
