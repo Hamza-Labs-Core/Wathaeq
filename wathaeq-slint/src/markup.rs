@@ -1036,7 +1036,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         let Some(win) = d.weak.upgrade() else {
             return false;
         };
-        if !filler.commit() {
+        if !filler.settle() {
             return false;
         }
         (d.parts.save)(&win, compact, decrypt);

@@ -395,11 +395,27 @@ impl Filler {
         }
     }
 
+    /// Keep what was typed, or put the keyboard back where it can be corrected.
+    pub(crate) fn settle(&self) -> bool {
+        let done = self.commit();
+        if let Some(win) = self.window().filter(|_| !done) {
+            let ui = win.global::<Forms>();
+            ui.set_again(ui.get_again().wrapping_add(1));
+        }
+        done
+    }
+
     fn focus(&self, place: Option<usize>) -> bool {
         let Some(win) = self.window() else {
             return false;
         };
-        if !self.commit() {
+        // Someone who clicked elsewhere is not pulled back.
+        let done = if place.is_some() {
+            self.settle()
+        } else {
+            self.commit()
+        };
+        if !done {
             return false;
         }
         let ui = win.global::<Forms>();

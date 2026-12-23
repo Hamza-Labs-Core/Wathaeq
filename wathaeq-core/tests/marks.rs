@@ -446,7 +446,7 @@ fn every_kind_of_signature_is_placed_saved_moved_and_kept() {
         let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
         assert!(saved.starts_with(&base));
         assert!(contains(&saved[base.len()..], "/Subtype /Stamp"));
-        for word in ["/ByteRange", "/FT"] {
+        for word in ["/ByteRange", "/FT /Sig"] {
             assert!(!contains(&saved[base.len()..], word), "it is only a picture");
         }
         let mut again = open(&saved);

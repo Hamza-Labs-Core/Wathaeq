@@ -184,8 +184,7 @@ fn a_value_that_does_not_fit_is_explained_and_never_lost() {
         settle(ui.window());
         assert!(ui.window().is_visible() && saved.borrow().is_empty());
 
-        // Esc puts back what was there.
-        focus(&ui, w.birth);
+        // The keyboard is back in the field, where Esc puts back what was there.
         press(&ui, Key::Escape);
         assert_eq!((forms.get_focused(), ui.get_dirty()), (-1, false));
 
