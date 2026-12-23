@@ -16,6 +16,7 @@ mod close;
 mod forms;
 mod markup;
 mod paper;
+mod sign;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
@@ -1921,6 +1922,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     (
+        "sign",
+        "Sign with a picture of your signature",
+        "التوقيع بصورة توقيعك",
+        "",
+        false,
+    ),
+    (
         "security",
         "Document protection details",
         "تفاصيل حماية المستند",
@@ -3524,6 +3532,7 @@ fn bind_session_inner(
                 w.set_sizes(Rc::new(VecModel::from(metrics)).into());
                 w.set_partial_notice(false);
                 forms::sync(&w, &mut s);
+                sign::sync(&w, &s);
             }
             for i in 0..versions.row_count() {
                 if let Some(v) = versions.row_data(i) {

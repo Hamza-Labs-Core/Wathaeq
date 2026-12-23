@@ -29,6 +29,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod edited_copy;
+mod signing;
 
 use edited_copy::EditedCopy;
 use slint::{ComponentHandle, Model};
@@ -2023,6 +2024,7 @@ fn run() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
+        signing::wire(&win);
         ask_before_replacing_images(&win, opened);
         win.set_app_menu(cfg!(target_os = "macos"));
         win.on_link(|target| {
@@ -2182,6 +2184,7 @@ fn run() -> ExitCode {
         }
     };
 
+    signing::wire(&win);
     ask_before_replacing_images(&win, Rc::new(RefCell::new(Some(file_path))));
     win.set_app_menu(cfg!(target_os = "macos"));
     win.on_link(|target| {

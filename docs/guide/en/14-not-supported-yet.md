@@ -13,7 +13,7 @@ These things do not work in this version of Wathaeq.
 
 ## Signatures and attached files
 
-- **Sign a PDF.** Wathaeq shows the signatures of a file. It cannot add one.
+- **Sign with a digital certificate.** Wathaeq shows such signatures. It can only add a [picture of your signature](18-sign-with-a-picture.md#sign-with-a-picture).
 - **Protect a PDF with a password.**
 - **Open or save an attached file.** **Attached files** lists them only.
 

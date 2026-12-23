@@ -12,6 +12,7 @@ use crate::security::{
     decode_pdf_string_bounded, scan_security, verify_xref_prev_chain, LinkTarget, SecurityReport,
     XrefChainOutcome,
 };
+use crate::stand_in::StandIns;
 use crate::text::{extract_page_text, PageText};
 use hayro_syntax::object::ObjectIdentifier;
 use hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfVersion};
@@ -112,6 +113,7 @@ pub struct Document {
     embedded_files: Vec<EmbeddedFile>,
     text_cache: Vec<OnceLock<PageText>>,
     links_cache: Vec<OnceLock<Vec<PageLink>>>,
+    pub(crate) stand_ins: StandIns,
     truncated: bool,
 }
 
@@ -286,6 +288,7 @@ impl Document {
             embedded_files,
             text_cache,
             links_cache,
+            stand_ins: StandIns::new(exposed_count),
             truncated,
         })
     }

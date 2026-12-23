@@ -14,6 +14,7 @@ pub mod document;
 pub mod error;
 pub mod export;
 pub mod forms;
+mod handwriting;
 pub mod image_io;
 pub mod limits;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
@@ -22,10 +23,13 @@ pub mod marks;
 pub mod outline;
 pub mod overlay;
 pub mod pages;
+mod png_rows;
 pub mod preflight;
 pub mod search;
+pub mod sign_picture;
 pub mod security;
 pub mod signature;
+mod stand_in;
 pub mod text;
 pub mod writer;
 
@@ -47,6 +51,7 @@ pub use limits::Limits;
 pub use marks::{
     EditNotice, Mark, MarkId, MarkKind, NewMark, Quad, MAX_MARK_TEXT, NOTE_SIZE,
 };
+pub use sign_picture::{stroke_commands, SignPicture};
 pub use outline::{EmbeddedFile, OutlineItem};
 pub use overlay::{
     apply_bates_batch, count_wathaeq_overlays, expand_overlay_tokens, gregorian_to_hijri,

@@ -13,10 +13,11 @@ import { Across } from "across.slint";
 // by wathaeq-render with the document's own fonts.
 import {
     Tokens, Accents, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, Tooltip,
-    AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
+    PageView, AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
 } from "@maktab-kit/kit.slint";
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
 import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
+import { SignFrame, SignPanel, Signing } from "sign.slint";
 
 export struct PageMetrics {
     w: float,
@@ -623,6 +624,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "underline" { root.mark(2); }
         else if id == "strike" { root.mark(3); }
         else if id == "note" { root.mark(4); }
+        else if id == "sign" { root.sign(); }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
         else if id == "night-paper" { root.invert-paper = !root.invert-paper; }
         else if id == "theme" { root.dark = !root.dark; }
@@ -695,6 +697,30 @@ export component WathaeqViewer inherits Rectangle {
         } else {
             Markup.press(tool);
         }
+    }
+
+    // Open or close the signature panel.
+    function sign() {
+        if !Markup.available || root.pages == 0 || root.update-installing || root.organize-mode { return; }
+        if Signing.open {
+            Signing.open = false;
+            keys.focus();
+        } else {
+            Markup.tool = 0;
+            Signing.start();
+        }
+    }
+
+    // Put the signature in the middle of what is seen of the current page.
+    function add-signature() {
+        let page = max(0, min(root.pages - 1, root.current-page - 1));
+        let top = root.single-page-mode ? 0px
+            : page < sizes.length ? sizes[page].offset * root.scale * 1px + page * root.gap
+            : page * stride;
+        let tall = root.page-height(page) * root.scale * 1px;
+        let from = max(0px, -book.content-y - top);
+        let to = min(tall, -book.content-y - top + book.height);
+        Signing.add(page, (from + max(from, to)) / 2 / 1px / root.scale);
     }
 
     function step-rotation(ccw: bool) {
@@ -1123,6 +1149,13 @@ export component WathaeqViewer inherits Rectangle {
                         rtl: root.rtl;
                         enabled: !root.update-installing;
                     }
+                    if Markup.available && !root.organize-mode && root.pages > 0 && root.width >= 960px: IconButton {
+                        icon: AppIcons.sign;
+                        text: root.rtl ? "توقيع" : "Signature";
+                        checked: Signing.open;
+                        enabled: !root.update-installing;
+                        clicked => { root.sign(); }
+                    }
                     if Markup.available && !root.organize-mode && root.pages > 0: IconButton {
                         icon: InsertIcons.comment;
                         text: root.rtl ? "التعليقات" : "Comments";
@@ -1391,6 +1424,8 @@ export component WathaeqViewer inherits Rectangle {
             can-redo: root.can-redo;
             undo => { root.organize-undo(); }
             redo => { root.organize-redo(); }
+            signing: Signing.open;
+            sign => { root.sign(); }
         }
         if root.comments-open: Rectangle {
             height: 1px;
@@ -1543,6 +1578,7 @@ export component WathaeqViewer inherits Rectangle {
                             border-radius: 3px;
                             border-width: 2px;
                             border-color: Tokens.focus;
+                            visible: !Signing.placed;
                         }
                         // The area being marked
                         if hit.boxing: Rectangle {
@@ -1620,6 +1656,16 @@ export component WathaeqViewer inherits Rectangle {
                                 reveal(top, tall) => { root.reveal(top, tall); }
                             }
                         }
+
+                        if Signing.placed && Signing.page == page-idx: SignFrame {
+                            width: 100%;
+                            height: 100%;
+                            rtl: root.rtl;
+                            enabled: !root.update-installing;
+                            scale: root.scale;
+                            sheet: sheet.source;
+                            done => { keys.focus(); }
+                        }
                     }
                 }
             }
@@ -1629,6 +1675,21 @@ export component WathaeqViewer inherits Rectangle {
                 height: 100%;
                 rtl: root.rtl;
                 date: Forms.options.length == 0;
+            }
+
+            if Signing.open && !root.organize-mode && root.pages > 0: SignPanel {
+                x: root.rtl ? 12px : parent.width - self.width - 12px;
+                y: 8px;
+                width: min(388px, parent.width - 24px);
+                height: min(self.preferred-height, parent.height - 16px);
+                rtl: root.rtl;
+                enabled: !root.update-installing;
+                night: root.invert-paper || PageView.active > 0;
+                add => { root.add-signature(); }
+                done => {
+                    Signing.open = false;
+                    keys.focus();
+                }
             }
 
             // Empty viewer welcome state when launched with no document (e.g. Start menu or update relaunch)

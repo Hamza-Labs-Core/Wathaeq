@@ -3,7 +3,7 @@
 //! of the tool bar and the list at the side.
 
 use super::{
-    page_rect_to_view, view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session,
+    page_rect_to_view, view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session, Signing,
     ViewerWindow,
 };
 use slint::{Color, ComponentHandle, Model, SharedString, VecModel};
@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wathaeq_core::{
-    EditNotice, Error, FieldId, FieldValue, Mark, MarkId, MarkKind, NewMark, Quad, Rect, Result, NOTE_SIZE,
+    EditNotice, Error, FieldId, FieldValue, Mark, MarkId, MarkKind, NewMark, Quad, Rect, Result,
+    SignPicture, NOTE_SIZE,
 };
 
 /// Smallest free area worth marking, in points.
@@ -70,7 +71,7 @@ pub(crate) fn today() -> (i32, u32, u32) {
 }
 
 /// Current time as a PDF date in UTC.
-fn pdf_date() -> String {
+pub(crate) fn pdf_date() -> String {
     let now = now();
     let (year, month, day) = civil(now.div_euclid(86_400));
     let rest = now.rem_euclid(86_400);
@@ -113,6 +114,7 @@ fn kind_id(kind: MarkKind) -> i32 {
         MarkKind::Note => 4,
         MarkKind::TextBox => 5,
         MarkKind::Other => 6,
+        MarkKind::Signature => 7,
     }
 }
 
@@ -156,6 +158,11 @@ impl Session {
         for m in self.comments() {
             let mut h = DefaultHasher::new();
             (m.id, m.color).hash(&mut h);
+            if m.can_move {
+                for v in m.quads.iter().flatten() {
+                    v.to_bits().hash(&mut h);
+                }
+            }
             if let Some(slot) = looks.get_mut(m.page) {
                 *slot = slot.rotate_left(5) ^ h.finish();
             }
@@ -190,7 +197,7 @@ impl Session {
         self.note_live_change();
     }
 
-    fn page_rect(&self, page: usize, a: (f32, f32), b: (f32, f32)) -> Result<Rect> {
+    pub(crate) fn page_rect(&self, page: usize, a: (f32, f32), b: (f32, f32)) -> Result<Rect> {
         let info = self.doc.page_info(page)?;
         let (ax, ay) = view_to_page(info, self.options.rotation, a.0, a.1);
         let (bx, by) = view_to_page(info, self.options.rotation, b.0, b.1);
@@ -357,7 +364,7 @@ impl Session {
         self.add_comment(page, MarkKind::Note, &[rect], color, author)
     }
 
-    fn view_rects(&self, mark: &Mark) -> Vec<Rect> {
+    pub(crate) fn view_rects(&self, mark: &Mark) -> Vec<Rect> {
         let Ok(info) = self.doc.page_info(mark.page) else {
             return Vec::new();
         };
@@ -380,11 +387,14 @@ impl Session {
             .map(|m| m.id)
     }
 
+    pub(crate) fn selected_mark(&self) -> Option<&Mark> {
+        let id = self.markup.selected?;
+        self.markup.list.iter().find(|m| m.id == id)
+    }
+
     /// Outlines of the selected comment on `page`, in the turned view.
     fn selected_boxes(&self, page: usize) -> Vec<MarkBox> {
-        self.markup
-            .selected
-            .and_then(|id| self.markup.list.iter().find(|m| m.id == id))
+        self.selected_mark()
             .filter(|m| m.page == page)
             .map(|m| self.view_rects(m))
             .unwrap_or_default()
@@ -527,6 +537,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     session.markup.edited = edited;
     ui.set_selected(index.map_or(-1, |i| i as i32));
     ui.set_version(ui.get_version().wrapping_add(1));
+    super::sign::sync(win, session);
     if more {
         let weak = win.as_weak();
         slint::Timer::single_shot(Duration::from_millis(60), move || {
@@ -548,6 +559,9 @@ pub(crate) enum Action {
     Remove(MarkId),
     Fill(FieldId, FieldValue),
     ClearForm,
+    /// A signature, on this page, around this height of the turned view.
+    Sign(Arc<SignPicture>, usize, f32),
+    Move(MarkId, Rect),
     Save(bool, bool),
 }
 
@@ -667,6 +681,8 @@ impl Desk {
         let known = pending.iter().rposition(|old| match (old, &action) {
             (Action::Text(old, _), Action::Text(new, _)) => old == new,
             (Action::Fill(old, _), Action::Fill(new, _)) => old == new,
+            // The panel is still open, so the later signature replaces the earlier one.
+            (Action::Sign(..), Action::Sign(..)) => true,
             (Action::Save(..), Action::Save(..)) => true,
             (old, new) => old == new,
         });
@@ -714,6 +730,7 @@ impl Desk {
             return true;
         }
         let filling = matches!(action, Action::Fill(..) | Action::ClearForm);
+        let signing = matches!(action, Action::Sign(..) | Action::Move(..));
         let rtl = win.get_rtl();
         let (notice, dirty, pages, copy) = {
             let s = self.parts.state.borrow();
@@ -739,11 +756,19 @@ impl Desk {
                 }
             }
             _ if notice.is_refusal() => {
-                win.set_error_text(refusal(notice, rtl).into());
+                let text = if signing {
+                    super::sign::refusal(notice, rtl)
+                } else {
+                    refusal(notice, rtl)
+                };
+                win.set_error_text(text.into());
                 return false;
             }
             _ if signed && !self.told.get() => {
-                let text = warning(notice, false, false, rtl);
+                let text = signing
+                    .then(|| super::sign::warning(notice, rtl))
+                    .flatten()
+                    .unwrap_or_else(|| warning(notice, false, false, rtl));
                 self.ask(&win, Asked::Signed, action, text);
                 return true;
             }
@@ -798,6 +823,15 @@ impl Desk {
                 replies = s.edit.replies(*id).len();
                 s.edit.delete_mark(*id).map(|()| true)
             }
+            Action::Sign(art, page, y) => s
+                .place_signature(*page, Arc::clone(art), *y, &author)
+                .map(|_| {
+                    let ui = win.global::<Signing>();
+                    ui.set_open(false);
+                    ui.set_grab(true);
+                    true
+                }),
+            Action::Move(id, to) => s.move_signature(*id, *to),
             Action::Fill(..) | Action::ClearForm | Action::Save(..) => Ok(false),
         };
         match result {
@@ -805,6 +839,10 @@ impl Desk {
                 win.set_error_text("".into());
                 if changed {
                     (self.parts.refresh)(win, &mut s);
+                    // Only now, so that Cancel keeps nothing.
+                    if let Action::Sign(art, ..) = &action {
+                        super::sign::store(win, art);
+                    }
                 }
                 if replies > 0 {
                     win.set_status(replies_gone(replies, rtl).into());
@@ -828,7 +866,11 @@ impl Desk {
             }
             Err(err) => {
                 drop(s);
-                win.set_error_text(failure(&err, rtl).into());
+                let text = match action {
+                    Action::Sign(..) | Action::Move(..) => super::sign::failure(&err, rtl),
+                    _ => failure(&err, rtl),
+                };
+                win.set_error_text(text.into());
             }
         }
         true
@@ -947,13 +989,19 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
             return false;
         };
         let ui = win.global::<Markup>();
-        let speaks = {
+        let (speaks, moves) = {
             let s = d.parts.state.borrow();
-            s.markup
-                .list
-                .iter()
-                .any(|m| Some(m.id) == found && (m.kind == MarkKind::Note || !m.text.is_empty()))
+            let mark = s.markup.list.iter().find(|m| Some(m.id) == found);
+            (
+                mark.is_some_and(|m| m.kind == MarkKind::Note || !m.text.is_empty()),
+                mark.is_some_and(|m| m.can_move),
+            )
         };
+        if moves {
+            d.select(found);
+            win.global::<Signing>().set_grab(true);
+            return true;
+        }
         // Links under a silent highlight still open while the list is closed.
         if !ui.get_open() && !speaks {
             d.select(None);
@@ -1055,6 +1103,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     });
     let d = Rc::clone(&desk);
     let filler = super::forms::bind(win, &desk, can_save);
+    super::sign::bind(win, &desk);
     let f = Rc::clone(&filler);
     win.on_organize_save(move |compact, decrypt| {
         if f.commit() {

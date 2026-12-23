@@ -204,7 +204,7 @@ fn stamp(builder: &mut PdfBuilder, png: &[u8], mut limits: Limits) -> Result<u32
         image.color = ImageColor::Rgb;
     }
     // Only straight RGB and the optional independent alpha plane are emitted.
-    builder.embed_image_with_limits(&image, Some(limits))
+    builder.embed_image_with_limits(&image, limits)
 }
 
 fn draw_ink(
