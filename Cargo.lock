@@ -5597,10 +5597,12 @@ dependencies = [
 name = "wathaeq-core"
 version = "0.1.14"
 dependencies = [
+ "harfrust",
  "hayro-interpret",
  "hayro-syntax",
  "miniz_oxide 0.8.9",
  "pdf-writer",
+ "skrifa 0.44.0",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",

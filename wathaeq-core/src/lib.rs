@@ -14,6 +14,7 @@ pub mod document;
 pub mod error;
 pub mod export;
 pub mod forms;
+mod handwriting;
 pub mod image_io;
 pub mod limits;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
