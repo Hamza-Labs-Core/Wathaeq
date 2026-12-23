@@ -151,9 +151,31 @@ fn only_the_pages_in_view_are_read_and_only_for_a_screen_reader() {
 }
 
 #[test]
+fn lines_scrolled_out_of_view_can_be_read_too() {
+    on_ui_thread(|| {
+        let lines: Vec<String> = (1..=14).map(|n| format!("Line {n} of the page")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (ui, _) = common::window(pdf(&[&lines]), "Large.pdf", false);
+        ui.set_zoom(4.);
+        settle(ui.window());
+        // At the start of the page, and then further down.
+        for down in [0., 250.] {
+            ui.invoke_jump(0, down);
+            settle(ui.window());
+            let all = pages(&ui, "Page 1", lines[13]);
+            assert_eq!(names(&all[1..15]), lines);
+            assert!(all[1].2 < all[14].2);
+            assert!(all[14].2 < 900., "{all:?}");
+        }
+    });
+}
+
+#[test]
 fn turning_the_page_keeps_its_text() {
     on_ui_thread(|| {
         let (ui, _) = common::window(pdf(&[&["First", "Second"]]), "Turn.pdf", false);
+        // The whole page fits, so every line is at its own place.
+        ui.set_zoom(-1.);
         settle(ui.window());
         let before = pages(&ui, "Page 1", "Second");
         ui.set_rotation(180);

@@ -1655,9 +1655,21 @@ export component WathaeqViewer inherits Rectangle {
                         }
 
                         // The text of the page for screen readers, line by line. Draws nothing.
+                        // They are told nothing about what is scrolled out of view, so a line
+                        // there waits at the edge of what is.
                         for line in ReadAloud.lines(page-idx, ReadAloud.version): Rectangle {
-                            x: line.x * root.scale * 1px;
-                            y: line.y * root.scale * 1px;
+                            private property <length> left: book.absolute-position.x - sheet-frame.absolute-position.x;
+                            private property <length> top: book.absolute-position.y - sheet-frame.absolute-position.y;
+                            x: clamp(
+                                line.x * root.scale * 1px,
+                                max(0px, self.left) + 1px - self.width,
+                                min(sheet-frame.width, self.left + book.visible-width) - 1px
+                            );
+                            y: clamp(
+                                line.y * root.scale * 1px,
+                                max(0px, self.top) + 1px - self.height,
+                                min(sheet-frame.height, self.top + book.visible-height) - 1px
+                            );
                             width: line.w * root.scale * 1px;
                             height: line.h * root.scale * 1px;
                             accessible-role: text;
