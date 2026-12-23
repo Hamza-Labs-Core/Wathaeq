@@ -2298,17 +2298,21 @@ where
         + 'static,
 {
     let (win, tabs) = window_with_tabs(rtl, limits, make_sinks, |_| {})?;
-    after_update(&win, &tabs, reopen, failed);
+    after_update(&win, &tabs, reopen, failed, None);
     Ok(win)
 }
 
-/// Bring back the files an update closed, and say when some did not come back.
+/// Bring back the files an update closed, and say when some did not come back. `last_time` are the
+/// files to open again the next time. They come back too if the update lost its own list.
 pub fn after_update(
     win: &ViewerWindow,
     tabs: &Rc<TabSet>,
     reopen: Option<(PathBuf, String)>,
     failed: bool,
+    last_time: Option<(Vec<PathBuf>, usize)>,
 ) {
+    // Without a window that came back, this is a start like any other.
+    let mut use_last_time = true;
     let (mut gone, mut failed) = (Vec::new(), failed);
     if let Some((file, view)) = reopen {
         let left = update::read_left(file, view).unwrap_or_else(|| {
@@ -2319,9 +2323,16 @@ pub fn after_update(
         failed |= window.contains(update::TABS_LOST);
         // The language and theme first: a file that is gone leaves an empty window with them.
         update::restore_window(win, &window);
-        tabs.set_reopen(window.ends_with(update::NEXT_TIME));
+        if !window.is_empty() {
+            let next_time = window.ends_with(update::NEXT_TIME);
+            tabs.set_reopen(next_time);
+            use_last_time = next_time && window.contains(update::TABS_LOST);
+        }
         gone = tabs.come_back(left);
         update::restore_window(win, &window);
+    }
+    if let Some((paths, current)) = last_time.filter(|_| failed && use_last_time) {
+        tabs.restore_others(paths, current);
     }
     if failed || !gone.is_empty() {
         win.set_error_text(update::not_reopened(&gone, win.get_rtl()).into());

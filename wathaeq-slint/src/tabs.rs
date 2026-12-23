@@ -4,7 +4,7 @@
 //! again when another tab is chosen.
 
 use super::{
-    bind_session, markup, read_bounded_local_file,
+    bind_session, forms, markup, read_bounded_local_file,
     update::{
         restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
     },
@@ -92,7 +92,10 @@ impl Tab {
     }
 
     fn unsaved(&self) -> bool {
-        matches!(&self.held, Held::Open(o) if o.state.borrow().edit.is_dirty())
+        matches!(&self.held, Held::Open(o) if {
+            let session = o.state.borrow();
+            session.edit.is_dirty() || session.has_words_aside()
+        })
     }
 }
 
@@ -288,6 +291,12 @@ impl TabSet {
         self.refresh();
     }
 
+    /// Bring back the files of the last time that an update did not, beside those it did.
+    pub(crate) fn restore_others(self: &Rc<Self>, paths: Vec<PathBuf>, current: usize) {
+        let others = paths.into_iter().filter(|path| self.find(path).is_none());
+        self.restore(others.collect(), current);
+    }
+
     /// Bring back the files an update closed, and return those that are gone.
     pub(crate) fn come_back(self: &Rc<Self>, left: Left) -> Vec<PathBuf> {
         let missing = missing(&left.files);
@@ -385,17 +394,18 @@ impl TabSet {
 
     /// Show this tab, or one near it when its file cannot be read. Files that are gone fall away.
     fn show_near(self: &Rc<Self>, i: usize) {
-        let (mut at, mut unread) = (i, 0);
+        let mut tried = vec![false; self.tabs.borrow().len()];
+        let mut at = i;
         while self.current.get().is_none() {
-            let left = self.tabs.borrow().len();
-            if unread >= left {
-                return;
-            }
-            at = at.min(left - 1);
+            at = at.min(tried.len().saturating_sub(1));
+            let next = (at..tried.len()).chain(0..at).find(|n| !tried[*n]);
+            let Some(next) = next else { return };
+            at = next;
             self.go(at);
-            if self.tabs.borrow().len() == left {
-                unread += 1;
-                at = (at + 1) % left;
+            if self.tabs.borrow().len() < tried.len() {
+                tried.remove(at);
+            } else {
+                tried[at] = true;
             }
         }
     }
@@ -500,6 +510,10 @@ impl TabSet {
             decrypt: win.get_allow_decrypt_save(),
         });
         if let Held::Open(open) = &tab.held {
+            if let_go {
+                // The update can still be cancelled.
+                forms::set_aside(&win, &mut open.state.borrow_mut());
+            }
             // Pictures of the pages are quick to make again and large to keep.
             open.state.borrow_mut().page_cache = LruCache::new(PAGE_CACHE_BYTES);
         }
