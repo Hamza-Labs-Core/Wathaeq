@@ -24,7 +24,7 @@ Click **Clear form** to empty every field. **Undo** brings the values back.
 
 ## Save
 
-Press <kbd>Ctrl+S</kbd>. The values are saved in a new file and other PDF readers show them. See [Save](10-save.md#save).
+Press <kbd>Ctrl+S</kbd>. The values are saved in a new file and other PDF readers show them. See [Save](10-save.md).
 
 ## What to know
 
