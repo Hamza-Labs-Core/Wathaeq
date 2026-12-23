@@ -55,6 +55,19 @@ export component ViewerWindow inherits Window {
     out property <length> maximize-y: bar.maximize-y;
     out property <length> maximize-width: bar.maximize-width;
     out property <length> maximize-height: bar.maximize-height;
+    // The app menu of macOS, so that Cmd+Q asks about unsaved changes like the close button.
+    in property <bool> app-menu: false;
+    callback ask-to-quit();
+    if root.app-menu: MenuBar {
+        Menu {
+            title: root.rtl ? "وثائق" : "Wathaeq";
+            MenuItem {
+                title: root.rtl ? "إنهاء وثائق" : "Quit Wathaeq";
+                role: quit;
+                activated => { root.ask-to-quit(); }
+            }
+        }
+    }
     // A window action for `maktab_kit::window::act`.
     callback chrome(string);
     // Run the command with this id (an index into `palette_commands`).
