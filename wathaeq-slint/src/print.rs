@@ -122,7 +122,7 @@ impl Paper {
         }
         config.extras.push(Extra {
             id: "layout",
-            label: ("Pages per side", "صفحات في الوجه"),
+            label: ("Pages per side", "صفحات الوجه"),
             choices: vec![
                 ("1", "1"),
                 ("2", "2"),
