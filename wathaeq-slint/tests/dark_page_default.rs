@@ -2,6 +2,7 @@
 //! The dark theme shows dark pages until the reader chooses white ones.
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 use slint::ComponentHandle;
+use std::time::Duration;
 use wathaeq_slint::{new_window, PageView, Session, ViewerWindow};
 
 /// A page with a line of text over whatever `art` draws.
@@ -37,8 +38,14 @@ fn pdf(art: impl Fn(&mut Content)) -> Vec<u8> {
 
 fn dark_window() -> ViewerWindow {
     let ui = new_window().unwrap();
-    ui.set_dark(true);
+    set_dark(&ui, true);
     ui
+}
+
+/// Switch the theme. The page follows on the next turn of the event loop.
+fn set_dark(ui: &ViewerWindow, dark: bool) {
+    ui.set_dark(dark);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
 }
 
 fn pixels(file: &[u8], mode: i32) -> Vec<u8> {
@@ -53,7 +60,7 @@ fn pixels(file: &[u8], mode: i32) -> Vec<u8> {
         .to_vec()
 }
 
-// One test, because it points the settings folder of the whole process elsewhere.
+// The only test with a window, because it points the settings folder of the whole process elsewhere.
 #[test]
 fn dark_theme_starts_with_dark_pages_and_keeps_a_chosen_white_page() {
     let home = std::env::temp_dir().join(format!("wathaeq-page-{}", std::process::id()));
@@ -67,12 +74,12 @@ fn dark_theme_starts_with_dark_pages_and_keeps_a_chosen_white_page() {
     // Nothing chosen: Graphite in the dark theme, the original page in the light one.
     let ui = dark_window();
     assert_eq!(ui.get_paper_mode(), 1);
-    ui.set_dark(false);
+    set_dark(&ui, false);
     assert_eq!(ui.get_paper_mode(), 0);
     assert!(!folder.join("page-view").exists());
 
     // The button and its shortcut flip to white, and that is remembered.
-    ui.set_dark(true);
+    set_dark(&ui, true);
     ui.global::<PageView>().invoke_choose(0);
     assert_eq!(ui.get_paper_mode(), 0);
     assert_eq!(dark_window().get_paper_mode(), 0);
@@ -85,7 +92,10 @@ fn dark_theme_starts_with_dark_pages_and_keeps_a_chosen_white_page() {
     std::fs::write(folder.join("page-view"), "?").unwrap();
     assert_eq!(dark_window().get_paper_mode(), 1);
     std::fs::remove_dir_all(&home).unwrap();
+}
 
+#[test]
+fn dark_pages_are_readable_and_leave_pictures_alone() {
     // A page without a background goes dark, with readable text.
     let theme = maktab_kit::paper::theme(1).unwrap();
     let plain = pdf(|_| {});

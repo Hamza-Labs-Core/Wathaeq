@@ -16,13 +16,12 @@ Click the appearance button in the title bar. Its name is **Switch dark and ligh
 
 ## Dark page
 
-The dark page is available in the dark theme only.
+In the dark theme, pages open on a dark page.
 
-1. Switch to the dark theme.
-2. Click **Dark page** in the title bar, or press <kbd>Ctrl+Shift+9</kbd>. The button changes to **White page**.
-3. To choose the shade, click **Page view** next to it. Choose **White**, **Graphite**, **Slate** or **Warm charcoal**. Click **Apply to all pages** to use the dark page on scans and photo pages too.
+1. For a white page, click **White page** in the title bar, or press <kbd>Ctrl+Shift+9</kbd>. The button changes to **Dark page**.
+2. To choose the shade, click **Page view** next to it. Choose **White**, **Graphite**, **Slate** or **Warm charcoal**. Click **Apply to all pages** to use the dark page on scans and photo pages too.
 
-Wathaeq remembers the dark page and its shade. Some pages with gradients or transparency stay white.
+Wathaeq remembers your choice. Some pages with gradients or transparency stay white.
 
 The dark page is for the screen only. Your files do not change.
 
