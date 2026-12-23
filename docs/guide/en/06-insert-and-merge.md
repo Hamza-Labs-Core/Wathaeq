@@ -1,6 +1,6 @@
 # Insert and merge
 
-In **Organize mode**, open the inspector with **Inspector: overlays and export**. Use the section **Insert & Merge Documents** to add pages from other files.
+In **Organize mode**, open the inspector with **Inspector**. Use the section **Insert & Merge Documents** to add pages from other files.
 
 ## Insert pages from another file
 

@@ -1473,7 +1473,7 @@ fn f6_and_alt_u_refuse_banner_focus_transfer_while_inline_editor_or_ime_is_focus
         );
 
         // 2. Also verify search field focus blocks F6/Alt+U!
-        click(ui.window(), "Find in document (Ctrl+F)");
+        click(ui.window(), "Find in document");
         assert!(ui.get_inline_editor_focused());
         key(ui.window(), Key::F6);
         pump();
@@ -1968,7 +1968,7 @@ fn unrelated_range_selections_do_not_clear_unapplied_typed_range_dirty_state() {
         );
 
         for preset_label in [
-            "Select all pages (Ctrl+A)",
+            "Select all pages",
             "Select even pages",
             "Select odd pages",
             "Select no pages",
