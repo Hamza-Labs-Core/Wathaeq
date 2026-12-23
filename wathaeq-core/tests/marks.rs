@@ -218,7 +218,11 @@ fn comments_from_other_apps_are_listed_changed_and_deleted_without_losing_anythi
     assert_eq!(again.marks().0[0].author, "Someone");
 
     // Deleting takes the pop-up and the reply along, and only those.
+    assert_eq!(edit.replies(marks[0].id), [marks[1].id]);
+    assert!(edit.replies(marks[1].id).is_empty() && edit.replies(marks[2].id).is_empty());
     edit.delete_mark(marks[0].id).unwrap();
+    let left: Vec<String> = edit.marks().0.into_iter().map(|m| m.text).collect();
+    assert_eq!(left, ["direct too", "locked"], "the list is what a save keeps");
     let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
     let again = open(&saved);
     let texts: Vec<String> = again.marks().0.into_iter().map(|m| m.text).collect();

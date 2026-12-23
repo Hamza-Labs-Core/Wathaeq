@@ -289,7 +289,8 @@ export component WathaeqViewer inherits Rectangle {
         || root.label-prefix != root.applied-label-prefix
         || root.insert-source-path != root.applied-insert-source-path
         || root.insert-page-range != root.applied-insert-page-range
-        || root.range-edit-dirty;
+        || root.range-edit-dirty
+        || Markup.question != "";
 
     out property <bool> has-unresolved-inline-edits:
         root.inline-editor-focused || root.inline-edit-dirty;
@@ -457,6 +458,8 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
     changed single-page-mode => { root.report(); }
+    // The comment editor closes, and its words are kept.
+    changed organize-mode => { Markup.commit(); }
     changed rtl => {
         // The kit's controls mirror their directional icons from `Tokens.rtl`.
         Tokens.rtl = root.rtl;
@@ -1333,7 +1336,7 @@ export component WathaeqViewer inherits Rectangle {
             enabled: !root.update-installing;
             can-undo: root.can-undo;
             can-redo: root.can-redo;
-            undo => { Markup.commit(); root.organize-undo(); }
+            undo => { root.organize-undo(); }
             redo => { root.organize-redo(); }
         }
         if root.comments-open: Rectangle {

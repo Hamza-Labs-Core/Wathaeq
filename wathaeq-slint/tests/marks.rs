@@ -487,3 +487,127 @@ fn screenshots() {
         }
     });
 }
+
+/// `certified()` with a note another app left on the page.
+fn certified_with_note() -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 4 0 R >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Annots [5 0 R] >>",
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
+         /Contents <3000> /ByteRange [0 0 0 0] /Reference [<< /TransformMethod /DocMDP \
+         /TransformParams << /P 1 >> >>] >>",
+        "<< /Type /Annot /Subtype /Text /Rect [20 260 40 280] /Contents (old) /C [1 1 0] /F 4 >>",
+    ];
+    let mut out = "%PDF-1.7\n".to_string();
+    let mut table = "0000000000 65535 f \n".to_string();
+    for (i, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+    }
+    let (start, size) = (out.len(), objects.len() + 1);
+    out += &format!(
+        "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+    );
+    out.into_bytes()
+}
+
+#[test]
+fn a_second_note_keeps_the_words_of_the_first() {
+    on_ui_thread(|| {
+        let (ui, _) = window(agreement("en"), "Agreement.pdf", false);
+        let marks = ui.global::<Markup>();
+        ui.invoke_focus_viewer();
+        with_keys(&ui, &[Key::Control, Key::Shift], "M");
+        pump();
+        assert!(ui.get_inline_editor_focused());
+        for c in "first".chars() {
+            key(&ui, c);
+        }
+        with_keys(&ui, &[Key::Control, Key::Shift], "M");
+        pump();
+        let texts: Vec<_> = marks.get_cards().iter().map(|c| c.text).collect();
+        assert_eq!(texts.len(), OWN + 2);
+        assert!(texts.iter().any(|t| t == "first"), "{texts:?}");
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn one_answer_covers_every_change_that_waited_for_it() {
+    on_ui_thread(|| {
+        let (ui, _) = window(certified_with_note(), "Certified.pdf", false);
+        let marks = ui.global::<Markup>();
+        marks.set_open(true);
+        marks.invoke_select(0);
+        marks.set_draft("new words".into());
+        marks.invoke_recolor(0, 2);
+        assert_ne!(marks.get_question(), "");
+        marks.invoke_answer(1);
+        let card = marks.get_cards().row_data(0).unwrap();
+        assert_eq!((card.text.as_str(), card.ink_index), ("new words", 2));
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn typed_words_survive_everything_else_a_person_does() {
+    on_ui_thread(|| {
+        let (ui, _) = window(agreement("en"), "Agreement.pdf", false);
+        let marks = ui.global::<Markup>();
+        let text = |row: usize| marks.get_cards().row_data(row).unwrap().text;
+        ui.invoke_run_command("note".into());
+        pump();
+        // A tool, an area, another comment, another page order and a redo.
+        let steps: [(&str, &dyn Fn()); 6] = [
+            ("tool", &|| marks.invoke_free(0, 1, 20., 20., 90., 40.)),
+            ("select", &|| marks.invoke_select(0)),
+            ("page", &|| {
+                marks.invoke_pick(0, 300., 5.);
+            }),
+            ("organize", &|| {
+                ui.set_organize_mode(true);
+                pump();
+                ui.invoke_organize_rotate_page(0, 90);
+                ui.set_organize_mode(false);
+                pump();
+            }),
+            ("redo", &|| ui.invoke_organize_redo()),
+            ("remove", &|| marks.invoke_remove(0)),
+        ];
+        for (word, step) in steps {
+            marks.invoke_select(OWN as i32);
+            pump();
+            marks.set_draft(word.into());
+            step();
+            pump();
+            let kept = (0..marks.get_cards().row_count()).any(|r| text(r) == word);
+            assert!(kept, "lost: {word}");
+        }
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_save_waits_for_the_question_and_cancel_drops_everything() {
+    on_ui_thread(|| {
+        let (ui, saved) = window(certified_with_note(), "Certified.pdf", false);
+        let marks = ui.global::<Markup>();
+        marks.set_open(true);
+        marks.invoke_select(0);
+        marks.set_draft("new words".into());
+        ui.invoke_organize_save(false, false);
+        assert_ne!(marks.get_question(), "");
+        assert!(saved.borrow().is_empty(), "never without the words");
+        marks.invoke_answer(0);
+        assert!(saved.borrow().is_empty() && !ui.get_dirty());
+        assert_eq!(marks.get_draft(), "old");
+
+        marks.set_draft("new words".into());
+        ui.invoke_organize_save(false, false);
+        marks.invoke_answer(1);
+        let mut again = Session::open(saved.borrow().last().unwrap().clone()).unwrap();
+        assert_eq!(again.comments()[0].text, "new words");
+        let _ = ui.hide();
+    });
+}

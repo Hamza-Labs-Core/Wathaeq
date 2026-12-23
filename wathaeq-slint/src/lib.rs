@@ -4004,6 +4004,10 @@ fn bind_session_inner(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
+            // Words still in the comment editor are the newest change.
+            if let Some(w) = weak.upgrade() {
+                w.invoke_finish_typing();
+            }
             let mut s = state.borrow_mut();
             if s.organize_undo() {
                 if let Some(w) = weak.upgrade() {
@@ -4020,6 +4024,10 @@ fn bind_session_inner(
         win.on_organize_redo(move || {
             if installing.load(Ordering::SeqCst) {
                 return;
+            }
+            // Words still in the comment editor are the newest change.
+            if let Some(w) = weak.upgrade() {
+                w.invoke_finish_typing();
             }
             let mut s = state.borrow_mut();
             if s.organize_redo() {
@@ -4202,6 +4210,9 @@ fn bind_session_inner(
         win.on_organize_export_images(move |fmt, dpi, transparent, grayscale| {
             if installing.load(Ordering::SeqCst) {
                 return;
+            }
+            if let Some(w) = weak.upgrade() {
+                w.invoke_finish_typing();
             }
             let format = match fmt {
                 1 => ImageFormat::Jpeg,

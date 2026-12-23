@@ -32,6 +32,8 @@ pub(crate) struct MarkState {
     capped: bool,
     listed_revision: Option<u64>,
     selected: Option<MarkId>,
+    /// The comment in the editor and the words it was last given.
+    edited: Option<(MarkId, String)>,
     /// Marked areas never move, so what they cover is read once.
     excerpts: HashMap<MarkId, String>,
     /// Per page: which marks it shows, in which colours.
@@ -496,10 +498,18 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
         ui.set_cards(Rc::new(VecModel::from(rows)).into());
     }
     ui.set_capped(state.capped);
-    let text = index.map_or("", |i| state.list[i].text.as_str());
-    if ui.get_draft() != text {
-        ui.set_draft(text.into());
+    let edited = index.map(|i| (state.list[i].id, state.list[i].text.clone()));
+    // Words typed since then are only on the screen, so they are never replaced.
+    let typing = edited.is_some()
+        && edited == state.edited
+        && edited.as_ref().is_some_and(|(_, text)| ui.get_draft() != *text);
+    if !typing {
+        let text = edited.as_ref().map_or("", |(_, text)| text.as_str());
+        if ui.get_draft() != text {
+            ui.set_draft(text.into());
+        }
     }
+    session.markup.edited = edited;
     ui.set_selected(index.map_or(-1, |i| i as i32));
     ui.set_version(ui.get_version().wrapping_add(1));
     if more {
@@ -513,7 +523,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
 }
 
 /// What a person asked for, kept while a question about a signed file is open.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Action {
     Selection(i32),
     Area(usize, i32, (f32, f32), (f32, f32)),
@@ -579,6 +589,18 @@ fn warning(notice: EditNotice, pages: bool, compact: bool, rtl: bool) -> &'stati
     }
 }
 
+/// Said after a comment took its replies with it.
+fn replies_gone(n: usize, rtl: bool) -> String {
+    match (rtl, n) {
+        (false, 1) => "The comment and its reply were deleted. Undo brings them back.".into(),
+        (false, n) => format!("The comment and its {n} replies were deleted. Undo brings them back."),
+        (true, 1) => "حُذف التعليق مع الرد عليه. يعيدهما «تراجع».".into(),
+        (true, 2) => "حُذف التعليق مع ردّين عليه. يعيدها «تراجع».".into(),
+        (true, 3..=10) => format!("حُذف التعليق مع {n} ردود عليه. يعيدها «تراجع»."),
+        (true, n) => format!("حُذف التعليق مع {n} ردًّا عليه. يعيدها «تراجع»."),
+    }
+}
+
 fn failure(err: &Error, rtl: bool) -> String {
     match err {
         Error::EncryptionUnsupported(_) => refusal(EditNotice::Protected, rtl).to_string(),
@@ -600,14 +622,29 @@ pub(crate) struct Parts {
 struct Desk {
     parts: Parts,
     weak: slint::Weak<ViewerWindow>,
-    pending: RefCell<Option<Action>>,
+    /// What waits for the answer, in the order it was asked for.
+    pending: RefCell<Vec<Action>>,
     /// The person was told what comments do to the signatures of this file.
     told: Cell<bool>,
 }
 
 impl Desk {
+    /// Keep `action` until the open question is answered.
+    fn wait(&self, action: Action) {
+        let mut pending = self.pending.borrow_mut();
+        let known = pending.iter().position(|old| match (old, &action) {
+            (Action::Text(old, _), Action::Text(new, _)) => old == new,
+            (Action::Save(..), Action::Save(..)) => true,
+            (old, new) => old == new,
+        });
+        match known {
+            Some(i) => pending[i] = action,
+            None => pending.push(action),
+        }
+    }
+
     fn ask(&self, win: &ViewerWindow, action: Action, question: &str, answer: &str) {
-        *self.pending.borrow_mut() = Some(action);
+        self.wait(action);
         let ui = win.global::<Markup>();
         ui.set_question_action(answer.into());
         ui.set_question(question.into());
@@ -615,10 +652,23 @@ impl Desk {
 
     /// Do what was asked, after saying what it does to a signed file.
     fn request(&self, action: Action) {
+        // Showing the change would empty the editor.
+        if !matches!(action, Action::Text(..)) {
+            self.commit();
+        }
+        self.request_now(action);
+    }
+
+    fn request_now(&self, action: Action) {
         let Some(win) = self.weak.upgrade() else {
             return;
         };
         if self.parts.installing.load(Ordering::SeqCst) {
+            return;
+        }
+        // The question already open covers this too, and a save must not overtake it.
+        if !self.pending.borrow().is_empty() {
+            self.wait(action);
             return;
         }
         let rtl = win.get_rtl();
@@ -673,6 +723,7 @@ impl Desk {
         let mut s = self.parts.state.borrow_mut();
         let before = s.edit.was_repaired();
         let mut placed = false;
+        let mut replies = 0;
         let result = match &action {
             Action::Selection(tool) => tool_kind(*tool).map_or(Ok(false), |kind| {
                 s.mark_selection(kind, ink(*tool), &author)
@@ -688,7 +739,10 @@ impl Desk {
             }
             Action::Recolor(id, color) => s.edit.edit_mark(*id, Some(*color), None, &pdf_date()),
             Action::Text(id, text) => s.edit.edit_mark(*id, None, Some(text), &pdf_date()),
-            Action::Remove(id) => s.edit.delete_mark(*id).map(|()| true),
+            Action::Remove(id) => {
+                replies = s.edit.replies(*id).len();
+                s.edit.delete_mark(*id).map(|()| true)
+            }
             Action::Save(..) => Ok(false),
         };
         match result {
@@ -696,6 +750,9 @@ impl Desk {
                 win.set_error_text("".into());
                 if changed {
                     (self.parts.refresh)(win, &mut s);
+                }
+                if replies > 0 {
+                    win.set_status(replies_gone(replies, rtl).into());
                 }
                 if s.edit.was_repaired() && !before {
                     win.set_status(
@@ -737,7 +794,7 @@ impl Desk {
             })
         };
         if let Some(id) = changed {
-            self.request(Action::Text(id, draft));
+            self.request_now(Action::Text(id, draft));
         }
     }
 
@@ -771,7 +828,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     let desk = Rc::new(Desk {
         parts,
         weak: win.as_weak(),
-        pending: RefCell::new(None),
+        pending: RefCell::new(Vec::new()),
         told: Cell::new(false),
     });
 
@@ -869,7 +926,6 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     });
     let d = Rc::clone(&desk);
     ui.on_recolor(move |row, color| {
-        d.commit();
         let Some(win) = d.weak.upgrade() else { return };
         let color = win
             .global::<Markup>()
@@ -900,22 +956,23 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     ui.on_answer(move |answer| {
         let Some(win) = d.weak.upgrade() else { return };
         win.global::<Markup>().set_question("".into());
-        let Some(action) = d.pending.borrow_mut().take() else {
-            return;
-        };
-        match (answer, action) {
-            (0, Action::Text(..)) => {
+        let mut waiting = d.pending.take().into_iter();
+        if answer == 0 {
+            if waiting.any(|a| matches!(a, Action::Text(..))) {
                 // Put the old words back, or the same question returns.
                 let mut s = d.parts.state.borrow_mut();
+                s.markup.edited = None;
                 sync(&win, &mut s);
             }
-            (0, _) => {}
-            (_, action) => {
-                if !matches!(action, Action::Save(..)) {
-                    d.told.set(true);
-                }
-                d.run(&win, action);
-            }
+            return;
+        }
+        let Some(first) = waiting.next() else { return };
+        if !matches!(first, Action::Save(..)) {
+            d.told.set(true);
+        }
+        d.run(&win, first);
+        for action in waiting {
+            d.request_now(action);
         }
     });
     let d = Rc::clone(&desk);
@@ -930,7 +987,6 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     });
     let d = Rc::clone(&desk);
     win.on_organize_save(move |compact, decrypt| {
-        d.commit();
         d.request(Action::Save(compact, decrypt));
     });
     let d = Rc::clone(&desk);
