@@ -593,5 +593,5 @@ fn a_large_picture_is_made_smaller_and_keeps_its_ink() {
     assert_eq!((image.width, image.height), (1334, 400));
     assert!(image.pixels.iter().all(|v| *v == 0));
     let alpha = image.alpha.as_ref().unwrap();
-    assert!(alpha.iter().any(|a| *a > 60) && alpha.iter().any(|a| *a == 0));
+    assert!(alpha.iter().any(|a| *a > 60) && alpha.contains(&0));
 }

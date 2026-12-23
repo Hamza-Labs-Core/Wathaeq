@@ -541,15 +541,14 @@ fn a_refused_picture_is_a_grey_box_on_a_readable_page() {
         }
         pdf.stream(Ref::new(4), content);
         if own_image {
-            // Bytes that are not what they claim to be.
-            let mut img = pdf.stream(Ref::new(5), b"broken");
+            // Far more pixels than any page may hold.
+            let mut img = pdf.stream(Ref::new(5), b"\0");
             img.pair(Name(b"Type"), Name(b"XObject"));
             img.pair(Name(b"Subtype"), Name(b"Image"));
-            img.pair(Name(b"Width"), 100i32);
-            img.pair(Name(b"Height"), 100i32);
+            img.pair(Name(b"Width"), 60_000i32);
+            img.pair(Name(b"Height"), 60_000i32);
             img.pair(Name(b"ColorSpace"), Name(b"DeviceGray"));
             img.pair(Name(b"BitsPerComponent"), 8i32);
-            img.pair(Name(b"Filter"), Name(b"FlateDecode"));
         }
         Document::open(pdf.finish(), Limits::attachment()).unwrap()
     };
