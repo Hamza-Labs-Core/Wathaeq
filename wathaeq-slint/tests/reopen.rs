@@ -22,8 +22,7 @@ use wathaeq_slint::{
     update::{parse_release_public_key, saved_as, UpdateBackend, RELEASE_PUB_HEX},
     window_after_update, window_editable_with_update_backend,
     window_locked_editable_with_update_backend, CloseAnswer, CloseQuestion, ExportTarget, Markup,
-    PageView,
-    Session, ViewerWindow,
+    PageView, Session, ViewerWindow,
 };
 
 /// What a window process should do: its part, its name, the test folder and the file it opens,
@@ -212,6 +211,12 @@ fn obey(ui: &ViewerWindow, order: &str) {
         "unlock" => ui.invoke_unlock_password(rest[0].into()),
         "edit" => ui.invoke_organize_insert_blank(),
         "note" => {
+            let marks = ui.global::<Markup>();
+            marks.invoke_place_note(0, 520., 300.);
+            ui.invoke_organize_save(false, false);
+            marks.set_draft("Still being typed".into());
+        }
+        "reword" => {
             ui.global::<Markup>().invoke_select(0);
             ui.global::<Markup>().set_draft("new words".into());
         }
@@ -628,6 +633,22 @@ fn any_cancel_keeps_every_window_and_its_changes() {
     app.until("later", &["pages=0", "error=[]"]);
 }
 
+#[test]
+fn a_note_still_being_typed_is_asked_about() {
+    let Some(mut app) = app("note") else {
+        return;
+    };
+    app.open("a", "a.pdf");
+    app.open("b", "عقد جديد.pdf");
+    app.tell("b", "note");
+    app.until("b", &["dirty=false", "error=[]"]);
+    app.update_from("a");
+    app.until("b", &["asked=true", "dirty=true"]);
+    app.tell("b", "cancel");
+    app.until("a", &["frozen=false"]);
+    app.all_open();
+}
+
 /// A page with a note, certified so that any change breaks the certification.
 fn certified() -> Vec<u8> {
     let objects = [
@@ -653,12 +674,12 @@ fn certified() -> Vec<u8> {
 }
 
 #[test]
-fn a_note_being_typed_is_settled_before_the_update_goes_on() {
-    let Some(mut app) = app("note") else { return };
+fn a_comment_that_breaks_a_certification_is_answered_before_the_update() {
+    let Some(mut app) = app("certified") else { return };
     std::fs::write(app.root.join("certified.pdf"), certified()).unwrap();
     app.open("a", "a.pdf");
     app.open("b", "certified.pdf");
-    app.tell("b", "note");
+    app.tell("b", "reword");
     app.update_from("a");
     // First what the comment breaks, then whether to save it.
     app.until("b", &["waits=true", "asked=false", "dirty=false"]);
