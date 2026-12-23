@@ -108,7 +108,8 @@ pub struct HeaderFooterConfig {
     pub margin_y: f32,
     /// Optional explicit 0-based page indices (`None` = all pages).
     pub pages: Option<Vec<usize>>,
-    /// Starting logical page number for `<<Page>>` (default `1`).
+    /// Number of the first page of the document for `<<Page>>` (default `1`). Numbers that
+    /// start further on count back from there, wrapping below zero.
     pub start_page_num: usize,
     /// Document filename substituted for `<<Filename>>`.
     pub filename: String,
@@ -3560,7 +3561,7 @@ pub(crate) fn apply_overlays_to_builder(
                     let geom = page_visual_geometry(builder, pid, base_xref, limits.max_depth);
                     let w = geom.vis_w;
                     let h = geom.vis_h;
-                    let page_num = cfg.start_page_num + idx;
+                    let page_num = cfg.start_page_num.wrapping_add(idx);
 
                     let (hl_raw, hr_raw) = if cfg.rtl {
                         (&cfg.header_right, &cfg.header_left)

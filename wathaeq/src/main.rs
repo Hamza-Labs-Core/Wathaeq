@@ -30,6 +30,7 @@
 
 mod edited_copy;
 mod open_files;
+mod parts;
 mod signing;
 
 use edited_copy::EditedCopy;
@@ -2022,6 +2023,7 @@ fn run() -> ExitCode {
             Ok((win, tabs)) => {
                 signing::wire(&win);
                 open_files::wire(&win, &tabs);
+                tabs.set_parts_writer(Arc::new(parts::BesideSource));
                 let shown = Rc::downgrade(&tabs);
                 ask_before_replacing_images(&win, move || shown.upgrade()?.path());
                 win.set_app_menu(cfg!(target_os = "macos"));

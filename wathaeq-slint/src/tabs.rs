@@ -7,13 +7,14 @@ use super::{
     bind_session, markup, read_bounded_local_file,
     update::{saved_as, take_saved_as, WindowUpdaterBinding},
     CloseQuestion, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, SaveSink,
-    Session, Signing, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
+    Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
 };
 use slint::{ComponentHandle, VecModel, Weak};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use wathaeq_core::{Error, Limits};
 
 type Save = Rc<dyn Fn(Vec<u8>, bool, &[PathBuf]) -> Result<String, String>>;
@@ -263,6 +264,26 @@ impl TabSet {
             if self.tabs.borrow().len() == left {
                 return;
             }
+        }
+    }
+
+    pub(crate) fn window(&self) -> Option<ViewerWindow> {
+        self.weak.upgrade()
+    }
+
+    /// Counts the files being written, which an update waits for.
+    pub(crate) fn exports(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.binding.active_exports)
+    }
+
+    /// The file that is showing, unless it is locked or an update is being installed.
+    pub(crate) fn showing(&self) -> Option<(PathBuf, Rc<RefCell<Session>>)> {
+        self.free_window()?;
+        let tabs = self.tabs.borrow();
+        let tab = tabs.get(self.current.get()?)?;
+        match &tab.held {
+            Held::Open(open) => Some((tab.path.clone(), Rc::clone(&open.state))),
+            _ => None,
         }
     }
 
@@ -691,6 +712,10 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     let marks = win.global::<Markup>();
     marks.set_tool(0);
     win.global::<Signing>().set_open(false);
+    // Page numbers written for the last file.
+    let splitting = win.global::<Splitting>();
+    splitting.set_pages("".into());
+    splitting.set_lists("".into());
     let forms = win.global::<Forms>();
     forms.set_available(false);
     forms.set_note("".into());
