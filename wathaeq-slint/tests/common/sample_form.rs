@@ -324,11 +324,16 @@ pub fn after(rtl: bool, level: u8, blanks: usize) -> Vec<u8> {
          /ItalicAngle 0 /Ascent 968 /Descent -251 /CapHeight 700 /StemV 80 /FontFile2 13 0 R >>"
             .into(),
         stream(&format!("/Length1 {}", FONT.len()), FONT),
-        format!(
-            "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
-             /Contents <3000> /ByteRange [0 0 0 0] /Reference [<< /TransformMethod /DocMDP \
-             /TransformParams << /P {level} >> >>] >>"
-        )
+        // A file that is not certified has no signature at all.
+        if level == 0 {
+            "null".into()
+        } else {
+            format!(
+                "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
+                 /Contents <3000> /ByteRange [0 0 0 0] /Reference [<< /TransformMethod /DocMDP \
+                 /TransformParams << /P {level} >> >>] >>"
+            )
+        }
         .into(),
     ];
     assert_eq!(objects.len() + 1, widgets);
