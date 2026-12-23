@@ -24,6 +24,7 @@ pub mod overlay;
 pub mod pages;
 pub mod preflight;
 pub mod search;
+pub mod sign_picture;
 pub mod security;
 pub mod signature;
 pub mod text;
@@ -47,6 +48,7 @@ pub use limits::Limits;
 pub use marks::{
     EditNotice, Mark, MarkId, MarkKind, NewMark, Quad, MAX_MARK_TEXT, NOTE_SIZE,
 };
+pub use sign_picture::{stroke_commands, SignPicture};
 pub use outline::{EmbeddedFile, OutlineItem};
 pub use overlay::{
     apply_bates_batch, count_wathaeq_overlays, expand_overlay_tokens, gregorian_to_hijri,
