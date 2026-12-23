@@ -93,6 +93,13 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
         let page = win.get_current_page().max(1) - 1;
         show(&win, &mut state.borrow_mut());
         win.invoke_jump(page, 0.0);
+        // The list places its rows by their old height once more, so go there again after that.
+        let weak = win.as_weak();
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            if let Some(win) = weak.upgrade() {
+                win.invoke_jump(page, 0.0);
+            }
+        });
     });
 }
 
