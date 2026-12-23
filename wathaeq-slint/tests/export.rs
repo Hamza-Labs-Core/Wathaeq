@@ -363,14 +363,15 @@ fn arabic_starts_from_the_right() {
             assert!(before(sidebar, search));
             assert!(before(search, name("About Wathaeq", "حول وثائق")));
             assert!(before(
-                name("Previous page", "الصفحة السابقة"),
-                name("Next page", "الصفحة التالية")
+                name("Previous page (PgUp)", "الصفحة السابقة (PgUp)"),
+                name("Next page (PgDn)", "الصفحة التالية (PgDn)")
             ));
 
             ui.set_organize_mode(true);
             pump();
-            assert!(before(name("Select pages", "تحديد صفحات"), name("Undo", "تراجع")));
-            assert!(before(name("Undo", "تراجع"), name("Save", "حفظ")));
+            let undo = name("Undo (Ctrl+Z)", "تراجع (Ctrl+Z)");
+            assert!(before(name("Select pages", "تحديد صفحات"), undo));
+            assert!(before(undo, name("Redo (Ctrl+Y)", "إعادة (Ctrl+Y)")));
             let (left, y, width) = widest(ui.window(), name("Opacity", "درجة العتامة"));
             assert!(width > 100., "{width}");
             tap(ui.window(), (left + 12., y));
