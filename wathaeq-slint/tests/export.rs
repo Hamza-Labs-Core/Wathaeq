@@ -332,7 +332,7 @@ fn about_shows_the_version_and_copies_it() {
     });
 }
 
-/// `retina-{ar,en}-close-{dark,light}.png`, made on CI beside the other pictures.
+/// `retina-{ar,en}-export-{dark,light}.png`, made on CI beside the other pictures.
 #[test]
 #[ignore = "writes pictures to WATHAEQ_SHOTS"]
 fn screenshots() {
