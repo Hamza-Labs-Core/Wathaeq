@@ -48,6 +48,30 @@ def distance(a, b):
     return row[-1]
 
 
+def matched(gold, lines):
+    """The line read for each printed one, in page order. Lines may be split or joined."""
+    if len(gold) == len(lines):
+        return lines
+    # cost[i][j]: the first i printed lines against the first j lines read. A printed line
+    # without a partner costs its length; a line read without a partner costs nothing.
+    cost = [[0] * (len(lines) + 1)]
+    for g in gold:
+        above, row = cost[-1], [cost[-1][0] + len(g)]
+        for j, line in enumerate(lines):
+            row.append(min(above[j] + distance(line, g), above[j + 1] + len(g), row[j]))
+        cost.append(row)
+    out, j = [], len(lines)
+    for i in range(len(gold), 0, -1):
+        while j and cost[i][j] == cost[i][j - 1]:
+            j -= 1
+        if j and cost[i][j] == cost[i - 1][j - 1] + distance(lines[j - 1], gold[i - 1]):
+            j -= 1
+            out.append(lines[j])
+        else:
+            out.append('')
+    return out[::-1]
+
+
 def read(exe, files):
     def part(i):
         listing = CORPUS / f'{Path(exe).stem}-{i}.txt'
@@ -157,9 +181,7 @@ def main():
         gone = (letters(a) & letters(gold[f])) - letters(b)
         if gone:
             missing.append(f"- {name_of[f]} · {Path(f).name}: `{''.join(sorted(gone.elements()))}`")
-        if len(a) != len(gold[f]) or len(b) != len(gold[f]):
-            closest = lambda lines, line: min(lines or [''], key=lambda x: distance(x, line))
-            a, b = ([closest(x, line) for line in gold[f]] for x in (a, b))
+        a, b = matched(gold[f], a), matched(gold[f], b)
         for line, x, y in zip(gold[f], a, b):
             dx, dy = distance(x, line), distance(y, line)
             row['lines'] += 1
@@ -225,6 +247,10 @@ def main():
     if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
         Path(summary).write_text(report, encoding='utf8')
     Path('reading-order.md').write_text(report, encoding='utf8')
+    # Every line that is still not exact, to choose the next fix from.
+    Path('not-exact.tsv').write_text(
+        ''.join(f'{name}\t{kind}\t{line}\t{y}\n' for (name, kind), rows in wrong.items() for line, y in rows),
+        encoding='utf8')
     sys.exit(fail)
 
 

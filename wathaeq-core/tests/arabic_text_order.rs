@@ -1308,6 +1308,44 @@ fn split_strings_do_not_separate_a_name_from_its_number() {
 }
 
 #[test]
+fn an_amount_drawn_apart_from_its_currency_is_read_first() {
+    for (strings, logical) in [
+        (&["ديدج ", "EUR", " ", "86", " باتك"][..], "كتاب 86 EUR جديد"),
+        (&["ديدج ", "USD", " ", "2,450", " باتك"], "كتاب 2,450 USD جديد"),
+        (&["ديدج ", "SAR", " ", "2029"], "2029 SAR جديد"),
+        // One string is read as it stands.
+        (&["ديدج ", "SAR 2,340.50", " باتك"], "كتاب SAR 2,340.50 جديد"),
+        // Every word is drawn apart, so the lone space proves nothing.
+        (&["ديدج", " ", "SAR", " ", "2,340.50", " ", "باتك"], "كتاب SAR 2,340.50 جديد"),
+    ] {
+        assert_reads(&chrome_line(strings), logical);
+    }
+    // A currency in a colour of its own was split for the colour.
+    let mut font = GlyphBuilder::new();
+    let mut ops = String::from("BT /F1 12 Tf ");
+    let mut x = 100;
+    for (text, colour) in [("ديدج ", "0 g"), ("SAR", "1 0 0 rg"), (" ", "0 g"), ("250", "1 0 0 rg"), (" باتك", "0 g")] {
+        let codes: String =
+            text.chars().map(|c| format!("{:02X}", font.code_for(&c.to_string(), 500))).collect();
+        let show = format!("{colour} 1 0 0 1 {x} 710 Tm <{codes}> Tj ");
+        ops += &if colour == "0 g" && text != " " { format!("/ReversedChars BMC {show}EMC ") } else { show };
+        x += 6 * text.chars().count() as i32;
+    }
+    ops += "ET";
+    let doc =
+        Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_reads(&doc, "كتاب SAR 250 جديد");
+}
+
+#[test]
+fn a_quoted_quantity_keeps_its_unit_after_the_number() {
+    for unit in ["ml", "km/h"] {
+        let line = chrome_line(&["\"", unit, " ", "4", "\" باتك"]);
+        assert_reads(&line, &format!("كتاب \"4 {unit}\""));
+    }
+}
+
+#[test]
 fn a_number_reads_after_the_arabic_name_or_before_the_list_item() {
     for (strings, logical) in [
         (&["Name: ", "25", " ,ملق"][..], "Name: قلم, 25"),
@@ -1494,6 +1532,18 @@ fn lam_and_alef_drawn_in_one_place_read_in_order() {
     let doc =
         Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
     assert_reads(&doc, "لب 6 - 2");
+    // The space on the last star of "* لب *" is the only one there.
+    let mut font = GlyphBuilder::new();
+    let mut code = |ch: &str| font.code_for(ch, 500);
+    let (space, star, lam, beh) = (code(" "), code("*"), code("ل"), code("ب"));
+    let ops = format!(
+        "BT /F1 12 Tf 1 0 0 1 130 710 Tm <{star:02X}> Tj 1 0 0 1 124 710 Tm <{space:02X}> Tj \
+         1 0 0 1 112 710 Tm <{beh:02X}{lam:02X}> Tj \
+         1 0 0 1 100 710 Tm [<{space:02X}> 500 <{star:02X}>] TJ ET"
+    );
+    let doc =
+        Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_reads(&doc, "* لب *");
 }
 
 #[test]

@@ -327,6 +327,8 @@ struct RawCluster {
     is_mark: bool,
     is_actual_text: bool,
     in_reversed_chars: bool,
+    /// Font and colour, to compare with other glyphs.
+    style: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -477,6 +479,7 @@ pub(crate) fn extract_page_text(
         mc_context_seq: 0,
         run_seq: 0,
         last_fill_sig: None,
+        style: 0,
     };
 
     interpret_page(page, &mut ctx, &mut device);
@@ -516,6 +519,8 @@ struct TextExtractorDevice<'c> {
     mc_context_seq: u64,
     run_seq: usize,
     last_fill_sig: Option<RunSig>,
+    /// The style of the string being drawn.
+    style: u64,
 }
 
 impl TextExtractorDevice<'_> {
@@ -572,6 +577,7 @@ impl TextExtractorDevice<'_> {
             is_mark,
             is_actual_text,
             in_reversed_chars: self.reversed_chars_depth > 0,
+            style: self.style,
         });
     }
 
@@ -1467,10 +1473,18 @@ fn may_cover_a_space(c: &RawCluster) -> bool {
 /// and a space with the last letter of a word. By position alone their order is a
 /// coin toss; the drawing order, from left to right, settles it. The real space is
 /// drawn apart, so that space is one too many beside it or beside touching text.
+/// On a symbol, as before the last star of "* \u{628} *", it can be the only space there is.
 /// The two dots of a yeh can be spaces as well, far narrower than a real one.
 fn order_overlapping_glyphs(items: &mut Vec<RawCluster>) {
     let blank = |c: &RawCluster| c.text.trim().is_empty();
     let arabic = |c: &RawCluster| classify_cluster(&c.text) == ClusterKind::Rtl;
+    // Whether the space on a symbol is the one that is seen between it and the word on its right.
+    let only = |symbol: &RawCluster, after: Option<&RawCluster>| {
+        !arabic(symbol)
+            && after.is_some_and(|c| {
+                arabic(c) && c.rect.x - (symbol.rect.x + symbol.rect.w) > symbol.font_size * 0.1
+            })
+    };
     for i in 1..items.len() {
         let (a, b) = (&items[i - 1], &items[i]);
         // "\u{634}\u{631}" can be one shape, with a letter of no width inside the other.
@@ -1485,12 +1499,16 @@ fn order_overlapping_glyphs(items: &mut Vec<RawCluster>) {
             items.swap(i - 1, i);
             continue;
         }
+        if on_top_of(a, b) && only(b, items.get(i + 1)) {
+            items.swap(i - 1, i);
+            continue;
+        }
         if a.run_id == b.run_id
             && a.stream_idx == b.stream_idx + 1
             && !a.in_reversed_chars
             && b.rect.x - a.rect.x < a.font_size * 0.05
             && may_cover_a_space(a)
-            && (b.text == " "
+            && ((b.text == " " && !only(a, items.get(i + 1)))
                 || (a.text.starts_with('\u{644}')
                     && b.text.starts_with(['\u{622}', '\u{623}', '\u{625}', '\u{627}'])))
         {
@@ -2103,7 +2121,10 @@ fn bracket_faults(text: &[char]) -> (usize, usize) {
 
 /// Count the units that stand before their number, as in "kg 12".
 fn units_before_numbers(text: &str) -> usize {
-    let words: Vec<&str> = text.split_whitespace().collect();
+    // Without the mark that opens a quotation, as in "\"4 ml\"".
+    let opens = ['"', '\'', '\u{ab}', '\u{bb}', '\u{201c}', '\u{201d}', '\u{2018}', '\u{2019}'];
+    let words: Vec<&str> =
+        text.split_whitespace().map(|w| w.trim_start_matches(opens)).collect();
     let number = |w: &str| w.chars().next().is_some_and(|c| char_class(c) == BidiClass::EN);
     (1..words.len())
         .filter(|&i| {
@@ -2318,14 +2339,23 @@ const CURRENCY_CODES: [&str; 12] = [
     "SAR", "USD", "EUR", "GBP", "AED", "EGP", "KWD", "QAR", "BHD", "OMR", "JOD", "MAD",
 ];
 
-/// Whether the space at `at` belongs to a price such as "250 SAR" that fills a
-/// table cell, shown as "SAR 250". A producer that marks its reversed spans
-/// draws that space on its own, and "SAR 250" as one string.
+/// Whether the space at `at` belongs to a price such as "250 SAR", shown as
+/// "SAR 250" in Arabic text. A producer that marks its reversed spans draws that
+/// space on its own, and "SAR 250" as one string. The price fills a table cell, or
+/// it stands between marked Arabic strings in one font and colour: a producer that
+/// draws every styled word apart leaves the spaces on both sides unmarked.
 fn is_price_space(items: &[RawCluster], at: usize) -> bool {
     if at < 3 || at + 1 >= items.len() || !items[at].text.trim().is_empty() {
         return false;
     }
     let code: String = items[at - 3..at].iter().map(|c| c.text.as_str()).collect();
+    if !CURRENCY_CODES.contains(&code.as_str())
+        || items[at - 1].run_id == items[at].run_id
+        || items[at + 1].run_id == items[at].run_id
+        || classify_cluster(&items[at + 1].text) != ClusterKind::Num
+    {
+        return false;
+    }
     let far = |a: &RawCluster, b: &RawCluster| {
         b.rect.x - (a.rect.x + a.rect.w) > a.font_size.max(b.font_size)
     };
@@ -2334,13 +2364,17 @@ fn is_price_space(items: &[RawCluster], at: usize) -> bool {
         .take_while(|c| c.run_id == items[at + 1].run_id)
         .count();
     let end = at + 1 + amount;
-    CURRENCY_CODES.contains(&code.as_str())
-        && items[at - 1].run_id != items[at].run_id
-        && items[at + 1].run_id != items[at].run_id
-        && classify_cluster(&items[at + 1].text) == ClusterKind::Num
-        && (at == 3 || far(&items[at - 4], &items[at - 3]))
-        && end < items.len()
-        && far(&items[end - 1], &items[end])
+    let before = at.checked_sub(4).map(|i| &items[i]);
+    let after = items.get(end);
+    let cell_starts = before.is_none_or(|c| far(c, &items[at - 3]));
+    let cell_ends = after.is_some_and(|c| far(&items[end - 1], c));
+    let marked = |c: Option<&RawCluster>| c.is_some_and(|c| c.in_reversed_chars);
+    let one_style = [at - 1, at + 1].iter().all(|&i| items[i].style == items[at].style);
+    (cell_starts && cell_ends)
+        || (one_style
+            && (marked(before) || marked(after))
+            && (marked(before) || cell_starts)
+            && (marked(after) || cell_ends || after.is_none()))
 }
 
 /// Number the table cells of a line: text a full letter height apart.
@@ -3540,8 +3574,10 @@ impl Device<'_> for TextExtractorDevice<'_> {
         if glyphs.is_empty() {
             return;
         }
+        let colour = self.solid(&props);
+        self.style = run_style(&*glyphs[0], colour);
         if !matches!(mode, DrawMode::Invisible) {
-            if let Some(rgb) = self.solid(&props) {
+            if let Some(rgb) = colour {
                 let (mut bounds, _, em) = run_bounds(props.transform, glyphs);
                 bounds.x -= em * 0.25;
                 bounds.w += em;
@@ -3717,6 +3753,19 @@ fn text_hash(text: &str) -> u64 {
     text.bytes().fold(0xcbf29ce484222325, |h, byte| {
         (h ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     })
+}
+
+/// A number that differs between two fonts or two colours.
+fn run_style(glyph: &Glyph<'_>, colour: Option<[u8; 3]>) -> u64 {
+    let font = match glyph {
+        Glyph::Outline(glyph) => {
+            let key = glyph.identifier().font_key();
+            (key as u64) ^ ((key >> 64) as u64)
+        }
+        Glyph::Type3(_) => 0,
+    };
+    let colour = colour.map_or(u64::MAX, |[r, g, b]| u64::from(u32::from_be_bytes([0, r, g, b])));
+    font.rotate_left(17) ^ colour.wrapping_mul(0x9e3779b185ebca87)
 }
 
 fn compute_run_sig(
@@ -4319,7 +4368,7 @@ mod tests {
                 text: ch.to_string(),
                 rect: Rect { x: i as f32 * 6., y: 0., w: 6., h: 12. },
                 baseline_y: 10., font_size: 12., char_space: 0., stream_idx: i,
-                run_id: 1, is_mark: false, is_actual_text: false, in_reversed_chars: false,
+                run_id: 1, is_mark: false, is_actual_text: false, in_reversed_chars: false, style: 0,
             }).collect();
             assert_eq!(plain_run_direction(&items), rtl);
         }

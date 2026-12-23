@@ -104,7 +104,9 @@ jobs:
         if: always()
         with:
           name: reading-order
-          path: reading-order.md
+          path: |
+            reading-order.md
+            not-exact.tsv
   wasm32-check:
     runs-on: ubuntu-latest
     steps:
