@@ -11,6 +11,7 @@ import {
     SignatureEntry,
     WathaeqViewer,
 } from "viewer.slint";
+import { CloseBar, CloseQuestion, CloseAnswer } from "close.slint";
 import { Markup, MarkBox, MarkCard } from "markup.slint";
 import {
     TitleBar, ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
@@ -19,7 +20,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, CloseQuestion, CloseAnswer }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -238,9 +239,12 @@ export component ViewerWindow inherits Window {
     callback drain-export();
     // Fill in the rest of the comment list.
     callback refresh-comments();
-    // Closing with unsaved changes asks first, unless the person chose to drop them.
-    callback ask-before-close();
-    in-out property <bool> discard-changes: false;
+    // Before the window asks about unsaved changes: take in the comment being typed, and say
+    // what saving does to a signed file.
+    callback finish-typing();
+    pure callback save-warning() -> string;
+    // Save as the close question was answered. The warning was part of that question.
+    callback save-answered(bool, bool);
     pure callback raster <=> view.raster;
     pure callback partial <=> view.partial;
     pure callback highlights <=> view.highlights;
@@ -289,6 +293,10 @@ export component ViewerWindow inherits Window {
     callback export-images-requested(int, int, bool, bool);
 
     forward-focus: view;
+
+    // Saved or undone while the question was open: nothing is left to ask about.
+    private property <bool> has-changes: root.dirty;
+    changed has-changes => { if !self.has-changes { CloseQuestion.open = false; } }
 
     // Explicit geometry rather than a layout, so the viewer's own minimum sizes never
     // constrain the window. Ctrl+K opens the command field wherever focus is.
@@ -423,13 +431,23 @@ export component ViewerWindow inherits Window {
                 background: transparent;
             }
         }
+        close-bar := CloseBar {
+            x: 0px;
+            y: banner-scope.y + banner-scope.height;
+            width: root.width;
+            typing: root.inline-editor-focused;
+        }
         view-scope := FocusScope {
             x: 0px;
-            y: (root.custom-chrome ? Tokens.titlebar-height : 0px) + update-banner.height;
+            y: close-bar.y + close-bar.height;
             width: root.width;
             height: max(0px, root.height - self.y);
             forward-focus: view;
             capture-key-pressed(e) => {
+                if CloseQuestion.open && e.text == Key.Escape {
+                    CloseQuestion.answer(CloseAnswer.cancel);
+                    return accept;
+                }
                 if root.inline-editor-focused || TextInputInterface.text-input-focused {
                     return reject;
                 }

@@ -16,7 +16,7 @@ use std::{
 use wathaeq_core::{encode_png, Limits, MarkKind};
 use wathaeq_slint::{
     update::{parse_release_public_key, UpdateBackend, RELEASE_PUB_HEX},
-    window_editable_with_update_backend, Markup, Session, ViewerWindow,
+    window_editable_with_update_backend, CloseAnswer, CloseQuestion, Markup, Session, ViewerWindow,
 };
 
 type UiJob = Box<dyn FnOnce() + Send>;
@@ -353,26 +353,34 @@ fn a_certified_file_says_what_a_comment_breaks_before_anything_changes() {
 }
 
 #[test]
-fn closing_with_unsaved_changes_asks_first() {
+fn closing_asks_about_comments_and_about_the_signature() {
     on_ui_thread(|| {
+        let close = |ui: &ViewerWindow| ui.window().dispatch_event(WindowEvent::CloseRequested);
         let (ui, saved) = window(agreement("en"), "Agreement.pdf", false);
-        let marks = ui.global::<Markup>();
-        marks.invoke_free(0, 1, 20., 20., 90., 40.);
-        let close = || ui.window().dispatch_event(WindowEvent::CloseRequested);
-        close();
+        ui.global::<Markup>()
+            .invoke_free(0, 1, 20., 20., 90., 40.);
+        close(&ui);
         assert!(ui.window().is_visible());
-        assert!(marks.get_question().contains("before closing"));
-        marks.invoke_answer(0);
-        assert!(ui.window().is_visible() && saved.borrow().is_empty());
-        close();
-        marks.invoke_answer(1);
+        let question = ui.global::<CloseQuestion>();
+        assert!(question.get_open() && question.get_warning().is_empty());
+        question.invoke_answer(CloseAnswer::Save);
         assert_eq!(saved.borrow().len(), 1);
         wait_until("closed window", || !ui.window().is_visible());
 
-        // Nothing changed, nothing asked.
-        let (ui, _) = window(agreement("en"), "Agreement.pdf", false);
-        ui.window().dispatch_event(WindowEvent::CloseRequested);
-        assert!(!ui.window().is_visible());
+        // One question, not two, for a certified file.
+        let (ui, saved) = window(certified(), "Certified.pdf", false);
+        let marks = ui.global::<Markup>();
+        marks.invoke_free(0, 1, 20., 20., 90., 40.);
+        marks.invoke_answer(1);
+        ui.set_save_compact(true);
+        close(&ui);
+        let question = ui.global::<CloseQuestion>();
+        assert!(question.get_open());
+        assert!(question.get_warning().contains("compact save"));
+        question.invoke_answer(CloseAnswer::Save);
+        assert_eq!(marks.get_question(), "");
+        assert_eq!(saved.borrow().len(), 1);
+        wait_until("closed window", || !ui.window().is_visible());
     });
 }
 
@@ -432,16 +440,12 @@ fn screenshots() {
             for (theme, dark) in [("dark", true), ("light", false)] {
                 ui.set_dark(dark);
                 paper.set_choice(if dark { 1 } else { -1 });
-                // Draw, let the page worker finish, draw again until nothing moves.
-                let mut last = Vec::new();
-                let mut same = 0;
-                wait_until("steady picture", || {
-                    let shot = ui.window().take_snapshot().unwrap();
-                    same = if shot.as_bytes() == last { same + 1 } else { 0 };
-                    last = shot.as_bytes().to_vec();
-                    std::thread::sleep(Duration::from_millis(60));
-                    same > 4
-                });
+                // Drawing asks the page worker for pages; draw again until they are in.
+                for _ in 0..15 {
+                    ui.window().take_snapshot().unwrap();
+                    pump();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 let shot = ui.window().take_snapshot().unwrap();
                 if dark {
                     let page = maktab_kit::paper::THEMES[0].page;

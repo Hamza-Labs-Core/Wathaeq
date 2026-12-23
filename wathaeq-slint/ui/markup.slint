@@ -60,7 +60,6 @@ export global Markup {
     in property <string> question: "";
     in property <string> question-action: "";
     // A second answer, when there is one.
-    in property <string> question-other: "";
 
     pure callback boxes(int, int) -> [MarkBox];
     // Mark the selected text, or the current search result, with a tool.
@@ -529,15 +528,6 @@ export component QuestionBar inherits Rectangle {
                 label: Markup.question-action;
                 primary: true;
                 clicked => { Markup.answer(1); }
-            }
-        }
-        if Markup.question-other != "": VerticalLayout {
-            alignment: center;
-            IconLabelButton {
-                icon: EditIcons.delete;
-                label: Markup.question-other;
-                destructive: true;
-                clicked => { Markup.answer(2); }
             }
         }
         VerticalLayout {

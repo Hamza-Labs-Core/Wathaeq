@@ -36,7 +36,8 @@ use wathaeq_slint::{
         validate_output_path_outside_install_dir, UpdateBackend, RELEASE_PUB_HEX,
     },
     window_editable_with_update_backend, window_editable_with_update_backend_and_spawner,
-    window_locked_editable_with_update_backend, KitText, Session, UpdatePhase,
+    window_locked_editable_with_update_backend, CloseAnswer, CloseQuestion, KitText, Session,
+    UpdatePhase,
 };
 
 type UiJob = Box<dyn FnOnce() + Send>;
@@ -1433,11 +1434,12 @@ fn worker_spawn_failure_recovers_synchronously_without_freezing() {
         ui.invoke_organize_insert_blank();
         assert_eq!(ui.get_pages(), 3);
 
-        // CloseRequested is NOT blocked after spawn failure recovery! Only the unsaved page
-        // is asked about.
+        // CloseRequested is NOT blocked after spawn failure recovery! Only the unsaved page is
+        // asked about.
         ui.window().dispatch_event(WindowEvent::CloseRequested);
         assert!(ui.window().is_visible());
-        ui.global::<wathaeq_slint::Markup>().invoke_answer(2);
+        ui.global::<CloseQuestion>()
+            .invoke_answer(CloseAnswer::Discard);
         wait_until(Duration::from_secs(5), || !ui.window().is_visible());
 
         let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();

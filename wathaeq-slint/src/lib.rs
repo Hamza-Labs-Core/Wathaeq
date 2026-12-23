@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+mod close;
 mod markup;
 mod paper;
 #[cfg(feature = "test-probe")]
@@ -4089,7 +4090,6 @@ fn bind_session_inner(
             } else {
                 SaveMode::Incremental
             };
-            let mut saved = false;
             if let Some(sink) = &save_sink {
                 let mut s = state.borrow_mut();
                 let written = s
@@ -4103,13 +4103,11 @@ fn bind_session_inner(
                         sync_organizer_ui(w, &s);
                         w.set_error_text("".into());
                         w.set_status(msg.into());
-                        saved = true;
                     }
                     Err(err) => w.set_error_text(err.into()),
                 }
             }
             w.invoke_save_requested(compact);
-            saved
         })
     };
     markup::bind(

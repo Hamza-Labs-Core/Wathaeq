@@ -165,6 +165,9 @@ impl EditNotice {
     }
 }
 
+/// A comment's dictionary, with its object number when it has one.
+type FoundDict = (PdfVal, Option<(u32, u16)>);
+
 #[derive(Debug, Clone)]
 struct Added {
     id: u64,
@@ -687,7 +690,7 @@ fn apply_to_source(
             }
         }
         // The dictionary behind an entry, with its object number when it has one.
-        let read = |val: &PdfVal| -> Result<Option<(PdfVal, Option<(u32, u16)>)>> {
+        let read = |val: &PdfVal| -> Result<Option<FoundDict>> {
             match val {
                 PdfVal::Ref(n, g) => {
                     let id = ObjectIdentifier::new(*n, i32::from(*g));

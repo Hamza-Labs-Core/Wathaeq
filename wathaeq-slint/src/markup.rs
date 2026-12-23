@@ -6,7 +6,7 @@ use super::{
     page_rect_to_view, view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session,
     ViewerWindow,
 };
-use slint::{Color, ComponentHandle, Model, VecModel};
+use slint::{Color, ComponentHandle, Model, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -522,7 +522,6 @@ enum Action {
     Text(MarkId, String),
     Remove(MarkId),
     Save(bool, bool),
-    Close,
 }
 
 /// Why comments cannot be added, for the message bar.
@@ -588,8 +587,8 @@ fn failure(err: &Error, rtl: bool) -> String {
     }
 }
 
-/// Saves the document `(compact, allow decrypt)` and says whether it was written.
-pub(crate) type Saver = Rc<dyn Fn(&ViewerWindow, bool, bool) -> bool>;
+/// Saves the document `(compact, allow decrypt)`.
+pub(crate) type Saver = Rc<dyn Fn(&ViewerWindow, bool, bool)>;
 
 pub(crate) struct Parts {
     pub state: Rc<RefCell<Session>>,
@@ -607,11 +606,10 @@ struct Desk {
 }
 
 impl Desk {
-    fn ask(&self, win: &ViewerWindow, action: Action, question: &str, answer: &str, other: &str) {
+    fn ask(&self, win: &ViewerWindow, action: Action, question: &str, answer: &str) {
         *self.pending.borrow_mut() = Some(action);
         let ui = win.global::<Markup>();
         ui.set_question_action(answer.into());
-        ui.set_question_other(other.into());
         ui.set_question(question.into());
     }
 
@@ -638,18 +636,17 @@ impl Desk {
             Action::Save(compact, _) => {
                 if signed && dirty && (compact || pages || !self.told.get()) {
                     let text = warning(notice, pages, compact, rtl);
-                    self.ask(&win, action, text, go, "");
+                    self.ask(&win, action, text, go);
                     return;
                 }
             }
-            Action::Close => {}
             _ if notice.is_refusal() => {
                 win.set_error_text(refusal(notice, rtl).into());
                 return;
             }
             _ if signed && !self.told.get() => {
                 let text = warning(notice, false, false, rtl);
-                self.ask(&win, action, text, go, "");
+                self.ask(&win, action, text, go);
                 return;
             }
             _ => {}
@@ -692,7 +689,7 @@ impl Desk {
             Action::Recolor(id, color) => s.edit.edit_mark(*id, Some(*color), None, &pdf_date()),
             Action::Text(id, text) => s.edit.edit_mark(*id, None, Some(text), &pdf_date()),
             Action::Remove(id) => s.edit.delete_mark(*id).map(|()| true),
-            Action::Save(..) | Action::Close => Ok(false),
+            Action::Save(..) => Ok(false),
         };
         match result {
             Ok(changed) => {
@@ -906,10 +903,6 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         let Some(action) = d.pending.borrow_mut().take() else {
             return;
         };
-        let close = |win: &ViewerWindow| {
-            win.set_discard_changes(true);
-            win.invoke_chrome("close".into());
-        };
         match (answer, action) {
             (0, Action::Text(..)) => {
                 // Put the old words back, or the same question returns.
@@ -917,13 +910,6 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
                 sync(&win, &mut s);
             }
             (0, _) => {}
-            (1, Action::Close) => {
-                let compact = win.get_save_compact();
-                if (d.parts.save)(&win, compact, win.get_allow_decrypt_save()) {
-                    close(&win);
-                }
-            }
-            (_, Action::Close) => close(&win),
             (_, action) => {
                 if !matches!(action, Action::Save(..)) {
                     d.told.set(true);
@@ -948,33 +934,25 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         d.request(Action::Save(compact, decrypt));
     });
     let d = Rc::clone(&desk);
-    win.on_ask_before_close(move || {
-        d.commit();
-        let Some(win) = d.weak.upgrade() else { return };
-        // `commit` may have asked about a signed file already.
-        if !win.get_dirty() || !can_save || d.pending.borrow().is_some() {
-            return;
-        }
-        let rtl = win.get_rtl();
-        let notice = d.parts.state.borrow().edit.comment_notice();
-        let signed = matches!(notice, EditNotice::Signed | EditNotice::Certified(_));
-        let pages = !d.parts.state.borrow().edit.pages_untouched();
-        let mut question = if rtl {
-            "هل تريد حفظ تغييراتك قبل الإغلاق؟"
-        } else {
-            "Save your changes before closing?"
-        }
-        .to_string();
-        if signed {
-            question.push(' ');
-            question.push_str(warning(notice, pages, win.get_save_compact(), rtl));
-        }
-        let (save, discard) = if rtl {
-            ("حفظ", "إغلاق دون حفظ")
-        } else {
-            ("Save", "Close without saving")
+    win.on_finish_typing(move || d.commit());
+    let d = Rc::clone(&desk);
+    win.on_save_warning(move || {
+        let Some(win) = d.weak.upgrade() else {
+            return SharedString::new();
         };
-        d.ask(&win, Action::Close, &question, save, discard);
+        let s = d.parts.state.borrow();
+        let notice = s.edit.comment_notice();
+        if !matches!(notice, EditNotice::Signed | EditNotice::Certified(_)) {
+            return SharedString::new();
+        }
+        let pages = !s.edit.pages_untouched();
+        warning(notice, pages, win.get_save_compact(), win.get_rtl()).into()
+    });
+    let d = Rc::clone(&desk);
+    win.on_save_answered(move |compact, decrypt| {
+        if let Some(win) = d.weak.upgrade() {
+            (d.parts.save)(&win, compact, decrypt);
+        }
     });
 
     let state = Rc::clone(&desk.parts.state);
