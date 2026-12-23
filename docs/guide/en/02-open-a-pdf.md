@@ -17,7 +17,7 @@ A box says **Password-Protected Document**.
 
 If the password is wrong, the box says **Incorrect password. Please try again.**
 
-You can read such a file, but its saved copy has no password. See [An encrypted file](10-save.md#an-encrypted-file).
+You can read such a file, but its saved copy has no password unless you give it one. See [An encrypted file](10-save.md#an-encrypted-file).
 
 ## If the file does not open
 

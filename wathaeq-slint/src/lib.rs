@@ -19,6 +19,7 @@ mod markup;
 mod numbering;
 mod paper;
 mod parts;
+mod protect;
 mod save_as;
 mod sign;
 mod tabs;
@@ -1997,6 +1998,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
+    ("password", "File password", "كلمة مرور للملف", "", false),
     ("theme", "Appearance", "المظهر", "", false),
     ("language", "Language", "اللغة", "", false),
     ("save", "Save", "حفظ", "Ctrl+S", false),
@@ -2125,7 +2127,7 @@ pub fn palette_rows(
             return false;
         };
         (organize || !organize_only)
-            && (can_save || !matches!(name, "save" | "save-as"))
+            && (can_save || !matches!(name, "save" | "save-as" | "password"))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
     out
@@ -4265,6 +4267,8 @@ fn bind_session(
             if let Some(sink) = &save_sink {
                 update::take_saved_as();
                 let mut s = state.borrow_mut();
+                // A file with a password is always written anew.
+                let compact = compact || s.edit.protection().is_some();
                 let written = s
                     .save_edited_bytes_with_options(SaveOptions { mode, allow_decrypt })
                     .map_err(|err| format!("{err}"))
@@ -4299,6 +4303,7 @@ fn bind_session(
     };
     layout::bind(win, &state);
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
+    protect::bind(win, &state, &installing_flag, can_save);
     markup::bind(
         win,
         markup::Parts {

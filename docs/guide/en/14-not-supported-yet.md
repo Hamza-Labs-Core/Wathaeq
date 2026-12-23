@@ -14,14 +14,13 @@ These things do not work in this version of Wathaeq.
 ## Signatures and attached files
 
 - **Sign with a digital certificate.** Wathaeq shows such signatures. It can only add a [picture of your signature](18-sign-with-a-picture.md#sign-with-a-picture).
-- **Protect a PDF with a password.**
 - **Open or save an attached file.** **Attached files** lists them only.
 
 ## Files
 
 - **Files over 512 MB.** They do not open.
 - **More than 20,000 pages.** Only the first 20,000 pages are shown, and you cannot save the document.
-- **Save an encrypted file with its encryption.** The new file has no password. See [An encrypted file](10-save.md#an-encrypted-file).
+- **Save an encrypted file with its encryption.** The new file has no password, unless you [give it one](22-file-password.md#file-password). See [An encrypted file](10-save.md#an-encrypted-file).
 
 ## Export
 

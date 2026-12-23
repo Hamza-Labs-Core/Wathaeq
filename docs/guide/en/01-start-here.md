@@ -42,6 +42,7 @@ Click **Reader mode** or **Organize mode** to switch.
 - [Several files](19-several-files.md#several-files)
 - [Page numbers and headers](20-page-numbers-and-headers.md#page-numbers-and-headers)
 - [Extract and split](21-extract-and-split.md#extract-and-split)
+- [File password](22-file-password.md#file-password)
 - [Save](10-save.md#save)
 - [Export pages as images](11-export-pages-as-images.md#export-pages-as-images)
 - [Settings and themes](12-settings-and-themes.md#settings-and-themes)
