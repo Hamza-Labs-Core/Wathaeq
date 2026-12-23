@@ -76,6 +76,16 @@ pub fn pump() {
     let _ = slint::run_event_loop();
 }
 
+/// Let the window catch up with a change. Drawing a frame makes elements that just came into
+/// view; nothing is drawn here, so walk through them instead.
+pub fn settle(window: &slint::Window) {
+    for _ in 0..2 {
+        pump();
+        let _ = find(window, "\0");
+    }
+    pump();
+}
+
 pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
