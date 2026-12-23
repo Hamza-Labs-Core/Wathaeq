@@ -1371,10 +1371,9 @@ export component WathaeqViewer inherits Rectangle {
                             }
                         }
                     }
-                    // The view's primary action keeps its label.
-                    IconLabelButton {
+                    IconButton {
                         icon: AppIcons.save;
-                        label: root.rtl ? "حفظ" : "Save";
+                        text: root.rtl ? "حفظ" : "Save";
                         primary: true;
                         enabled: !root.update-installing;
                         clicked => { root.organize-save(root.save-compact, root.allow-decrypt-save); }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Highlights and notes through the real window: pointer, keyboard, list, questions, saving.
 use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
-use maktab_kit::update::{Lang, StagedUpdate, TransferError, UpdateConfig, UpdateError};
+use maktab_kit::update::{StagedUpdate, TransferError, UpdateConfig};
 use slint::{
     platform::{Key, PointerEventButton, WindowEvent},
     ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString,
@@ -10,7 +10,7 @@ use std::{
     cell::RefCell,
     ops::ControlFlow,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::{atomic::AtomicBool, mpsc, Arc, OnceLock},
     time::{Duration, Instant},
@@ -81,15 +81,6 @@ impl UpdateBackend for NoUpdates {
         _: &AtomicBool,
     ) -> Result<Option<StagedUpdate>, TransferError> {
         Ok(None)
-    }
-    fn handoff(
-        &self,
-        _: &UpdateConfig,
-        _: &StagedUpdate,
-        _: Lang,
-        _: Option<&Path>,
-    ) -> Result<(), UpdateError> {
-        Ok(())
     }
 }
 
