@@ -28,10 +28,12 @@ mod reading;
 pub mod search;
 pub mod sign_picture;
 pub mod security;
+mod shaping;
 pub mod signature;
 pub mod text;
 pub mod writer;
 
+pub use shaping::ARABIC_FONT;
 pub use document::{Document, Metadata, PageInfo, PageLink, Rect};
 pub use error::{Error, Result};
 pub use export::{

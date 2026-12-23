@@ -1024,7 +1024,7 @@ impl Session {
         self.edit.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
             content: WatermarkContent::Text {
                 text,
-                font_size: 52.0,
+                font_size: 0.0, // Span the page.
                 color: [0.45, 0.45, 0.45],
             },
             angle_deg: angle_deg as f32,

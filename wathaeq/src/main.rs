@@ -1515,7 +1515,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             } else {
                 WatermarkContent::Text {
                     text: text_val,
-                    font_size: 52.0,
+                    font_size: 0.0, // Span the page.
                     color: [0.45, 0.45, 0.45],
                 }
             };

@@ -406,7 +406,7 @@ fn the_first_watermark_follows_the_language() {
     });
 }
 
-/// `retina-{ar,en}-export-{dark,light}.png`, made on CI beside the other pictures.
+/// `retina-{ar,en}-{watermark,export}-{dark,light}.png`, made on CI beside the other pictures.
 #[test]
 #[ignore = "writes pictures to WATHAEQ_SHOTS"]
 fn screenshots() {
@@ -423,26 +423,30 @@ fn screenshots() {
             ui.global::<ExportQuestion>().on_taken(|_, _| 1);
             let watermark = ui.get_watermark_text();
             ui.invoke_organize_apply_watermark(watermark, 0.4, 45, false, false);
-            export(&ui);
-            assert!(asking(&ui));
             let size = LogicalSize::new(1440., 900.);
             let scale_factor = 2.;
             ui.window()
                 .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
             ui.window().set_size(size.to_physical(scale_factor));
             ui.window().dispatch_event(WindowEvent::Resized { size });
-            for (theme, dark) in [("dark", true), ("light", false)] {
-                ui.set_dark(dark);
-                paper.set_choice(if dark { 1 } else { -1 });
-                // Drawing asks the page worker for pages; draw again until they are in.
-                for _ in 0..15 {
-                    ui.window().take_snapshot().unwrap();
-                    pump();
-                    std::thread::sleep(Duration::from_millis(100));
+            for what in ["watermark", "export"] {
+                if what == "export" {
+                    export(&ui);
+                    assert!(asking(&ui));
                 }
-                let shot = ui.window().take_snapshot().unwrap();
-                let png = encode_png(shot.width(), shot.height(), shot.as_bytes()).unwrap();
-                std::fs::write(dir.join(format!("retina-{lang}-export-{theme}.png")), png).unwrap();
+                for (theme, dark) in [("dark", true), ("light", false)] {
+                    ui.set_dark(dark);
+                    paper.set_choice(if dark { 1 } else { -1 });
+                    // Drawing asks the page worker for pages; draw again until they are in.
+                    for _ in 0..15 {
+                        ui.window().take_snapshot().unwrap();
+                        pump();
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    let shot = ui.window().take_snapshot().unwrap();
+                    let png = encode_png(shot.width(), shot.height(), shot.as_bytes()).unwrap();
+                    std::fs::write(dir.join(format!("retina-{lang}-{what}-{theme}.png")), png).unwrap();
+                }
             }
             let _ = ui.hide();
         }
