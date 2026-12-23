@@ -4,7 +4,7 @@ Export writes each page as a picture file. The PDF does not change. The pictures
 
 ## Export
 
-1. In **Organize mode**, open the inspector with **Inspector: overlays and export**.
+1. In **Organize mode**, open the inspector with **Inspector**.
 2. Find **Export Pages as Images**.
 3. Choose the format: **PNG**, **JPEG** or **WebP**.
 4. Choose the resolution: **72**, **150**, **300** or **600** dpi. A higher number gives a bigger, sharper picture.
