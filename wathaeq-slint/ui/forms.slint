@@ -46,6 +46,8 @@ export global Forms {
     // Tab position of the field being filled in, or -1.
     in property <int> focused: -1;
     in-out property <string> draft;
+    // Goes up when the keyboard has to come back to what is being typed.
+    in property <int> again;
     in property <string> problem;
     // Something to know about this form, such as totals that are not worked out.
     in property <string> note;
@@ -259,6 +261,8 @@ export component FormField inherits Rectangle {
                 selection-foreground-color: #ffffff;
                 accessible-role: text-input;
                 accessible-label: root.spoken;
+                private property <int> again: Forms.again;
+                changed again => { self.focus(); }
                 init => { self.focus(); self.select-all(); }
                 changed has-focus => { if !self.has-focus { Forms.leave(root.box.place); } }
             }
