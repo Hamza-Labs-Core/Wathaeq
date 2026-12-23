@@ -1,0 +1,44 @@
+# Save
+
+Your changes are in the document, not in a file, until you save. The line above the grid says **Unsaved changes** until you do.
+
+## Save the document
+
+Press <kbd>Ctrl+S</kbd>, click **Save** in the title bar, or click **Save** at the end of the actions bar.
+
+The status bar then says **Saved (incremental)** or **Saved (compact)**. You do not choose a name or a folder. The line above the grid says **All changes saved**.
+
+## Where the file goes
+
+Wathaeq never changes the file you opened. It writes a new file beside it, with `-edited` added to the name. For `report.pdf` it writes `report-edited.pdf`.
+
+**If a file with that name is already there, Wathaeq replaces it without asking.** This also happens when you open `report.pdf` again on another day: the new save replaces the earlier `report-edited.pdf`. To keep an earlier copy, rename it or move it before you save.
+
+If the PDF is in the Wathaeq program folder, the new file goes to your Documents folder instead. The status bar shows the path.
+
+## Two ways to save
+
+Click **Save mode: Incremental (switch to Compact)** to change the way the file is written.
+
+- **Incremental** is the default. It keeps the original content of the file and adds your changes at the end. Use it for a signed PDF. Another reader can still report that the file changed after it was signed.
+- **Compact** writes the whole file anew and leaves out what is no longer used. The signatures of a signed PDF are no longer valid in the new file.
+
+In **Incremental** mode, a page you delete is no longer shown, but its content can stay in the file. If the content is private, use **Compact**.
+
+## An encrypted file
+
+Wathaeq cannot save an encrypted file as an encrypted file. **Save** shows an error, in English, until you agree to a copy without encryption:
+
+1. In **Organize mode**, click **Confirm saving an unencrypted Compact copy**, near the end of the actions bar.
+2. Click **Save**.
+
+**Anyone can open the new file without a password.** The file you opened stays encrypted.
+
+## What Wathaeq does not write over
+
+- The file you opened.
+- A file that you inserted or merged into the document. A new name gets `-2`, `-3`, and so on.
+
+## Close the file
+
+**Wathaeq closes without a question, and changes that you did not save are lost.** Save before you click **Close**.
