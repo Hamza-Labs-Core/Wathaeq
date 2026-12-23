@@ -1,33 +1,115 @@
 // SPDX-License-Identifier: MPL-2.0
-//! One embedded font shared by every filled-in field of a save, cut down to the letters used.
+//! Embedded fonts, each shared by everything a save writes with it and cut down to the letters
+//! used.
 
-use super::{glyph_bounds, CachedCustomFont, ParsedTtf, SharedCustomFontCache, TextLayout};
+use super::{
+    embed_font, glyph_bounds, is_arabic_transparent, EmbeddedFont, ParsedTtf, PreparedText,
+    TextLayout, TextSegment,
+};
 use crate::error::{Error, Result};
+use crate::shaping::shape;
 use crate::writer::{PdfBuilder, PdfVal};
+use harfrust::ShaperData;
+use skrifa::instance::{LocationRef, Size};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use unicode_bidi::Level;
 
 /// An embedded TrueType font that grows as lines are written with it.
 pub(crate) struct TextFont {
-    entry: CachedCustomFont,
+    entry: EmbeddedFont,
+    data: Option<ShaperData>,
     cids: HashMap<(u16, String), u16>,
     gids: Vec<u16>,
     mappings: Vec<(u16, String)>,
+    /// Refuse a font with damaged outlines, also where the text needs no measuring.
+    strict: bool,
+}
+
+fn is_rtl(ch: char) -> bool {
+    matches!(ch as u32, 0x0590..=0x08FF | 0xFB1D..=0xFEFC)
+}
+
+/// A line in thousandths of an em.
+struct Placed {
+    /// Shape, what it stands for, and where it goes.
+    letters: Vec<(u16, String, f64, f64)>,
+    width: f64,
+    vertical: [f64; 2],
+}
+
+/// `None` when the shaper cannot write the line with this font.
+fn placed(font: &[u8], data: Option<&ShaperData>, text: &str, rtl: bool) -> Option<Placed> {
+    let face = FontRef::new(font).ok()?;
+    let base = if rtl || text.contains(is_rtl) {
+        Level::rtl()
+    } else {
+        Level::ltr()
+    };
+    let (letters, wide) = shape(&face, data?, text, Some(base)).ok()?;
+    let units = face
+        .metrics(Size::unscaled(), LocationRef::default())
+        .units_per_em;
+    let scale = 1000.0 / f64::from(units.max(1));
+    let metrics = face.glyph_metrics(Size::unscaled(), LocationRef::default());
+    let mut vertical = [0.0f64; 2];
+    let letters = letters
+        .into_iter()
+        .map(|l| {
+            let (x, y) = (f64::from(l.x) * scale, f64::from(l.y) * scale);
+            if let Some(b) = metrics.bounds(GlyphId::from(l.glyph)) {
+                vertical[0] = vertical[0].min(y + f64::from(b.y_min) * scale);
+                vertical[1] = vertical[1].max(y + f64::from(b.y_max) * scale);
+            }
+            (l.glyph, l.text, x, y)
+        })
+        .collect();
+    Some(Placed {
+        letters,
+        width: f64::from(wide) * scale,
+        vertical,
+    })
+}
+
+/// Whether every letter of `text` can be written with `font`. Fails when it is no usable font.
+pub(super) fn can_write(font: &[u8], text: &str, rtl: bool) -> Result<bool> {
+    let parsed = ParsedTtf::parse(font)?;
+    let data = FontRef::new(font).ok().map(|f| ShaperData::new(&f));
+    Ok(placed(font, data.as_ref(), text, rtl).is_some()
+        || parsed.shape_and_reorder(text, rtl).is_ok())
 }
 
 impl TextFont {
     pub(crate) fn new(builder: &mut PdfBuilder, font: &[u8]) -> Result<Self> {
-        let mut cache = SharedCustomFontCache::default();
-        cache.get_or_insert(font, builder, &mut 0)?;
-        let entry = cache
-            .entries
-            .pop()
-            .ok_or_else(|| Error::InvalidPdf("font cannot be used".into()))?;
+        let mut face = Self::numbered(builder, font, &mut 0)?;
+        face.strict = true;
+        Ok(face)
+    }
+
+    /// A font whose resource name is not used by another one counted with `slot`.
+    pub(super) fn numbered(
+        builder: &mut PdfBuilder,
+        font: &[u8],
+        slot: &mut usize,
+    ) -> Result<Self> {
         Ok(Self {
-            entry,
+            entry: embed_font(font, builder, slot)?,
+            data: FontRef::new(font).ok().map(|f| ShaperData::new(&f)),
             cids: HashMap::new(),
             gids: vec![0], // CID zero is .notdef.
             mappings: Vec::new(),
+            strict: false,
         })
+    }
+
+    /// Whether the font has every letter of `text`.
+    pub(super) fn has(&self, text: &str, rtl: bool) -> bool {
+        placed(&self.entry.raw_bytes, self.data.as_ref(), text, rtl).is_some()
+            || self.entry.parsed.shape_and_reorder(text, rtl).is_ok()
+    }
+
+    pub(super) fn is(&self, font: &[u8]) -> bool {
+        self.entry.raw_bytes == font
     }
 
     /// Resource name and object of the font.
@@ -37,43 +119,97 @@ impl TextFont {
 
     /// Width of one line in ems. Fails when the font lacks a letter.
     pub(crate) fn width(&self, text: &str) -> Result<f64> {
+        if let Some(line) = placed(&self.entry.raw_bytes, self.data.as_ref(), text, false) {
+            return Ok(line.width / 1000.0);
+        }
         let shaped = self.entry.parsed.shape_and_reorder(text, false)?;
         Ok(shaped
             .iter()
-            .filter(|(_, logical)| !logical.starts_with(super::is_arabic_transparent))
+            .filter(|(_, logical)| !logical.starts_with(is_arabic_transparent))
             .map(|&(gid, _)| f64::from(self.entry.parsed.glyph_width_1000(gid)))
             .sum::<f64>()
             / 1000.0)
     }
 
+    /// The code of a shape that stands for `text`. The same shape can stand for different
+    /// text, and has a code for each.
+    fn code(&mut self, gid: u16, text: &str) -> Result<u16> {
+        let key = (gid, text.to_string());
+        if let Some(cid) = self.cids.get(&key) {
+            return Ok(*cid);
+        }
+        let cid = u16::try_from(self.gids.len())
+            .map_err(|_| Error::BudgetExceeded("too many different letters".into()))?;
+        self.gids.push(gid);
+        self.mappings.push((cid, key.1.clone()));
+        self.cids.insert(key, cid);
+        Ok(cid)
+    }
+
+    /// One line, ready to be drawn.
+    pub(super) fn prepare(&mut self, text: &str, size: f32, rtl: bool) -> Result<PreparedText> {
+        let fonts = vec![(self.entry.font_name.clone(), self.entry.type0_id)];
+        let Some(line) = placed(&self.entry.raw_bytes, self.data.as_ref(), text, rtl) else {
+            let shaped = self.entry.parsed.shape_and_reorder(text, rtl)?;
+            let bounds = if self.strict || text.contains(is_arabic_transparent) {
+                glyph_bounds(&self.entry, &shaped)?
+            } else {
+                vec![[0.0; 4]; shaped.len()]
+            };
+            let mut layout = TextLayout::default();
+            for ((gid, logical), bbox) in shaped.into_iter().zip(bounds) {
+                let cid = self.code(gid, &logical)?;
+                layout.push(
+                    &self.entry.font_name,
+                    &format!("{cid:04X}"),
+                    &logical,
+                    self.entry.parsed.glyph_width_1000(gid),
+                    bbox,
+                );
+            }
+            return Ok(layout.finish(fonts, size));
+        };
+
+        let mut segments: Vec<TextSegment> = Vec::new();
+        let mut pen = 0.0;
+        for (glyph, text, x, y) in line.letters {
+            let cid = self.code(glyph, &text)?;
+            match segments.last_mut() {
+                Some(last) if last.y == y => {
+                    // Where the widths of the letters do not lead, say so.
+                    let back = pen - x;
+                    if back.abs() >= 0.5 {
+                        last.token.push_str(&format!("> {back:.0} <"));
+                    }
+                    last.token.push_str(&format!("{cid:04X}"));
+                }
+                _ => segments.push(TextSegment {
+                    font: self.entry.font_name.clone(),
+                    token: format!("[<{cid:04X}"),
+                    x,
+                    y,
+                }),
+            }
+            pen = x + f64::from(self.entry.parsed.glyph_width_1000(glyph));
+        }
+        for segment in &mut segments {
+            segment.token.push_str(">]");
+        }
+        // Marks above and below their letters split the line; its text stays in one piece.
+        let spoken = (segments.len() > 1).then(|| text.to_string());
+        Ok(PreparedText {
+            fonts,
+            segments,
+            spoken,
+            width_pt: line.width * f64::from(size) / 1000.0,
+            vertical: line.vertical.map(|v| v / 1000.0),
+        })
+    }
+
     /// Text operators that draw one line with its baseline starting at `x`, `y`.
     pub(crate) fn line(&mut self, text: &str, size: f64, x: f64, y: f64) -> Result<String> {
-        let shaped = self.entry.parsed.shape_and_reorder(text, false)?;
-        let bounds = glyph_bounds(&self.entry, &shaped)?;
-        let mut layout = TextLayout::default();
-        for ((gid, logical), bbox) in shaped.into_iter().zip(bounds) {
-            let key = (gid, logical);
-            let cid = match self.cids.get(&key) {
-                Some(cid) => *cid,
-                None => {
-                    let cid = u16::try_from(self.gids.len())
-                        .map_err(|_| Error::BudgetExceeded("too many different letters".into()))?;
-                    self.gids.push(gid);
-                    self.mappings.push((cid, key.1.clone()));
-                    self.cids.insert(key.clone(), cid);
-                    cid
-                }
-            };
-            layout.push(
-                &self.entry.font_name,
-                &format!("{cid:04X}"),
-                &key.1,
-                self.entry.parsed.glyph_width_1000(gid),
-                bbox,
-            );
-        }
-        Ok(layout
-            .finish(Vec::new(), size as f32)
+        Ok(self
+            .prepare(text, size as f32, false)?
             .emit_bt_ops(size as f32, x, y))
     }
 

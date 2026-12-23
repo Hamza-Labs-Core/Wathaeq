@@ -3,12 +3,12 @@
 //! that only a full text shaper knows, and shapes need no font in the file.
 
 use crate::error::{Error, Result};
-use harfrust::{Direction, ShaperData, UnicodeBuffer};
+use crate::shaping::shape;
+use harfrust::ShaperData;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::fmt::Write;
-use unicode_bidi::BidiInfo;
 
 /// Path operators to fill, and the box they cover: left, bottom, right, top.
 pub(crate) struct Line {
@@ -69,67 +69,43 @@ fn unusable() -> Error {
     Error::InvalidPdf("the handwriting font cannot be used".into())
 }
 
+/// The first letter of `text` that `font` does not have.
+pub(crate) fn lacks(font: &[u8], text: &str) -> Option<char> {
+    let face = FontRef::new(font).ok()?;
+    let data = ShaperData::new(&face);
+    let known = |text: &str| shape(&face, &data, text, None).is_ok();
+    if known(text) {
+        return None;
+    }
+    text.chars().find(|c| !known(c.encode_utf8(&mut [0; 4])))
+}
+
 /// Write `text` on one line, `size` units high. Fails when the font lacks a letter or
 /// nothing can be seen.
 pub(crate) fn write_line(font: &[u8], text: &str, size: f32) -> Result<Line> {
-    write_letters(font, text, size, &mut None)
-}
-
-/// The first letter of `text` that `font` does not have.
-pub(crate) fn lacks(font: &[u8], text: &str) -> Option<char> {
-    let mut missing = None;
-    let _ = write_letters(font, text, 1.0, &mut missing);
-    missing
-}
-
-fn write_letters(
-    font: &[u8],
-    text: &str,
-    size: f32,
-    missing: &mut Option<char>,
-) -> Result<Line> {
     let face = FontRef::new(font).map_err(|_| unusable())?;
     let data = ShaperData::new(&face);
-    let shaper = data.shaper(&face).build();
     let outlines = face.outline_glyphs();
+    let units = f32::from(
+        face.metrics(Size::unscaled(), LocationRef::default())
+            .units_per_em,
+    );
     let mut pen = Pen {
         path: String::new(),
         bounds: None,
         origin: (0.0, 0.0),
-        scale: size / shaper.units_per_em().max(1) as f32,
+        scale: size / units.max(1.0),
         last: (0.0, 0.0),
     };
-    let mut at = 0.0;
-    let bidi = BidiInfo::new(text, None);
-    for paragraph in &bidi.paragraphs {
-        let (levels, runs) = bidi.visual_runs(paragraph, paragraph.range.clone());
-        for run in runs {
-            let mut buffer = UnicodeBuffer::new();
-            buffer.push_str(&text[run.clone()]);
-            buffer.set_direction(if levels[run.start].is_rtl() {
-                Direction::RightToLeft
-            } else {
-                Direction::LeftToRight
-            });
-            buffer.guess_segment_properties();
-            let shaped = shaper.shape(buffer, Default::default());
-            for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-                if info.glyph_id == 0 {
-                    let at = run.start + info.cluster as usize;
-                    *missing = text.get(at..).and_then(|rest| rest.chars().next());
-                    return Err(Error::InvalidPdf("the font lacks a letter".into()));
-                }
-                pen.origin = (at + pos.x_offset as f32, pos.y_offset as f32);
-                if let Some(letter) = outlines.get(GlyphId::new(info.glyph_id)) {
-                    letter
-                        .draw(
-                            DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
-                            &mut pen,
-                        )
-                        .map_err(|_| unusable())?;
-                }
-                at += pos.x_advance as f32;
-            }
+    for letter in shape(&face, &data, text, None)?.0 {
+        pen.origin = (letter.x, letter.y);
+        if let Some(shape) = outlines.get(GlyphId::from(letter.glyph)) {
+            shape
+                .draw(
+                    DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                    &mut pen,
+                )
+                .map_err(|_| unusable())?;
         }
     }
     match pen.bounds {

@@ -19,7 +19,7 @@ use wathaeq_core::{
 /// Letters the file's own fonts do not have, such as Arabic, are drawn with this one.
 fn font() -> &'static Arc<[u8]> {
     static FONT: OnceLock<Arc<[u8]>> = OnceLock::new();
-    FONT.get_or_init(|| Arc::from(&include_bytes!("../assets/fonts/Alexandria-UI.ttf")[..]))
+    FONT.get_or_init(|| Arc::from(wathaeq_core::ARABIC_FONT))
 }
 
 type Boxes = Rc<RefCell<HashMap<usize, Rc<VecModel<FormBox>>>>>;
