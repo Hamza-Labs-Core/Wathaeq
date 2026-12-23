@@ -2051,6 +2051,31 @@ pub fn new_window_with_update_backend(
     Ok(win)
 }
 
+/// The system clipboard behind `desktop-clipboard`, and the `copy-text` callback for hosts
+/// with their own. It lives as long as its window, because some systems ask for the text only
+/// when it is pasted.
+#[derive(Default)]
+struct TextClipboard {
+    #[cfg(feature = "desktop-clipboard")]
+    system: RefCell<Option<arboard::Clipboard>>,
+}
+
+impl TextClipboard {
+    fn put(&self, win: &ViewerWindow, text: String) {
+        win.invoke_copy_text(text.as_str().into());
+        #[cfg(feature = "desktop-clipboard")]
+        {
+            let mut guard = self.system.borrow_mut();
+            if guard.is_none() {
+                *guard = arboard::Clipboard::new().ok();
+            }
+            if let Some(cb) = guard.as_mut() {
+                let _ = cb.set_text(text);
+            }
+        }
+    }
+}
+
 /// The page shown in the dark theme until the reader chooses one: Graphite.
 const DEFAULT_DARK_PAGE: i32 = 1;
 
@@ -2090,6 +2115,14 @@ fn new_window_inner_with_spawner(
     win.global::<Tokens>().set_accent(APP.accent());
     win.set_commands(Rc::new(VecModel::from(palette_items())).into());
     win.set_installed(suite::installed_model(APP));
+    win.set_version(env!("CARGO_PKG_VERSION").into());
+    let weak = win.as_weak();
+    let clipboard = TextClipboard::default();
+    win.on_copy_version(move || {
+        if let Some(w) = weak.upgrade() {
+            clipboard.put(&w, w.get_version().into());
+        }
+    });
 
     let binding = Rc::new(update::bind_window_updater_with_spawner(
         &win,
@@ -2176,7 +2209,7 @@ pub fn window_empty_editable<F, S, E>(
 where
     F: Fn(PathBuf, bool) -> (S, E) + 'static,
     S: Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    E: Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
+    E: Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2321,8 +2354,19 @@ pub fn window(session: Session, rtl: bool) -> std::result::Result<ViewerWindow, 
 }
 
 type SaveSink = Box<dyn Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String>>;
+/// How one exported page image is to be written.
+#[derive(Debug, Clone, Default)]
+pub struct ExportTarget {
+    /// Files that pages of this document came from. Never write over these.
+    pub inputs: Vec<PathBuf>,
+    /// The person chose to replace images of the same names. Otherwise pick a free name.
+    pub replace: bool,
+}
+
 type ExportPageSink =
-    Arc<dyn Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String> + Send + Sync>;
+    Arc<dyn Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String> + Send + Sync>;
+/// An export that waits for an answer: whether to replace files.
+type PendingExport = Box<dyn FnOnce(bool)>;
 type RefreshReader = Rc<dyn Fn(&ViewerWindow, &mut Session)>;
 
 /// Build and wire a standalone editable `ViewerWindow` with disk save and streaming per-page image
@@ -2331,7 +2375,7 @@ pub fn window_editable(
     session: Session,
     rtl: bool,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
+    on_export_page: impl Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2346,7 +2390,7 @@ pub fn window_editable_for_file(
     rtl: bool,
     active_doc_path: Option<PathBuf>,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
+    on_export_page: impl Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2372,7 +2416,7 @@ pub fn window_editable_with_update_backend(
     rtl: bool,
     active_doc_path: Option<PathBuf>,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
+    on_export_page: impl Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2408,7 +2452,7 @@ pub fn window_editable_with_update_backend_and_spawner(
     rtl: bool,
     active_doc_path: Option<PathBuf>,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
+    on_export_page: impl Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2466,7 +2510,7 @@ pub fn window_locked_editable(
     filename: String,
     rtl: bool,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
+    on_export_page: impl Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2483,7 +2527,7 @@ pub fn window_locked_editable_for_file(
     rtl: bool,
     active_doc_path: Option<PathBuf>,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
+    on_export_page: impl Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -2509,7 +2553,7 @@ pub fn window_locked_editable_with_update_backend(
     rtl: bool,
     active_doc_path: Option<PathBuf>,
     on_save: impl Fn(Vec<u8>, bool, &[PathBuf]) -> std::result::Result<String, String> + 'static,
-    on_export_page: impl Fn(ExportedPageImage, &[PathBuf]) -> std::result::Result<String, String>
+    on_export_page: impl Fn(ExportedPageImage, &ExportTarget) -> std::result::Result<String, String>
         + Send
         + Sync
         + 'static,
@@ -3149,22 +3193,11 @@ fn bind_session_inner(
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
-        #[cfg(feature = "desktop-clipboard")]
-        let clipboard: Rc<RefCell<Option<arboard::Clipboard>>> = Rc::new(RefCell::new(None));
+        let clipboard = TextClipboard::default();
         win.on_copy(move || {
             if let Some(text) = state.borrow().selected_text() {
                 if let Some(w) = weak.upgrade() {
-                    w.invoke_copy_text(text.clone().into());
-                }
-                #[cfg(feature = "desktop-clipboard")]
-                {
-                    let mut guard = clipboard.borrow_mut();
-                    if guard.is_none() {
-                        *guard = arboard::Clipboard::new().ok();
-                    }
-                    if let Some(cb) = guard.as_mut() {
-                        let _ = cb.set_text(text);
-                    }
+                    clipboard.put(&w, text);
                 }
             }
         });
@@ -4077,6 +4110,24 @@ fn bind_session_inner(
             }
         });
     }
+    let pending_export: Rc<RefCell<Option<PendingExport>>> = Rc::default();
+    {
+        let pending = Rc::clone(&pending_export);
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
+        win.global::<ExportQuestion>().on_answer(move |answer| {
+            let start = pending.borrow_mut().take();
+            let Some(w) = weak.upgrade() else { return };
+            w.global::<ExportQuestion>().set_open(false);
+            w.invoke_focus_viewer();
+            if answer == ExportAnswer::Cancel || installing.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(start) = start {
+                start(answer == ExportAnswer::Replace);
+            }
+        });
+    }
     {
         let state = Rc::clone(&state);
         let export_gen = Rc::clone(&export_gen);
@@ -4104,7 +4155,7 @@ fn bind_session_inner(
                     return;
                 }
                 let doc_arc = Arc::clone(s.document());
-                let extra_paths: Arc<[PathBuf]> = Arc::from(s.contributing_paths());
+                let inputs = s.contributing_paths().to_vec();
                 let pages: Option<Vec<usize>> = if s.selected_pages.is_empty() {
                     None
                 } else {
@@ -4116,83 +4167,111 @@ fn bind_session_inner(
                             .collect(),
                     )
                 };
-                if let Some(prev) = export_cancel.borrow_mut().take() {
-                    prev.store(true, Ordering::Relaxed);
-                }
-                let my_gen = {
-                    let mut g = export_gen.borrow_mut();
-                    *g = g.wrapping_add(1);
-                    *g
+                let numbers: Vec<i32> = match &pages {
+                    Some(pages) => pages.iter().map(|&p| p as i32).collect(),
+                    None => (0..doc_arc.page_count() as i32).collect(),
                 };
-                let cancel = Arc::new(AtomicBool::new(false));
-                *export_cancel.borrow_mut() = Some(Arc::clone(&cancel));
-
-                if let Some(w) = weak.upgrade() {
-                    let rtl_now = w.get_rtl();
-                    w.set_error_text("".into());
-                    w.set_status(
-                        if rtl_now {
-                            "جارٍ تصدير الصفحات في الخلفية…"
-                        } else {
-                            "Exporting pages in background…"
+                let start: PendingExport = {
+                    let sink = Arc::clone(sink);
+                    let export_cancel = Rc::clone(&export_cancel);
+                    let export_gen = Rc::clone(&export_gen);
+                    let active_exports = Arc::clone(&active_exports);
+                    let write_lock = Arc::clone(&export_write_lock);
+                    let tx = export_done_tx.clone();
+                    let weak = weak.clone();
+                    Box::new(move |replace| {
+                        let target = ExportTarget { inputs, replace };
+                        if let Some(prev) = export_cancel.borrow_mut().take() {
+                            prev.store(true, Ordering::Relaxed);
                         }
-                        .into(),
-                    );
-                }
+                        let my_gen = {
+                            let mut g = export_gen.borrow_mut();
+                            *g = g.wrapping_add(1);
+                            *g
+                        };
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        *export_cancel.borrow_mut() = Some(Arc::clone(&cancel));
 
-                let flight_guard = ExportFlightGuard::enter(Arc::clone(&active_exports));
+                        if let Some(w) = weak.upgrade() {
+                            let rtl_now = w.get_rtl();
+                            w.set_error_text("".into());
+                            w.set_status(
+                                if rtl_now {
+                                    "جارٍ تصدير الصفحات في الخلفية…"
+                                } else {
+                                    "Exporting pages in background…"
+                                }
+                                .into(),
+                            );
+                        }
 
-                let sink = Arc::clone(sink);
-                let write_lock = Arc::clone(&export_write_lock);
-                let tx = export_done_tx.clone();
-                let weak_bg = weak.clone();
-                let opts = ImageExportOptions {
-                    format,
-                    dpi: dpi.clamp(72, 600) as u16,
-                    transparent_bg: transparent,
-                    grayscale,
-                    ..Default::default()
-                };
-                let spawn_res = std::thread::Builder::new()
-                    .name("wathaeq-export".to_string())
-                    .spawn(move || {
-                        let _guard_flight = flight_guard;
-                        let mut saved_paths: Vec<String> = Vec::new();
-                        let res = export_pages_to_images_with(
-                            &doc_arc,
-                            pages.as_deref(),
-                            opts,
-                            &cancel,
-                            |img| {
-                                let _guard = write_lock.lock().map_err(|_| {
-                                    Error::InvalidPdf("export writer lock poisoned".to_string())
-                                })?;
-                                if cancel.load(Ordering::Relaxed) {
-                                    return Err(Error::Cancelled);
-                                }
-                                let dest = sink(img, &extra_paths).map_err(Error::InvalidPdf)?;
-                                if !dest.is_empty() {
-                                    saved_paths.push(dest);
-                                }
-                                Ok(())
-                            },
-                        )
-                        .map(|summary| (summary, saved_paths))
-                        .map_err(|e| format!("{e}"));
-                        let _ = tx.send(ExportOutcome {
-                            gen: my_gen,
-                            result: res,
-                        });
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_bg.upgrade() {
-                                w.invoke_drain_export();
+                        let flight_guard = ExportFlightGuard::enter(active_exports);
+
+                        let weak_bg = weak.clone();
+                        let opts = ImageExportOptions {
+                            format,
+                            dpi: dpi.clamp(72, 600) as u16,
+                            transparent_bg: transparent,
+                            grayscale,
+                            ..Default::default()
+                        };
+                        let spawn_res = std::thread::Builder::new()
+                            .name("wathaeq-export".to_string())
+                            .spawn(move || {
+                                let _guard_flight = flight_guard;
+                                let mut saved_paths: Vec<String> = Vec::new();
+                                let res = export_pages_to_images_with(
+                                    &doc_arc,
+                                    pages.as_deref(),
+                                    opts,
+                                    &cancel,
+                                    |img| {
+                                        let _guard = write_lock.lock().map_err(|_| {
+                                            Error::InvalidPdf("export writer lock poisoned".to_string())
+                                        })?;
+                                        if cancel.load(Ordering::Relaxed) {
+                                            return Err(Error::Cancelled);
+                                        }
+                                        let dest = sink(img, &target).map_err(Error::InvalidPdf)?;
+                                        if !dest.is_empty() {
+                                            saved_paths.push(dest);
+                                        }
+                                        Ok(())
+                                    },
+                                )
+                                .map(|summary| (summary, saved_paths))
+                                .map_err(|e| format!("{e}"));
+                                let _ = tx.send(ExportOutcome {
+                                    gen: my_gen,
+                                    result: res,
+                                });
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(w) = weak_bg.upgrade() {
+                                        w.invoke_drain_export();
+                                    }
+                                });
+                            });
+                        if let Err(err) = spawn_res {
+                            if let Some(w) = weak.upgrade() {
+                                w.set_error_text(format!("Could not start background export: {err}").into());
                             }
-                        });
-                    });
-                if let Err(err) = spawn_res {
-                    if let Some(w) = weak.upgrade() {
-                        w.set_error_text(format!("Could not start background export: {err}").into());
-                    }
+                        }
+                    })
+                };
+                drop(s);
+                let Some(w) = weak.upgrade() else { return };
+                let question = w.global::<ExportQuestion>();
+                let taken = question.invoke_taken(
+                    Rc::new(VecModel::from(numbers)).into(),
+                    format.extension().into(),
+                );
+                if taken > 0 {
+                    *pending_export.borrow_mut() = Some(start);
+                    question.set_open(true);
+                } else {
+                    pending_export.borrow_mut().take();
+                    question.set_open(false);
+                    start(false);
                 }
             }
             if let Some(w) = weak.upgrade() {
