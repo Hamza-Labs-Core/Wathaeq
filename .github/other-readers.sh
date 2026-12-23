@@ -5,6 +5,8 @@
 set -euo pipefail
 cd "$1"
 tried=0
+# The folder may belong to another user of the runner.
+open=$(mktemp -d)/open.pdf
 fail() { echo "::error::$1" >&2; exit 1; }
 
 for file in *.pdf; do
@@ -16,9 +18,9 @@ for file in *.pdf; do
     # Without a password of its own the file opens for everyone, or has only one.
     [ -n "$password" ] || [ "$name" = "limits-en" ] || [ "$name" = "limits-ar" ] || continue
     qpdf --check --password="$password" "$file" || fail "$name: qpdf refuses the $kind password"
-    qpdf --decrypt --password="$password" "$file" open.tmp
-    qpdf --is-encrypted open.tmp && fail "$name: still encrypted"
-    [ "$(pdftotext -layout open.tmp -)" = "$want" ] || fail "$name: qpdf reads other text"
+    qpdf --decrypt --password="$password" "$file" "$open"
+    qpdf --is-encrypted "$open" && fail "$name: still encrypted"
+    [ "$(pdftotext -layout "$open" -)" = "$want" ] || fail "$name: qpdf reads other text"
     option=$([ "$kind" = user ] && echo -upw || echo -opw)
     [ "$(pdftotext -layout "$option" "$password" "$file" -)" = "$want" ] \
       || fail "$name: pdftotext reads other text with the $kind password"
