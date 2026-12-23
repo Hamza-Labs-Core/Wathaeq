@@ -327,6 +327,8 @@ struct RawCluster {
     is_mark: bool,
     is_actual_text: bool,
     in_reversed_chars: bool,
+    /// Font and colour, to compare with other glyphs.
+    style: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -355,6 +357,8 @@ struct ActualTextFrame {
     replacement: Option<String>,
     replacement_hash: u64,
     bounds: Option<(Rect, f32, f32)>,
+    /// Only vowel marks were drawn so far.
+    only_marks: bool,
     is_reversed_chars: bool,
 }
 
@@ -477,6 +481,7 @@ pub(crate) fn extract_page_text(
         mc_context_seq: 0,
         run_seq: 0,
         last_fill_sig: None,
+        style: 0,
     };
 
     interpret_page(page, &mut ctx, &mut device);
@@ -516,6 +521,8 @@ struct TextExtractorDevice<'c> {
     mc_context_seq: u64,
     run_seq: usize,
     last_fill_sig: Option<RunSig>,
+    /// The style of the string being drawn.
+    style: u64,
 }
 
 impl TextExtractorDevice<'_> {
@@ -572,6 +579,7 @@ impl TextExtractorDevice<'_> {
             is_mark,
             is_actual_text,
             in_reversed_chars: self.reversed_chars_depth > 0,
+            style: self.style,
         });
     }
 
@@ -1085,6 +1093,24 @@ fn count_space_sides(items: &[RawCluster]) -> (usize, usize) {
     (rtl, ltr)
 }
 
+/// Whether a space or symbol was drawn as reversed text right beside a Latin word, as in
+/// "= 86" after "PowerPoint = 86" and before Arabic. On a left-to-right line what stands
+/// between the two follows the line and is not reversed.
+fn must_read_from_right(items: &[RawCluster]) -> bool {
+    let kind = |c: &RawCluster| classify_cluster(&c.text);
+    let reversed = |c: &RawCluster| c.in_reversed_chars && kind(c) == ClusterKind::Neutral;
+    let mut end = 0;
+    items.chunk_by(|a, b| a.run_id == b.run_id).any(|string| {
+        let start = end;
+        end += string.len();
+        string.iter().all(|c| !c.in_reversed_chars && kind(c) != ClusterKind::Rtl)
+            && string.iter().any(|c| kind(c) == ClusterKind::Ltr)
+            && ((kind(&string[0]) == ClusterKind::Ltr && start > 0 && reversed(&items[start - 1]))
+                || (kind(&string[string.len() - 1]) != ClusterKind::Neutral
+                    && items.get(end).is_some_and(reversed)))
+    })
+}
+
 /// Whether a number drawn after a Latin word may belong to it or to the Arabic
 /// text: "Vue.js - 25 -", or the ratio of "Vue.js 3/4". The spaces do not tell which.
 fn has_unclear_number(items: &[RawCluster]) -> bool {
@@ -1143,6 +1169,11 @@ fn has_unclear_number(items: &[RawCluster]) -> bool {
 /// order (decreasing X within Arabic runs or strictly decreasing run X across scripts).
 fn detect_stream_direction(items_by_x: &[RawCluster], mostly_arabic: bool) -> Option<bool> {
     if items_by_x.iter().any(|c| c.in_reversed_chars) {
+        if must_read_from_right(items_by_x)
+            || number_first(items_by_x, false).contains(&true)
+        {
+            return Some(true);
+        }
         if !mostly_arabic && has_unclear_number(items_by_x) {
             return Some(false);
         }
@@ -1467,10 +1498,18 @@ fn may_cover_a_space(c: &RawCluster) -> bool {
 /// and a space with the last letter of a word. By position alone their order is a
 /// coin toss; the drawing order, from left to right, settles it. The real space is
 /// drawn apart, so that space is one too many beside it or beside touching text.
+/// On a symbol, as before the last star of "* \u{628} *", it can be the only space there is.
 /// The two dots of a yeh can be spaces as well, far narrower than a real one.
 fn order_overlapping_glyphs(items: &mut Vec<RawCluster>) {
     let blank = |c: &RawCluster| c.text.trim().is_empty();
     let arabic = |c: &RawCluster| classify_cluster(&c.text) == ClusterKind::Rtl;
+    // Whether the space on a symbol is the one that is seen between it and the word on its right.
+    let only = |symbol: &RawCluster, after: Option<&RawCluster>| {
+        !arabic(symbol)
+            && after.is_some_and(|c| {
+                arabic(c) && c.rect.x - (symbol.rect.x + symbol.rect.w) > symbol.font_size * 0.1
+            })
+    };
     for i in 1..items.len() {
         let (a, b) = (&items[i - 1], &items[i]);
         // "\u{634}\u{631}" can be one shape, with a letter of no width inside the other.
@@ -1485,12 +1524,27 @@ fn order_overlapping_glyphs(items: &mut Vec<RawCluster>) {
             items.swap(i - 1, i);
             continue;
         }
+        // The letters of one shape, such as "\u{646}\u{649}", can start in one place and be drawn
+        // as strings of their own. Only rounding tells their positions apart.
+        if a.stream_idx == b.stream_idx + 1
+            && !a.in_reversed_chars
+            && b.rect.x - a.rect.x < a.font_size * 0.001
+            && arabic(a)
+            && arabic(b)
+        {
+            items.swap(i - 1, i);
+            continue;
+        }
+        if on_top_of(a, b) && only(b, items.get(i + 1)) {
+            items.swap(i - 1, i);
+            continue;
+        }
         if a.run_id == b.run_id
             && a.stream_idx == b.stream_idx + 1
             && !a.in_reversed_chars
             && b.rect.x - a.rect.x < a.font_size * 0.05
             && may_cover_a_space(a)
-            && (b.text == " "
+            && ((b.text == " " && !only(a, items.get(i + 1)))
                 || (a.text.starts_with('\u{644}')
                     && b.text.starts_with(['\u{622}', '\u{623}', '\u{625}', '\u{627}'])))
         {
@@ -1581,6 +1635,11 @@ fn restore_drawn_spaces(items: &mut [RawCluster]) {
             if lone == 1 && trailing == 1 {
                 items.swap(at, end - 1);
             } else if lone == 1 && touching {
+                // Close the hole the space leaves, or it would count as a gap.
+                let edge = items[at].rect.x;
+                let letter = &mut items[at + 1].rect;
+                letter.w += (letter.x - edge).max(0.0);
+                letter.x = letter.x.min(edge);
                 items[at..end].rotate_left(1);
             } else if trailing == 1 && near && at > 0 && !blank(&items[at - 1]) {
                 // Close the hole the space leaves, or it would count as a gap.
@@ -1665,7 +1724,7 @@ fn keep_whole_ltr_strings(items: &[RawCluster], kinds: &mut [ClusterKind]) {
 
 /// Word draws "- iPhone 15" in Arabic text from left to right as several strings,
 /// one after the other, and so the text reads. The same goes for "2,450) " at the
-/// start of the line, where the space on the right shows the direction.
+/// start of the line, where the space on the right shows the direction, and for "(18%)".
 fn keep_ltr_sequences(items: &[RawCluster], kinds: &mut [ClusterKind]) {
     let mut start = 0;
     let arabic = |c: &RawCluster| classify_cluster(&c.text) == ClusterKind::Rtl;
@@ -1686,7 +1745,9 @@ fn keep_ltr_sequences(items: &[RawCluster], kinds: &mut [ClusterKind]) {
                     && items[from - 1].run_id == end.run_id
                     && items[from - 1].stream_idx == end.stream_idx + 1))
             && classify_cluster(&run[0].text) == ClusterKind::Num;
-        if !has(ClusterKind::Ltr) && !numbered {
+        let signed = has(ClusterKind::Num)
+            && run.iter().any(|c| !blank(c) && classify_cluster(&c.text) == ClusterKind::Neutral);
+        if !has(ClusterKind::Ltr) && !numbered && !signed {
             continue;
         }
         // "GB 256" was drawn as it looks, not as it reads.
@@ -1963,8 +2024,51 @@ fn schedule_runs(
         let marked_spans = items.iter().any(|c| c.in_reversed_chars);
         let reads_from_left = starts_with_latin_label(items) || has_latin_edges(items);
         let mut opt_runs: Vec<Option<Run>> = runs.into_iter().map(Some).collect();
+        // Where the numbers and spaces after a number end. The next number is often one of them.
+        let mut word = 0usize;
         while i < opt_runs.len() {
             let kind_of = |i: usize| opt_runs.get(i).and_then(Option::as_ref).map(|r| r.kind);
+            // A mark on the left of an Arabic word was read right to left only because
+            // the text after it was too: the number of "to 3 :\u{647}\u{62F}\u{649} kg".
+            // "Windows 11" is one string, so its number is not.
+            let own_string = kind_of(i) == Some(ClusterKind::Num)
+                && opt_runs[i].as_ref().is_some_and(|r| {
+                    let start = r.items.start;
+                    start == 0 || items[start - 1].run_id != items[start].run_id
+                });
+            let scan = own_string && word <= i + 1;
+            if scan {
+                word = i + 1;
+            }
+            while scan && kind_of(word).is_some() {
+                let blank = kind_of(word) == Some(ClusterKind::Space);
+                if blank && kind_of(word + 1) == Some(ClusterKind::Rtl) {
+                    word += 1;
+                    break;
+                }
+                // The groups of a telephone number, in reversed order.
+                let group = kind_of(word) == Some(ClusterKind::Num)
+                    || (blank
+                        && opt_runs[word].as_ref().is_some_and(|r| {
+                            let (first, last) = (r.items.start, r.items.end - 1);
+                            items[r.items.clone()].iter().all(|c| c.in_reversed_chars)
+                                || (items[first].run_id != items[first - 1].run_id
+                                    && items.get(last + 1).is_some_and(|c| c.run_id != items[last].run_id))
+                        }));
+                if !group {
+                    break;
+                }
+                word += 1;
+            }
+            let after_mark = own_string
+                && kind_of(word) == Some(ClusterKind::Rtl)
+                && opt_runs[word].as_ref().is_some_and(|r| {
+                    items[r.items.clone()].iter().find(|c| !c.text.trim().is_empty()).is_some_and(|c| {
+                        c.in_reversed_chars
+                            && classify_cluster(&c.text) == ClusterKind::Neutral
+                            && classify_bracket_char(&c.text).is_none()
+                    })
+                });
             // The number of "Name: 25 ,\u{647}\u{62F}\u{649}" was drawn after that comma.
             let ends_arabic = kind_of(i) == Some(ClusterKind::Num)
                 && kind_of(i + 1) == Some(ClusterKind::Rtl)
@@ -1975,7 +2079,7 @@ fn schedule_runs(
                         && (!marked_spans
                             || (reads_from_left && drawn_after_latin(items, r.items.start)))
                 });
-            let is_rtl = kind_of(i) == Some(ClusterKind::Rtl) || ends_arabic;
+            let is_rtl = kind_of(i) == Some(ClusterKind::Rtl) || after_mark || ends_arabic;
             if is_rtl {
                 let mut last_rtl = i;
                 let mut j = i + 1;
@@ -2071,7 +2175,7 @@ fn plain_kinds(items: &[RawCluster], line_is_rtl: bool) -> Vec<ClusterKind> {
 
 /// Brackets without a partner, and brackets turned away from their text.
 fn bracket_faults(text: &[char]) -> (usize, usize) {
-    let mut open: Vec<u8> = Vec::new();
+    let mut open: Vec<(u8, bool)> = Vec::new();
     let (mut single, mut turned) = (0, 0);
     let blank = |c: Option<&char>| c.is_none_or(|c| c.is_whitespace());
     for (i, ch) in text.iter().enumerate() {
@@ -2081,15 +2185,16 @@ fn bracket_faults(text: &[char]) -> (usize, usize) {
         }
         match classify_bracket_char(ch.encode_utf8(&mut [0; 4])) {
             Some((pair, true)) => {
-                // "(1" is as likely to be the list number "1)".
+                // "(1" with no partner is as likely to be the list number "1)".
                 let digits = text[i + 1..].iter().take_while(|c| c.is_numeric()).count();
                 let number = (1..=3).contains(&digits) && blank(text.get(i + 1 + digits));
-                turned += usize::from(blank(text.get(i + 1)) || number);
-                open.push(pair);
+                let away = blank(text.get(i + 1));
+                turned += usize::from(away);
+                open.push((pair, number && !away));
             }
             Some((pair, false)) => {
                 turned += usize::from(blank(i.checked_sub(1).and_then(|i| text.get(i))));
-                if open.last() == Some(&pair) {
+                if open.last().is_some_and(|&(last, _)| last == pair) {
                     open.pop();
                 } else {
                     single += 1;
@@ -2098,12 +2203,16 @@ fn bracket_faults(text: &[char]) -> (usize, usize) {
             None => {}
         }
     }
+    turned += open.iter().filter(|&&(_, number)| number).count();
     (single + open.len(), turned)
 }
 
 /// Count the units that stand before their number, as in "kg 12".
 fn units_before_numbers(text: &str) -> usize {
-    let words: Vec<&str> = text.split_whitespace().collect();
+    // Without the mark that opens a quotation or bracket, as in "\"4 ml\"".
+    let opens = ['(', '[', '{', '~', '\u{b1}', '"', '\'', '\u{ab}', '\u{bb}', '\u{201c}', '\u{201d}', '\u{2018}', '\u{2019}'];
+    let words: Vec<&str> =
+        text.split_whitespace().map(|w| w.trim_start_matches(opens)).collect();
     let number = |w: &str| w.chars().next().is_some_and(|c| char_class(c) == BidiClass::EN);
     (1..words.len())
         .filter(|&i| {
@@ -2276,9 +2385,12 @@ impl Reading {
             .count()
     }
 
-    /// Prices in table cells that this reading takes for "SAR 250".
-    fn space_faults(&self, items: &[RawCluster]) -> usize {
-        self.order.windows(3).filter(|w| w[0] + 2 == w[2] && is_price_space(items, w[1])).count()
+    /// Numbers that this reading puts after the Latin text they come before.
+    fn number_faults(&self, number_first: &[bool]) -> usize {
+        self.order
+            .windows(2)
+            .filter(|w| w[0] + 1 == w[1] && number_first[w[1]] && !number_first[w[0]])
+            .count()
     }
 
     fn unit_faults(&self) -> usize {
@@ -2318,29 +2430,153 @@ const CURRENCY_CODES: [&str; 12] = [
     "SAR", "USD", "EUR", "GBP", "AED", "EGP", "KWD", "QAR", "BHD", "OMR", "JOD", "MAD",
 ];
 
-/// Whether the space at `at` belongs to a price such as "250 SAR" that fills a
-/// table cell, shown as "SAR 250". A producer that marks its reversed spans
-/// draws that space on its own, and "SAR 250" as one string.
-fn is_price_space(items: &[RawCluster], at: usize) -> bool {
-    if at < 3 || at + 1 >= items.len() || !items[at].text.trim().is_empty() {
-        return false;
-    }
-    let code: String = items[at - 3..at].iter().map(|c| c.text.as_str()).collect();
+/// The spaces and symbols between Latin text and a number that is read before it, as
+/// in "250 SAR", "12 King St" and "100\u{b0}C", which Arabic text shows as "SAR 250",
+/// "King St 12" and "C\u{b0}100". A producer that marks its reversed spans draws what
+/// is between them on its own, and "Windows 11" as one string. Their strings can be
+/// split for other reasons too, so all must have one font and colour, and stand between
+/// marked Arabic strings: a producer that draws every word or letter apart leaves the
+/// spaces around them unmarked. With `in_cells`, a price can also fill a table cell.
+fn number_first(items: &[RawCluster], in_cells: bool) -> Vec<bool> {
+    let mut found = vec![false; items.len()];
+    let blank = |c: &RawCluster| c.text.trim().is_empty();
+    let kind = |c: &RawCluster| classify_cluster(&c.text);
+    // Drawn word by word: the space beside Arabic text is not marked.
+    let by_word = items.windows(2).any(|w| {
+        let lone = |a: &RawCluster, b: &RawCluster| {
+            blank(a) && !a.in_reversed_chars && b.in_reversed_chars && !blank(b)
+        };
+        lone(&w[0], &w[1]) || lone(&w[1], &w[0])
+    });
     let far = |a: &RawCluster, b: &RawCluster| {
         b.rect.x - (a.rect.x + a.rect.w) > a.font_size.max(b.font_size)
     };
-    let amount = items[at + 1..]
-        .iter()
-        .take_while(|c| c.run_id == items[at + 1].run_id)
-        .count();
-    let end = at + 1 + amount;
-    CURRENCY_CODES.contains(&code.as_str())
-        && items[at - 1].run_id != items[at].run_id
-        && items[at + 1].run_id != items[at].run_id
-        && classify_cluster(&items[at + 1].text) == ClusterKind::Num
-        && (at == 3 || far(&items[at - 4], &items[at - 3]))
-        && end < items.len()
-        && far(&items[end - 1], &items[end])
+    let marked = |c: Option<&RawCluster>| c.is_some_and(|c| c.in_reversed_chars);
+    // A bracket, quotation mark or sign around the words can be unmarked.
+    let sign = |c: Option<&RawCluster>| {
+        c.is_some_and(|c| {
+            classify_bracket_char(&c.text).is_some()
+                || matches!(c.text.as_str(), "\"" | "\u{201c}" | "\u{201d}" | "~" | "\u{b1}")
+        })
+    };
+    let mut strings: Vec<std::ops::Range<usize>> = Vec::new();
+    for run in items.chunk_by(|a, b| a.run_id == b.run_id) {
+        let start = strings.last().map_or(0, |r| r.end);
+        strings.push(start..start + run.len());
+    }
+    for (n, number) in strings.iter().enumerate() {
+        let digits = &items[number.clone()];
+        let whole = digits.iter().all(|c| {
+            !c.in_reversed_chars
+                && (kind(c) == ClusterKind::Num || is_common_numeric_separator(&c.text))
+        });
+        if !whole || kind(&digits[0]) != ClusterKind::Num {
+            continue;
+        }
+        // The decimal point of "6.25" can be a string of its own.
+        let mut end = number.end;
+        let mut digit_by_digit = false;
+        for next in strings[n + 1..].iter().take(8) {
+            let part = &items[next.clone()];
+            if far(&items[next.start - 1], &part[0]) {
+                break;
+            }
+            if !part.iter().all(|c| {
+                !c.in_reversed_chars
+                    && (kind(c) == ClusterKind::Num || is_common_numeric_separator(&c.text))
+            }) || next.len() > 8
+            {
+                break;
+            }
+            digit_by_digit |= kind(&items[next.start - 1]) == ClusterKind::Num
+                && kind(&part[0]) == ClusterKind::Num;
+            if kind(&part[part.len() - 1]) == ClusterKind::Num {
+                end = next.end;
+            }
+        }
+        if digit_by_digit {
+            continue;
+        }
+        // Up to two strings of spaces and symbols, then the Latin one.
+        let between = strings[..n]
+            .iter()
+            .rev()
+            .take(3)
+            .take_while(|r| {
+                items[(*r).clone()].iter().all(|c| {
+                    kind(c) == ClusterKind::Neutral && classify_bracket_char(&c.text).is_none()
+                })
+            })
+            .count();
+        if !matches!(between, 1 | 2) || between == n {
+            continue;
+        }
+        let mut first = n - between - 1;
+        let word = &items[strings[first].clone()];
+        let middle = strings[first].end..number.start;
+        let price = middle.start.checked_sub(3).filter(|&at| {
+            let code: String = items[at..middle.start].iter().map(|c| c.text.as_str()).collect();
+            CURRENCY_CODES.contains(&code.as_str())
+                && items[middle.clone()].iter().all(blank)
+                && items[at..middle.start].windows(2).any(|w| w[0].run_id == w[1].run_id)
+        });
+        let latin = word.iter().all(|c| !c.in_reversed_chars && kind(c) != ClusterKind::Rtl)
+            && word.iter().any(|c| kind(c) == ClusterKind::Ltr);
+        // Kerning splits a word: "V", "ue.js".
+        let mut word_start = first;
+        while word_start > 0 && first - word_start < 8 {
+            let before = &items[strings[word_start - 1].clone()];
+            let joined = !blank(&before[before.len() - 1])
+                && !far(&before[before.len() - 1], &items[strings[word_start].start])
+                && before.iter().any(|c| kind(c) != ClusterKind::Neutral)
+                && !before.iter().any(|c| c.in_reversed_chars || kind(c) == ClusterKind::Rtl);
+            if !joined {
+                break;
+            }
+            word_start -= 1;
+        }
+        // Letters drawn one by one: "A", " ", "5".
+        let letter = strings[word_start..=first].iter().all(|r| r.len() == 1)
+            && !(word_start == first
+                && matches!(word[0].text.as_str(), "m" | "g" | "C" | "F"));
+        let last = &word[word.len() - 1];
+        // "VPN\u{60c} 9", ".", "75" is one number.
+        let decimal =
+            kind(last) == ClusterKind::Num && !items[middle.clone()].iter().any(blank);
+        if price.is_none() && (!latin || letter || blank(last) || decimal) {
+            continue;
+        }
+        first = word_start;
+        // Justified text starts a new string after each space.
+        for _ in 0..8 {
+            let joined = first > 0 && {
+                let before = &items[strings[first - 1].clone()];
+                before.len() > 1
+                    && blank(&before[before.len() - 1])
+                    && !before.iter().any(|c| c.in_reversed_chars || kind(c) == ClusterKind::Rtl)
+            };
+            if !joined {
+                break;
+            }
+            first -= 1;
+        }
+        let start = price.unwrap_or(strings[first].start);
+        let before = start.checked_sub(1).map(|i| &items[i]);
+        let after = items.get(end);
+        let cell_starts = before.is_none_or(|c| far(c, &items[start]));
+        let cell_ends = after.is_none_or(|c| far(&items[end - 1], c));
+        let one_style =
+            items[start..end].iter().all(|c| c.style == items[number.start].style);
+        found[middle].fill(
+            (in_cells && price.is_some() && cell_starts && cell_ends && after.is_some())
+                || (one_style
+                    && !by_word
+                    && (marked(before) || marked(after))
+                    && (marked(before) || cell_starts || sign(before))
+                    && (marked(after) || cell_ends || sign(after))),
+        );
+    }
+    found
 }
 
 /// Number the table cells of a line: text a full letter height apart.
@@ -2430,6 +2666,7 @@ fn choose_reading(
     kinds: &mut Vec<ClusterKind>,
     skip: &[bool],
     cells: &[usize],
+    number_first: &[bool],
     line_tracking: f32,
     line_is_rtl: bool,
 ) -> (Vec<bool>, Vec<bool>) {
@@ -2520,11 +2757,7 @@ fn choose_reading(
             .then_with(|| misses_number(&old).cmp(&misses_number(&new)))
             .then_with(|| mark_faults(&plain).cmp(&mark_faults(kinds)))
             .then_with(|| {
-                if marked_spans {
-                    old.space_faults(items).cmp(&new.space_faults(items))
-                } else {
-                    std::cmp::Ordering::Equal
-                }
+                old.number_faults(number_first).cmp(&new.number_faults(number_first))
             })
             .then_with(|| old.unit_faults().cmp(&new.unit_faults()))
             .then_with(|| {
@@ -2996,7 +3229,20 @@ fn assemble_logical_page_text(
             }
         }
 
-        let price_space = |at: usize| marked_spans && is_price_space(&line.items, at);
+        let number_first = if marked_spans && line_is_rtl {
+            number_first(&line.items, true)
+        } else {
+            vec![false; len]
+        };
+        for idx in 0..len {
+            // The symbol, with its spaces, stays between the number and the word.
+            if number_first[idx] && kinds[idx] == ClusterKind::Neutral {
+                let part = |i: &usize| number_first[*i] && kinds[*i] != ClusterKind::Rtl;
+                let start = (0..idx).rev().take_while(part).last().unwrap_or(idx);
+                let end = (idx..len).take_while(part).last().unwrap_or(idx);
+                kinds[start..=end].fill(ClusterKind::Rtl);
+            }
+        }
         // Words read from left to right unless the drawing order proves
         // otherwise. How they are split into strings proves nothing: Chrome
         // also starts a new string for kerning, bold and colour.
@@ -3015,18 +3261,21 @@ fn assemble_logical_page_text(
                     while i < len && kinds[i] == ClusterKind::Num {
                         i += 1;
                     }
+                    let apart = start > 0 && number_first[start - 1];
                     let drawn_after = latin.is_some_and(|j| {
                         drawn_in_order(j, start)
                             && !line.items[start].in_reversed_chars
                             && (logical_stream || !ends_with_unit(&line.items, j))
-                            && !price_space(start - 1)
+                            && !apart
                             && !(marked_spans && i == len && line.items[start - 1].text == ".")
                     });
                     let bridges = previous == Some(ClusterKind::Ltr)
+                        && !apart
                         && (i..len).find(|&j| kinds[j] != ClusterKind::Space).is_some_and(|j| {
                             kinds[j] == ClusterKind::Ltr
-                                || classify_bracket_char(&line.items[j].text)
+                                || (classify_bracket_char(&line.items[j].text)
                                     .is_some_and(|(_, open)| !open)
+                                    && !latin.is_some_and(|j| ends_with_unit(&line.items, j)))
                         });
                     latin = None;
                     if drawn_after || bridges {
@@ -3116,7 +3365,7 @@ fn assemble_logical_page_text(
                                 // "USD 250" with the amount drawn first.
                                 |((pi, _), (ni, _))| {
                                     drawn_in_order(pi, ni)
-                                        && !price_space(idx)
+                                        && !number_first[idx]
                                         && !(kinds[ni] == ClusterKind::Num
                                             && !logical_stream
                                             && match unit_at {
@@ -3187,6 +3436,7 @@ fn assemble_logical_page_text(
                 &mut kinds,
                 &skip_bracket_mirror,
                 &cells,
+                &number_first,
                 line_tracking,
                 line_is_rtl,
             )
@@ -3561,6 +3811,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
             mc_id: self.mc_context_seq,
             replacement,
             bounds: None,
+            only_marks: false,
             is_reversed_chars,
         });
     }
@@ -3590,8 +3841,10 @@ impl Device<'_> for TextExtractorDevice<'_> {
         if glyphs.is_empty() {
             return;
         }
+        let colour = self.solid(&props);
+        self.style = run_style(&glyphs[0], colour);
         if !matches!(mode, DrawMode::Invisible) {
-            if let Some(rgb) = self.solid(&props) {
+            if let Some(rgb) = colour {
                 let (mut bounds, _, em) = run_bounds(props.transform, glyphs);
                 bounds.x -= em * 0.25;
                 bounds.w += em;
@@ -3640,7 +3893,15 @@ impl Device<'_> for TextExtractorDevice<'_> {
             .find(|f| f.replacement.is_some())
         {
             let (rect, baseline_y, font_size) = run_bounds(props.transform, glyphs);
-            frame.bounds = Some(match frame.bounds {
+            // A raised vowel mark can be drawn before its letter: the letter
+            // says which line the text is on.
+            let marks = glyphs.iter().all(|g| is_mark_glyph(g));
+            if marks && frame.bounds.is_some() && !frame.only_marks {
+                return;
+            }
+            let previous = frame.bounds.filter(|_| marks || !frame.only_marks);
+            frame.only_marks = marks;
+            frame.bounds = Some(match previous {
                 None => (rect, baseline_y, font_size),
                 Some((prev, prev_by, prev_fs)) => {
                     let min_x = prev.x.min(rect.x);
@@ -3767,6 +4028,29 @@ fn text_hash(text: &str) -> u64 {
     text.bytes().fold(0xcbf29ce484222325, |h, byte| {
         (h ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     })
+}
+
+fn is_mark_glyph(glyph: &Glyph<'_>) -> bool {
+    match glyph.as_unicode() {
+        Some(BfString::Char(ch)) => {
+            is_pure_combining_mark(&normalize_extracted_piece(ch.encode_utf8(&mut [0; 4])))
+        }
+        Some(BfString::String(s)) => is_pure_combining_mark(&normalize_extracted_piece(&s)),
+        None => false,
+    }
+}
+
+/// A number that differs between two fonts or two colours.
+fn run_style(glyph: &Glyph<'_>, colour: Option<[u8; 3]>) -> u64 {
+    let font = match glyph {
+        Glyph::Outline(glyph) => {
+            let key = glyph.identifier().font_key();
+            (key as u64) ^ ((key >> 64) as u64)
+        }
+        Glyph::Type3(_) => 0,
+    };
+    let colour = colour.map_or(u64::MAX, |[r, g, b]| u64::from(u32::from_be_bytes([0, r, g, b])));
+    font.rotate_left(17) ^ colour.wrapping_mul(0x9e3779b185ebca87)
 }
 
 fn compute_run_sig(
@@ -4369,7 +4653,7 @@ mod tests {
                 text: ch.to_string(),
                 rect: Rect { x: i as f32 * 6., y: 0., w: 6., h: 12. },
                 baseline_y: 10., font_size: 12., char_space: 0., stream_idx: i,
-                run_id: 1, is_mark: false, is_actual_text: false, in_reversed_chars: false,
+                run_id: 1, is_mark: false, is_actual_text: false, in_reversed_chars: false, style: 0,
             }).collect();
             assert_eq!(plain_run_direction(&items), rtl);
         }
