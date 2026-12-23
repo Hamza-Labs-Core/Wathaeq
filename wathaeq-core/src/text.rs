@@ -112,7 +112,7 @@ impl PageText {
         let is_rtl_glyph = self
             .slice(g.byte_start..g.byte_end)
             .chars()
-            .any(|c| matches!(bidi_class(c), BidiClass::R | BidiClass::AL));
+            .any(|c| matches!(char_class(c), BidiClass::R | BidiClass::AL));
 
         let (byte, cx, cy, height) = match rot {
             90 => {
@@ -648,12 +648,23 @@ fn normalize_extracted_piece(piece: &str) -> String {
     out
 }
 
+/// `bidi_class` without its table search for the most common characters.
+fn char_class(ch: char) -> BidiClass {
+    match ch {
+        'a'..='z' | 'A'..='Z' => BidiClass::L,
+        '0'..='9' => BidiClass::EN,
+        ' ' => BidiClass::WS,
+        '\u{0620}'..='\u{064A}' => BidiClass::AL,
+        _ => bidi_class(ch),
+    }
+}
+
 fn classify_cluster(text: &str) -> ClusterKind {
     let mut rtl = 0usize;
     let mut ltr = 0usize;
     let mut num = 0usize;
     for ch in text.chars() {
-        match bidi_class(ch) {
+        match char_class(ch) {
             BidiClass::R | BidiClass::AL => rtl += 1,
             BidiClass::L => ltr += 1,
             BidiClass::EN | BidiClass::AN => num += 1,
@@ -718,15 +729,13 @@ fn is_url_email_char(ch: char) -> bool {
         )
 }
 
-fn mirror_rtl_punctuation(text: &str) -> String {
+fn mirror_rtl_punctuation(text: &str) -> Option<char> {
     let mut chars = text.chars();
-    let Some(ch) = chars.next() else {
-        return String::new();
-    };
+    let ch = chars.next()?;
     if chars.next().is_some() {
-        return text.to_string();
+        return None;
     }
-    let mirrored = match ch {
+    Some(match ch {
         '(' => ')',
         ')' => '(',
         '[' => ']',
@@ -741,9 +750,8 @@ fn mirror_rtl_punctuation(text: &str) -> String {
         '\u{203A}' => '\u{2039}',
         '\u{27E8}' => '\u{27E9}', // ⟨ <-> ⟩
         '\u{27E9}' => '\u{27E8}',
-        other => other,
-    };
-    mirrored.to_string()
+        _ => return None,
+    })
 }
 
 /// Attach combining-mark clusters (Arabic harakat/tashkeel/shadda, Latin accents) to their base
@@ -763,21 +771,25 @@ fn attach_combining_marks(
 
     // Pass 1: Attach marks within each contiguous glyph run (`run_id`) in O(N) time.
     let mut after_pass1: Vec<RawCluster> = Vec::with_capacity(clusters.len());
-    let mut idx = 0usize;
-    while idx < clusters.len() {
-        if idx.is_multiple_of(1024) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+    let mut rest = clusters.into_iter().peekable();
+    let mut run: Vec<RawCluster> = Vec::new();
+    let mut runs = 0usize;
+    while let Some(first) = rest.next() {
+        if runs.is_multiple_of(1024) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return (after_pass1, true);
         }
-        let run_id = clusters[idx].run_id;
-        let start = idx;
-        while idx < clusters.len() && clusters[idx].run_id == run_id {
-            idx += 1;
+        runs += 1;
+        let run_id = first.run_id;
+        run.clear();
+        run.push(first);
+        while let Some(item) = rest.next_if(|c| c.run_id == run_id) {
+            run.push(item);
         }
-        let slice = &clusters[start..idx];
-        if !slice.iter().any(|c| c.is_mark) {
-            after_pass1.extend_from_slice(slice);
+        if !run.iter().any(|c| c.is_mark) {
+            after_pass1.append(&mut run);
             continue;
         }
+        let slice = &run[..];
 
         // Detect whether this glyph run places combining marks BEFORE their base (HarfBuzz
         // visual-LTR reversal of RTL clusters: `[m2, m1, base]`) or AFTER their base (Word,
@@ -950,6 +962,7 @@ fn attach_combining_marks(
     // Bound per-mark neighbor window so even adversarial all-identical-coordinate PDFs stay O(N log N).
     const MAX_X_NEIGHBORS: usize = 32;
     let mut unattached: Vec<RawCluster> = Vec::new();
+    let mut last_mark: Option<(usize, usize)> = None;
     for (mi, m) in marks.into_iter().enumerate() {
         if mi.is_multiple_of(1024) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             bases.extend(unattached);
@@ -977,12 +990,17 @@ fn attach_combining_marks(
                 if mx < b.rect.x - pad || mx > b.rect.x + b.rect.w + pad {
                     continue;
                 }
-                // A separately positioned RTL mark in a logical stream
-                // shares the origin of its preceding base.
-                let score = if b.stream_idx + 1 == m.stream_idx
-                    && (m.rect.x - b.rect.x).abs() <= 0.1
-                    && dy <= 0.1
-                {
+                // A mark drawn right after its base, or after another mark of
+                // that base, belongs to it: at the same origin in RTL text,
+                // and up to its right edge in Latin text.
+                let follows = b.stream_idx + 1 == m.stream_idx
+                    || last_mark.is_some_and(|(s, i)| s + 1 == m.stream_idx && i == bi);
+                let at_base = if classify_cluster(&b.text) == ClusterKind::Ltr {
+                    m.rect.x >= b.rect.x - 0.1 && m.rect.x <= b.rect.x + b.rect.w + 0.1
+                } else {
+                    (m.rect.x - b.rect.x).abs() <= 0.1
+                };
+                let score = if follows && at_base && dy <= 0.1 {
                     0.0
                 } else {
                     (mx - bx).abs() + dy * 0.5
@@ -994,6 +1012,7 @@ fn attach_combining_marks(
         }
         if let Some((_, bi)) = best {
             bases[bi].text.push_str(&m.text);
+            last_mark = Some((m.stream_idx, bi));
         } else {
             unattached.push(m);
         }
@@ -1119,25 +1138,34 @@ fn detect_stream_direction(items_by_x: &[RawCluster]) -> Option<bool> {
 
 /// Units written after their quantity. Names such as "Windows 11" and
 /// currencies, which people write on either side, are not listed.
-const MEASURE_UNITS: [&str; 19] = [
+const MEASURE_UNITS: [&str; 25] = [
     "mg", "kg", "mm", "cm", "km", "ml", "lb", "oz", "KB", "MB", "GB", "TB", "Hz", "kHz", "MHz",
-    "GHz", "kW", "kWh", "inch",
+    "GHz", "kW", "kWh", "inch", "mAh", "km/h", "mph", "Mbps", "Gbps", "kcal",
 ];
 
-/// Whether visually ordered `items` end with a separate measurement unit.
-fn ends_with_unit(items: &[RawCluster]) -> bool {
+/// Whether a measurement unit ends at `last` in visually ordered `items`,
+/// or "AM" or "PM" stands before a time such as "9:30".
+fn ends_with_unit(items: &[RawCluster], last: usize) -> bool {
     let mut word = String::new();
-    let mut rest = items.iter().rev().peekable();
-    while let Some(item) = rest.next_if(|c| classify_cluster(&c.text) == ClusterKind::Ltr) {
+    let mut rest = items[..=last].iter().rev().peekable();
+    while let Some(item) =
+        rest.next_if(|c| c.text == "/" || classify_cluster(&c.text) == ClusterKind::Ltr)
+    {
         // The longest unit has four letters.
         if word.len() > 4 {
             return false;
         }
         word.insert_str(0, &item.text);
     }
+    let unit = MEASURE_UNITS.contains(&word.as_str())
+        || (matches!(word.as_str(), "AM" | "PM")
+            && items[last + 1..]
+                .iter()
+                .skip_while(|c| c.text.trim().is_empty())
+                .find(|c| classify_cluster(&c.text) != ClusterKind::Num)
+                .is_some_and(|c| c.text == ":"));
     let before = rest.find(|c| !c.text.trim().is_empty());
-    MEASURE_UNITS.contains(&word.as_str())
-        && before.is_none_or(|c| classify_cluster(&c.text) != ClusterKind::Ltr)
+    unit && before.is_none_or(|c| classify_cluster(&c.text) != ClusterKind::Ltr)
 }
 
 /// Mark drawn strings with at least two words, a number and no Arabic as LTR.
@@ -1185,7 +1213,7 @@ fn plain_run_direction(items: &[RawCluster]) -> Option<bool> {
             }
         }
         for ch in item.text.chars() {
-            match bidi_class(ch) {
+            match char_class(ch) {
                 BidiClass::R | BidiClass::AL => rtl = true,
                 BidiClass::L => ltr = true,
                 BidiClass::EN | BidiClass::AN if ch.is_ascii_digit() => {}
@@ -1395,7 +1423,7 @@ fn assemble_logical_page_text(
                 rightmost_strong = Some(k);
             }
             for ch in item.text.chars() {
-                match bidi_class(ch) {
+                match char_class(ch) {
                     BidiClass::R | BidiClass::AL => rtl_strong += 1,
                     BidiClass::L => ltr_strong += 1,
                     _ => {}
@@ -1448,7 +1476,7 @@ fn assemble_logical_page_text(
     let mut out = PageText::default();
     let mut assembly_truncated = false;
 
-    for (line_idx, line) in lines.into_iter().enumerate() {
+    for (line_idx, mut line) in lines.into_iter().enumerate() {
         if assembly_truncated {
             break;
         }
@@ -1470,13 +1498,36 @@ fn assemble_logical_page_text(
         } else {
             ClusterKind::Ltr
         };
+        // Outlined text is drawn twice, filled and then stroked. Keep one copy,
+        // or "15/03" would be read as "1155//0033".
+        if line_dirs[line_idx] {
+            line.items.dedup_by(|b, a| {
+                a.run_id != b.run_id && a.text == b.text && a.font_size == b.font_size
+                    && (a.rect.x - b.rect.x).abs() <= 0.01
+                    && (a.baseline_y - b.baseline_y).abs() <= 0.01
+            });
+        }
+        // Without right-to-left text the visual order is the reading order.
+        let ltr_only = dir_inputs[line_idx].rtl_strong == 0;
         let line_has_explicit_spaces = line.items.iter().any(|c| c.text.trim().is_empty());
-        let line_tracking = estimate_line_tracking(&line.items, line.font_size, line_has_explicit_spaces);
+        // Gaps between whole /ActualText words separate words. They are not
+        // letter spacing. The longest ligature, "\u{FDF2}", has four letters.
+        let spans_of = |n: usize| {
+            line.items.iter().filter(|c| c.is_actual_text && c.text.chars().nth(n).is_some()).count()
+        };
+        let word_spans = spans_of(4) > 0 || spans_of(1) * 2 >= line.items.len();
+        let line_tracking = if word_spans {
+            0.0
+        } else {
+            estimate_line_tracking(&line.items, line.font_size, line_has_explicit_spaces)
+        };
         let mut kinds: Vec<ClusterKind> = line
             .items
             .iter()
             .map(|c| {
-                if c.text.trim().is_empty() {
+                if ltr_only {
+                    ClusterKind::Ltr
+                } else if c.text.trim().is_empty() {
                     ClusterKind::Space
                 } else {
                     classify_cluster(&c.text)
@@ -1516,10 +1567,17 @@ fn assemble_logical_page_text(
                         combined.push_str(&item.text);
                     }
                     let has_ltr = combined.chars().any(|c| c.is_ascii_alphabetic());
-                    if has_ltr && (combined.contains("://") || combined.contains('@')) {
-                        for k in &mut kinds[tok_start..tok_end] {
-                            *k = ClusterKind::Ltr;
+                    // A handle such as "@name" is not an address.
+                    let has_at = combined.trim_matches('@').contains('@');
+                    if has_ltr && (combined.contains("://") || has_at) {
+                        // Brackets around the address belong to the sentence.
+                        let bracket = |k: usize| classify_bracket_char(&line.items[k].text).is_some();
+                        let (mut first, mut last) = (tok_start, tok_end - 1);
+                        while first < last && bracket(first) && bracket(last) {
+                            first += 1;
+                            last -= 1;
                         }
+                        kinds[first..=last].fill(ClusterKind::Ltr);
                     }
                 }
                 tok_start = tok_end;
@@ -1653,14 +1711,11 @@ fn assemble_logical_page_text(
         // Arabic drawn from the right edge towards the left.
         let logical_stream = line_is_rtl
             && line.items[0].stream_idx > line.items[len - 1].stream_idx;
-        // Producers that mark reversed spans draw "Windows 11" as one string
-        // and an amount before its currency as two, so only trust one string.
-        // Otherwise the drawing order joins separately placed words.
         let marked_spans = line.items.iter().any(|c| c.in_reversed_chars);
-        let drawn_in_order = |a: usize, b: usize| {
-            line.items[a].run_id == line.items[b].run_id
-                || (!marked_spans && line.items[a].stream_idx < line.items[b].stream_idx)
-        };
+        // Words read from left to right unless the drawing order proves
+        // otherwise. How they are split into strings proves nothing: Chrome
+        // also starts a new string for kerning, bold and colour.
+        let drawn_in_order = |a: usize, b: usize| line.items[a].stream_idx < line.items[b].stream_idx;
         if line_is_rtl {
             // A number joins the Latin text on its left when it was also drawn
             // after it ("Windows 11", "LAB / 2026 - 084"), when it bridges two
@@ -1678,7 +1733,7 @@ fn assemble_logical_page_text(
                     let drawn_after = latin.is_some_and(|j| {
                         drawn_in_order(j, start)
                             && !line.items[start].in_reversed_chars
-                            && (logical_stream || !ends_with_unit(&line.items[..=j]))
+                            && (logical_stream || !ends_with_unit(&line.items, j))
                     });
                     let bridges = previous == Some(ClusterKind::Ltr)
                         && (i..len).find(|&j| kinds[j] != ClusterKind::Space).is_some_and(|j| {
@@ -1755,7 +1810,7 @@ fn assemble_logical_page_text(
                                     drawn_in_order(pi, ni)
                                         && !(kinds[ni] == ClusterKind::Num
                                             && !logical_stream
-                                            && ends_with_unit(&line.items[..=pi]))
+                                            && ends_with_unit(&line.items, pi))
                                 },
                             ) =>
                     {
@@ -1778,30 +1833,26 @@ fn assemble_logical_page_text(
                 (Some(ClusterKind::Num), Some(ClusterKind::Num)) => base_kind,
                 (Some(ClusterKind::Rtl), Some(ClusterKind::Num))
                 | (Some(ClusterKind::Num), Some(ClusterKind::Rtl)) => ClusterKind::Rtl,
-                (Some(a), Some(b)) if a != b => {
-                    let gap_l = if idx > 0 {
-                        line.items[idx].rect.x
-                            - (line.items[idx - 1].rect.x + line.items[idx - 1].rect.w)
-                    } else {
-                        f32::INFINITY
+                (Some(ClusterKind::Ltr | ClusterKind::Rtl), Some(ClusterKind::Ltr | ClusterKind::Rtl)) => {
+                    // "C#" and "@name" follow the line direction, like any
+                    // punctuation, unless the symbol was drawn as part of
+                    // the Latin word it touches.
+                    let part_of = |l: usize, r: usize, word: usize| {
+                        let (a, b) = (&line.items[l], &line.items[r]);
+                        kinds[word] == ClusterKind::Ltr
+                            && b.rect.x - (a.rect.x + a.rect.w) <= a.font_size.max(b.font_size) * 0.18
+                            && if marked_spans {
+                                a.run_id == b.run_id
+                            } else {
+                                logical_stream && a.stream_idx < b.stream_idx
+                            }
                     };
-                    let gap_r = if idx + 1 < len {
-                        line.items[idx + 1].rect.x
-                            - (line.items[idx].rect.x + line.items[idx].rect.w)
+                    if (idx > 0 && part_of(idx - 1, idx, idx - 1))
+                        || (idx + 1 < len && part_of(idx, idx + 1, idx + 1))
+                    {
+                        ClusterKind::Ltr
                     } else {
-                        f32::INFINITY
-                    };
-                    let fs = line.items[idx].font_size;
-                    let touches_l = gap_l <= fs * 0.18
-                        && idx > 0
-                        && !line.items[idx - 1].text.ends_with(char::is_whitespace);
-                    let touches_r = gap_r <= fs * 0.18
-                        && idx + 1 < len
-                        && !line.items[idx + 1].text.starts_with(char::is_whitespace);
-                    match (touches_l, touches_r) {
-                        (true, false) => a,
-                        (false, true) => b,
-                        _ => base_kind,
+                        base_kind
                     }
                 }
                 _ => base_kind,
@@ -2003,9 +2054,8 @@ fn assemble_logical_page_text(
                 run.items.reverse();
                 for (item, skip_m) in &mut run.items {
                     if !item.is_actual_text && !*skip_m {
-                        let mirrored = mirror_rtl_punctuation(&item.text);
-                        if mirrored != item.text {
-                            item.text = mirrored;
+                        if let Some(mirrored) = mirror_rtl_punctuation(&item.text) {
+                            item.text = mirrored.to_string();
                         }
                     }
                 }
@@ -2035,14 +2085,18 @@ fn assemble_logical_page_text(
             // Compute run-local and line-level typical letter-spacing (tracking) gap so
             // letter-spaced text (both PDF `Tc` and CSS `letter-spacing` via `Td`) never splits
             // words or short numbers into single characters (`"B I L L 1 1"` -> `"BILL 11"`).
-            let plain_items: Vec<&RawCluster> = run.items.iter().map(|(it, _)| it).collect();
-            let typical_tracking = estimate_run_tracking(
-                &plain_items,
-                run.kind == ClusterKind::Rtl && !degenerate_zero_span,
-                run.max_fs,
-                line_has_explicit_spaces,
-            )
-            .max(line_tracking);
+            let typical_tracking = if word_spans {
+                0.0
+            } else {
+                let plain_items: Vec<&RawCluster> = run.items.iter().map(|(it, _)| it).collect();
+                estimate_run_tracking(
+                    &plain_items,
+                    run.kind == ClusterKind::Rtl && !degenerate_zero_span,
+                    run.max_fs,
+                    line_has_explicit_spaces,
+                )
+                .max(line_tracking)
+            };
 
             let mut prev_item: Option<(f32, f32, f32, f32)> = None;
 
@@ -2907,28 +2961,16 @@ fn resolve_paired_brackets(
         // Inside a Latin phrase the preceding word is on the visual left,
         // even on an RTL page. Resolve the inner pair before its brackets
         // can split the phrase into independently reversed runs.
+        // The word may end with a number, as in "Nokia 3310 (2017)".
+        let word_before = kinds[..left].iter().rposition(|&k| k != ClusterKind::Space).filter(|&i| {
+            kinds[..=i].iter().rev().find(|k| !matches!(k, ClusterKind::Space | ClusterKind::Num))
+                == Some(&ClusterKind::Ltr)
+        });
         let embedded_latin = line_is_rtl
             && !already_logical_rtl
-            // A trailing pair alone can precede the word logically:
-            // visual "B (A-2)" can represent "(A-2) B". Require a
-            // continuation or an enclosing delimiter on the right.
-            && ((right + 1..len)
-                .find(|&i| kinds[i] != ClusterKind::Space)
-                .is_some_and(|i| {
-                    kinds[i] == ClusterKind::Ltr
-                        || classify_bracket_char(&items[i].text).is_some()
-                        || items[i].text == "-"
-                })
-                // An unclosed outer delimiter can also start the Latin
-                // phrase on the left, as in "[Note (2B)".
-                || (0..left)
-                    .rev()
-                    .take_while(|&i| matches!(kinds[i], ClusterKind::Ltr | ClusterKind::Space))
-                    .find_map(|i| classify_bracket_char(&items[i].text))
-                    .is_some_and(|(_, open)| open))
-            && !kinds[left + 1..right].contains(&ClusterKind::Rtl)
-            && kinds[..left].iter().rev().find(|&&k| k != ClusterKind::Space)
-                == Some(&ClusterKind::Ltr);
+            // Visual "B (A-2)" is "(A-2) B" only when drawn in that order.
+            && word_before.is_some_and(|i| items[i].stream_idx < items[left].stream_idx)
+            && !kinds[left + 1..right].contains(&ClusterKind::Rtl);
         let resolved = if embedded_latin {
             Some(ClusterKind::Ltr)
         } else if has_e {

@@ -1117,7 +1117,7 @@ fn check_copy_search(doc: &Document, expected: &str, query: &str, boxes: usize) 
 fn latin_phrases_in_arabic_keep_inner_pairs_and_positioned_numbers() {
     for (visual, logical) in [
         ("ABC (12) DEF", "ABC (12) DEF"),
-        ("B (A-2)", "(A-2) B"),
+        ("B (A-2)", "B (A-2)"),
         ("Zip (64-bit)-7", "Zip (64-bit)-7"),
         ("ABC [12] DEF", "ABC [12] DEF"),
         ("ABC {12} DEF", "ABC {12} DEF"),
@@ -1263,29 +1263,126 @@ fn separately_drawn_codes_dates_and_amounts_beside_arabic_stay_left_to_right() {
     }
 }
 
+/// One line of strings drawn from left to right as Chrome does: strings with
+/// Arabic are marked with /ReversedChars and, like every other string, may
+/// also be split for kerning, bold or colour.
+fn chrome_line(strings: &[&str]) -> Document {
+    let mut font = GlyphBuilder::new();
+    let mut ops = String::from("BT /F1 12 Tf ");
+    let mut x = 100;
+    for text in strings {
+        let codes: String = text
+            .chars()
+            .map(|c| format!("{:02X}", font.code_for(&c.to_string(), 500)))
+            .collect();
+        let show = format!("1 0 0 1 {x} 710 Tm <{codes}> Tj ");
+        let arabic = text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+        ops += &if arabic { format!("/ReversedChars BMC {show}EMC ") } else { show };
+        x += 6 * text.chars().count() as i32;
+    }
+    ops += "ET";
+    Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap()
+}
+
 #[test]
-fn marked_spans_tell_amounts_before_a_currency_from_names_before_a_number() {
-    for (parts, phrase) in [
-        (vec!["USD ", "1,500.00"], "1,500.00 USD"),
-        (vec!["Windows 11"], "Windows 11"),
+fn split_strings_do_not_separate_a_name_from_its_number() {
+    for (strings, phrase) in [
+        (&["Windows 11"][..], "Windows 11"),
+        (&["iOS", " 18"], "iOS 18"),
+        (&["G", "T", "A 5"], "GTA 5"),
+        (&["T", "V", " ", "55"], "TV 55"),
+        (&["Airbus A", " 320"], "Airbus A 320"),
+        (&["Physics ", "101"], "Physics 101"),
+        (&["SA44 ", "2000 ", "0001 ", "2345 ", "6789"], "SA44 2000 0001 2345 6789"),
+        (&["Wi-Fi", " ", "6"], "Wi-Fi 6"),
+        (&["PDF ", "(2 ", "MB)"], "PDF (2 MB)"),
+        (&["5 ", "GHz"], "5 GHz"),
+        (&["mAh", " ", "5000"], "5000 mAh"),
+        (&["km/h", " ", "120"], "120 km/h"),
+        (&["PM", " ", "3:45"], "3:45 PM"),
+        (&["PM", " ", "2.5"], "PM 2.5"),
     ] {
+        let line: Vec<_> = ["ديدج "].iter().chain(strings).chain(&[" باتك"]).copied().collect();
+        check_copy_search(&chrome_line(&line), &format!("كتاب {phrase} جديد"), phrase, 1);
+    }
+}
+
+#[test]
+fn symbols_beside_a_latin_word_stay_on_their_side() {
+    // Drawn on the left of the word, where a right-to-left line shows them.
+    for (visual, phrase) in [
+        ("#C", "C#"), ("++C", "C++"), ("+A", "A+"), ("nakheel@", "@nakheel"), ("Riyadh#", "#Riyadh"),
+    ] {
+        let visual = format!("ديدج {visual} باتك");
+        check_copy_search(&positioned_page(&[(100, 710, &visual)], false), &format!("كتاب {phrase} جديد"), phrase, 1);
+    }
+    // Drawn in reading order, each symbol after the word it follows.
+    let doc = positioned_page(&[(136, 710, "باتك"), (118, 710, "C#"), (88, 710, "ديدج")], false);
+    check_copy_search(&doc, "كتاب C# جديد", "C#", 1);
+    // An address keeps its sign inside.
+    let doc = positioned_page(&[(100, 710, "ديدج info@madar.example باتك")], false);
+    check_copy_search(&doc, "كتاب info@madar.example جديد", "info@madar.example", 1);
+    let doc = positioned_page(&[(100, 710, "ديدج (https://madar.example/a_b) باتك")], false);
+    check_copy_search(&doc, "كتاب (https://madar.example/a_b) جديد", "https://madar.example/a_b", 1);
+}
+
+#[test]
+fn a_bracket_after_a_latin_word_stays_after_it() {
+    for phrase in [
+        "Python (3rd edition)", "Sony (PS5)", "PDF (2 MB)", "Excel (2019)", "iPhone (128 GB)",
+        "FIFA [2025]", "Nokia 3310 (2017)",
+    ] {
+        let visual = format!("ديدج {phrase} باتك");
+        check_copy_search(&positioned_page(&[(100, 710, &visual)], false), &format!("كتاب {phrase} جديد"), phrase, 1);
+        check_copy_search(&chrome_line(&["ديدج ", phrase, " باتك"]), &format!("كتاب {phrase} جديد"), phrase, 1);
+    }
+    // Only the drawing order proves that the bracket is read first.
+    let doc = positioned_page(
+        &[(160, 710, "باتك"), (124, 710, "(A-2)"), (112, 710, "B"), (82, 710, "ديدج")],
+        false,
+    );
+    check_copy_search(&doc, "كتاب (A-2) B جديد", "(A-2) B", 1);
+}
+
+#[test]
+fn separately_drawn_latin_accents_stay_on_their_letter() {
+    for text in ["cafe\u{0301} au lait", "Tie\u{0302}\u{0301}ng Vie\u{0323}\u{0302}t", "Zu\u{0308}rich"] {
         let mut font = GlyphBuilder::new();
         let mut ops = String::from("BT /F1 12 Tf ");
-        let mut x = 300;
-        let mut parts: Vec<_> = parts.into_iter().map(|p| (p, false)).collect();
-        parts.insert(0, ("ةبسنب ", true));
-        parts.push((" غلبملا", true));
-        for (text, rtl) in parts {
-            let codes: String = text
-                .chars()
-                .map(|c| format!("{:02X}", font.code_for(&c.to_string(), 500)))
-                .collect();
-            let show = format!("1 0 0 1 {x} 710 Tm <{codes}> Tj ");
-            ops += &if rtl { format!("/ReversedChars BMC {show}EMC ") } else { show };
-            x += 6 * text.chars().count() as i32;
+        let mut x = 100;
+        for ch in text.chars() {
+            let width = if ('\u{0300}'..='\u{036F}').contains(&ch) { 0 } else { 500 };
+            let code = font.code_for(&ch.to_string(), width);
+            ops += &format!("1 0 0 1 {x} 710 Tm <{code:02X}> Tj ");
+            x += 6 * (width / 500);
         }
         ops += "ET";
         let doc = Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
-        check_copy_search(&doc, &format!("المبلغ {phrase} بنسبة"), phrase, 1);
+        assert_eq!(doc.page_text(0).unwrap().text, text);
+        assert_eq!(doc.search(text).len(), 1);
     }
+}
+
+#[test]
+fn actual_text_words_keep_the_spaces_between_them() {
+    let mut font = GlyphBuilder::new();
+    let mut ops = String::from("BT /F1 12 Tf ");
+    let code = font.code_for("x", 500);
+    let mut x = 60;
+    for word in ["Order", "a", "new", "box", "A", "B", "C", "D", "E", "F"] {
+        let hex: String = word.encode_utf16().map(|u| format!("{u:04X}")).collect();
+        let shown = format!("{code:02X}").repeat(word.len());
+        ops += &format!("/Span <</ActualText <FEFF{hex}>>> BDC 1 0 0 1 {x} 710 Tm <{shown}> Tj EMC ");
+        x += 6 * word.len() as i32 + 4;
+    }
+    ops += "ET";
+    let doc = Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_eq!(doc.page_text(0).unwrap().text, "Order a new box A B C D E F");
+}
+
+#[test]
+fn outlined_arabic_text_is_read_once() {
+    // Chrome fills a whole line first and strokes it afterwards.
+    let row = (100, 710, "ديدج 15/03/2027 باتك");
+    check_copy_search(&positioned_page(&[row, row], false), "كتاب 15/03/2027 جديد", "15/03/2027", 1);
 }
