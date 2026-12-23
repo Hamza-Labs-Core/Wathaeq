@@ -1308,6 +1308,19 @@ fn split_strings_do_not_separate_a_name_from_its_number() {
 }
 
 #[test]
+fn a_number_reads_after_the_arabic_name_or_before_the_list_item() {
+    for (strings, logical) in [
+        (&["Name: ", "25", " ,ملق"][..], "Name: قلم, 25"),
+        (&["Hotel ", "5", " ,قدنف", " stars"], "Hotel فندق, 5 stars"),
+        (&["خبطم ", "WhatsApp", " ", ".", "7"], "7. WhatsApp مطبخ"),
+    ] {
+        assert_reads(&chrome_line(strings), logical);
+    }
+    // Kept as drawn: the ratio may belong to either word.
+    assert_reads(&chrome_line(&["Vue.js", " ", "3/4", " ملق"]), "Vue.js 3/4 قلم");
+}
+
+#[test]
 fn symbols_beside_a_latin_word_stay_on_their_side() {
     // Drawn on the left of the word, where a right-to-left line shows them.
     for (visual, phrase) in [
@@ -1385,4 +1398,120 @@ fn outlined_arabic_text_is_read_once() {
     // Chrome fills a whole line first and strokes it afterwards.
     let row = (100, 710, "ديدج 15/03/2027 باتك");
     check_copy_search(&positioned_page(&[row, row], false), "كتاب 15/03/2027 جديد", "15/03/2027", 1);
+}
+
+fn assert_reads(doc: &Document, expected: &str) {
+    assert_eq!(doc.page_text(0).unwrap().text, expected);
+    assert_eq!(doc.search(expected).len(), 1, "{expected}");
+}
+
+#[test]
+fn brackets_and_labels_of_right_to_left_lines_stay_in_place() {
+    // Some producers store "(" for the bracket that opens Arabic text, others
+    // the shape that is drawn. Each line is one string, drawn left to right.
+    for (visual, logical) in [
+        ("ماظنلا نم )14( ةداملا نم )3( ةرقفلا", "الفقرة (3) من المادة (14) من النظام"),
+        ("مث »فلم« مث »ضرع« حتفا", "افتح «عرض» ثم «ملف» ثم"),
+        ("طورشلا )أ", "أ) الشروط"),
+        ("حتفا )1", "1) افتح"),
+        ("): مكل اركش", "شكرا لكم :)"),
+        ("SAR 1,948.00 يلامجإلا", "الإجمالي SAR 1,948.00"),
+        ("Ahmad Zaki :تاعيبملا ريدم", "مدير المبيعات: Ahmad Zaki"),
+        // Word stores "(" as written and "[" as drawn, even in one line.
+        ("مئاق )2( لودجلاو [3] ةرقفلا", "الفقرة [3] والجدول (2) قائم"),
+        ("باتك (: ريرقت", "تقرير :( كتاب"),
+    ] {
+        assert_reads(&positioned_page(&[(60, 710, visual)], false), logical);
+    }
+}
+
+#[test]
+fn text_drawn_in_reading_order_keeps_its_spaces_signs_and_lists() {
+    for (rows, logical) in [
+        (&[(300, 710, "ةفاضتسا"), (200, 710, "2"), (100, 710, "$199")][..], "استضافة 2 $199"),
+        (&[(300, 710, "نحاش"), (200, 710, "1"), (100, 710, "€85.00")][..], "شاحن 1 €85.00"),
+        (&[(300, 710, "باتك"), (200, 710, "3"), (100, 710, "£9.99")][..], "كتاب 3 £9.99"),
+        (&[(172, 710, "لوطلا"), (166, 710, " "), (154, 710, "35"), (136, 710, " "), (142, 710, "cm")][..], "الطول 35 cm"),
+        (&[(160, 710, "رز"), (118, 710, " "), (124, 710, "\"Save\"")][..], "زر \"Save\""),
+        (&[(178, 710, "ةرارح"), (172, 710, " "), (148, 710, "21.5"), (130, 710, "°C "), (118, 710, "يف")][..], "حرارة 21.5°C في"),
+        (&[(166, 710, "عبات"), (160, 710, " "), (124, 710, "@madar"), (118, 710, " "), (100, 710, "آلا")][..], "تابع @madar الآ"),
+        (&[(166, 710, "راعسأ"), (160, 710, " "), (118, 710, "Netflix"), (112, 710, "،"), (106, 710, " "), (64, 710, "Disney+")][..], "أسعار Netflix، Disney+"),
+        (&[(132, 710, "بتكم"), (126, 710, " "), (60, 710, "-"), (66, 710, " "), (72, 710, "iPhone 15")][..], "مكتب - iPhone 15"),
+        (&[(136, 710, "2,450) "), (118, 710, "بلط"), (112, 710, " "), (76, 710, "Google")][..], "2,450) طلب Google"),
+    ] {
+        assert_reads(&positioned_page(rows, false), logical);
+    }
+}
+
+#[test]
+fn a_space_drawn_last_on_the_right_ends_a_left_to_right_line() {
+    for (rows, logical) in [
+        (&[(400, 710, "Google ("), (448, 710, "بلط"), (466, 710, ")"), (472, 710, " ")][..], "Google (طلب)"),
+        (&[(400, 710, "Open "), (430, 710, "ةرايس"), (460, 710, " "), (466, 710, "now"), (484, 710, " "), (490, 710, "فلم"), (508, 710, " ")][..], "Open سيارة now ملف"),
+        (&[(400, 710, "Contact: ملاس ىده")][..], "Contact: هدى سالم"),
+    ] {
+        let doc = positioned_page(rows, false);
+        assert_eq!(doc.page_text(0).unwrap().text.trim_end(), logical);
+        assert_eq!(doc.search(logical).len(), 1, "{logical}");
+    }
+}
+
+#[test]
+fn lam_and_alef_drawn_in_one_place_read_in_order() {
+    // Word draws the alef first, then moves back and draws the lam over it.
+    let mut font = GlyphBuilder::new();
+    let mut code = |ch: &str| font.code_for(ch, 500);
+    let (meem, alef, lam, seen) = (code("م"), code("ا"), code("ل"), code("س"));
+    let ops = format!(
+        "BT /F1 12 Tf 100 710 Td [<{meem:02X}{alef:02X}> 500 <{lam:02X}{seen:02X}>] TJ ET"
+    );
+    let doc =
+        Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_reads(&doc, "سلام");
+    // It also puts a space on the last letter of a word. The real one is apart.
+    let mut font = GlyphBuilder::new();
+    let mut code = |ch: &str| font.code_for(ch, 500);
+    let (space, feh, lam, meem, beh) = (code(" "), code("ف"), code("ل"), code("م"), code("ب"));
+    let ops = format!(
+        "BT /F1 12 Tf 1 0 0 1 118 710 Tm [<{space:02X}> 500 <{feh:02X}{lam:02X}{meem:02X}>] TJ \
+         1 0 0 1 112 710 Tm <{space:02X}> Tj 1 0 0 1 100 710 Tm <{beh:02X}{lam:02X}> Tj ET"
+    );
+    let doc =
+        Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_reads(&doc, "ملف لب");
+    // Or it draws the space beside a dash twice.
+    let mut font = GlyphBuilder::new();
+    let mut code = |ch: &str| font.code_for(ch, 500);
+    let (space, dash, two, six, lam, beh) =
+        (code(" "), code("-"), code("2"), code("6"), code("ل"), code("ب"));
+    let ops = format!(
+        "BT /F1 12 Tf 1 0 0 1 136 710 Tm <{beh:02X}{lam:02X}> Tj 1 0 0 1 130 710 Tm <{space:02X}> Tj \
+         1 0 0 1 124 710 Tm <{six:02X}> Tj 1 0 0 1 118 710 Tm <{space:02X}> Tj \
+         1 0 0 1 106 710 Tm [<{space:02X}> 500 <{space:02X}{dash:02X}>] TJ \
+         1 0 0 1 100 710 Tm <{two:02X}> Tj ET"
+    );
+    let doc =
+        Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_reads(&doc, "لب 6 - 2");
+}
+
+#[test]
+fn dots_drawn_apart_from_their_letter_are_not_spaces() {
+    let rows = [(118, 710, "رس"), (112, 710, "ي"), (113, 706, " "), (106, 710, "ع"), (70, 710, "Wi-Fi")];
+    let doc = positioned_page(&rows, false);
+    assert_reads(&doc, "سريع Wi-Fi");
+    // A space between two raised vowel marks stays.
+    let rows = [(124, 710, "ب"), (124, 713, "\u{64E}"), (118, 710, " "), (112, 713, "\u{650}"), (112, 710, "ف"), (70, 710, "Wi-Fi")];
+    assert!(positioned_page(&rows, false).page_text(0).unwrap().text.contains(' '));
+}
+
+#[test]
+fn a_long_gap_after_am_is_read_promptly() {
+    use std::time::Instant;
+    let line = format!("ديدج AM{}9:30 باتك", " ".repeat(60_000));
+    let doc = positioned_page(&[(20, 710, &line)], false);
+    let start = Instant::now();
+    let text = &doc.page_text(0).unwrap().text;
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    assert!(text.contains("AM") && text.contains("9:30"));
 }
