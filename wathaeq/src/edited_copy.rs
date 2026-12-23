@@ -58,6 +58,7 @@ pub(crate) fn lock(base: &Mutex<PathBuf>) -> MutexGuard<'_, PathBuf> {
 }
 
 impl EditedCopy {
+    #[cfg(test)]
     pub(crate) fn new(original: PathBuf) -> Self {
         Self::beside(Arc::new(Mutex::new(original.clone())), original)
     }
