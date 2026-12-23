@@ -118,14 +118,19 @@ pub struct Document {
 }
 
 impl Document {
-    /// Open a PDF from raw bytes under `limits` (with an empty password).
+    /// Open a PDF from raw bytes under `limits`, without a password.
     pub fn open(bytes: Vec<u8>, limits: Limits) -> Result<Self> {
-        Self::open_with_password(bytes, "", limits)
+        Self::open_with(bytes, None, limits)
     }
 
     /// Open a PDF from raw bytes using `password` under `limits`.
-    #[tracing::instrument(level = "info", skip(bytes, password), fields(bytes = bytes.len()))]
     pub fn open_with_password(bytes: Vec<u8>, password: &str, limits: Limits) -> Result<Self> {
+        Self::open_with(bytes, Some(password), limits)
+    }
+
+    /// Open a PDF from raw bytes under `limits`, with a password if there is one.
+    #[tracing::instrument(level = "info", skip(bytes, password), fields(bytes = bytes.len()))]
+    pub fn open_with(bytes: Vec<u8>, password: Option<&str>, limits: Limits) -> Result<Self> {
         let limits = limits.clamped();
         if bytes.len() > limits.max_input_bytes {
             tracing::warn!(
@@ -141,10 +146,14 @@ impl Document {
 
         // Walk the real `startxref` -> `/Prev` (and `/XRefStm`) trailer chain (never confused by
         // bookmark `/Prev` keys), strictly rejecting cycles, excessive depth, and XRef / ObjStm
-        // decompression bombs before `Pdf::new_with_password` decodes them.
+        // decompression bombs before `Pdf` decodes them.
         let xref_outcome = verify_xref_prev_chain(&bytes, limits)?;
 
-        let pdf = Pdf::new_with_password(bytes, password).map_err(|err| match err {
+        let loaded = match password {
+            Some(password) => Pdf::new_with_password(bytes, password),
+            None => Pdf::new(bytes),
+        };
+        let pdf = loaded.map_err(|err| match err {
             LoadPdfError::Decryption(DecryptionError::PasswordProtected) => Error::PasswordRequired,
             LoadPdfError::Decryption(DecryptionError::InvalidEncryption) => {
                 Error::EncryptionUnsupported("invalid encryption dictionary".to_string())

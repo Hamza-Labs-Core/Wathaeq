@@ -1556,7 +1556,8 @@ pub struct EditSession {
 impl EditSession {
     /// Start a new non-destructive editing session from raw PDF bytes under `limits`.
     pub fn open(bytes: Vec<u8>, limits: Limits) -> Result<Self> {
-        Self::open_with_password(bytes, "", limits)
+        let doc = Arc::new(Document::open(bytes.clone(), limits)?);
+        Self::try_from_document(doc, bytes)
     }
 
     /// Start a new non-destructive editing session from raw PDF bytes with `password`.
