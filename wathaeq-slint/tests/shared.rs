@@ -34,9 +34,23 @@ fn screenshots() {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
+    // Wathaeq has one window, and help asks in it. So each language is a run of its own.
+    let Ok(only) = std::env::var("WATHAEQ_SHOTS_LANG") else {
+        for lang in ["ar", "en"] {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "screenshots"])
+                .env("WATHAEQ_SHOTS_LANG", lang)
+                .status();
+            assert!(run.unwrap().success(), "the pictures in {lang}");
+        }
+        return;
+    };
     on_ui_thread(move || {
         start_settings(None);
         for (lang, language) in [("ar", Language::Arabic), ("en", Language::English)] {
+            if lang != only {
+                continue;
+            }
             let sample = format!("../docs/samples/agreement-{lang}.pdf");
             let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join(sample);
             let sample = std::fs::read(sample).unwrap();
@@ -59,6 +73,7 @@ fn screenshots() {
                 draw(&window, (940., 640.), &file("help"));
                 window.global::<MaktabHelp>().invoke_online();
                 window.hide().unwrap();
+                assert!(!ui.get_pending_link_url().is_empty(), "the question shows");
                 picture(&ui, &file("help-online"));
                 ui.set_pending_link_url("".into());
             }
