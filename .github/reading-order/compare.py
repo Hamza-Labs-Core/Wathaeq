@@ -189,7 +189,7 @@ def main():
             row['exact before'] += dx == 0
             row['exact now'] += dy == 0
             if dy:
-                wrong.setdefault((name_of[f], Path(f).stem.split('-')[-1]), []).append((line, y))
+                wrong.setdefault((name_of[f], Path(f).stem.split('-')[-1]), []).append((line, y, Path(f).name))
             if dy > dx:
                 worse.setdefault(line, []).append((name_of[f], Path(f).name, x, y))
     for (f, phrase), before in old_hits.items():
@@ -222,7 +222,7 @@ def main():
     out += ['', f'### Letters dropped: {len(missing)} files', '', *(missing[:20] or ['None'])]
     out += ['', '### Still not exact, by set and kind of file', '']
     for (name, kind), rows in sorted(wrong.items(), key=lambda x: -len(x[1]))[:40]:
-        line, y = rows[len(rows) // 2]
+        line, y, _ = rows[len(rows) // 2]
         out.append(f'- {name} · {kind} ({len(rows)}): `{line}` reads `{y}`')
 
     kinds = {'English': [], 'Arabic': [], 'Mixed, English lines': []}
@@ -249,7 +249,7 @@ def main():
     Path('reading-order.md').write_text(report, encoding='utf8')
     # Every line that is still not exact, to choose the next fix from.
     Path('not-exact.tsv').write_text(
-        ''.join(f'{name}\t{kind}\t{line}\t{y}\n' for (name, kind), rows in wrong.items() for line, y in rows),
+        ''.join(f'{name}\t{file}\t{line}\t{y}\n' for (name, _), rows in wrong.items() for line, y, file in rows),
         encoding='utf8')
     sys.exit(fail)
 

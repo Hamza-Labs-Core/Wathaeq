@@ -1499,6 +1499,17 @@ fn order_overlapping_glyphs(items: &mut Vec<RawCluster>) {
             items.swap(i - 1, i);
             continue;
         }
+        // The letters of one shape, such as "\u{646}\u{649}", can start in one place and be drawn
+        // as strings of their own. Only rounding tells their positions apart.
+        if a.stream_idx == b.stream_idx + 1
+            && !a.in_reversed_chars
+            && b.rect.x - a.rect.x < a.font_size * 0.001
+            && arabic(a)
+            && arabic(b)
+        {
+            items.swap(i - 1, i);
+            continue;
+        }
         if on_top_of(a, b) && only(b, items.get(i + 1)) {
             items.swap(i - 1, i);
             continue;
@@ -1983,6 +1994,18 @@ fn schedule_runs(
         let mut opt_runs: Vec<Option<Run>> = runs.into_iter().map(Some).collect();
         while i < opt_runs.len() {
             let kind_of = |i: usize| opt_runs.get(i).and_then(Option::as_ref).map(|r| r.kind);
+            // A mark on the left of an Arabic word was read right to left only because
+            // the text after it was too: the number of "to 3 :\u{647}\u{62F}\u{649} kg".
+            let word = i + 1 + usize::from(kind_of(i + 1) == Some(ClusterKind::Space));
+            let after_mark = kind_of(i) == Some(ClusterKind::Num)
+                && kind_of(word) == Some(ClusterKind::Rtl)
+                && opt_runs[word].as_ref().is_some_and(|r| {
+                    items[r.items.clone()].iter().find(|c| !c.text.trim().is_empty()).is_some_and(|c| {
+                        c.in_reversed_chars
+                            && classify_cluster(&c.text) == ClusterKind::Neutral
+                            && classify_bracket_char(&c.text).is_none()
+                    })
+                });
             // The number of "Name: 25 ,\u{647}\u{62F}\u{649}" was drawn after that comma.
             let ends_arabic = kind_of(i) == Some(ClusterKind::Num)
                 && kind_of(i + 1) == Some(ClusterKind::Rtl)
@@ -1993,7 +2016,7 @@ fn schedule_runs(
                         && (!marked_spans
                             || (reads_from_left && drawn_after_latin(items, r.items.start)))
                 });
-            let is_rtl = kind_of(i) == Some(ClusterKind::Rtl) || ends_arabic;
+            let is_rtl = kind_of(i) == Some(ClusterKind::Rtl) || after_mark || ends_arabic;
             if is_rtl {
                 let mut last_rtl = i;
                 let mut j = i + 1;

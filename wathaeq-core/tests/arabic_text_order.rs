@@ -1350,6 +1350,7 @@ fn a_number_reads_after_the_arabic_name_or_before_the_list_item() {
     for (strings, logical) in [
         (&["Name: ", "25", " ,ملق"][..], "Name: قلم, 25"),
         (&["Hotel ", "5", " ,قدنف", " stars"], "Hotel فندق, 5 stars"),
+        (&["From ", "باتك", " to ", "3", " ", ":", "ملق", " kg"], "From كتاب to قلم: 3 kg"),
         (&["خبطم ", "WhatsApp", " ", ".", "7"], "7. WhatsApp مطبخ"),
         (&["خبطم ", "WhatsApp", " ", ".", "2031"], "2031. WhatsApp مطبخ"),
     ] {
@@ -1532,6 +1533,17 @@ fn lam_and_alef_drawn_in_one_place_read_in_order() {
     let doc =
         Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
     assert_reads(&doc, "لب 6 - 2");
+    // Rounding may put the second part of one shape a hair to the left of the first.
+    let mut font = GlyphBuilder::new();
+    let (yeh, noon, beh) = (font.code_for("ى", 200), font.code_for("ن", 750), font.code_for("ب", 300));
+    let ops = format!(
+        "BT /F1 12 Tf 1 0 0 1 100 710 Tm <{yeh:02X}> Tj -0.0001 0 Td <{noon:02X}> Tj \
+         9.0001 0 Td <{beh:02X}> Tj ET"
+    );
+    let doc =
+        Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_reads(&doc, "بنى");
+
     // The space on the last star of "* لب *" is the only one there.
     let mut font = GlyphBuilder::new();
     let mut code = |ch: &str| font.code_for(ch, 500);
