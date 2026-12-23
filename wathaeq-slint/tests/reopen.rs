@@ -2,6 +2,9 @@
 //! "Update now" with several windows open. Every window is a real process of its own, as in the
 //! app: this test program, copied into an install folder and drawn without a display. Only the
 //! installer is replaced.
+mod common;
+
+use common::sample_form;
 use maktab_kit::update::{
     command_without_console,
     peers::{Handoff, Initiator, Progress, Stopped},
@@ -21,8 +24,8 @@ use wathaeq_slint::{
     new_window_with_update_backend,
     update::{parse_release_public_key, saved_as, UpdateBackend, RELEASE_PUB_HEX},
     window_after_update, window_editable_with_update_backend,
-    window_locked_editable_with_update_backend, CloseAnswer, CloseQuestion, ExportTarget, Markup,
-    PageView, Session, ViewerWindow,
+    window_locked_editable_with_update_backend, CloseAnswer, CloseQuestion, ExportTarget, Forms,
+    Markup, PageView, Session, ViewerWindow,
 };
 
 /// What a window process should do: its part, its name, the test folder and the file it opens,
@@ -221,6 +224,15 @@ fn obey(ui: &ViewerWindow, order: &str) {
             ui.global::<Markup>().set_draft("new words".into());
         }
         "agree" => ui.global::<Markup>().invoke_answer(1),
+        "misfit" => {
+            // Not a date, in a field for one.
+            let label = sample_form::words(false).birth;
+            let forms = ui.global::<Forms>();
+            let boxes = forms.invoke_boxes(0, forms.get_version());
+            let place = boxes.iter().find(|b| b.label == label).unwrap().place;
+            forms.invoke_focus(place);
+            forms.set_draft("soon".into());
+        }
         "check" => ui.invoke_check_updates(),
         "update" => ui.invoke_install_update(),
         "retry" => ui.invoke_retry_update(),
@@ -692,6 +704,29 @@ fn a_comment_that_breaks_a_certification_is_answered_before_the_update() {
     let back = app.come_back(2);
     has(&back, &[ENGLISH, "error=[]"]);
     has(&back, &["file=[certified-edited.pdf]", "dirty=false", "error=[]"]);
+}
+
+#[test]
+fn words_that_do_not_fit_their_field_are_asked_about() {
+    let Some(mut app) = app("misfit") else { return };
+    std::fs::write(app.root.join("form.pdf"), sample_form::bytes(false, 0)).unwrap();
+    app.open("a", "a.pdf");
+    app.open("b", "form.pdf");
+    app.tell("b", "misfit");
+    app.update_from("a");
+    app.until("b", &["asked=true"]);
+    // They cannot be saved, so the window stays.
+    app.tell("b", "save");
+    app.until("a", &["Blocked", "frozen=false"]);
+    app.until("b", &["asked=false"]);
+    app.all_open();
+    app.tell("a", "retry");
+    app.until("b", &["asked=true"]);
+    app.tell("b", "discard");
+    app.all_closed();
+    let back = app.come_back(2);
+    has(&back, &[ENGLISH, "error=[]"]);
+    has(&back, &["pages=1 ", "dirty=false", "error=[]"]);
 }
 
 #[test]
