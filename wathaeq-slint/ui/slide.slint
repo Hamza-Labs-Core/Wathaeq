@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MPL-2.0
+// A slider in the colour of the app that starts from the right in Arabic.
+import { Accents, Tokens } from "@maktab-kit/kit.slint";
+
+export component Slide inherits Rectangle {
+    in property <string> label;
+    in property <float> minimum: 0;
+    in property <float> maximum: 1;
+    // How far one press of an arrow key goes.
+    in property <float> step: 0.05;
+    in property <bool> enabled: true;
+    // Colour the part up to the value. Off for a place, as in a scroll bar.
+    in property <bool> filled: true;
+    in property <bool> from-right: Tokens.rtl;
+    in-out property <float> value;
+
+    private property <float> share: root.maximum <= root.minimum ? 0
+        : max(0, min(1, (root.value - root.minimum) / (root.maximum - root.minimum)));
+    private property <length> room: max(1px, root.width - 20px);
+
+    function set(to: float) {
+        if root.enabled { root.value = max(root.minimum, min(root.maximum, to)); }
+    }
+    function point(x: length) {
+        let along = max(0, min(1, (x - 10px) / root.room));
+        root.set(root.minimum + (root.from-right ? 1 - along : along) * (root.maximum - root.minimum));
+    }
+
+    height: 22px;
+    min-width: 60px;
+    horizontal-stretch: 1;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-value: Math.round(root.value * 100) / 100;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+    accessible-action-increment => { root.set(root.value + root.step); }
+    accessible-action-decrement => { root.set(root.value - root.step); }
+    accessible-action-set-value(text) => { if text.is-float() { root.set(text.to-float()); } }
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.UpArrow || e.text == (root.from-right ? Key.LeftArrow : Key.RightArrow) {
+                root.set(root.value + root.step);
+                return accept;
+            }
+            if e.text == Key.DownArrow || e.text == (root.from-right ? Key.RightArrow : Key.LeftArrow) {
+                root.set(root.value - root.step);
+                return accept;
+            }
+            if e.text == Key.Home { root.set(root.minimum); return accept; }
+            if e.text == Key.End { root.set(root.maximum); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        x: 10px;
+        y: (parent.height - self.height) / 2;
+        width: root.room;
+        height: 4px;
+        border-radius: 2px;
+        background: Tokens.border-strong;
+        if root.filled: Rectangle {
+            x: root.from-right ? parent.width - self.width : 0px;
+            width: parent.width * root.share;
+            border-radius: 2px;
+            background: Accents.wathaeq;
+        }
+    }
+    Rectangle {
+        x: 10px + root.room * (root.from-right ? 1 - root.share : root.share) - self.width / 2;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: Accents.wathaeq;
+        border-width: keys.has-focus ? 2px : 1px;
+        border-color: keys.has-focus ? Tokens.focus : Tokens.popover;
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.point(self.mouse-x); }
+        }
+        moved => { if self.pressed { root.point(self.mouse-x); } }
+    }
+}
