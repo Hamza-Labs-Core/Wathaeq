@@ -6,11 +6,11 @@ Wathaeq is the PDF app of the Maktab suite. You read PDF files, copy their text,
 
 - Start Wathaeq from its shortcut. A box says **No PDF document open**. Type the path of a PDF and click **Open**, or open a PDF with Wathaeq from its folder.
 - Double-click a PDF file linked to Wathaeq.
-- From a terminal: `wathaeq report.pdf`. Add `--lang=ar` or `--lang=en` to choose the language. Without it, Wathaeq usually opens in English.
+- From a terminal: `wathaeq report.pdf`. Add `--lang=ar` or `--lang=en` to choose the language for this time only. Otherwise Wathaeq opens in the language from [Settings](12-settings-and-themes.md#language).
 
 ## The window
 
-- **Title bar.** The app button, which lists the Maktab apps, **Save**, the title of the document or the name of its file, the saved state, the command field **Search or run a command…**, then the appearance button, the language button and **Minimize**, **Maximize**, **Close**.
+- **Title bar.** The app button, which lists the Maktab apps, **Save**, the title of the document or the name of its file, the saved state, the command field **Search or run a command…**, then **Help**, **Settings** and **Minimize**, **Maximize**, **Close**. In the dark theme, the page button is there too.
 - **Toolbar.** **Sidebar**, the **Reader mode** and **Organize mode** switch, the page number with **Previous page** and **Next page**, the zoom, **Page layout**, **Rotate view**, the search field, **Previous match** and **Next match**, the protection shield, **Copy** and **About Wathaeq**.
 - **Side pane.** **Page thumbnails**, **Outline**, **Attached files** and **Signatures**.
 - **Status bar.** The PDF version and the page count, or the result of what you did.
@@ -29,6 +29,13 @@ Click **Reader mode** or **Organize mode** to switch.
 1. Click the command field, or press <kbd>Ctrl+K</kbd>.
 2. Type part of a command, in Arabic or English. The first row searches the document for what you typed.
 3. Choose with <kbd>↑</kbd> and <kbd>↓</kbd>, then press <kbd>Enter</kbd>. Press <kbd>Esc</kbd> to close the list.
+
+## Help in the app
+
+Click **Help** in the title bar, or press <kbd>F1</kbd>. This guide opens in its own window, in the language and theme of Wathaeq. It needs no internet connection.
+
+- Search at the top of the contents, or press <kbd>Ctrl+F</kbd>.
+- **Open online** shows the same page on the Wathaeq website. Wathaeq first shows the address and asks. Click **Open** to go on.
 
 ## Read next
 

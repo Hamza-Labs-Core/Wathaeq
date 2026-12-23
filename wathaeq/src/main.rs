@@ -537,18 +537,9 @@ where
     })
 }
 
-fn detect_rtl(cli_lang: Option<&str>) -> bool {
-    if let Some(l) = cli_lang {
-        return l.to_ascii_lowercase().starts_with("ar");
-    }
-    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(key) {
-            if !val.trim().is_empty() {
-                return val.to_ascii_lowercase().starts_with("ar");
-            }
-        }
-    }
-    false
+/// Whether `--lang` asked for Arabic. `None` without it: the shared settings decide.
+fn asked_for_arabic(lang: Option<&str>) -> Option<bool> {
+    lang.map(|lang| lang.to_ascii_lowercase().starts_with("ar"))
 }
 
 /// Read an input file strictly bounded by `max_bytes` before loading it into RAM.
@@ -1941,7 +1932,7 @@ fn run() -> ExitCode {
     };
 
     let limits = Limits::standalone();
-    let rtl = detect_rtl(cli.lang.as_deref());
+    let arabic = asked_for_arabic(cli.lang.as_deref());
 
     let make_save_sink = |base_path: PathBuf, rtl: bool| {
         let copy = EditedCopy::new(base_path);
@@ -2009,7 +2000,7 @@ fn run() -> ExitCode {
 
     let tabbed = move || {
         let made = window_with_tabs(
-            rtl,
+            wathaeq_slint::start_settings(arabic),
             limits,
             move |path: PathBuf, doc_rtl| {
                 (

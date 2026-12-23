@@ -1769,10 +1769,12 @@ struct Seen {
     single: bool,
     sidebar: bool,
     organize: bool,
-    dark: bool,
-    rtl: bool,
+    // Written for older versions. The shared settings have the theme, language and page now, and
+    // another app may have changed them during the update.
+    _dark: bool,
+    _rtl: bool,
     invert: bool,
-    paper: i32,
+    _paper: i32,
     force: bool,
     /// Two pages, with a cover, from the right. Versions before two pages did not save these.
     layout: Option<(bool, bool, bool)>,
@@ -1796,10 +1798,10 @@ impl Seen {
             single: next(p)?,
             sidebar: next(p)?,
             organize: next(p)?,
-            dark: next(p)?,
-            rtl: next(p)?,
+            _dark: next(p)?,
+            _rtl: next(p)?,
             invert: next(p)?,
-            paper: next::<i32>(p)
+            _paper: next::<i32>(p)
                 .filter(|id| id.checked_abs().and_then(maktab_kit::paper::theme).is_some())?,
             force: next(p)?,
             layout: None,
@@ -1818,15 +1820,13 @@ impl Seen {
     }
 }
 
-/// Bring back what all files of a window share: language, theme and the look of the pages.
+/// Bring back what all files of a window share: the look of the pages. Language, theme and dark
+/// page come from the shared settings, as in every start of the app.
 pub(crate) fn restore_window(ui: &ViewerWindow, data: &str) {
     let Some(seen) = Seen::read(data) else { return };
-    ui.set_dark(seen.dark);
-    ui.set_rtl(seen.rtl);
-    ui.set_invert_paper(seen.invert);
-    let appearance = ui.global::<PageView>();
-    appearance.set_choice(seen.paper);
-    appearance.set_force(seen.force);
+    // Night paper is for the light theme only.
+    ui.set_invert_paper(seen.invert && !ui.get_dark());
+    ui.global::<PageView>().set_force(seen.force);
 }
 
 /// Bring back where the user was in the file that is showing.

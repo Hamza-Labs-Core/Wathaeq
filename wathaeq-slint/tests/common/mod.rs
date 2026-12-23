@@ -23,8 +23,8 @@ use std::{
 use wathaeq_core::Limits;
 use wathaeq_slint::{
     update::{parse_release_public_key, UpdateBackend, RELEASE_PUB_HEX},
-    window_editable_with_update_backend, window_with_tabs_and_update_backend, ExportTarget, Session,
-    TabSet, ViewerWindow,
+    window_editable_with_update_backend, window_with_tabs_and_update_backend, ExportTarget,
+    Session, TabSet, ViewerWindow,
 };
 
 type UiJob = Box<dyn FnOnce() + Send>;

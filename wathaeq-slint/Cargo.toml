@@ -20,13 +20,15 @@ wathaeq-core = { workspace = true, default-features = true }
 wathaeq-render.workspace = true
 slint.workspace = true
 arboard = { workspace = true, optional = true }
-# Tokens, title bar, window behaviour and signed self-update. Without its `winit` feature, so
+# Tokens, title bar, Settings and help windows, window behaviour and signed self-update. Without its `winit` feature, so
 # embedding the viewer never forces a desktop backend; the standalone app turns it on.
-maktab-kit = { workspace = true, features = ["slint", "update"] }
+maktab-kit = { workspace = true, features = ["slint", "update", "settings", "help"] }
 tracing.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
+# Checks the user guide and puts it into the app.
+maktab-kit.workspace = true
 
 [dev-dependencies]
 harfrust.workspace = true
