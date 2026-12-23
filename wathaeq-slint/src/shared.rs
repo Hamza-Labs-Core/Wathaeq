@@ -4,7 +4,7 @@
 
 use crate::{ViewerWindow, APP};
 use maktab_kit::settings::{self, Look};
-use maktab_kit::shared::{Choices, Language};
+use maktab_kit::shared::{Choices, Language, Theme};
 use slint::ComponentHandle;
 
 /// The user guide, checked and embedded by `build.rs`.
@@ -24,7 +24,7 @@ fn start() {
         None,
         Choices {
             language: Some(Language::English),
-            theme: Some(maktab_kit::shared::Theme::Light),
+            theme: Some(Theme::Light),
             ..Choices::default()
         },
     );
@@ -46,7 +46,22 @@ pub fn start_settings(arabic: Option<bool>) -> bool {
             ..Choices::default()
         });
     }
+    in_arabic()
+}
+
+/// Whether the app is in Arabic now. For the thread of the windows only.
+pub fn in_arabic() -> bool {
     settings::look().is_some_and(|look| look.rtl)
+}
+
+/// A version from before the shared settings closed for the update to this one, with these on
+/// screen. They count only where no Maktab app has a choice yet.
+pub(crate) fn hand_over(dark: bool, rtl: bool) {
+    settings::start(Choices {
+        language: Some(if rtl { Language::Arabic } else { Language::English }),
+        theme: Some(if dark { Theme::Dark } else { Theme::Light }),
+        ..Choices::default()
+    });
 }
 
 /// Give a window the shared Settings and help. From here on it follows the shared choices.

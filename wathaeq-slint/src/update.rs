@@ -1733,12 +1733,12 @@ pub(crate) fn take_saved_as() -> Option<PathBuf> {
 /// Where the user is in the document and how it looks: page, how far into it, zoom, sideways
 /// position, rotation, one page at a time, sidebar, organizer, theme, language, inverted paper,
 /// page appearance and whether it applies to all pages, two pages with their cover and direction,
-/// selection. [`restore_window`] and [`restore_place`] bring it back.
+/// selection, and [`SHARED`]. [`restore_window`] and [`restore_place`] bring it back.
 pub(crate) fn view(ui: &ViewerWindow) -> String {
     let page = ui.global::<PageView>();
     let layout = ui.global::<PageLayout>();
     format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}{SHARED}",
         ui.get_current_page(),
         ui.get_page_offset(),
         ui.get_zoom(),
@@ -1769,10 +1769,10 @@ struct Seen {
     single: bool,
     sidebar: bool,
     organize: bool,
-    // Written for older versions. The shared settings have the theme, language and page now, and
-    // another app may have changed them during the update.
-    _dark: bool,
-    _rtl: bool,
+    // The shared settings have the theme, language and page now, and another app may have changed
+    // them during the update. These count only from a version before that.
+    dark: bool,
+    rtl: bool,
     invert: bool,
     _paper: i32,
     force: bool,
@@ -1798,8 +1798,8 @@ impl Seen {
             single: next(p)?,
             sidebar: next(p)?,
             organize: next(p)?,
-            _dark: next(p)?,
-            _rtl: next(p)?,
+            dark: next(p)?,
+            rtl: next(p)?,
             invert: next(p)?,
             _paper: next::<i32>(p)
                 .filter(|id| id.checked_abs().and_then(maktab_kit::paper::theme).is_some())?,
@@ -1821,9 +1821,13 @@ impl Seen {
 }
 
 /// Bring back what all files of a window share: the look of the pages. Language, theme and dark
-/// page come from the shared settings, as in every start of the app.
+/// page come from the shared settings, as in every start of the app. A version that did not have
+/// them yet hands its own over.
 pub(crate) fn restore_window(ui: &ViewerWindow, data: &str) {
     let Some(seen) = Seen::read(data) else { return };
+    if !data.contains(SHARED) {
+        crate::shared::hand_over(seen.dark, seen.rtl);
+    }
     // Night paper is for the light theme only.
     ui.set_invert_paper(seen.invert && !ui.get_dark());
     ui.global::<PageView>().set_force(seen.force);
@@ -1900,6 +1904,9 @@ pub(crate) struct Left {
     pub current: usize,
 }
 
+/// In the [`view`] of every version with the shared settings. There the theme and language on
+/// screen can be those of the system, which nobody chose.
+const SHARED: &str = " shared-settings";
 pub(crate) const NEXT_TIME: &str = " next-time";
 /// In the [`view`] of a window whose other files could not be kept.
 pub(crate) const TABS_LOST: &str = " tabs-lost";

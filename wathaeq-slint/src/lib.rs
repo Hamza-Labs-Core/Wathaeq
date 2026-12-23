@@ -28,7 +28,7 @@ pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub use parts::PartsWriter;
 pub use save_as::save_target;
-pub use shared::start_settings;
+pub use shared::{in_arabic, start_settings};
 pub use tabs::TabSet;
 pub mod update;
 
@@ -2501,6 +2501,8 @@ pub struct ExportTarget {
     pub inputs: Vec<PathBuf>,
     /// The person chose to replace images of the same names. Otherwise pick a free name.
     pub replace: bool,
+    /// Say what went wrong in Arabic. The window's language when the export starts.
+    pub rtl: bool,
 }
 
 type ExportPageSink =
@@ -4370,7 +4372,8 @@ fn bind_session(
                     let tx = export_done_tx.clone();
                     let weak = weak.clone();
                     Box::new(move |replace| {
-                        let target = ExportTarget { inputs, replace };
+                        let rtl = weak.upgrade().is_some_and(|w| w.get_rtl());
+                        let target = ExportTarget { inputs, replace, rtl };
                         if let Some(prev) = export_cancel.borrow_mut().take() {
                             prev.store(true, Ordering::Relaxed);
                         }

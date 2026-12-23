@@ -6,14 +6,14 @@ These things do not work in this version of Wathaeq.
 
 - **Change, add or remove the text of a page.** Wathaeq reads text and copies it. It has no tool to write on a page.
 - **Replace.** The search finds text. There is no Replace.
-- **Totals in a form.** You can [fill in a form](17-fill-in-a-form.md), but Wathaeq does not work out its totals.
-- **Drawings.** You cannot draw on a page. You can add [highlights and notes](16-highlights-and-notes.md).
+- **Totals in a form.** You can [fill in a form](14-fill-in-a-form.md), but Wathaeq does not work out its totals.
+- **Drawings.** You cannot draw on a page. You can add [highlights and notes](13-highlights-and-notes.md).
 - **Remove private information for good.** Cropping only hides it. See [Crop pages](07-crop-pages.md).
 - **Search in scanned pages.** A scan is a picture. Its words cannot be found or copied.
 
 ## Signatures and attached files
 
-- **Sign with a digital certificate.** Wathaeq shows such signatures. It can only add a [picture of your signature](18-sign-with-a-picture.md).
+- **Sign with a digital certificate.** Wathaeq shows such signatures. It can only add a [picture of your signature](15-sign-with-a-picture.md).
 - **Protect a PDF with a password.**
 - **Open or save an attached file.** **Attached files** lists them only.
 
