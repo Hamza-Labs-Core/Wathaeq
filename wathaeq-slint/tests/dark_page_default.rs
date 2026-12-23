@@ -3,7 +3,7 @@
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 use slint::ComponentHandle;
 use std::time::Duration;
-use wathaeq_slint::{new_window, PageView, Session, ViewerWindow};
+use wathaeq_slint::{data_folder, new_window, PageView, Session, ViewerWindow};
 
 /// A page with a line of text over whatever `art` draws.
 fn pdf(art: impl Fn(&mut Content)) -> Vec<u8> {
@@ -60,15 +60,20 @@ fn pixels(file: &[u8], mode: i32) -> Vec<u8> {
         .to_vec()
 }
 
-// The only test with a window, because it points the settings folder of the whole process elsewhere.
+// The only test with a window, because it points the data folders of the whole process elsewhere.
 #[test]
 fn dark_theme_starts_with_dark_pages_and_keeps_a_chosen_white_page() {
     let home = std::env::temp_dir().join(format!("wathaeq-page-{}", std::process::id()));
-    let folder = home.join("Maktab").join("Wathaeq");
-    std::fs::create_dir_all(&folder).unwrap();
+    // Where the Kit kept the choice in earlier versions.
+    let old = home.join("old").join("Maktab").join("Wathaeq");
     for name in ["APPDATA", "XDG_CONFIG_HOME"] {
-        std::env::set_var(name, &home);
+        std::env::set_var(name, home.join("old"));
     }
+    for name in ["LOCALAPPDATA", "XDG_DATA_HOME", "HOME"] {
+        std::env::set_var(name, home.join("new"));
+    }
+    let folder = data_folder().unwrap();
+    assert!(folder.starts_with(home.join("new")));
     i_slint_backend_testing::init_no_event_loop();
 
     // Nothing chosen: Graphite in the dark theme, the original page in the light one.
@@ -86,9 +91,14 @@ fn dark_theme_starts_with_dark_pages_and_keeps_a_chosen_white_page() {
     // So is another dark page.
     ui.global::<PageView>().invoke_choose(2);
     assert_eq!(dark_window().get_paper_mode(), 2);
-    // White chosen in an earlier version stays white. A damaged file is no choice.
-    std::fs::write(folder.join("page-view"), "-1").unwrap();
+    // All of it is in the folder that "Delete my data" deletes.
+    assert!(folder.join("page-view").exists() && !old.exists());
+    // White chosen in an earlier version stays white, and moves. A damaged file is no choice.
+    std::fs::remove_file(folder.join("page-view")).unwrap();
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("page-view"), "-1").unwrap();
     assert_eq!(dark_window().get_paper_mode(), 0);
+    assert!(folder.join("page-view").exists() && !old.exists());
     std::fs::write(folder.join("page-view"), "?").unwrap();
     assert_eq!(dark_window().get_paper_mode(), 1);
     std::fs::remove_dir_all(&home).unwrap();

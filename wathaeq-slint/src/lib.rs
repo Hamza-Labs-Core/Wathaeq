@@ -17,11 +17,13 @@ mod forms;
 mod layout;
 mod markup;
 mod numbering;
+mod page;
 mod paper;
 mod parts;
 mod sign;
 mod tabs;
 #[cfg(feature = "test-probe")]
+pub use page::data_folder;
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub use parts::PartsWriter;
@@ -2187,24 +2189,6 @@ impl TextClipboard {
     }
 }
 
-/// The page shown in the dark theme until the reader chooses one: Graphite.
-const DEFAULT_DARK_PAGE: i32 = 1;
-
-/// Whether the reader has ever chosen a page. The kit loads the same value for
-/// no choice and for a white page, so look at the file it writes.
-fn page_view_chosen() -> bool {
-    let root = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-    };
-    root.and_then(|root| std::fs::read_to_string(root.join("Maktab/Wathaeq/page-view")).ok())
-        .and_then(|saved| saved.trim().parse::<i32>().ok())
-        .is_some_and(|id| id.checked_abs().and_then(maktab_kit::paper::theme).is_some())
-}
-
 fn new_window_inner(
     updater_setup: update::UpdaterSetup,
 ) -> std::result::Result<(ViewerWindow, Rc<update::WindowUpdaterBinding>), slint::PlatformError> {
@@ -2219,9 +2203,7 @@ fn new_window_inner_with_spawner(
 
     let win = ViewerWindow::new()?;
     maktab_kit::install_page_view!(win, Wathaeq, crate);
-    if !page_view_chosen() {
-        win.global::<PageView>().set_choice(DEFAULT_DARK_PAGE);
-    }
+    page::remember(&win);
     win.global::<Tokens>().set_document_chrome(true);
     win.global::<Tokens>().set_accent(APP.accent());
     // A window for a single file opens no others.

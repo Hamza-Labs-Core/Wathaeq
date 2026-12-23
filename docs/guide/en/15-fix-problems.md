@@ -18,6 +18,7 @@ Wathaeq looks for a new version by itself. You can also check at any time.
 ## Remove Wathaeq
 
 - On Windows, open **Settings**, then **Apps**, then **Installed apps**. Choose Wathaeq and uninstall it. Your PDF files stay where they are.
+- What Wathaeq keeps for you also stays: the page you chose for the dark theme, the list of files to open again, the signature you kept and the logs. To delete them too, tick **Delete my data** before you uninstall. It is off at first. It deletes the whole folder `%LOCALAPPDATA%\Wathaeq` and everything in it, and you cannot undo that.
 - Personal files that you keep inside the program folder are kept when you update or remove Wathaeq. It is still better to keep them in another folder.
 
 ## A file does not open
