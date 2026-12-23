@@ -33,12 +33,13 @@ mod open_files;
 mod signing;
 
 use edited_copy::EditedCopy;
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use wathaeq_core::logging::{default_log_dir, init_file_logging};
@@ -46,7 +47,7 @@ use wathaeq_core::{
     classify_link, export_text_to_writer, extract_embedded_images, extract_pages, impose_for_print,
     merge_sources, parse_page_list_ordered, parse_page_selection, sanitize_external_url,
     split_by_bookmarks, split_by_ranges, split_by_size, split_every_n,
-    strip_wathaeq_overlays_with_options, write_atomic, write_atomic_create_new,
+    strip_wathaeq_overlays_with_options, write_atomic,
     write_atomic_stream, BatesConfig, CropSpec,
     Document, EditSession, Error, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput,
     NUpLayout, OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle,
@@ -61,7 +62,7 @@ use wathaeq_slint::update::{
     validate_output_path_outside_install_dir,
 };
 use wathaeq_slint::{
-    window_with_tabs, Session, ViewerWindow,
+    window_with_tabs, ExportQuestion, ExportTarget, Session, ViewerWindow,
 };
 
 /// The name of the app, for the title of a message box.
@@ -330,10 +331,41 @@ fn resolve_safe_export_page_path_in_dir(
     Err("Refusing to overwrite any existing or contributing file".to_string())
 }
 
+/// How many of `pages` already have an image where [`publish_safe_export_page_in_dir`] would
+/// put a new one. Images sent to another folder never replace anything, so they do not count.
+fn count_taken_page_images(
+    base_path: &Path,
+    pages: impl Iterator<Item = i32>,
+    ext: &str,
+    install_dir: Option<&Path>,
+) -> i32 {
+    let stem = base_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document");
+    let (parent, redirected) = resolve_output_dir(base_path, install_dir, None);
+    if redirected {
+        return 0;
+    }
+    pages
+        .filter(|page| path_occupied(&parent.join(format!("{stem}-page-{:04}.{ext}", page + 1))))
+        .count() as i32
+}
+
+/// Let `win` ask before exported images take the place of others next to the file it shows.
+fn ask_before_replacing_images(win: &ViewerWindow, shown: impl Fn() -> Option<PathBuf> + 'static) {
+    win.global::<ExportQuestion>().on_taken(move |pages, ext| {
+        shown().map_or(0, |base| {
+            let install_dir = default_managed_install_dir();
+            count_taken_page_images(&base, pages.iter(), &ext, install_dir.as_deref())
+        })
+    });
+}
+
 /// Atomically publish an exported page image to a safe destination outside `install_dir`.
 ///
-/// When redirected out of the managed install directory (or falling back past a colliding
-/// contributing source), publishes exclusively via [`write_atomic_create_new`] with bounded
+/// Files of the same name stay as they are unless `replace` is set. When redirected out of the managed install directory (or falling back past a colliding
+/// contributing source), publishes exclusively via [`edited_copy::create_new`] with bounded
 /// collision retry (`-1`, `-2`, ...) so concurrent exports NEVER clobber an existing file.
 #[allow(clippy::too_many_arguments)]
 fn publish_safe_export_page_in_dir(
@@ -344,6 +376,7 @@ fn publish_safe_export_page_in_dir(
     install_dir: Option<&Path>,
     fallback_override: Option<&Path>,
     rtl: bool,
+    replace: bool,
     img_bytes: &[u8],
 ) -> Result<(PathBuf, bool), String> {
     let stem = base_path
@@ -362,14 +395,14 @@ fn publish_safe_export_page_in_dir(
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&first, managed, rtl)?;
         }
-        if !redirected {
+        if replace && !redirected {
             write_atomic(&first, img_bytes)
                 .map_err(|e| format!("Export failed ({:?})", e.kind()))?;
             return Ok((first, false));
         }
         if !path_occupied(&first) {
-            match write_atomic_create_new(&first, img_bytes) {
-                Ok(()) => return Ok((first, true)),
+            match edited_copy::create_new(&first, img_bytes) {
+                Ok(()) => return Ok((first, redirected)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("Export failed ({:?})", e.kind())),
             }
@@ -385,7 +418,7 @@ fn publish_safe_export_page_in_dir(
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
         }
-        match write_atomic_create_new(&candidate, img_bytes) {
+        match edited_copy::create_new(&candidate, img_bytes) {
             Ok(()) => return Ok((candidate, redirected)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Export failed ({:?})", e.kind())),
@@ -1942,17 +1975,18 @@ fn run() -> ExitCode {
     };
     let make_export_sink = |base_path: PathBuf, rtl: bool| {
         move |img: wathaeq_render::ExportedPageImage,
-              extra_inputs: &[PathBuf]|
+              target: &ExportTarget|
               -> std::result::Result<String, String> {
             let install_dir = default_managed_install_dir();
             let (out, redirected) = publish_safe_export_page_in_dir(
                 &base_path,
                 img.page,
                 img.format.extension(),
-                extra_inputs,
+                &target.inputs,
                 install_dir.as_deref(),
                 None,
                 rtl,
+                target.replace,
                 &img.bytes,
             )?;
             let chosen_display = out.display().to_string();
@@ -1982,6 +2016,8 @@ fn run() -> ExitCode {
             Ok((win, tabs)) => {
                 signing::wire(&win);
                 open_files::wire(&win, &tabs);
+                let shown = Rc::downgrade(&tabs);
+                ask_before_replacing_images(&win, move || shown.upgrade()?.path());
                 win.on_link(|target| {
                     open_external_link_safely(target.as_str());
                 });
@@ -2140,6 +2176,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+    use wathaeq_core::write_atomic_create_new;
 
     fn parse(args: &[&str]) -> Result<CliArgs, String> {
         parse_args_from(args.iter().map(|s| s.to_string()))
@@ -2776,6 +2813,7 @@ mod cli_tests {
             Some(&managed_install),
             Some(&fake_docs),
             false,
+            true,
             b"redirected-png-payload",
         )
         .unwrap();
@@ -2787,6 +2825,38 @@ mod cli_tests {
             std::fs::read(&existing_doc_png_1).unwrap(),
             b"user-existing-png-1"
         );
+
+        // Beside the opened file, an image of the same name stays unless replacing was chosen.
+        let beside = dir.join("Beside");
+        std::fs::create_dir_all(&beside).unwrap();
+        let doc = beside.join("report.pdf");
+        std::fs::write(&doc, b"pdf").unwrap();
+        let export = |replace: bool, inputs: &[PathBuf], bytes: &[u8]| {
+            publish_safe_export_page_in_dir(
+                &doc, 1, "png", inputs, None, None, false, replace, bytes,
+            )
+            .unwrap()
+            .0
+        };
+        let taken = || count_taken_page_images(&doc, 0..3, "png", None);
+        assert_eq!(taken(), 0);
+        let first = export(false, &[], b"one");
+        assert_eq!(first, beside.join("report-page-0002.png"));
+        assert_eq!(taken(), 1);
+        assert_eq!(count_taken_page_images(&doc, 0..3, "jpg", None), 0);
+        let second = export(false, &[], b"two");
+        assert_eq!(second, beside.join("report-page-0002-2.png"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(export(true, &[], b"three"), first);
+        assert_eq!(std::fs::read(&first).unwrap(), b"three");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        // Never over a file whose pages are part of this document, whatever was chosen.
+        let inputs = [first.clone()];
+        assert_eq!(
+            export(true, &inputs, b"four"),
+            beside.join("report-page-0002-3.png")
+        );
+        assert_eq!(std::fs::read(&first).unwrap(), b"three");
 
         // Concurrent redirected saves & exports MUST NEVER clobber each other!
         let conc_docs = dir.join("ConcurrentDocs");
@@ -2834,6 +2904,7 @@ mod cli_tests {
                     &[],
                     Some(&managed),
                     Some(&docs),
+                    false,
                     false,
                     &payload,
                 )

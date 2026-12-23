@@ -5,8 +5,8 @@
 
 use super::{
     bind_session, markup, read_bounded_local_file, update::WindowUpdaterBinding, ExportPageSink,
-    Forms, LruCache, Markup, PageLayout, SaveSink, Session, Signing, TabItem, Tabs, ViewerWindow,
-    PAGE_CACHE_BYTES,
+    ExportQuestion, Forms, LruCache, Markup, PageLayout, SaveSink, Session, Signing, TabItem, Tabs,
+    ViewerWindow, PAGE_CACHE_BYTES,
 };
 use slint::{ComponentHandle, VecModel, Weak};
 use std::cell::{Cell, RefCell};
@@ -318,6 +318,12 @@ impl TabSet {
         true
     }
 
+    /// The file of the tab that is showing.
+    pub fn path(&self) -> Option<PathBuf> {
+        let tabs = self.tabs.borrow();
+        Some(tabs.get(self.current.get()?)?.path.clone())
+    }
+
     /// Show a tab, reading its file first if that has not happened yet.
     pub fn select(self: &Rc<Self>, i: usize) {
         let Some(win) = self.free_window() else {
@@ -585,6 +591,8 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     win.set_password_required(false);
     win.set_pending_link_url("".into());
     win.set_partial_notice(false);
+    // Asked about the pages of the last file. Without an answer nothing is exported.
+    win.global::<ExportQuestion>().set_open(false);
     let marks = win.global::<Markup>();
     marks.set_tool(0);
     win.global::<Signing>().set_open(false);

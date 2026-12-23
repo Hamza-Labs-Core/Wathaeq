@@ -50,7 +50,7 @@ impl Session {
         let fit = (WIDEST.min(info.width * 0.6) / w).min(TALLEST.min(info.height * 0.4) / h);
         let (w, h) = (w * fit, h * fit);
         // The middle of the page as it is seen, whichever way it is turned.
-        let turned = self.options.rotation % 180 != 0;
+        let turned = !self.options.rotation.is_multiple_of(180);
         let across = if turned { info.height } else { info.width };
         let (x, y) = super::view_to_page(info, self.options.rotation, across / 2.0, y);
         let rect = Rect {

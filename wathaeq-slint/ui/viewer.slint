@@ -464,6 +464,12 @@ export component WathaeqViewer inherits Rectangle {
             ? max(root.page-height(first), root.page-height(first + 1)) : root.page-height(first);
     }
 
+    // Where the last row ends. The list only knows this after it was laid out again.
+    pure function book-end() -> length {
+        let last = PageLayout.first-of(PageLayout.rows(root.pages) - 1);
+        return root.page-top(last) + root.row-height(last) * root.scale * 1px + root.gap;
+    }
+
     // Go on by whole rows.
     function turn(by: int) {
         let row = PageLayout.row-of(max(0, root.current-page - 1)) + by;
@@ -641,7 +647,7 @@ export component WathaeqViewer inherits Rectangle {
                 book.content-y = -min(
                     root.page-top(page)
                     + max(0px, y * root.scale * 1px - book.height / 3),
-                    max(0px, book.content-height - book.height)
+                    max(0px, root.book-end() - book.height)
                 );
             }
         }
