@@ -86,19 +86,19 @@ fn apply(win: &ViewerWindow, s: &mut Session, refresh: &RefreshReader, remove: b
     };
     let fail = |en: &str, ar: &str| win.set_error_text(if rtl { ar } else { en }.into());
     let count = s.edit.page_count();
-    let pages: Vec<usize> = s.selected_pages.iter().copied().filter(|p| *p < count).collect();
+    let pages: Vec<usize> = s
+        .selected_pages
+        .iter()
+        .copied()
+        .filter(|p| *p < count)
+        .collect();
 
     let place = if remove { 0 } else { ui.get_place() };
     let text = |t: slint::SharedString| if remove { String::new() } else { t.into() };
     let first = match number(&ui.get_first()) {
         Some(n) if n.fract() == 0.0 && (0.0..=MOST).contains(&n) => n as usize,
         _ if place == 0 => 1,
-        _ => {
-            return fail(
-                "Write the first number in digits.",
-                "اكتب أول رقم بالأرقام.",
-            )
-        }
+        _ => return fail("Write the first number in digits.", "اكتب أول رقم بالأرقام."),
     };
     let wanted = Wanted {
         place,

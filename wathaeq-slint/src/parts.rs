@@ -43,7 +43,11 @@ pub(crate) fn number(text: &str) -> Option<f64> {
         })
         .collect();
     // 1,000 is a thousand to some and one to others.
-    if text.trim().rsplit_once(',').is_some_and(|(_, after)| after.len() == 3) {
+    if text
+        .trim()
+        .rsplit_once(',')
+        .is_some_and(|(_, after)| after.len() == 3)
+    {
         return None;
     }
     let digits = plain.bytes().all(|b| b.is_ascii_digit() || b == b'.');
@@ -173,7 +177,11 @@ impl Job {
             Ok(folder) => folder,
             Err(err) => return not_written(&err),
         };
-        let stem = self.source.file_stem().unwrap_or_default().to_string_lossy();
+        let stem = self
+            .source
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
         let width = parts.map_or(3, |n| n.to_string().len().max(2));
         let mut names: Vec<String> = Vec::new();
         let mut trouble = None;
@@ -240,9 +248,7 @@ impl Cutter {
             return Err(None);
         }
         let (path, state) = tabs.showing().ok_or(None)?;
-        if win.invoke_finish_typing()
-            || !win.global::<super::Markup>().get_question().is_empty()
-        {
+        if win.invoke_finish_typing() || !win.global::<super::Markup>().get_question().is_empty() {
             return Err(None);
         }
         let mut s = state.borrow_mut();

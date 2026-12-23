@@ -20,7 +20,7 @@ Hold the pointer over an icon button to see its name.
 ## Two modes
 
 - **Reader mode** shows the pages one under the other, or one at a time. You read, find and copy.
-- **Organize mode** shows every page as a card in a grid. You select, rotate, move, delete, insert and crop pages, add a watermark, and export pages as images.
+- **Organize mode** shows every page as a card in a grid. You select, rotate, move, delete, insert and crop pages, add a watermark or page numbers, split the file, and export pages as images.
 
 Click **Reader mode** or **Organize mode** to switch.
 
@@ -40,6 +40,8 @@ Click **Reader mode** or **Organize mode** to switch.
 - [Fill in a form](17-fill-in-a-form.md#fill-in-a-form)
 - [Sign with a picture](18-sign-with-a-picture.md#sign-with-a-picture)
 - [Several files](19-several-files.md#several-files)
+- [Page numbers and headers](20-page-numbers-and-headers.md#page-numbers-and-headers)
+- [Extract and split](21-extract-and-split.md#extract-and-split)
 - [Save](10-save.md#save)
 - [Export pages as images](11-export-pages-as-images.md#export-pages-as-images)
 - [Settings and themes](12-settings-and-themes.md#settings-and-themes)

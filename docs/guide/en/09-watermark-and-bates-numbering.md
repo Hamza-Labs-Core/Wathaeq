@@ -25,7 +25,7 @@ The pages are numbered in six digits: `DOC-000001`, `DOC-000002`, and so on. The
 
 ## Remove all watermarks and numbers
 
-Click **Clear all added overlays**. It removes every watermark and Bates number that you added since you opened the file. Text that is part of the page itself stays.
+Click **Clear all added overlays**. It removes every watermark, Bates number, [page number and header](20-page-numbers-and-headers.md#page-numbers-and-headers) that you added since you opened the file. Text that is part of the page itself stays.
 
 ## Undo
 
