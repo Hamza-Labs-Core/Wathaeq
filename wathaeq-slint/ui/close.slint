@@ -2,6 +2,7 @@
 // The question asked before a window with unsaved changes closes, by hand or for an update.
 
 import { Tokens, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
+import { Tabs } from "tabs.slint";
 
 export enum CloseAnswer { save, discard, cancel }
 
@@ -14,11 +15,20 @@ export global CloseQuestion {
     // What saving does to a signed or certified file.
     in property <string> warning;
     callback answer(CloseAnswer);
+    // Show the question about the file that is showing.
+    callback ask();
+    // The file that is showing, which the question is about. Set apart from the sentence, so its
+    // own direction cannot reorder it.
+    property <string> file: Tabs.available && Tabs.current >= 0
+        ? "\u{2068}" + Tabs.items[Tabs.current].title + "\u{2069}" : "";
     out property <string> text: root.unapplied
         ? (Tokens.rtl ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد. هل تريد التحديث على أي حال؟"
                       : "Some files or text are not in the document yet. Update anyway?")
         : (root.updating
             ? (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
+            : root.file != ""
+            ? (Tokens.rtl ? "هل تريد حفظ تغييراتك في «" + root.file + "» قبل الإغلاق؟"
+                          : "Save your changes to “" + root.file + "” before closing?")
             : (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?"))
         + (self.warning == "" ? "" : " " + self.warning);
 }

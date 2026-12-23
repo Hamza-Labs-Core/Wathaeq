@@ -29,11 +29,11 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod edited_copy;
+mod open_files;
 mod signing;
 
 use edited_copy::EditedCopy;
 use slint::{ComponentHandle, Model};
-use std::cell::RefCell;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -63,8 +63,7 @@ use wathaeq_slint::update::{
     validate_output_path_outside_install_dir,
 };
 use wathaeq_slint::{
-    window_after_update, window_editable_for_file, window_locked_editable_for_file,
-    ExportQuestion, ExportTarget, Session, ViewerWindow,
+    after_update, window_with_tabs, ExportQuestion, ExportTarget, Session, ViewerWindow,
 };
 
 /// The name of the app, for the title of a message box.
@@ -354,12 +353,12 @@ fn count_taken_page_images(
         .count() as i32
 }
 
-/// Let `win` ask before exported images take the place of others next to the `opened` file.
-fn ask_before_replacing_images(win: &ViewerWindow, opened: Rc<RefCell<Option<PathBuf>>>) {
+/// Let `win` ask before exported images take the place of others next to the file it shows.
+fn ask_before_replacing_images(win: &ViewerWindow, shown: impl Fn() -> Option<PathBuf> + 'static) {
     win.global::<ExportQuestion>().on_taken(move |pages, ext| {
-        opened.borrow().as_deref().map_or(0, |base| {
+        shown().map_or(0, |base| {
             let install_dir = default_managed_install_dir();
-            count_taken_page_images(base, pages.iter(), &ext, install_dir.as_deref())
+            count_taken_page_images(&base, pages.iter(), &ext, install_dir.as_deref())
         })
     });
 }
@@ -2007,39 +2006,50 @@ fn run() -> ExitCode {
         }
     };
 
-    let Some(file_path) = cli.file else {
-        let opened = Rc::new(RefCell::new(None));
-        let opening = Rc::clone(&opened);
-        let win = match window_after_update(reopen, failed, rtl, limits, move |path, doc_rtl| {
-            *opening.borrow_mut() = Some(path.clone());
-            (
-                make_save_sink(path.clone(), doc_rtl),
-                make_export_sink(path, doc_rtl),
-            )
-        }) {
-            Ok(w) => w,
-            Err(err) => {
-                tracing::error!(%err, "failed to create empty viewer window");
-                report(&format!("Failed to create viewer window: {err}"));
-                return ExitCode::from(1);
+    let tabbed = move || {
+        let made = window_with_tabs(
+            rtl,
+            limits,
+            move |path: PathBuf, doc_rtl| {
+                (
+                    make_save_sink(path.clone(), doc_rtl),
+                    make_export_sink(path, doc_rtl),
+                )
+            },
+            open_files::remember,
+        );
+        match made {
+            Ok((win, tabs)) => {
+                signing::wire(&win);
+                open_files::wire(&win, &tabs);
+                let shown = Rc::downgrade(&tabs);
+                ask_before_replacing_images(&win, move || shown.upgrade()?.path());
+                win.set_app_menu(cfg!(target_os = "macos"));
+                win.on_link(|target| {
+                    open_external_link_safely(target.as_str());
+                });
+                Ok((win, tabs))
             }
-        };
-        signing::wire(&win);
-        ask_before_replacing_images(&win, opened);
-        win.set_app_menu(cfg!(target_os = "macos"));
-        win.on_link(|target| {
-            open_external_link_safely(target.as_str());
-        });
-
-        // The window outlives the terminal the app was started from.
-        maktab_kit::console::detach();
-
-        if let Err(err) = win.run() {
-            tracing::error!(%err, "viewer exited with error");
-            report(&format!("Viewer exited with error: {err}"));
-            return ExitCode::from(1);
+            Err(err) => {
+                tracing::error!(%err, "failed to create viewer window");
+                report(&format!("Failed to create viewer window: {err}"));
+                Err(ExitCode::from(1))
+            }
         }
-        return ExitCode::SUCCESS;
+    };
+
+    let Some(file_path) = cli.file else {
+        let (win, tabs) = match tabbed() {
+            Ok(made) => made,
+            Err(code) => return code,
+        };
+        // What an update closed comes back in any case, the other files only if that was asked.
+        if reopen.is_some() || failed {
+            after_update(&win, &tabs, reopen, failed);
+        } else if let Some((paths, current)) = open_files::last_time() {
+            tabs.restore(paths, current);
+        }
+        return show(&win);
     };
 
     let bytes = match read_bounded(&file_path, limits.max_input_bytes) {
@@ -2051,7 +2061,7 @@ fn run() -> ExitCode {
         }
     };
 
-    let password = cli.password.as_deref().unwrap_or("");
+    let password = cli.password.as_deref();
 
     if let Some(out_png) = cli.render_png {
         if let Err(err) = check_output_not_in_install_dir(&out_png) {
@@ -2064,7 +2074,7 @@ fn run() -> ExitCode {
             eprintln!("Refusing to overwrite input PDF with PNG output");
             return ExitCode::from(2);
         }
-        let doc = match Document::open_with_password(bytes, password, limits) {
+        let doc = match Document::open_with(bytes, password, limits) {
             Ok(d) => d,
             Err(err) => {
                 tracing::error!(%err, "failed to open PDF for PNG render");
@@ -2132,75 +2142,39 @@ fn run() -> ExitCode {
         .unwrap_or("Document.pdf")
         .to_string();
 
-    let save_base_path = file_path.clone();
-    let export_base_path = file_path.clone();
-    let active_doc_path = Some(file_path.clone());
-
-    // Open once; only retain raw bytes for interactive unlock if PasswordRequired occurs.
-    let win = match Session::open_with_password(bytes, password, limits, filename.clone()) {
-        Ok(session) => match window_editable_for_file(
-            session,
-            rtl,
-            active_doc_path,
-            make_save_sink(save_base_path, rtl),
-            make_export_sink(export_base_path, rtl),
-        ) {
-            Ok(w) => w,
-            Err(err) => {
-                tracing::error!(%err, "failed to create viewer window");
-                report(&format!("Failed to create viewer window: {err}"));
-                return ExitCode::from(1);
-            }
-        },
-        Err(Error::PasswordRequired) => {
-            let locked_bytes = match read_bounded(&file_path, limits.max_input_bytes) {
-                Ok(b) => b,
-                Err(err) => {
-                    report(&format!("Failed to re-read encrypted PDF: {err}"));
-                    return ExitCode::from(1);
-                }
-            };
-            match window_locked_editable_for_file(
-                locked_bytes,
-                limits,
-                filename,
-                rtl,
-                active_doc_path,
-                make_save_sink(save_base_path, rtl),
-                make_export_sink(export_base_path, rtl),
-            ) {
-                Ok(w) => w,
-                Err(err) => {
-                    tracing::error!(%err, "failed to create password unlock window");
-                    report(&format!("Failed to create viewer window: {err}"));
-                    return ExitCode::from(1);
-                }
-            }
-        }
+    let session = match Session::open_with(bytes, password, limits, filename) {
+        Ok(session) => Some(session),
+        Err(Error::PasswordRequired) => None,
         Err(err) => {
             tracing::error!(%err, "failed to open PDF");
             report(&format!("Failed to open PDF: {err}"));
             return ExitCode::from(1);
         }
     };
+    let (win, tabs) = match tabbed() {
+        Ok(made) => made,
+        Err(code) => return code,
+    };
+    match session {
+        Some(session) => tabs.open_session(file_path, session),
+        // The window asks for the password.
+        None => {
+            tabs.set_reopen(false);
+            tabs.open(file_path);
+        }
+    }
+    show(&win)
+}
 
-    signing::wire(&win);
-    ask_before_replacing_images(&win, Rc::new(RefCell::new(Some(file_path))));
-    win.set_app_menu(cfg!(target_os = "macos"));
-    win.on_link(|target| {
-        open_external_link_safely(target.as_str());
-    });
-    win.set_on_device(true);
-
+/// Run the window until it closes.
+fn show(win: &ViewerWindow) -> ExitCode {
     // The window outlives the terminal the app was started from.
     maktab_kit::console::detach();
-
     if let Err(err) = win.run() {
         tracing::error!(%err, "viewer exited with error");
-        report(&format!("Viewer exited with error: {err}"));
+        maktab_kit::console::fail(APP, &format!("Viewer exited with error: {err}"));
         return ExitCode::from(1);
     }
-
     ExitCode::SUCCESS
 }
 

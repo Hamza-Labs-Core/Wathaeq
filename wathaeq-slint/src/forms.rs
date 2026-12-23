@@ -806,7 +806,13 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
         ui.set_problem("".into());
         f.desk.request(Action::ClearForm);
     });
-    sync(win, &mut desk.parts.state.borrow_mut());
+    let mut s = desk.parts.state.borrow_mut();
+    // Nobody is typing yet. A file that shows again must not take the words in the field for its
+    // own, because they were typed in another file.
+    s.forms.focused = None;
+    s.forms.edited = None;
+    sync(win, &mut s);
+    drop(s);
     filler
 }
 

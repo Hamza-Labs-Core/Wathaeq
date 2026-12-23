@@ -289,7 +289,8 @@ pub fn after(rtl: bool, level: u8, blanks: usize) -> Vec<u8> {
     let before: String = (blank..blank + blanks)
         .map(|i| format!("{i} 0 R "))
         .collect();
-    let mut objects: Vec<Vec<u8>> = vec![
+    let mut objects: Vec<Vec<u8>> =
+        vec![
         format!(
             "<< /Type /Catalog /Pages 2 0 R {perms} /AcroForm << /Fields [{fields}] \
              /DA (/F1 12 Tf 0 g) /DR << /Font << /F1 10 0 R >> >> >> >>"

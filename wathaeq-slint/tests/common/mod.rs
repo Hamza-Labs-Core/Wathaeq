@@ -15,7 +15,7 @@ use std::{
     cell::RefCell,
     ops::ControlFlow,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -23,7 +23,8 @@ use std::{
 use wathaeq_core::Limits;
 use wathaeq_slint::{
     update::{parse_release_public_key, UpdateBackend, RELEASE_PUB_HEX},
-    window_editable_with_update_backend, Session, ViewerWindow,
+    window_editable_with_update_backend, window_with_tabs_and_update_backend, ExportTarget, Session,
+    TabSet, ViewerWindow,
 };
 
 type UiJob = Box<dyn FnOnce() + Send>;
@@ -96,7 +97,7 @@ pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-struct NoUpdates;
+pub struct NoUpdates;
 impl UpdateBackend for NoUpdates {
     fn check_and_stage(
         &self,
@@ -110,10 +111,9 @@ impl UpdateBackend for NoUpdates {
 
 pub type Saved = Rc<RefCell<Vec<Vec<u8>>>>;
 
-/// An editable window that keeps what it saves.
-pub fn window(bytes: Vec<u8>, title: &str, rtl: bool) -> (ViewerWindow, Saved) {
+pub fn update_config() -> UpdateConfig {
     let base = std::env::temp_dir().join(format!("wathaeq-window-{}", std::process::id()));
-    let config = UpdateConfig::with_dirs(
+    UpdateConfig::with_dirs(
         "Wathaeq",
         "وثائق",
         "0.1.6",
@@ -121,7 +121,45 @@ pub fn window(bytes: Vec<u8>, title: &str, rtl: bool) -> (ViewerWindow, Saved) {
         parse_release_public_key(RELEASE_PUB_HEX).unwrap(),
         base.join("install"),
         base.join("staging"),
-    );
+    )
+}
+
+/// What was saved, by the name of the file it came from.
+pub type SavedFiles = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+/// What the window asked to keep for the next start.
+pub type Kept = Rc<RefCell<Option<(Vec<PathBuf>, usize)>>>;
+
+/// An empty window for several files.
+pub fn tabbed(rtl: bool) -> (ViewerWindow, Rc<TabSet>, SavedFiles, Kept) {
+    let (saved, kept) = (SavedFiles::default(), Kept::default());
+    let (sink, keep) = (Rc::clone(&saved), Rc::clone(&kept));
+    let (ui, tabs) = window_with_tabs_and_update_backend(
+        rtl,
+        Limits::attachment(),
+        move |path: PathBuf, _| {
+            let sink = Rc::clone(&sink);
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (
+                move |bytes: Vec<u8>, _: bool, _: &[PathBuf]| {
+                    sink.borrow_mut().push((name.clone(), bytes));
+                    Ok("Saved".to_string())
+                },
+                |_, _: &ExportTarget| Ok(String::new()),
+            )
+        },
+        move |files| *keep.borrow_mut() = files.map(|(paths, i)| (paths.to_vec(), i)),
+        update_config(),
+        Arc::new(NoUpdates),
+    )
+    .unwrap();
+    ui.show().unwrap();
+    ui.window().set_size(LogicalSize::new(1440., 900.));
+    settle(ui.window());
+    (ui, tabs, saved, kept)
+}
+
+/// An editable window that keeps what it saves.
+pub fn window(bytes: Vec<u8>, title: &str, rtl: bool) -> (ViewerWindow, Saved) {
     let saved = Saved::default();
     let sink = Rc::clone(&saved);
     let ui = window_editable_with_update_backend(
@@ -133,7 +171,7 @@ pub fn window(bytes: Vec<u8>, title: &str, rtl: bool) -> (ViewerWindow, Saved) {
             Ok("Saved".into())
         },
         |_, _| Ok(String::new()),
-        config,
+        update_config(),
         false,
         Arc::new(NoUpdates),
     )

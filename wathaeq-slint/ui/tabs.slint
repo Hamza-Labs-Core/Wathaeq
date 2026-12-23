@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: MPL-2.0
+// Several open files in one window: the row of tabs, and the list of all of them.
+import { ListView } from "std-widgets.slint";
+import { TickLine } from "across.slint";
+import { Tokens, Icon, IconButton, AppIcons, EditIcons, NavIcons, Tooltip } from "@maktab-kit/kit.slint";
+
+export struct TabItem {
+    // The name, with the folder when two open files have the same one.
+    title: string,
+    unsaved: bool,
+}
+
+export global Tabs {
+    // Files can be opened from here. Off in a window that shows a single file.
+    in property <bool> available: false;
+    in property <[TabItem]> items;
+    in property <int> current: -1;
+    // Open the same files the next time.
+    in property <bool> reopen: false;
+
+    // Choose files to open.
+    callback pick();
+    callback select(int);
+    callback close(int);
+    callback set-reopen(bool);
+
+    // Closing one tab waits for the answer about its unsaved changes.
+    in-out property <bool> closing-tab: false;
+    // Whether another tab has unsaved changes.
+    pure callback others-unsaved() -> bool;
+    // Show another tab with unsaved changes, because the window is closing.
+    callback show-unsaved() -> bool;
+    // The window asks about a file because it is closing: what goes from here on still comes back
+    // the next time.
+    callback leaving();
+    // Close the current tab without asking.
+    callback drop-current();
+    // The window stays open after all.
+    callback stay();
+
+    // The next or previous tab, around the ends.
+    public function step(by: int) {
+        if self.items.length > 1 {
+            self.select(mod(self.current + by + self.items.length, self.items.length));
+        }
+    }
+
+    // Commands of the window that are about its files. False for any other.
+    public function run(id: string) -> bool {
+        if !self.available { return false; }
+        if id == "open" { self.pick(); return true; }
+        if id == "close-tab" {
+            if self.current >= 0 { self.close(self.current); }
+            return true;
+        }
+        if id == "next-tab" { self.step(1); return true; }
+        if id == "previous-tab" { self.step(-1); return true; }
+        if id == "reopen-tabs" { self.set-reopen(!self.reopen); return true; }
+        return false;
+    }
+}
+
+global Strip {
+    in-out property <bool> focused: false;
+}
+
+component Tab inherits Rectangle {
+    in property <TabItem> tab;
+    in property <int> index;
+    in property <bool> enabled;
+    private property <bool> chosen: Tabs.current == root.index;
+    private property <string> spoken: root.tab.title
+        + (root.tab.unsaved ? (Tokens.rtl ? "، غير محفوظ" : ", unsaved changes") : "");
+    callback move(int);
+
+    background: root.chosen ? Tokens.card : area.has-hover ? Tokens.surface : transparent;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    accessible-role: AccessibleRole.tab;
+    accessible-label: root.spoken;
+    accessible-item-index: root.index;
+    accessible-item-selected: root.chosen;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { Tabs.select(root.index); } }
+
+    changed chosen => { if self.chosen && Strip.focused { keys.focus(); } }
+
+    keys := FocusScope {
+        // One stop for the whole row, on the tab that is showing.
+        focus-on-tab-navigation: root.chosen;
+        focus-on-click: false;
+        enabled: root.enabled;
+        focus-gained(reason) => { Strip.focused = true; }
+        focus-lost(reason) => { Strip.focused = false; }
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow { root.move(Tokens.rtl ? 1 : -1); return accept; }
+            if e.text == Key.RightArrow { root.move(Tokens.rtl ? -1 : 1); return accept; }
+            if e.text == Key.Delete { Tabs.close(root.index); return accept; }
+            return reject;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { tip.hide(); }
+            if e.kind == PointerEventKind.up && e.button == PointerEventButton.middle && self.has-hover {
+                Tabs.close(root.index);
+            }
+        }
+        clicked => { Tabs.select(root.index); }
+    }
+    if root.chosen: Rectangle {
+        height: 2px;
+        y: parent.height - self.height;
+        background: Tokens.accent;
+        accessible-role: none;
+    }
+    if root.tab.unsaved: Rectangle {
+        x: Tokens.rtl ? parent.width - 18px : 10px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: Tokens.accent;
+        accessible-role: none;
+    }
+    Text {
+        private property <length> start: root.tab.unsaved ? 24px : 12px;
+        x: Tokens.rtl ? 34px : self.start;
+        width: max(0px, parent.width - 34px - self.start);
+        height: 100%;
+        text: root.tab.title;
+        font-size: 12.5px;
+        font-weight: root.chosen ? 600 : 400;
+        color: root.chosen ? Tokens.ink : Tokens.ink-body;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    tip := Tooltip {
+        width: 100%;
+        height: 100%;
+        text: root.tab.title;
+        hovered: area.has-hover;
+        focused: keys.has-focus;
+    }
+    IconButton {
+        x: Tokens.rtl ? 4px : parent.width - self.width - 4px;
+        y: (parent.height - self.height) / 2;
+        size: 24px;
+        enabled: root.enabled;
+        icon: AppIcons.close;
+        text: (Tokens.rtl ? "إغلاق " : "Close ") + root.tab.title;
+        clicked => { Tabs.close(root.index); }
+    }
+    if keys.has-focus: Rectangle {
+        border-width: 2px;
+        border-color: Tokens.focus;
+        border-radius: 4px;
+    }
+}
+
+component TabRow inherits Rectangle {
+    in property <TabItem> tab;
+    in property <bool> chosen;
+    in property <int> index;
+    callback pick();
+    callback go(int);
+    public function take() { keys.focus(); }
+
+    height: 32px;
+    border-radius: 4px;
+    background: area.has-hover ? Tokens.surface : transparent;
+    accessible-role: list-item;
+    accessible-label: root.tab.title;
+    accessible-item-index: root.index;
+    accessible-item-selected: root.chosen;
+    accessible-action-default => { root.pick(); }
+    init => { if root.chosen { keys.focus(); } }
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.pick(); return accept; }
+            if e.text == Key.UpArrow { root.go(-1); return accept; }
+            if e.text == Key.DownArrow { root.go(1); return accept; }
+            return reject;
+        }
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.pick(); }
+    }
+    if root.chosen: Icon {
+        x: Tokens.rtl ? parent.width - 24px : 8px;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        icon: AppIcons.check;
+        color: Tokens.accent-ink;
+    }
+    Text {
+        x: Tokens.rtl ? 10px : 32px;
+        width: parent.width - 42px;
+        height: 100%;
+        text: root.tab.title;
+        font-size: 12.5px;
+        color: Tokens.ink;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    if keys.has-focus: Rectangle {
+        border-width: 2px;
+        border-color: Tokens.focus;
+        border-radius: 4px;
+    }
+}
+
+component TabList inherits Rectangle {
+    callback done();
+    // The row the arrow keys are on.
+    private property <int> at: Tabs.current;
+
+    background: Tokens.popover;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Tokens.border-control;
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape { root.done(); return accept; }
+            return reject;
+        }
+        list := ListView {
+            x: 6px;
+            y: 6px;
+            width: parent.width - 12px;
+            height: parent.height - 53px;
+            accessible-role: AccessibleRole.list;
+            accessible-label: Tokens.rtl ? "الملفات المفتوحة" : "Open files";
+            for tab[i] in Tabs.items: row := TabRow {
+                private property <bool> here: root.at == i;
+                changed here => { if self.here { self.take(); } }
+                tab: tab;
+                index: i;
+                chosen: Tabs.current == i;
+                pick => {
+                    root.done();
+                    Tabs.select(i);
+                }
+                go(by) => { root.at = clamp(i + by, 0, Tabs.items.length - 1); }
+            }
+        }
+        Rectangle {
+            y: parent.height - 47px;
+            height: 1px;
+            background: Tokens.border-card;
+        }
+        TickLine {
+            x: 12px;
+            y: parent.height - 40px;
+            width: parent.width - 24px;
+            height: 32px;
+            text: Tokens.rtl ? "فتح هذه الملفات في المرة القادمة" : "Open these files next time";
+            checked: Tabs.reopen;
+            toggled => { Tabs.set-reopen(self.checked); }
+        }
+    }
+}
+
+export component TabStrip inherits Rectangle {
+    in property <bool> enabled: true;
+    // The list has been left: the page takes the keyboard.
+    callback done();
+
+    private property <int> count: Tabs.items.length;
+    private property <length> room: max(0px, root.width - 88px);
+    private property <length> each: clamp(root.room / max(1, root.count), 120px, 240px);
+    // Keeps the current tab in view when they do not all fit.
+    private property <length> skipped: clamp(
+        (Tabs.current + 0.5) * root.each - root.room / 2, 0px, max(0px, root.count * root.each - root.room));
+
+    height: root.count > 1 ? 36px : 0px;
+    background: Tokens.base;
+    clip: true;
+
+    if root.count > 1: Rectangle {
+        x: Tokens.rtl ? parent.width - self.width - 8px : 8px;
+        width: root.room;
+        clip: true;
+        accessible-role: tab-list;
+        accessible-label: Tokens.rtl ? "الملفات المفتوحة" : "Open files";
+        accessible-item-count: root.count;
+        for tab[i] in Tabs.items: Tab {
+            tab: tab;
+            index: i;
+            enabled: root.enabled;
+            y: 4px;
+            height: parent.height - 4px;
+            width: root.each - 2px;
+            x: Tokens.rtl
+                ? parent.width - (i + 1) * root.each + root.skipped + 2px
+                : i * root.each - root.skipped;
+            move(by) => { Tabs.step(by); }
+        }
+    }
+    if root.count > 1: IconButton {
+        x: Tokens.rtl ? 40px : parent.width - self.width - 40px;
+        y: 5px;
+        enabled: root.enabled;
+        icon: EditIcons.new;
+        text: Tokens.rtl ? "فتح ملف" : "Open a file";
+        clicked => { Tabs.pick(); }
+    }
+    if root.count > 1: IconButton {
+        x: Tokens.rtl ? 8px : parent.width - self.width - 8px;
+        y: 5px;
+        enabled: root.enabled;
+        icon: NavIcons.expand;
+        text: Tokens.rtl ? "كل الملفات المفتوحة" : "All open files";
+        clicked => { all.show(); }
+        all := PopupWindow {
+            x: Tokens.rtl ? 0px : parent.width - self.width;
+            y: parent.height + 6px;
+            width: 300px;
+            height: min(8, root.count) * 32px + 57px;
+            close-policy: close-on-click-outside;
+            TabList {
+                done => { all.close(); root.done(); }
+            }
+        }
+    }
+}

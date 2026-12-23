@@ -1606,11 +1606,16 @@ impl Drop for UpdateRuntime {
     }
 }
 
+/// Shows how the exports of one file ended.
+pub(crate) type Drain = Rc<dyn Fn()>;
+
 /// Shared updater state bound once to a [`ViewerWindow`] by the single production
 /// window constructor.
 pub(crate) struct WindowUpdaterBinding {
     pub(crate) installing_flag: Arc<AtomicBool>,
     pub(crate) active_exports: Arc<AtomicUsize>,
+    /// Tell the window how exports ended, also those of files that are not showing now.
+    pub(crate) export_drains: Rc<RefCell<Vec<Drain>>>,
     state: Option<Arc<Mutex<UpdateState>>>,
 }
 
@@ -1826,6 +1831,7 @@ pub(crate) fn bind_window_updater_with_spawner(
                     return WindowUpdaterBinding {
                         installing_flag,
                         active_exports,
+                        export_drains: Rc::default(),
                         state: None,
                     };
                 }
@@ -1953,6 +1959,7 @@ pub(crate) fn bind_window_updater_with_spawner(
     WindowUpdaterBinding {
         installing_flag,
         active_exports,
+        export_drains: Rc::default(),
         state: Some(state),
     }
 }
