@@ -1,0 +1,33 @@
+# Fill in a form
+
+When a PDF has fields to fill in, a bar over the page says **This is a form you can fill in here.** and how many required fields are still empty.
+
+## Fill in the fields
+
+- Click a field, or press <kbd>Tab</kbd> to go to the first one. <kbd>Tab</kbd> goes on to the next field and <kbd>Shift+Tab</kbd> goes back.
+- **Text.** Type, then press <kbd>Enter</kbd> or <kbd>Tab</kbd>.
+- **Check boxes and choices.** Click, or press <kbd>Space</kbd>.
+- **Lists.** Press <kbd>↑</kbd> and <kbd>↓</kbd>, or click to open the list. The first letter of a choice finds it.
+- **Dates.** Type the date, or click **Choose a date** for a calendar. <kbd>↑</kbd> and <kbd>↓</kbd> change the day, <kbd>Page Up</kbd> and <kbd>Page Down</kbd> the month.
+
+Press <kbd>Esc</kbd> to leave a field without changing it.
+
+Click **Next required field** in the bar to go to the next one that is still empty.
+
+## If a value does not fit
+
+Some fields accept only a date, a number or a set number of digits. The bar then says what the field needs, and your text stays there until you correct it or press <kbd>Esc</kbd>.
+
+## Start again
+
+Click **Clear form** to empty every field. **Undo** brings the values back.
+
+## Save
+
+Press <kbd>Ctrl+S</kbd>. The values are saved in a new file and other PDF readers show them. See [Save](10-save.md#save).
+
+## What to know
+
+- Wathaeq never runs the scripts of a form. If a total depends on one, the bar tells you to check it yourself.
+- A form in Adobe's XFA format cannot be filled in, unless the file also holds an ordinary form.
+- If the file is signed or certified, a bar says what filling it in would break before anything changes.
