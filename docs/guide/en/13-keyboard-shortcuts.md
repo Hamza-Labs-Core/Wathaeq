@@ -13,6 +13,8 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+=</kbd>, <kbd>Ctrl++</kbd> | Zoom in |
 | <kbd>Ctrl+-</kbd> | Zoom out |
 | <kbd>Ctrl+0</kbd> | Fit width |
+| <kbd>Ctrl+9</kbd> | Fit whole page |
+| <kbd>Ctrl+2</kbd> | Two pages side by side, or one |
 | <kbd>Ctrl+R</kbd> | Rotate view clockwise |
 | <kbd>Ctrl+Shift+R</kbd> | Rotate view counter-clockwise |
 | <kbd>Ctrl+A</kbd> | Select all the text of the page |
