@@ -28,7 +28,7 @@ tracing.workspace = true
 [build-dependencies]
 slint-build.workspace = true
 # Checks the user guide and puts it into the app.
-maktab-kit-build.workspace = true
+guide-build.workspace = true
 
 [dev-dependencies]
 harfrust.workspace = true

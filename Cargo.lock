@@ -1787,6 +1787,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "guide-build"
+version = "0.1.26"
+dependencies = [
+ "maktab-kit",
+]
+
+[[package]]
 name = "guillotiere"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5628,6 +5635,7 @@ name = "wathaeq-slint"
 version = "0.1.26"
 dependencies = [
  "arboard",
+ "guide-build",
  "harfrust",
  "i-slint-backend-testing",
  "i-slint-core",

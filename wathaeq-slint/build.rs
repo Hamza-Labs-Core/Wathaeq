@@ -2,7 +2,7 @@
 //! Compile the viewer UI with the Maktab-Kit `.slint` library, which the kit's own build script
 //! publishes as `DEP_MAKTAB_KIT_UI_DIR`, and embed the user guide for the help window.
 fn main() {
-    maktab_kit_build::guide::embed("../docs/guide");
+    guide_build::embed("../docs/guide");
     let kit = std::env::var_os("DEP_MAKTAB_KIT_UI_DIR").expect("maktab-kit is a dependency");
     let config = slint_build::CompilerConfiguration::new()
         .with_library_paths(std::collections::HashMap::from([(
