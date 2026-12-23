@@ -14,7 +14,7 @@ Wathaeq jumps to the page of each match and marks every match on it. The current
 You do not need to write the text exactly as it appears:
 
 - Capital letters and small letters are the same.
-- Arabic diacritics and tatweel are ignored. The forms of alef, yeh and teh marbuta are treated as the same letter.
+- Arabic diacritics and tatweel are ignored. The forms of alef are the same letter. So are ى and ي, and so are ة and ه.
 - Eastern Arabic digits and Western digits are the same: `٢٠٢٦` finds `2026`.
 
 ## Search from the command field

@@ -14,7 +14,7 @@ Click **Sidebar** to show or hide the side pane.
 
 ## Zoom
 
-- Click **Zoom in** or **Zoom out**. Each step is 20 %. The zoom goes from 25 % to 800 %.
+- Click **Zoom in** or **Zoom out**. Each step makes the page 20% larger, or takes one such step back. The zoom goes from 25% to 800%.
 - Click the percentage to fit the page to the width of the window. The same is **Fit width** with <kbd>Ctrl+0</kbd>.
 - When the page is wider than the window, a slider under the page moves it left and right.
 
@@ -28,23 +28,25 @@ Click **Sidebar** to show or hide the side pane.
 1. Drag over the text to select it.
 2. Press <kbd>Ctrl+C</kbd> or click **Copy**. The text goes to the clipboard as plain text.
 
+Check the text after you paste it. Some Arabic words can come out with their letters in the wrong order, and on a page with columns the lines of the columns can be mixed.
+
 Press <kbd>Ctrl+A</kbd> to select all the text of the page.
 
 ## Follow a link
 
 1. Click a link on the page.
-2. A bar shows the address: **Open external link: …**. Some links are marked **Unsafe link**. Check the address before you open them.
+2. A bar shows the address: **Open external link: …**. Some links are marked **Unsafe link**. Check the address before you open the link.
 3. Click **Open** to open it in your browser or mail program. Click **Cancel** or press <kbd>Esc</kbd> to stay in Wathaeq.
 
-A link to another page of the PDF jumps to that page at once. Other links, such as ones that start a program, do nothing.
+A link to another page of the PDF jumps to that page. Other links, such as ones that start a program, do nothing.
 
 ## What the shield tells you
 
 The shield in the toolbar shows what Wathaeq found in the file. Click it for the details under **Document Protection**.
 
-- **Protected · No scripts.** Nothing to worry about.
+- **Protected · No scripts.** Wathaeq found no scripts, no signatures and no weak encryption.
 - **N active items blocked.** The file holds scripts or actions. Wathaeq does not run them.
-- **Unverified signatures (N)**. The file is signed, and Wathaeq could not verify the signature. See **Signatures** in the side pane.
+- **Unverified signatures (N).** The file is signed, and Wathaeq has not verified the signatures. This does not mean that they are false. See **Signatures** in the side pane.
 - **Legacy weak encryption.** The file uses old, weak encryption.
 - **Scan incomplete.** The file was too large or too complex to check in full.
 

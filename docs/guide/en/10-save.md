@@ -6,13 +6,13 @@ Your changes are in the document, not in a file, until you save. The line above 
 
 Press <kbd>Ctrl+S</kbd>, click **Save** in the title bar, or click **Save** at the end of the actions bar.
 
-The status bar then says **Saved (incremental)** or **Saved (compact)**. The line above the grid says **All changes saved**.
+The status bar then says **Saved (incremental)** or **Saved (compact)**. You do not choose a name or a folder. The line above the grid says **All changes saved**.
 
 ## Where the file goes
 
 Wathaeq never changes the file you opened. It writes a new file beside it, with `-edited` added to the name. For `report.pdf` it writes `report-edited.pdf`.
 
-If a file with that name already exists from an earlier save, Wathaeq writes over that one.
+**If a file with that name is already there, Wathaeq replaces it without asking.** This also happens when you open `report.pdf` again on another day: the new save replaces the earlier `report-edited.pdf`. To keep an earlier copy, rename it or move it before you save.
 
 If the PDF is in the Wathaeq program folder, the new file goes to your Documents folder instead. The status bar shows the path.
 
@@ -20,14 +20,19 @@ If the PDF is in the Wathaeq program folder, the new file goes to your Documents
 
 Click **Save mode: Incremental (switch to Compact)** to change the way the file is written.
 
-- **Incremental** is the default. It keeps the original bytes of the file and adds your changes at the end. It is the safe choice for a signed PDF.
-- **Compact** writes the whole file anew and leaves out what is no longer used.
+- **Incremental** is the default. It keeps the original content of the file and adds your changes at the end. Use it for a signed PDF. Another reader can still report that the file changed after it was signed.
+- **Compact** writes the whole file anew and leaves out what is no longer used. The signatures of a signed PDF are no longer valid in the new file.
+
+In **Incremental** mode, a page you delete is no longer shown, but its content can stay in the file. If the content is private, use **Compact**.
 
 ## An encrypted file
 
-For a file that opens with a password, Wathaeq saves in **Compact** mode.
+Wathaeq cannot save an encrypted file as an encrypted file. **Save** shows an error, in English, until you agree to a copy without encryption:
 
-The new file is encrypted like the original, unless you click **Confirm saving an unencrypted Compact copy**. Then anyone can read the new file without a password.
+1. In **Organize mode**, click **Confirm saving an unencrypted Compact copy**, near the end of the actions bar.
+2. Click **Save**.
+
+**Anyone can open the new file without a password.** The file you opened stays encrypted.
 
 ## What Wathaeq does not write over
 
@@ -36,4 +41,4 @@ The new file is encrypted like the original, unless you click **Confirm saving a
 
 ## Close the file
 
-Wathaeq closes without a question, even with unsaved changes. Save before you click **Close**.
+**Wathaeq closes without a question, and changes that you did not save are lost.** Save before you click **Close**.

@@ -10,19 +10,19 @@ Wathaeq looks for a new version by itself. You can also check at any time.
 
 - With unsaved changes, the bar says **Finish saving before updating.** Save first, then run **Check for updates** again.
 - While a check runs, click **Cancel update check** to stop it.
-- While the update installs, you cannot edit. Wathaeq opens again when the update is done.
+- While the update installs, you cannot edit. Wathaeq opens again when the update is done, with no file open.
 - To close the bar, click **Dismiss update notice**.
 
 ## Remove Wathaeq
 
-- On Windows, open **Settings**, then **Apps**, then **Installed apps**. Choose Wathaeq and uninstall it. Your PDF files are not touched.
-- Personal files that you keep inside the program folder are kept when you update or remove Wathaeq. The setup shows you where to find them.
+- On Windows, open **Settings**, then **Apps**, then **Installed apps**. Choose Wathaeq and uninstall it. Your PDF files stay where they are.
+- Personal files that you keep inside the program folder are kept when you update or remove Wathaeq. It is still better to keep them in another folder.
 
 ## A file does not open
 
 - A message box says why, for example **Failed to open PDF**. Check that the file is a PDF, that it is not damaged, and that you may read it.
 - **The password does not work.** The box says **Incorrect password. Please try again.** Ask for the password.
-- **Only part of the file is shown.** The yellow line **Safety limit reached** means the file is too large or too complex. Your file is not changed.
+- **Only part of the file is shown.** The line **Safety limit reached** means the file is too large or too complex. You cannot change or save it.
 
 ## A page is not drawn in full
 
@@ -32,7 +32,9 @@ Wathaeq looks for a new version by itself. You can also check at any time.
 
 ## Save does not work
 
-- The reason appears in a red line. Read it.
+- The reason appears in a line above the page, in English.
+- An encrypted file can only be saved without its encryption. See [An encrypted file](10-save.md#an-encrypted-file).
+- A document that is shown only in part cannot be saved.
 - A file inside the Wathaeq program folder is saved to your Documents folder instead. The status bar shows the path.
 - Wathaeq never writes over the file you opened, or a file you inserted. Look for the new name beside the file.
 

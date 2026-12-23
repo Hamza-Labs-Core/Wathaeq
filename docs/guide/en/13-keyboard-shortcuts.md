@@ -1,5 +1,7 @@
 # Keyboard shortcuts
 
+On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
+
 ## Read
 
 | Keys | Action |
@@ -8,7 +10,7 @@
 | <kbd>Page Up</kbd> | Previous page |
 | <kbd>Home</kbd> | First page |
 | <kbd>End</kbd> | Last page |
-| <kbd>Ctrl+=</kbd> | Zoom in |
+| <kbd>Ctrl+=</kbd>, <kbd>Ctrl++</kbd> | Zoom in |
 | <kbd>Ctrl+-</kbd> | Zoom out |
 | <kbd>Ctrl+0</kbd> | Fit width |
 | <kbd>Ctrl+R</kbd> | Rotate view clockwise |
@@ -32,6 +34,8 @@
 | <kbd>Ctrl+Z</kbd> | Undo |
 | <kbd>Ctrl+Y</kbd>, <kbd>Ctrl+Shift+Z</kbd> | Redo |
 | <kbd>Ctrl+S</kbd> | Save |
+| <kbd>Ctrl</kbd> + click | Add a page to the selection, or take it out |
+| <kbd>Shift</kbd> + click | Select all pages from the last one you clicked |
 
 ## Window and commands
 

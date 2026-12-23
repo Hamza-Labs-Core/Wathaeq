@@ -2,6 +2,8 @@
 
 Cropping hides the edges of a page. The rest of the page stays.
 
+**The hidden part is still in the file.** Do not use cropping to remove private information. Anyone can bring it back with another program.
+
 Crop works on the selected pages. With nothing selected, it works on all pages.
 
 ## Crop by a uniform margin
@@ -19,7 +21,7 @@ The same margin is cut from the four sides of each page.
 3. The line under the picture shows the four margins as percentages.
 4. Click **Apply Visual Crop**.
 
-Click **Reset crop** to put the frame back where it was.
+Click **Reset crop** to put the frame back to its starting place. This does not undo a crop you applied.
 
 ## Undo
 

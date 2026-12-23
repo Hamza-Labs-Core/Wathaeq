@@ -1,6 +1,6 @@
 # Page labels
 
-A page label is the name of a page, as it appears in a PDF reader.
+A page label is the number or name that a PDF reader shows for a page. Nothing is printed on the page itself.
 
 The labels start at the first selected page. With nothing selected, they start at the first page.
 
@@ -20,7 +20,7 @@ The labels start at the first selected page. With nothing selected, they start a
 4. Type a prefix under **Optional prefix (e.g. A-)**, if you want one, like `A-`. The labels then read `A-1`, `A-2`, `A-3`.
 5. Click **Apply Page Labels**.
 
-The cards in the grid show the new labels.
+The cards in the grid show the new labels. **Clear** removes the labels of the whole document.
 
 ## Undo
 

@@ -1,6 +1,6 @@
 # Export pages as images
 
-Export writes each page as a picture file. The PDF does not change.
+Export writes each page as a picture file. The PDF does not change. The pictures show your changes, even if you have not saved them.
 
 ## Export
 
@@ -8,7 +8,7 @@ Export writes each page as a picture file. The PDF does not change.
 2. Find **Export Pages as Images**.
 3. Choose the format: **PNG**, **JPEG** or **WebP**.
 4. Choose the resolution: **72**, **150**, **300** or **600** dpi. A higher number gives a bigger, sharper picture.
-5. Click **Transparent background** for a picture with no background. Click **Grayscale** for a picture without colours.
+5. Click **Transparent background** for a picture with no background. Choose PNG or WebP for this, because JPEG has no transparency. Click **Grayscale** for a picture without colours.
 6. Click **Export Images**.
 
 The export runs in the background. The status bar says **Exporting pages in background…**, then **Exported N page images** and the name of the first file.
@@ -22,7 +22,7 @@ The export runs in the background. The status bar says **Exporting pages in back
 
 The files go beside the PDF, one per page, named after it with the page number. For `report.pdf` the first page is `report-page-0001.png`.
 
-Wathaeq never writes over a file that is already there. If the name is taken, the new file gets `-2`, `-3`, and so on.
+**If an image with the same name is already there, Wathaeq replaces it without asking.** To keep the images of an earlier export, move them to another folder first. The file you opened and the files you inserted are never replaced.
 
 ## If a picture is incomplete
 

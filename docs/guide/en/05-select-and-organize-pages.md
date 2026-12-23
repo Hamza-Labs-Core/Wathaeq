@@ -13,7 +13,7 @@ Switch to **Organize mode**. Every page is a card in a grid, with its number and
 
 ## Rotate pages
 
-The bar of actions works on the selected pages. With nothing selected, it works on all pages.
+Rotating works on the selected pages. With nothing selected, it turns all pages.
 
 - Click **Rotate 90° CW** or **Rotate 90° CCW**.
 - To turn one page, use the buttons on its card.
@@ -21,7 +21,7 @@ The bar of actions works on the selected pages. With nothing selected, it works 
 ## Move pages
 
 - Select the pages, then click **Move earlier** or **Move later**.
-- Or drag a card to another place. A drag moves the whole selection.
+- Or drag a card to another place. If you drag a selected card, all the selected pages move together.
 
 ## Insert a blank page
 
@@ -32,12 +32,12 @@ Select a page, then click **Insert blank page**. A blank A4 page is added after 
 - Select the pages, then click **Delete selected pages**.
 - To delete one page, use the delete button on its card.
 
-One page must stay. Wathaeq refuses to delete all the pages.
+Wathaeq does not ask before it deletes. Use **Undo** to bring the pages back. One page must stay, so you cannot delete all of them.
 
 ## Undo and redo
 
-Click **Undo** or **Redo**, or press <kbd>Ctrl+Z</kbd> and <kbd>Ctrl+Y</kbd>. Every action above is one step.
+Click **Undo** or **Redo**, or press <kbd>Ctrl+Z</kbd> and <kbd>Ctrl+Y</kbd>. Every change to the pages is one step. Wathaeq keeps the last 100 steps.
 
 ## Save your changes
 
-Nothing is written until you save. See [Save](10-save.md#save).
+Your changes are not in a file until you save. If you close the window first, they are lost. See [Save](10-save.md#save).

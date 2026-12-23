@@ -1,6 +1,6 @@
 # Insert and merge
 
-In **Organize mode**, open the inspector with **Inspector: overlays and export**. The section **Insert & Merge Documents** adds pages from other files.
+In **Organize mode**, open the inspector with **Inspector: overlays and export**. Use the section **Insert & Merge Documents** to add pages from other files.
 
 ## Insert pages from another file
 
@@ -8,9 +8,9 @@ In **Organize mode**, open the inspector with **Inspector: overlays and export**
 2. To take only some pages of a PDF, type them under **Optional page range (e.g. 1-3)**, like `1-3` or `2, 5`. Leave it empty for all pages.
 3. Click **Insert Here**.
 
-The pages go in front of the first selected page. With nothing selected, they go at the start. A picture becomes a page of its own, the size of an A4 page.
+The pages go in front of the first selected page. With nothing selected, they go at the start. A picture becomes a page of its own, on A4 size.
 
-A page range works for PDF files only.
+A page range works for PDF files only. You cannot insert or merge a PDF that needs a password to open.
 
 ## Merge files in order
 

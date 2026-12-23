@@ -1,12 +1,14 @@
 # Settings and themes
 
-Wathaeq has no settings window. Its choices are in the title bar.
+Wathaeq has no settings window. Its choices are in the title bar and the toolbar.
 
 ## Language
 
 Click the language button in the title bar. Its name is **Switch to English** when the interface is in Arabic, and **التبديل إلى العربية** when it is in English.
 
 To choose the language at start, add `--lang=ar` or `--lang=en` when you start Wathaeq.
+
+Wathaeq does not remember the language or the theme. The next time, it usually opens in English and in the light theme.
 
 ## Light and dark theme
 
@@ -18,9 +20,9 @@ The dark page is available in the dark theme only.
 
 1. Switch to the dark theme.
 2. Click **Dark page** in the title bar, or press <kbd>Ctrl+Shift+9</kbd>. The button changes to **White page**.
-3. To choose the shade, click **Page view** next to it. Choose **White**, **Graphite**, **Slate** or **Warm charcoal**. Click the choice again to go back to **White**. Click **Apply to all pages** to use the dark page on scans and photo pages too.
+3. To choose the shade, click **Page view** next to it. Choose **White**, **Graphite**, **Slate** or **Warm charcoal**. Click **Apply to all pages** to use the dark page on scans and photo pages too.
 
-Wathaeq remembers your choice. Some pages with gradients or transparency stay white.
+Wathaeq remembers the dark page and its shade. Some pages with gradients or transparency stay white.
 
 The dark page is for the screen only. Your files do not change.
 
@@ -38,4 +40,4 @@ Click **Inspector: overlays and export** in the actions bar to show or hide the 
 
 ## About Wathaeq
 
-Click **About Wathaeq** to see the version. The box has **Check for updates** and **Close**.
+Click **About Wathaeq** in the toolbar. The box has **Check for updates** and **Close**.
