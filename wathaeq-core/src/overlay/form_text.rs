@@ -22,6 +22,8 @@ pub(crate) struct TextFont {
     cids: HashMap<(u16, String), u16>,
     gids: Vec<u16>,
     mappings: Vec<(u16, String)>,
+    /// Refuse a font with damaged outlines, also where the text needs no measuring.
+    strict: bool,
 }
 
 fn is_rtl(ch: char) -> bool {
@@ -79,7 +81,9 @@ pub(super) fn can_write(font: &[u8], text: &str, rtl: bool) -> Result<bool> {
 
 impl TextFont {
     pub(crate) fn new(builder: &mut PdfBuilder, font: &[u8]) -> Result<Self> {
-        Self::numbered(builder, font, &mut 0)
+        let mut face = Self::numbered(builder, font, &mut 0)?;
+        face.strict = true;
+        Ok(face)
     }
 
     /// A font whose resource name is not used by another one counted with `slot`.
@@ -94,6 +98,7 @@ impl TextFont {
             cids: HashMap::new(),
             gids: vec![0], // CID zero is .notdef.
             mappings: Vec::new(),
+            strict: false,
         })
     }
 
@@ -146,7 +151,11 @@ impl TextFont {
         let fonts = vec![(self.entry.font_name.clone(), self.entry.type0_id)];
         let Some(line) = placed(&self.entry.raw_bytes, self.data.as_ref(), text, rtl) else {
             let shaped = self.entry.parsed.shape_and_reorder(text, rtl)?;
-            let bounds = glyph_bounds(&self.entry, &shaped)?;
+            let bounds = if self.strict || text.contains(is_arabic_transparent) {
+                glyph_bounds(&self.entry, &shaped)?
+            } else {
+                vec![[0.0; 4]; shaped.len()]
+            };
             let mut layout = TextLayout::default();
             for ((gid, logical), bbox) in shaped.into_iter().zip(bounds) {
                 let cid = self.code(gid, &logical)?;
@@ -166,28 +175,32 @@ impl TextFont {
         for (glyph, text, x, y) in line.letters {
             let cid = self.code(glyph, &text)?;
             match segments.last_mut() {
-                // The width of the letter before leads here.
-                Some(last) if last.y == y && (x - pen).abs() < 2.0 => {
+                Some(last) if last.y == y => {
+                    // Where the widths of the letters do not lead, say so.
+                    let back = pen - x;
+                    if back.abs() >= 0.5 {
+                        last.token.push_str(&format!("> {back:.0} <"));
+                    }
                     last.token.push_str(&format!("{cid:04X}"));
                 }
-                _ => {
-                    segments.push(TextSegment {
-                        font: self.entry.font_name.clone(),
-                        token: format!("<{cid:04X}"),
-                        x,
-                        y,
-                    });
-                    pen = x;
-                }
+                _ => segments.push(TextSegment {
+                    font: self.entry.font_name.clone(),
+                    token: format!("[<{cid:04X}"),
+                    x,
+                    y,
+                }),
             }
-            pen += f64::from(self.entry.parsed.glyph_width_1000(glyph));
+            pen = x + f64::from(self.entry.parsed.glyph_width_1000(glyph));
         }
         for segment in &mut segments {
-            segment.token.push('>');
+            segment.token.push_str(">]");
         }
+        // Marks above and below their letters split the line; its text stays in one piece.
+        let spoken = (segments.len() > 1).then(|| text.to_string());
         Ok(PreparedText {
             fonts,
             segments,
+            spoken,
             width_pt: line.width * f64::from(size) / 1000.0,
             vertical: line.vertical.map(|v| v / 1000.0),
         })
