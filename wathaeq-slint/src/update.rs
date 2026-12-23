@@ -395,6 +395,15 @@ pub fn status_to_phase(status: &StatusState) -> UpdatePhase {
     }
 }
 
+// Setup carries unowned entries over without following nested links.
+fn unsafe_install_root(dir: &std::path::Path) -> bool {
+    use maktab_kit::update::owned_tree::{is_symlink_or_reparse, normalize_root_path};
+    match std::fs::symlink_metadata(normalize_root_path(dir)) {
+        Ok(meta) => !meta.is_dir() || is_symlink_or_reparse(&meta),
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 fn format_install_dir_blocked(lang: Lang) -> String {
     match lang {
         Lang::Ar => "انقل ملفات PDF وملفاتك أو احفظها خارج مجلد تثبيت «وثائق» قبل التحديث.".to_owned(),
@@ -929,7 +938,23 @@ impl UpdateState {
     fn sync_ui(&mut self, ui: &ViewerWindow) {
         self.model.set_lang(Lang::from_rtl(ui.get_rtl()));
         ui.set_update_installing(self.model.is_installing());
-        let view = self.model.banner_view();
+        let mut view = self.model.banner_view();
+        if self.model.block_reason() == Some(BlockReason::InsideInstallDir) {
+            let root = &self.model.config().install_dir;
+            let name = self
+                .protected_paths
+                .iter()
+                .find(|p| path_is_inside_dir(p, root))
+                .unwrap_or(root)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            view.message = if ui.get_rtl() {
+                format!("أغلق «{name}» في مجلد تثبيت «وثائق» ثم أعد المحاولة.")
+            } else {
+                format!("Close “{name}” in the installation folder, then try again.")
+            };
+        }
         ui.set_update_phase(view.phase);
         ui.set_update_message(view.message.as_str().into());
         ui.set_update_version(view.version.as_str().into());
@@ -945,38 +970,7 @@ impl UpdateState {
         {
             return true;
         }
-        match scan_install_dir_safety(install_dir) {
-            InstallDirSafety::Clean => false,
-            InstallDirSafety::ContainsUserFiles(files) => {
-                tracing::warn!(
-                    count = files.len(),
-                    "managed install directory contains user files; blocking update handoff"
-                );
-                log_update_event(
-                    self.model.config().log_file.as_deref(),
-                    "WARN",
-                    "install_dir_contains_user_files",
-                    &format!(
-                        "blocking update handoff: {} user file(s) found",
-                        files.len()
-                    ),
-                );
-                true
-            }
-            InstallDirSafety::Incomplete(reason) => {
-                tracing::warn!(
-                    reason = %reason,
-                    "managed install directory failed safety scan; failing closed"
-                );
-                log_update_event(
-                    self.model.config().log_file.as_deref(),
-                    "WARN",
-                    "install_dir_scan_incomplete",
-                    &format!("failing closed on install dir safety scan: {reason}"),
-                );
-                true
-            }
-        }
+        unsafe_install_root(install_dir)
     }
 
     fn relaunch_document(&self) -> Option<PathBuf> {
@@ -2153,10 +2147,13 @@ mod tests {
             InstallDirSafety::Clean
         );
 
-        // 2. Directory with only non-document binaries/assets is Clean.
-        fs::create_dir_all(install_dir.join("resources")).unwrap();
-        fs::write(install_dir.join("wathaeq.exe"), b"bin").unwrap();
-        fs::write(install_dir.join("resources").join("app.dat"), b"data").unwrap();
+        use maktab_kit::update::owned_tree::{write_manifest, DEFAULT_MAX_MANIFEST_BYTES};
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(install_dir.join("Wathaeq.exe"), b"bin").unwrap();
+        std::fs::write(install_dir.join("Wathaeq.ico"), b"icon").unwrap();
+        std::fs::write(install_dir.join("uninstall.exe"), b"uninst").unwrap();
+        write_manifest(&install_dir, DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+        assert!(!unsafe_install_root(&install_dir));
         assert_eq!(
             scan_install_dir_safety(&install_dir),
             InstallDirSafety::Clean
@@ -2173,6 +2170,7 @@ mod tests {
             scan_install_dir_safety(&install_dir),
             InstallDirSafety::ContainsUserFiles(ref files) if files.contains(&nested_pdf)
         ));
+        assert!(!unsafe_install_root(&install_dir));
         fs::remove_file(&nested_pdf).unwrap();
         assert_eq!(
             scan_install_dir_safety(&install_dir),
