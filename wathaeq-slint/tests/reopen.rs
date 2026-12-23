@@ -691,7 +691,7 @@ fn a_comment_that_breaks_a_certification_is_answered_before_the_update() {
     assert_eq!(Session::open(saved).unwrap().comments()[0].text, "new words");
     let back = app.come_back(2);
     has(&back, &[ENGLISH, "error=[]"]);
-    has(&back, &["pages=1", "dirty=false", "error=[]"]);
+    has(&back, &["file=[certified-edited.pdf]", "dirty=false", "error=[]"]);
 }
 
 #[test]
