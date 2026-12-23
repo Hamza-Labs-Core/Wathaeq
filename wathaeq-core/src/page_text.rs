@@ -2,8 +2,8 @@
 //! Page numbers, headers and footers as one setting of the pages they are on.
 
 use crate::error::Result;
-use crate::overlay::{expand_overlay_tokens, signature_line, HeaderFooterConfig, OverlayLayer};
-use crate::pages::EditSession;
+use crate::overlay::{expand_overlay_tokens, signature_line, HeaderFooterConfig};
+use crate::pages::{EditSession, OverlayLayer};
 use crate::writer::PdfBuilder;
 use std::collections::HashSet;
 
