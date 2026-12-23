@@ -57,14 +57,14 @@ export component ViewerWindow inherits Window {
     out property <length> maximize-height: bar.maximize-height;
     // The app menu of macOS, so that Cmd+Q asks about unsaved changes like the close button.
     in property <bool> app-menu: false;
-    callback quit();
+    callback ask-to-quit();
     if root.app-menu: MenuBar {
         Menu {
             title: root.rtl ? "وثائق" : "Wathaeq";
             MenuItem {
                 title: root.rtl ? "إنهاء وثائق" : "Quit Wathaeq";
                 role: quit;
-                activated => { root.quit(); }
+                activated => { root.ask-to-quit(); }
             }
         }
     }
