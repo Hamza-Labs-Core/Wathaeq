@@ -9,7 +9,7 @@
 //!   closes until all of them have agreed
 //! - Install-directory guards that keep saves and exports out of the managed installation folder
 
-use crate::{CloseAnswer, CloseQuestion, Markup, PageView, UpdatePhase, ViewerWindow};
+use crate::{CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, UpdatePhase, ViewerWindow};
 use maktab_kit::update::{
     awake, clock, decode_hex, default_install_dir,
     peers::{self, Answer, Handoff, Initiator, Progress, Request, Stopped},
