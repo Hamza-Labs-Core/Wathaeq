@@ -492,3 +492,29 @@ fn saving_never_writes_over_a_file_open_in_another_tab() {
         let _ = ui.hide();
     });
 }
+
+/// The note editor is one for the window, but its words belong to a note of one file.
+#[test]
+fn a_note_never_gets_the_words_typed_in_another_file() {
+    on_ui_thread(|| {
+        let folder = Folder::new("notes");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        let marks = ui.global::<Markup>();
+        for (name, words) in [("a.pdf", "First"), ("b.pdf", "Second")] {
+            tabs.open(folder.book(name));
+            settle(ui.window());
+            marks.invoke_place_note(0, 120., 120.);
+            settle(ui.window());
+            marks.set_draft(words.into());
+        }
+        for (tab, words) in [(0, "First"), (1, "Second"), (0, "First")] {
+            tabs.select(tab);
+            settle(ui.window());
+            assert_eq!(marks.get_draft(), words);
+            ui.invoke_finish_typing();
+            let texts: Vec<_> = marks.get_cards().iter().map(|m| m.text).collect();
+            assert_eq!(texts, [words]);
+        }
+        let _ = ui.hide();
+    });
+}
