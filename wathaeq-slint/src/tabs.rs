@@ -107,6 +107,14 @@ fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// What came of looking for the next tab an update has to ask about.
+pub(crate) enum NextTab {
+    None,
+    Shown,
+    /// Something in the tab that is showing has to be settled first.
+    Stuck,
+}
+
 /// The files open in one window.
 pub struct TabSet {
     weak: Weak<ViewerWindow>,
@@ -263,6 +271,7 @@ impl TabSet {
     /// Show a session that is already open, as the file it came from, in the window it opened.
     pub fn open_session(self: &Rc<Self>, path: PathBuf, session: Session) {
         self.set_reopen(false);
+        self.binding.opened_by_hand(&path);
         if self.leave() {
             self.drop_question();
             let held = self.held(&path, session);
@@ -327,8 +336,8 @@ impl TabSet {
         }
     }
 
-    /// Show the next tab an update has to ask about. False when there is none.
-    pub(crate) fn show_next_for_update(self: &Rc<Self>) -> bool {
+    /// Show the next tab an update has to ask about.
+    pub(crate) fn show_next_for_update(self: &Rc<Self>) -> NextTab {
         let current = self.current.get();
         let next = self
             .tabs
@@ -337,14 +346,18 @@ impl TabSet {
             .enumerate()
             .position(|(i, tab)| Some(i) != current && tab.asks_before_update());
         let Some(next) = next else {
-            return false;
+            return NextTab::None;
         };
         if self.asked_from.get().is_none() {
             self.asked_from.set(current);
         }
         self.closing.set(true);
         self.go(next);
-        true
+        if self.current.get() == Some(next) {
+            NextTab::Shown
+        } else {
+            NextTab::Stuck
+        }
     }
 
     /// The user does not want the changes of the tab that is showing.
@@ -370,16 +383,19 @@ impl TabSet {
         }
     }
 
-    /// Show this tab, or one near it when its file is gone. Files that are gone fall away.
+    /// Show this tab, or one near it when its file cannot be read. Files that are gone fall away.
     fn show_near(self: &Rc<Self>, i: usize) {
+        let (mut at, mut unread) = (i, 0);
         while self.current.get().is_none() {
             let left = self.tabs.borrow().len();
-            if left == 0 {
+            if unread >= left {
                 return;
             }
-            self.go(i.min(left - 1));
+            at = at.min(left - 1);
+            self.go(at);
             if self.tabs.borrow().len() == left {
-                return;
+                unread += 1;
+                at = (at + 1) % left;
             }
         }
     }
@@ -528,9 +544,12 @@ impl TabSet {
                 }
                 Err(err) => {
                     let text = format!("\u{2068}{}\u{2069}: {err}", name(&path));
-                    self.tabs.borrow_mut().remove(i);
-                    if let Some(c) = self.current.get().filter(|c| *c > i) {
-                        self.current.set(Some(c - 1));
+                    // A drive can be connected again, and then the tab opens.
+                    if !offline(&path) {
+                        self.tabs.borrow_mut().remove(i);
+                        if let Some(c) = self.current.get().filter(|c| *c > i) {
+                            self.current.set(Some(c - 1));
+                        }
                     }
                     self.refresh();
                     win.set_error_text(text.as_str().into());
@@ -807,8 +826,18 @@ impl TabSet {
     }
 }
 
-/// Which of these files are gone. A drive that does not answer soon is not waited for: its files
-/// count as there, and say what is wrong once they are chosen.
+/// Whether the drive, share or mount of a file that cannot be read is itself missing.
+fn offline(path: &Path) -> bool {
+    let missing = |dir: Option<&Path>| dir.is_none_or(|dir| dir.metadata().is_err());
+    if cfg!(windows) {
+        return missing(path.ancestors().last());
+    }
+    ["/media", "/run/media", "/mnt", "/Volumes"].iter().any(|mounts| path.starts_with(mounts))
+        && missing(path.parent())
+}
+
+/// Which of these files are gone. Files on a drive that is missing or does not answer soon count
+/// as there, and say what is wrong once they are chosen.
 fn missing(files: &[(PathBuf, String)]) -> Vec<bool> {
     let mut missing = vec![false; files.len()];
     let (tx, rx) = mpsc::channel();
@@ -817,7 +846,8 @@ fn missing(files: &[(PathBuf, String)]) -> Vec<bool> {
         let _ = std::thread::Builder::new().spawn(move || {
             let gone = path
                 .symlink_metadata()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && !offline(&path);
             let _ = tx.send((i, gone));
         });
     }

@@ -10,8 +10,8 @@
 //! - Install-directory guards that keep saves and exports out of the managed installation folder
 
 use crate::{
-    CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, TabSet, Tabs, UpdatePhase,
-    ViewerWindow,
+    tabs::NextTab, CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, TabSet, Tabs,
+    UpdatePhase, ViewerWindow,
 };
 use maktab_kit::update::{
     awake, clock, decode_hex, default_install_dir,
@@ -25,7 +25,7 @@ use slint::{CloseRequestResponse, ComponentHandle, Model};
 use std::{
     cell::{Cell, RefCell},
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -1046,8 +1046,11 @@ impl UpdateRuntime {
         if !changes && (let_go || !has_unapplied(&ui)) {
             // The other tabs come one at a time. The timer asks about the one that shows now.
             question.set_open(false);
-            if !tabs.is_some_and(|tabs| tabs.show_next_for_update()) {
-                self.agree_to_update();
+            match tabs.map_or(NextTab::None, |tabs| tabs.show_next_for_update()) {
+                NextTab::None => self.agree_to_update(),
+                NextTab::Shown => {}
+                // The window says why. Other windows must not wait for an answer to nothing.
+                NextTab::Stuck => self.refuse_update(),
             }
             return;
         }
@@ -1144,7 +1147,10 @@ impl UpdateRuntime {
             }
             Err(error) => {
                 tracing::warn!(%error, "could not keep the list of tabs for the update");
-                Some((file, left.window))
+                // The window that comes back says that others are missing.
+                let next_time = if left.window.ends_with(NEXT_TIME) { NEXT_TIME } else { "" };
+                let place = if place.is_empty() { &left.window } else { &place };
+                Some((file, format!("{place}{TABS_LOST}{next_time}")))
             }
         }
     }
@@ -1700,7 +1706,11 @@ impl WindowUpdaterBinding {
     pub(crate) fn opened_by_hand(&self, path: &Path) {
         if let Some(state) = &self.state {
             if let Ok(state) = state.lock() {
-                reopen::opened(state.model.config(), path);
+                let config = state.model.config();
+                reopen::opened(config, path);
+                for list in take_from_lists(&config.staging_dir.join(TABS_FOLDER), path) {
+                    reopen::opened(config, &list);
+                }
             }
         }
     }
@@ -1891,11 +1901,21 @@ pub(crate) struct Left {
 }
 
 pub(crate) const NEXT_TIME: &str = " next-time";
+/// In the [`view`] of a window whose other files could not be kept.
+pub(crate) const TABS_LOST: &str = " tabs-lost";
 
 /// The Kit keeps one file for each window. For a window with several, that file is a list in this
 /// folder beside its own records.
 const TABS_FOLDER: &str = "open-tabs";
 const TABS_LIST: &str = "tabs";
+/// Far more than any list of tabs.
+const MOST_LIST: u64 = 1024 * 1024;
+
+/// A link could lead reading and deleting to other files.
+fn own_folder(folder: &Path) -> bool {
+    use maktab_kit::update::owned_tree::is_symlink_or_reparse;
+    folder.symlink_metadata().is_ok_and(|m| m.is_dir() && !is_symlink_or_reparse(&m))
+}
 
 #[cfg(unix)]
 fn path_bytes(path: &Path) -> Option<&[u8]> {
@@ -1916,16 +1936,7 @@ fn bytes_path(bytes: &[u8]) -> Option<PathBuf> {
 }
 
 /// No path holds a zero byte, so one stands between the parts.
-fn write_left(folder: &Path, left: &Left) -> std::io::Result<PathBuf> {
-    fs::create_dir_all(folder)?;
-    // The Kit forgets a record after a day.
-    let old = Duration::from_secs(48 * 60 * 60);
-    for entry in folder.read_dir()?.flatten() {
-        let age = entry.metadata().and_then(|m| m.modified()).ok();
-        if age.is_some_and(|at| at.elapsed().is_ok_and(|age| age > old)) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
+fn list_bytes(left: &Left) -> std::io::Result<Vec<u8>> {
     let mut data = format!("{}\0{}", left.current, left.window).into_bytes();
     for (path, place) in &left.files {
         let path = path_bytes(path).ok_or(std::io::ErrorKind::InvalidInput)?;
@@ -1934,6 +1945,26 @@ fn write_left(folder: &Path, left: &Left) -> std::io::Result<PathBuf> {
             data.extend(part);
         }
     }
+    if data.len() as u64 > MOST_LIST {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(data)
+}
+
+fn write_left(folder: &Path, left: &Left) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(folder)?;
+    if !own_folder(folder) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // The Kit forgets a record after a day.
+    let old = Duration::from_secs(48 * 60 * 60);
+    for entry in folder.read_dir()?.flatten() {
+        let age = entry.metadata().and_then(|m| m.modified()).ok();
+        if age.is_some_and(|at| at.elapsed().is_ok_and(|age| age > old)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let data = list_bytes(left)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let name = format!("{}-{}.{TABS_LIST}", std::process::id(), now.as_nanos());
     let list = folder.join(name);
@@ -1941,34 +1972,85 @@ fn write_left(folder: &Path, left: &Left) -> std::io::Result<PathBuf> {
     Ok(list)
 }
 
-/// The files that the record of an update stands for. A list is read once.
-pub(crate) fn read_left(file: PathBuf, view: String) -> Left {
-    let ours = file.extension().is_some_and(|e| e == TABS_LIST)
-        && file.parent().and_then(Path::file_name).is_some_and(|f| f == TABS_FOLDER);
-    if !ours {
-        return Left {
-            window: view.clone(),
-            files: vec![(file, view)],
-            current: 0,
-        };
+/// Whether this is a list of tabs, and not a document.
+fn is_list(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e == TABS_LIST)
+        && file.parent().and_then(Path::file_name).is_some_and(|f| f == TABS_FOLDER)
+}
+
+fn read_list(file: &Path) -> Option<Left> {
+    use maktab_kit::update::owned_tree::is_symlink_or_reparse;
+    let usual = |m: fs::Metadata| m.is_file() && !is_symlink_or_reparse(&m);
+    if !own_folder(file.parent()?) || !file.symlink_metadata().is_ok_and(usual) {
+        return None;
     }
-    let data = fs::read(&file).unwrap_or_default();
-    let _ = fs::remove_file(&file);
+    let mut data = Vec::new();
+    fs::File::open(file).ok()?.take(MOST_LIST + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > MOST_LIST {
+        return None;
+    }
     let mut parts = data.split(|b| *b == 0);
-    let mut text = || parts.next().and_then(|t| std::str::from_utf8(t).ok()).unwrap_or("");
-    let current = text().parse().unwrap_or(0);
-    let window = text().to_owned();
+    let mut text = || parts.next().and_then(|t| std::str::from_utf8(t).ok());
+    let current = text()?.parse().ok()?;
+    let window = text()?.to_owned();
     let mut files = Vec::new();
     while let (Some(path), Some(place)) = (parts.next(), parts.next()) {
-        if let (Some(path), Ok(place)) = (bytes_path(path), std::str::from_utf8(place)) {
-            files.push((path, place.to_owned()));
-        }
+        files.push((bytes_path(path)?, std::str::from_utf8(place).ok()?.to_owned()));
     }
-    Left {
+    Some(Left {
         window,
         files,
         current,
+    })
+}
+
+/// The files that the record of an update stands for. `None` for a list that cannot be read.
+/// A list is read once.
+pub(crate) fn read_left(file: PathBuf, view: String) -> Option<Left> {
+    if !is_list(&file) {
+        return Some(Left {
+            window: view.clone(),
+            files: vec![(file, view)],
+            current: 0,
+        });
     }
+    let left = read_list(&file);
+    if file.parent().is_some_and(own_folder) {
+        let _ = fs::remove_file(&file);
+    }
+    left
+}
+
+/// The user opened this file by hand, so no list that still waits opens it a second time.
+/// Returns the lists that had no other file.
+fn take_from_lists(folder: &Path, path: &Path) -> Vec<PathBuf> {
+    let Ok(path) = std::path::absolute(path) else {
+        return vec![];
+    };
+    if !own_folder(folder) {
+        return vec![];
+    }
+    let mut empty = Vec::new();
+    for list in folder.read_dir().into_iter().flatten().flatten() {
+        let list = list.path();
+        let Some(mut left) = is_list(&list).then(|| read_list(&list)).flatten() else {
+            continue;
+        };
+        let Some(at) = left.files.iter().position(|(file, _)| *file == path) else {
+            continue;
+        };
+        left.files.remove(at);
+        if at < left.current {
+            left.current -= 1;
+        }
+        if let Ok(data) = list_bytes(&left) {
+            let _ = wathaeq_core::write_atomic(&list, &data);
+        }
+        if left.files.is_empty() {
+            empty.push(list);
+        }
+    }
+    empty
 }
 
 /// Configuration choice for the single production window binding path.
@@ -2182,6 +2264,52 @@ mod tests {
         );
         cfg.authenticode_policy = AuthenticodePolicy::RequireValid;
         cfg
+    }
+
+    #[test]
+    fn a_list_of_tabs_is_read_once_and_only_from_its_own_folder() {
+        let root = std::env::temp_dir().join(format!("wathaeq-lists-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let folder = root.join(TABS_FOLDER);
+        let file = |name: &str| std::path::absolute(root.join(name)).unwrap();
+        let left = Left {
+            window: "1 0".into(),
+            files: vec![(file("a.pdf"), "2 0".into()), (file("عقد.pdf"), String::new())],
+            current: 1,
+        };
+        let list = write_left(&folder, &left).unwrap();
+        assert_eq!(read_left(list.clone(), String::new()), Some(left.clone()));
+        assert!(!list.exists());
+        assert_eq!(read_left(list, String::new()), None);
+
+        // A file opened by hand is taken out, and the tab that was showing stays the same.
+        let list = write_left(&folder, &left).unwrap();
+        assert!(take_from_lists(&folder, &file("other.pdf")).is_empty());
+        assert!(take_from_lists(&folder, &file("a.pdf")).is_empty());
+        let rest = read_list(&list).unwrap();
+        assert_eq!((rest.files, rest.current), (left.files[1..].to_vec(), 0));
+        assert_eq!(take_from_lists(&folder, &file("عقد.pdf")), [list.clone()]);
+        assert!(read_list(&list).unwrap().files.is_empty());
+
+        // Neither too large nor through a link.
+        fs::write(&list, vec![b'1'; MOST_LIST as usize + 1]).unwrap();
+        assert_eq!(read_list(&list), None);
+        let large = Left {
+            window: "1".repeat(MOST_LIST as usize),
+            ..Left::default()
+        };
+        assert!(write_left(&folder, &large).is_err());
+        #[cfg(unix)]
+        {
+            let list = write_left(&folder, &left).unwrap();
+            let other = root.join("other");
+            fs::rename(&folder, &other).unwrap();
+            std::os::unix::fs::symlink(&other, &folder).unwrap();
+            assert_eq!(read_left(list.clone(), String::new()), None);
+            assert!(list.exists());
+            assert!(write_left(&folder, &left).is_err());
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

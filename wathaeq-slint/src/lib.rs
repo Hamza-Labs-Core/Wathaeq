@@ -2311,9 +2311,12 @@ pub fn after_update(
 ) {
     let (mut gone, mut failed) = (Vec::new(), failed);
     if let Some((file, view)) = reopen {
-        let left = update::read_left(file, view);
-        failed |= left.files.is_empty();
+        let left = update::read_left(file, view).unwrap_or_else(|| {
+            failed = true;
+            update::Left::default()
+        });
         let window = left.window.clone();
+        failed |= window.contains(update::TABS_LOST);
         // The language and theme first: a file that is gone leaves an empty window with them.
         update::restore_window(win, &window);
         tabs.set_reopen(window.ends_with(update::NEXT_TIME));

@@ -2044,12 +2044,11 @@ fn run() -> ExitCode {
             Err(code) => return code,
         };
         // What an update closed comes back in any case, the other files only if that was asked.
-        if reopen.is_none() {
-            if let Some((paths, current)) = open_files::last_time() {
-                tabs.restore(paths, current);
-            }
+        if reopen.is_some() || failed {
+            after_update(&win, &tabs, reopen, failed);
+        } else if let Some((paths, current)) = open_files::last_time() {
+            tabs.restore(paths, current);
         }
-        after_update(&win, &tabs, reopen, failed);
         return show(&win);
     };
 

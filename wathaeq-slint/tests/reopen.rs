@@ -852,6 +852,34 @@ fn a_missing_tab_is_named_and_the_others_still_come_back() {
     has(&back, &["tabs=[عقد جديد.pdf|locked.pdf] tab=0 ", ARABIC, gone]);
 }
 
+#[test]
+fn a_tab_opened_by_hand_first_does_not_open_again() {
+    let Some(mut app) = app("hand-tab") else { return };
+    app.open("b", "a.pdf|عقد جديد.pdf");
+    app.until("b", &["tab=1 "]);
+    app.update_from("b");
+    app.all_closed();
+    app.start("new", "by-hand", "locked.pdf|a.pdf");
+    app.until("by-hand", &["tabs=[locked.pdf|a.pdf] tab=1 "]);
+    app.tell("by-hand", "quit");
+    let back = app.come_back(1);
+    has(&back, &["tabs=[عقد جديد.pdf] tab=0 ", ARABIC, "error=[]"]);
+}
+
+#[test]
+fn a_window_says_when_its_other_tabs_could_not_be_kept() {
+    let Some(mut app) = app("unkept") else { return };
+    app.open("b", "a.pdf|عقد جديد.pdf");
+    app.until("b", &["tab=1 "]);
+    // The folder for the list cannot be made.
+    std::fs::write(app.root.join("staging/open-tabs"), "").unwrap();
+    app.update_from("b");
+    app.all_closed();
+    let back = app.come_back(1);
+    let lost = "error=[Some documents could not be reopened after the update.]";
+    has(&back, &["tabs=[عقد جديد.pdf] tab=0 ", ARABIC, lost]);
+}
+
 /// A page with a note, certified so that any change breaks the certification.
 fn certified() -> Vec<u8> {
     let objects = [

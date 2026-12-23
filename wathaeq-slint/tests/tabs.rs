@@ -245,6 +245,34 @@ fn a_changed_tab_asks_before_it_closes() {
 }
 
 #[test]
+fn a_tab_on_a_missing_drive_waits_for_it() {
+    on_ui_thread(|| {
+        let folder = Folder::new("drive");
+        let book = folder.book("book.pdf");
+        let drive = if cfg!(windows) {
+            let mut letters = ('D'..='Z').rev().map(|c| PathBuf::from(format!("{c}:\\")));
+            letters.find(|root| root.metadata().is_err()).unwrap()
+        } else {
+            PathBuf::from("/media/wathaeq-no-such-drive")
+        };
+        let away = drive.join("away.pdf");
+        let (ui, tabs, _, kept) = common::tabbed(false);
+        tabs.restore(vec![away.clone(), book.clone()], 0);
+        settle(ui.window());
+        // The other file shows, and the window says what is wrong with this one.
+        assert_eq!(titles(&ui), ["away.pdf", "book.pdf"]);
+        assert_eq!(ui.global::<Tabs>().get_current(), 1);
+        assert!(ui.get_error_text().contains("away.pdf"));
+        ui.global::<Tabs>().invoke_set_reopen(true);
+        assert_eq!(*kept.borrow(), Some((vec![away, book], 1)));
+        tabs.select(0);
+        assert_eq!(titles(&ui), ["away.pdf", "book.pdf"]);
+        assert_eq!(ui.global::<Tabs>().get_current(), 1);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
 fn the_last_files_come_back_without_the_ones_that_are_gone() {
     on_ui_thread(|| {
         let folder = Folder::new("back");
