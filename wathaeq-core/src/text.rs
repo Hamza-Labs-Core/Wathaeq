@@ -357,6 +357,8 @@ struct ActualTextFrame {
     replacement: Option<String>,
     replacement_hash: u64,
     bounds: Option<(Rect, f32, f32)>,
+    /// Only vowel marks were drawn so far.
+    only_marks: bool,
     is_reversed_chars: bool,
 }
 
@@ -2168,7 +2170,7 @@ fn plain_kinds(items: &[RawCluster], line_is_rtl: bool) -> Vec<ClusterKind> {
 
 /// Brackets without a partner, and brackets turned away from their text.
 fn bracket_faults(text: &[char]) -> (usize, usize) {
-    let mut open: Vec<u8> = Vec::new();
+    let mut open: Vec<(u8, bool)> = Vec::new();
     let (mut single, mut turned) = (0, 0);
     let blank = |c: Option<&char>| c.is_none_or(|c| c.is_whitespace());
     for (i, ch) in text.iter().enumerate() {
@@ -2178,15 +2180,16 @@ fn bracket_faults(text: &[char]) -> (usize, usize) {
         }
         match classify_bracket_char(ch.encode_utf8(&mut [0; 4])) {
             Some((pair, true)) => {
-                // "(1" is as likely to be the list number "1)".
+                // "(1" with no partner is as likely to be the list number "1)".
                 let digits = text[i + 1..].iter().take_while(|c| c.is_numeric()).count();
                 let number = (1..=3).contains(&digits) && blank(text.get(i + 1 + digits));
-                turned += usize::from(blank(text.get(i + 1)) || number);
-                open.push(pair);
+                let away = blank(text.get(i + 1));
+                turned += usize::from(away);
+                open.push((pair, number && !away));
             }
             Some((pair, false)) => {
                 turned += usize::from(blank(i.checked_sub(1).and_then(|i| text.get(i))));
-                if open.last() == Some(&pair) {
+                if open.last().is_some_and(|&(last, _)| last == pair) {
                     open.pop();
                 } else {
                     single += 1;
@@ -2195,6 +2198,7 @@ fn bracket_faults(text: &[char]) -> (usize, usize) {
             None => {}
         }
     }
+    turned += open.iter().filter(|&&(_, number)| number).count();
     (single + open.len(), turned)
 }
 
@@ -2513,9 +2517,23 @@ fn number_first(items: &[RawCluster], in_cells: bool) -> Vec<bool> {
         });
         let latin = word.iter().all(|c| !c.in_reversed_chars && kind(c) != ClusterKind::Rtl)
             && word.iter().any(|c| kind(c) == ClusterKind::Ltr);
+        // Kerning splits a word: "V", "ue.js".
+        let mut word_start = first;
+        while word_start > 0 && first - word_start < 8 {
+            let before = &items[strings[word_start - 1].clone()];
+            let joined = !blank(&before[before.len() - 1])
+                && !far(&before[before.len() - 1], &items[strings[word_start].start])
+                && before.iter().any(|c| kind(c) != ClusterKind::Neutral)
+                && !before.iter().any(|c| c.in_reversed_chars || kind(c) == ClusterKind::Rtl);
+            if !joined {
+                break;
+            }
+            word_start -= 1;
+        }
         // Letters drawn one by one: "A", " ", "5".
-        let letter = word.len() == 1
-            && !matches!(word[0].text.as_str(), "m" | "g" | "C" | "F");
+        let letter = strings[word_start..=first].iter().all(|r| r.len() == 1)
+            && !(word_start == first
+                && matches!(word[0].text.as_str(), "m" | "g" | "C" | "F"));
         let last = &word[word.len() - 1];
         // "VPN\u{60c} 9", ".", "75" is one number.
         let decimal =
@@ -2523,6 +2541,7 @@ fn number_first(items: &[RawCluster], in_cells: bool) -> Vec<bool> {
         if price.is_none() && (!latin || letter || blank(last) || decimal) {
             continue;
         }
+        first = word_start;
         // Justified text starts a new string after each space.
         for _ in 0..8 {
             let joined = first > 0 && {
@@ -3737,6 +3756,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
             mc_id: self.mc_context_seq,
             replacement,
             bounds: None,
+            only_marks: false,
             is_reversed_chars,
         });
     }
@@ -3818,7 +3838,15 @@ impl Device<'_> for TextExtractorDevice<'_> {
             .find(|f| f.replacement.is_some())
         {
             let (rect, baseline_y, font_size) = run_bounds(props.transform, glyphs);
-            frame.bounds = Some(match frame.bounds {
+            // A raised vowel mark can be drawn before its letter: the letter
+            // says which line the text is on.
+            let marks = glyphs.iter().all(|g| is_mark_glyph(g));
+            if marks && frame.bounds.is_some() && !frame.only_marks {
+                return;
+            }
+            let previous = frame.bounds.filter(|_| marks || !frame.only_marks);
+            frame.only_marks = marks;
+            frame.bounds = Some(match previous {
                 None => (rect, baseline_y, font_size),
                 Some((prev, prev_by, prev_fs)) => {
                     let min_x = prev.x.min(rect.x);
@@ -3945,6 +3973,16 @@ fn text_hash(text: &str) -> u64 {
     text.bytes().fold(0xcbf29ce484222325, |h, byte| {
         (h ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     })
+}
+
+fn is_mark_glyph(glyph: &Glyph<'_>) -> bool {
+    match glyph.as_unicode() {
+        Some(BfString::Char(ch)) => {
+            is_pure_combining_mark(&normalize_extracted_piece(ch.encode_utf8(&mut [0; 4])))
+        }
+        Some(BfString::String(s)) => is_pure_combining_mark(&normalize_extracted_piece(&s)),
+        None => false,
+    }
 }
 
 /// A number that differs between two fonts or two colours.

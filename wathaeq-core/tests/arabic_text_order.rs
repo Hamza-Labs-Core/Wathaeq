@@ -1372,6 +1372,10 @@ fn a_number_reads_after_the_arabic_name_or_before_the_list_item() {
         (&["MHz (VPN)", " ", "2031", " :ملق"], "قلم: 2031 MHz (VPN)"),
         (&["PowerPoint = 86", " = ملق"], "قلم = PowerPoint = 86"),
         (&["Visa / 305", " / ملق"], "قلم / Visa / 305"),
+        // Kerning moves the first letter of a word.
+        (&["V", "ue.js", " ", "2031/2031", " ملق"], "قلم 2031/2031 Vue.js"),
+        // "(410" is a quantity in brackets, not the list number "410)".
+        (&["(", "mg", " ", "86", ") باتكو (", "mg", " ", "410", ") ملق"], "قلم (410 mg) وكتاب (86 mg)"),
     ] {
         assert_reads(&chrome_line(strings), logical);
     }
@@ -1448,6 +1452,28 @@ fn actual_text_words_keep_the_spaces_between_them() {
     ops += "ET";
     let doc = Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
     assert_eq!(doc.page_text(0).unwrap().text, "Order a new box A B C D E F");
+}
+
+#[test]
+fn a_letter_with_its_vowel_mark_drawn_first_stays_on_its_line() {
+    // Chrome draws the raised mark, moves down again and draws the letter.
+    let mut font = GlyphBuilder::new();
+    let mut ops = String::from("BT /F1 12 Tf ");
+    let mut x = 100;
+    for (letter, mark) in [("د", "\u{064f}"), ("ل", ""), ("و", "\u{064e}"), ("ل", ""), ("ا", "")] {
+        let hex: String = format!("{letter}{mark}").encode_utf16().map(|u| format!("{u:04X}")).collect();
+        ops += &format!("/Span <</ActualText <FEFF{hex}>>> BDC ");
+        if !mark.is_empty() {
+            let code = font.code_for(mark, 0);
+            ops += &format!("1 0 0 1 {} 719 Tm <{code:02X}> Tj ", x + 3);
+        }
+        let code = font.code_for(letter, 500);
+        ops += &format!("1 0 0 1 {x} 710 Tm <{code:02X}> Tj EMC ");
+        x += 6;
+    }
+    ops += "ET";
+    let doc = Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_eq!(doc.page_text(0).unwrap().text, "الوَلدُ");
 }
 
 #[test]
