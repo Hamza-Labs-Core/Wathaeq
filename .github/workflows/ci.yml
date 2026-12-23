@@ -93,6 +93,8 @@ jobs:
           for tree in ../base "$PWD"; do
             mkdir -p "$tree/wathaeq-core/examples" ../bin
             cp .github/reading-order/read.rs "$tree/wathaeq-core/examples/"
+            # Cargo takes one tree's library for the other's when their versions are equal.
+            touch "$tree"/wathaeq-core/src/*.rs
             (cd "$tree" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --release --locked -j 4 -p wathaeq-core --example read)
             cp target/release/examples/read "../bin/read-$([ "$tree" = ../base ] && echo main || echo new)"
           done
@@ -104,7 +106,9 @@ jobs:
         if: always()
         with:
           name: reading-order
-          path: reading-order.md
+          path: |
+            reading-order.md
+            not-exact.tsv
   wasm32-check:
     runs-on: ubuntu-latest
     steps:
