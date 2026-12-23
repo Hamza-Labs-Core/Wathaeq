@@ -672,7 +672,7 @@ fn a_cancelled_question_keeps_the_update_for_later() {
         wait_until(Duration::from_secs(5), || {
             ui.get_update_phase() == UpdatePhase::Blocked
         });
-        assert_eq!(ui.get_update_message(), "The update was cancelled.");
+        assert_eq!(ui.get_update_message(), "The update was canceled.");
         assert!(ui.get_dirty() && !question.get_open() && !ui.get_update_installing());
         assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
 

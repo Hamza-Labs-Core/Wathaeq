@@ -19,7 +19,7 @@ You can add your name under the list. It is optional and is saved with each comm
 ## Change or delete a comment
 
 - Click a comment on the page or in the list to select it.
-- Click a colour to change it.
+- Click a color to change it.
 - Click **Delete** to remove it. Replies to it go with it, and the line at the bottom says so.
 - **Undo** and **Redo** take back one change at a time.
 

@@ -2445,7 +2445,7 @@ mod tests {
         model.handoff_stopped(Stopped::Cancelled, false);
         assert!(!model.is_installing());
         assert_eq!(model.banner_view().phase, UpdatePhase::Blocked);
-        assert_eq!(model.banner_view().message, "The update was cancelled.");
+        assert_eq!(model.banner_view().message, "The update was canceled.");
         model.set_lang(Lang::Ar);
         assert_eq!(model.banner_view().message, "أُلغي التحديث.");
         assert_eq!(

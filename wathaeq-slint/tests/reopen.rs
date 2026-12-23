@@ -678,7 +678,7 @@ fn any_cancel_keeps_every_window_and_its_changes() {
     app.until(
         "a",
         &[
-            "Blocked [The update was cancelled in another Wathaeq window. Nothing was closed.]",
+            "Blocked [The update was canceled in another Wathaeq window. Nothing was closed.]",
             "frozen=false",
         ],
     );
@@ -691,7 +691,7 @@ fn any_cancel_keeps_every_window_and_its_changes() {
     app.tell("a", "retry");
     app.until("b", &["asked=true"]);
     app.tell("a", "stop");
-    app.until("a", &["The update was cancelled.", "frozen=false"]);
+    app.until("a", &["The update was canceled.", "frozen=false"]);
     app.until("b", &["asked=false"]);
     app.until("clean", &["Idle", "frozen=false"]);
     assert_eq!(app.state("b"), edited);

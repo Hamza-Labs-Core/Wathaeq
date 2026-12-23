@@ -4,7 +4,7 @@ use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
 use slint::{ComponentHandle, LogicalSize, VecModel};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 use wathaeq_core::{encode_png, Limits, SaveMode};
-use wathaeq_slint::{new_window, Session, Tokens};
+use wathaeq_slint::{new_window, Session};
 
 #[test]
 #[ignore = "writes headless website PNGs to WATHAEQ_SHOTS"]
@@ -98,11 +98,10 @@ fn screenshots() {
                         count > 100_000,
                         "{view} {lang} missing Graphite page ({count})"
                     );
-                } else {
-                    ui.global::<Tokens>().set_document_chrome(false);
-                    assert!(shot.as_bytes() == ui.window().take_snapshot().unwrap().as_bytes());
-                    ui.global::<Tokens>().set_document_chrome(true);
                 }
+                // A window that nobody touches does not change by itself.
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+                assert!(shot.as_bytes() == ui.window().take_snapshot().unwrap().as_bytes());
                 assert!(original == state.borrow().save_edited_bytes(SaveMode::Compact).unwrap());
                 let png = encode_png(shot.width(), shot.height(), shot.as_bytes()).unwrap();
                 std::fs::write(dir.join(format!("{view}-{lang}-{theme}.png")), png).unwrap();

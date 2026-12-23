@@ -128,7 +128,7 @@ export component SignPanel inherits Rectangle {
                 Rectangle { horizontal-stretch: 1; }
                 if Signing.mode != 2: Across {
                     accessible-role: groupbox;
-                    accessible-label: root.rtl ? "اللون" : "Colour";
+                    accessible-label: root.rtl ? "اللون" : "Color";
                     for ink[i] in root.dark-pad ? Signing.night-inks : Signing.inks: ColorDot {
                         ink: ink;
                         name: i == 0 ? (root.rtl ? "أسود" : "Black") : (root.rtl ? "أزرق" : "Blue");

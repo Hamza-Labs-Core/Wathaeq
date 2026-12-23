@@ -1,6 +1,6 @@
 # Watermark and Bates numbering
 
-A watermark is a word or a phrase in grey across the pages. Bates numbering stamps a number at the bottom of each page, in order.
+A watermark is a word or a phrase in gray across the pages. Bates numbering stamps a number at the bottom of each page, in order.
 
 Both work on the selected pages. With nothing selected, they work on all pages.
 
