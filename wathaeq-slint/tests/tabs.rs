@@ -121,7 +121,7 @@ fn every_tab_keeps_its_own_changes_and_place() {
             ("form.pdf", 0.)
         );
         assert_eq!(filled(&ui), "Sara");
-        assert_eq!(splitting.get_pages() + &splitting.get_lists(), "");
+        assert!(splitting.get_pages().is_empty() && splitting.get_lists().is_empty());
         assert!(ui.get_dirty());
         ui.invoke_organize_undo();
         assert_eq!(filled(&ui), "");
