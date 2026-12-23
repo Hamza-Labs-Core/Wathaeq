@@ -3,12 +3,15 @@
 //! edited copy from an earlier day stays as it was. Later saves update the file this window
 //! made, unless something else changed it since.
 
-use super::{publish_safe_edited_pdf_in_dir, same_file_target};
+use super::{
+    publish_safe_edited_pdf_in_dir, same_file_target, validate_output_path_outside_install_dir,
+};
 use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use wathaeq_core::{write_atomic, write_atomic_create_new};
 
 struct Saved {
@@ -44,16 +47,63 @@ fn hash(bytes: &[u8]) -> u64 {
 
 /// Where the edited copy of one opened file goes, for as long as its window is open.
 pub(crate) struct EditedCopy {
-    base: PathBuf,
+    original: PathBuf,
+    /// What new files are named after and put beside: the original, or the file chosen since.
+    base: Arc<Mutex<PathBuf>>,
     last: RefCell<Option<Saved>>,
 }
 
+pub(crate) fn lock(base: &Mutex<PathBuf>) -> MutexGuard<'_, PathBuf> {
+    base.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl EditedCopy {
-    pub(crate) fn new(base: PathBuf) -> Self {
+    pub(crate) fn new(original: PathBuf) -> Self {
+        Self::beside(Arc::new(Mutex::new(original.clone())), original)
+    }
+
+    /// The same, for a `base` that the exported pictures follow too.
+    pub(crate) fn beside(base: Arc<Mutex<PathBuf>>, original: PathBuf) -> Self {
         Self {
+            original,
             base,
             last: RefCell::new(None),
         }
+    }
+
+    /// Save `bytes` as the file the person chose, which later saves then update. The original and
+    /// the files this window uses stay as they are, whatever was chosen.
+    pub(crate) fn save_as(
+        &self,
+        target: &Path,
+        inputs: &[PathBuf],
+        install_dir: Option<&Path>,
+        rtl: bool,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        if same_file_target(&self.original, target) {
+            return Err(if rtl {
+                "هذا هو الملف الذي فتحته، ويبقى كما هو. اختر اسمًا آخر."
+            } else {
+                "This is the file you opened, and it stays as it is. Choose another name."
+            }
+            .into());
+        }
+        if inputs.iter().any(|input| same_file_target(input, target)) {
+            return Err(if rtl {
+                "هذا الملف مستخدم في هذه النافذة. اختر اسمًا آخر."
+            } else {
+                "This file is in use in this window. Choose another name."
+            }
+            .into());
+        }
+        if let Some(managed) = install_dir {
+            validate_output_path_outside_install_dir(target, managed, rtl)?;
+        }
+        write_atomic(target, bytes).map_err(|e| format!("Save failed ({:?})", e.kind()))?;
+        *self.last.borrow_mut() = Some(Saved::new(target.to_path_buf(), false, bytes));
+        *lock(&self.base) = target.to_path_buf();
+        Ok(())
     }
 
     /// Save `bytes` and return the file written, and whether it had to go to another folder.
@@ -81,8 +131,9 @@ impl EditedCopy {
                 return Ok((path, redirected));
             }
         }
+        let base = lock(&self.base).clone();
         let (path, redirected) = publish_safe_edited_pdf_in_dir(
-            &self.base,
+            &base,
             extra_inputs,
             install_dir,
             fallback_override,
@@ -185,6 +236,58 @@ mod tests {
         let next = save(&copy, std::slice::from_ref(&made), b"two");
         assert_eq!(next, dir.join("a-edited-2.pdf"));
         assert_eq!(std::fs::read(&made).unwrap(), b"one");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_chosen_file_is_replaced_and_updated_by_later_saves() {
+        let dir = folder("chosen");
+        std::fs::create_dir(dir.join("other")).unwrap();
+        let chosen = dir.join("other").join("نسخة.pdf");
+        std::fs::write(&chosen, b"replace me").unwrap();
+        let base = Arc::new(Mutex::new(dir.join("a.pdf")));
+        let copy = EditedCopy::beside(Arc::clone(&base), dir.join("a.pdf"));
+        let beside = save(&copy, &[], b"zero");
+        copy.save_as(&chosen, &[], None, false, b"one").unwrap();
+        assert_eq!(*lock(&base), chosen);
+        assert_eq!(save(&copy, &[], b"two"), chosen);
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"two");
+        assert_eq!(std::fs::read(&beside).unwrap(), b"zero");
+        // Changed elsewhere since: the next save goes beside it, not over it.
+        std::fs::write(&chosen, b"TWO").unwrap();
+        let next = save(&copy, &[], b"three");
+        assert_eq!(next, chosen.with_file_name("نسخة-edited.pdf"));
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"TWO");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_choice_never_replaces_the_original_or_a_file_in_use() {
+        let dir = folder("refused");
+        let (original, used, program) = (dir.join("a.pdf"), dir.join("b.pdf"), dir.join("app"));
+        for file in [&original, &used] {
+            std::fs::write(file, b"keep").unwrap();
+        }
+        std::fs::create_dir(&program).unwrap();
+        let copy = EditedCopy::new(original.clone());
+        let try_save = |target: &Path| {
+            let used = [used.clone()];
+            copy.save_as(target, &used, Some(&program), false, b"new")
+        };
+        assert!(try_save(&original).unwrap_err().contains("you opened"));
+        assert!(try_save(&used).unwrap_err().contains("in use"));
+        assert!(try_save(&program.join("c.pdf")).is_err());
+        // A folder of that name, and one that is not there.
+        assert!(try_save(&program).is_err() && try_save(&dir.join("no/c.pdf")).is_err());
+        // Also after another file was chosen, and the next plain save still goes there.
+        let chosen = dir.join("c.pdf");
+        try_save(&chosen).unwrap();
+        assert!(try_save(&original).is_err());
+        assert_eq!(save(&copy, &[], b"later"), chosen);
+        for file in [&original, &used] {
+            assert_eq!(std::fs::read(file).unwrap(), b"keep");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
