@@ -6,7 +6,8 @@
 A line is worse when it is further (edit distance) from the text that was
 printed than the old version's line. A phrase of one to three words is lost
 when fewer of its printed places are found. Either fails the run unless
-known.json names it, with the number of places and what happens there. A
+known.json names it, with the files, what the line reads now and why. The same
+text in another file, or read in another way, still fails. A
 letter that the old version reads and the new one drops always fails.
 """
 import collections, functools, json, os, re, statistics, subprocess, sys, unicodedata
@@ -211,11 +212,12 @@ def main():
     for title, found, reasons in (('Worse lines', worse, known['worse']), ('Lost phrases', lost, known['lost'])):
         out += ['', f'### {title}: {len(found)} different', '']
         for text, places in found.items():
-            places_known, reason = reasons.get(text, (0, 'not known'))
-            more = len(places) > places_known
-            fail |= more
-            out.append(f'- `{text}` ({len(places)}): ' + (f'**{places_known} known** ' if more else '') + reason)
-            for place in places[:3]:
+            entry = reasons.get(text, {'files': [], 'now': '', 'reason': 'not known'})
+            new_places = [p for p in places if f'{p[0]} · {p[1]}' not in entry['files'] or p[3] != entry['now']]
+            fail |= bool(new_places)
+            count = f'**{len(new_places)} of {len(places)} not known** ' if new_places else ''
+            out.append(f'- `{text}` ({len(places)}): {count}{entry["reason"]}')
+            for place in (new_places or places)[:6]:
                 out.append('  - ' + ' · '.join(f'`{p}`' if i > 1 else p for i, p in enumerate(place)))
 
     fail |= bool(missing)
