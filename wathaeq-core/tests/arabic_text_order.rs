@@ -1294,16 +1294,64 @@ fn split_strings_do_not_separate_a_name_from_its_number() {
         (&["Airbus A", " 320"], "Airbus A 320"),
         (&["Physics ", "101"], "Physics 101"),
         (&["SA44 ", "2000 ", "0001 ", "2345 ", "6789"], "SA44 2000 0001 2345 6789"),
-        (&["Wi-Fi", " ", "6"], "Wi-Fi 6"),
+        (&["Wi-Fi 6"], "Wi-Fi 6"),
         (&["PDF ", "(2 ", "MB)"], "PDF (2 MB)"),
         (&["5 ", "GHz"], "5 GHz"),
         (&["mAh", " ", "5000"], "5000 mAh"),
         (&["km/h", " ", "120"], "120 km/h"),
         (&["PM", " ", "3:45"], "3:45 PM"),
-        (&["PM", " ", "2.5"], "PM 2.5"),
+        (&["P", "M", " ", "2", ".", "5"], "PM 2.5"),
+        (&["A", " ", "4"], "A 4"),
+        (&["S", "A", "R", " ", "2", "5", "0"], "SAR 250"),
     ] {
         let line: Vec<_> = ["ديدج "].iter().chain(strings).chain(&[" باتك"]).copied().collect();
         check_copy_search(&chrome_line(&line), &format!("كتاب {phrase} جديد"), phrase, 1);
+    }
+}
+
+#[test]
+fn a_number_drawn_apart_from_the_latin_text_on_its_left_is_read_first() {
+    for (strings, logical) in [
+        (&["ديدج ", "EUR", " ", "86", " باتك"][..], "كتاب 86 EUR جديد"),
+        (&["ديدج ", "USD", " ", "2,450", " باتك"], "كتاب 2,450 USD جديد"),
+        (&["ديدج ", "SAR", " ", "2029"], "2029 SAR جديد"),
+        (&["ديدج ", "Wi-Fi", " ", "6", " باتك"], "كتاب 6 Wi-Fi جديد"),
+        (&["ديدج ", "King St, London W1", " ", "12", " باتك"], "كتاب 12 King St, London W1 جديد"),
+        (&["ديدج ", "Galaxy ", "S24", " ", "1,300/25", " باتك"], "كتاب 1,300/25 Galaxy S24 جديد"),
+        (&["ديدج ", "C", "°", "21.5", " باتك"], "كتاب 21.5°C جديد"),
+        (&["ديدج ", "lb", " ", "6", ".", "25", " باتك"], "كتاب 6.25 lb جديد"),
+        (&["(", "mg", " ", "86", ") باتك"], "كتاب (86 mg)"),
+        (&["ديدج ،", "VPN, 9", ".", "75", " ،باتك"], "كتاب، VPN, 9.75، جديد"),
+        (&["\u{201c}", "kg", " ", "18", "\u{201d} باتك"], "كتاب \u{201d}18 kg\u{201c}"),
+        // One string is read as it stands.
+        (&["ديدج ", "SAR 2,340.50", " باتك"], "كتاب SAR 2,340.50 جديد"),
+        // Every word is drawn apart, so the lone space proves nothing.
+        (&["ديدج", " ", "SAR", " ", "2,340.50", " ", "باتك"], "كتاب SAR 2,340.50 جديد"),
+    ] {
+        assert_reads(&chrome_line(strings), logical);
+    }
+    // A currency in a colour of its own was split for the colour.
+    let mut font = GlyphBuilder::new();
+    let mut ops = String::from("BT /F1 12 Tf ");
+    let mut x = 100;
+    for (text, colour) in [("ديدج ", "0 g"), ("SAR", "1 0 0 rg"), (" ", "0 g"), ("250", "1 0 0 rg"), (" باتك", "0 g")] {
+        let codes: String =
+            text.chars().map(|c| format!("{:02X}", font.code_for(&c.to_string(), 500))).collect();
+        let show = format!("{colour} 1 0 0 1 {x} 710 Tm <{codes}> Tj ");
+        ops += &if colour == "0 g" && text != " " { format!("/ReversedChars BMC {show}EMC ") } else { show };
+        x += 6 * text.chars().count() as i32;
+    }
+    ops += "ET";
+    let doc =
+        Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_reads(&doc, "كتاب SAR 250 جديد");
+}
+
+#[test]
+fn a_quoted_quantity_keeps_its_unit_after_the_number() {
+    for unit in ["ml", "km/h"] {
+        let line = chrome_line(&["\"", unit, " ", "4", "\" باتك"]);
+        assert_reads(&line, &format!("كتاب \"4 {unit}\""));
     }
 }
 
@@ -1312,13 +1360,25 @@ fn a_number_reads_after_the_arabic_name_or_before_the_list_item() {
     for (strings, logical) in [
         (&["Name: ", "25", " ,ملق"][..], "Name: قلم, 25"),
         (&["Hotel ", "5", " ,قدنف", " stars"], "Hotel فندق, 5 stars"),
+        (&["From ", "باتك", " to ", "3", " ", ":ملق", " kg"], "From كتاب to قلم: 3 kg"),
         (&["خبطم ", "WhatsApp", " ", ".", "7"], "7. WhatsApp مطبخ"),
         (&["خبطم ", "WhatsApp", " ", ".", "2031"], "2031. WhatsApp مطبخ"),
     ] {
         assert_reads(&chrome_line(strings), logical);
     }
-    // Kept as drawn: the ratio may belong to either word.
-    assert_reads(&chrome_line(&["Vue.js", " ", "3/4", " ملق"]), "Vue.js 3/4 قلم");
+    // What is reversed, or drawn apart, between the strings shows that the line starts on the right.
+    for (strings, logical) in [
+        (&["Vue.js", " ", "3/4", " ملق"][..], "قلم 3/4 Vue.js"),
+        (&["MHz (VPN)", " ", "2031", " :ملق"], "قلم: 2031 MHz (VPN)"),
+        (&["PowerPoint = 86", " = ملق"], "قلم = PowerPoint = 86"),
+        (&["Visa / 305", " / ملق"], "قلم / Visa / 305"),
+        // Kerning moves the first letter of a word.
+        (&["V", "ue.js", " ", "2031/2031", " ملق"], "قلم 2031/2031 Vue.js"),
+        // "(410" is a quantity in brackets, not the list number "410)".
+        (&["(", "mg", " ", "86", ") باتكو (", "mg", " ", "410", ") ملق"], "قلم (410 mg) وكتاب (86 mg)"),
+    ] {
+        assert_reads(&chrome_line(strings), logical);
+    }
 }
 
 #[test]
@@ -1395,6 +1455,28 @@ fn actual_text_words_keep_the_spaces_between_them() {
 }
 
 #[test]
+fn a_letter_with_its_vowel_mark_drawn_first_stays_on_its_line() {
+    // Chrome draws the raised mark, moves down again and draws the letter.
+    let mut font = GlyphBuilder::new();
+    let mut ops = String::from("BT /F1 12 Tf ");
+    let mut x = 100;
+    for (letter, mark) in [("د", "\u{064f}"), ("ل", ""), ("و", "\u{064e}"), ("ل", ""), ("ا", "")] {
+        let hex: String = format!("{letter}{mark}").encode_utf16().map(|u| format!("{u:04X}")).collect();
+        ops += &format!("/Span <</ActualText <FEFF{hex}>>> BDC ");
+        if !mark.is_empty() {
+            let code = font.code_for(mark, 0);
+            ops += &format!("1 0 0 1 {} 719 Tm <{code:02X}> Tj ", x + 3);
+        }
+        let code = font.code_for(letter, 500);
+        ops += &format!("1 0 0 1 {x} 710 Tm <{code:02X}> Tj EMC ");
+        x += 6;
+    }
+    ops += "ET";
+    let doc = Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_eq!(doc.page_text(0).unwrap().text, "الوَلدُ");
+}
+
+#[test]
 fn outlined_arabic_text_is_read_once() {
     // Chrome fills a whole line first and strokes it afterwards.
     let row = (100, 710, "ديدج 15/03/2027 باتك");
@@ -1437,6 +1519,8 @@ fn text_drawn_in_reading_order_keeps_its_spaces_signs_and_lists() {
         (&[(178, 710, "ةرارح"), (172, 710, " "), (148, 710, "21.5"), (130, 710, "°C "), (118, 710, "يف")][..], "حرارة 21.5°C في"),
         (&[(166, 710, "عبات"), (160, 710, " "), (124, 710, "@madar"), (118, 710, " "), (100, 710, "آلا")][..], "تابع @madar الآ"),
         (&[(166, 710, "راعسأ"), (160, 710, " "), (118, 710, "Netflix"), (112, 710, "،"), (106, 710, " "), (64, 710, "Disney+")][..], "أسعار Netflix، Disney+"),
+        (&[(136, 710, "ةكرش"), (130, 710, " "), (100, 710, "(18%)")][..], "شركة (18%)"),
+        (&[(166, 710, "راعسأ"), (118, 710, " "), (124, 710, "Netflix"), (112, 710, "،")][..], "أسعار Netflix،"),
         (&[(132, 710, "بتكم"), (126, 710, " "), (60, 710, "-"), (66, 710, " "), (72, 710, "iPhone 15")][..], "مكتب - iPhone 15"),
         (&[(136, 710, "2,450) "), (118, 710, "بلط"), (112, 710, " "), (76, 710, "Google")][..], "2,450) طلب Google"),
     ] {
@@ -1494,6 +1578,29 @@ fn lam_and_alef_drawn_in_one_place_read_in_order() {
     let doc =
         Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
     assert_reads(&doc, "لب 6 - 2");
+    // Rounding may put the second part of one shape a hair to the left of the first.
+    let mut font = GlyphBuilder::new();
+    let (yeh, noon, beh) = (font.code_for("ى", 200), font.code_for("ن", 750), font.code_for("ب", 300));
+    let ops = format!(
+        "BT /F1 12 Tf 1 0 0 1 100 710 Tm <{yeh:02X}> Tj -0.0001 0 Td <{noon:02X}> Tj \
+         9.0001 0 Td <{beh:02X}> Tj ET"
+    );
+    let doc =
+        Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_reads(&doc, "بنى");
+
+    // The space on the last star of "* لب *" is the only one there.
+    let mut font = GlyphBuilder::new();
+    let mut code = |ch: &str| font.code_for(ch, 500);
+    let (space, star, lam, beh) = (code(" "), code("*"), code("ل"), code("ب"));
+    let ops = format!(
+        "BT /F1 12 Tf 1 0 0 1 130 710 Tm <{star:02X}> Tj 1 0 0 1 124 710 Tm <{space:02X}> Tj \
+         1 0 0 1 112 710 Tm <{beh:02X}{lam:02X}> Tj \
+         1 0 0 1 100 710 Tm [<{space:02X}> 500 <{star:02X}>] TJ ET"
+    );
+    let doc =
+        Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+    assert_reads(&doc, "* لب *");
 }
 
 #[test]
@@ -1504,6 +1611,23 @@ fn dots_drawn_apart_from_their_letter_are_not_spaces() {
     // A space between two raised vowel marks stays.
     let rows = [(124, 710, "ب"), (124, 713, "\u{64E}"), (118, 710, " "), (112, 713, "\u{650}"), (112, 710, "ف"), (70, 710, "Wi-Fi")];
     assert!(positioned_page(&rows, false).page_text(0).unwrap().text.contains(' '));
+}
+
+#[test]
+fn many_numbers_drawn_apart_are_read_promptly() {
+    use std::time::Instant;
+    for first in ["Codes", "Codes هدى"] {
+        let mut rows = vec![(20, 710, first)];
+        for i in 0..30_000 {
+            rows.push((100 + i * 12, 710, "7"));
+            rows.push((106 + i * 12, 710, " "));
+        }
+        let doc = positioned_page(&rows, true);
+        let start = Instant::now();
+        let text = &doc.page_text(0).unwrap().text;
+        assert!(start.elapsed().as_secs() < 5, "{first}: {:?}", start.elapsed());
+        assert!(text.contains("7 7 7"));
+    }
 }
 
 #[test]

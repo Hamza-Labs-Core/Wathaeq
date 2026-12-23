@@ -9,13 +9,16 @@ use super::{
         restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
     },
     CloseQuestion, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, SaveSink,
-    Session, Signing, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
+    Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
 };
 use slint::{ComponentHandle, VecModel, Weak};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{atomic::Ordering, mpsc};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc, Arc,
+};
 use std::time::{Duration, Instant};
 use wathaeq_core::{Error, Limits};
 
@@ -407,6 +410,26 @@ impl TabSet {
             } else {
                 tried[at] = true;
             }
+        }
+    }
+
+    pub(crate) fn window(&self) -> Option<ViewerWindow> {
+        self.weak.upgrade()
+    }
+
+    /// Counts the files being written, which an update waits for.
+    pub(crate) fn exports(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.binding.active_exports)
+    }
+
+    /// The file that is showing, unless it is locked or an update is being installed.
+    pub(crate) fn showing(&self) -> Option<(PathBuf, Rc<RefCell<Session>>)> {
+        self.free_window()?;
+        let tabs = self.tabs.borrow();
+        let tab = tabs.get(self.current.get()?)?;
+        match &tab.held {
+            Held::Open(open) => Some((tab.path.clone(), Rc::clone(&open.state))),
+            _ => None,
         }
     }
 
@@ -887,6 +910,10 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     let marks = win.global::<Markup>();
     marks.set_tool(0);
     win.global::<Signing>().set_open(false);
+    // Page numbers written for the last file.
+    let splitting = win.global::<Splitting>();
+    splitting.set_pages("".into());
+    splitting.set_lists("".into());
     let forms = win.global::<Forms>();
     forms.set_available(false);
     forms.set_note("".into());

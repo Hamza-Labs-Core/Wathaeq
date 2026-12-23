@@ -11,7 +11,7 @@ use std::sync::Arc;
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
     after_update, window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, ExportQuestion,
-    ExportTarget, Forms, Markup, TabItem, Tabs, ViewerWindow,
+    ExportTarget, Forms, Markup, Splitting, TabItem, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -106,6 +106,10 @@ fn every_tab_keeps_its_own_changes_and_place() {
         assert!(!ui.get_dirty() && !ui.get_can_undo());
         assert!(!ui.global::<Forms>().get_available());
         assert!(items(&ui)[0].unsaved && !items(&ui)[1].unsaved);
+        // Page numbers typed for one file say nothing about another.
+        let splitting = ui.global::<Splitting>();
+        splitting.set_pages("2-3".into());
+        splitting.set_lists("1; 2-3".into());
         ui.invoke_jump(3, 0.);
         ui.set_zoom(0.5);
         settle(ui.window());
@@ -117,6 +121,7 @@ fn every_tab_keeps_its_own_changes_and_place() {
             ("form.pdf", 0.)
         );
         assert_eq!(filled(&ui), "Sara");
+        assert!(splitting.get_pages().is_empty() && splitting.get_lists().is_empty());
         assert!(ui.get_dirty());
         ui.invoke_organize_undo();
         assert_eq!(filled(&ui), "");

@@ -19,6 +19,7 @@ import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "
 import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
+import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
 
 export struct PageMetrics {
     w: float,
@@ -679,6 +680,8 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "undo" { root.organize-undo(); }
         else if id == "redo" { root.organize-redo(); }
         else if id == "inspector" { root.organize-mode = true; root.inspector-open = !root.inspector-open; }
+        else if id == "page-numbers" { root.organize-mode = true; root.inspector-open = true; Numbering.wanted = 1; }
+        else if id == "split" { root.organize-mode = true; root.inspector-open = true; Splitting.wanted = 1; }
         else if id == "save-mode" { root.save-compact = !root.save-compact; }
         else if id == "insert-blank" { root.organize-insert-blank(); }
         else if id == "delete-pages" { root.organize-delete(); }
@@ -2393,13 +2396,17 @@ export component WathaeqViewer inherits Rectangle {
                 border-width: 1px;
                 border-color: root.border-hairline;
 
-                ScrollView {
+                inspector := ScrollView {
                     width: parent.width;
                     height: parent.height;
                     content-width: parent.width;
-                    content-height: 1420px;
+                    content-height: max(1420px, sections.preferred-height);
 
-                    VerticalLayout {
+                    function show(top: length) {
+                        self.content-y = -clamp(top - 14px, 0px, max(0px, self.content-height - self.height));
+                    }
+
+                    sections := VerticalLayout {
                         padding: 14px;
                         spacing: 12px;
 
@@ -2551,6 +2558,16 @@ export component WathaeqViewer inherits Rectangle {
                         }
 
                         Rectangle { height: 1px; background: root.border-hairline; }
+
+                        NumberingPanel {
+                            enabled: !root.update-installing;
+                            reveal => { inspector.show(self.y); }
+                        }
+                        if Splitting.available: SplittingPanel {
+                            enabled: !root.update-installing;
+                            selected: root.selected-count;
+                            reveal => { inspector.show(self.y); }
+                        }
 
                         // Interactive 4-Edge Visual Crop Box & Uniform Inset section
                         Text {
