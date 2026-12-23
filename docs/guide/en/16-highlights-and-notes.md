@@ -32,4 +32,4 @@ The list also shows comments made in other apps. Some of them can only be edited
 
 ## Save
 
-Comments are saved the same way as other changes. See [Save](10-save.md#save). Other PDF readers show them too.
+Comments are saved the same way as other changes. See [Save](10-save.md). Other PDF readers show them too.

@@ -40,4 +40,4 @@ Click **Undo** or **Redo**, or press <kbd>Ctrl+Z</kbd> and <kbd>Ctrl+Y</kbd>. Ev
 
 ## Save your changes
 
-Your changes are not in a file until you save. If you close the window first, they are lost. See [Save](10-save.md#save).
+Your changes are not in a file until you save. If you close the window first, they are lost. See [Save](10-save.md).
