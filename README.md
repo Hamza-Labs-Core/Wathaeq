@@ -83,11 +83,11 @@ Press **Ctrl+P** (macOS **⌘P**) or choose **Print** in the toolbar. The previe
 
 ## Page view and shortcuts
 
-In dark mode, pages open on a dark grey page. For the original colours, press **Ctrl+Shift+9** (macOS **⌘⇧9**) or choose **White page** in the title toolbar. Open the adjacent **Page view** arrow to choose Graphite, Slate or Warm charcoal. The app remembers the last choice. Press **Ctrl+K** to find the same commands by name.
+In dark mode, pages open on a dark gray page. For the original colors, press **Ctrl+Shift+9** (macOS **⌘⇧9**) or choose **White page** in the title toolbar. Open the adjacent **Page view** arrow to choose Graphite, Slate or Warm charcoal. The app remembers the last choice. Press **Ctrl+K** to find the same commands by name.
 
 في المظهر الداكن، تُعرض الصفحات على خلفية رمادية داكنة. اضغط **Ctrl+Shift+9** (macOS **⌘⇧9**) للتبديل بين **صفحة داكنة** و**صفحة بيضاء**. افتح قائمة **عرض الصفحة** لاختيار رمادي أو أزرق رمادي أو بنّي دافئ. يحفظ التطبيق اختيارك. لا تتغيّر ألوان المستند عند الحفظ أو الطباعة.
 
-Text and vector charts use the selected palette. Scans, photo-heavy pages and pages with their own background keep their original appearance unless you choose **Apply to all pages**. Some pages stay white even with this option, including pages with gradients, transparency, complex patterns or too much content whose colours cannot be identified reliably.
+Text and vector charts use the selected palette. Scans, photo-heavy pages and pages with their own background keep their original appearance unless you choose **Apply to all pages**. Some pages stay white even with this option, including pages with gradients, transparency, complex patterns or too much content whose colors cannot be identified reliably.
 
 تبقى بعض الصفحات بيضاء، مثل الصفحات التي تحتوي على تدرجات لونية أو شفافية أو عناصر يصعب تحديد ألوانها بدقة.
 

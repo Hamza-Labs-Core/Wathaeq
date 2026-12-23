@@ -40,7 +40,7 @@ Wathaeq looks for a new version by itself. You can also check at any time.
 - A file inside the Wathaeq program folder is saved to your Documents folder instead. The status bar shows the path.
 - Wathaeq never writes over the file you opened, or a file you inserted. Look for the new name beside the file, or choose one with [Save As](10-save.md#choose-the-name-and-the-folder).
 
-See [Save](10-save.md#save).
+See [Save](10-save.md).
 
 ## A link does not open
 

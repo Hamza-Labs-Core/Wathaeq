@@ -190,9 +190,9 @@ fn title_bar_buttons_are_icons_named_only() {
         for (rtl, names) in [
             (
                 false,
-                ["Save", "White page", "Page view", "Appearance", "Language"],
+                ["Save", "White page", "Page view", "Help", "Settings"],
             ),
-            (true, ["حفظ", "صفحة بيضاء", "عرض الصفحة", "المظهر", "اللغة"]),
+            (true, ["حفظ", "صفحة بيضاء", "عرض الصفحة", "المساعدة", "الإعدادات"]),
         ] {
             bed.set_rtl(rtl);
             bed.ui.global::<PageView>().set_choice(1);

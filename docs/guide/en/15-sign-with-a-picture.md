@@ -22,4 +22,4 @@ Turn on **Keep it for next time, only on this computer** to find the same signat
 
 ## Save
 
-The signature is saved with your other changes. See [Save](10-save.md#save).
+The signature is saved with your other changes. See [Save](10-save.md).

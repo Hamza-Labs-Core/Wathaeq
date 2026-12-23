@@ -99,6 +99,9 @@ fn screenshots() {
                         "{view} {lang} missing Graphite page ({count})"
                     );
                 }
+                // A window that nobody touches does not change by itself.
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+                assert!(shot.as_bytes() == ui.window().take_snapshot().unwrap().as_bytes());
                 assert!(original == state.borrow().save_edited_bytes(SaveMode::Compact).unwrap());
                 let png = encode_png(shot.width(), shot.height(), shot.as_bytes()).unwrap();
                 std::fs::write(dir.join(format!("{view}-{lang}-{theme}.png")), png).unwrap();

@@ -60,5 +60,7 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+P</kbd> | Print or save as PDF |
 | <kbd>↑</kbd>, <kbd>↓</kbd> then <kbd>Enter</kbd> | Choose and run a command |
 | <kbd>Esc</kbd> | Close the command field |
+| <kbd>F1</kbd> | Open help |
+| <kbd>Ctrl+,</kbd> | Open Settings |
 | <kbd>Ctrl+Shift+9</kbd> | Dark page or White page (dark theme only) |
 | <kbd>F6</kbd>, <kbd>Alt+U</kbd> | Go to the update notice, when there is one |
