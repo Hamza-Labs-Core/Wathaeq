@@ -4,7 +4,7 @@ A watermark is a word or a phrase in grey across the pages. Bates numbering stam
 
 Both work on the selected pages. With nothing selected, they work on all pages.
 
-In **Organize mode**, open the inspector with **Inspector: overlays and export**.
+In **Organize mode**, open the inspector with **Inspector**.
 
 ## Add a watermark
 

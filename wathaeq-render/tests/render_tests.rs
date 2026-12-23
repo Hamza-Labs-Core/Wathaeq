@@ -522,3 +522,58 @@ fn export_pages_to_png_jpeg_webp_with_transparent_bg_and_grayscale() {
         assert_eq!(rgb[1], rgb[2]);
     }
 }
+
+/// Only the refused picture is missing, not the page around it.
+#[test]
+fn a_refused_picture_is_a_grey_box_on_a_readable_page() {
+    let build = |own_image: bool, content: &[u8]| {
+        let mut pdf = Pdf::new();
+        pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+        pdf.pages(Ref::new(2)).kids([Ref::new(3)]).count(1);
+        {
+            let mut p = pdf.page(Ref::new(3));
+            p.media_box(WriterRect::new(0.0, 0.0, 200.0, 200.0));
+            p.parent(Ref::new(2));
+            p.contents(Ref::new(4));
+            if own_image {
+                p.resources().x_objects().pair(Name(b"Im1"), Ref::new(5));
+            }
+        }
+        pdf.stream(Ref::new(4), content);
+        if own_image {
+            // Bytes that are not what they claim to be.
+            let mut img = pdf.stream(Ref::new(5), b"broken");
+            img.pair(Name(b"Type"), Name(b"XObject"));
+            img.pair(Name(b"Subtype"), Name(b"Image"));
+            img.pair(Name(b"Width"), 100i32);
+            img.pair(Name(b"Height"), 100i32);
+            img.pair(Name(b"ColorSpace"), Name(b"DeviceGray"));
+            img.pair(Name(b"BitsPerComponent"), 8i32);
+            img.pair(Name(b"Filter"), Name(b"FlateDecode"));
+        }
+        Document::open(pdf.finish(), Limits::attachment()).unwrap()
+    };
+    let doc = build(
+        true,
+        b"0 0 0 rg 10 10 40 40 re f q 100 0 0 100 100 100 cm /Im1 Do Q",
+    );
+    let active = AtomicBool::new(false);
+    for rotation in [0, 180] {
+        let options = RenderOptions {
+            rotation,
+            ..RenderOptions::default()
+        };
+        // The second time comes from the copy made before.
+        for _ in 0..2 {
+            let shown = render_checked(&doc, 0, 1.0, options, &active).unwrap();
+            assert!(shown.partial);
+            let at = |x: usize, y: usize| {
+                let (x, y) = if rotation == 0 { (x, y) } else { (199 - x, 199 - y) };
+                shown.rgba[(y * shown.width as usize + x) * 4]
+            };
+            assert!(at(30, 170) < 10, "the black square is drawn");
+            assert!((200..230).contains(&at(150, 50)), "a grey box: {}", at(150, 50));
+            assert_eq!(at(100, 150), 255);
+        }
+    }
+}

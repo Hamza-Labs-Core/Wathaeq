@@ -5,9 +5,8 @@ import { TickLine } from "across.slint";
 import { Tokens, Icon, IconButton, AppIcons, EditIcons, NavIcons, Tooltip } from "@maktab-kit/kit.slint";
 
 export struct TabItem {
+    // The name, with the folder when two open files have the same one.
     title: string,
-    // The whole path, for the tooltip.
-    path: string,
     unsaved: bool,
 }
 
@@ -31,6 +30,9 @@ export global Tabs {
     pure callback others-unsaved() -> bool;
     // Show another tab with unsaved changes, because the window is closing.
     callback show-unsaved() -> bool;
+    // The window asks about a file because it is closing: what goes from here on still comes back
+    // the next time.
+    callback leaving();
     // Close the current tab without asking.
     callback drop-current();
     // The window stays open after all.

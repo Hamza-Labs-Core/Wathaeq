@@ -245,7 +245,7 @@ fn what_cannot_be_used_is_explained() {
         sign.set_mode(1);
         sign.set_typed("署名".into());
         sign.invoke_add(0, 300.);
-        assert!(sign.get_problem().contains("can't be written"));
+        assert!(sign.get_problem().contains("doesn't have the letter “署”"));
         assert!(sign.get_open() && !ui.get_dirty());
 
         let folder = std::env::temp_dir().join(format!("wathaeq-pick-{}", std::process::id()));
@@ -267,7 +267,11 @@ fn what_cannot_be_used_is_explained() {
 
         // A certified file says first what a picture breaks.
         let (ui, _) = common::window(sample_form::bytes(false, 2), "Certified.pdf", false);
+        let kept = std::env::temp_dir().join(format!("wathaeq-cancel-{}", std::process::id()));
+        ui.global::<Signing>()
+            .set_keep_file(kept.to_str().unwrap().into());
         let sign = panel(&ui);
+        sign.set_keep(true);
         sign.set_mode(1);
         sign.set_typed("Sara".into());
         sign.invoke_add(0, 300.);
@@ -277,10 +281,44 @@ fn what_cannot_be_used_is_explained() {
             .contains("A picture makes the certification invalid"));
         marks.invoke_answer(0);
         assert!(!ui.get_dirty() && sign.get_open());
+        assert!(!kept.exists(), "Cancel keeps nothing");
         sign.invoke_add(0, 300.);
         marks.invoke_answer(1);
         assert!(ui.get_dirty() && !sign.get_open());
+        std::fs::remove_file(kept).unwrap();
         let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_clear_picture_is_shown_and_stands_upright_in_a_turned_view() {
+    on_ui_thread(|| {
+        let folder = std::env::temp_dir().join(format!("wathaeq-clear-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("sign.png");
+        // Black ink on nothing, as phones and other apps save it.
+        let (w, h) = (900u32, 300u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for x in 0..w {
+            rgba[((h / 2 * w + x) * 4 + 3) as usize] = 255;
+        }
+        std::fs::write(&file, wathaeq_core::encode_png(w, h, &rgba).unwrap()).unwrap();
+        for turn in [0, 90, 180, 270] {
+            let (ui, saved) = open(false);
+            ui.set_rotation(turn);
+            common::settle(ui.window());
+            let sign = panel(&ui);
+            sign.invoke_picture_chosen(file.to_str().unwrap().into());
+            assert_eq!((sign.get_mode(), sign.get_problem().as_str()), (2, ""));
+            sign.invoke_add(0, 300.);
+            let seen = sign.get_box();
+            assert!((seen.w / seen.h - 3.).abs() < 0.05, "{turn}: {seen:?}");
+            ui.invoke_organize_save(false, false);
+            let found = signatures(saved.borrow().last().unwrap());
+            assert_eq!(found.len(), 1, "{turn}");
+            let _ = ui.hide();
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     });
 }
 

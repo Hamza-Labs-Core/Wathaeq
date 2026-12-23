@@ -230,6 +230,25 @@ fn required_fields_are_counted_and_found() {
 }
 
 #[test]
+fn the_buttons_of_the_form_bar_are_at_its_end() {
+    on_ui_thread(|| {
+        for (rtl, labels) in [
+            (false, ["Next required field", "Clear form"]),
+            (true, ["الحقل المطلوب التالي", "مسح النموذج"]),
+        ] {
+            let (ui, _) = open(rtl);
+            let wide = ui.window().size().width as f32 / ui.window().scale_factor();
+            for label in labels {
+                let (x, _) = find(ui.window(), label).expect(label);
+                let from_end = if rtl { x } else { wide - x };
+                assert!(from_end < 140., "{label} is {from_end} from the end");
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
 fn a_certified_form_says_first_what_filling_in_breaks() {
     on_ui_thread(|| {
         let w = sample_form::words(false);
@@ -364,6 +383,116 @@ fn a_field_on_a_page_never_seen_takes_what_is_typed() {
         let name = boxes.iter().find(|b| b.label == w.name).unwrap();
         assert_eq!(name.text, "Sara");
         assert!(find(ui.window(), w.birth).is_some());
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn one_answer_keeps_every_field_typed_before_it() {
+    on_ui_thread(|| {
+        let w = sample_form::words(false);
+        let (ui, _) = common::window(sample_form::bytes(false, 1), "Certified.pdf", false);
+        let marks = ui.global::<Markup>();
+        focus(&ui, w.name);
+        type_text(ui.window(), "Sara");
+        press(&ui, Key::Tab);
+        type_text(ui.window(), "05/03/2027");
+        press(&ui, Key::Tab);
+        marks.invoke_answer(1);
+        settle(ui.window());
+        assert_eq!(boxed(&ui, w.name).text, "Sara");
+        assert_eq!(boxed(&ui, w.birth).text, "05/03/2027");
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_save_waits_for_the_value_that_waits_for_an_answer() {
+    on_ui_thread(|| {
+        let w = sample_form::words(false);
+        let (ui, saved) = common::window(sample_form::bytes(false, 1), "Certified.pdf", false);
+        focus(&ui, w.name);
+        type_text(ui.window(), "Sara");
+        ui.invoke_organize_save(false, false);
+        assert!(saved.borrow().is_empty(), "nothing is saved without the value");
+        ui.global::<Markup>().invoke_answer(1);
+        settle(ui.window());
+        assert_eq!(value(&read(saved.borrow().last().unwrap()), w.name), "Sara");
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn turning_the_view_keeps_what_is_being_typed() {
+    on_ui_thread(|| {
+        let w = sample_form::words(false);
+        let (ui, saved) = open(false);
+        focus(&ui, w.name);
+        type_text(ui.window(), "Sara");
+        ui.set_rotation(90);
+        settle(ui.window());
+        ui.invoke_organize_save(false, false);
+        assert_eq!(value(&read(saved.borrow().last().unwrap()), w.name), "Sara");
+        let _ = ui.hide();
+    });
+}
+
+/// The sample form with the first `old` replaced by something of the same length.
+fn swapped(old: &[u8], new: &[u8]) -> Vec<u8> {
+    assert_eq!(old.len(), new.len());
+    let mut form = sample_form::bytes(false, 0);
+    let at = form.windows(old.len()).position(|part| part == old);
+    let at = at.expect("the sample form holds it");
+    form[at..at + old.len()].copy_from_slice(new);
+    form
+}
+
+#[test]
+fn removing_the_adobe_copy_is_asked_about_first() {
+    on_ui_thread(|| {
+        let w = sample_form::words(false);
+        // The fields have their own text style, so the shared one makes room for the copy.
+        let form = swapped(b"/DA (/F1 12 Tf 0 g) ", b"/XFA (old)          ");
+        let (ui, saved) = common::window(form, "Registration.pdf", false);
+        let marks = ui.global::<Markup>();
+        for (answer, text) in [(0, ""), (1, "Sara")] {
+            focus(&ui, w.name);
+            type_text(ui.window(), "Sara");
+            press(&ui, Key::Return);
+            assert!(marks.get_question().contains("XFA"));
+            assert!(!ui.get_dirty());
+            marks.invoke_answer(answer);
+            pump();
+            assert_eq!(boxed(&ui, w.name).text, text);
+        }
+        // Asked once.
+        focus(&ui, w.name);
+        type_text(ui.window(), " Ali");
+        press(&ui, Key::Return);
+        assert_eq!(marks.get_question(), "");
+        ui.invoke_organize_save(false, false);
+        assert!(!read(saved.borrow().last().unwrap()).second_copy);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_full_field_takes_no_more_letters() {
+    on_ui_thread(|| {
+        let w = sample_form::words(false);
+        let form = swapped(
+            b"/DA (/F1 12 Tf 0.12 0.18 0.24 rg)",
+            b"/MaxLen 4 /DA (/F1 12 Tf 0 g)    ",
+        );
+        let (ui, _) = common::window(form, "Registration.pdf", false);
+        assert_eq!(boxed(&ui, w.name).limit, 4);
+        focus(&ui, w.name);
+        type_text(ui.window(), "Sara Ahmed");
+        press(&ui, Key::Backspace);
+        type_text(ui.window(), "h");
+        press(&ui, Key::Return);
+        assert_eq!(boxed(&ui, w.name).text, "Sarh");
+        assert_eq!(ui.global::<Forms>().get_problem(), "");
         let _ = ui.hide();
     });
 }

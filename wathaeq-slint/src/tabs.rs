@@ -4,9 +4,10 @@
 //! again when another tab is chosen.
 
 use super::{
-    bind_session, markup, read_bounded_local_file, update::WindowUpdaterBinding, ExportPageSink,
-    ExportQuestion, Forms, LruCache, Markup, PageLayout, SaveSink, Session, Signing, TabItem, Tabs,
-    ViewerWindow, PAGE_CACHE_BYTES,
+    bind_session, markup, read_bounded_local_file,
+    update::{saved_as, take_saved_as, WindowUpdaterBinding},
+    CloseQuestion, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, SaveSink,
+    Session, Signing, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
 };
 use slint::{ComponentHandle, VecModel, Weak};
 use std::cell::{Cell, RefCell};
@@ -51,6 +52,8 @@ struct View {
 
 struct Tab {
     path: PathBuf,
+    /// The edited copy this tab wrote last, which an update brings back in place of `path`.
+    saved: Option<PathBuf>,
     held: Held,
     view: Option<View>,
 }
@@ -130,7 +133,12 @@ impl TabSet {
         let s = Rc::clone(&set);
         ui.on_set_reopen(move |on| {
             s.set_reopen(on);
-            s.store();
+            if on {
+                s.store();
+            } else {
+                (s.remember)(None);
+            }
+            s.say_reopen(on);
         });
         let s = Rc::clone(&set);
         ui.on_others_unsaved(move || s.other_unsaved().is_some());
@@ -140,9 +148,15 @@ impl TabSet {
                 return false;
             };
             s.closing.set(true);
-            s.select(i);
-            s.current.get() == Some(i)
+            s.go(i);
+            let shown = s.current.get() == Some(i);
+            if !shown {
+                s.closing.set(false);
+            }
+            shown
         });
+        let s = Rc::clone(&set);
+        ui.on_leaving(move || s.closing.set(true));
         let s = Rc::clone(&set);
         ui.on_drop_current(move || {
             if let Some(i) = s.current.get() {
@@ -165,11 +179,28 @@ impl TabSet {
         set
     }
 
-    /// Whether to open the same files the next time.
+    /// Whether to open the same files the next time. A window started with one file of its own
+    /// says no here, and so leaves the list of the other window alone.
     pub fn set_reopen(&self, on: bool) {
         if let Some(win) = self.weak.upgrade() {
             win.global::<Tabs>().set_reopen(on);
         }
+    }
+
+    /// The tick alone is easy to miss when a command changes it.
+    fn say_reopen(&self, on: bool) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        win.set_status(
+            match (on, win.get_rtl()) {
+                (true, false) => "These files open again next time.",
+                (true, true) => "ستُفتح هذه الملفات من جديد في المرة القادمة.",
+                (false, false) => "Files no longer open again next time.",
+                (false, true) => "لن تُفتح الملفات من جديد في المرة القادمة.",
+            }
+            .into(),
+        );
     }
 
     /// Open a file in a tab of its own, or show the tab it is already open in.
@@ -177,22 +208,31 @@ impl TabSet {
         let Some(win) = self.free_window() else {
             return;
         };
-        if let Some(i) = self.find(&path) {
-            return self.select(i);
-        }
-        match self.load(&path) {
-            Ok(held) => {
-                if self.leave() {
-                    self.add(path, held);
-                }
-            }
+        match self.try_open(path.clone()) {
+            Ok(()) => self.binding.opened_by_hand(&path),
             Err(err) => win.set_error_text(err.into()),
         }
     }
 
-    /// Show a session that is already open, as the file it came from.
-    pub fn open_session(self: &Rc<Self>, path: PathBuf, session: Session) {
+    /// [`TabSet::open`], with the reason when the file cannot be read.
+    pub(crate) fn try_open(self: &Rc<Self>, path: PathBuf) -> Result<(), String> {
+        if let Some(i) = self.find(&path) {
+            self.select(i);
+            return Ok(());
+        }
+        let held = self.load(&path)?;
         if self.leave() {
+            self.drop_question();
+            self.add(path, held);
+        }
+        Ok(())
+    }
+
+    /// Show a session that is already open, as the file it came from, in the window it opened.
+    pub fn open_session(self: &Rc<Self>, path: PathBuf, session: Session) {
+        self.set_reopen(false);
+        if self.leave() {
+            self.drop_question();
             let held = self.held(&path, session);
             self.add(path, held);
         }
@@ -205,6 +245,7 @@ impl TabSet {
             .extend(paths.into_iter().map(|path| Tab {
                 path,
                 held: Held::Waiting,
+                saved: None,
                 view: None,
             }));
         self.show_near(current);
@@ -218,10 +259,23 @@ impl TabSet {
             if left == 0 {
                 return;
             }
-            self.select(i.min(left - 1));
+            self.go(i.min(left - 1));
             if self.tabs.borrow().len() == left {
                 return;
             }
+        }
+    }
+
+    /// A question about unsaved changes is about the file that was showing. It goes away with
+    /// that file, so an answer never reaches another one. The window then stays open.
+    fn drop_question(&self) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        win.global::<CloseQuestion>().set_open(false);
+        win.global::<Tabs>().set_closing_tab(false);
+        if self.closing.take() {
+            self.store();
         }
     }
 
@@ -269,12 +323,12 @@ impl TabSet {
 
     /// Put a file that was read in a new tab after the others. The last tab was left already.
     fn add(self: &Rc<Self>, path: PathBuf, held: Held) {
-        self.binding.record_protected_path(path.clone());
         let at = {
             let mut tabs = self.tabs.borrow_mut();
             tabs.push(Tab {
                 path,
                 held,
+                saved: None,
                 view: None,
             });
             tabs.len() - 1
@@ -326,6 +380,14 @@ impl TabSet {
 
     /// Show a tab, reading its file first if that has not happened yet.
     pub fn select(self: &Rc<Self>, i: usize) {
+        let before = self.current.get();
+        self.go(i);
+        if self.current.get() != before {
+            self.drop_question();
+        }
+    }
+
+    fn go(self: &Rc<Self>, i: usize) {
         let Some(win) = self.free_window() else {
             return;
         };
@@ -339,7 +401,6 @@ impl TabSet {
         if let Some(path) = waiting {
             match self.load(&path) {
                 Ok(held) => {
-                    self.binding.record_protected_path(path);
                     self.tabs.borrow_mut()[i].held = held;
                 }
                 Err(err) => {
@@ -370,8 +431,11 @@ impl TabSet {
         self.current.set(Some(i));
         let (view, locked, title) = {
             let tabs = self.tabs.borrow();
-            let locked = matches!(tabs[i].held, Held::Locked(_));
-            (tabs[i].view, locked, tabs[i].name())
+            let tab = &tabs[i];
+            let file = tab.saved.as_ref().unwrap_or(&tab.path);
+            self.binding.document_is(file.clone());
+            let locked = matches!(tab.held, Held::Locked(_));
+            (tab.view, locked, tab.name())
         };
         clear(&win, view);
         if locked {
@@ -391,12 +455,16 @@ impl TabSet {
                 _ => return,
             };
             let (state, save, export) = parts;
+            let set = Rc::downgrade(self);
             let bound = bind_session(
                 &win,
                 state,
                 win.get_rtl(),
                 Some(Box::new(move |bytes, compact, inputs| {
-                    save(bytes, compact, inputs)
+                    let Some(set) = set.upgrade() else {
+                        return save(bytes, compact, inputs);
+                    };
+                    set.save(&save, bytes, compact, inputs)
                 })),
                 Some(export),
                 Rc::clone(&self.binding),
@@ -416,6 +484,33 @@ impl TabSet {
             win.set_error_text(problem.into());
         }
         self.refresh();
+    }
+
+    /// Save the tab that is showing. The files of the other tabs are never written over, so a
+    /// copy saved from here earlier and then opened beside it stays as it is.
+    fn save(
+        &self,
+        save: &Save,
+        bytes: Vec<u8>,
+        compact: bool,
+        inputs: &[PathBuf],
+    ) -> Result<String, String> {
+        let mut keep = inputs.to_vec();
+        let current = self.current.get();
+        for (i, tab) in self.tabs.borrow().iter().enumerate() {
+            if Some(i) != current {
+                keep.push(tab.path.clone());
+            }
+        }
+        let said = save(bytes, compact, &keep)?;
+        if let Some(file) = take_saved_as() {
+            // The window reads this after the save as well.
+            saved_as(&file);
+            if let Some(i) = current {
+                self.tabs.borrow_mut()[i].saved = Some(file);
+            }
+        }
+        Ok(said)
     }
 
     /// Wire the window to nothing, so no key or button reaches a file that is not showing.
@@ -484,9 +579,11 @@ impl TabSet {
         if !win.global::<Markup>().get_question().is_empty() {
             return;
         }
+        // The answer is about this tab alone, also when the window asked before.
+        self.drop_question();
         if stuck || self.tabs.borrow()[i].unsaved() {
             win.global::<Tabs>().set_closing_tab(true);
-            win.global::<super::CloseQuestion>().invoke_ask();
+            win.global::<CloseQuestion>().invoke_ask();
         } else {
             self.remove(i);
         }
@@ -538,7 +635,6 @@ impl TabSet {
                     };
                     TabItem {
                         title: title.into(),
-                        path: tab.path.to_string_lossy().as_ref().into(),
                         unsaved: tab.unsaved(),
                     }
                 })
@@ -557,7 +653,7 @@ impl TabSet {
             return;
         };
         if !win.global::<Tabs>().get_reopen() {
-            return (self.remember)(None);
+            return;
         }
         let tabs = self.tabs.borrow();
         let paths: Vec<PathBuf> = tabs

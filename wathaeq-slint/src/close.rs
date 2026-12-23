@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Asks before a window with unsaved changes closes.
+//! Asks before a window with unsaved changes closes, by hand or for an update.
 
 use crate::{CloseAnswer, CloseQuestion, Markup, Tabs, ViewerWindow};
 use maktab_kit::window::{close_popups, request_close};
@@ -12,6 +12,27 @@ use std::rc::Rc;
 /// page edits do, or by adding its own test.
 pub(crate) fn has_changes(ui: &ViewerWindow) -> bool {
     ui.get_dirty() || ui.global::<Tabs>().invoke_others_unsaved()
+}
+
+/// The question must not end up under a menu or in a minimized window.
+fn show(ui: &ViewerWindow) {
+    close_popups(ui.window());
+    if ui.window().is_minimized() {
+        ui.window().set_minimized(false);
+    }
+}
+
+/// Bring the question to the front: the person may be in another window of the app.
+pub(crate) fn raise(ui: &ViewerWindow) {
+    show(ui);
+    #[cfg(feature = "winit")]
+    {
+        use slint::winit_030::{winit::window::UserAttentionType, WinitWindowAccessor};
+        ui.window().with_winit_window(|window| {
+            window.focus_window();
+            window.request_user_attention(Some(UserAttentionType::Informational));
+        });
+    }
 }
 
 /// Decides whether a window may close, and shows the question when it may not yet.
@@ -57,6 +78,8 @@ impl CloseGuard {
             // A change still waits for an answer about a signed file.
             return CloseRequestResponse::KeepWindowShown;
         }
+        // From here the answer is about the window, also when one tab was asked about before.
+        ui.global::<Tabs>().set_closing_tab(false);
         // The other files come after the one that is showing, one at a time.
         if !stuck && !ui.get_dirty() && !ui.global::<Tabs>().invoke_show_unsaved() {
             return if has_changes(&ui) {
@@ -65,6 +88,7 @@ impl CloseGuard {
                 CloseRequestResponse::HideWindow
             };
         }
+        ui.global::<Tabs>().invoke_leaving();
         self.ask();
         CloseRequestResponse::KeepWindowShown
     }
@@ -74,17 +98,13 @@ impl CloseGuard {
         let Some(ui) = self.window.upgrade() else {
             return;
         };
-        // The question must not end up under a menu or in a minimized window.
-        close_popups(ui.window());
-        if ui.window().is_minimized() {
-            ui.window().set_minimized(false);
-        }
+        show(&ui);
         let question = ui.global::<CloseQuestion>();
         question.set_warning(ui.invoke_save_warning());
         question.set_open(true);
     }
 
-    fn answer(&self, answer: CloseAnswer) {
+    pub(crate) fn answer(&self, answer: CloseAnswer) {
         let Some(ui) = self.window.upgrade() else {
             return;
         };

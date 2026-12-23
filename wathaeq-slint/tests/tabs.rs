@@ -4,10 +4,14 @@ mod common;
 
 use common::{click, find, on_ui_thread, picture, sample_book, sample_form, settle, wait_until};
 use slint::{platform::WindowEvent, ComponentHandle, Model};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
-    CloseAnswer, CloseQuestion, ExportQuestion, Forms, Markup, TabItem, Tabs, ViewerWindow,
+    window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, ExportQuestion, ExportTarget,
+    Forms, Markup, TabItem, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -333,5 +337,153 @@ fn screenshots() {
             }
             let _ = ui.hide();
         }
+    });
+}
+
+/// The question is about one file. It must never be answered for another one.
+#[test]
+fn the_close_question_never_answers_for_another_tab() {
+    on_ui_thread(|| {
+        let folder = Folder::new("question");
+        let (ui, tabs, saved, _) = common::tabbed(false);
+        for (name, text) in [("a.pdf", "Amal"), ("b.pdf", "Basma")] {
+            tabs.open(folder.form(name));
+            settle(ui.window());
+            fill(&ui, text);
+        }
+        // Ask about b.pdf, then go to a.pdf while the question is there.
+        tabs.close(1);
+        settle(ui.window());
+        let question = ui.global::<CloseQuestion>();
+        assert!(question.get_open());
+        assert_eq!(ui.get_doc_title(), "b.pdf");
+        tabs.select(0);
+        settle(ui.window());
+
+        // Either the question went away, or its own file is still the one that shows.
+        assert!(
+            !question.get_open() || ui.get_doc_title() == "b.pdf",
+            "the question about b.pdf is shown over {}",
+            ui.get_doc_title()
+        );
+        if question.get_open() {
+            answer(&ui, CloseAnswer::Discard);
+        }
+        // Whatever was answered, a.pdf and what was typed in it are still there.
+        let a = items(&ui).into_iter().find(|t| t.title == "a.pdf");
+        assert!(a.is_some_and(|t| t.unsaved), "a.pdf lost its changes");
+        assert!(saved.borrow().is_empty());
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_file_closed_without_saving_still_comes_back() {
+    on_ui_thread(|| {
+        let folder = Folder::new("discard");
+        let (ui, tabs, _, kept) = common::tabbed(false);
+        tabs.set_reopen(true);
+        let (book, form) = (folder.book("book.pdf"), folder.form("form.pdf"));
+        tabs.open(book.clone());
+        tabs.open(form.clone());
+        settle(ui.window());
+        // The changed file is the one that is showing.
+        fill(&ui, "Amal");
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        answer(&ui, CloseAnswer::Discard);
+        wait_until("closed window", || !ui.window().is_visible());
+        assert_eq!(kept.borrow().as_ref().unwrap().0, [book, form]);
+    });
+}
+
+/// `open_session` is how a window starts with a file that was double-clicked in its folder.
+#[test]
+fn a_window_for_one_file_leaves_the_remembered_files_alone() {
+    on_ui_thread(|| {
+        let folder = Folder::new("own-window");
+        let (ui, tabs, _, kept) = common::tabbed(false);
+        tabs.set_reopen(true);
+        let path = folder.book("clicked.pdf");
+        let session = wathaeq_slint::Session::open_with_limits(
+            std::fs::read(&path).unwrap(),
+            Limits::attachment(),
+            "clicked.pdf".into(),
+        )
+        .unwrap();
+        // The list on disk belongs to the window with the other files. `None` here means that
+        // this window never wrote over it.
+        tabs.open_session(path, session);
+        settle(ui.window());
+        assert!(kept.borrow().is_none(), "{:?}", kept.borrow());
+        let _ = ui.hide();
+    });
+}
+
+/// Closing the window while one tab still asks: the answer is then about the window.
+#[test]
+fn closing_the_window_takes_over_the_question_of_a_tab() {
+    on_ui_thread(|| {
+        let folder = Folder::new("both");
+        let (ui, tabs, saved, _) = common::tabbed(false);
+        tabs.open(folder.book("book.pdf"));
+        tabs.open(folder.form("form.pdf"));
+        settle(ui.window());
+        fill(&ui, "Amal");
+        tabs.close(1);
+        settle(ui.window());
+        let question = ui.global::<CloseQuestion>();
+        assert!(question.get_open() && ui.global::<Tabs>().get_closing_tab());
+        assert!(
+            question.get_text().contains("form.pdf"),
+            "{}",
+            question.get_text()
+        );
+
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        assert!(question.get_open() && !ui.global::<Tabs>().get_closing_tab());
+        answer(&ui, CloseAnswer::Save);
+        wait_until("closed window", || !ui.window().is_visible());
+        assert_eq!(name_in(&saved.borrow()[0].1), "Amal");
+    });
+}
+
+/// A copy saved from one tab and then opened in another belongs to that other tab.
+#[test]
+fn saving_never_writes_over_a_file_open_in_another_tab() {
+    on_ui_thread(|| {
+        let folder = Folder::new("beside");
+        let kept_out = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&kept_out);
+        let (ui, tabs) = window_with_tabs_and_update_backend(
+            false,
+            Limits::attachment(),
+            move |_, _| {
+                let seen = Rc::clone(&seen);
+                (
+                    move |_: Vec<u8>, _: bool, inputs: &[PathBuf]| {
+                        *seen.borrow_mut() = inputs.to_vec();
+                        Ok("Saved".to_string())
+                    },
+                    |_, _: &ExportTarget| Ok(String::new()),
+                )
+            },
+            |_| {},
+            common::update_config(),
+            Arc::new(common::NoUpdates),
+        )
+        .unwrap();
+        ui.show().unwrap();
+        let copy = folder.form("a-edited.pdf");
+        tabs.open(copy.clone());
+        tabs.open(folder.form("a.pdf"));
+        settle(ui.window());
+        fill(&ui, "Amal");
+        ui.invoke_organize_save(false, false);
+        settle(ui.window());
+        assert!(!ui.get_dirty());
+        assert_eq!(*kept_out.borrow(), [copy]);
+        let _ = ui.hide();
     });
 }

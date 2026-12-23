@@ -6,7 +6,7 @@ The labels start at the first selected page. With nothing selected, they start a
 
 ## Set page labels
 
-1. In **Organize mode**, open the inspector with **Inspector: overlays and export**.
+1. In **Organize mode**, open the inspector with **Inspector**.
 2. Find **Page Labels**.
 3. Choose the numbering:
 

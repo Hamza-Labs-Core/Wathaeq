@@ -47,11 +47,16 @@ impl Session {
         if !(w > 0.0 && h > 0.0) {
             return Err(Error::InvalidPdf("the signature is empty".into()));
         }
-        let fit = (WIDEST.min(info.width * 0.6) / w).min(TALLEST.min(info.height * 0.4) / h);
-        let (w, h) = (w * fit, h * fit);
-        // The middle of the page as it is seen, whichever way it is turned.
+        // The page as it is seen, whichever way it is turned.
         let turned = !self.options.rotation.is_multiple_of(180);
-        let across = if turned { info.height } else { info.width };
+        let (across, down) = if turned {
+            (info.height, info.width)
+        } else {
+            (info.width, info.height)
+        };
+        let fit = (WIDEST.min(across * 0.6) / w).min(TALLEST.min(down * 0.4) / h);
+        let (w, h) = (w * fit, h * fit);
+        let (w, h) = if turned { (h, w) } else { (w, h) };
         let (x, y) = super::view_to_page(info, self.options.rotation, across / 2.0, y);
         let rect = Rect {
             x: (x - w / 2.0).clamp(0.0, (info.width - w).max(0.0)),
@@ -59,7 +64,19 @@ impl Session {
             w,
             h,
         };
-        let quad = self.doc.display_quad(page, rect)?;
+        // Upright in the turned view: the corners in the order they are seen.
+        let corners = self.doc.display_quad(page, rect)?;
+        let order = match self.options.rotation % 360 {
+            90 => [2, 0, 3, 1],
+            180 => [3, 2, 1, 0],
+            270 => [1, 3, 0, 2],
+            _ => [0, 1, 2, 3],
+        };
+        let mut quad = corners;
+        for (to, from) in order.into_iter().enumerate() {
+            quad[to * 2] = corners[from * 2];
+            quad[to * 2 + 1] = corners[from * 2 + 1];
+        }
         let id = self
             .edit
             .add_signature(page, quad, art, author.trim(), &pdf_date())?;
@@ -183,13 +200,34 @@ fn preview(art: &SignPicture) -> Option<Image> {
         ..RenderOptions::default()
     };
     let scale = PREVIEW / info.width.max(info.height).max(1.0);
-    let drawn = render_checked(&doc, 0, scale, options, &AtomicBool::new(false)).ok()?;
+    let drawn = render_checked(&doc, 0, scale, options, &AtomicBool::new(false))
+        .ok()
+        .filter(|d| !d.partial)?;
     let shown = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
         &drawn.rgba,
         drawn.width,
         drawn.height,
     );
     Some(Image::from_rgba8(shown))
+}
+
+/// Keep the signature that was just placed, when that was asked for.
+pub(crate) fn store(win: &ViewerWindow, art: &SignPicture) {
+    let ui = win.global::<Signing>();
+    let path = ui.get_keep_file();
+    if !ui.get_keep() || path.is_empty() {
+        return;
+    }
+    if keep(Path::new(path.as_str()), &art.to_bytes()).is_err() {
+        win.set_error_text(
+            if win.get_rtl() {
+                "أُضيف التوقيع إلى الصفحة، لكن تعذّر حفظه على هذا الجهاز."
+            } else {
+                "The signature is on the page, but it couldn't be kept on this computer."
+            }
+            .into(),
+        );
+    }
 }
 
 /// The panel's own state.
@@ -371,13 +409,20 @@ impl Signer {
             },
             _ => return self.picture.borrow().clone(),
         };
+        let missing = made.missing_letter();
         match made.checked() {
             Ok(art) => Some(Arc::new(art)),
             Err(_) => {
-                self.say(
-                    "This name can't be written. Use Arabic or Latin letters, or draw it.",
-                    "تعذّرت كتابة هذا الاسم. استخدم حروفًا عربية أو لاتينية، أو ارسمه.",
-                );
+                match missing {
+                    Some(letter) => self.say(
+                        &format!("The handwriting font doesn't have the letter “{letter}”. Draw the signature instead."),
+                        &format!("لا يتضمن خط الكتابة اليدوية الحرف «{letter}». ارسم التوقيع بدلًا من كتابته."),
+                    ),
+                    None => self.say(
+                        "This signature can't be written. Draw it instead.",
+                        "تعذّرت كتابة هذا التوقيع. ارسمه بدلًا من ذلك.",
+                    ),
+                }
                 None
             }
         }
@@ -385,18 +430,6 @@ impl Signer {
 
     fn add(&self, page: usize, y: f32) {
         let Some(art) = self.made() else { return };
-        let Some(win) = self.window() else { return };
-        if win.global::<Signing>().get_keep() {
-            if let Some(path) = self.keep_file() {
-                if keep(&path, &art.to_bytes()).is_err() {
-                    self.say(
-                        "The signature couldn't be kept on this computer. Untick that to add it anyway.",
-                        "تعذّر حفظ التوقيع على هذا الجهاز. ألغِ هذا الخيار لإضافته دون حفظ.",
-                    );
-                    return;
-                }
-            }
-        }
         self.desk.request(Action::Sign(art, page, y));
     }
 
