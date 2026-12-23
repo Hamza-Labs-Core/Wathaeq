@@ -119,7 +119,8 @@ fn only_the_letters_used_are_embedded() {
     let saved = marked("سري", 45.0, None, SaveMode::Incremental);
     assert!(contains(&saved, "/FontFile2"));
     assert!(!contains(&saved, "/Type3"));
-    assert!(saved.len() < ARABIC_FONT.len() / 4, "{} bytes", saved.len());
+    let small = saved.len() < ARABIC_FONT.len() / 4;
+    assert!(small, "the whole font was embedded");
     let english = marked("CONFIDENTIAL", 45.0, None, SaveMode::Incremental);
     assert!(!contains(&english, "/FontFile2"));
 }
@@ -153,7 +154,7 @@ fn headers_and_footers_use_the_same_font_once() {
             ..Default::default()
         }))
         .unwrap();
-    let saved = session.save_bytes(SaveMode::Compact).unwrap();
+    let saved = session.save_bytes(SaveMode::Incremental).unwrap();
     assert!(!contains(&saved, "/Type3"));
     assert_eq!(found(&saved, "تقريرُ الإدارة"), 1);
     assert_eq!(found(&saved, "صفحة 1 من 2"), 1);
