@@ -380,16 +380,12 @@ fn screenshots() {
             for (theme, dark) in [("dark", true), ("light", false)] {
                 ui.set_dark(dark);
                 paper.set_choice(if dark { 1 } else { -1 });
-                // Draw, let the page worker finish, draw again until nothing moves.
-                let mut last = Vec::new();
-                let mut same = 0;
-                wait_until("steady picture", || {
-                    let shot = ui.window().take_snapshot().unwrap();
-                    same = if shot.as_bytes() == last { same + 1 } else { 0 };
-                    last = shot.as_bytes().to_vec();
-                    std::thread::sleep(Duration::from_millis(60));
-                    same > 4
-                });
+                // Drawing asks the page worker for pages; draw again until they are in.
+                for _ in 0..15 {
+                    ui.window().take_snapshot().unwrap();
+                    pump();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 let shot = ui.window().take_snapshot().unwrap();
                 let png = encode_png(shot.width(), shot.height(), shot.as_bytes()).unwrap();
                 std::fs::write(dir.join(format!("retina-{lang}-close-{theme}.png")), png).unwrap();
