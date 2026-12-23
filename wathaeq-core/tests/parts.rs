@@ -9,6 +9,11 @@ use wathaeq_core::{
 
 /// Pages that say `Leaf 1`, `Leaf 2` and so on. `heavy` ones carry 40 kB that do not compress.
 fn book(pages: usize, heavy: &[usize], asks: &str) -> Vec<u8> {
+    book_and(pages, heavy, asks, &[])
+}
+
+/// The same with more objects, numbered from `4 + 2 * pages`.
+fn book_and(pages: usize, heavy: &[usize], asks: &str, more: &[String]) -> Vec<u8> {
     let kids: String = (0..pages).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect();
     let mut objects = vec![
         format!("<< /Type /Catalog /Pages 2 0 R {asks} >>"),
@@ -34,6 +39,7 @@ fn book(pages: usize, heavy: &[usize], asks: &str) -> Vec<u8> {
             content.len()
         ));
     }
+    objects.extend_from_slice(more);
     let mut out = String::from("%PDF-1.7\n");
     let mut table = String::from("0000000000 65535 f \n");
     for (i, body) in objects.iter().enumerate() {
@@ -81,11 +87,11 @@ fn split(doc: &Document, by: &SplitBy) -> Vec<(Part, Vec<u8>)> {
     out
 }
 
-/// A bookmark with those that follow it, as a dictionary.
-fn bookmark(title: &str, page: usize, kids: &str, next: &str) -> String {
-    let link = |name: &str, dict: &str| match dict {
-        "" => String::new(),
-        _ => format!("/{name} {dict} "),
+/// A bookmark, with the object numbers of its first child and the one after it, 0 for none.
+fn bookmark(title: &str, page: usize, kids: usize, next: usize) -> String {
+    let link = |name: &str, id: usize| match id {
+        0 => String::new(),
+        _ => format!("/{name} {id} 0 R "),
     };
     format!(
         "<< /Title ({title}) /Dest [{} 0 R /Fit] {}{}>>",
@@ -117,18 +123,22 @@ fn every_page_lands_in_exactly_one_part() {
 
 #[test]
 fn bookmarks_cut_where_the_chapters_start() {
-    let titles = |asks: &str| {
-        let doc = open(book(6, &[], asks));
+    // The bookmarks are objects 16 and up; the first one leads.
+    let titles = |marks: &[String]| {
+        let asks = match marks {
+            [] => "",
+            _ => "/Outlines << /First 16 0 R >>",
+        };
+        let doc = open(book_and(6, &[], asks, marks));
         let parts = plan_parts(&doc, &SplitBy::Bookmarks).unwrap().unwrap();
         parts
             .into_iter()
             .map(|p| (p.title.unwrap_or_default(), p.pages))
             .collect::<Vec<_>>()
     };
-    let two = bookmark("Two", 3, "", "");
-    let flat = bookmark("One", 1, "", &two);
+    let flat = [bookmark("One", 1, 0, 17), bookmark("Two", 3, 0, 0)];
     assert_eq!(
-        titles(&format!("/Outlines << /First {flat} >>")),
+        titles(&flat),
         [
             (String::new(), vec![0]),
             ("One".into(), vec![1, 2]),
@@ -136,13 +146,16 @@ fn bookmarks_cut_where_the_chapters_start() {
         ]
     );
     // One bookmark for the whole book: its chapters count instead.
-    let chapters = bookmark("One", 0, "", &two);
-    let nested = bookmark("Book", 0, &chapters, "");
+    let nested = [
+        bookmark("Book", 0, 17, 0),
+        bookmark("One", 0, 0, 18),
+        bookmark("Two", 3, 0, 0),
+    ];
     assert_eq!(
-        titles(&format!("/Outlines << /First {nested} >>")),
+        titles(&nested),
         [("One".into(), vec![0, 1, 2]), ("Two".into(), vec![3, 4, 5])]
     );
-    assert_eq!(titles("").len(), 1);
+    assert_eq!(titles(&[]).len(), 1);
 }
 
 #[test]
