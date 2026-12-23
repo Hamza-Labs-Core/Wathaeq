@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Highlights and notes through the real window: pointer, keyboard, list, questions, saving.
+use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
 use maktab_kit::update::{Lang, StagedUpdate, TransferError, UpdateConfig, UpdateError};
 use slint::{
     platform::{Key, PointerEventButton, WindowEvent},
@@ -7,6 +8,7 @@ use slint::{
 };
 use std::{
     cell::RefCell,
+    ops::ControlFlow,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     rc::Rc,
@@ -203,6 +205,24 @@ fn tap(ui: &ViewerWindow, x: f32, y: f32) {
     }
 }
 
+/// Middle of the lowest control with this name.
+fn height_of(window: &slint::Window, label: &str) -> f32 {
+    let mut lowest = 0f32;
+    ItemRc::new_root(WindowInner::from_pub(window).component()).visit_descendants(|item| {
+        let named = item
+            .accessible_string_property(AccessibleStringProperty::Label)
+            .is_some_and(|l| l == label);
+        let area = item.geometry();
+        if named && item.is_visible() {
+            let at = item.map_to_native_window(area.origin);
+            lowest = lowest.max(at.y + area.height() / 2.);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    assert!(lowest > 0., "no {label}");
+    lowest
+}
+
 /// The sample agreements already hold a highlight and a text box from another app.
 const OWN: usize = 2;
 
@@ -257,6 +277,8 @@ fn a_note_is_placed_with_the_pointer_typed_recoloured_and_deleted() {
         assert_eq!(marks.get_selected(), OWN as i32);
         pump();
         assert!(ui.get_inline_editor_focused(), "ready to type");
+        let apart = height_of(ui.window(), "Comment text") - height_of(ui.window(), "Delete");
+        assert!((60. ..130.).contains(&apart), "the editor is one block: {apart}");
         for c in "Ask about مبلغ".chars() {
             key(&ui, c);
         }
