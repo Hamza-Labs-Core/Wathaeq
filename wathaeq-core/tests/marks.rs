@@ -220,7 +220,11 @@ fn comments_from_other_apps_are_listed_changed_and_deleted_without_losing_anythi
     assert_eq!(again.marks().0[0].author, "Someone");
 
     // Deleting takes the pop-up and the reply along, and only those.
+    assert_eq!(edit.replies(marks[0].id), [marks[1].id]);
+    assert!(edit.replies(marks[1].id).is_empty() && edit.replies(marks[2].id).is_empty());
     edit.delete_mark(marks[0].id).unwrap();
+    let left: Vec<String> = edit.marks().0.into_iter().map(|m| m.text).collect();
+    assert_eq!(left, ["direct too", "locked"], "the list is what a save keeps");
     let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
     let again = open(&saved);
     let texts: Vec<String> = again.marks().0.into_iter().map(|m| m.text).collect();
@@ -526,4 +530,68 @@ fn a_photo_taken_sideways_stands_upright() {
     }
     let art = SignPicture::image(plain, Limits::standalone()).unwrap();
     assert_eq!(art.size().unwrap(), (16., 8.));
+}
+
+/// A signature as other apps export it: black ink, clear everywhere else.
+fn clear_png(w: u32, h: u32) -> Vec<u8> {
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for x in 0..w {
+        let y = h / 2 + (x % 40);
+        rgba[((y * w + x) * 4 + 3) as usize] = 255;
+    }
+    wathaeq_core::encode_png(w, h, &rgba).unwrap()
+}
+
+#[test]
+fn a_page_with_a_clear_signature_picture_still_opens() {
+    let art = Arc::new(SignPicture::image(clear_png(1000, 400), Limits::attachment()).unwrap());
+    let preview = Document::open(art.page(Limits::attachment()).unwrap(), Limits::attachment()).unwrap();
+    let base = simple();
+    let mut edit = open(&base);
+    let quad = edit.live_document().unwrap().display_quad(0, WORD).unwrap();
+    edit.add_signature(0, quad, art, "", "").unwrap();
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let saved = Document::open(saved, Limits::standalone()).unwrap();
+    for doc in [&preview, &saved] {
+        let page = &doc.raw_pdf().pages()[0];
+        let report = wathaeq_core::preflight_page(page, doc.limits(), None).unwrap();
+        assert!(!report.has_render_violation(), "{:?}", report.violations);
+    }
+}
+
+#[test]
+fn a_signature_keeps_its_shape_when_moved_on_a_page_turned_later() {
+    for turn in [90, 180, 270] {
+        let mut edit = open(&simple());
+        let quad = edit.live_document().unwrap().display_quad(0, WORD).unwrap();
+        let id = edit.add_signature(0, quad, drawn(), "", "").unwrap();
+        edit.rotate_pages(&[0], turn).unwrap();
+        let doc = edit.live_document().unwrap();
+        let seen = doc.quad_display(0, &edit.marks().0[0].quads[0]).unwrap();
+        let to = Rect {
+            x: seen.x + 5.0,
+            ..seen
+        };
+        let quad = doc.display_quad(0, to).unwrap();
+        let before = edit.marks().0[0].quads[0];
+        assert!(edit.move_mark(id, quad, "").unwrap());
+        let after = edit.marks().0[0].quads[0];
+        // The line of writing runs the same way on the paper, and is as long.
+        for i in 0..2 {
+            let along = |q: &wathaeq_core::Quad| q[i + 2] - q[i];
+            assert!((along(&before) - along(&after)).abs() < 0.1, "{turn}");
+        }
+    }
+}
+
+#[test]
+fn a_large_picture_is_made_smaller_and_keeps_its_ink() {
+    let art = SignPicture::image(clear_png(4000, 1200), Limits::attachment()).unwrap();
+    let SignPicture::Image { image, .. } = &art else {
+        panic!("a picture");
+    };
+    assert_eq!((image.width, image.height), (1334, 400));
+    assert!(image.pixels.iter().all(|v| *v == 0));
+    let alpha = image.alpha.as_ref().unwrap();
+    assert!(alpha.iter().any(|a| *a > 60) && alpha.iter().any(|a| *a == 0));
 }
