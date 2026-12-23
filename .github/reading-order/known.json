@@ -1,4 +1,6 @@
 {
   "worse": {},
-  "lost": {}
+  "lost": {
+    "SAR 645.05": [6, "In print, these words only meet across two table cells: `33.95 SAR` and `645.05 SAR`. Main read the second amount as `SAR 645.05`, which is wrong. It now reads `645.05 SAR`."]
+  }
 }
