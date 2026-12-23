@@ -1901,7 +1901,9 @@ impl EditSession {
                 out.second_copy = true;
             }
             let base = out.fields.len();
-            let mut places: BTreeMap<usize, Vec<((usize, usize), Rect)>> = BTreeMap::new();
+            /// A box of a field, by the position of both, and where it is on its page.
+            type Place = ((usize, usize), Rect);
+            let mut places: BTreeMap<usize, Vec<Place>> = BTreeMap::new();
             // The first place each source page is shown.
             let mut shown: HashMap<usize, usize> = HashMap::new();
             for index in 0..self.current.pages.len() {
