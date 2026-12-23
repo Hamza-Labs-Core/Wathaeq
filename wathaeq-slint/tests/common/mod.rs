@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: MPL-2.0
+//! A real window to test, with nothing behind it but memory.
+#![allow(dead_code)] // Each test program uses its own part of this.
+
+pub mod sample_form;
+
+use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
+use maktab_kit::update::{Lang, StagedUpdate, TransferError, UpdateConfig, UpdateError};
+use slint::{
+    platform::{PointerEventButton, WindowEvent},
+    ComponentHandle, LogicalPosition, LogicalSize, SharedString,
+};
+use std::{
+    cell::RefCell,
+    ops::ControlFlow,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
+    path::Path,
+    rc::Rc,
+    sync::{atomic::AtomicBool, mpsc, Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use wathaeq_core::Limits;
+use wathaeq_slint::{
+    update::{parse_release_public_key, UpdateBackend, RELEASE_PUB_HEX},
+    window_editable_with_update_backend, Session, ViewerWindow,
+};
+
+type UiJob = Box<dyn FnOnce() + Send>;
+
+/// Slint keeps its state per thread, so every test runs on the same one.
+pub fn on_ui_thread(f: impl FnOnce() + Send + 'static) {
+    static UI: OnceLock<mpsc::Sender<UiJob>> = OnceLock::new();
+    let tx = UI.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<UiJob>();
+        std::thread::spawn(move || {
+            if std::env::var_os("WATHAEQ_SHOTS").is_some() {
+                use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+                slint::platform::set_platform(Box::new(TestingBackend::new(
+                    TestingBackendOptions {
+                        renderer_name: Some("software".into()),
+                        mock_time: false,
+                        threading: true,
+                    },
+                )))
+                .unwrap();
+            } else {
+                i_slint_backend_testing::init_integration_test_with_system_time();
+            }
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        });
+        tx
+    });
+    let (done, result) = mpsc::channel();
+    tx.send(Box::new(move || {
+        let _ = done.send(catch_unwind(AssertUnwindSafe(f)));
+    }))
+    .unwrap();
+    if let Err(panic) = result.recv().unwrap() {
+        resume_unwind(panic);
+    }
+}
+
+pub fn pump() {
+    let _ = slint::quit_event_loop();
+    let _ = slint::run_event_loop();
+}
+
+pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no {what}");
+        pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct NoUpdates;
+impl UpdateBackend for NoUpdates {
+    fn check_and_stage(
+        &self,
+        _: &UpdateConfig,
+        _: &AtomicBool,
+        _: &AtomicBool,
+    ) -> Result<Option<StagedUpdate>, TransferError> {
+        Ok(None)
+    }
+    fn handoff(
+        &self,
+        _: &UpdateConfig,
+        _: &StagedUpdate,
+        _: Lang,
+        _: Option<&Path>,
+    ) -> Result<(), UpdateError> {
+        Ok(())
+    }
+}
+
+pub type Saved = Rc<RefCell<Vec<Vec<u8>>>>;
+
+/// An editable window that keeps what it saves.
+pub fn window(bytes: Vec<u8>, title: &str, rtl: bool) -> (ViewerWindow, Saved) {
+    let base = std::env::temp_dir().join(format!("wathaeq-window-{}", std::process::id()));
+    let config = UpdateConfig::with_dirs(
+        "Wathaeq",
+        "وثائق",
+        "0.1.6",
+        "https://example.invalid/release.json",
+        parse_release_public_key(RELEASE_PUB_HEX).unwrap(),
+        base.join("install"),
+        base.join("staging"),
+    );
+    let saved = Saved::default();
+    let sink = Rc::clone(&saved);
+    let ui = window_editable_with_update_backend(
+        Session::open_with_limits(bytes, Limits::attachment(), title.into()).unwrap(),
+        rtl,
+        None,
+        move |bytes, _, _| {
+            sink.borrow_mut().push(bytes);
+            Ok("Saved".into())
+        },
+        |_, _| Ok(String::new()),
+        config,
+        false,
+        Arc::new(NoUpdates),
+    )
+    .unwrap();
+    ui.show().unwrap();
+    ui.window().set_size(LogicalSize::new(1440., 900.));
+    pump();
+    (ui, saved)
+}
+
+pub fn find(window: &slint::Window, label: &str) -> Option<(f32, f32)> {
+    let inner = WindowInner::from_pub(window);
+    let visit = |root: ItemRc| {
+        root.visit_descendants(|item| {
+            let named = item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .is_some_and(|s| s == label);
+            if named && item.is_visible() {
+                let at = item.geometry().center();
+                let middle = item.map_to_native_window(at);
+                ControlFlow::Break((middle.x, middle.y))
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    };
+    visit(ItemRc::new_root(inner.component())).or_else(|| {
+        let popups: Vec<_> = inner
+            .active_popups()
+            .iter()
+            .map(|popup| popup.component.clone())
+            .collect();
+        popups
+            .into_iter()
+            .find_map(|popup| visit(ItemRc::new_root(popup)))
+    })
+}
+
+pub fn tap(window: &slint::Window, (x, y): (f32, f32)) {
+    let position = LogicalPosition::new(x, y);
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+}
+
+pub fn click(window: &slint::Window, label: &str) {
+    let at = find(window, label).unwrap_or_else(|| panic!("no control labelled {label:?}"));
+    tap(window, at);
+}
+
+pub fn key(window: &slint::Window, text: impl Into<SharedString>) {
+    let text = text.into();
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+pub fn type_text(window: &slint::Window, text: &str) {
+    for c in text.chars() {
+        key(window, c);
+    }
+}
+
+/// Save the window as it looks at 2x, once its pages are drawn.
+pub fn picture(ui: &ViewerWindow, file: &Path) {
+    let size = LogicalSize::new(1440., 900.);
+    let scale_factor = 2.;
+    ui.window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+    ui.window().set_size(size.to_physical(scale_factor));
+    ui.window().dispatch_event(WindowEvent::Resized { size });
+    // Drawing asks the page worker for pages; draw again until they are in.
+    for _ in 0..15 {
+        ui.window().take_snapshot().unwrap();
+        pump();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let shot = ui.window().take_snapshot().unwrap();
+    let png = wathaeq_core::encode_png(shot.width(), shot.height(), shot.as_bytes()).unwrap();
+    std::fs::write(file, png).unwrap();
+}

@@ -269,7 +269,7 @@ export component FormField inherits Rectangle {
 export component FormMenu inherits Rectangle {
     in property <bool> rtl;
     in property <bool> date;
-    private property <length> row: 28px;
+    private property <length> line: 28px;
 
     // A click anywhere else closes it.
     TouchArea {
@@ -279,7 +279,7 @@ export component FormMenu inherits Rectangle {
 
     Rectangle {
         width: root.date ? 252px : max(140px, Forms.menu-w);
-        height: root.date ? 262px : min(Forms.options.length * root.row + 8px, 260px);
+        height: root.date ? 262px : min(Forms.options.length * root.line + 8px, 260px);
         x: clamp(root.rtl ? Forms.menu-x + Forms.menu-w - self.width : Forms.menu-x, 4px, max(4px, root.width - self.width - 4px));
         y: Forms.menu-y + Forms.field-h + 2px + self.height <= root.height
             ? Forms.menu-y + Forms.field-h + 2px
@@ -302,7 +302,7 @@ export component FormMenu inherits Rectangle {
             accessible-role: list;
             accessible-label: root.rtl ? "الخيارات" : "Options";
             for option[i] in Forms.options: Rectangle {
-                height: root.row;
+                height: root.line;
                 border-radius: 4px;
                 background: Forms.cursor == i ? Tokens.control : touch.has-hover ? Tokens.surface : transparent;
                 accessible-role: list-item;
