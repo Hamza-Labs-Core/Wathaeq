@@ -20,8 +20,10 @@ fn open(rtl: bool) -> (ViewerWindow, common::Saved) {
         "Registration.pdf"
     };
     let (ui, saved) = common::window(sample_form::bytes(rtl, 0), title, rtl);
+    // Its first frame, which a person always sees first.
+    settle(ui.window());
     ui.invoke_focus_viewer();
-    pump();
+    settle(ui.window());
     (ui, saved)
 }
 
@@ -344,52 +346,25 @@ fn screenshots() {
     });
 }
 
+/// Pages far away have no elements yet when the form jumps to them.
 #[test]
-fn probe() {
-    use i_slint_core::{accessibility::AccessibleStringProperty as P, item_tree::ItemRc, window::WindowInner};
-    use std::ops::ControlFlow;
+fn a_field_on_a_page_never_seen_takes_what_is_typed() {
     on_ui_thread(|| {
-        let state = |ui: &ViewerWindow, step: &str, out: &mut String| {
-            let inner = WindowInner::from_pub(ui.window());
-            let focus = inner.focus_item.borrow().upgrade();
-            let f = ui.global::<Forms>();
-            *out += &format!(
-                "\n{step}: place {} draft {:?} viewer {} focus {:?} visible {:?}",
-                f.get_focused(), f.get_draft(), ui.get_viewer_has_focus(),
-                focus.as_ref().map(|i| (i.index(), i.accessible_string_property(P::Label))),
-                focus.as_ref().map(|i| i.is_visible()),
-            );
-            let mut seen = Vec::new();
-            ItemRc::new_root(inner.component()).visit_descendants(|i| -> ControlFlow<()> {
-                if let Some(l) = i.accessible_string_property(P::Label) {
-                    let at = i.map_to_native_window(i.geometry().origin);
-                    if ["Page 1", "Tuesday", "Email", "Date of birth", "Full name"].iter().any(|n| l.starts_with(n)) {
-                        seen.push(format!("{l}@{:.0},{:.0} {:?} {}", at.x, at.y, i.geometry().size, i.is_visible()));
-                    }
-                }
-                ControlFlow::Continue(())
-            });
-            *out += &format!("\n    {seen:?}");
-        };
-        let mut out = String::new();
-        for viewer in [false, true] {
-            for label in ["Full name", "Date of birth", "Tuesday"] {
-                out += &format!("\n== viewer first {viewer}, {label}");
-                let (ui, _) = common::window(sample_form::bytes(false, 0), "a.pdf", false);
-                if viewer {
-                    ui.invoke_focus_viewer();
-                    pump();
-                }
-                state(&ui, "open", &mut out);
-                ui.global::<Forms>().invoke_focus(boxed(&ui, label).place);
-                state(&ui, "focus", &mut out);
-                settle(ui.window());
-                state(&ui, "settle", &mut out);
-                type_text(ui.window(), "ab");
-                state(&ui, "type", &mut out);
-                let _ = ui.hide();
-            }
-        }
-        panic!("{out}");
+        let w = sample_form::words(false);
+        let form = sample_form::after(false, 0, 6);
+        let (ui, _) = common::window(form, "Registration.pdf", false);
+        settle(ui.window());
+        ui.invoke_focus_viewer();
+        settle(ui.window());
+        press(&ui, Key::Tab);
+        assert_eq!(ui.get_current_page(), 7);
+        type_text(ui.window(), "Sara");
+        press(&ui, Key::Tab);
+        let forms = ui.global::<Forms>();
+        let boxes = forms.invoke_boxes(6, forms.get_version());
+        let name = boxes.iter().find(|b| b.label == w.name).unwrap();
+        assert_eq!(name.text, "Sara");
+        assert!(find(ui.window(), w.birth).is_some());
+        let _ = ui.hide();
     });
 }
