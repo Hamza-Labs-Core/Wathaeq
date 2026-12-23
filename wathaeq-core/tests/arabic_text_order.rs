@@ -1186,3 +1186,106 @@ fn latin_columns_preserve_main_row_order() {
     );
     check_copy_search(&doc, "North East\nSouth West", "South West", 2);
 }
+
+#[test]
+fn logical_per_glyph_stream_keeps_latin_word_with_its_number() {
+    // Positions increase inside the Latin phrase while the surrounding
+    // Arabic letters are drawn from the right edge towards the left.
+    let doc = positioned_page(
+        &[
+            (136, 710, "ك"), (130, 710, "ت"), (124, 710, "ا"), (118, 710, "ب"),
+            (112, 710, " "), (64, 710, "Blue 123"), (58, 710, " "),
+            (52, 710, "س"), (46, 710, "ل"), (40, 710, "ي"), (34, 710, "م"),
+        ],
+        true,
+    );
+    check_copy_search(&doc, "كتاب Blue 123 سليم", "Blue 123", 1);
+}
+
+#[test]
+fn visual_marks_between_unmarked_word_edges_stay_on_their_base() {
+    let logical = "كِتَاب سَلِيم";
+    let mut font = GlyphBuilder::new();
+    let codes: Vec<_> = logical.chars().rev().map(|c| {
+        let width = if matches!(c, 'ِ' | 'َ') { 0 } else { 500 };
+        font.code_for(&c.to_string(), width)
+    }).collect();
+    let mut stream = Content::new();
+    stream.begin_text().set_font(Name(b"F1"), 12.).next_line(40., 710.)
+        .show(Str(&codes)).end_text();
+    let doc = Document::open(build_unicode_pdf(&font.table(), &stream.finish()), Limits::attachment()).unwrap();
+    check_copy_search(&doc, logical, logical, 1);
+}
+
+#[test]
+fn indentation_and_repeated_spaces_are_searchable() {
+    for text in ["    first line", "end    ", "123   456   789", "Item   12   13   14"] {
+        for separate in [false, true] {
+            let doc = positioned_page(&[(40, 710, text)], separate);
+            check_copy_search(&doc, text, text.trim(), 1);
+            assert_eq!(doc.search(text).len(), 1);
+        }
+    }
+}
+
+#[test]
+fn names_followed_by_numbers_keep_their_order_after_arabic() {
+    for (phrase, units) in [
+        ("Windows 11", "Windows 11"),
+        ("ISO 9001", "ISO 9001"),
+        ("USD 250", "USD 250"),
+        ("LAB / 2026 - 084", "LAB / 2026 - 084"),
+        ("kg 12", "12 kg"),
+        ("GB 512", "512 GB"),
+        ("Excel", "Excel"),
+    ] {
+        let doc = positioned_page(&[(40, 710, &format!("{phrase} ديدج باتك نم"))], false);
+        check_copy_search(&doc, &format!("من كتاب جديد {units}"), units, 1);
+    }
+    // Separate strings drawn from left to right carry the same evidence.
+    let doc = positioned_page(
+        &[(40, 710, "Windows"), (88, 710, "11"), (106, 710, "ديدج"), (136, 710, "باتك")],
+        false,
+    );
+    check_copy_search(&doc, "كتاب جديد Windows 11", "Windows 11", 1);
+}
+
+#[test]
+fn separately_drawn_codes_dates_and_amounts_beside_arabic_stay_left_to_right() {
+    for text in ["LAB / 2026 - 084", "18 / 11 / 2026", "12 kg", "+966 11 555 0123", "9:30 AM"] {
+        for rows in [
+            [(300, 710, "ديدج باتك"), (40, 710, text)],
+            [(40, 710, text), (300, 710, "ديدج باتك")],
+        ] {
+            let doc = positioned_page(&rows, false);
+            check_copy_search(&doc, &format!("كتاب جديد {text}"), text, 1);
+        }
+    }
+}
+
+#[test]
+fn marked_spans_tell_amounts_before_a_currency_from_names_before_a_number() {
+    for (parts, phrase) in [
+        (vec!["USD ", "1,500.00"], "1,500.00 USD"),
+        (vec!["Windows 11"], "Windows 11"),
+    ] {
+        let mut font = GlyphBuilder::new();
+        let mut ops = String::from("BT /F1 12 Tf ");
+        let mut x = 300;
+        let mut parts: Vec<_> = parts.into_iter().map(|p| (p, false)).collect();
+        parts.insert(0, ("ةبسنب ", true));
+        parts.push((" غلبملا", true));
+        for (text, rtl) in parts {
+            let codes: String = text
+                .chars()
+                .map(|c| format!("{:02X}", font.code_for(&c.to_string(), 500)))
+                .collect();
+            let show = format!("1 0 0 1 {x} 710 Tm <{codes}> Tj ");
+            ops += &if rtl { format!("/ReversedChars BMC {show}EMC ") } else { show };
+            x += 6 * text.chars().count() as i32;
+        }
+        ops += "ET";
+        let doc = Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap();
+        check_copy_search(&doc, &format!("المبلغ {phrase} بنسبة"), phrase, 1);
+    }
+}
