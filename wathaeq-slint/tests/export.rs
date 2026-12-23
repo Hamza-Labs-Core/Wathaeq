@@ -97,6 +97,8 @@ impl UpdateBackend for NoUpdates {
 struct Disk {
     /// Page and whether it may replace a file, for each image written.
     images: Mutex<Vec<(usize, bool)>>,
+    /// Whether errors are to be in Arabic, for each image written.
+    arabic: Mutex<Vec<bool>>,
 }
 
 fn window(rtl: bool) -> (ViewerWindow, Arc<Disk>) {
@@ -133,6 +135,7 @@ fn window(rtl: bool) -> (ViewerWindow, Arc<Disk>) {
         move |image, target| {
             let mut images = sink.images.lock().unwrap();
             images.push((image.page, target.replace));
+            sink.arabic.lock().unwrap().push(target.rtl);
             Ok(format!(
                 "page-{}.{}",
                 image.page + 1,
@@ -238,6 +241,22 @@ fn an_export_that_replaces_nothing_asks_nothing() {
         }
         assert!(written(&disk).iter().all(|(_, replace)| !replace));
         ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn an_export_speaks_the_language_of_the_moment_it_starts() {
+    on_ui_thread(|| {
+        let (ui, disk) = two_pages(false);
+        for (i, rtl) in [false, true].into_iter().enumerate() {
+            ui.set_rtl(rtl);
+            pump();
+            export(&ui);
+            wait_until("export", || written(&disk).len() == 2 * (i + 1));
+            wait_until("end of the export", || !ui.get_status().contains("…"));
+        }
+        assert_eq!(*disk.arabic.lock().unwrap(), [false, false, true, true]);
+        let _ = ui.hide();
     });
 }
 

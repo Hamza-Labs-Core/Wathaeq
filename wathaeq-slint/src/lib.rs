@@ -21,6 +21,7 @@ mod paper;
 mod parts;
 mod read;
 mod save_as;
+mod shared;
 mod sign;
 mod tabs;
 #[cfg(feature = "test-probe")]
@@ -28,6 +29,7 @@ pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub use parts::PartsWriter;
 pub use save_as::save_target;
+pub use shared::{in_arabic, start_settings};
 pub use tabs::TabSet;
 pub mod update;
 
@@ -1998,8 +2000,8 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
-    ("theme", "Appearance", "المظهر", "", false),
-    ("language", "Language", "اللغة", "", false),
+    ("theme", "Switch appearance", "تبديل المظهر", "", false),
+    ("language", "Switch language", "تبديل اللغة", "", false),
     ("save", "Save", "حفظ", "Ctrl+S", false),
     ("save-as", "Save As", "حفظ باسم", "Ctrl+Shift+S", false),
     ("undo", "Undo", "تراجع", "Ctrl+Z", false),
@@ -2200,24 +2202,6 @@ impl TextClipboard {
     }
 }
 
-/// The page shown in the dark theme until the reader chooses one: Graphite.
-const DEFAULT_DARK_PAGE: i32 = 1;
-
-/// Whether the reader has ever chosen a page. The kit loads the same value for
-/// no choice and for a white page, so look at the file it writes.
-fn page_view_chosen() -> bool {
-    let root = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-    };
-    root.and_then(|root| std::fs::read_to_string(root.join("Maktab/Wathaeq/page-view")).ok())
-        .and_then(|saved| saved.trim().parse::<i32>().ok())
-        .is_some_and(|id| id.checked_abs().and_then(maktab_kit::paper::theme).is_some())
-}
-
 fn new_window_inner(
     updater_setup: update::UpdaterSetup,
 ) -> std::result::Result<(ViewerWindow, Rc<update::WindowUpdaterBinding>), slint::PlatformError> {
@@ -2232,9 +2216,7 @@ fn new_window_inner_with_spawner(
 
     let win = ViewerWindow::new()?;
     maktab_kit::install_page_view!(win, Wathaeq, crate);
-    if !page_view_chosen() {
-        win.global::<PageView>().set_choice(DEFAULT_DARK_PAGE);
-    }
+    shared::install(&win);
     win.global::<Tokens>().set_document_chrome(true);
     win.global::<Tokens>().set_accent(APP.accent());
     // A window for a single file opens no others.
@@ -2295,7 +2277,19 @@ fn new_window_inner_with_spawner(
             let text = query.borrow().trim().to_string();
             w.invoke_find_text(text.into());
         } else if let Some(name) = command_name(id) {
-            w.invoke_run_command(name.into());
+            // Theme and language are kept for all Maktab apps, not only set in this window.
+            match name {
+                "theme" => _ = maktab_kit::settings::toggle_theme(),
+                "language" => _ = maktab_kit::settings::toggle_language(),
+                _ => w.invoke_run_command(name.into()),
+            }
+        }
+    });
+    // The question before a link opens. Help asks it too, in a window without a document.
+    let weak = win.as_weak();
+    win.on_confirm_link(move |uri| {
+        if let Some(w) = weak.upgrade() {
+            w.invoke_link(uri);
         }
     });
 
@@ -2342,6 +2336,22 @@ where
     Ok(win)
 }
 
+/// Ask in the bar above the page before `uri` opens. An address that may not open does nothing.
+fn ask_to_open(win: &ViewerWindow, uri: &str) {
+    if let LinkClass::Allowed {
+        host,
+        punycode_host,
+        has_userinfo,
+        is_ip_literal,
+        ..
+    } = classify_link(uri)
+    {
+        win.set_pending_link_host(host.into());
+        win.set_pending_link_warning(punycode_host || has_userinfo || is_ip_literal);
+        win.set_pending_link_url(uri.into());
+    }
+}
+
 /// Bring back the files an update closed, and say when some did not come back. `last_time` are the
 /// files to open again the next time. They come back too if the update lost its own list.
 pub fn after_update(
@@ -2361,7 +2371,7 @@ pub fn after_update(
         });
         let window = left.window.clone();
         failed |= window.contains(update::TABS_LOST);
-        // The language and theme first: a file that is gone leaves an empty window with them.
+        // First the look of the pages: a file that is gone leaves an empty window with it.
         update::restore_window(win, &window);
         if !window.is_empty() {
             let next_time = window.ends_with(update::NEXT_TIME);
@@ -2492,6 +2502,8 @@ pub struct ExportTarget {
     pub inputs: Vec<PathBuf>,
     /// The person chose to replace images of the same names. Otherwise pick a free name.
     pub replace: bool,
+    /// Say what went wrong in Arabic. The window's language when the export starts.
+    pub rtl: bool,
 }
 
 type ExportPageSink =
@@ -3513,33 +3525,11 @@ fn bind_session(
                     ActivatedTarget::JumpPage(dest) => {
                         w.invoke_jump(dest as i32, 0.0);
                     }
-                    ActivatedTarget::ExternalUri(uri) => {
-                        if let LinkClass::Allowed {
-                            host,
-                            punycode_host,
-                            has_userinfo,
-                            is_ip_literal,
-                            ..
-                        } = classify_link(&uri)
-                        {
-                            w.set_pending_link_host(host.into());
-                            w.set_pending_link_warning(punycode_host || has_userinfo || is_ip_literal);
-                            w.set_pending_link_url(uri.into());
-                        }
-                    }
+                    ActivatedTarget::ExternalUri(uri) => ask_to_open(&w, &uri),
                 }
             }
         });
     }
-    {
-        let weak = win.as_weak();
-        win.on_confirm_link(move |uri| {
-            if let Some(w) = weak.upgrade() {
-                w.invoke_link(uri);
-            }
-        });
-    }
-
     // Wire `toggle-outline` (collapsible bookmarks)
     {
         let state = Rc::clone(&state);
@@ -4386,7 +4376,8 @@ fn bind_session(
                     let tx = export_done_tx.clone();
                     let weak = weak.clone();
                     Box::new(move |replace| {
-                        let target = ExportTarget { inputs, replace };
+                        let rtl = weak.upgrade().is_some_and(|w| w.get_rtl());
+                        let target = ExportTarget { inputs, replace, rtl };
                         if let Some(prev) = export_cancel.borrow_mut().take() {
                             prev.store(true, Ordering::Relaxed);
                         }

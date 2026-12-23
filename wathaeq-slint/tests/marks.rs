@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Highlights and notes through the real window: pointer, keyboard, list, questions, saving.
+mod common;
+
+use common::{click, find};
 use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
 use maktab_kit::update::{StagedUpdate, TransferError, UpdateConfig};
 use slint::{
@@ -269,7 +272,8 @@ fn a_note_is_placed_with_the_pointer_typed_recoloured_and_deleted() {
         pump();
         assert!(ui.get_inline_editor_focused(), "ready to type");
         let apart = height_of(ui.window(), "Comment text") - height_of(ui.window(), "Delete");
-        assert!((60. ..130.).contains(&apart), "the editor is one block: {apart}");
+        // The rows with the decisions and the colours are between them.
+        assert!((60. ..170.).contains(&apart), "the editor is one block: {apart}");
         for c in "Ask about مبلغ".chars() {
             key(&ui, c);
         }
@@ -288,6 +292,127 @@ fn a_note_is_placed_with_the_pointer_typed_recoloured_and_deleted() {
         assert_eq!(marks.get_cards().row_data(OWN).unwrap().ink_index, 2);
         let _ = ui.hide();
     });
+}
+
+#[test]
+fn a_comment_is_answered_and_marked_as_done() {
+    for (lang, rtl, reply, add, leave, done, canceled, field) in [
+        (
+            "en", false, "Reply", "Add the reply", "Leave the reply", "Completed", "Canceled",
+            "Reply text",
+        ),
+        ("ar", true, "رد", "إضافة الرد", "ترك الرد", "مكتمل", "ملغى", "نص الرد"),
+    ] {
+        on_ui_thread(move || {
+            let (ui, saved) = window(agreement(lang), "Agreement.pdf", rtl);
+            let marks = ui.global::<Markup>();
+            let card = |i: usize| marks.get_cards().row_data(i).unwrap();
+            marks.set_author("Sara".into());
+            ui.invoke_run_command("note".into());
+            pump();
+            type_words(&ui, "Check it");
+            click(ui.window(), reply);
+            pump();
+            assert!(marks.get_replying() && ui.get_inline_editor_focused());
+            assert_eq!((card(OWN).text.as_str(), marks.get_draft().as_str()), ("Check it", ""));
+            // Escape leaves nothing behind.
+            type_words(&ui, "no");
+            key(&ui, Key::Escape);
+            assert!(!marks.get_replying() && marks.get_cards().row_count() == OWN + 1);
+            assert_eq!(marks.get_draft(), "Check it");
+
+            // Tab reaches the button that leaves the reply, and adds nothing on the way.
+            click(ui.window(), reply);
+            pump();
+            type_words(&ui, "not this");
+            key(&ui, Key::Tab);
+            pump();
+            assert!(marks.get_replying() && find(ui.window(), leave).is_some());
+            assert_eq!(marks.get_draft(), "not this");
+            key(&ui, Key::Return);
+            pump();
+            assert!(!marks.get_replying() && marks.get_cards().row_count() == OWN + 1);
+
+            click(ui.window(), reply);
+            pump();
+            assert!(find(ui.window(), field).is_some());
+            type_words(&ui, "تم اليوم");
+            click(ui.window(), add);
+            pump();
+            assert_eq!(marks.get_cards().row_count(), OWN + 2);
+            assert!(card(OWN + 1).reply && !card(OWN).reply);
+            assert_eq!(card(OWN + 1).text, "تم اليوم");
+            assert_eq!(marks.get_selected(), OWN as i32 + 1);
+            // On the page only the comment is there to press.
+            assert!(!marks.get_replying());
+
+            marks.invoke_select(OWN as i32);
+            pump();
+            click(ui.window(), done);
+            assert_eq!((card(OWN).state, card(OWN).state_by.as_str()), (3, "Sara"));
+            click(ui.window(), done);
+            assert_eq!(card(OWN).state, 0);
+            click(ui.window(), canceled);
+            assert_eq!((card(OWN).state, card(OWN).state_by.as_str()), (4, "Sara"));
+            click(ui.window(), done);
+            assert_eq!(card(OWN).state, 3);
+            // The same decision of somebody else is one more, not a way to take the first back.
+            marks.set_author("Omar".into());
+            click(ui.window(), done);
+            assert_eq!((card(OWN).state, card(OWN).state_by.as_str()), (3, "Omar"));
+            click(ui.window(), done);
+            assert_eq!(card(OWN).state, 0);
+            ui.invoke_organize_undo();
+            assert_eq!(card(OWN).state, 3);
+
+            // A reply that is still being written goes into the saved file.
+            click(ui.window(), reply);
+            pump();
+            type_words(&ui, "last");
+            with_keys(&ui, &[Key::Control], "s");
+            let mut again = Session::open(saved.borrow().last().unwrap().clone()).unwrap();
+            let list = &again.comments()[OWN..];
+            let texts: Vec<&str> = list.iter().map(|m| m.text.as_str()).collect();
+            assert_eq!(texts, ["Check it", "تم اليوم", "last"]);
+            assert!(list[2].answers == Some(list[0].id));
+            assert_eq!(list[0].state, wathaeq_core::ReviewState::Completed);
+
+            marks.invoke_remove(OWN as i32);
+            assert_eq!(marks.get_cards().row_count(), OWN);
+            assert!(ui.get_status().contains('2') || rtl);
+            let _ = ui.hide();
+        });
+    }
+}
+
+#[test]
+fn a_reply_in_a_certified_file_waits_for_the_answer() {
+    on_ui_thread(|| {
+        let (ui, _) = window(certified_with_note(), "Certified.pdf", false);
+        let marks = ui.global::<Markup>();
+        marks.set_open(true);
+        for (answer, cards) in [(0, 1), (1, 2)] {
+            marks.invoke_select(0);
+            marks.invoke_reply(0);
+            pump();
+            type_words(&ui, "ok");
+            marks.invoke_commit();
+            assert!(!marks.get_question().is_empty());
+            assert!(!ui.get_dirty() && marks.get_cards().row_count() == 1);
+            marks.invoke_answer(answer);
+            pump();
+            assert!(!marks.get_replying());
+            assert_eq!(marks.get_cards().row_count(), cards);
+        }
+        assert_eq!(marks.get_cards().row_data(0).unwrap().text, "old");
+        let _ = ui.hide();
+    });
+}
+
+fn type_words(ui: &ViewerWindow, words: &str) {
+    for c in words.chars() {
+        key(ui, c);
+    }
 }
 
 #[test]
@@ -444,12 +569,27 @@ fn screenshots() {
             );
             marks.invoke_commit();
             assert_eq!(marks.get_cards().row_count(), OWN + 4);
+            let note = marks.get_selected();
+            marks.invoke_reply(note);
+            marks.set_draft(if rtl { "نعم، شامل" } else { "Yes, it does" }.into());
+            marks.invoke_commit();
+            marks.invoke_select(note);
+            marks.invoke_set_state(note, 3);
+            assert_eq!(marks.get_cards().row_count(), OWN + 5);
             let size = LogicalSize::new(1440., 900.);
             let scale_factor = 2.;
             ui.window()
                 .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
             ui.window().set_size(size.to_physical(scale_factor));
             ui.window().dispatch_event(WindowEvent::Resized { size });
+            // The list, from its last card up: the note and the reply to it.
+            pump();
+            ui.window().take_snapshot().unwrap();
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(if rtl { 130. } else { 1310. }, 400.),
+                delta_x: 0.,
+                delta_y: -2000.,
+            });
             for (theme, dark) in [("dark", true), ("light", false)] {
                 ui.set_dark(dark);
                 paper.set_choice(if dark { 1 } else { -1 });

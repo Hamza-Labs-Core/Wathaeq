@@ -49,7 +49,7 @@ impl fmt::Display for Error {
             Self::PageOutOfBounds { page, count } => {
                 write!(f, "page index {page} out of bounds (page count: {count})")
             }
-            Self::Cancelled => write!(f, "operation cancelled"),
+            Self::Cancelled => write!(f, "operation canceled"),
         }
     }
 }

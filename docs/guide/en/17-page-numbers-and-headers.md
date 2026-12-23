@@ -29,4 +29,4 @@ Numbers that were in the file when you opened it stay, and new ones do not repla
 
 ## Save
 
-They are in the document, not in a file, until you save. See [Save](10-save.md#save).
+They are in the document, not in a file, until you save. See [Save](10-save.md).
