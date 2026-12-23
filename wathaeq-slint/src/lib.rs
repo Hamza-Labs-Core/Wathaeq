@@ -19,6 +19,7 @@ mod markup;
 mod numbering;
 mod paper;
 mod parts;
+mod save_as;
 mod shared;
 mod sign;
 mod tabs;
@@ -26,6 +27,7 @@ mod tabs;
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub use parts::PartsWriter;
+pub use save_as::save_target;
 pub use shared::start_settings;
 pub use tabs::TabSet;
 pub mod update;
@@ -1213,6 +1215,14 @@ impl Session {
         &self.title
     }
 
+    /// The file has another name from now on. A title of its own stays.
+    pub(crate) fn renamed(&mut self, name: String) {
+        let own = self.doc.metadata().title.as_ref();
+        if own.is_none_or(|title| title.trim().is_empty()) {
+            self.title = name;
+        }
+    }
+
     /// Choose a screen palette. A negative palette id also allows artwork
     /// and scans. This never affects document, print or export options.
     pub fn set_reading_paper(&mut self, mode: i32) {
@@ -1992,6 +2002,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("theme", "Switch appearance", "تبديل المظهر", "", false),
     ("language", "Switch language", "تبديل اللغة", "", false),
     ("save", "Save", "حفظ", "Ctrl+S", false),
+    ("save-as", "Save As", "حفظ باسم", "Ctrl+Shift+S", false),
     ("undo", "Undo", "تراجع", "Ctrl+Z", false),
     ("redo", "Redo", "إعادة", "Ctrl+Y", false),
     ("inspector", "Inspector", "لوحة الخصائص", "", true),
@@ -2116,19 +2127,20 @@ pub fn palette_rows(
             return false;
         };
         (organize || !organize_only)
-            && (can_save || name != "save")
+            && (can_save || !matches!(name, "save" | "save-as"))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
     out
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 6] = [
+const TAB_COMMANDS: [&str; 7] = [
     "open",
     "close-tab",
     "next-tab",
     "previous-tab",
     "reopen-tabs",
+    "save-as",
     "split",
 ];
 
@@ -4250,11 +4262,22 @@ fn bind_session(
                         // Clear dirty ONLY after durable persistence succeeds!
                         s.mark_saved();
                         if let Some(file) = update::take_saved_as() {
+                            if save_target().is_some() {
+                                s.renamed(tabs::name(&file));
+                                w.set_doc_title(s.title().into());
+                            }
                             updater_binding.document_is(file);
                         }
                         sync_organizer_ui(w, &s);
                         w.set_error_text("".into());
                         w.set_status(msg.into());
+                        drop(s);
+                        if save_target().is_some() {
+                            let tabs = updater_binding.tabs.borrow().upgrade();
+                            if let Some(tabs) = tabs {
+                                tabs.refresh();
+                            }
+                        }
                     }
                     Err(err) => w.set_error_text(err.into()),
                 }

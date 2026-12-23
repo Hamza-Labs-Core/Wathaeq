@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wathaeq_core::logging::{default_log_dir, init_file_logging};
 use wathaeq_core::{
     classify_link, export_text_to_writer, extract_embedded_images, extract_pages, impose_for_print,
@@ -64,7 +64,7 @@ use wathaeq_slint::update::{
     validate_output_path_outside_install_dir,
 };
 use wathaeq_slint::{
-    after_update, window_with_tabs, ExportQuestion, ExportTarget, Session, ViewerWindow,
+    after_update, save_target, window_with_tabs, ExportQuestion, ExportTarget, Session, ViewerWindow,
 };
 
 /// The name of the app, for the title of a message box.
@@ -1934,17 +1934,18 @@ fn run() -> ExitCode {
     let limits = Limits::standalone();
     let arabic = asked_for_arabic(cli.lang.as_deref());
 
-    let make_save_sink = |base_path: PathBuf, rtl: bool| {
-        let copy = EditedCopy::new(base_path);
+    let make_save_sink = |base: Arc<Mutex<PathBuf>>, original: PathBuf, rtl: bool| {
+        let copy = EditedCopy::beside(base, original);
         move |pdf_bytes: Vec<u8>, compact: bool, extra_inputs: &[PathBuf]| {
             let install_dir = default_managed_install_dir();
-            let (out, redirected) = copy.save(
-                extra_inputs,
-                install_dir.as_deref(),
-                None,
-                rtl,
-                &pdf_bytes,
-            )?;
+            let install_dir = install_dir.as_deref();
+            let (out, redirected) = match save_target() {
+                Some(target) => {
+                    copy.save_as(&target, extra_inputs, install_dir, rtl, &pdf_bytes)?;
+                    (target, false)
+                }
+                None => copy.save(extra_inputs, install_dir, None, rtl, &pdf_bytes)?,
+            };
             saved_as(&out);
             let mode_tag = if compact { "compact" } else { "incremental" };
             let chosen_display = out.display();
@@ -1971,10 +1972,11 @@ fn run() -> ExitCode {
             })
         }
     };
-    let make_export_sink = |base_path: PathBuf, rtl: bool| {
+    let make_export_sink = |base: Arc<Mutex<PathBuf>>, rtl: bool| {
         move |img: wathaeq_render::ExportedPageImage,
               target: &ExportTarget|
               -> std::result::Result<String, String> {
+            let base_path = edited_copy::lock(&base).clone();
             let install_dir = default_managed_install_dir();
             let (out, redirected) = publish_safe_export_page_in_dir(
                 &base_path,
@@ -2003,9 +2005,10 @@ fn run() -> ExitCode {
             wathaeq_slint::start_settings(arabic),
             limits,
             move |path: PathBuf, doc_rtl| {
+                let base = Arc::new(Mutex::new(path.clone()));
                 (
-                    make_save_sink(path.clone(), doc_rtl),
-                    make_export_sink(path, doc_rtl),
+                    make_save_sink(Arc::clone(&base), path, doc_rtl),
+                    make_export_sink(base, doc_rtl),
                 )
             },
             open_files::remember,

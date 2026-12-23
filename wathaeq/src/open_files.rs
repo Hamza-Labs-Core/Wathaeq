@@ -2,11 +2,12 @@
 //! What tabs need from this computer: a dialog to choose files, and the list of files to open
 //! again the next time, kept only when the person asks for that.
 
-use crate::signing::own_file;
+use crate::{path_occupied, signing::own_file};
 use slint::{ComponentHandle, Weak};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wathaeq_core::write_atomic;
+use wathaeq_slint::update::{default_managed_install_dir, safe_default_output_dir};
 use wathaeq_slint::{TabSet, Tabs, ViewerWindow};
 
 /// More than this would not fit a row of tabs anyway.
@@ -32,12 +33,70 @@ fn pick(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
     });
 }
 
+/// Ask where to save the file that is showing, and save it there. The dialog of the system asks
+/// before it lets a file be replaced.
+fn save_as(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
+    let (Some(win), Some((from, name))) = (weak.upgrade(), tabs.name_to_save()) else {
+        return;
+    };
+    let folder = safe_default_output_dir(&name, default_managed_install_dir().as_deref());
+    let folder = std::path::absolute(&folder).unwrap_or(folder);
+    let title = if win.get_rtl() {
+        "حفظ باسم"
+    } else {
+        "Save As"
+    };
+    let dialog = rfd::AsyncFileDialog::new()
+        .set_parent(&win.window().window_handle())
+        .set_title(title)
+        .add_filter("PDF", &["pdf"])
+        .set_directory(folder)
+        .set_file_name(name.file_name().unwrap_or_default().to_string_lossy())
+        .save_file();
+    let (weak, tabs) = (weak.clone(), Rc::clone(tabs));
+    let _ = slint::spawn_local(async move {
+        let Some(file) = dialog.await else { return };
+        let Some(win) = weak.upgrade() else { return };
+        match as_pdf(file.path()) {
+            Ok(to) => tabs.save_as(&from, to),
+            Err(taken) => {
+                let taken = format!("\u{2068}{taken}\u{2069}");
+                let said = if win.get_rtl() {
+                    format!("يوجد ملف باسم {taken}. اختر اسمًا آخر.")
+                } else {
+                    format!("There is already a file named {taken}. Choose another name.")
+                };
+                win.set_error_text(said.into());
+            }
+        }
+    });
+}
+
+/// The chosen file, ending in `.pdf`. Not every dialog adds that, and then it has not asked about
+/// a file that already has the longer name, which is the error.
+fn as_pdf(chosen: &Path) -> Result<PathBuf, String> {
+    if chosen.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+        return Ok(chosen.to_path_buf());
+    }
+    let mut name = chosen.file_name().unwrap_or_default().to_os_string();
+    name.push(".pdf");
+    let path = chosen.with_file_name(&name);
+    if path_occupied(&path) {
+        return Err(name.to_string_lossy().into_owned());
+    }
+    Ok(path)
+}
+
 /// Let `win` ask for files, and say whether the last ones come back.
 pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
     tabs.set_reopen(own_file("open-files").is_some_and(|f| f.exists()));
     let weak = win.as_weak();
+    let ui = win.global::<Tabs>();
+    ui.set_can_save_as(true);
+    let (w, t) = (weak.clone(), Rc::clone(tabs));
+    ui.on_save_as(move || save_as(&w, &t));
     let tabs = Rc::clone(tabs);
-    win.global::<Tabs>().on_pick(move || pick(&weak, &tabs));
+    ui.on_pick(move || pick(&weak, &tabs));
 }
 
 /// Keep the open files for the next time, or forget them.
@@ -90,6 +149,19 @@ fn read(file: &Path) -> Option<(Vec<PathBuf>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_name_ends_in_pdf_without_replacing_anything() {
+        let folder = std::env::temp_dir().join(format!("wathaeq-names-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("عقد.pdf"), "").unwrap();
+        let name = |name: &str| as_pdf(&folder.join(name));
+        assert_eq!(name("عقد.pdf"), Ok(folder.join("عقد.pdf")));
+        assert_eq!(name("b.PDF"), Ok(folder.join("b.PDF")));
+        assert_eq!(name("v1.2"), Ok(folder.join("v1.2.pdf")));
+        assert_eq!(name("عقد"), Err("عقد.pdf".to_string()));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn open_files_come_back_only_when_kept() {

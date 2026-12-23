@@ -45,6 +45,7 @@
 | <kbd>Ctrl+Z</kbd> | تراجع |
 | <kbd>Ctrl+Y</kbd>، <kbd>Ctrl+Shift+Z</kbd> | إعادة |
 | <kbd>Ctrl+S</kbd> | حفظ |
+| <kbd>Ctrl+Shift+S</kbd> | حفظ باسم |
 | <kbd>Ctrl</kbd> مع النقر | إضافة صفحة إلى التحديد أو إخراجها منه |
 | <kbd>Shift</kbd> مع النقر | تحديد كل الصفحات من آخر صفحة نقرت عليها |
 

@@ -174,7 +174,9 @@ export component ViewerWindow inherits Window {
         if e.text == Key.Tab || e.text == Key.Backtab {
             return Tabs.run(e.modifiers.shift || e.text == Key.Backtab ? "previous-tab" : "next-tab");
         }
-        if e.modifiers.shift { return false; }
+        if e.modifiers.shift {
+            return (e.text == "s" || e.text == "S" || e.text == "س") && Tabs.can-save-as && Tabs.run("save-as");
+        }
         if e.text == "o" || e.text == "خ" { return Tabs.run("open"); }
         if e.text == "w" || e.text == "ص" { return Tabs.run("close-tab"); }
         return false;
@@ -534,6 +536,8 @@ export component ViewerWindow inherits Window {
                 standalone: true;
                 can-open: Tabs.available;
                 open-file => { Tabs.pick(); }
+                can-save-as: Tabs.can-save-as && root.can-save;
+                save-as => { Tabs.save-as(); }
                 width: 100%;
                 height: 100%;
                 hosted-chrome: root.custom-chrome;

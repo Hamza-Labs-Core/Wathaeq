@@ -45,6 +45,7 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+Z</kbd> | Undo |
 | <kbd>Ctrl+Y</kbd>, <kbd>Ctrl+Shift+Z</kbd> | Redo |
 | <kbd>Ctrl+S</kbd> | Save |
+| <kbd>Ctrl+Shift+S</kbd> | Save As |
 | <kbd>Ctrl</kbd> + click | Add a page to the selection, or take it out |
 | <kbd>Shift</kbd> + click | Select all pages from the last one you clicked |
 
