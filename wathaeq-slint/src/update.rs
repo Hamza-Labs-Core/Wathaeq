@@ -1607,11 +1607,11 @@ fn run_platform_handoff(
     Ok(())
 }
 
-/// Shared updater state bound once to a [`ViewerWindow`] by the single production
-/// window constructor.
 /// Shows how the exports of one file ended.
 pub(crate) type Drain = Rc<dyn Fn()>;
 
+/// Shared updater state bound once to a [`ViewerWindow`] by the single production
+/// window constructor.
 pub(crate) struct WindowUpdaterBinding {
     pub(crate) installing_flag: Arc<AtomicBool>,
     pub(crate) active_exports: Arc<AtomicUsize>,
