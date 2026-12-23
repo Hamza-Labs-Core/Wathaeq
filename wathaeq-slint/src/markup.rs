@@ -5,6 +5,7 @@
 use super::{
     page_rect_to_view,
     save_as::{take_chosen, with_target, SaveTarget},
+    selection::{Span, MOST_PAGES},
     view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session, Signing,
     ViewerWindow,
 };
@@ -124,6 +125,17 @@ fn kind_id(kind: MarkKind) -> i32 {
 
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+fn new_mark(kind: MarkKind, quads: Vec<Quad>, color: [u8; 3], author: &str) -> NewMark {
+    NewMark {
+        kind,
+        quads,
+        color,
+        text: String::new(),
+        author: author.trim().to_string(),
+        date: pdf_date(),
+    }
 }
 
 impl Session {
@@ -256,12 +268,15 @@ impl Session {
         })
     }
 
-    /// The page and text range a tool applies to without the pointer: the selection, or the
+    /// The text a tool applies to without the pointer: the selection, or the
     /// search result being shown.
-    fn markable(&self) -> Option<(usize, usize, usize)> {
+    fn markable(&self) -> Option<Span> {
         self.selection.or_else(|| {
             let m = self.matches.get(self.active_match?)?;
-            Some((m.page, m.start, m.end))
+            Some(Span {
+                from: (m.page, m.start),
+                to: (m.page, m.end),
+            })
         })
     }
 
@@ -282,17 +297,9 @@ impl Session {
             .iter()
             .map(|r| self.doc.display_quad(page, *r))
             .collect::<Result<Vec<Quad>>>()?;
-        let id = self.edit.add_mark(
-            page,
-            NewMark {
-                kind,
-                quads,
-                color,
-                text: String::new(),
-                author: author.trim().to_string(),
-                date: pdf_date(),
-            },
-        )?;
+        let id = self
+            .edit
+            .add_mark(page, new_mark(kind, quads, color, author))?;
         self.markup.selected = Some(id);
         Ok(id)
     }
@@ -304,24 +311,42 @@ impl Session {
         color: [u8; 3],
         author: &str,
     ) -> Result<Option<MarkId>> {
-        let Some((page, start, end)) = self.markable() else {
+        let Some(span) = self.markable() else {
             return Ok(None);
         };
-        let text = self.doc.page_text(page)?;
-        let rects: Vec<Rect> = text
-            .selection_rects(start..end)
-            .into_iter()
-            .filter(|r| r.w > 0.0 && r.h > 0.0)
-            .collect();
-        let excerpt = shorten(text.slice(start..end));
-        if rects.is_empty() {
-            return Ok(None);
+        if span.pages().count() > MOST_PAGES {
+            return Err(Error::BudgetExceeded(format!(
+                "text of more than {MOST_PAGES} pages was selected"
+            )));
         }
-        let id = self.add_comment(page, kind, &rects, color, author)?;
-        self.markup.excerpts.insert(id, excerpt);
-        self.selection = None;
-        self.selection_anchor = None;
-        Ok(Some(id))
+        let mut marks = Vec::new();
+        let mut excerpts = Vec::new();
+        for page in span.pages() {
+            let text = self.doc.page_text(page)?;
+            let Some(range) = span.on(page, text.text.len()) else {
+                continue;
+            };
+            let quads = text
+                .selection_rects(range.clone())
+                .into_iter()
+                .filter(|r| r.w > 0.0 && r.h > 0.0)
+                .map(|r| self.doc.display_quad(page, r))
+                .collect::<Result<Vec<Quad>>>()?;
+            if !quads.is_empty() {
+                marks.push((page, new_mark(kind, quads, color, author)));
+                excerpts.push(shorten(text.slice(range)));
+            }
+        }
+        // One step to undo, also over several pages.
+        let ids = self.edit.add_marks(marks)?;
+        let first = ids.first().copied();
+        if first.is_some() {
+            self.markup.excerpts.extend(ids.into_iter().zip(excerpts));
+            self.markup.selected = first;
+            self.selection = None;
+            self.selection_anchor = None;
+        }
+        Ok(first)
     }
 
     /// Mark the area between two points of the turned view.
@@ -698,6 +723,12 @@ fn replies_gone(n: usize, rtl: bool) -> String {
 fn failure(err: &Error, rtl: bool) -> String {
     match err {
         Error::EncryptionUnsupported(_) => refusal(EditNotice::Protected, rtl).to_string(),
+        Error::BudgetExceeded(_) if rtl => {
+            format!("النص المحدد طويل جدًا. حدد {MOST_PAGES} صفحة على الأكثر في المرة الواحدة.")
+        }
+        Error::BudgetExceeded(_) => {
+            format!("That is too much text to mark at once. Select {MOST_PAGES} pages at most.")
+        }
         _ if rtl => "تعذّر تغيير التعليقات في هذا الملف.".to_string(),
         _ => format!("The comments in this file couldn't be changed ({err})."),
     }

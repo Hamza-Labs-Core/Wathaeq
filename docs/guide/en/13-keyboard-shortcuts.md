@@ -17,7 +17,7 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+2</kbd> | Two pages side by side, or one |
 | <kbd>Ctrl+R</kbd> | Rotate view clockwise |
 | <kbd>Ctrl+Shift+R</kbd> | Rotate view counter-clockwise |
-| <kbd>Ctrl+A</kbd> | Select all the text of the page |
+| <kbd>Ctrl+A</kbd> | Select all the text of the page. Again: the text of every page |
 | <kbd>Ctrl+C</kbd> | Copy |
 | <kbd>Esc</kbd> | Close the protection details, or cancel a link |
 

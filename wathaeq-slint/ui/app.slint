@@ -302,6 +302,10 @@ export component ViewerWindow inherits Window {
     callback scrolled <=> view.scrolled;
     callback select <=> view.select;
     callback select-all <=> view.select-all;
+    callback select-far <=> view.select-far;
+    callback select-document <=> view.select-document;
+    // The text of many pages was read for the clipboard.
+    callback text-read();
     callback copy <=> view.copy;
     callback copy-text(string);
     callback copy-version();
