@@ -42,7 +42,7 @@ Wathaeq cannot save an encrypted file as an encrypted file. **Save** shows an er
 
 ## Close the file
 
-With unsaved changes, a bar asks **Save your changes before closing?**
+With unsaved changes, a bar asks **Save your changes to “name.pdf” before closing?** with the name of your file.
 
 - **Save** saves the document, then closes the window. If the save does not work, the window stays open and shows the reason.
 - **Don't save** closes the window without your changes.
