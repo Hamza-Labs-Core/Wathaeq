@@ -1,0 +1,11 @@
+{
+  "worse": {
+    "مستشفى [Outlook] -9.75 86 USD": "Both versions read this Word table row from the left. The new one also joins the split word مستشفى, which moves it away from the printed order without losing anything."
+  },
+  "lost": {
+    "Contact: هدى": "Word draws the second name beside \"Contact:\" and gives no sign of the direction. The old hit was the wrong half of the name; the new version reads the phone number whole.",
+    "وWindows": "An accidental hit: the old version read this line back to front.",
+    "وWindows 11": "An accidental hit: the old version read this line back to front.",
+    "64 18": "An accidental hit across two table cells in a line the old version read back to front."
+  }
+}

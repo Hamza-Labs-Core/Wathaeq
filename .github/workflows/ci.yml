@@ -47,6 +47,39 @@ jobs:
             ${{ runner.temp }}/website/detail-??-*.png
           if-no-files-found: error
       - run: cargo clippy --release --locked -j 4 --workspace --all-targets -- -D warnings
+  reading-order:
+    # No line of the sample PDFs may read worse than on the target branch.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the reader of both versions
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add ../base "$BASE"
+          for tree in ../base "$PWD"; do
+            mkdir -p "$tree/wathaeq-core/examples" ../bin
+            cp .github/reading-order/read.rs "$tree/wathaeq-core/examples/"
+            (cd "$tree" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --release --locked -j 4 -p wathaeq-core --example read)
+            cp target/release/examples/read "../bin/read-$([ "$tree" = ../base ] && echo main || echo new)"
+          done
+      - name: Compare
+        run: |
+          mkdir ../corpus && tar -xJf .github/reading-order/corpus.tar.xz -C ../corpus
+          python3 .github/reading-order/compare.py ../bin/read-main ../bin/read-new ../corpus
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: reading-order
+          path: reading-order.md
   wasm32-check:
     runs-on: ubuntu-latest
     steps:
