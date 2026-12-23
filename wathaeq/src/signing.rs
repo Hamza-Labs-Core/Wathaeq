@@ -8,19 +8,7 @@ use wathaeq_slint::{Signing, ViewerWindow};
 
 /// A file of this app's own on this computer.
 pub(crate) fn own_file(name: &str) -> Option<PathBuf> {
-    let folder = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    let base = if cfg!(windows) {
-        folder("LOCALAPPDATA")?
-    } else if cfg!(target_os = "macos") {
-        folder("HOME")?.join("Library").join("Application Support")
-    } else {
-        folder("XDG_DATA_HOME").or_else(|| Some(folder("HOME")?.join(".local").join("share")))?
-    };
-    Some(base.join("Wathaeq").join(name))
+    Some(wathaeq_slint::data_folder()?.join(name))
 }
 
 fn pick(weak: &Weak<ViewerWindow>) {

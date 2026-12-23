@@ -4,7 +4,7 @@
 // of it.
 import { LineEdit, ListView, TextEdit } from "std-widgets.slint";
 import {
-    Tokens, Icon, IconShape, IconButton, Tooltip,
+    Tokens, Icon, IconShape, IconButton, Tooltip, TooltipState,
     AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons,
 } from "@maktab-kit/kit.slint";
 import { Across, Answers } from "across.slint";
@@ -589,13 +589,15 @@ export component CommentsPanel inherits Rectangle {
                 // A reply stays here until something else is done, so that Tab reaches its buttons.
                 changed has-focus => { if !self.has-focus && !Markup.replying { Markup.commit(); } }
             }
-            // The keys of the page do not reach these buttons, so Escape is answered here.
+            // The keys of the page do not reach these buttons, so Escape is answered here, before
+            // the button: that would only close its own tooltip, which Tab opens at once.
             if Markup.replying: FocusScope {
                 height: 28px;
                 focus-on-click: false;
                 focus-on-tab-navigation: false;
-                key-pressed(e) => {
+                capture-key-pressed(e) => {
                     if e.text == Key.Escape {
+                        TooltipState.hide();
                         Markup.leave-reply();
                         root.done();
                         return accept;

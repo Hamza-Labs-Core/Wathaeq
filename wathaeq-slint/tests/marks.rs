@@ -376,9 +376,12 @@ fn a_comment_is_answered_and_marked_as_done() {
                 pump();
                 assert!(marks.get_replying() && marks.get_cards().row_count() == OWN + 2);
                 assert_eq!(marks.get_draft(), "not this");
+                // One press is enough, although the button shows its name in a tooltip.
                 key(&ui, Key::Escape);
                 pump();
-                assert!(!marks.get_replying() && marks.get_cards().row_count() == OWN + 2);
+                let (draft, count) = (marks.get_draft(), marks.get_cards().row_count());
+                assert!(!marks.get_replying(), "still replying: {draft:?}, {count} cards");
+                assert_eq!(count, OWN + 2, "the reply was kept: {draft:?}");
                 assert_eq!(marks.get_selected(), OWN as i32);
                 // The page has the keyboard again: its Escape lets the comment go.
                 marks.set_tool(0);
