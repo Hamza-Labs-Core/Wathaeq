@@ -64,7 +64,7 @@ fn both_passwords_open_the_file_and_nothing_shows_without_them() {
                 let doc = open(&saved, Some(right)).unwrap();
                 assert_eq!(texts(&doc), texts(&before));
                 assert_eq!(doc.metadata().pdf_version, "1.7");
-                assert_eq!(doc.metadata().has_title, before.metadata().has_title);
+                assert_eq!(doc.metadata().title, before.metadata().title);
                 let encryption = &doc.security_report().encryption;
                 assert_eq!(encryption.cipher.as_deref(), Some("AES-256"));
                 assert!(encryption.encrypted && !encryption.weak_cipher);
