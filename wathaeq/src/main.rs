@@ -30,6 +30,7 @@
 
 mod edited_copy;
 mod open_files;
+mod parts;
 mod signing;
 
 use edited_copy::EditedCopy;
@@ -2022,6 +2023,7 @@ fn run() -> ExitCode {
             Ok((win, tabs)) => {
                 signing::wire(&win);
                 open_files::wire(&win, &tabs);
+                tabs.set_parts_writer(Arc::new(parts::BesideSource));
                 let shown = Rc::downgrade(&tabs);
                 ask_before_replacing_images(&win, move || shown.upgrade()?.path());
                 win.set_app_menu(cfg!(target_os = "macos"));
@@ -2044,9 +2046,11 @@ fn run() -> ExitCode {
             Err(code) => return code,
         };
         // What an update closed comes back in any case, the other files only if that was asked.
+        // Read before any file opens, because that writes the list again.
+        let last_time = open_files::last_time();
         if reopen.is_some() || failed {
-            after_update(&win, &tabs, reopen, failed);
-        } else if let Some((paths, current)) = open_files::last_time() {
+            after_update(&win, &tabs, reopen, failed, last_time);
+        } else if let Some((paths, current)) = last_time {
             tabs.restore(paths, current);
         }
         return show(&win);
@@ -2061,7 +2065,7 @@ fn run() -> ExitCode {
         }
     };
 
-    let password = cli.password.as_deref().unwrap_or("");
+    let password = cli.password.as_deref();
 
     if let Some(out_png) = cli.render_png {
         if let Err(err) = check_output_not_in_install_dir(&out_png) {
@@ -2074,7 +2078,7 @@ fn run() -> ExitCode {
             eprintln!("Refusing to overwrite input PDF with PNG output");
             return ExitCode::from(2);
         }
-        let doc = match Document::open_with_password(bytes, password, limits) {
+        let doc = match Document::open_with(bytes, password, limits) {
             Ok(d) => d,
             Err(err) => {
                 tracing::error!(%err, "failed to open PDF for PNG render");
@@ -2142,7 +2146,7 @@ fn run() -> ExitCode {
         .unwrap_or("Document.pdf")
         .to_string();
 
-    let session = match Session::open_with_password(bytes, password, limits, filename) {
+    let session = match Session::open_with(bytes, password, limits, filename) {
         Ok(session) => Some(session),
         Err(Error::PasswordRequired) => None,
         Err(err) => {

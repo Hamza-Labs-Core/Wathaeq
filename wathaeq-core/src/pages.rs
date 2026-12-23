@@ -1493,7 +1493,16 @@ impl DocumentPatch {
                 .filter_map(|sid| pos_by_slot.get(sid).copied())
                 .collect();
             match layer {
-                OverlayLayer::HeaderFooter(cfg) => cfg.pages = Some(resolved),
+                OverlayLayer::HeaderFooter(cfg) => {
+                    // The first number stays with the first page that has one, whatever comes or
+                    // goes before it.
+                    let before = cfg.pages.as_ref().and_then(|p| p.iter().min());
+                    if let (Some(&before), Some(&now)) = (before, resolved.iter().min()) {
+                        let first = cfg.start_page_num.wrapping_add(before);
+                        cfg.start_page_num = first.wrapping_sub(now);
+                    }
+                    cfg.pages = Some(resolved);
+                }
                 OverlayLayer::Watermark(cfg) => cfg.pages = Some(resolved),
                 OverlayLayer::Bates(cfg) => cfg.pages = Some(resolved),
             }
@@ -1547,7 +1556,8 @@ pub struct EditSession {
 impl EditSession {
     /// Start a new non-destructive editing session from raw PDF bytes under `limits`.
     pub fn open(bytes: Vec<u8>, limits: Limits) -> Result<Self> {
-        Self::open_with_password(bytes, "", limits)
+        let doc = Arc::new(Document::open(bytes.clone(), limits)?);
+        Self::try_from_document(doc, bytes)
     }
 
     /// Start a new non-destructive editing session from raw PDF bytes with `password`.

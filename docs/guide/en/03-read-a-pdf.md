@@ -33,7 +33,7 @@ Click **Sidebar** to show or hide the side pane.
 1. Drag over the text to select it.
 2. Press <kbd>Ctrl+C</kbd> or click **Copy**. The text goes to the clipboard as plain text.
 
-Check the text after you paste it. Some Arabic words can come out with their letters in the wrong order, and on a page with columns the lines of the columns can be mixed.
+Check the text after you paste it. Some Arabic words can come out with their letters in the wrong order, an amount such as "250 USD" can come out as "USD 250", and on a page with columns the lines of the columns can be mixed.
 
 Press <kbd>Ctrl+A</kbd> to select all the text of the page.
 

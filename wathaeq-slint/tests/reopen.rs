@@ -182,7 +182,7 @@ fn state(ui: &ViewerWindow) -> String {
     format!(
         "{:?} [{}] file=[{}] pages={} page={} into={:.0} zoom={} turned={} single={} dark={} \
          rtl={} paper={} all={} selected=[{}] locked={} dirty={} asked={} waits={} frozen={} \
-         two={}/{}/{} tabs=[{}] tab={} question=[{}] error=[{}]",
+         two={}/{}/{} tabs=[{}] tab={} question=[{}] typed=[{}] error=[{}]",
         ui.get_update_phase(),
         ui.get_update_message(),
         ui.get_doc_title(),
@@ -208,6 +208,7 @@ fn state(ui: &ViewerWindow) -> String {
         names.join("|"),
         tabs.get_current(),
         words.unwrap_or_default(),
+        ui.global::<Forms>().get_draft(),
         ui.get_error_text(),
     )
 }
@@ -828,6 +829,32 @@ fn a_tab_with_words_that_do_not_fit_does_not_stall_the_update() {
     app.until("a", &["Blocked", "frozen=false"]);
     app.until("b", &["tab=0 ", "asked=false"]);
     app.all_open();
+    // Let go, but the update is cancelled at the next tab: the words are still there.
+    app.tell("a", "retry");
+    app.until("b", &["tab=0 ", "asked=true"]);
+    app.tell("b", "discard");
+    app.until("b", &["tab=1 ", "asked=true"]);
+    app.tell("b", "cancel");
+    app.until("a", &["Blocked", "frozen=false"]);
+    app.until("b", &["tab=1 ", "asked=false"]);
+    app.tell("b", "tab 0");
+    app.until("b", &["tab=0 ", "typed=[soon]"]);
+    app.all_open();
+    // The same from the other tab, which nobody left in between.
+    app.tell("a", "retry");
+    app.until("b", &["tab=0 ", "asked=true"]);
+    app.tell("b", "discard");
+    app.until("b", &["tab=1 ", "asked=true"]);
+    app.tell("b", "cancel");
+    app.until("a", &["Blocked", "frozen=false"]);
+    app.until("b", &["tab=1 ", "asked=false"]);
+    app.tell("a", "retry");
+    app.until("b", &["tab=1 ", "asked=true"]);
+    app.tell("b", "discard");
+    app.until("b", &["tab=0 ", "asked=true", "typed=[soon]"]);
+    app.tell("b", "cancel");
+    app.until("a", &["Blocked", "frozen=false"]);
+    app.until("b", &["tab=0 ", "asked=false", "typed=[soon]"]);
     // Letting them go does not keep the update from the next tab.
     app.tell("a", "retry");
     app.until("b", &["tab=0 ", "asked=true"]);

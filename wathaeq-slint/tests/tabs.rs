@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
-    window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, ExportQuestion, ExportTarget,
-    Forms, Markup, TabItem, Tabs, ViewerWindow,
+    after_update, window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, ExportQuestion,
+    ExportTarget, Forms, Markup, Splitting, TabItem, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -106,6 +106,10 @@ fn every_tab_keeps_its_own_changes_and_place() {
         assert!(!ui.get_dirty() && !ui.get_can_undo());
         assert!(!ui.global::<Forms>().get_available());
         assert!(items(&ui)[0].unsaved && !items(&ui)[1].unsaved);
+        // Page numbers typed for one file say nothing about another.
+        let splitting = ui.global::<Splitting>();
+        splitting.set_pages("2-3".into());
+        splitting.set_lists("1; 2-3".into());
         ui.invoke_jump(3, 0.);
         ui.set_zoom(0.5);
         settle(ui.window());
@@ -117,6 +121,7 @@ fn every_tab_keeps_its_own_changes_and_place() {
             ("form.pdf", 0.)
         );
         assert_eq!(filled(&ui), "Sara");
+        assert!(splitting.get_pages().is_empty() && splitting.get_lists().is_empty());
         assert!(ui.get_dirty());
         ui.invoke_organize_undo();
         assert_eq!(filled(&ui), "");
@@ -268,6 +273,58 @@ fn a_tab_on_a_missing_drive_waits_for_it() {
         tabs.select(0);
         assert_eq!(titles(&ui), ["away.pdf", "book.pdf"]);
         assert_eq!(ui.global::<Tabs>().get_current(), 1);
+        let _ = ui.hide();
+
+        // Every file is tried before the window stays empty.
+        let (away, book) = (drive.join("away.pdf"), folder.0.join("book.pdf"));
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.restore(vec![book, away, folder.0.join("deleted.pdf")], 1);
+        settle(ui.window());
+        assert_eq!(titles(&ui), ["book.pdf", "away.pdf"]);
+        assert_eq!(ui.global::<Tabs>().get_current(), 0);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_failed_update_keeps_the_files_for_the_next_time() {
+    on_ui_thread(|| {
+        let folder = Folder::new("failed-update");
+        let (book, form) = (folder.book("book.pdf"), folder.form("form.pdf"));
+        let more = folder.book("more.pdf");
+        let files = vec![book.clone(), form.clone()];
+        let lost = "Some documents could not be reopened after the update.";
+
+        // Nothing came back from the update.
+        let (ui, tabs, _, kept) = common::tabbed(false);
+        tabs.set_reopen(true);
+        after_update(&ui, &tabs, None, true, Some((files.clone(), 1)));
+        settle(ui.window());
+        assert_eq!(titles(&ui), ["book.pdf", "form.pdf"]);
+        assert_eq!(ui.global::<Tabs>().get_current(), 1);
+        assert_eq!(ui.get_error_text(), lost);
+        tabs.open(more.clone());
+        let all = vec![book.clone(), form.clone(), more];
+        assert_eq!(*kept.borrow(), Some((all, 2)));
+        let _ = ui.hide();
+
+        // One file came back without the others.
+        let (ui, tabs, _, kept) = common::tabbed(false);
+        let back = (form.clone(), " tabs-lost next-time".to_string());
+        after_update(&ui, &tabs, Some(back), false, Some((files.clone(), 0)));
+        settle(ui.window());
+        assert_eq!(titles(&ui), ["form.pdf", "book.pdf"]);
+        assert_eq!(ui.global::<Tabs>().get_current(), 0);
+        assert_eq!(*kept.borrow(), Some((vec![form.clone(), book], 0)));
+        let _ = ui.hide();
+
+        // The list of another window stays its own.
+        let (ui, tabs, _, kept) = common::tabbed(false);
+        let back = (form, " tabs-lost".to_string());
+        after_update(&ui, &tabs, Some(back), false, Some((files, 0)));
+        settle(ui.window());
+        assert_eq!(titles(&ui), ["form.pdf"]);
+        assert!(kept.borrow().is_none());
         let _ = ui.hide();
     });
 }

@@ -26,7 +26,7 @@ These things do not work in this version of Wathaeq.
 
 ## Export
 
-- **Export to text, split a file, headers and footers, and print layouts.** These are not in the window. They are commands for the terminal: `wathaeq export-text`, `wathaeq split`, `wathaeq header-footer`, `wathaeq impose`, and others. Type `wathaeq --help` to list them.
+- **Export to text and print layouts.** These are not in the window. They are commands for the terminal: `wathaeq export-text`, `wathaeq impose`, and others. Type `wathaeq --help` to list them.
 
 ## Other
 

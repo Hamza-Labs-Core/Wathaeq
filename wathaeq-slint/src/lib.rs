@@ -16,13 +16,16 @@ mod close;
 mod forms;
 mod layout;
 mod markup;
+mod numbering;
 mod paper;
+mod parts;
 mod read;
 mod sign;
 mod tabs;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
+pub use parts::PartsWriter;
 pub use tabs::TabSet;
 pub mod update;
 
@@ -433,8 +436,7 @@ impl Session {
 
     /// Open a PDF document with explicit `limits` and display filename/title.
     pub fn open_with_limits(bytes: Vec<u8>, limits: Limits, filename: String) -> Result<Self> {
-        let doc = Arc::new(Document::open(bytes.clone(), limits)?);
-        Ok(Self::from_document(doc, bytes, filename))
+        Self::open_with(bytes, None, limits, filename)
     }
 
     /// Open a password-protected or unprotected PDF document with explicit `password` and `limits`.
@@ -444,7 +446,17 @@ impl Session {
         limits: Limits,
         filename: String,
     ) -> Result<Self> {
-        let doc = Arc::new(Document::open_with_password(bytes.clone(), password, limits)?);
+        Self::open_with(bytes, Some(password), limits, filename)
+    }
+
+    /// Open a PDF document with a password if there is one.
+    pub fn open_with(
+        bytes: Vec<u8>,
+        password: Option<&str>,
+        limits: Limits,
+        filename: String,
+    ) -> Result<Self> {
+        let doc = Arc::new(Document::open_with(bytes.clone(), password, limits)?);
         Ok(Self::from_document(doc, bytes, filename))
     }
 
@@ -1982,6 +1994,20 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("undo", "Undo", "تراجع", "Ctrl+Z", false),
     ("redo", "Redo", "إعادة", "Ctrl+Y", false),
     ("inspector", "Inspector", "لوحة الخصائص", "", true),
+    (
+        "page-numbers",
+        "Page numbers, headers and footers",
+        "أرقام الصفحات والترويسات والتذييلات",
+        "",
+        false,
+    ),
+    (
+        "split",
+        "Extract pages or split the file",
+        "استخراج صفحات أو تقسيم الملف",
+        "",
+        false,
+    ),
     ("save-mode", "Compact save", "حفظ مضغوط", "", true),
     (
         "rotate-pages-cw",
@@ -2096,12 +2122,13 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 5] = [
+const TAB_COMMANDS: [&str; 6] = [
     "open",
     "close-tab",
     "next-tab",
     "previous-tab",
     "reopen-tabs",
+    "split",
 ];
 
 /// [`palette_rows`] over all of the viewer's commands.
@@ -2299,17 +2326,21 @@ where
         + 'static,
 {
     let (win, tabs) = window_with_tabs(rtl, limits, make_sinks, |_| {})?;
-    after_update(&win, &tabs, reopen, failed);
+    after_update(&win, &tabs, reopen, failed, None);
     Ok(win)
 }
 
-/// Bring back the files an update closed, and say when some did not come back.
+/// Bring back the files an update closed, and say when some did not come back. `last_time` are the
+/// files to open again the next time. They come back too if the update lost its own list.
 pub fn after_update(
     win: &ViewerWindow,
     tabs: &Rc<TabSet>,
     reopen: Option<(PathBuf, String)>,
     failed: bool,
+    last_time: Option<(Vec<PathBuf>, usize)>,
 ) {
+    // Without a window that came back, this is a start like any other.
+    let mut use_last_time = true;
     let (mut gone, mut failed) = (Vec::new(), failed);
     if let Some((file, view)) = reopen {
         let left = update::read_left(file, view).unwrap_or_else(|| {
@@ -2320,9 +2351,16 @@ pub fn after_update(
         failed |= window.contains(update::TABS_LOST);
         // The language and theme first: a file that is gone leaves an empty window with them.
         update::restore_window(win, &window);
-        tabs.set_reopen(window.ends_with(update::NEXT_TIME));
+        if !window.is_empty() {
+            let next_time = window.ends_with(update::NEXT_TIME);
+            tabs.set_reopen(next_time);
+            use_last_time = next_time && window.contains(update::TABS_LOST);
+        }
         gone = tabs.come_back(left);
         update::restore_window(win, &window);
+    }
+    if let Some((paths, current)) = last_time.filter(|_| failed && use_last_time) {
+        tabs.restore_others(paths, current);
     }
     if failed || !gone.is_empty() {
         win.set_error_text(update::not_reopened(&gone, win.get_rtl()).into());
@@ -4240,6 +4278,7 @@ fn bind_session(
         })
     };
     layout::bind(win, &state);
+    numbering::bind(win, &state, &refresh_reader, &installing_flag);
     read::bind(win, &state);
     markup::bind(
         win,

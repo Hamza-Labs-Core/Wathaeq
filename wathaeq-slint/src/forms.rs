@@ -17,7 +17,7 @@ use wathaeq_core::{
 };
 
 /// Letters the file's own fonts do not have, such as Arabic, are drawn with this one.
-fn font() -> &'static Arc<[u8]> {
+pub(crate) fn font() -> &'static Arc<[u8]> {
     static FONT: OnceLock<Arc<[u8]>> = OnceLock::new();
     FONT.get_or_init(|| Arc::from(wathaeq_core::ARABIC_FONT))
 }
@@ -33,6 +33,8 @@ pub(crate) struct FormState {
     focused: Option<usize>,
     /// The field whose text is being typed, and the text it was last given.
     edited: Option<(FieldId, String)>,
+    /// Words that do not fit their field, and its place, while another file shows.
+    aside: Option<(usize, String)>,
     /// One lasting model per page, so a box keeps the keyboard when its value changes.
     boxes: Boxes,
 }
@@ -653,6 +655,24 @@ fn month(y: i32, m: i32, rtl: bool) -> FormMonth {
     }
 }
 
+/// Keep words that do not fit their field until this file shows again.
+pub(crate) fn set_aside(win: &ViewerWindow, session: &mut Session) {
+    let words = win.global::<Forms>().get_draft().to_string();
+    let place = session.forms.focused.filter(|p| {
+        session
+            .field_at(*p)
+            .is_some_and(|(f, _)| typed(f) && f.text != words)
+    });
+    session.forms.aside = place.map(|place| (place, words));
+}
+
+impl Session {
+    /// Whether words that do not fit their field wait for this file to show again.
+    pub(crate) fn has_words_aside(&self) -> bool {
+        self.forms.aside.is_some()
+    }
+}
+
 /// Wire the form of `win` to its session.
 pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Filler> {
     let filler = Rc::new(Filler {
@@ -812,6 +832,14 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
     s.forms.focused = None;
     s.forms.edited = None;
     sync(win, &mut s);
+    // Only the words that were typed in this file come back.
+    if let Some((place, words)) = s.forms.aside.take() {
+        if s.field_at(place).is_some_and(|(f, _)| typed(f)) {
+            s.forms.focused = Some(place);
+            show_focused(win, &mut s);
+            ui.set_draft(words.into());
+        }
+    }
     drop(s);
     filler
 }
