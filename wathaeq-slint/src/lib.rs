@@ -778,11 +778,11 @@ impl Session {
     pub fn organize_insert_pdf_bytes(
         &mut self,
         bytes: Vec<u8>,
-        password: &str,
+        password: Option<&str>,
         pages: Option<&[usize]>,
         at: usize,
     ) -> Result<usize> {
-        let src = Arc::new(Document::open_with_password(
+        let src = Arc::new(Document::open_with(
             bytes,
             password,
             self.edit.limits(),
@@ -3891,11 +3891,11 @@ fn bind_session(
                     if bytes.starts_with(b"%PDF-") {
                         let range_t = range_str.as_str().trim();
                         if range_t.is_empty() {
-                            s.organize_insert_pdf_bytes(bytes, "", None, insert_at)
+                            s.organize_insert_pdf_bytes(bytes, None, None, insert_at)
                         } else {
                             let tmp = Document::open(bytes.clone(), limits)?;
                             let parsed = parse_page_list_ordered(range_t, tmp.page_count())?;
-                            s.organize_insert_pdf_bytes(bytes, "", Some(&parsed), insert_at)
+                            s.organize_insert_pdf_bytes(bytes, None, Some(&parsed), insert_at)
                         }
                     } else {
                         s.organize_insert_image_bytes(&bytes, insert_at).map(|()| 1)
