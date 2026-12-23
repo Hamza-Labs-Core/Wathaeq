@@ -363,16 +363,21 @@ fn arabic_starts_from_the_right() {
             assert!(before(sidebar, search));
             assert!(before(search, name("About Wathaeq", "حول وثائق")));
             assert!(before(
-                name("Previous page", "الصفحة السابقة"),
-                name("Next page", "الصفحة التالية")
+                name("Previous page (PgUp)", "الصفحة السابقة (PgUp)"),
+                name("Next page (PgDn)", "الصفحة التالية (PgDn)")
             ));
 
             ui.set_organize_mode(true);
             pump();
-            assert!(before(name("Select pages", "تحديد صفحات"), name("Undo", "تراجع")));
-            assert!(before(name("Undo", "تراجع"), name("Save", "حفظ")));
+            let undo = name("Undo (Ctrl+Z)", "تراجع (Ctrl+Z)");
+            assert!(before(name("Select pages", "تحديد صفحات"), undo));
+            assert!(before(undo, name("Redo (Ctrl+Y)", "إعادة (Ctrl+Y)")));
             let (left, y, width) = widest(ui.window(), name("Opacity", "درجة العتامة"));
             assert!(width > 100., "{width}");
+            // Short rows start at the same edge as the wide ones.
+            let (at, _, wide) = widest(ui.window(), name("Apply Watermark", "تطبيق العلامة"));
+            let gap = if rtl { left + width - at - wide } else { at - left };
+            assert!(gap.abs() < 24., "{gap}");
             tap(ui.window(), (left + 12., y));
             let near_left = ui.get_watermark_opacity();
             tap(ui.window(), (left + width - 12., y));
