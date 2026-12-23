@@ -11,6 +11,7 @@ import {
     SignatureEntry,
     WathaeqViewer,
 } from "viewer.slint";
+import { CloseBar, CloseQuestion, CloseAnswer } from "close.slint";
 import {
     TitleBar, ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons,
@@ -18,7 +19,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, CloseQuestion, CloseAnswer }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -284,6 +285,10 @@ export component ViewerWindow inherits Window {
 
     forward-focus: view;
 
+    // Saved or undone while the question was open: nothing is left to ask about.
+    private property <bool> has-changes: root.dirty;
+    changed has-changes => { if !self.has-changes { CloseQuestion.open = false; } }
+
     // Explicit geometry rather than a layout, so the viewer's own minimum sizes never
     // constrain the window. Ctrl+K opens the command field wherever focus is.
     keys := ChromeKeys {
@@ -417,13 +422,23 @@ export component ViewerWindow inherits Window {
                 background: transparent;
             }
         }
+        close-bar := CloseBar {
+            x: 0px;
+            y: banner-scope.y + banner-scope.height;
+            width: root.width;
+            typing: root.inline-editor-focused;
+        }
         view-scope := FocusScope {
             x: 0px;
-            y: (root.custom-chrome ? Tokens.titlebar-height : 0px) + update-banner.height;
+            y: close-bar.y + close-bar.height;
             width: root.width;
             height: max(0px, root.height - self.y);
             forward-focus: view;
             capture-key-pressed(e) => {
+                if CloseQuestion.open && e.text == Key.Escape {
+                    CloseQuestion.answer(CloseAnswer.cancel);
+                    return accept;
+                }
                 if root.inline-editor-focused || TextInputInterface.text-input-focused {
                     return reject;
                 }

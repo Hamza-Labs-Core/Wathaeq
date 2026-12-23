@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+mod close;
 mod paper;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};

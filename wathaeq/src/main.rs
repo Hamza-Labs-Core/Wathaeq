@@ -28,6 +28,9 @@
 // window. `maktab_kit::console` keeps the command line and the errors working.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod edited_copy;
+
+use edited_copy::EditedCopy;
 use slint::ComponentHandle;
 use std::fmt;
 use std::fs::File;
@@ -176,7 +179,7 @@ fn resolve_safe_edited_output_path_in_dir(
     };
 
     let first = parent.join(format!("{stem}-edited.pdf"));
-    if !collides(&first) && (!redirected || !path_occupied(&first)) {
+    if !collides(&first) && !path_occupied(&first) {
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&first, managed, rtl)?;
         }
@@ -197,9 +200,8 @@ fn resolve_safe_edited_output_path_in_dir(
 
 /// Atomically publish an edited PDF to a safe destination outside `install_dir`.
 ///
-/// When redirected out of the managed install directory (or falling back past a colliding
-/// contributing source), publishes exclusively via [`write_atomic_create_new`] with bounded
-/// collision retry (`-1`, `-2`, ...) so concurrent saves NEVER clobber an existing file.
+/// Publishes exclusively via [`edited_copy::create_new`] with bounded collision retry (`-1`,
+/// `-2`, ...) so a save NEVER clobbers an existing file.
 fn publish_safe_edited_pdf_in_dir(
     base_path: &Path,
     extra_inputs: &[PathBuf],
@@ -224,14 +226,9 @@ fn publish_safe_edited_pdf_in_dir(
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&first, managed, rtl)?;
         }
-        if !redirected {
-            write_atomic(&first, pdf_bytes)
-                .map_err(|e| format!("Save failed ({:?})", e.kind()))?;
-            return Ok((first, false));
-        }
         if !path_occupied(&first) {
-            match write_atomic_create_new(&first, pdf_bytes) {
-                Ok(()) => return Ok((first, true)),
+            match edited_copy::create_new(&first, pdf_bytes) {
+                Ok(()) => return Ok((first, redirected)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("Save failed ({:?})", e.kind())),
             }
@@ -247,7 +244,7 @@ fn publish_safe_edited_pdf_in_dir(
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
         }
-        match write_atomic_create_new(&candidate, pdf_bytes) {
+        match edited_copy::create_new(&candidate, pdf_bytes) {
             Ok(()) => return Ok((candidate, redirected)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Save failed ({:?})", e.kind())),
@@ -1906,10 +1903,10 @@ fn run() -> ExitCode {
     let rtl = detect_rtl(cli.lang.as_deref());
 
     let make_save_sink = |base_path: PathBuf, rtl: bool| {
+        let copy = EditedCopy::new(base_path);
         move |pdf_bytes: Vec<u8>, compact: bool, extra_inputs: &[PathBuf]| {
             let install_dir = default_managed_install_dir();
-            let (out, redirected) = publish_safe_edited_pdf_in_dir(
-                &base_path,
+            let (out, redirected) = copy.save(
                 extra_inputs,
                 install_dir.as_deref(),
                 None,
@@ -1931,10 +1928,13 @@ fn run() -> ExitCode {
                 } else {
                     format!("Saved ({mode_tag}): {chosen_display}")
                 }
-            } else if rtl {
-                format!("حُفظ الملف ({mode_tag})")
             } else {
-                format!("Saved ({mode_tag})")
+                let name = out.file_name().unwrap_or_default().to_string_lossy();
+                if rtl {
+                    format!("حُفظ الملف ({mode_tag}): {name}")
+                } else {
+                    format!("Saved ({mode_tag}): {name}")
+                }
             })
         }
     };
