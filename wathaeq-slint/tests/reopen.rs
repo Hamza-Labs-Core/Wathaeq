@@ -21,8 +21,8 @@ use wathaeq_slint::{
     new_window_with_update_backend,
     update::{parse_release_public_key, saved_as, UpdateBackend, RELEASE_PUB_HEX},
     window_after_update, window_editable_with_update_backend,
-    window_locked_editable_with_update_backend, CloseAnswer, CloseQuestion, PageView, Session,
-    ViewerWindow,
+    window_locked_editable_with_update_backend, CloseAnswer, CloseQuestion, ExportTarget, PageView,
+    Session, ViewerWindow,
 };
 
 /// What a window process should do: its part, its name, the test folder and the file it opens,
@@ -115,7 +115,7 @@ fn sinks(
     file: PathBuf,
 ) -> (
     impl Fn(Vec<u8>, bool, &[PathBuf]) -> Saved,
-    impl Fn(ExportedPageImage, &[PathBuf]) -> Saved + Send + Sync,
+    impl Fn(ExportedPageImage, &ExportTarget) -> Saved + Send + Sync,
 ) {
     let save = move |bytes: Vec<u8>, _: bool, _: &[PathBuf]| {
         let name = file.file_stem().unwrap().to_string_lossy();
@@ -124,10 +124,9 @@ fn sinks(
         saved_as(&out);
         Ok("Saved".into())
     };
-    (
-        save,
-        |_: ExportedPageImage, _: &[PathBuf]| Ok(String::new()),
-    )
+    (save, |_: ExportedPageImage, _: &ExportTarget| {
+        Ok(String::new())
+    })
 }
 
 /// A window of the old version, with a file or empty.
