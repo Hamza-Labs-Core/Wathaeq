@@ -41,6 +41,8 @@ export component TickLine inherits Across {
     in property <bool> enabled: true;
     in-out property <bool> checked;
     callback toggled();
+    // It got the keyboard, so it has to be in view.
+    callback reveal();
     forward-focus: box;
     spacing: 10px;
     VerticalLayout {
@@ -51,6 +53,7 @@ export component TickLine inherits Across {
             checked <=> root.checked;
             accessible-label: root.text;
             toggled => { root.toggled(); }
+            changed has-focus => { if self.has-focus { root.reveal(); } }
         }
     }
     Rectangle {

@@ -206,7 +206,7 @@ impl PdfVal {
     }
 
     /// Remap all indirect references according to `map` (unmapped refs become `Null`).
-    fn remap_refs(&mut self, map: &HashMap<u32, u32>) {
+    pub(crate) fn remap_refs(&mut self, map: &HashMap<u32, u32>) {
         match self {
             Self::Ref(n, gen) => {
                 if let Some(&new_id) = map.get(n) {
@@ -303,6 +303,10 @@ impl PdfBuilder {
             info_id: None,
             version: (1, 7),
         }
+    }
+
+    pub(crate) fn version(&self) -> (u8, u8) {
+        self.version
     }
 
     /// Set the PDF header version (default `(1, 7)`).
@@ -516,52 +520,7 @@ impl PdfBuilder {
     /// streams, and serialize with a Flate-compressed `/Type /XRef` stream.
     #[tracing::instrument(level = "debug", skip(self), fields(objects = self.objects.len()))]
     pub fn finish_compact(&self, limits: Limits) -> Result<Vec<u8>> {
-        let limits = limits.clamped();
-        if self.catalog_id == 0 || !self.objects.contains_key(&self.catalog_id) {
-            return Err(Error::InvalidPdf(
-                "PDF builder has no /Catalog object".to_string(),
-            ));
-        }
-
-        // BFS reachability from catalog + info.
-        let mut queue = VecDeque::new();
-        let mut reachable = Vec::new();
-        let mut seen = HashSet::new();
-
-        queue.push_back(self.catalog_id);
-        seen.insert(self.catalog_id);
-        if let Some(info) = self.info_id {
-            if self.objects.contains_key(&info) && seen.insert(info) {
-                queue.push_back(info);
-            }
-        }
-
-        let mut refs_scratch = Vec::new();
-        while let Some(id) = queue.pop_front() {
-            if reachable.len() >= limits.max_objects {
-                return Err(Error::BudgetExceeded(format!(
-                    "output PDF exceeds max_objects ({})",
-                    limits.max_objects
-                )));
-            }
-            reachable.push(id);
-            if let Some(obj) = self.objects.get(&id) {
-                refs_scratch.clear();
-                obj.collect_refs(&mut refs_scratch);
-                for r in &refs_scratch {
-                    if self.objects.contains_key(r) && seen.insert(*r) {
-                        queue.push_back(*r);
-                    }
-                }
-            }
-        }
-
-        // Renumber deterministically 1..=N
-        let mut remap: HashMap<u32, u32> = HashMap::with_capacity(reachable.len());
-        for (idx, &old_id) in reachable.iter().enumerate() {
-            remap.insert(old_id, (idx + 1) as u32);
-        }
-
+        let (reachable, remap) = self.surviving(limits.clamped())?;
         let new_catalog = remap[&self.catalog_id];
         let new_info = self.info_id.and_then(|i| remap.get(&i).copied());
 
@@ -732,6 +691,55 @@ impl PdfBuilder {
         write_indirect_object(&mut out, xref_stream_id, 0, &xref_obj, RealFormat::Compact);
         out.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
         Ok(out)
+    }
+
+    /// The objects reachable from the catalog, in order, and the number each one gets.
+    pub(crate) fn surviving(&self, limits: Limits) -> Result<(Vec<u32>, HashMap<u32, u32>)> {
+        if self.catalog_id == 0 || !self.objects.contains_key(&self.catalog_id) {
+            return Err(Error::InvalidPdf(
+                "PDF builder has no /Catalog object".to_string(),
+            ));
+        }
+
+        // BFS reachability from catalog + info.
+        let mut queue = VecDeque::new();
+        let mut reachable = Vec::new();
+        let mut seen = HashSet::new();
+
+        queue.push_back(self.catalog_id);
+        seen.insert(self.catalog_id);
+        if let Some(info) = self.info_id {
+            if self.objects.contains_key(&info) && seen.insert(info) {
+                queue.push_back(info);
+            }
+        }
+
+        let mut refs_scratch = Vec::new();
+        while let Some(id) = queue.pop_front() {
+            if reachable.len() >= limits.max_objects {
+                return Err(Error::BudgetExceeded(format!(
+                    "output PDF exceeds max_objects ({})",
+                    limits.max_objects
+                )));
+            }
+            reachable.push(id);
+            if let Some(obj) = self.objects.get(&id) {
+                refs_scratch.clear();
+                obj.collect_refs(&mut refs_scratch);
+                for r in &refs_scratch {
+                    if self.objects.contains_key(r) && seen.insert(*r) {
+                        queue.push_back(*r);
+                    }
+                }
+            }
+        }
+
+        // Renumber deterministically 1..=N
+        let mut remap: HashMap<u32, u32> = HashMap::with_capacity(reachable.len());
+        for (idx, &old_id) in reachable.iter().enumerate() {
+            remap.insert(old_id, (idx + 1) as u32);
+        }
+        Ok((reachable, remap))
     }
 }
 
@@ -1650,12 +1658,18 @@ pub(crate) fn inspect_pdf_base_xref(pdf: &Pdf, limits: Limits) -> Result<BaseXre
 // ============================================================================
 
 #[derive(Clone, Copy)]
-enum RealFormat {
+pub(crate) enum RealFormat {
     Compact,
     Exact,
 }
 
-fn write_indirect_object(out: &mut Vec<u8>, id: u32, gen: u16, val: &PdfVal, reals: RealFormat) {
+pub(crate) fn write_indirect_object(
+    out: &mut Vec<u8>,
+    id: u32,
+    gen: u16,
+    val: &PdfVal,
+    reals: RealFormat,
+) {
     out.extend_from_slice(format!("{id} {gen} obj\n").as_bytes());
     write_val(out, val, reals);
     out.extend_from_slice(b"\nendobj\n");
@@ -1737,7 +1751,7 @@ fn write_real(out: &mut Vec<u8>, val: f64, reals: RealFormat) {
     }
 }
 
-fn write_val(out: &mut Vec<u8>, val: &PdfVal, reals: RealFormat) {
+pub(crate) fn write_val(out: &mut Vec<u8>, val: &PdfVal, reals: RealFormat) {
     match val {
         PdfVal::Null => out.extend_from_slice(b"null"),
         PdfVal::Bool(true) => out.extend_from_slice(b"true"),

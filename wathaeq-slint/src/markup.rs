@@ -785,10 +785,12 @@ impl Desk {
         let filling = matches!(action, Action::Fill(..) | Action::ClearForm);
         let signing = matches!(action, Action::Sign(..) | Action::Move(..));
         let rtl = win.get_rtl();
-        let (notice, dirty, pages, copy) = {
+        let (notice, dirty, pages, copy, locked) = {
             let s = self.parts.state.borrow();
+            // A file with a password is always written anew.
+            let locked = s.edit.protection().is_some();
             let notice = match action {
-                Action::Save(compact, ..) => s.edit.save_notice(compact),
+                Action::Save(compact, ..) => s.edit.save_notice(compact || locked),
                 _ if filling => s.edit.fill_notice(),
                 _ => s.edit.comment_notice(),
             };
@@ -797,11 +799,13 @@ impl Desk {
                 s.edit.is_dirty(),
                 !s.edit.pages_untouched(),
                 s.has_adobe_copy(),
+                locked,
             )
         };
         let signed = matches!(notice, EditNotice::Signed | EditNotice::Certified(_));
         match action {
             Action::Save(compact, ..) => {
+                let compact = compact || locked;
                 if signed && dirty && (compact || pages || !self.told.get()) {
                     let text = warning(notice, pages, compact, rtl);
                     self.ask(&win, Asked::Save, action, text);
@@ -1232,12 +1236,13 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
             return SharedString::new();
         };
         let s = d.parts.state.borrow();
-        let notice = s.edit.save_notice(win.get_save_compact());
+        let compact = win.get_save_compact() || s.edit.protection().is_some();
+        let notice = s.edit.save_notice(compact);
         if !matches!(notice, EditNotice::Signed | EditNotice::Certified(_)) {
             return SharedString::new();
         }
         let pages = !s.edit.pages_untouched();
-        warning(notice, pages, win.get_save_compact(), win.get_rtl()).into()
+        warning(notice, pages, compact, win.get_rtl()).into()
     });
     let d = Rc::clone(&desk);
     win.on_save_answered(move |compact, decrypt| {

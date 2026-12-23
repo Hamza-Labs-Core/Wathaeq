@@ -19,6 +19,7 @@ import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "
 import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
+import { ProtectPanel, Protecting } from "protect.slint";
 import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
 
 export struct PageMetrics {
@@ -675,6 +676,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "note" { root.mark(4); }
         else if id == "sign" { root.sign(); }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
+        else if id == "password" { root.security-popover-open = false; Protecting.start(); }
         else if id == "night-paper" { root.invert-paper = !root.invert-paper; }
         else if id == "theme" { root.dark = !root.dark; }
         else if id == "language" { root.rtl = !root.rtl; }
@@ -821,7 +823,10 @@ export component WathaeqViewer inherits Rectangle {
             if (e.text == Key.Delete || e.text == Key.Backspace) && root.comments-open
                 && Markup.selected >= 0 && !root.update-installing
             {
-                Markup.remove(Markup.selected);
+                // Beside a reply that is being written, the comment is not what is meant.
+                if !Markup.replying {
+                    Markup.remove(Markup.selected);
+                }
                 return accept;
             }
             if e.modifiers.control && (e.text == "c" || e.text == "C" || e.text == "ؤ") {
@@ -914,6 +919,10 @@ export component WathaeqViewer inherits Rectangle {
                     root.security-popover-open = false;
                     return accept;
                 }
+                if Protecting.open {
+                    Protecting.close();
+                    return accept;
+                }
                 if root.pending-link-url != "" {
                     root.pending-link-url = "";
                     return accept;
@@ -924,6 +933,11 @@ export component WathaeqViewer inherits Rectangle {
                 }
                 if Markup.tool != 0 {
                     Markup.tool = 0;
+                    return accept;
+                }
+                if Markup.replying {
+                    Markup.leave-reply();
+                    keys.focus();
                     return accept;
                 }
                 if Markup.selected >= 0 {
@@ -3276,6 +3290,16 @@ export component WathaeqViewer inherits Rectangle {
                 }
             }
 
+            if Protecting.open && root.pages > 0: ProtectPanel {
+                x: root.rtl ? 12px : parent.width - self.width - 12px;
+                y: 8px;
+                width: min(388px, parent.width - 24px);
+                height: min(self.preferred-height, parent.height - 16px);
+                rtl: root.rtl;
+                enabled: !root.update-installing;
+                done => { keys.focus(); }
+            }
+
             // Security Popover Card (floating below toolbar shield badge)
             if root.security-popover-open: Rectangle {
                 x: root.rtl ? 12px : max(12px, parent.width - 284px);
@@ -3315,6 +3339,18 @@ export component WathaeqViewer inherits Rectangle {
                         font-size: 11px;
                         color: root.ink-secondary;
                         wrap: word-wrap;
+                    }
+                    if Protecting.available && root.pages > 0: Across {
+                        alignment: start;
+                        IconLabelButton {
+                            icon: AppIcons.lock;
+                            label: root.rtl ? "كلمة مرور للملف" : "File password";
+                            enabled: !root.update-installing;
+                            clicked => {
+                                root.security-popover-open = false;
+                                Protecting.start();
+                            }
+                        }
                     }
                 }
             }
