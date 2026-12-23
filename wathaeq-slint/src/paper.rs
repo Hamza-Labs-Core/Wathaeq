@@ -310,7 +310,9 @@ fn apply(
             _ => has_vectors = true,
         }
     }
-    if !force && (designed || image_area > area * 0.25 || !has_vectors) {
+    // An empty page has nothing to protect and goes dark like its neighbours.
+    let only_images = !has_vectors && !text.paints.is_empty();
+    if !force && (designed || image_area > area * 0.25 || only_images) {
         return;
     }
     let (w, h) = (buffer.width() as usize, buffer.height() as usize);

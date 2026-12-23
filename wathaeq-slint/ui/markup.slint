@@ -4,9 +4,10 @@
 // of it.
 import { LineEdit, ListView, TextEdit } from "std-widgets.slint";
 import {
-    Tokens, Icon, IconShape, IconButton, IconLabelButton, Tooltip,
+    Tokens, Icon, IconShape, IconButton, Tooltip,
     AppIcons, EditIcons, FormatIcons, InsertIcons,
 } from "@maktab-kit/kit.slint";
+import { Across, Answers } from "across.slint";
 
 export struct MarkCard {
     id: int,
@@ -196,7 +197,7 @@ export component MarkupBar inherits Rectangle {
     height: 44px;
     background: Tokens.base;
 
-    HorizontalLayout {
+    Across {
         padding-left: 12px;
         padding-right: 12px;
         padding-top: 8px;
@@ -204,7 +205,7 @@ export component MarkupBar inherits Rectangle {
         spacing: 12px;
         alignment: start;
 
-        HorizontalLayout {
+        Across {
             spacing: 4px;
             for kind in [1, 2, 3, 4]: IconButton {
                 icon: MarkIcons.of(kind);
@@ -215,7 +216,7 @@ export component MarkupBar inherits Rectangle {
             }
         }
         Rectangle { width: 1px; background: Tokens.border-card; }
-        HorizontalLayout {
+        Across {
             spacing: 2px;
             accessible-role: groupbox;
             accessible-label: root.rtl ? "اللون" : "Colour";
@@ -228,7 +229,7 @@ export component MarkupBar inherits Rectangle {
             }
         }
         Rectangle { width: 1px; background: Tokens.border-card; }
-        HorizontalLayout {
+        Across {
             spacing: 4px;
             IconButton {
                 icon: EditIcons.undo;
@@ -305,16 +306,17 @@ component CardRow inherits Rectangle {
             padding-top: 8px;
             padding-bottom: 8px;
             spacing: 4px;
-            HorizontalLayout {
+            Across {
                 spacing: 6px;
                 Icon {
-                    y: (parent.height - self.height) / 2;
+                    cross-axis-self-alignment: center;
                     width: 14px;
                     height: 14px;
                     icon: MarkIcons.of(root.card.kind);
                     color: Tokens.ink-body;
                 }
                 Text {
+                    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                     text: root.card.author != "" ? root.card.author : root.title;
                     horizontal-stretch: 1;
                     font-size: 12px;
@@ -323,6 +325,7 @@ component CardRow inherits Rectangle {
                     overflow: elide;
                 }
                 Text {
+                    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                     text: root.card.day;
                     font-size: 10px;
                     color: Tokens.ink-body;
@@ -330,6 +333,7 @@ component CardRow inherits Rectangle {
                 }
             }
             Text {
+                horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 text: root.body != "" ? root.body : root.title;
                 font-size: 12px;
                 color: Tokens.ink-body;
@@ -360,11 +364,12 @@ export component CommentsPanel inherits Rectangle {
     VerticalLayout {
         Rectangle {
             height: 36px;
-            HorizontalLayout {
+            Across {
                 padding-left: 12px;
                 padding-right: 6px;
                 spacing: 6px;
                 Text {
+                    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                     text: root.rtl ? "التعليقات" : "Comments";
                     horizontal-stretch: 1;
                     font-size: 13px;
@@ -431,9 +436,10 @@ export component CommentsPanel inherits Rectangle {
         if root.editing: VerticalLayout {
             padding: 12px;
             spacing: 8px;
-            HorizontalLayout {
+            Across {
                 spacing: 6px;
                 Text {
+                    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                     text: Markup.kind-name(root.card.kind, root.rtl);
                     horizontal-stretch: 1;
                     font-size: 12px;
@@ -452,7 +458,7 @@ export component CommentsPanel inherits Rectangle {
                     }
                 }
             }
-            if root.card.can-recolor: HorizontalLayout {
+            if root.card.can-recolor: Across {
                 alignment: start;
                 spacing: 2px;
                 for ink[i] in Markup.colors: ColorDot {
@@ -464,6 +470,7 @@ export component CommentsPanel inherits Rectangle {
                 }
             }
             if root.card.can-edit: box := TextEdit {
+                horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 height: 92px;
                 font-size: 13px;
                 enabled: root.enabled;
@@ -476,6 +483,7 @@ export component CommentsPanel inherits Rectangle {
                 changed has-focus => { if !self.has-focus { Markup.commit(); } }
             }
             if !root.card.can-edit || !root.card.can-delete: Text {
+                horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 text: !root.card.can-delete
                     ? (root.rtl ? "هذا التعليق مقفل." : "This comment is locked.")
                     : (root.rtl ? "يُعدَّل هذا النص في التطبيق الذي أنشأه." : "Edit this text in the app that made it.");
@@ -488,6 +496,7 @@ export component CommentsPanel inherits Rectangle {
         VerticalLayout {
             padding: 8px;
             LineEdit {
+                horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 height: 30px;
                 enabled: root.enabled;
                 text <=> Markup.author;
@@ -506,13 +515,19 @@ export component QuestionBar inherits Rectangle {
     border-color: Tokens.warn-ink;
     accessible-role: groupbox;
     accessible-label: Markup.question;
-    init => { main.focus-button(); }
     HorizontalLayout {
         padding: 6px;
         padding-left: 12px;
         padding-right: 12px;
         spacing: 8px;
+        // Two places for the answers, because only a plain row knows the height of wrapped text.
+        if Tokens.rtl: Answers {
+            label: Markup.question-action;
+            yes => { Markup.answer(1); }
+            no => { Markup.answer(0); }
+        }
         Text {
+            horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
             horizontal-stretch: 1;
             text: Markup.question;
             color: Tokens.ink;
@@ -521,22 +536,10 @@ export component QuestionBar inherits Rectangle {
             wrap: word-wrap;
             vertical-alignment: center;
         }
-        VerticalLayout {
-            alignment: center;
-            main := IconLabelButton {
-                icon: AppIcons.check;
-                label: Markup.question-action;
-                primary: true;
-                clicked => { Markup.answer(1); }
-            }
-        }
-        VerticalLayout {
-            alignment: center;
-            IconButton {
-                icon: AppIcons.close;
-                text: root.rtl ? "إلغاء" : "Cancel";
-                clicked => { Markup.answer(0); }
-            }
+        if !Tokens.rtl: Answers {
+            label: Markup.question-action;
+            yes => { Markup.answer(1); }
+            no => { Markup.answer(0); }
         }
     }
 }
