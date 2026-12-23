@@ -36,6 +36,12 @@ impl CloseGuard {
         ui.global::<CloseQuestion>().on_ask(move || asks.ask());
         let closing = Rc::clone(&guard);
         ui.window().on_close_requested(move || closing.response());
+        let weak = ui.as_weak();
+        ui.on_ask_to_quit(move || {
+            if let Some(ui) = weak.upgrade() {
+                request_close(&ui);
+            }
+        });
         guard
     }
 

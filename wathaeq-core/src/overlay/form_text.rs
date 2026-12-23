@@ -46,24 +46,6 @@ impl TextFont {
             / 1000.0)
     }
 
-    /// What one line covers around its baseline's start, in ems: left, bottom, right, top.
-    pub(crate) fn extent(&self, text: &str) -> Result<[f64; 4]> {
-        let shaped = self.entry.parsed.shape_and_reorder(text, false)?;
-        let mut at = 0.0;
-        let mut out = [0.0f64; 4];
-        for ((gid, logical), b) in shaped.iter().zip(glyph_bounds(&self.entry, &shaped)?) {
-            out[0] = out[0].min(at + b[0]);
-            out[1] = out[1].min(b[1]);
-            out[2] = out[2].max(at + b[2]);
-            out[3] = out[3].max(b[3]);
-            if !logical.starts_with(super::is_arabic_transparent) {
-                at += f64::from(self.entry.parsed.glyph_width_1000(*gid));
-            }
-        }
-        out[2] = out[2].max(at);
-        Ok(out.map(|v| v / 1000.0))
-    }
-
     /// Text operators that draw one line with its baseline starting at `x`, `y`.
     pub(crate) fn line(&mut self, text: &str, size: f64, x: f64, y: f64) -> Result<String> {
         let shaped = self.entry.parsed.shape_and_reorder(text, false)?;
