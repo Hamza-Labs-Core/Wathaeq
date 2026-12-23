@@ -2024,6 +2024,8 @@ fn schedule_runs(
         let marked_spans = items.iter().any(|c| c.in_reversed_chars);
         let reads_from_left = starts_with_latin_label(items) || has_latin_edges(items);
         let mut opt_runs: Vec<Option<Run>> = runs.into_iter().map(Some).collect();
+        // Where the numbers and spaces after a number end. The next number is often one of them.
+        let mut word = 0usize;
         while i < opt_runs.len() {
             let kind_of = |i: usize| opt_runs.get(i).and_then(Option::as_ref).map(|r| r.kind);
             // A mark on the left of an Arabic word was read right to left only because
@@ -2034,8 +2036,11 @@ fn schedule_runs(
                     let start = r.items.start;
                     start == 0 || items[start - 1].run_id != items[start].run_id
                 });
-            let mut word = i + 1;
-            while kind_of(word).is_some() {
+            let scan = own_string && word <= i + 1;
+            if scan {
+                word = i + 1;
+            }
+            while scan && kind_of(word).is_some() {
                 let blank = kind_of(word) == Some(ClusterKind::Space);
                 if blank && kind_of(word + 1) == Some(ClusterKind::Rtl) {
                     word += 1;

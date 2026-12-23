@@ -1614,6 +1614,23 @@ fn dots_drawn_apart_from_their_letter_are_not_spaces() {
 }
 
 #[test]
+fn many_numbers_drawn_apart_are_read_promptly() {
+    use std::time::Instant;
+    for first in ["Codes", "Codes هدى"] {
+        let mut rows = vec![(20, 710, first)];
+        for i in 0..30_000 {
+            rows.push((100 + i * 12, 710, "7"));
+            rows.push((106 + i * 12, 710, " "));
+        }
+        let doc = positioned_page(&rows, true);
+        let start = Instant::now();
+        let text = &doc.page_text(0).unwrap().text;
+        assert!(start.elapsed().as_secs() < 5, "{first}: {:?}", start.elapsed());
+        assert!(text.contains("7 7 7"));
+    }
+}
+
+#[test]
 fn a_long_gap_after_am_is_read_promptly() {
     use std::time::Instant;
     let line = format!("ديدج AM{}9:30 باتك", " ".repeat(60_000));

@@ -2,14 +2,14 @@
   "worse": {},
   "lost": {
     "SAR 645.05": {
-      "files": [
-        "Chrome 4 · arial-tabn.pdf",
-        "Chrome 4 · arial-tabw.pdf",
-        "Chrome 4 · calibri-tabn.pdf",
-        "Chrome 4 · calibri-tabw.pdf",
-        "Chrome 4 · tahoma-tabn.pdf",
-        "Chrome 4 · tahoma-tabw.pdf"
-      ],
+      "files": {
+        "Chrome 4 · arial-tabn.pdf": 1,
+        "Chrome 4 · arial-tabw.pdf": 1,
+        "Chrome 4 · calibri-tabn.pdf": 1,
+        "Chrome 4 · calibri-tabw.pdf": 1,
+        "Chrome 4 · tahoma-tabn.pdf": 1,
+        "Chrome 4 · tahoma-tabw.pdf": 1
+      },
       "now": "خصم %5 SAR 33.95- 645.05 SAR",
       "reason": "Page 1, the row of the 5% discount. It prints two cells, `-33.95 SAR` (discount) and `645.05 SAR` (total), and the phrase only exists where they meet. Main read the total backwards. It now reads as printed."
     }

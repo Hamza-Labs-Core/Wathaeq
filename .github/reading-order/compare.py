@@ -6,8 +6,8 @@
 A line is worse when it is further (edit distance) from the text that was
 printed than the old version's line. A phrase of one to three words is lost
 when fewer of its printed places are found. Either fails the run unless
-known.json names it, with the files, what the line reads now and why. The same
-text in another file, or read in another way, still fails. A
+known.json names it, with the places in each file, what the line reads now and
+why. The same text once more, in another file, or read in another way, still fails. A
 letter that the old version reads and the new one drops always fails.
 """
 import collections, functools, json, os, re, statistics, subprocess, sys, unicodedata
@@ -201,8 +201,8 @@ def main():
         if now < before:
             row['phrases lost'] += 1
             was = next((line for line in old[f] if phrase in line), '')
-            now = min(new[f] or [''], key=lambda line: distance(line, was))
-            lost.setdefault(phrase, []).append((name_of[f], Path(f).name, was, now))
+            line = min(new[f] or [''], key=lambda line: distance(line, was))
+            lost.setdefault(phrase, []).extend([(name_of[f], Path(f).name, was, line)] * (before - now))
 
     out = ['## Reading order against main', '', '| Set | ' + ' | '.join(head) + ' |', '|---' * (len(head) + 1) + '|']
     total = {h: sum(r[h] for r in table.values()) for h in head}
@@ -212,8 +212,14 @@ def main():
     for title, found, reasons in (('Worse lines', worse, known['worse']), ('Lost phrases', lost, known['lost'])):
         out += ['', f'### {title}: {len(found)} different', '']
         for text, places in found.items():
-            entry = reasons.get(text, {'files': [], 'now': '', 'reason': 'not known'})
-            new_places = [p for p in places if f'{p[0]} · {p[1]}' not in entry['files'] or p[3] != entry['now']]
+            entry = reasons.get(text, {'files': {}, 'now': '', 'reason': 'not known'})
+            left, new_places = collections.Counter(entry['files']), []
+            for place in places:
+                file = f'{place[0]} · {place[1]}'
+                if left[file] > 0 and place[3] == entry['now']:
+                    left[file] -= 1
+                else:
+                    new_places.append(place)
             fail |= bool(new_places)
             count = f'**{len(new_places)} of {len(places)} not known** ' if new_places else ''
             out.append(f'- `{text}` ({len(places)}): {count}{entry["reason"]}')
