@@ -336,7 +336,7 @@ fn entry(password: &[u8], salts: &[u8], user: &[u8], key: &[u8; 32]) -> (Vec<u8>
 fn encrypt_blocks(key: &[u8; 32], data: &[u8]) -> Vec<u8> {
     let cipher = aes::Aes256::new(key.into());
     let mut out: Vec<u8> = Vec::with_capacity(data.len());
-    for block in data.chunks_exact(16) {
+    for block in data.as_chunks::<16>().0 {
         let mut block = Block::<aes::Aes256>::clone_from_slice(block);
         if let Some(before) = out.last_chunk::<16>() {
             for (byte, b) in block.iter_mut().zip(before) {
