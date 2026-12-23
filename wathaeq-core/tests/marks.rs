@@ -3,8 +3,8 @@
 
 use wathaeq_core::text::SourcePaint;
 use wathaeq_core::{
-    Document, EditNotice, EditSession, Limits, MarkKind, NewMark, PageSize, Rect, SaveMode,
-    SignPicture,
+    Document, EditNotice, EditSession, Limits, MarkKind, NewMark, PageSize, Rect, ReviewState,
+    SaveMode, SignPicture,
 };
 use std::sync::Arc;
 
@@ -232,6 +232,123 @@ fn comments_from_other_apps_are_listed_changed_and_deleted_without_losing_anythi
     let tail = &saved[base.len()..];
     assert!(contains(tail, "/Annots [10 0 R 11 0 R"));
     assert_eq!(again.live_document().unwrap().page_links(0).unwrap().len(), 1);
+}
+
+#[test]
+fn replies_and_decisions_are_written_as_the_standard_says_and_read_back() {
+    let base = foreign();
+    let mut edit = open(&base);
+    let marks = edit.marks().0;
+    // A decision without a name, made by the other app.
+    assert_eq!((marks[0].state, marks[0].state_by.as_str()), (ReviewState::Accepted, ""));
+    assert_eq!((marks[0].answers, marks[1].answers), (None, Some(marks[0].id)));
+    let date = "D:20261223101500Z";
+
+    // An answer to a reply joins the thread. So does one to a comment without an object number.
+    let second = edit.add_reply(marks[1].id, "نعم\r\nyes", " سارة ", date).unwrap();
+    edit.add_reply(marks[2].id, "inside", "", date).unwrap();
+    assert!(edit.set_review_state(marks[2].id, ReviewState::Completed, "Sara", date).unwrap());
+    assert!(!edit.set_review_state(marks[2].id, ReviewState::Completed, "Omar", date).unwrap());
+    // On a locked comment as well: it is not changed.
+    edit.add_reply(marks[3].id, "to locked", "", date).unwrap();
+    // On a comment that is itself new, with an answer.
+    let doc = edit.live_document().unwrap();
+    let own = edit.add_mark(0, mark(&doc, 0, MarkKind::Note, WORD)).unwrap();
+    edit.add_reply(own, "own", "Sara", date).unwrap();
+    edit.set_review_state(own, ReviewState::Rejected, "Sara", date).unwrap();
+    let order = [
+        "old", "a reply", "نعم\nyes", "direct", "inside", "locked", "to locked",
+        "ملاحظة: check this", "own",
+    ];
+    let check = |edit: &EditSession| {
+        let marks = edit.marks().0;
+        let texts: Vec<&str> = marks.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, order);
+        assert_eq!(marks[2].author, "سارة");
+        assert_eq!(marks[2].answers, Some(marks[0].id));
+        assert!(marks[2].can_edit_text && marks[2].can_delete && !marks[2].can_recolor);
+        assert_eq!((marks[3].state, marks[3].state_by.as_str()), (ReviewState::Completed, "Sara"));
+        assert_eq!(marks[6].answers, Some(marks[5].id));
+        assert_eq!((marks[7].state, marks[8].answers), (ReviewState::Rejected, Some(marks[7].id)));
+    };
+    check(&edit);
+
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    assert!(saved.starts_with(&base));
+    let tail = &saved[base.len()..];
+    assert!(contains(tail, "/IRT 7 0 R") && contains(tail, "/RT /R") && contains(tail, "/F 28"));
+    assert!(contains(tail, "/StateModel (Review)") && contains(tail, "/State (Completed)"));
+    assert!(contains(tail, "(Completed set by Sara)") && contains(tail, "/F 30"));
+    check(&open(&saved));
+    check(&open(&edit.save_bytes(SaveMode::Compact).unwrap()));
+    assert!(open(&saved).live_document().unwrap().page_links(0).unwrap().len() == 1);
+
+    // A second decision answers the first one of the same person, and is the one that counts.
+    let mut again = open(&saved);
+    let id = again.marks().0[3].id;
+    again.set_review_state(id, ReviewState::None, "Sara", date).unwrap();
+    let marks = again.marks().0;
+    assert_eq!((marks[3].state, marks[3].state_by.as_str()), (ReviewState::None, ""));
+    let twice = again.save_bytes(SaveMode::Incremental).unwrap();
+    assert_eq!(open(&twice).marks().0[3].state, ReviewState::None);
+    // Taken back before saving: nothing of it is written.
+    again.set_review_state(id, ReviewState::Accepted, "Sara", date).unwrap();
+    again.set_review_state(id, ReviewState::Completed, "Sara", date).unwrap();
+    assert_eq!(again.marks().0[3].state, ReviewState::Completed);
+    let tail = again.save_bytes(SaveMode::Incremental).unwrap()[saved.len()..].to_vec();
+    assert!(!contains(&tail, "/StateModel"));
+
+    // A comment takes every reply along, old and new, and the decisions about it.
+    assert_eq!(edit.replies(edit.marks().0[0].id).len(), 2);
+    assert_eq!(edit.replies(own).len(), 1);
+    edit.delete_mark(second).unwrap();
+    assert!(edit.undo());
+    check(&edit);
+    for id in [edit.marks().0[0].id, own] {
+        edit.delete_mark(id).unwrap();
+    }
+    let texts: Vec<String> = edit.marks().0.into_iter().map(|m| m.text).collect();
+    assert_eq!(texts, order[3..7]);
+    let left = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
+    let texts: Vec<String> = left.marks().0.into_iter().map(|m| m.text).collect();
+    assert_eq!(texts, order[3..7]);
+    while edit.undo() {}
+    assert_eq!(edit.save_bytes(SaveMode::Incremental).unwrap(), base);
+}
+
+#[test]
+fn strange_answers_never_hide_a_comment() {
+    let note = |n: &str| {
+        format!("<< /Type /Annot /Subtype /Text /Rect [0 0 20 20] /Contents (c) {n} >>")
+    };
+    let content = stream("BT /F1 20 Tf 40 200 Td (Marked words) Tj ET");
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        PAGES.into(),
+        page("/Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R]"),
+        content,
+        FONT.into(),
+    ];
+    for answers in [
+        "/IRT 7 0 R",
+        "/IRT 6 0 R",
+        "/IRT 8 0 R",
+        "/IRT 99 0 R",
+        "/IRT 3 0 R",
+        // Only grouped with another, not an answer to it.
+        "/IRT 9 0 R /RT /Group",
+        "/IRT 9 0 R /StateModel (Marked) /State (Marked)",
+    ] {
+        objects.push(note(answers));
+    }
+    let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let mut edit = open(&pdf(&objects));
+    let marks = edit.marks().0;
+    assert_eq!(marks.len(), 6);
+    assert!(marks.iter().all(|m| m.answers.is_none() && m.state == ReviewState::None));
+    edit.add_reply(marks[0].id, "r", "", "").unwrap();
+    let again = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
+    assert_eq!(again.marks().0.len(), 7);
 }
 
 #[test]

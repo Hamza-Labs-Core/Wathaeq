@@ -5,7 +5,7 @@
 import { LineEdit, ListView, TextEdit } from "std-widgets.slint";
 import {
     Tokens, Icon, IconShape, IconButton, Tooltip,
-    AppIcons, EditIcons, FormatIcons, InsertIcons,
+    AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons,
 } from "@maktab-kit/kit.slint";
 import { Across, Answers } from "across.slint";
 
@@ -26,6 +26,12 @@ export struct MarkCard {
     can-recolor: bool,
     can-edit: bool,
     can-delete: bool,
+    can-answer: bool,
+    // It answers the comment above it.
+    reply: bool,
+    // 0 none, 1 accepted, 2 rejected, 3 completed, 4 cancelled
+    state: int,
+    state-by: string,
 }
 
 export struct MarkBox {
@@ -55,6 +61,8 @@ export global Markup {
     in property <int> selected: -1;
     in property <int> version;
     in-out property <string> draft;
+    // The draft is a reply to the selected comment.
+    in property <bool> replying: false;
     in-out property <string> author;
     in-out property <int> focus-editor: 0;
     // A question to answer before the file changes.
@@ -78,6 +86,10 @@ export global Markup {
     callback recolor(int, int);
     callback remove(int);
     callback commit();
+    // Start a reply to a comment, or leave the one that is being written.
+    callback reply(int);
+    callback leave-reply();
+    callback set-state(int, int);
     // 0 cancel, 1 the main answer, 2 the other one.
     callback answer(int);
 
@@ -97,6 +109,13 @@ export global Markup {
             : kind == 7 ? (rtl ? "توقيع" : "Signature")
             : (rtl ? "رسم أو ختم" : "Drawing or stamp");
     }
+    public pure function state-name(state: int, rtl: bool) -> string {
+        return state == 1 ? (rtl ? "مقبول" : "Accepted")
+            : state == 2 ? (rtl ? "مرفوض" : "Rejected")
+            : state == 3 ? (rtl ? "مكتمل" : "Completed")
+            : state == 4 ? (rtl ? "ملغى" : "Cancelled")
+            : "";
+    }
     // Press a tool: mark what is selected at once, or pick the tool up and put it down.
     public function press(which: int) {
         self.last-tool = which;
@@ -107,6 +126,12 @@ export global Markup {
 // Drawn on the kit's 20 unit grid with its line weight, until the kit has one.
 global MarkIcons {
     out property <IconShape> highlight: { path: "M12.5 3.5 L16.5 7.5 L10 14 H6 V10 Z M9.5 6.5 L13.5 10.5 M3.5 17 H16.5" };
+    out property <IconShape> accepted: { path: "M10 2.75 A7.25 7.25 0 1 1 9.99 2.75 Z M6.5 10.25 L9 12.75 L13.5 7.75" };
+    out property <IconShape> rejected: { path: "M10 2.75 A7.25 7.25 0 1 1 9.99 2.75 Z M7.25 7.25 L12.75 12.75 M12.75 7.25 L7.25 12.75" };
+    out property <IconShape> completed: { path: "M2.5 10.5 L6 14 L12.5 6.5 M9.5 13 L10.5 14 L17.5 6.5" };
+    pure public function state(state: int) -> IconShape {
+        return state == 1 ? self.accepted : state == 3 ? self.completed : self.rejected;
+    }
     pure public function of(kind: int) -> IconShape {
         return kind == 1 ? self.highlight
             : kind == 2 ? FormatIcons.underline
@@ -268,16 +293,20 @@ component CardRow inherits Rectangle {
     callback open();
     callback remove();
 
-    private property <string> title: Markup.kind-name(root.card.kind, root.rtl)
+    private property <string> state: root.card.state == 0 ? "" : Markup.state-name(root.card.state, root.rtl)
+        + (root.card.state-by != "" ? " · \u{2068}" + root.card.state-by + "\u{2069}" : "");
+    private property <length> indent: root.card.reply ? 20px : 0px;
+    private property <string> title: (root.card.reply ? (root.rtl ? "رد" : "Reply") : Markup.kind-name(root.card.kind, root.rtl))
         + (root.rtl ? " · صفحة " : " · page ") + (root.card.page + 1);
     private property <string> body: root.card.text != "" ? root.card.text : root.card.excerpt;
 
-    height: 76px;
+    height: root.state != "" ? 94px : 76px;
     accessible-role: list-item;
     accessible-label: root.title
         + (root.card.author != "" ? ". " + root.card.author : "")
         + (root.card.excerpt != "" ? ". " + root.card.excerpt : "")
-        + (root.card.text != "" ? ". " + root.card.text : "");
+        + (root.card.text != "" ? ". " + root.card.text : "")
+        + (root.state != "" ? ". " + root.state : "");
     accessible-item-selectable: true;
     accessible-item-selected: root.chosen;
     accessible-action-default => { root.open(); }
@@ -297,16 +326,16 @@ component CardRow inherits Rectangle {
         }
     }
     Rectangle {
-        x: 8px;
+        x: 8px + (root.rtl ? 0px : root.indent);
         y: 4px;
-        width: parent.width - 16px;
+        width: parent.width - 16px - root.indent;
         height: parent.height - 8px;
         border-radius: Tokens.radius;
         clip: true;
         background: root.chosen ? Tokens.control : area.has-hover ? Tokens.surface : Tokens.card;
         border-width: focus.has-focus ? 2px : 1px;
         border-color: focus.has-focus ? Tokens.focus : Tokens.border-card;
-        Rectangle {
+        if !root.card.reply: Rectangle {
             x: root.rtl ? parent.width - 4px : 0px;
             width: 4px;
             background: root.card.has-ink ? root.card.ink : Tokens.border-strong;
@@ -323,7 +352,8 @@ component CardRow inherits Rectangle {
                     cross-axis-self-alignment: center;
                     width: 14px;
                     height: 14px;
-                    icon: MarkIcons.of(root.card.kind);
+                    icon: root.card.reply ? MailIcons.reply : MarkIcons.of(root.card.kind);
+                    directional: root.card.reply;
                     color: Tokens.ink-body;
                 }
                 Text {
@@ -352,6 +382,24 @@ component CardRow inherits Rectangle {
                 overflow: elide;
                 vertical-stretch: 1;
             }
+            if root.state != "": Across {
+                spacing: 6px;
+                Icon {
+                    cross-axis-self-alignment: center;
+                    width: 14px;
+                    height: 14px;
+                    icon: MarkIcons.state(root.card.state);
+                    color: Tokens.ink;
+                }
+                Text {
+                    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    horizontal-stretch: 1;
+                    text: root.state;
+                    font-size: 11px;
+                    color: Tokens.ink;
+                    overflow: elide;
+                }
+            }
         }
     }
     area := TouchArea {
@@ -368,6 +416,7 @@ export component CommentsPanel inherits Rectangle {
 
     private property <bool> editing: Markup.selected >= 0 && Markup.selected < Markup.cards.length;
     private property <MarkCard> card: Markup.cards[max(0, Markup.selected)];
+    private property <[int]> no-states;
 
     background: Tokens.panel;
     clip: true;
@@ -452,14 +501,43 @@ export component CommentsPanel inherits Rectangle {
                 spacing: 6px;
                 Text {
                     horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                    text: Markup.kind-name(root.card.kind, root.rtl);
+                    text: Markup.replying ? (root.rtl ? "رد جديد" : "New reply")
+                        : root.card.reply ? (root.rtl ? "رد" : "Reply")
+                        : Markup.kind-name(root.card.kind, root.rtl);
                     horizontal-stretch: 1;
                     font-size: 12px;
                     font-weight: 600;
                     color: Tokens.ink;
                     vertical-alignment: center;
                 }
-                IconButton {
+                if Markup.replying: IconButton {
+                    icon: AppIcons.close;
+                    text: root.rtl ? "ترك الرد" : "Leave the reply";
+                    clicked => { Markup.leave-reply(); }
+                }
+                if Markup.replying: IconButton {
+                    icon: EditIcons.check;
+                    text: root.rtl ? "إضافة الرد" : "Add the reply";
+                    primary: true;
+                    enabled: root.enabled && Markup.draft != "";
+                    clicked => { Markup.commit(); }
+                }
+                if !Markup.replying && root.card.can-answer: IconButton {
+                    icon: MailIcons.reply;
+                    directional: true;
+                    text: root.rtl ? "رد" : "Reply";
+                    enabled: root.enabled;
+                    clicked => { Markup.reply(Markup.selected); }
+                }
+                for state in Markup.replying || !root.card.can-answer ? root.no-states : [1, 2, 3]: IconButton {
+                    icon: MarkIcons.state(state);
+                    text: Markup.state-name(state, root.rtl);
+                    enabled: root.enabled;
+                    checked: root.card.state == state;
+                    // A second press takes it back.
+                    clicked => { Markup.set-state(Markup.selected, root.card.state == state ? 0 : state); }
+                }
+                if !Markup.replying: IconButton {
                     icon: EditIcons.delete;
                     destructive: true;
                     text: root.rtl ? "حذف" : "Delete";
@@ -470,7 +548,7 @@ export component CommentsPanel inherits Rectangle {
                     }
                 }
             }
-            if root.card.can-recolor: Across {
+            if root.card.can-recolor && !Markup.replying: Across {
                 height: 28px;
                 alignment: start;
                 spacing: 2px;
@@ -482,20 +560,29 @@ export component CommentsPanel inherits Rectangle {
                     clicked => { Markup.recolor(Markup.selected, i); }
                 }
             }
-            if root.card.can-edit: box := TextEdit {
+            if root.card.can-edit || Markup.replying: box := TextEdit {
                 horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 height: 92px;
                 font-size: 13px;
                 enabled: root.enabled;
                 text <=> Markup.draft;
-                accessible-label: root.rtl ? "نص التعليق" : "Comment text";
-                placeholder-text: root.rtl ? "اكتب تعليقًا" : "Write a comment";
+                accessible-label: Markup.replying
+                    ? (root.rtl ? "نص الرد" : "Reply text") : (root.rtl ? "نص التعليق" : "Comment text");
+                placeholder-text: Markup.replying
+                    ? (root.rtl ? "اكتب ردًّا" : "Write a reply") : (root.rtl ? "اكتب تعليقًا" : "Write a comment");
                 private property <int> asked: Markup.focus-editor;
                 init => { if Markup.focus-editor > 0 { self.focus(); } }
+                key-pressed(e) => {
+                    if Markup.replying && e.text == Key.Escape {
+                        Markup.leave-reply();
+                        return accept;
+                    }
+                    return reject;
+                }
                 changed asked => { self.focus(); }
                 changed has-focus => { if !self.has-focus { Markup.commit(); } }
             }
-            if !root.card.can-edit || !root.card.can-delete: Text {
+            if !Markup.replying && (!root.card.can-edit || !root.card.can-delete): Text {
                 horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 text: !root.card.can-delete
                     ? (root.rtl ? "هذا التعليق مقفل." : "This comment is locked.")

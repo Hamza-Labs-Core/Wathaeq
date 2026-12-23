@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wathaeq_core::{
     EditNotice, Error, FieldId, FieldValue, Mark, MarkId, MarkKind, NewMark, Quad, Rect, Result,
-    SignPicture, NOTE_SIZE,
+    ReviewState, SignPicture, NOTE_SIZE,
 };
 
 /// Smallest free area worth marking, in points.
@@ -36,6 +36,8 @@ pub(crate) struct MarkState {
     capped: bool,
     listed_revision: Option<u64>,
     selected: Option<MarkId>,
+    /// The comment a reply is being written to. The editor then holds the reply.
+    replying: Option<MarkId>,
     /// The comment in the editor and the words it was last given.
     edited: Option<(MarkId, String)>,
     /// Marked areas never move, so what they cover is read once.
@@ -139,6 +141,9 @@ impl Session {
                     self.markup.selected = None;
                 }
             }
+            if self.markup.replying.is_some() && self.markup.replying != self.markup.selected {
+                self.stop_reply();
+            }
         }
         &self.markup.list
     }
@@ -150,7 +155,25 @@ impl Session {
 
     /// Select a comment, or none.
     pub fn select_comment(&mut self, id: Option<MarkId>) {
+        self.stop_reply();
         self.markup.selected = id;
+    }
+
+    /// Leave the reply that is being written.
+    fn stop_reply(&mut self) {
+        if self.markup.replying.take().is_some() {
+            // The next words in the editor are other ones.
+            self.markup.edited = None;
+        }
+    }
+
+    /// Answer a comment, and select the answer.
+    fn reply(&mut self, to: MarkId, text: &str, author: &str) -> Result<bool> {
+        let id = self
+            .edit
+            .add_reply(to, text, author.trim(), &pdf_date())?;
+        self.select_comment(Some(id));
+        Ok(true)
     }
 
     /// Replace the live document after an edit. Returns whether only comments changed, in
@@ -385,7 +408,7 @@ impl Session {
             .list
             .iter()
             .rev()
-            .filter(|m| m.page == page)
+            .filter(|m| m.page == page && m.answers.is_none())
             .find(|m| self.view_rects(m).iter().any(|r| r.contains(vx, vy)))
             .map(|m| m.id)
     }
@@ -513,6 +536,10 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
                 can_recolor: m.can_recolor,
                 can_edit: m.can_edit_text,
                 can_delete: m.can_delete,
+                can_answer: m.kind != MarkKind::Signature,
+                reply: m.answers.is_some(),
+                state: state_id(m.state),
+                state_by: m.state_by.clone().into(),
             }
         })
         .collect();
@@ -526,7 +553,11 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
         ui.set_cards(Rc::new(VecModel::from(rows)).into());
     }
     ui.set_capped(state.capped);
-    let edited = index.map(|i| (state.list[i].id, state.list[i].text.clone()));
+    let replying = state.replying.is_some();
+    let edited = index.map(|i| {
+        let text = if replying { "" } else { &state.list[i].text };
+        (state.list[i].id, text.to_string())
+    });
     // Words typed since then are only on the screen, so they are never replaced.
     let typing = edited.is_some()
         && edited == state.edited
@@ -538,6 +569,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
         }
     }
     session.markup.edited = edited;
+    ui.set_replying(replying);
     ui.set_selected(index.map_or(-1, |i| i as i32));
     ui.set_version(ui.get_version().wrapping_add(1));
     super::sign::sync(win, session);
@@ -551,6 +583,19 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     }
 }
 
+/// The states as the window counts them.
+const STATES: [ReviewState; 5] = [
+    ReviewState::None,
+    ReviewState::Accepted,
+    ReviewState::Rejected,
+    ReviewState::Completed,
+    ReviewState::Cancelled,
+];
+
+fn state_id(state: ReviewState) -> i32 {
+    STATES.iter().position(|s| *s == state).unwrap_or(0) as i32
+}
+
 /// What a person asked for, kept while a question about a signed file is open.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
@@ -560,6 +605,8 @@ pub(crate) enum Action {
     Recolor(MarkId, [u8; 3]),
     Text(MarkId, String),
     Remove(MarkId),
+    Reply(MarkId, String),
+    State(MarkId, ReviewState),
     Fill(FieldId, FieldValue),
     ClearForm,
     /// A signature, on this page, around this height of the turned view.
@@ -684,6 +731,8 @@ impl Desk {
         let mut pending = self.pending.borrow_mut();
         let known = pending.iter().rposition(|old| match (old, &action) {
             (Action::Text(old, _), Action::Text(new, _)) => old == new,
+            // Still the same words in the editor.
+            (Action::Reply(old, _), Action::Reply(new, _)) => old == new,
             (Action::Fill(old, _), Action::Fill(new, _)) => old == new,
             // The panel is still open, so the later signature replaces the earlier one.
             (Action::Sign(..), Action::Sign(..)) => true,
@@ -711,7 +760,7 @@ impl Desk {
     /// not fit its field.
     pub(crate) fn request(&self, action: Action) -> bool {
         // Showing the change would empty the editor.
-        if !matches!(action, Action::Text(..)) {
+        if !matches!(action, Action::Text(..) | Action::Reply(..)) {
             self.commit();
         }
         self.request_now(action)
@@ -823,6 +872,11 @@ impl Desk {
             }
             Action::Recolor(id, color) => s.edit.edit_mark(*id, Some(*color), None, &pdf_date()),
             Action::Text(id, text) => s.edit.edit_mark(*id, None, Some(text), &pdf_date()),
+            Action::Reply(id, text) => s.reply(*id, text, &author),
+            Action::State(id, state) => {
+                s.edit
+                    .set_review_state(*id, *state, author.trim(), &pdf_date())
+            }
             Action::Remove(id) => {
                 replies = s.edit.replies(*id).len();
                 s.edit.delete_mark(*id).map(|()| true)
@@ -886,6 +940,13 @@ impl Desk {
             return;
         };
         let draft = win.global::<Markup>().get_draft().to_string();
+        let replying = self.parts.state.borrow().markup.replying;
+        if let Some(to) = replying {
+            if !draft.trim().is_empty() {
+                self.request_now(Action::Reply(to, draft));
+            }
+            return;
+        }
         let changed = {
             let s = self.parts.state.borrow();
             s.markup.selected.filter(|id| {
@@ -1052,6 +1113,44 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         }
     });
     let d = Rc::clone(&desk);
+    ui.on_reply(move |row| {
+        let (Some(id), Some(win)) = (d.id_at(row), d.weak.upgrade()) else {
+            return;
+        };
+        let notice = d.parts.state.borrow().edit.comment_notice();
+        if notice.is_refusal() {
+            win.set_error_text(refusal(notice, win.get_rtl()).into());
+            return;
+        }
+        d.select(Some(id));
+        {
+            let mut s = d.parts.state.borrow_mut();
+            if s.markup.selected != Some(id) {
+                return;
+            }
+            s.markup.replying = Some(id);
+            s.markup.edited = None;
+            sync(&win, &mut s);
+        }
+        let ui = win.global::<Markup>();
+        ui.set_focus_editor(ui.get_focus_editor().wrapping_add(1).max(1));
+    });
+    let d = Rc::clone(&desk);
+    ui.on_leave_reply(move || {
+        if let Some(win) = d.weak.upgrade() {
+            let mut s = d.parts.state.borrow_mut();
+            s.stop_reply();
+            sync(&win, &mut s);
+        }
+    });
+    let d = Rc::clone(&desk);
+    ui.on_set_state(move |row, state| {
+        let state = usize::try_from(state).ok().and_then(|i| STATES.get(i));
+        if let (Some(id), Some(state)) = (d.id_at(row), state) {
+            d.request(Action::State(id, *state));
+        }
+    });
+    let d = Rc::clone(&desk);
     ui.on_commit(move || d.commit());
     let d = Rc::clone(&desk);
     ui.on_boxes(move |page, _| {
@@ -1071,6 +1170,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         if answer == 0 {
             // Put the old words back, or the same question returns.
             let mut s = d.parts.state.borrow_mut();
+            s.stop_reply();
             s.markup.edited = None;
             sync(&win, &mut s);
             super::forms::put_back(&win, &mut s);
@@ -1151,6 +1251,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     let mut s = state.borrow_mut();
     // Nobody is typing yet. A file that shows again must not take the words in the editor for its
     // own, because they were typed in another file.
+    s.stop_reply();
     s.markup.edited = None;
     sync(win, &mut s);
 }

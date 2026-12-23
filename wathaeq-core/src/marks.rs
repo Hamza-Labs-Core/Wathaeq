@@ -24,6 +24,10 @@ use hayro_syntax::object::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+mod threads;
+pub use threads::ReviewState;
+use threads::{Decision, Threads};
+
 /// Longest text kept in one note or comment, in characters.
 pub const MAX_MARK_TEXT: usize = 32_000;
 /// Most marks listed for one document. More are still drawn and kept.
@@ -128,6 +132,12 @@ pub struct Mark {
     pub can_delete: bool,
     /// The mark can be moved and resized.
     pub can_move: bool,
+    /// The first comment of the thread, when this is a reply.
+    pub answers: Option<MarkId>,
+    /// What was decided about it last, and by whom.
+    pub state: ReviewState,
+    /// Who decided, if given.
+    pub state_by: String,
 }
 
 /// A mark to add. `date` is a PDF date such as `D:20261223101500Z`.
@@ -185,6 +195,9 @@ struct Added {
     mark: NewMark,
     /// What a signature looks like.
     art: Option<Arc<SignPicture>>,
+    /// The comment this is a reply to, or a decision about.
+    answers: Option<MarkRef>,
+    state: Option<ReviewState>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -232,6 +245,8 @@ struct Existing {
     /// Its own object, and the comment it answers.
     object: Option<u32>,
     answers: Option<u32>,
+    /// It only belongs together with that comment, and is no reply.
+    grouped: bool,
     kind: MarkKind,
     quads: Vec<Quad>,
     color: Option<[u8; 3]>,
@@ -432,15 +447,20 @@ fn read_quads(dict: &HDict<'_>, kind: MarkKind) -> Vec<Quad> {
 }
 
 fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
+    read_page(doc, page).0
+}
+
+/// The comments of a page, and the decisions about them.
+fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
     let limits = doc.limits();
+    let (mut out, mut decisions) = (Vec::new(), Vec::new());
     let Some(raw) = doc.raw_pdf().pages().get(page) else {
-        return Vec::new();
+        return (out, decisions);
     };
     let Some(annots) = raw.raw().get::<HArray<'_>>(b"Annots") else {
-        return Vec::new();
+        return (out, decisions);
     };
     let xref = doc.raw_pdf().xref();
-    let mut out = Vec::new();
     for (index, item) in annots
         .raw_iter()
         .take(limits.max_page_annotations)
@@ -460,7 +480,11 @@ fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
         };
         // Review states ("Accepted", "Marked") hang off a comment. They are not comments.
         let flags = dict.get::<i32>(b"F").map_or(0, i64::from);
-        if dict.contains_key(b"StateModel") || flags & 2 != 0 {
+        if dict.contains_key(b"StateModel") {
+            decisions.push(Decision::read(object, &dict, |key| read_text(&dict, key, limits)));
+            continue;
+        }
+        if flags & 2 != 0 {
             continue;
         }
         let kind = if kind == MarkKind::Other
@@ -478,6 +502,9 @@ fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
             index,
             object,
             answers: dict.get_ref(b"IRT").map(|r| r.obj_number),
+            grouped: dict
+                .get::<HName<'_>>(b"RT")
+                .is_some_and(|n| n.as_ref() == b"Group"),
             kind,
             quads,
             color: read_color(&dict),
@@ -487,7 +514,13 @@ fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
             flags,
         });
     }
-    out
+    (out, decisions)
+}
+
+impl Existing {
+    fn reply_to(&self) -> Option<u32> {
+        self.answers.filter(|_| !self.grouped)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -903,11 +936,21 @@ fn apply_to_source(
             }
         }
 
+        let (comments, decisions) = read_page(doc, page);
+        let threads = Threads::new(&comments, &decisions);
+        let mut written: HashMap<u64, u32> = HashMap::new();
         for added in marks
             .added
             .iter()
             .filter(|a| a.source == source && a.page == page)
         {
+            let to = threads::target(added, &mut items, &written, &threads, &mut builder)?;
+            if let Some(to) = to {
+                let dict = threads::annotation(added, to, page_ref, &mut builder)?;
+                let id = builder.try_add_object(dict)?;
+                items.push(Some(PdfVal::obj_ref(id)));
+                continue;
+            }
             let name = format!("wathaeq-{}-{}", added.mark.date, added.id);
             let dict = match &added.art {
                 Some(art) => {
@@ -916,7 +959,9 @@ fn apply_to_source(
                 }
                 None => new_annotation(&added.mark, name, page_ref, &mut builder)?,
             };
-            items.push(Some(PdfVal::obj_ref(builder.try_add_object(dict)?)));
+            let id = builder.try_add_object(dict)?;
+            written.insert(added.id, id);
+            items.push(Some(PdfVal::obj_ref(id)));
         }
 
         let mut dict = convert_dict_preserving_refs(raw, limits.max_depth, &[b"Annots"])?;
@@ -1015,13 +1060,16 @@ impl EditSession {
             return;
         };
         let marks = &self.current.marks;
-        for e in read_existing(&self.sources[source], source_page) {
+        let (comments, decisions) = read_page(&self.sources[source], source_page);
+        let threads = Threads::new(&comments, &decisions);
+        let mut list = Vec::new();
+        for e in &comments {
             let change = marks.changed.get(&(source, source_page, e.index));
             if change.is_some_and(|c| c.deleted) {
                 continue;
             }
             let locked = e.flags & (64 | 128) != 0;
-            out.push(Mark {
+            list.push(Mark {
                 id: MarkId {
                     source,
                     page: source_page,
@@ -1029,23 +1077,26 @@ impl EditSession {
                 },
                 page,
                 kind: e.kind,
-                quads: change.and_then(|c| c.quad).map_or(e.quads, |q| vec![q]),
+                quads: change.and_then(|c| c.quad).map_or_else(|| e.quads.clone(), |q| vec![q]),
                 color: change.and_then(|c| c.color).or(e.color),
-                text: change.and_then(|c| c.text.clone()).unwrap_or(e.text),
-                author: e.author,
-                date: change.map_or(e.date, |c| c.date.clone()),
+                text: change.and_then(|c| c.text.clone()).unwrap_or_else(|| e.text.clone()),
+                author: e.author.clone(),
+                date: change.map_or_else(|| e.date.clone(), |c| c.date.clone()),
                 can_recolor: !locked && e.kind.drawn_here(),
                 // The words of a text box are drawn on the page by the app that made it.
                 can_edit_text: !locked && e.flags & 512 == 0 && e.kind != MarkKind::TextBox,
                 can_delete: !locked,
                 can_move: !locked && e.kind == MarkKind::Signature,
+                answers: None,
+                state: ReviewState::None,
+                state_by: String::new(),
             });
         }
-        out.extend(
+        list.extend(
             marks
                 .added
                 .iter()
-                .filter(|a| a.source == source && a.page == source_page)
+                .filter(|a| a.source == source && a.page == source_page && a.state.is_none())
                 .map(|a| Mark {
                     id: MarkId {
                         source,
@@ -1063,8 +1114,12 @@ impl EditSession {
                     can_edit_text: true,
                     can_delete: true,
                     can_move: a.art.is_some(),
+                    answers: None,
+                    state: ReviewState::None,
+                    state_by: String::new(),
                 }),
         );
+        out.extend(threads.arrange(marks, (source, source_page), list));
     }
 
     /// The strictest notice among the documents that make up the current pages.
@@ -1256,6 +1311,8 @@ impl EditSession {
             page,
             mark,
             art,
+            answers: None,
+            state: None,
         });
         Ok(MarkId {
             source,
@@ -1318,8 +1375,17 @@ impl EditSession {
 
     /// The replies to a comment, and the replies to those. They go when it is deleted.
     pub fn replies(&self, id: MarkId) -> Vec<MarkId> {
+        let new = |to: MarkRef| {
+            let added = &self.current.marks.added;
+            let own = added.iter().filter(move |a| {
+                (a.source, a.page) == (id.source, id.page)
+                    && a.answers == Some(to)
+                    && a.state.is_none()
+            });
+            own.map(|a| MarkRef::New(a.id))
+        };
         let (MarkRef::Existing(index), Some(doc)) = (id.mark, self.sources.get(id.source)) else {
-            return Vec::new();
+            return new(id.mark).map(|mark| MarkId { mark, ..id }).collect();
         };
         let all = read_existing(doc, id.page);
         let mut gone: BTreeSet<u32> = all
@@ -1349,10 +1415,9 @@ impl EditSession {
                 let key = (id.source, id.page, *index);
                 !marks.changed.get(&key).is_some_and(|c| c.deleted)
             })
-            .map(|index| MarkId {
-                mark: MarkRef::Existing(index),
-                ..id
-            })
+            .map(MarkRef::Existing)
+            .chain(new(id.mark))
+            .map(|mark| MarkId { mark, ..id })
             .collect()
     }
 
@@ -1369,6 +1434,10 @@ impl EditSession {
         self.push_undo_checkpoint();
         let marks = Arc::make_mut(&mut self.current.marks);
         for id in replies.into_iter().chain([id]) {
+            // What was decided about it goes too.
+            marks.added.retain(|a| {
+                (a.source, a.page) != (id.source, id.page) || a.answers != Some(id.mark)
+            });
             match id.mark {
                 MarkRef::New(n) => marks.added.retain(|a| a.id != n),
                 MarkRef::Existing(n) => {
