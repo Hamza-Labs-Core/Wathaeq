@@ -6,7 +6,8 @@
 A line is worse when it is further (edit distance) from the text that was
 printed than the old version's line. A phrase of one to three words is lost
 when fewer of its printed places are found. Either fails the run unless
-known.json names it, with the number of places and what happens there. A
+known.json names it, with the places in each file, what the line reads now and
+why. The same text once more, in another file, or read in another way, still fails. A
 letter that the old version reads and the new one drops always fails.
 """
 import collections, functools, json, os, re, statistics, subprocess, sys, unicodedata
@@ -46,6 +47,30 @@ def distance(a, b):
             new.append(min(row[j - 1] + (x != y), row[j] + 1, new[-1] + 1))
         row = new
     return row[-1]
+
+
+def matched(gold, lines):
+    """The line read for each printed one, in page order. Lines may be split or joined."""
+    if len(gold) == len(lines):
+        return lines
+    # cost[i][j]: the first i printed lines against the first j lines read. A printed line
+    # without a partner costs its length; a line read without a partner costs nothing.
+    cost = [[0] * (len(lines) + 1)]
+    for g in gold:
+        above, row = cost[-1], [cost[-1][0] + len(g)]
+        for j, line in enumerate(lines):
+            row.append(min(above[j] + distance(line, g), above[j + 1] + len(g), row[j]))
+        cost.append(row)
+    out, j = [], len(lines)
+    for i in range(len(gold), 0, -1):
+        while j and cost[i][j] == cost[i][j - 1]:
+            j -= 1
+        if j and cost[i][j] == cost[i - 1][j - 1] + distance(lines[j - 1], gold[i - 1]):
+            j -= 1
+            out.append(lines[j])
+        else:
+            out.append('')
+    return out[::-1]
 
 
 def read(exe, files):
@@ -157,9 +182,7 @@ def main():
         gone = (letters(a) & letters(gold[f])) - letters(b)
         if gone:
             missing.append(f"- {name_of[f]} · {Path(f).name}: `{''.join(sorted(gone.elements()))}`")
-        if len(a) != len(gold[f]) or len(b) != len(gold[f]):
-            closest = lambda lines, line: min(lines or [''], key=lambda x: distance(x, line))
-            a, b = ([closest(x, line) for line in gold[f]] for x in (a, b))
+        a, b = matched(gold[f], a), matched(gold[f], b)
         for line, x, y in zip(gold[f], a, b):
             dx, dy = distance(x, line), distance(y, line)
             row['lines'] += 1
@@ -167,7 +190,7 @@ def main():
             row['exact before'] += dx == 0
             row['exact now'] += dy == 0
             if dy:
-                wrong.setdefault((name_of[f], Path(f).stem.split('-')[-1]), []).append((line, y))
+                wrong.setdefault((name_of[f], Path(f).stem.split('-')[-1]), []).append((line, y, Path(f).name))
             if dy > dx:
                 worse.setdefault(line, []).append((name_of[f], Path(f).name, x, y))
     for (f, phrase), before in old_hits.items():
@@ -178,8 +201,8 @@ def main():
         if now < before:
             row['phrases lost'] += 1
             was = next((line for line in old[f] if phrase in line), '')
-            now = min(new[f] or [''], key=lambda line: distance(line, was))
-            lost.setdefault(phrase, []).append((name_of[f], Path(f).name, was, now))
+            line = min(new[f] or [''], key=lambda line: distance(line, was))
+            lost.setdefault(phrase, []).extend([(name_of[f], Path(f).name, was, line)] * (before - now))
 
     out = ['## Reading order against main', '', '| Set | ' + ' | '.join(head) + ' |', '|---' * (len(head) + 1) + '|']
     total = {h: sum(r[h] for r in table.values()) for h in head}
@@ -189,18 +212,25 @@ def main():
     for title, found, reasons in (('Worse lines', worse, known['worse']), ('Lost phrases', lost, known['lost'])):
         out += ['', f'### {title}: {len(found)} different', '']
         for text, places in found.items():
-            places_known, reason = reasons.get(text, (0, 'not known'))
-            more = len(places) > places_known
-            fail |= more
-            out.append(f'- `{text}` ({len(places)}): ' + (f'**{places_known} known** ' if more else '') + reason)
-            for place in places[:3]:
+            entry = reasons.get(text, {'files': {}, 'now': '', 'reason': 'not known'})
+            left, new_places = collections.Counter(entry['files']), []
+            for place in places:
+                file = f'{place[0]} · {place[1]}'
+                if left[file] > 0 and place[3] == entry['now']:
+                    left[file] -= 1
+                else:
+                    new_places.append(place)
+            fail |= bool(new_places)
+            count = f'**{len(new_places)} of {len(places)} not known** ' if new_places else ''
+            out.append(f'- `{text}` ({len(places)}): {count}{entry["reason"]}')
+            for place in (new_places or places)[:6]:
                 out.append('  - ' + ' · '.join(f'`{p}`' if i > 1 else p for i, p in enumerate(place)))
 
     fail |= bool(missing)
     out += ['', f'### Letters dropped: {len(missing)} files', '', *(missing[:20] or ['None'])]
     out += ['', '### Still not exact, by set and kind of file', '']
     for (name, kind), rows in sorted(wrong.items(), key=lambda x: -len(x[1]))[:40]:
-        line, y = rows[len(rows) // 2]
+        line, y, _ = rows[len(rows) // 2]
         out.append(f'- {name} · {kind} ({len(rows)}): `{line}` reads `{y}`')
 
     kinds = {'English': [], 'Arabic': [], 'Mixed, English lines': []}
@@ -225,6 +255,10 @@ def main():
     if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
         Path(summary).write_text(report, encoding='utf8')
     Path('reading-order.md').write_text(report, encoding='utf8')
+    # Every line that is still not exact, to choose the next fix from.
+    Path('not-exact.tsv').write_text(
+        ''.join(f'{name}\t{file}\t{line}\t{y}\n' for (name, _), rows in wrong.items() for line, y, file in rows),
+        encoding='utf8')
     sys.exit(fail)
 
 
