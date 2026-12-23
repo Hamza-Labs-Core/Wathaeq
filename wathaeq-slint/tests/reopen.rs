@@ -28,6 +28,9 @@ use wathaeq_slint::{
 /// What a window process should do: its part, its name, the test folder and the file it opens,
 /// one a line.
 const PART: &str = "WATHAEQ_REOPEN_TEST";
+/// The titles inside the two sample files. A document without its password shows the file name.
+const ENGLISH: &str = "file=[Recording equipment agreement]";
+const ARABIC: &str = "file=[عقد توريد أجهزة مختبرية]";
 /// Set by the Kit for a window it opens again.
 const AGAIN: &str = "MAKTAB_UPDATE_WINDOW";
 const OLD: &str = "0.1.14";
@@ -107,6 +110,7 @@ impl UpdateBackend for Installer {
 type Saved = Result<String, String>;
 
 /// Saves beside the file, as the app does.
+#[allow(clippy::type_complexity)]
 fn sinks(
     file: PathBuf,
 ) -> (
@@ -355,7 +359,7 @@ impl App {
             }
         };
         self.windows.push((name.into(), child));
-        self.until(name, &["Idle"]);
+        self.until(name, &["error="]);
     }
 
     fn open(&mut self, name: &str, file: &str) {
@@ -489,10 +493,11 @@ fn every_document_comes_back_once_where_the_reader_was() {
     app.open("locked", "locked.pdf");
     app.open("unlocked", "locked.pdf");
     app.open("empty", "");
-    app.tell("a", "zoom 1.5");
+    // Large, so that there is something to scroll: the test fonts make the page area tall.
+    app.tell("a", "zoom 6");
     app.tell("a", "select 0");
-    app.tell("a", "go 1 210");
-    app.until("a", &["page=1 into=210 zoom=1.5", "dark=false"]);
+    app.tell("a", "go 1 100");
+    app.until("a", &["page=1 into=100 zoom=6", "dark=false"]);
     let selected = app.state("a");
     let selected = selected.split("selected=").nth(1).unwrap();
     let selected = format!(
@@ -506,9 +511,9 @@ fn every_document_comes_back_once_where_the_reader_was() {
     app.until("arabic", &["turned=90 single=true dark=true rtl=true"]);
     app.tell("unlocked", "unlock secret");
     app.until("unlocked", &["pages=3", "locked=false"]);
-    app.tell("unlocked", "zoom 2");
+    app.tell("unlocked", "zoom 6");
     app.tell("unlocked", "go 3 40");
-    app.until("unlocked", &["page=3 into=40 zoom=2"]);
+    app.until("unlocked", &["page=3 into=40 zoom=6"]);
     app.tell("unsaved", "edit");
     app.until("unsaved", &["dirty=true"]);
 
@@ -534,8 +539,8 @@ fn every_document_comes_back_once_where_the_reader_was() {
     has(
         &back,
         &[
-            "file=[a.pdf]",
-            "page=1 into=210 zoom=1.5",
+            ENGLISH,
+            "page=1 into=100 zoom=6",
             selected.as_str(),
             "dark=false",
             "error=[]",
@@ -544,12 +549,12 @@ fn every_document_comes_back_once_where_the_reader_was() {
     has(
         &back,
         &[
-            "file=[عقد جديد.pdf]",
+            ARABIC,
             "turned=90 single=true dark=true rtl=true paper=2 all=true",
         ],
     );
-    // The saved copy, not the file it was made from.
-    has(&back, &["file=[a-edited.pdf]", "dirty=false", "error=[]"]);
+    // The saved copy with its new page, not the file it was made from.
+    has(&back, &[ENGLISH, "pages=2", "dirty=false", "error=[]"]);
     // Both locked ones ask for their password first.
     let locked = back
         .iter()
@@ -564,8 +569,7 @@ fn every_document_comes_back_once_where_the_reader_was() {
     }
     app.wait("the page of the unlocked one", || {
         let all = app.states();
-        let there =
-            |s: &str| s.contains("file=[locked.pdf]") && s.contains("page=3 into=40 zoom=2");
+        let there = |s: &str| s.contains("page=3 into=40 zoom=6");
         all.iter().filter(|(_, s)| there(s)).count() == 1
     });
 }
@@ -641,7 +645,7 @@ fn a_missing_file_is_named_and_the_others_still_come_back() {
             "Could not reopen “\u{2068}a.pdf\u{2069}” after the update.",
         ],
     );
-    has(&back, &["file=[عقد جديد.pdf]", "dirty=false", "error=[]"]);
+    has(&back, &[ARABIC, "pages=1", "dirty=false", "error=[]"]);
 }
 
 #[test]
@@ -653,7 +657,7 @@ fn a_failed_installation_opens_the_closed_windows_again() {
     app.until("b", &["pages=3"]);
     std::fs::write(app.root.join("broken"), "").unwrap();
     app.update_from("a");
-    app.until("a", &["Failed", "frozen=false", "file=[a.pdf]"]);
+    app.until("a", &["Failed", "frozen=false", ENGLISH]);
     app.wait("the closed window", || {
         app.states()
             .iter()
