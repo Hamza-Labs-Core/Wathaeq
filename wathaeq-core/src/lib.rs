@@ -17,6 +17,7 @@ pub mod image_io;
 pub mod limits;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
 pub mod logging;
+pub mod marks;
 pub mod outline;
 pub mod overlay;
 pub mod pages;
@@ -39,6 +40,9 @@ pub use image_io::{
     ImageFormat,
 };
 pub use limits::Limits;
+pub use marks::{
+    EditNotice, Mark, MarkId, MarkKind, NewMark, Quad, MAX_MARK_TEXT, NOTE_SIZE,
+};
 pub use outline::{EmbeddedFile, OutlineItem};
 pub use overlay::{
     apply_bates_batch, count_wathaeq_overlays, expand_overlay_tokens, gregorian_to_hijri,

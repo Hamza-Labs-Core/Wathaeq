@@ -7,7 +7,7 @@ These things do not work in this version of Wathaeq.
 - **Change, add or remove the text of a page.** Wathaeq reads text and copies it. It has no tool to write on a page.
 - **Replace.** The search finds text. There is no Replace.
 - **Forms.** You cannot fill a form.
-- **Highlights, comments and drawings.** You cannot add them.
+- **Drawings.** You cannot draw on a page. You can add [highlights and notes](16-highlights-and-notes.md#highlights-and-notes).
 - **Remove private information for good.** Cropping only hides it. See [Crop pages](07-crop-pages.md#crop-pages).
 - **Search in scanned pages.** A scan is a picture. Its words cannot be found or copied.
 

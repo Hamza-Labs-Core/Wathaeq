@@ -21,14 +21,14 @@ Click **Sidebar** to show or hide the side pane.
 ## Rotate and page view
 
 - Click **Rotate view** to turn all pages 90° clockwise. Press <kbd>Ctrl+Shift+R</kbd> to turn them the other way. The file does not change.
-- Click **Single page / continuous scroll** to show one page at a time, or all pages in a row.
+- Click **Single page** to show one page at a time, or all pages in a row.
 
 ## Copy text
 
 1. Drag over the text to select it.
 2. Press <kbd>Ctrl+C</kbd> or click **Copy**. The text goes to the clipboard as plain text.
 
-Check the text after you paste it. Some Arabic words can come out with their letters in the wrong order, and on a page with columns the lines of the columns can be mixed.
+Check the text after you paste it. Some Arabic words can come out with their letters in the wrong order, an amount such as "250 USD" can come out as "USD 250", and on a page with columns the lines of the columns can be mixed.
 
 Press <kbd>Ctrl+A</kbd> to select all the text of the page.
 

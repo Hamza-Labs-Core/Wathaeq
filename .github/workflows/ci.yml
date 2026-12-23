@@ -71,7 +71,7 @@ jobs:
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
+        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --test marks --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: runner.os == 'Linux'
         with:
@@ -121,6 +121,8 @@ jobs:
           for tree in ../base "$PWD"; do
             mkdir -p "$tree/wathaeq-core/examples" ../bin
             cp .github/reading-order/read.rs "$tree/wathaeq-core/examples/"
+            # Cargo takes one tree's library for the other's when their versions are equal.
+            touch "$tree"/wathaeq-core/src/*.rs
             (cd "$tree" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --release --locked -j 4 -p wathaeq-core --example read)
             cp target/release/examples/read "../bin/read-$([ "$tree" = ../base ] && echo main || echo new)"
           done
@@ -132,7 +134,9 @@ jobs:
         if: always()
         with:
           name: reading-order
-          path: reading-order.md
+          path: |
+            reading-order.md
+            not-exact.tsv
   wasm32-check:
     runs-on: ubuntu-latest
     steps:

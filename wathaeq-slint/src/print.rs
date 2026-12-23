@@ -263,7 +263,13 @@ pub(crate) fn bind(win: &ViewerWindow, session: std::rc::Rc<std::cell::RefCell<S
     let weak = win.as_weak();
     win.on_print(move || {
         let Some(win) = weak.upgrade() else { return };
-        if !win.get_update_installing() {
+        if win.get_update_installing() {
+            return;
+        }
+        // A note still being typed belongs on the paper too, unless its file
+        // asks a question first.
+        win.invoke_finish_typing();
+        if win.global::<crate::Markup>().get_question().is_empty() {
             open(&win, &session.borrow(), Desktop::default());
         }
     });

@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use wathaeq_core::marks::MarkKind;
 use wathaeq_core::{merge_sources, Document, Limits, MergeInput};
 use wathaeq_render::{render_checked, RenderOptions};
 use wathaeq_slint::print::{open, Desktop, Paper};
@@ -105,6 +106,36 @@ fn a_page_is_printed_as_it_is() {
             if lang == "en" { &[ENGLISH] } else { &[] },
         );
     }
+}
+
+/// Highlights and notes that are not saved yet are printed as on screen.
+#[test]
+fn marks_are_printed() {
+    let mut session = copies("en", 1);
+    let (_, _, plain) = pixels(session.document(), 0);
+    let mark = session.mark_area(
+        0,
+        MarkKind::Highlight,
+        (60., 60.),
+        (300., 200.),
+        [255, 226, 102],
+        "",
+    );
+    assert!(mark.unwrap().is_some());
+    let at = Some((400., 300.));
+    session.place_note(0, at, false, [159, 211, 255], "").unwrap();
+    let (w, h, before) = pixels(session.document(), 0);
+    let differ = |a: &[u8], b: &[u8]| {
+        let far = |(a, b): &(&u8, &u8)| a.abs_diff(**b) > 60;
+        a.iter().zip(b).filter(far).count()
+    };
+    assert!(differ(&plain, &before) > 1000);
+    let job = build(&Paper::new(&session, 0), &Setup::default());
+    let printed = Document::open(job.pdf, Limits::standalone()).unwrap();
+    let (pw, ph, after) = pixels(&printed, 0);
+    assert_eq!((w, h), (pw, ph));
+    let far = differ(&before, &after);
+    assert!(far * 1000 < before.len(), "{far}");
 }
 
 #[test]
