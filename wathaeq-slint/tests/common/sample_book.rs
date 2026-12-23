@@ -96,9 +96,7 @@ pub fn bytes(rtl: bool, pages: usize, asks: &str) -> Vec<u8> {
     if asks.contains("/Outlines") {
         // Two chapters, right after the pages.
         let next = objects.len() + 2;
-        objects.push(
-            format!("<< /Title (Pen: and ink) /Dest [9 0 R /Fit] /Next {next} 0 R >>").into(),
-        );
+        objects.push(format!("<< /Title (Pen: and ink) /Dest [9 0 R /Fit] /Next {next} 0 R >>").into());
         objects.push("<< /Title (Composing) /Dest [15 0 R /Fit] >>".into());
     }
 
