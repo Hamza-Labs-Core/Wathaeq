@@ -13,7 +13,7 @@ use slint::{
 use std::{
     cell::RefCell,
     ops::ControlFlow,
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::Path,
     rc::Rc,
     sync::{atomic::AtomicBool, mpsc, Arc, Mutex, OnceLock},
@@ -66,7 +66,8 @@ pub fn on_ui_thread(f: impl FnOnce() + Send + 'static) {
     }))
     .unwrap();
     if let Some(message) = result.recv().unwrap() {
-        panic!("{message}");
+        eprintln!("{message}");
+        resume_unwind(Box::new(message));
     }
 }
 

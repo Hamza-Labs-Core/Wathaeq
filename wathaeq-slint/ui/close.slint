@@ -79,7 +79,6 @@ export component CloseBar inherits Rectangle {
             IconButton {
                 icon: AppIcons.close;
                 text: Tokens.rtl ? "إلغاء" : "Cancel";
-                shortcut: "Esc";
                 clicked => { CloseQuestion.answer(CloseAnswer.cancel); }
             }
         }
