@@ -45,6 +45,7 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+Z</kbd> | Undo |
 | <kbd>Ctrl+Y</kbd>, <kbd>Ctrl+Shift+Z</kbd> | Redo |
 | <kbd>Ctrl+S</kbd> | Save |
+| <kbd>Ctrl+Shift+S</kbd> | Save As |
 | <kbd>Ctrl</kbd> + click | Add a page to the selection, or take it out |
 | <kbd>Shift</kbd> + click | Select all pages from the last one you clicked |
 
@@ -58,5 +59,7 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+K</kbd> | Open the command field |
 | <kbd>↑</kbd>, <kbd>↓</kbd> then <kbd>Enter</kbd> | Choose and run a command |
 | <kbd>Esc</kbd> | Close the command field |
+| <kbd>F1</kbd> | Open help |
+| <kbd>Ctrl+,</kbd> | Open Settings |
 | <kbd>Ctrl+Shift+9</kbd> | Dark page or White page (dark theme only) |
 | <kbd>F6</kbd>, <kbd>Alt+U</kbd> | Go to the update notice, when there is one |

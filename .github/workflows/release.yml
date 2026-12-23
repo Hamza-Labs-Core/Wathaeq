@@ -38,7 +38,8 @@ jobs:
       icon: assets/wathaeq.ico
       logo: assets/logo.png
       accent: '#e11d48'
-      # All the app keeps is in `%LOCALAPPDATA%\Wathaeq` (page.rs), and no PDF is.
+      # All that is only Wathaeq's is in `%LOCALAPPDATA%\Wathaeq` (data.rs), and no PDF is.
+      # The Settings that all Maktab apps share are elsewhere, and stay.
       delete-data: true
       linux-packages: libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev fonts-dejavu-core
       publish-feed: true

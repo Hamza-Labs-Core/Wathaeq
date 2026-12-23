@@ -1,18 +1,26 @@
 # Settings and themes
 
-Wathaeq has no settings window. Its choices are in the title bar and the toolbar.
+Language, theme and dark page are in Settings. They are one choice for all Maktab apps: change them in one app, and the others follow within a moment, also those that are open.
+
+## Open Settings
+
+- Click **Settings** in the title bar, or press <kbd>Ctrl+,</kbd>.
+- Or press <kbd>Ctrl+K</kbd>, type **Settings** and press <kbd>↓</kbd>, then <kbd>Enter</kbd>.
+- On a Mac, you can also choose **Settings** from the Wathaeq menu.
+
+A choice applies at once. You do not have to save it.
 
 ## Language
 
-Click **Language** in the title bar to switch between English and Arabic. In Arabic, the button is called **اللغة**.
+Choose Arabic, English or **Same as system**, the language of your computer. Until you choose, Wathaeq follows the system.
 
-To choose the language at start, add `--lang=ar` or `--lang=en` when you start Wathaeq.
-
-Wathaeq does not remember the language or the theme. The next time, it usually opens in English and in the light theme.
+To use another language for one time only, add `--lang=ar` or `--lang=en` when you start Wathaeq from a terminal.
 
 ## Light and dark theme
 
-Click **Appearance** in the title bar.
+Choose light, dark or **Same as system**. Until you choose, Wathaeq follows the system.
+
+The command field also has **Switch appearance** and **Switch language**.
 
 ## Dark page
 
@@ -21,7 +29,7 @@ In the dark theme, pages open on a dark page.
 1. For a white page, click **White page** in the title bar, or press <kbd>Ctrl+Shift+9</kbd>. The button changes to **Dark page**.
 2. To choose the shade, click **Page view** next to it. Choose **White**, **Graphite**, **Slate** or **Warm charcoal**. Click **Apply to all pages** to use the dark page on scans and photo pages too.
 
-Wathaeq remembers your choice. Some pages with gradients or transparency stay white.
+The same choice is in Settings, for all Maktab apps. Only **Apply to all pages** is for this window. Some pages with gradients or transparency stay white.
 
 The dark page is for the screen only. Your files do not change.
 

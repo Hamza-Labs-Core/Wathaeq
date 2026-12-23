@@ -4,7 +4,7 @@
 //! again when another tab is chosen.
 
 use super::{
-    bind_session, forms, markup, read_bounded_local_file,
+    bind_session, forms, markup, read_bounded_local_file, save_target,
     update::{
         restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
     },
@@ -102,7 +102,7 @@ impl Tab {
     }
 }
 
-fn name(path: &Path) -> String {
+pub(crate) fn name(path: &Path) -> String {
     path.file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("Document.pdf")
@@ -683,6 +683,7 @@ impl TabSet {
         for (i, tab) in self.tabs.borrow().iter().enumerate() {
             if Some(i) != current {
                 keep.push(tab.path.clone());
+                keep.extend(tab.saved.clone());
             }
         }
         let said = save(bytes, compact, &keep)?;
@@ -690,10 +691,19 @@ impl TabSet {
             // The window reads this after the save as well.
             saved_as(&file);
             if let Some(i) = current {
-                self.tabs.borrow_mut()[i].saved = Some(file);
+                let tab = &mut self.tabs.borrow_mut()[i];
+                if save_target().is_some() {
+                    tab.path = file.clone();
+                }
+                tab.saved = Some(file);
             }
         }
         Ok(said)
+    }
+
+    /// What was written last for the tab that is showing.
+    pub(crate) fn saved(&self) -> Option<PathBuf> {
+        self.tabs.borrow().get(self.current.get()?)?.saved.clone()
     }
 
     /// Wire the window to nothing, so no key or button reaches a file that is not showing.
@@ -794,7 +804,7 @@ impl TabSet {
     }
 
     /// Bring the row of tabs up to date.
-    fn refresh(&self) {
+    pub(crate) fn refresh(&self) {
         let Some(win) = self.weak.upgrade() else {
             return;
         };

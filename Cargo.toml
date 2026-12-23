@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MPL-2.0
 [workspace]
-members = ["wathaeq-core", "wathaeq-render", "wathaeq-slint", "wathaeq"]
+members = ["wathaeq-core", "wathaeq-render", "wathaeq-slint", "wathaeq", "guide-build"]
 exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.26"
+version = "0.1.29"
 edition = "2021"
 rust-version = "1.95"
 license = "MPL-2.0"
@@ -36,3 +36,4 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 wathaeq-core = { version = "0.1.2", path = "wathaeq-core", default-features = false }
 wathaeq-render = { version = "0.1.2", path = "wathaeq-render" }
 wathaeq-slint = { version = "0.1.2", path = "wathaeq-slint" }
+guide-build = { version = "0.1.2", path = "guide-build" }

@@ -22,6 +22,6 @@ A page range works for PDF files only. You cannot insert or merge a PDF that nee
 
 ## After you insert or merge
 
-- The new pages are in the document, but not in a file yet. Save with <kbd>Ctrl+S</kbd>. See [Save](10-save.md#save).
+- The new pages are in the document, but not in a file yet. Save with <kbd>Ctrl+S</kbd>. See [Save](10-save.md).
 - Wathaeq never writes over a file that you inserted or merged. See [Save](10-save.md#where-the-file-goes).
 - You can undo an insert or a merge with **Undo**.

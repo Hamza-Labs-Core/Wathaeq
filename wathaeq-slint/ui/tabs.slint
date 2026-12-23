@@ -18,8 +18,13 @@ export global Tabs {
     // Open the same files the next time.
     in property <bool> reopen: false;
 
+    // A dialog for the name and the folder of the saved file is there.
+    in property <bool> can-save-as: false;
+
     // Choose files to open.
     callback pick();
+    // Choose where to save the current file, and save it there.
+    callback save-as();
     callback select(int);
     callback close(int);
     callback set-reopen(bool);
@@ -49,6 +54,10 @@ export global Tabs {
     public function run(id: string) -> bool {
         if !self.available { return false; }
         if id == "open" { self.pick(); return true; }
+        if id == "save-as" {
+            if self.can-save-as && self.current >= 0 { self.save-as(); }
+            return true;
+        }
         if id == "close-tab" {
             if self.current >= 0 { self.close(self.current); }
             return true;

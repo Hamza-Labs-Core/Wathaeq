@@ -239,16 +239,10 @@ fn title_bar_reaches_existing_commands() {
         assert!(bed.present(&t.get_unsaved()));
         bed.ui.set_dirty(false);
 
-        // The theme pill switches the viewer and the chrome together.
-        let dark = bed.ui.get_dark();
-        bed.click(if rtl { "المظهر" } else { "Appearance" });
-        assert_eq!(bed.ui.get_dark(), !dark, "theme pill, rtl={rtl}");
-        assert_eq!(bed.tokens().get_dark(), !dark);
-        // The language pill switches the viewer's language, and back.
-        bed.click(if rtl { "اللغة" } else { "Language" });
-        assert_eq!(bed.ui.get_rtl(), !rtl, "language pill, rtl={rtl}");
-        bed.set_rtl(rtl);
-        let t = bed.text();
+        // Language and theme are in Settings.
+        for old in ["Appearance", "Language", "المظهر", "اللغة"] {
+            assert!(!bed.present(old), "no button {old:?} left, rtl={rtl}");
+        }
 
         // Quick save runs the viewer's save.
         bed.click(&t.get_save());

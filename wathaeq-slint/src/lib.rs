@@ -13,20 +13,24 @@
 #![deny(unsafe_code)]
 
 mod close;
+mod data;
 mod forms;
 mod layout;
 mod markup;
 mod numbering;
-mod page;
 mod paper;
 mod parts;
+mod save_as;
+mod shared;
 mod sign;
 mod tabs;
-pub use page::data_folder;
+pub use data::data_folder;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub use parts::PartsWriter;
+pub use save_as::save_target;
+pub use shared::{in_arabic, start_settings};
 pub use tabs::TabSet;
 pub mod update;
 
@@ -1213,6 +1217,14 @@ impl Session {
         &self.title
     }
 
+    /// The file has another name from now on. A title of its own stays.
+    pub(crate) fn renamed(&mut self, name: String) {
+        let own = self.doc.metadata().title.as_ref();
+        if own.is_none_or(|title| title.trim().is_empty()) {
+            self.title = name;
+        }
+    }
+
     /// Choose a screen palette. A negative palette id also allows artwork
     /// and scans. This never affects document, print or export options.
     pub fn set_reading_paper(&mut self, mode: i32) {
@@ -1989,9 +2001,10 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
-    ("theme", "Appearance", "المظهر", "", false),
-    ("language", "Language", "اللغة", "", false),
+    ("theme", "Switch appearance", "تبديل المظهر", "", false),
+    ("language", "Switch language", "تبديل اللغة", "", false),
     ("save", "Save", "حفظ", "Ctrl+S", false),
+    ("save-as", "Save As", "حفظ باسم", "Ctrl+Shift+S", false),
     ("undo", "Undo", "تراجع", "Ctrl+Z", false),
     ("redo", "Redo", "إعادة", "Ctrl+Y", false),
     ("inspector", "Inspector", "لوحة الخصائص", "", true),
@@ -2116,19 +2129,20 @@ pub fn palette_rows(
             return false;
         };
         (organize || !organize_only)
-            && (can_save || name != "save")
+            && (can_save || !matches!(name, "save" | "save-as"))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
     out
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 6] = [
+const TAB_COMMANDS: [&str; 7] = [
     "open",
     "close-tab",
     "next-tab",
     "previous-tab",
     "reopen-tabs",
+    "save-as",
     "split",
 ];
 
@@ -2203,7 +2217,7 @@ fn new_window_inner_with_spawner(
 
     let win = ViewerWindow::new()?;
     maktab_kit::install_page_view!(win, Wathaeq, crate);
-    page::remember(&win);
+    shared::install(&win);
     win.global::<Tokens>().set_document_chrome(true);
     win.global::<Tokens>().set_accent(APP.accent());
     // A window for a single file opens no others.
@@ -2264,7 +2278,19 @@ fn new_window_inner_with_spawner(
             let text = query.borrow().trim().to_string();
             w.invoke_find_text(text.into());
         } else if let Some(name) = command_name(id) {
-            w.invoke_run_command(name.into());
+            // Theme and language are kept for all Maktab apps, not only set in this window.
+            match name {
+                "theme" => _ = maktab_kit::settings::toggle_theme(),
+                "language" => _ = maktab_kit::settings::toggle_language(),
+                _ => w.invoke_run_command(name.into()),
+            }
+        }
+    });
+    // The question before a link opens. Help asks it too, in a window without a document.
+    let weak = win.as_weak();
+    win.on_confirm_link(move |uri| {
+        if let Some(w) = weak.upgrade() {
+            w.invoke_link(uri);
         }
     });
 
@@ -2311,6 +2337,22 @@ where
     Ok(win)
 }
 
+/// Ask in the bar above the page before `uri` opens. An address that may not open does nothing.
+fn ask_to_open(win: &ViewerWindow, uri: &str) {
+    if let LinkClass::Allowed {
+        host,
+        punycode_host,
+        has_userinfo,
+        is_ip_literal,
+        ..
+    } = classify_link(uri)
+    {
+        win.set_pending_link_host(host.into());
+        win.set_pending_link_warning(punycode_host || has_userinfo || is_ip_literal);
+        win.set_pending_link_url(uri.into());
+    }
+}
+
 /// Bring back the files an update closed, and say when some did not come back. `last_time` are the
 /// files to open again the next time. They come back too if the update lost its own list.
 pub fn after_update(
@@ -2330,7 +2372,7 @@ pub fn after_update(
         });
         let window = left.window.clone();
         failed |= window.contains(update::TABS_LOST);
-        // The language and theme first: a file that is gone leaves an empty window with them.
+        // First the look of the pages: a file that is gone leaves an empty window with it.
         update::restore_window(win, &window);
         if !window.is_empty() {
             let next_time = window.ends_with(update::NEXT_TIME);
@@ -2461,6 +2503,8 @@ pub struct ExportTarget {
     pub inputs: Vec<PathBuf>,
     /// The person chose to replace images of the same names. Otherwise pick a free name.
     pub replace: bool,
+    /// Say what went wrong in Arabic. The window's language when the export starts.
+    pub rtl: bool,
 }
 
 type ExportPageSink =
@@ -3482,33 +3526,11 @@ fn bind_session(
                     ActivatedTarget::JumpPage(dest) => {
                         w.invoke_jump(dest as i32, 0.0);
                     }
-                    ActivatedTarget::ExternalUri(uri) => {
-                        if let LinkClass::Allowed {
-                            host,
-                            punycode_host,
-                            has_userinfo,
-                            is_ip_literal,
-                            ..
-                        } = classify_link(&uri)
-                        {
-                            w.set_pending_link_host(host.into());
-                            w.set_pending_link_warning(punycode_host || has_userinfo || is_ip_literal);
-                            w.set_pending_link_url(uri.into());
-                        }
-                    }
+                    ActivatedTarget::ExternalUri(uri) => ask_to_open(&w, &uri),
                 }
             }
         });
     }
-    {
-        let weak = win.as_weak();
-        win.on_confirm_link(move |uri| {
-            if let Some(w) = weak.upgrade() {
-                w.invoke_link(uri);
-            }
-        });
-    }
-
     // Wire `toggle-outline` (collapsible bookmarks)
     {
         let state = Rc::clone(&state);
@@ -4244,11 +4266,22 @@ fn bind_session(
                         // Clear dirty ONLY after durable persistence succeeds!
                         s.mark_saved();
                         if let Some(file) = update::take_saved_as() {
+                            if save_target().is_some() {
+                                s.renamed(tabs::name(&file));
+                                w.set_doc_title(s.title().into());
+                            }
                             updater_binding.document_is(file);
                         }
                         sync_organizer_ui(w, &s);
                         w.set_error_text("".into());
                         w.set_status(msg.into());
+                        drop(s);
+                        if save_target().is_some() {
+                            let tabs = updater_binding.tabs.borrow().upgrade();
+                            if let Some(tabs) = tabs {
+                                tabs.refresh();
+                            }
+                        }
                     }
                     Err(err) => w.set_error_text(err.into()),
                 }
@@ -4341,7 +4374,8 @@ fn bind_session(
                     let tx = export_done_tx.clone();
                     let weak = weak.clone();
                     Box::new(move |replace| {
-                        let target = ExportTarget { inputs, replace };
+                        let rtl = weak.upgrade().is_some_and(|w| w.get_rtl());
+                        let target = ExportTarget { inputs, replace, rtl };
                         if let Some(prev) = export_cancel.borrow_mut().take() {
                             prev.store(true, Ordering::Relaxed);
                         }

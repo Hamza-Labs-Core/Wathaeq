@@ -36,4 +36,4 @@ A very complex page can be drawn only in part, or at a lower resolution. The sta
 
 ## Text
 
-The window has no export to text. See [What is not supported yet](14-not-supported-yet.md#what-is-not-supported-yet).
+The window has no export to text. See [What is not supported yet](20-not-supported-yet.md).

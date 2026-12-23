@@ -18,7 +18,7 @@ Wathaeq looks for a new version by itself. You can also check at any time.
 ## Remove Wathaeq
 
 - On Windows, open **Settings**, then **Apps**, then **Installed apps**. Choose Wathaeq and uninstall it. Your PDF files stay where they are.
-- What Wathaeq keeps for you also stays: the page you chose for the dark theme, the list of files to open again, the signature you kept and the logs. To delete them too, tick **Delete my data** in the window that opens when you uninstall. It is off at first. It deletes the whole folder `%LOCALAPPDATA%\Wathaeq` and everything in it, and you cannot undo that.
+- What Wathaeq keeps for you also stays: the list of files to open again, the signature you kept and the logs. To delete them too, tick **Delete my data** in the window that opens when you uninstall. It is off at first. It deletes the whole folder `%LOCALAPPDATA%\Wathaeq` and everything in it, and you cannot undo that. The language, theme and dark page in Settings are shared by all Maktab apps, so they stay.
 - Personal files that you keep inside the program folder are kept when you update or remove Wathaeq. It is still better to keep them in another folder.
 
 ## A file does not open
@@ -39,9 +39,9 @@ Wathaeq looks for a new version by itself. You can also check at any time.
 - An encrypted file can only be saved without its encryption. See [An encrypted file](10-save.md#an-encrypted-file).
 - A document that is shown only in part cannot be saved.
 - A file inside the Wathaeq program folder is saved to your Documents folder instead. The status bar shows the path.
-- Wathaeq never writes over the file you opened, or a file you inserted. Look for the new name beside the file.
+- Wathaeq never writes over the file you opened, or a file you inserted. Look for the new name beside the file, or choose one with [Save As](10-save.md#choose-the-name-and-the-folder).
 
-See [Save](10-save.md#save).
+See [Save](10-save.md).
 
 ## A link does not open
 
