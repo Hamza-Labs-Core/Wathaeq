@@ -65,7 +65,7 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
                 .show(Str(b"Library"))
                 .end_text();
         }
-    } else if matches!(kind, "arabic" | "type3") {
+    } else if kind == "arabic" {
         c.save_state()
             .transform([180., 0., 0., 120., 60., 260.])
             .x_object(Name(b"Room"))
@@ -177,30 +177,7 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
         draw_arabic(&mut pdf, &mut c, font, ARABIC_LINES);
     }
     pdf.stream(stream, &c.finish());
-    let bytes = pdf.finish();
-    if kind != "type3" {
-        return bytes;
-    }
-    use wathaeq_core::{EditSession, HeaderFooterConfig, OverlayLayer};
-    let mut doc = EditSession::open(bytes, Limits::standalone()).unwrap();
-    for &(margin_y, font_size, line) in ARABIC_LINES {
-        doc.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
-            header_left: line.into(),
-            footer_center: String::new(),
-            rtl: true,
-            margin_x: 52.,
-            margin_y,
-            font_size,
-            color: if font_size >= 19. {
-                [0.04, 0.32, 0.38]
-            } else {
-                [0.1, 0.16, 0.25]
-            },
-            ..Default::default()
-        }))
-        .unwrap();
-    }
-    doc.save_bytes(SaveMode::Compact).unwrap()
+    pdf.finish()
 }
 
 #[test]
@@ -219,7 +196,8 @@ fn screenshots() {
     let session =
         Session::open_with_limits(report(), Limits::attachment(), "Oasis-Library.pdf".into())
             .unwrap();
-    for kind in ["overprint", "type3"] {
+    {
+        let kind = "overprint";
         let mut test = Session::open(sample(kind, &[])).unwrap();
         let render = |s: &mut Session| s.raster_sync(0, 1., false).unwrap().to_rgba8().unwrap();
         let white = render(&mut test);

@@ -1990,6 +1990,8 @@ struct TextSegment {
 struct PreparedText {
     fonts: Vec<(String, u32)>,
     segments: Vec<TextSegment>,
+    // What readers find and copy, when the shapes alone do not tell.
+    spoken: Option<String>,
     width_pt: f64,
     vertical: [f64; 2],
 }
@@ -2060,6 +2062,7 @@ impl TextLayout {
         PreparedText {
             fonts,
             segments: self.segments,
+            spoken: None,
             width_pt: self.pen * f64::from(font_size) / 1000.,
             vertical: [self.bottom / 1000., self.top / 1000.],
         }
@@ -2089,14 +2092,26 @@ impl PreparedText {
 
     fn emit_bt_ops(&self, font_size: f32, x_pos: f64, y_pos: f64) -> String {
         let mut out = String::from("BT\n");
+        if let Some(text) = &self.spoken {
+            out.push_str("/Span <</ActualText <FEFF");
+            for unit in text.encode_utf16() {
+                out.push_str(&format!("{unit:04X}"));
+            }
+            out.push_str(">>> BDC\n");
+        }
         let scale = f64::from(font_size) / 1000.;
         for segment in &self.segments {
             let x = x_pos + scale * segment.x;
             let y = y_pos + scale * segment.y;
             out.push_str(&format!(
-                "1 0 0 1 {x:.3} {y:.3} Tm\n/{} {font_size:.2} Tf\n{} Tj\n",
-                segment.font, segment.token
+                "1 0 0 1 {x:.3} {y:.3} Tm\n/{} {font_size:.2} Tf\n{} {}\n",
+                segment.font,
+                segment.token,
+                if segment.token.starts_with('[') { "TJ" } else { "Tj" },
             ));
+        }
+        if self.spoken.is_some() {
+            out.push_str("EMC\n");
         }
         out.push_str("ET\n");
         out
@@ -2263,6 +2278,7 @@ fn helvetica_text(helvetica_id: u32, text: &str, font_size: f32) -> PreparedText
             x: 0.,
             y: 0.,
         }],
+        spoken: None,
         vertical: [0.; 2],
         width_pt: helvetica_text_width(text, font_size),
     }
@@ -3787,7 +3803,7 @@ pub(crate) fn apply_overlays_to_builder(
                                 color[1].clamp(0.0, 1.0),
                                 color[2].clamp(0.0, 1.0),
                             ];
-                            let prep = prepare_overlay_text(
+                            let mut prep = prepare_overlay_text(
                                 builder,
                                 helvetica_id,
                                 text,
@@ -3796,6 +3812,10 @@ pub(crate) fn apply_overlays_to_builder(
                                 cfg.font_bytes.as_deref(),
                                 &mut custom_fonts,
                             )?;
+                            // Letters that climb the page look like lines of their own.
+                            if sin_a.abs() > 0.01 {
+                                prep.spoken = Some(text.clone());
+                            }
                             prep.push_fonts_into(&mut fonts);
                             let fs = if *font_size > 0.0 {
                                 (f64::from(*font_size) * scale).clamp(6.0, 240.0)

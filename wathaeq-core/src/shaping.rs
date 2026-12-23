@@ -125,24 +125,16 @@ mod tests {
 
     #[test]
     fn letters_join_and_keep_their_text() {
-        let (joined, _) = line("سري");
-        let (apart, _) = line("س\u{200c}ر\u{200c}ي");
-        let seen: Vec<_> = joined.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(seen, ["ي", "ر", "س"], "from left to right");
-        assert!(joined.windows(2).all(|w| w[0].x < w[1].x));
-        let glyph = |letters: &[Letter], text: &str| {
-            letters.iter().find(|l| l.text == text).map(|l| l.glyph)
-        };
-        assert_ne!(
-            glyph(&joined, "س"),
-            glyph(&apart, "س"),
-            "joined to the next"
-        );
-        assert_eq!(
-            glyph(&joined, "ي"),
-            glyph(&apart, "ي"),
-            "nothing joins after ر"
-        );
+        for (joined, apart) in [
+            ("سري", "س\u{200c}ر\u{200c}ي"),
+            ("بيت", "ب\u{200c}ي\u{200c}ت"),
+        ] {
+            let (letters, wide) = line(joined);
+            let read: String = letters.iter().rev().map(|l| l.text.as_str()).collect();
+            assert_eq!(read, joined, "from right to left");
+            assert!(letters.windows(2).all(|w| w[0].x < w[1].x));
+            assert!(wide < line(apart).1, "{joined} is joined");
+        }
     }
 
     #[test]

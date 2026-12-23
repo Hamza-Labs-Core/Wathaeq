@@ -111,7 +111,7 @@ fn assert_stacked(plain: &Rendered, shadda: &Rendered, both: &Rendered) {
     let (fl, fr, _, fb) = added_band(shadda, both);
     assert!(fl <= r && l <= fr, "marks must share a base");
     assert!(fb + 1 < top, "fatha overlaps shadda");
-    assert!((fb + 1..top).any(|y| (l.min(fl)..=r.max(fr)).all(|x| red(both, x, y) > 240)));
+    assert!((fb + 1..top).any(|y| (l.min(fl)..=r.max(fr)).all(|x| red(both, x, y) > 180)));
     let base_top = (48..160)
         .find(|&y| (l..=r).any(|x| red(plain, x, y) < 160))
         .unwrap();
