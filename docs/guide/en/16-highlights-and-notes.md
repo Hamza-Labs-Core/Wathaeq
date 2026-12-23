@@ -1,0 +1,35 @@
+# Highlights and notes
+
+Click **Comments** in the toolbar. A bar with the tools appears over the page, and the list of comments at the side.
+
+## Mark text
+
+1. Select the text.
+2. Click **Highlight**, **Underline** or **Strikethrough**, or press <kbd>Ctrl+Shift+H</kbd>, <kbd>Ctrl+Shift+U</kbd> or <kbd>Ctrl+Shift+X</kbd>.
+
+With no text selected, the tool stays on: drag over text to mark it, or drag over a picture or a scan to mark an area. Press <kbd>Esc</kbd> to put the tool away.
+
+## Add a note
+
+1. Click **Note**, then click the page where the note belongs. <kbd>Ctrl+Shift+M</kbd> adds one to the page you are reading.
+2. Write the note in the list at the side.
+
+You can add your name under the list. It is optional and is saved with each comment you make.
+
+## Change or delete a comment
+
+- Click a comment on the page or in the list to select it.
+- Click a colour to change it.
+- Click **Delete** to remove it.
+- **Undo** and **Redo** take back one change at a time.
+
+The list also shows comments made in other apps. Some of them can only be edited in the app that made them, and a locked comment cannot be changed.
+
+## Signed and protected files
+
+- If a file is signed or certified, a bar says what a comment would break before anything changes. Click **Continue** to go on, or **Cancel**.
+- If the author does not allow comments, Wathaeq says so and changes nothing.
+
+## Save
+
+Comments are saved the same way as other changes. See [Save](10-save.md#save). Other PDF readers show them too.
