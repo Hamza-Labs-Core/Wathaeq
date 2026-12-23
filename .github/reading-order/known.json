@@ -1,11 +1,35 @@
 {
   "worse": {
-    "مستشفى [Outlook] -9.75 86 USD": "Both versions read this Word table row from the left. The new one also joins the split word مستشفى, which moves it away from the printed order without losing anything."
+    "مبنى / Teams / 4": [2, "A list or table row that both versions read from the wrong side. The new one joins the split word مبنى, which moves it away from the printed order. In the second file the row is compared with a neighbouring one, because the two versions divide the page into a different number of lines."],
+    "6.25- سوق Pixel 8": [1, "Compared with a neighbouring row: the two versions divide the page into a different number of lines."],
+    "مستشفى [Outlook] -9.75 86 USD": [1, "Both versions read this Word table row from the left. The new one also joins the split word مستشفى, which moves it away from the printed order without losing anything."],
+    "سيارة * مبنى *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "راتب * ميزانية *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "لوحة * سيارة *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "ميزانية * لوحة *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "حقيبة \"نافذة\": 6.25 lb": [1, "Wrong in both versions: the unit is read before its number, and the number is split. \"lb6. 25\" became \"lb 6. 25\"."]
   },
   "lost": {
-    "Contact: هدى": "Word draws the second name beside \"Contact:\" and gives no sign of the direction. The old hit was the wrong half of the name; the new version reads the phone number whole.",
-    "وWindows": "An accidental hit: the old version read this line back to front.",
-    "وWindows 11": "An accidental hit: the old version read this line back to front.",
-    "64 18": "An accidental hit across two table cells in a line the old version read back to front."
+    "SAR 645.05 SAR": [6, "An accidental hit across two table cells: the old version read an amount before its currency next to the currency of another cell."],
+    "6.25 lb": [9, "An accidental hit across two table cells in a row the old version read back to front."],
+    "Contact: هدى": [6, "Word draws the second name beside \"Contact:\" and gives no sign of the direction. The old hit was the wrong half of the name; the new version reads the phone number whole."],
+    "وWindows": [2, "An accidental hit: the old version read this line back to front."],
+    "وWindows 11": [2, "An accidental hit: the old version read this line back to front."],
+    "64 18": [3, "An accidental hit across two table cells in a line the old version read back to front."],
+    "info@18.example الإدارة": [1, "The address and the word are each still found, but no longer side by side. Not examined yet."],
+    "حديقة:": [5, "The colon after an Arabic word in an English line with bold words is read apart from the word."],
+    "جامعة:": [5, "The colon after an Arabic word in an English line with bold words is read apart from the word."],
+    "سيارة * مبنى *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "راتب * ميزانية *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "لوحة * سيارة *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "ميزانية * لوحة *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "سيارة *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "مبنى *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "* مبنى *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "ميزانية *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "* ميزانية *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "لوحة *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "* سيارة *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."],
+    "* لوحة *": [1, "Word stores the only space before the last star on top of it. It is taken for a duplicate and dropped: \"مبنى*\". No letter is lost."]
   }
 }

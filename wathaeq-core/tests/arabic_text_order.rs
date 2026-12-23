@@ -1313,6 +1313,7 @@ fn a_number_reads_after_the_arabic_name_or_before_the_list_item() {
         (&["Name: ", "25", " ,ملق"][..], "Name: قلم, 25"),
         (&["Hotel ", "5", " ,قدنف", " stars"], "Hotel فندق, 5 stars"),
         (&["خبطم ", "WhatsApp", " ", ".", "7"], "7. WhatsApp مطبخ"),
+        (&["خبطم ", "WhatsApp", " ", ".", "2031"], "2031. WhatsApp مطبخ"),
     ] {
         assert_reads(&chrome_line(strings), logical);
     }

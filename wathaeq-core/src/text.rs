@@ -1347,6 +1347,23 @@ fn follows_arabic(items: &[RawCluster], kinds: &[ClusterKind], at: usize, line_i
         })
 }
 
+/// A right-to-left line shows "7. WhatsApp" as "WhatsApp .7". Returns where the
+/// number at its right edge starts.
+fn shown_list_number(items: &[RawCluster]) -> Option<usize> {
+    let digits = items
+        .iter()
+        .rev()
+        .take_while(|c| classify_cluster(&c.text) == ClusterKind::Num)
+        .count();
+    let number = items.len() - digits;
+    (digits > 0
+        && number > 2
+        && items[number - 1].text == "."
+        && items[number - 2].text.trim().is_empty()
+        && items.iter().any(|c| c.in_reversed_chars))
+    .then_some(number)
+}
+
 /// Whether the first and the last word of the line are Latin.
 fn has_latin_edges(items: &[RawCluster]) -> bool {
     let strong = |c: &&RawCluster| {
@@ -2481,23 +2498,11 @@ fn choose_reading(
         strong.dedup();
         strong.len() > 3 && strong[0] == ClusterKind::Ltr
     };
-    // "7. WhatsApp" is shown as "WhatsApp .7", and starts with its number.
-    let digits = items
-        .iter()
-        .rev()
-        .take_while(|c| classify_cluster(&c.text) == ClusterKind::Num)
-        .count();
-    let list_number = items.len() - digits;
-    let numbered = line_is_rtl
-        && marked_spans
-        && digits > 0
-        && list_number > 1
-        && items[list_number - 1].text == "."
-        && items[list_number - 2].text.trim().is_empty();
+    let list_number = shown_list_number(items).filter(|_| line_is_rtl);
     let misses_number = |reading: &Reading| {
-        numbered
+        list_number.is_some()
             && reading.order.iter().find(|&&i| !items[i].text.trim().is_empty())
-                != Some(&list_number)
+                != list_number.as_ref()
     };
     let balanced = new.faults.0 < old.faults.0;
     if doubtful {
@@ -3010,17 +3015,6 @@ fn assemble_logical_page_text(
                     while i < len && kinds[i] == ClusterKind::Num {
                         i += 1;
                     }
-                    // "7. WhatsApp" is shown as "WhatsApp .7".
-                    if marked_spans
-                        && i == len
-                        && latin.is_some()
-                        && line.items[start].text == "."
-                        && start > 0
-                        && line.items[start - 1].text.trim().is_empty()
-                    {
-                        kinds[start] = ClusterKind::Rtl;
-                        break;
-                    }
                     let drawn_after = latin.is_some_and(|j| {
                         drawn_in_order(j, start)
                             && !line.items[start].in_reversed_chars
@@ -3053,6 +3047,11 @@ fn assemble_logical_page_text(
                     }
                     i += 1;
                 }
+            }
+            if let Some(number) = shown_list_number(&line.items) {
+                kinds[number - 2] = ClusterKind::Space;
+                kinds[number - 1] = ClusterKind::Rtl;
+                kinds[number..].fill(ClusterKind::Num);
             }
         }
 

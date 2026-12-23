@@ -6,9 +6,10 @@
 A line is worse when it is further (edit distance) from the text that was
 printed than the old version's line. A phrase of one to three words is lost
 when fewer of its printed places are found. Either fails the run unless
-known.json names it with a reason.
+known.json names it, with the number of places and what happens there. A
+letter that the old version reads and the new one drops always fails.
 """
-import functools, json, os, re, statistics, subprocess, sys, unicodedata
+import collections, functools, json, os, re, statistics, subprocess, sys, unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -148,10 +149,14 @@ def main():
 
     head = ['lines', 'better', 'same', 'worse', 'exact before', 'exact now', 'phrases found', 'phrases lost']
     table = {name: dict.fromkeys(head, 0) for name in SETS.values()}
-    worse, lost = {}, {}
+    worse, lost, missing, wrong = {}, {}, [], {}
+    letters = lambda lines: collections.Counter(c for c in ''.join(lines) if c.isalpha())
     for f in files:
         row = table[name_of[f]]
         a, b = old[f], new[f]
+        gone = (letters(a) & letters(gold[f])) - letters(b)
+        if gone:
+            missing.append(f"- {name_of[f]} · {Path(f).name}: `{''.join(sorted(gone.elements()))}`")
         if len(a) != len(gold[f]) or len(b) != len(gold[f]):
             closest = lambda lines, line: min(lines or [''], key=lambda x: distance(x, line))
             a, b = ([closest(x, line) for line in gold[f]] for x in (a, b))
@@ -161,6 +166,8 @@ def main():
             row['better' if dy < dx else 'worse' if dy > dx else 'same'] += 1
             row['exact before'] += dx == 0
             row['exact now'] += dy == 0
+            if dy:
+                wrong.setdefault((name_of[f], Path(f).stem.split('-')[-1]), []).append((line, y))
             if dy > dx:
                 worse.setdefault(line, []).append((name_of[f], Path(f).name, x, y))
     for (f, phrase), before in old_hits.items():
@@ -170,7 +177,9 @@ def main():
         row['phrases found'] += now > before
         if now < before:
             row['phrases lost'] += 1
-            lost.setdefault(phrase, []).append((name_of[f], Path(f).name))
+            was = next((line for line in old[f] if phrase in line), '')
+            now = min(new[f] or [''], key=lambda line: distance(line, was))
+            lost.setdefault(phrase, []).append((name_of[f], Path(f).name, was, now))
 
     out = ['## Reading order against main', '', '| Set | ' + ' | '.join(head) + ' |', '|---' * (len(head) + 1) + '|']
     total = {h: sum(r[h] for r in table.values()) for h in head}
@@ -180,10 +189,19 @@ def main():
     for title, found, reasons in (('Worse lines', worse, known['worse']), ('Lost phrases', lost, known['lost'])):
         out += ['', f'### {title}: {len(found)} different', '']
         for text, places in found.items():
-            fail |= text not in reasons
-            out.append(f'- `{text}` ({len(places)}): {reasons.get(text, "**not known**")}')
+            places_known, reason = reasons.get(text, (0, 'not known'))
+            more = len(places) > places_known
+            fail |= more
+            out.append(f'- `{text}` ({len(places)}): ' + (f'**{places_known} known** ' if more else '') + reason)
             for place in places[:3]:
                 out.append('  - ' + ' · '.join(f'`{p}`' if i > 1 else p for i, p in enumerate(place)))
+
+    fail |= bool(missing)
+    out += ['', f'### Letters dropped: {len(missing)} files', '', *(missing[:20] or ['None'])]
+    out += ['', '### Still not exact, by set and kind of file', '']
+    for (name, kind), rows in sorted(wrong.items(), key=lambda x: -len(x[1]))[:40]:
+        line, y = rows[len(rows) // 2]
+        out.append(f'- {name} · {kind} ({len(rows)}): `{line}` reads `{y}`')
 
     kinds = {'English': [], 'Arabic': [], 'Mixed, English lines': []}
     for f in files:
