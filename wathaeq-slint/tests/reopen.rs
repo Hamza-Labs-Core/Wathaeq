@@ -11,7 +11,7 @@ use maktab_kit::update::{
     reopen, AuthenticodePolicy, Lang, ReleaseAsset, StagedUpdate, TransferError, UpdateConfig,
     UpdateError,
 };
-use slint::{ComponentHandle, LogicalSize};
+use slint::{ComponentHandle, LogicalSize, Model};
 use std::{
     path::{Path, PathBuf},
     process::{Child, Stdio},
