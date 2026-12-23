@@ -7,10 +7,9 @@ use slint::{CloseRequestResponse, ComponentHandle, Weak};
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// Whether closing `ui` now would lose work. The updater and the close question both ask this,
-/// so a new kind of change only has to count here: either by making its `EditSession` dirty, as
-/// page edits do, or by adding its own test.
-pub(crate) fn has_changes(ui: &ViewerWindow) -> bool {
+/// Whether closing `ui` now would lose work. The updater asks the same of each tab in turn, so a
+/// new kind of change has to make its `EditSession` dirty, as page edits do.
+fn has_changes(ui: &ViewerWindow) -> bool {
     ui.get_dirty() || ui.global::<Tabs>().invoke_others_unsaved()
 }
 

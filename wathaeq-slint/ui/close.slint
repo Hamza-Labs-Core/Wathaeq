@@ -24,7 +24,10 @@ export global CloseQuestion {
     out property <string> text: root.unapplied
         ? (Tokens.rtl ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد. هل تريد التحديث على أي حال؟"
                       : "Some files or text are not in the document yet. Update anyway?")
-        : (root.updating
+        : (root.updating && root.file != ""
+            ? (Tokens.rtl ? "هل تريد حفظ تغييراتك في «" + root.file + "» قبل التحديث؟"
+                          : "Save your changes to “" + root.file + "” before updating?")
+            : root.updating
             ? (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
             : root.file != ""
             ? (Tokens.rtl ? "هل تريد حفظ تغييراتك في «" + root.file + "» قبل الإغلاق؟"

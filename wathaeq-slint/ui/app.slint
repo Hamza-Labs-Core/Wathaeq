@@ -131,11 +131,10 @@ export component ViewerWindow inherits Window {
     out property <float> sideways: view.sideways;
     callback selected-range() -> string;
     callback select-range-again(int, int, int);
-    // The view of a document that still needs its password.
-    in-out property <string> pending-view;
     public function come-back(page: int, offset: float, sideways: float, invert: bool) {
         view.come-back(page, offset, sideways, invert);
     }
+    public function forget-place() { view.forget-place(); }
 
     // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
     public function mark-insert-inline-applied(path: string, range: string) {

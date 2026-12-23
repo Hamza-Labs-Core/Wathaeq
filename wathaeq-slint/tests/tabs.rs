@@ -471,6 +471,7 @@ fn saving_never_writes_over_a_file_open_in_another_tab() {
             },
             |_| {},
             common::update_config(),
+            false,
             Arc::new(common::NoUpdates),
         )
         .unwrap();
