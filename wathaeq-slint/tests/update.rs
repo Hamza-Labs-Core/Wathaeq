@@ -915,6 +915,7 @@ fn install_dir_guard_blocks_update_handoff_and_save_export_inside_install_dir() 
         let t = ui.global::<KitText>();
         click(ui.window(), &t.get_update_now());
         assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
+        assert!(ui.get_update_message().contains("UserDoc.pdf"));
         assert!(
             ui.get_update_message().contains("installation folder"),
             "got: {}",
@@ -1011,11 +1012,17 @@ fn keyboard_banner_shortcuts_pumped_before_modifier_release_focus_and_restore_cl
 }
 
 #[test]
-fn unrelated_nested_pdf_in_install_dir_blocks_handoff_and_revalidation() {
+fn nested_and_late_personal_files_allow_handoff() {
     run_on_ui_thread(|| {
         let dir = unique_test_dir("nested-pdf-install-dir");
         let cfg = test_config(&dir);
         let install_dir = cfg.install_dir.clone();
+        use maktab_kit::update::owned_tree::{write_manifest, DEFAULT_MAX_MANIFEST_BYTES};
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(install_dir.join("Wathaeq.exe"), b"bin").unwrap();
+        std::fs::write(install_dir.join("Wathaeq.ico"), b"icon").unwrap();
+        std::fs::write(install_dir.join("uninstall.exe"), b"uninst").unwrap();
+        write_manifest(&install_dir, DEFAULT_MAX_MANIFEST_BYTES).unwrap();
         let nested_dir = install_dir.join("archive").join("nested");
         std::fs::create_dir_all(&nested_dir).unwrap();
 
@@ -1058,20 +1065,11 @@ fn unrelated_nested_pdf_in_install_dir_blocks_handoff_and_revalidation() {
             ui.get_update_phase() == UpdatePhase::Available
         });
 
-        // 1. External doc is open, but unrelated nested PDF exists in install_dir -> MUST block!
         let t = ui.global::<KitText>();
         click(ui.window(), &t.get_update_now());
-        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
-        assert!(ui.get_update_message().contains("installation folder"));
-        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
-
-        // 2. Remove nested PDF -> handoff now starts; add a new PDF inside install_dir during
-        //    handoff -> pre-exit revalidation MUST abort exit and unfreeze!
-        std::fs::remove_file(&unrelated_nested_pdf).unwrap();
-        ui.invoke_retry_update();
         entered_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("handoff should start once install_dir has no PDFs");
+            .expect("personal files must reach setup");
         assert!(ui.get_update_installing());
 
         let late_pdf = install_dir.join("late").join("dropped.pdf");
@@ -1079,12 +1077,9 @@ fn unrelated_nested_pdf_in_install_dir_blocks_handoff_and_revalidation() {
         std::fs::write(&late_pdf, sample_pdf(1)).unwrap();
         release_tx.send(Ok(())).unwrap();
 
-        wait_until(Duration::from_secs(5), || {
-            ui.get_update_phase() == UpdatePhase::Blocked
-        });
-        assert!(ui.window().is_visible());
-        assert!(!ui.get_update_installing());
-        assert!(ui.get_update_message().contains("installation folder"));
+        wait_until(Duration::from_secs(5), || !ui.window().is_visible());
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 1);
+        assert!(unrelated_nested_pdf.exists() && late_pdf.exists());
 
         let _ = ui.hide();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1770,13 +1765,19 @@ fn export_images_surfaces_chosen_destination_path_in_ui_status() {
 }
 
 #[test]
-fn install_dir_safety_scanner_blocks_handoff_on_exported_png_and_symlinks() {
+fn setup_handles_personal_exports_modified_binaries_and_nested_links() {
     run_on_ui_thread(|| {
         let dir = unique_test_dir("install-dir-safety-ui");
         let cfg = test_config(&dir);
         let install_dir = cfg.install_dir.clone();
         std::fs::create_dir_all(install_dir.join("bin")).unwrap();
-        std::fs::write(install_dir.join("bin").join("wathaeq.bin"), b"ok").unwrap();
+        use maktab_kit::update::owned_tree::{write_manifest, DEFAULT_MAX_MANIFEST_BYTES};
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(install_dir.join("Wathaeq.exe"), b"bin").unwrap();
+        std::fs::write(install_dir.join("Wathaeq.ico"), b"icon").unwrap();
+        std::fs::write(install_dir.join("uninstall.exe"), b"uninst").unwrap();
+        write_manifest(&install_dir, DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+        std::fs::write(install_dir.join("Wathaeq.exe"), b"changed").unwrap();
 
         let (entered_tx, entered_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<Result<(), UpdateError>>();
@@ -1812,15 +1813,8 @@ fn install_dir_safety_scanner_blocks_handoff_on_exported_png_and_symlinks() {
             ui.get_update_phase() == UpdatePhase::Available
         });
 
-        // 1. Exported PNG inside install_dir blocks handoff immediately.
         let exported_png = install_dir.join("bin").join("page-0001.png");
         std::fs::write(&exported_png, b"\x89PNG").unwrap();
-        ui.invoke_install_update();
-        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
-        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_file(&exported_png).unwrap();
-
-        // 2. Nested non-PDF symlink/junction inside install_dir blocks handoff immediately.
         let outside_dir = dir.join("outside-target");
         std::fs::create_dir_all(&outside_dir).unwrap();
         let nested_link = install_dir.join("bin").join("linked-target");
@@ -1841,9 +1835,14 @@ fn install_dir_safety_scanner_blocks_handoff_on_exported_png_and_symlinks() {
                 .expect("invoke cmd mklink /J");
             assert!(out.status.success());
         }
-        ui.invoke_retry_update();
-        assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
-        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+        ui.invoke_install_update();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("setup should handle nested links");
+        std::fs::write(install_dir.join("late-export.webp"), b"RIFF").unwrap();
+        release_tx.send(Ok(())).unwrap();
+        wait_until(Duration::from_secs(5), || !ui.window().is_visible());
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 1);
         #[cfg(unix)]
         {
             std::fs::remove_file(&nested_link).unwrap();
@@ -1852,20 +1851,6 @@ fn install_dir_safety_scanner_blocks_handoff_on_exported_png_and_symlinks() {
         {
             std::fs::remove_dir(&nested_link).unwrap();
         }
-
-        // 3. Clean install_dir proceeds, and if a user export lands inside install_dir before
-        //    pre-exit revalidation completes, exit is aborted cleanly!
-        ui.invoke_retry_update();
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("clean install dir should allow handoff");
-        std::fs::write(install_dir.join("late-export.webp"), b"RIFF").unwrap();
-        release_tx.send(Ok(())).unwrap();
-        wait_until(Duration::from_secs(5), || {
-            ui.get_update_phase() == UpdatePhase::Blocked
-        });
-        assert!(ui.window().is_visible());
-        assert!(!ui.get_update_installing());
 
         let _ = ui.hide();
         let _ = std::fs::remove_dir_all(&dir);
