@@ -260,9 +260,7 @@ type CheckFn = Box<
         ) -> Result<Option<StagedUpdate>, TransferError>
         + Send,
 >;
-type HandoffFn = Box<
-    dyn FnMut(&StagedUpdate, Lang) -> Result<(), UpdateError> + Send,
->;
+type HandoffFn = Box<dyn FnMut(&StagedUpdate, Lang) -> Result<(), UpdateError> + Send>;
 
 struct ScriptedBackend {
     check_calls: AtomicUsize,
@@ -281,8 +279,7 @@ impl ScriptedBackend {
             ) -> Result<Option<StagedUpdate>, TransferError>
             + Send
             + 'static,
-        handoff_fn: impl FnMut(&StagedUpdate, Lang) -> Result<(), UpdateError> + Send
-            + 'static,
+        handoff_fn: impl FnMut(&StagedUpdate, Lang) -> Result<(), UpdateError> + Send + 'static,
     ) -> Arc<Self> {
         Self::with_mode(false, check_fn, handoff_fn)
     }
@@ -295,8 +292,7 @@ impl ScriptedBackend {
             ) -> Result<Option<StagedUpdate>, TransferError>
             + Send
             + 'static,
-        handoff_fn: impl FnMut(&StagedUpdate, Lang) -> Result<(), UpdateError> + Send
-            + 'static,
+        handoff_fn: impl FnMut(&StagedUpdate, Lang) -> Result<(), UpdateError> + Send + 'static,
     ) -> Arc<Self> {
         Self::with_mode(true, check_fn, handoff_fn)
     }
@@ -310,8 +306,7 @@ impl ScriptedBackend {
             ) -> Result<Option<StagedUpdate>, TransferError>
             + Send
             + 'static,
-        handoff_fn: impl FnMut(&StagedUpdate, Lang) -> Result<(), UpdateError> + Send
-            + 'static,
+        handoff_fn: impl FnMut(&StagedUpdate, Lang) -> Result<(), UpdateError> + Send + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             check_calls: AtomicUsize::new(0),
