@@ -10,7 +10,7 @@ use hayro_interpret::font::{Glyph, GlyphRun, PositionedGlyph};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
 use hayro_interpret::hayro_syntax::page::{Page, Rotation};
-use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect as KurboRect};
+use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect as KurboRect, Shape};
 use hayro_interpret::{
     interpret_page, BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, Image,
     ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
@@ -46,9 +46,22 @@ pub struct Caret {
     pub height: f32,
 }
 
+/// Source paint in page order. No display palette enters the document.
+#[derive(Clone, Copy, Debug)]
+pub enum SourcePaint {
+    Text([u8; 3]),
+    Type3([u8; 3]),
+    Fill([u8; 3]),
+    Rule([u8; 3]),
+    Image,
+}
+
 /// Extracted logical text and per-glyph visual geometry for one PDF page.
 #[derive(Clone, Default)]
 pub struct PageText {
+    /// Bounded paint records for reading mode, in visual page coordinates.
+    pub paints: Vec<(Rect, SourcePaint)>,
+    pub complex_paint: bool,
     /// Logical UTF-8 text of the page.
     pub text: String,
     /// Per-glyph boxes aligned monotonically to byte ranges in `text`.
@@ -448,6 +461,8 @@ pub(crate) fn extract_page_text(
     );
 
     let mut device = TextExtractorDevice {
+        paints: Vec::new(),
+        complex_paint: false,
         clusters: Vec::new(),
         collected_bytes: 0,
         limits,
@@ -467,7 +482,7 @@ pub(crate) fn extract_page_text(
         device.flush_actual_text(frame);
     }
 
-    assemble_logical_page_text(
+    let mut result = assemble_logical_page_text(
         device.clusters,
         base_w,
         base_h,
@@ -475,10 +490,18 @@ pub(crate) fn extract_page_text(
         limits,
         device.truncated,
         cancel,
-    )
+    );
+    result.paints = device.paints;
+    for (r, _) in &mut result.paints {
+        *r = apply_page_rotation(base_w, base_h, page.rotation(), *r);
+    }
+    result.complex_paint = device.complex_paint;
+    result
 }
 
 struct TextExtractorDevice<'c> {
+    paints: Vec<(Rect, SourcePaint)>,
+    complex_paint: bool,
     clusters: Vec<RawCluster>,
     collected_bytes: usize,
     limits: Limits,
@@ -993,33 +1016,6 @@ fn detect_stream_direction(items_by_x: &[RawCluster]) -> Option<bool> {
         count: usize,
     }
     let mut sruns: Vec<StreamRun> = Vec::new();
-    for c in &by_stream {
-        let k = classify_cluster(&c.text);
-        let cx = c.rect.x;
-        let cx1 = c.rect.x + c.rect.w;
-        if let Some(last) = sruns.last_mut() {
-            if last.kind == k && c.run_id == by_stream[0].run_id || (last.kind == k && (cx - last.last_x).abs() < c.font_size * 2.5) {
-                // Keep merging same-script adjacent clusters only if within the same run_id.
-                let _ = cx1;
-            }
-        }
-        // Group strictly by run_id to preserve exact producer run emission order.
-        if let Some(prev) = sruns.last_mut() {
-            if prev.kind == k && c.stream_idx > 0 {
-                // Only merge if consecutive items share the exact same run_id.
-            }
-        }
-        sruns.push(StreamRun {
-            kind: k,
-            min_x: cx,
-            max_x: cx1,
-            first_x: cx,
-            last_x: cx,
-            count: 1,
-        });
-    }
-    // Rebuild cleanly grouped by (run_id, kind).
-    sruns.clear();
     let mut prev_run_id: Option<usize> = None;
     for c in &by_stream {
         let k = classify_cluster(&c.text);
@@ -1368,8 +1364,26 @@ fn assemble_logical_page_text(
                 let has_ltr = (tok_start..trimmed_end).any(|i| kinds[i] == ClusterKind::Ltr);
                 let has_num = (tok_start..trimmed_end).any(|i| kinds[i] == ClusterKind::Num);
                 if has_ltr && has_num {
-                    for k in &mut kinds[tok_start..trimmed_end] {
-                        *k = ClusterKind::Ltr;
+                    // A logical stream can disambiguate visual "Zip-7":
+                    // if it draws 7, then '-', then Zip, retain the numeric
+                    // prefix as a separate RTL segment. With visual-only
+                    // evidence, preserve the literal identifier.
+                    let token = &line.items[tok_start..trimmed_end];
+                    let split = token.iter().rposition(|item| item.text == "-").filter(|&i| {
+                        line_is_rtl
+                            && i > 0
+                            && i + 1 < token.len()
+                            && token[i + 1..].iter().all(|item| {
+                                item.stream_idx < token[i].stream_idx
+                                    && classify_cluster(&item.text) == ClusterKind::Num
+                            })
+                            && token[..i].iter().all(|item| item.stream_idx > token[i].stream_idx)
+                    });
+                    if let Some(i) = split {
+                        kinds[tok_start..tok_start + i].fill(ClusterKind::Ltr);
+                        kinds[tok_start + i] = ClusterKind::Rtl;
+                    } else {
+                        kinds[tok_start..trimmed_end].fill(ClusterKind::Ltr);
                     }
                 }
                 tok_start = tok_end;
@@ -1423,6 +1437,38 @@ fn assemble_logical_page_text(
         // split onto opposite sides of an embedded LTR/RTL phrase.
         let mut skip_bracket_mirror = vec![false; len];
         resolve_paired_brackets(&line.items, &mut kinds, &mut skip_bracket_mirror, line_is_rtl);
+
+        if line_is_rtl {
+            // PDF producers may position each digit in a different run. Use the
+            // surrounding script when a number bridges two Latin words or
+            // finishes a Latin phrase before a mirrored, unmatched bracket.
+            let mut previous = None;
+            let mut i = 0;
+            while i < len {
+                if kinds[i] == ClusterKind::Num {
+                    let start = i;
+                    while i < len && kinds[i] == ClusterKind::Num {
+                        i += 1;
+                    }
+                    let next = (i..len).find(|&j| kinds[j] != ClusterKind::Space);
+                    if previous == Some(ClusterKind::Ltr)
+                        && next.is_some_and(|j| {
+                            kinds[j] == ClusterKind::Ltr
+                                || classify_bracket_char(&line.items[j].text)
+                                    .is_some_and(|(_, open)| !open)
+                        })
+                    {
+                        kinds[start..i].fill(ClusterKind::Ltr);
+                    }
+                    previous = Some(kinds[i - 1]);
+                } else {
+                    if kinds[i] != ClusterKind::Space {
+                        previous = Some(kinds[i]);
+                    }
+                    i += 1;
+                }
+            }
+        }
 
         // Step 2: O(N) linear neutral-direction resolution via precomputed prev/next non-neutral
         // passes. Explicit whitespace (`ClusterKind::Space`) at script boundaries stays `Space`
@@ -1926,23 +1972,90 @@ fn estimate_run_tracking(
     0.0
 }
 
+impl TextExtractorDevice<'_> {
+    fn record(&mut self, bounds: Rect, paint: SourcePaint) {
+        if self.paints.len() < 8192 {
+            self.paints.push((bounds, paint));
+        } else {
+            self.complex_paint = true;
+        }
+    }
+
+    fn solid(&mut self, props: &DrawProps<'_>) -> Option<[u8; 3]> {
+        if props.soft_mask.is_none() && matches!(props.blend_mode, BlendMode::Normal) {
+            if let hayro_interpret::Paint::Color(c) = &props.paint {
+                if let [r, g, b, 255] = c.to_rgba().to_rgba8() {
+                    return Some([r, g, b]);
+                }
+            }
+        }
+        self.complex_paint = true;
+        None
+    }
+
+    fn shape(&mut self, bounds: KurboRect, props: DrawProps<'_>, mode: &DrawMode, rectangle: bool) {
+        if !self.check_budget() || matches!(mode, DrawMode::Invisible) {
+            return;
+        }
+        if let Some(rgb) = self.solid(&props) {
+            let r = props.transform.transform_rect_bbox(bounds);
+            let area = Rect {
+                x: r.x0 as f32,
+                y: r.y0 as f32,
+                w: r.width() as f32,
+                h: r.height() as f32,
+            };
+            let fill = rectangle && matches!(mode, DrawMode::Fill(_)) && area.w.min(area.h) > 2.;
+            self.record(
+                area,
+                if fill {
+                    SourcePaint::Fill(rgb)
+                } else {
+                    SourcePaint::Rule(rgb)
+                },
+            );
+        }
+    }
+}
+
 impl Device<'_> for TextExtractorDevice<'_> {
-    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'_>, _: &DrawMode) {
-        self.check_budget();
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, mode: &DrawMode) {
+        self.shape(path.bounding_box(), props, mode, false);
+    }
+    fn draw_rect(&mut self, rect: &KurboRect, props: DrawProps<'_>, mode: &DrawMode) {
+        self.shape(*rect, props, mode, true);
     }
     fn push_clip_path(&mut self, _: &ClipPath) {}
     fn push_transparency_group(
         &mut self,
-        _: f32,
-        _: Option<SoftMask<'_>>,
-        _: BlendMode,
+        opacity: f32,
+        mask: Option<SoftMask<'_>>,
+        blend: BlendMode,
         _: bool,
-        _: bool,
+        knockout: bool,
     ) {
+        self.complex_paint |=
+            opacity != 1. || mask.is_some() || !matches!(blend, BlendMode::Normal) || knockout;
     }
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
-    fn draw_image(&mut self, _: Image<'_, '_>, _: ImageDrawProps<'_>) {
+    fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
+        // The interpreter's transform maps image pixels, not the PDF unit square.
+        let r = props.transform.transform_rect_bbox(KurboRect::new(
+            0.,
+            0.,
+            f64::from(image.width()),
+            f64::from(image.height()),
+        ));
+        self.record(
+            Rect {
+                x: r.x0 as f32,
+                y: r.y0 as f32,
+                w: r.width() as f32,
+                h: r.height() as f32,
+            },
+            SourcePaint::Image,
+        );
         self.check_budget();
     }
 
@@ -1985,7 +2098,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
         &mut self,
         glyph_run: &GlyphRun<'_, '_>,
         props: DrawProps<'_>,
-        draw_mode: &DrawMode,
+        mode: &DrawMode,
     ) {
         if !self.check_budget() {
             return;
@@ -1993,6 +2106,21 @@ impl Device<'_> for TextExtractorDevice<'_> {
         let glyphs = glyph_run.glyphs();
         if glyphs.is_empty() {
             return;
+        }
+        if !matches!(mode, DrawMode::Invisible) {
+            if let Some(rgb) = self.solid(&props) {
+                let (mut bounds, _, em) = run_bounds(props.transform, glyphs);
+                bounds.x -= em * 0.25;
+                bounds.w += em;
+                bounds.y -= em * 0.2;
+                bounds.h += em * 0.3;
+                let paint = if matches!(&*glyphs[0], hayro_interpret::font::Glyph::Type3(_)) {
+                    SourcePaint::Type3(rgb)
+                } else {
+                    SourcePaint::Text(rgb)
+                };
+                self.record(bounds, paint);
+            }
         }
 
         // Deduplicate `TextRenderingMode::FillStroke` (`2 Tr`) faux-bold runs, where
@@ -2008,7 +2136,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
             .find_map(|f| f.replacement.as_deref().map(|r| (f.mc_id, r)))
             .map_or((0, None), |(id, r)| (id, Some(r)));
         let sig = compute_run_sig(props.transform, glyphs, active_mc_id, active_actual_text);
-        match draw_mode {
+        match mode {
             DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _) => {
                 self.last_fill_sig = Some(sig);
             }
@@ -2400,8 +2528,7 @@ fn classify_bracket_char(text: &str) -> Option<(u8, bool)> {
 /// - RTL logical-`/ActualText` brackets (`)` on visual left, `(` on visual right, e.g. Chrome/Skia)
 ///
 /// Resolves each matched pair `(left, right)` together in logical opening order (nested pairs
-/// cleanly supported up to UAX #9's 63-deep stack cap; unclosed brackets remain `Neutral` for
-/// Step 2). Sets `skip_mirror[idx] = true` on already-logical RTL bracket pairs so they are
+/// supported up to the 63-deep stack cap). Sets `skip_mirror[idx] = true` on already-logical RTL bracket pairs so they are
 /// never double-mirrored during RTL run reversal.
 fn resolve_paired_brackets(
     items: &[RawCluster],
@@ -2451,9 +2578,12 @@ fn resolve_paired_brackets(
         }
     }
 
-    // Pass 2 (RTL lines only): Match any remaining unmatched pairs where a producer wrote
-    // logical `)` on visual left and logical `(` on visual right without `/ActualText`.
-    if line_is_rtl {
+    // A reversed span may contain an ordinary Latin pair, or a producer
+    // may write logical RTL brackets without marking the span.
+    for swapped in [false, true] {
+        if !line_is_rtl {
+            break;
+        }
         let mut stack: Vec<(usize, u8)> = Vec::new();
         for idx in 0..len {
             if paired[idx] || kinds[idx] != ClusterKind::Neutral {
@@ -2462,7 +2592,7 @@ fn resolve_paired_brackets(
             let Some((pair_id, is_logical_open)) = classify_bracket_char(&items[idx].text) else {
                 continue;
             };
-            if !is_logical_open {
+            if is_logical_open != swapped {
                 if stack.len() < MAX_BRACKET_STACK {
                     stack.push((idx, pair_id));
                 }
@@ -2471,7 +2601,25 @@ fn resolve_paired_brackets(
                 stack.truncate(pos);
                 paired[left_idx] = true;
                 paired[idx] = true;
-                pairs.push((left_idx, idx, true));
+                pairs.push((left_idx, idx, swapped));
+            }
+        }
+    }
+
+    if line_is_rtl {
+        // An unmatched visual ')' at the right edge opens the phrase
+        // logically. An unmatched '(' at the left stays with Latin text.
+        for (idx, item) in items.iter().enumerate() {
+            if !paired[idx] && kinds[idx] == ClusterKind::Neutral {
+                if let Some((_, open)) = classify_bracket_char(&item.text) {
+                    if !open {
+                        kinds[idx] = ClusterKind::Rtl;
+                    } else if kinds[idx + 1..].iter().find(|&&k| k != ClusterKind::Space)
+                        == Some(&ClusterKind::Ltr)
+                    {
+                        kinds[idx] = ClusterKind::Ltr;
+                    }
+                }
             }
         }
     }
@@ -2526,7 +2674,34 @@ fn resolve_paired_brackets(
             }
         }
 
-        let resolved = if has_e {
+        // Inside a Latin phrase the preceding word is on the visual left,
+        // even on an RTL page. Resolve the inner pair before its brackets
+        // can split the phrase into independently reversed runs.
+        let embedded_latin = line_is_rtl
+            && !already_logical_rtl
+            // A trailing pair alone can precede the word logically:
+            // visual "B (A-2)" can represent "(A-2) B". Require a
+            // continuation or an enclosing delimiter on the right.
+            && ((right + 1..len)
+                .find(|&i| kinds[i] != ClusterKind::Space)
+                .is_some_and(|i| {
+                    kinds[i] == ClusterKind::Ltr
+                        || classify_bracket_char(&items[i].text).is_some()
+                        || items[i].text == "-"
+                })
+                // An unclosed outer delimiter can also start the Latin
+                // phrase on the left, as in "[Note (2B)".
+                || (0..left)
+                    .rev()
+                    .take_while(|&i| matches!(kinds[i], ClusterKind::Ltr | ClusterKind::Space))
+                    .find_map(|i| classify_bracket_char(&items[i].text))
+                    .is_some_and(|(_, open)| open))
+            && !kinds[left + 1..right].contains(&ClusterKind::Rtl)
+            && kinds[..left].iter().rev().find(|&&k| k != ClusterKind::Space)
+                == Some(&ClusterKind::Ltr);
+        let resolved = if embedded_latin {
+            Some(ClusterKind::Ltr)
+        } else if has_e {
             Some(e)
         } else if has_o {
             if line_is_rtl {

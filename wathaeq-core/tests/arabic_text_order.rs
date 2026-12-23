@@ -1073,3 +1073,116 @@ fn search_treats_non_breaking_space_as_ordinary_space() {
     assert_eq!(m2.len(), 1);
     assert_eq!(&h2[m2[0].start..m2[0].end], h2);
 }
+
+fn positioned_page(rows: &[(i32, i32, &str)], separate: bool) -> Document {
+    let mut font = GlyphBuilder::new();
+    let mut ops = String::from("BT /F1 12 Tf ");
+    for &(x, y, visual) in rows {
+        let mut codes = String::new();
+        for (i, ch) in visual.chars().enumerate() {
+            let code = font.code_for(&ch.to_string(), 500);
+            if separate {
+                let at = x + 6 * i as i32;
+                ops.push_str(&format!("1 0 0 1 {at} {y} Tm <{code:02X}> Tj "));
+            } else {
+                codes.push_str(&format!("{code:02X}"));
+            }
+        }
+        if !separate {
+            ops.push_str(&format!("1 0 0 1 {x} {y} Tm <{codes}> Tj "));
+        }
+    }
+    ops.push_str("ET");
+    Document::open(build_unicode_pdf(&font.table(), ops.as_bytes()), Limits::attachment()).unwrap()
+}
+
+fn check_copy_search(doc: &Document, expected: &str, query: &str, boxes: usize) {
+    let page = doc.page_text(0).unwrap();
+    assert_eq!(page.text, expected);
+    let hits = doc.search(query);
+    assert_eq!(hits.len(), 1, "{query}");
+    let range = hits[0].start..hits[0].end;
+    assert_eq!(page.slice(range.clone()), query);
+    for glyph in page.glyphs.iter().filter(|g| range.contains(&g.byte_start)) {
+        let r = glyph.rect;
+        let caret = |fraction: f32| page.hit(r.x + fraction * r.w, r.y + 0.5 * r.h).unwrap().byte;
+        let mut edges = [caret(0.25), caret(0.75)];
+        edges.sort_unstable();
+        assert_eq!(edges, [glyph.byte_start, glyph.byte_end], "{query}");
+    }
+    assert_eq!(page.selection_rects(range).len(), boxes, "{query}");
+}
+
+#[test]
+fn latin_phrases_in_arabic_keep_inner_pairs_and_positioned_numbers() {
+    for (visual, logical) in [
+        ("ABC (12) DEF", "ABC (12) DEF"),
+        ("B (A-2)", "(A-2) B"),
+        ("Zip (64-bit)-7", "Zip (64-bit)-7"),
+        ("ABC [12] DEF", "ABC [12] DEF"),
+        ("ABC {12} DEF", "ABC {12} DEF"),
+        ("ABC 12 DEF", "ABC 12 DEF"),
+        ("[Item (2B)]", "[Item (2B)]"),
+        ("{A [B (3D)]}", "{A [B (3D)]}"),
+        ("(Unit [7-Zip])", "(Unit [7-Zip])"),
+        ("Part 5)", "(Part 5"),
+        ("Note (2B)]", "[Note (2B)"),
+        ("[Note (2B)", "[Note (2B)"),
+        ("7-Zip", "7-Zip"),
+        ("12-AB-34", "12-AB-34"),
+        ("Zip-7", "Zip-7"),
+        ("AB-34-12", "AB-34-12"),
+    ] {
+        for separate in [false, true] {
+            let line = format!("ديدج {visual} فلم");
+            let doc = positioned_page(&[(40, 710, &line)], separate);
+            check_copy_search(&doc, &format!("ملف {logical} جديد"), logical, 1);
+        }
+    }
+}
+
+#[test]
+fn columns_table_and_latin_text_share_copy_and_search_ranges() {
+    let arabic = positioned_page(&[(40, 710, "ديدج"), (220, 710, "فلم")], true);
+    check_copy_search(&arabic, "ملف جديد", "ملف جديد", 2);
+    let table = positioned_page(
+        &[(40, 710, "Code"), (220, 710, "Qty"), (40, 680, "AX"), (220, 680, "93")],
+        false,
+    );
+    check_copy_search(&table, "Code Qty\nAX 93", "AX 93", 2);
+    let latin = positioned_page(&[(40, 710, "Annual Report (2026) ABC 12 DEF")], false);
+    check_copy_search(&latin, "Annual Report (2026) ABC 12 DEF", "ABC 12 DEF", 1);
+}
+
+#[test]
+fn positioned_digit_prefix_uses_logical_stream_evidence() {
+    for (prefix, rest) in [("7", "Zip"), ("12", "AB-34")] {
+        let dash = 70 + 6 * rest.len() as i32;
+        let doc = positioned_page(
+            &[
+                (160, 710, "فلم"),
+                (dash + 6, 710, prefix),
+                (dash, 710, "-"),
+                (70, 710, rest),
+                (40, 710, "ديدج"),
+            ],
+            true,
+        );
+        let query = format!("{prefix}-{rest}");
+        check_copy_search(&doc, &format!("ملف {query} جديد"), &query, 1);
+    }
+}
+
+#[test]
+fn latin_columns_preserve_main_row_order() {
+    let doc = positioned_page(
+        &[
+            (40, 710, "North"),
+            (40, 680, "South"),
+            (360, 710, "East"),
+            (360, 680, "West"),
+        ],
+        false,
+    );
+    check_copy_search(&doc, "North East\nSouth West", "South West", 2);
+}
