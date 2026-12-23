@@ -12,6 +12,7 @@ import {
     WathaeqViewer,
 } from "viewer.slint";
 import { CloseBar, CloseQuestion, CloseAnswer } from "close.slint";
+import { Markup, MarkBox, MarkCard } from "markup.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import {
     TitleBar, ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
@@ -20,7 +21,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -252,6 +253,14 @@ export component ViewerWindow inherits Window {
     callback drain();
     callback drain-search();
     callback drain-export();
+    // Fill in the rest of the comment list.
+    callback refresh-comments();
+    // Before the window asks about unsaved changes: take in the comment being typed, and say
+    // what saving does to a signed file.
+    callback finish-typing();
+    pure callback save-warning() -> string;
+    // Save as the close question was answered. The warning was part of that question.
+    callback save-answered(bool, bool);
     pure callback raster <=> view.raster;
     pure callback partial <=> view.partial;
     pure callback highlights <=> view.highlights;

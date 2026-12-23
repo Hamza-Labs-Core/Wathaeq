@@ -3423,8 +3423,58 @@ impl TextExtractorDevice<'_> {
         None
     }
 
+    /// A highlighter band multiplied over finished text looks exactly like the same band
+    /// painted beneath it, so record it there and keep the page mappable.
+    fn highlight(&mut self, bounds: KurboRect, props: &DrawProps<'_>) -> bool {
+        if props.soft_mask.is_some() || !matches!(props.blend_mode, BlendMode::Multiply) {
+            return false;
+        }
+        let hayro_interpret::Paint::Color(c) = &props.paint else {
+            return false;
+        };
+        let [r, g, b, 255] = c.to_rgba().to_rgba8() else {
+            return false;
+        };
+        if self.paints.len() >= 8192 {
+            return false;
+        }
+        let area = props.transform.transform_rect_bbox(bounds);
+        let area = Rect {
+            x: area.x0 as f32,
+            y: area.y0 as f32,
+            w: area.width() as f32,
+            h: area.height() as f32,
+        };
+        // Over a picture or another fill the colours mix. Leave such pages as they are.
+        let mixes = self.paints.iter().any(|(t, paint)| {
+            let coloured = match paint {
+                SourcePaint::Image => true,
+                SourcePaint::Fill(c) => *c != [255; 3],
+                _ => false,
+            };
+            coloured
+                && t.x < area.x + area.w
+                && area.x < t.x + t.w
+                && t.y < area.y + area.h
+                && area.y < t.y + t.h
+        });
+        if mixes {
+            return false;
+        }
+        let under = self.paints.iter().position(|(t, paint)| {
+            matches!(paint, SourcePaint::Text(_) | SourcePaint::Type3(_))
+                && area.contains(t.x + t.w / 2., t.y + t.h / 2.)
+        });
+        let at = under.unwrap_or(self.paints.len());
+        self.paints.insert(at, (area, SourcePaint::Fill([r, g, b])));
+        true
+    }
+
     fn shape(&mut self, bounds: KurboRect, props: DrawProps<'_>, mode: &DrawMode, rectangle: bool) {
         if !self.check_budget() || matches!(mode, DrawMode::Invisible) {
+            return;
+        }
+        if rectangle && matches!(mode, DrawMode::Fill(_)) && self.highlight(bounds, &props) {
             return;
         }
         if let Some(rgb) = self.solid(&props) {

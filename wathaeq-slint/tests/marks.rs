@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Highlights and notes through the real window: pointer, keyboard, list, questions, saving.
+use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
+use maktab_kit::update::{Lang, StagedUpdate, TransferError, UpdateConfig, UpdateError};
+use slint::{
+    platform::{Key, PointerEventButton, WindowEvent},
+    ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString,
+};
+use std::{
+    cell::RefCell,
+    ops::ControlFlow,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{atomic::AtomicBool, mpsc, Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use wathaeq_core::{encode_png, Limits, MarkKind};
+use wathaeq_slint::{
+    update::{parse_release_public_key, UpdateBackend, RELEASE_PUB_HEX},
+    window_editable_with_update_backend, CloseAnswer, CloseQuestion, Markup, Session, ViewerWindow,
+};
+
+type UiJob = Box<dyn FnOnce() + Send>;
+
+/// Slint keeps its state per thread, so every test runs on the same one.
+fn on_ui_thread(f: impl FnOnce() + Send + 'static) {
+    static UI: OnceLock<mpsc::Sender<UiJob>> = OnceLock::new();
+    let tx = UI.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<UiJob>();
+        std::thread::spawn(move || {
+            if std::env::var_os("WATHAEQ_SHOTS").is_some() {
+                use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+                slint::platform::set_platform(Box::new(TestingBackend::new(
+                    TestingBackendOptions {
+                        renderer_name: Some("software".into()),
+                        mock_time: false,
+                        threading: true,
+                    },
+                )))
+                .unwrap();
+            } else {
+                i_slint_backend_testing::init_integration_test_with_system_time();
+            }
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        });
+        tx
+    });
+    let (done, result) = mpsc::channel();
+    tx.send(Box::new(move || {
+        let _ = done.send(catch_unwind(AssertUnwindSafe(f)));
+    }))
+    .unwrap();
+    if let Err(panic) = result.recv().unwrap() {
+        resume_unwind(panic);
+    }
+}
+
+fn pump() {
+    let _ = slint::quit_event_loop();
+    let _ = slint::run_event_loop();
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no {what}");
+        pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct NoUpdates;
+impl UpdateBackend for NoUpdates {
+    fn check_and_stage(
+        &self,
+        _: &UpdateConfig,
+        _: &AtomicBool,
+        _: &AtomicBool,
+    ) -> Result<Option<StagedUpdate>, TransferError> {
+        Ok(None)
+    }
+    fn handoff(
+        &self,
+        _: &UpdateConfig,
+        _: &StagedUpdate,
+        _: Lang,
+        _: Option<&Path>,
+    ) -> Result<(), UpdateError> {
+        Ok(())
+    }
+}
+
+type Saved = Rc<RefCell<Vec<Vec<u8>>>>;
+
+fn window(bytes: Vec<u8>, title: &str, rtl: bool) -> (ViewerWindow, Saved) {
+    let base = std::env::temp_dir().join(format!("wathaeq-marks-{}", std::process::id()));
+    let config = UpdateConfig::with_dirs(
+        "Wathaeq",
+        "وثائق",
+        "0.1.6",
+        "https://example.invalid/release.json",
+        parse_release_public_key(RELEASE_PUB_HEX).unwrap(),
+        base.join("install"),
+        base.join("staging"),
+    );
+    let saved = Saved::default();
+    let sink = Rc::clone(&saved);
+    let ui = window_editable_with_update_backend(
+        Session::open_with_limits(bytes, Limits::attachment(), title.into()).unwrap(),
+        rtl,
+        None,
+        move |bytes, _, _| {
+            sink.borrow_mut().push(bytes);
+            Ok("Saved".into())
+        },
+        |_, _| Ok(String::new()),
+        config,
+        false,
+        Arc::new(NoUpdates),
+    )
+    .unwrap();
+    ui.show().unwrap();
+    ui.window().set_size(LogicalSize::new(1440., 900.));
+    pump();
+    (ui, saved)
+}
+
+fn agreement(lang: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../docs/samples/agreement-{lang}.pdf"));
+    std::fs::read(path).unwrap()
+}
+
+/// The `nth` word of at least `min` letters, with points just inside both of its ends.
+fn word(bytes: &[u8], nth: usize, min: usize) -> (String, (f32, f32), (f32, f32)) {
+    let session = Session::open(bytes.to_vec()).unwrap();
+    let text = session.document().page_text(0).unwrap();
+    let mut start = 0;
+    let mut seen = 0;
+    for part in text.text.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end();
+        let end = start + word.len();
+        let glyphs: Vec<_> = text
+            .glyphs
+            .iter()
+            .filter(|g| g.byte_start >= start && g.byte_end <= end)
+            .collect();
+        if word.chars().count() >= min && word.chars().all(char::is_alphabetic) && glyphs.len() > 2
+        {
+            if seen == nth {
+                let (a, b) = (glyphs[0].rect, glyphs[glyphs.len() - 1].rect);
+                let y = a.y + a.h / 2.;
+                let points = if a.x < b.x {
+                    ((a.x + 0.1, y), (b.x + b.w - 0.1, y))
+                } else {
+                    ((a.x + a.w - 0.1, y), (b.x + 0.1, y))
+                };
+                return (word.into(), points.0, points.1);
+            }
+            seen += 1;
+        }
+        start += part.len();
+    }
+    panic!("no such word");
+}
+
+fn drag_word(ui: &ViewerWindow, a: (f32, f32), b: (f32, f32)) {
+    ui.invoke_select(0, a.0, a.1, false);
+    ui.invoke_select(0, b.0, b.1, true);
+}
+
+fn key(ui: &ViewerWindow, text: impl Into<SharedString>) {
+    let text = text.into();
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn with_keys(ui: &ViewerWindow, held: &[Key], text: &str) {
+    for k in held {
+        ui.window().dispatch_event(WindowEvent::KeyPressed {
+            text: (*k).into(),
+        });
+    }
+    key(ui, text);
+    for k in held {
+        ui.window().dispatch_event(WindowEvent::KeyReleased {
+            text: (*k).into(),
+        });
+    }
+}
+
+fn tap(ui: &ViewerWindow, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    for event in [
+        WindowEvent::PointerMoved { position },
+        WindowEvent::PointerPressed { position, button },
+        WindowEvent::PointerReleased { position, button },
+    ] {
+        ui.window().dispatch_event(event);
+    }
+}
+
+/// Middle of the lowest control with this name.
+fn height_of(window: &slint::Window, label: &str) -> f32 {
+    let mut lowest = 0f32;
+    ItemRc::new_root(WindowInner::from_pub(window).component()).visit_descendants(|item| {
+        let named = item
+            .accessible_string_property(AccessibleStringProperty::Label)
+            .is_some_and(|l| l == label);
+        let area = item.geometry();
+        if named && item.is_visible() {
+            let at = item.map_to_native_window(area.origin);
+            lowest = lowest.max(at.y + area.height() / 2.);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    assert!(lowest > 0., "no {label}");
+    lowest
+}
+
+/// The sample agreements already hold a highlight and a text box from another app.
+const OWN: usize = 2;
+
+#[test]
+fn a_selection_is_marked_listed_undone_and_saved_in_both_languages() {
+    on_ui_thread(|| {
+        for lang in ["en", "ar"] {
+            let bytes = agreement(lang);
+            let (ui, saved) = window(bytes.clone(), "Agreement.pdf", lang == "ar");
+            let marks = ui.global::<Markup>();
+            assert!(marks.get_available());
+            let (text, a, b) = word(&bytes, 4, 4);
+            drag_word(&ui, a, b);
+            ui.invoke_focus_viewer();
+            with_keys(&ui, &[Key::Control, Key::Shift], "H");
+            assert_eq!(marks.get_cards().row_count(), OWN + 1, "{lang}");
+            let card = marks.get_cards().row_data(OWN).unwrap();
+            assert_eq!((card.kind, card.page), (1, 0));
+            assert_eq!(card.excerpt.as_str(), text, "the word that was dragged over");
+            assert!(ui.get_dirty());
+
+            ui.invoke_organize_undo();
+            assert_eq!(marks.get_cards().row_count(), OWN);
+            assert!(!ui.get_dirty());
+            ui.invoke_organize_redo();
+            assert_eq!(marks.get_cards().row_count(), OWN + 1);
+
+            ui.invoke_organize_save(false, false);
+            let out = saved.borrow().last().cloned().expect("written once");
+            assert!(out.starts_with(&bytes), "the original stays at the front");
+            assert!(!ui.get_dirty());
+            let mut again = Session::open(out).unwrap();
+            assert_eq!(again.comments().len(), OWN + 1);
+            assert_eq!(again.comments()[OWN].kind, MarkKind::Highlight);
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
+fn a_note_is_placed_with_the_pointer_typed_recoloured_and_deleted() {
+    on_ui_thread(|| {
+        let (ui, saved) = window(agreement("en"), "Agreement.pdf", false);
+        let marks = ui.global::<Markup>();
+        marks.invoke_press(4);
+        assert_eq!(marks.get_tool(), 4);
+        assert!(marks.get_open());
+        pump();
+        tap(&ui, 640., 500.);
+        assert_eq!(marks.get_cards().row_count(), OWN + 1);
+        assert_eq!(marks.get_tool(), 0, "one press, one note");
+        assert_eq!(marks.get_selected(), OWN as i32);
+        pump();
+        assert!(ui.get_inline_editor_focused(), "ready to type");
+        let apart = height_of(ui.window(), "Comment text") - height_of(ui.window(), "Delete");
+        assert!((60. ..130.).contains(&apart), "the editor is one block: {apart}");
+        for c in "Ask about مبلغ".chars() {
+            key(&ui, c);
+        }
+        // Saving keeps what is being typed.
+        with_keys(&ui, &[Key::Control], "s");
+        assert_eq!(marks.get_cards().row_data(OWN).unwrap().text, "Ask about مبلغ");
+        let mut again = Session::open(saved.borrow().last().unwrap().clone()).unwrap();
+        assert_eq!(again.comments()[OWN].text, "Ask about مبلغ");
+
+        marks.invoke_recolor(OWN as i32, 2);
+        assert_eq!(marks.get_cards().row_data(OWN).unwrap().ink_index, 2);
+        marks.invoke_remove(OWN as i32);
+        assert_eq!(marks.get_cards().row_count(), OWN);
+        assert_eq!(marks.get_selected(), -1);
+        ui.invoke_organize_undo();
+        assert_eq!(marks.get_cards().row_data(OWN).unwrap().ink_index, 2);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn free_areas_and_keyboard_notes_do_not_need_text() {
+    on_ui_thread(|| {
+        let (ui, _) = window(agreement("ar"), "Agreement.pdf", true);
+        let marks = ui.global::<Markup>();
+        for tool in 1..=3 {
+            marks.invoke_free(0, tool, 20., 20., 90., 40.);
+        }
+        assert_eq!(marks.get_cards().row_count(), OWN + 3);
+        // Too small to have been meant.
+        marks.invoke_free(0, 1, 20., 20., 21., 21.);
+        assert_eq!(marks.get_cards().row_count(), OWN + 3);
+        ui.invoke_run_command("note".into());
+        ui.invoke_run_command("note".into());
+        assert_eq!(marks.get_cards().row_count(), OWN + 5);
+        // A click finds the topmost mark and selects it.
+        assert!(marks.invoke_pick(0, 30., 30.));
+        assert_eq!(marks.get_cards().row_data(marks.get_selected() as usize).unwrap().kind, 3);
+        assert!(!marks.invoke_pick(0, 300., 5.));
+        assert_eq!(marks.get_selected(), -1);
+        // Turning the view moves nothing in the file.
+        ui.set_rotation(90);
+        pump();
+        assert!(ui.get_dirty());
+        let _ = ui.hide();
+    });
+}
+
+fn certified() -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 4 0 R >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> >>",
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
+         /Contents <3000> /ByteRange [0 0 0 0] /Reference [<< /TransformMethod /DocMDP \
+         /TransformParams << /P 1 >> >>] >>",
+    ];
+    let mut out = "%PDF-1.7\n".to_string();
+    let mut table = "0000000000 65535 f \n".to_string();
+    for (i, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+    }
+    let (start, size) = (out.len(), objects.len() + 1);
+    out += &format!(
+        "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+    );
+    out.into_bytes()
+}
+
+#[test]
+fn a_certified_file_says_what_a_comment_breaks_before_anything_changes() {
+    on_ui_thread(|| {
+        let (ui, saved) = window(certified(), "Certified.pdf", false);
+        let marks = ui.global::<Markup>();
+        marks.invoke_free(0, 1, 20., 20., 90., 40.);
+        assert!(marks.get_question().contains("allows no changes"));
+        assert!(!ui.get_dirty());
+        marks.invoke_answer(0);
+        assert_eq!(marks.get_question(), "");
+        assert_eq!(marks.get_cards().row_count(), 0);
+        marks.invoke_free(0, 1, 20., 20., 90., 40.);
+        marks.invoke_answer(1);
+        assert_eq!(marks.get_cards().row_count(), 1);
+        // Said once for comments; a rewrite is worse and is asked about again.
+        ui.invoke_organize_save(true, false);
+        assert!(marks.get_question().contains("compact save"));
+        assert!(saved.borrow().is_empty());
+        marks.invoke_answer(0);
+        ui.invoke_organize_save(false, false);
+        assert_eq!(saved.borrow().len(), 1);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn closing_asks_about_comments_and_about_the_signature() {
+    on_ui_thread(|| {
+        let close = |ui: &ViewerWindow| ui.window().dispatch_event(WindowEvent::CloseRequested);
+        let (ui, saved) = window(agreement("en"), "Agreement.pdf", false);
+        ui.global::<Markup>()
+            .invoke_free(0, 1, 20., 20., 90., 40.);
+        close(&ui);
+        assert!(ui.window().is_visible());
+        let question = ui.global::<CloseQuestion>();
+        assert!(question.get_open() && question.get_warning().is_empty());
+        question.invoke_answer(CloseAnswer::Save);
+        assert_eq!(saved.borrow().len(), 1);
+        wait_until("closed window", || !ui.window().is_visible());
+
+        // One question, not two, for a certified file.
+        let (ui, saved) = window(certified(), "Certified.pdf", false);
+        let marks = ui.global::<Markup>();
+        marks.invoke_free(0, 1, 20., 20., 90., 40.);
+        marks.invoke_answer(1);
+        ui.set_save_compact(true);
+        close(&ui);
+        let question = ui.global::<CloseQuestion>();
+        assert!(question.get_open());
+        assert!(question.get_warning().contains("compact save"));
+        question.invoke_answer(CloseAnswer::Save);
+        assert_eq!(marks.get_question(), "");
+        assert_eq!(saved.borrow().len(), 1);
+        wait_until("closed window", || !ui.window().is_visible());
+    });
+}
+
+#[test]
+fn a_viewer_that_cannot_save_offers_no_comments() {
+    on_ui_thread(|| {
+        let session = Session::open(agreement("en")).unwrap();
+        let ui = wathaeq_slint::window(session, false).unwrap();
+        let marks = ui.global::<Markup>();
+        assert!(!marks.get_available());
+        ui.invoke_run_command("note".into());
+        ui.invoke_run_command("comments".into());
+        assert!(!marks.get_open() && !ui.get_dirty());
+    });
+}
+
+#[test]
+#[ignore = "writes headless PNGs to WATHAEQ_SHOTS"]
+fn screenshots() {
+    let Some(dir) = std::env::var_os("WATHAEQ_SHOTS").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    on_ui_thread(move || {
+        for (lang, rtl, title) in [
+            ("ar", true, "توريد_المختبر.pdf"),
+            ("en", false, "Studio-Equipment.pdf"),
+        ] {
+            let bytes = agreement(lang);
+            let (ui, _) = window(bytes.clone(), title, rtl);
+            let paper = ui.global::<wathaeq_slint::PageView>();
+            paper.on_remember(|_| {});
+            let marks = ui.global::<Markup>();
+            marks.set_author(if rtl { "سارة" } else { "Sara" }.into());
+            for (nth, tool) in [(3, 1), (9, 2), (15, 3)] {
+                let (_, a, b) = word(&bytes, nth, 4);
+                drag_word(&ui, a, b);
+                marks.invoke_press(tool);
+            }
+            marks.invoke_place_note(0, 520., 300.);
+            marks.set_draft(
+                if rtl {
+                    "هل السعر شامل الضريبة؟"
+                } else {
+                    "Does the price include tax?"
+                }
+                .into(),
+            );
+            marks.invoke_commit();
+            assert_eq!(marks.get_cards().row_count(), OWN + 4);
+            let size = LogicalSize::new(1440., 900.);
+            let scale_factor = 2.;
+            ui.window()
+                .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+            ui.window().set_size(size.to_physical(scale_factor));
+            ui.window().dispatch_event(WindowEvent::Resized { size });
+            for (theme, dark) in [("dark", true), ("light", false)] {
+                ui.set_dark(dark);
+                paper.set_choice(if dark { 1 } else { -1 });
+                // Drawing asks the page worker for pages; draw again until they are in.
+                for _ in 0..15 {
+                    ui.window().take_snapshot().unwrap();
+                    pump();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let shot = ui.window().take_snapshot().unwrap();
+                if dark {
+                    let page = maktab_kit::paper::THEMES[0].page;
+                    let count = shot
+                        .as_bytes()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|px| px[..3] == page)
+                        .count();
+                    assert!(count > 100_000, "{lang}: a highlight turned the page white");
+                }
+                let png = encode_png(shot.width(), shot.height(), shot.as_bytes()).unwrap();
+                std::fs::write(dir.join(format!("retina-{lang}-marks-{theme}.png")), png).unwrap();
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// `certified()` with a note another app left on the page.
+fn certified_with_note() -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Perms << /DocMDP 4 0 R >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Annots [5 0 R] >>",
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
+         /Contents <3000> /ByteRange [0 0 0 0] /Reference [<< /TransformMethod /DocMDP \
+         /TransformParams << /P 1 >> >>] >>",
+        "<< /Type /Annot /Subtype /Text /Rect [20 260 40 280] /Contents (old) /C [1 1 0] /F 4 >>",
+    ];
+    let mut out = "%PDF-1.7\n".to_string();
+    let mut table = "0000000000 65535 f \n".to_string();
+    for (i, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+    }
+    let (start, size) = (out.len(), objects.len() + 1);
+    out += &format!(
+        "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+    );
+    out.into_bytes()
+}
+
+#[test]
+fn a_second_note_keeps_the_words_of_the_first() {
+    on_ui_thread(|| {
+        let (ui, _) = window(agreement("en"), "Agreement.pdf", false);
+        let marks = ui.global::<Markup>();
+        ui.invoke_focus_viewer();
+        with_keys(&ui, &[Key::Control, Key::Shift], "M");
+        pump();
+        assert!(ui.get_inline_editor_focused());
+        for c in "first".chars() {
+            key(&ui, c);
+        }
+        with_keys(&ui, &[Key::Control, Key::Shift], "M");
+        pump();
+        let texts: Vec<_> = marks.get_cards().iter().map(|c| c.text).collect();
+        assert_eq!(texts.len(), OWN + 2);
+        assert!(texts.iter().any(|t| t == "first"), "{texts:?}");
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn one_answer_covers_every_change_that_waited_for_it() {
+    on_ui_thread(|| {
+        let (ui, _) = window(certified_with_note(), "Certified.pdf", false);
+        let marks = ui.global::<Markup>();
+        marks.set_open(true);
+        marks.invoke_select(0);
+        marks.set_draft("new words".into());
+        marks.invoke_recolor(0, 2);
+        assert_ne!(marks.get_question(), "");
+        marks.invoke_answer(1);
+        let card = marks.get_cards().row_data(0).unwrap();
+        assert_eq!((card.text.as_str(), card.ink_index), ("new words", 2));
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn typed_words_survive_everything_else_a_person_does() {
+    on_ui_thread(|| {
+        let (ui, _) = window(agreement("en"), "Agreement.pdf", false);
+        let marks = ui.global::<Markup>();
+        let text = |row: usize| marks.get_cards().row_data(row).unwrap().text;
+        ui.invoke_run_command("note".into());
+        pump();
+        // A tool, an area, another comment, another page order and a redo.
+        let steps: [(&str, &dyn Fn()); 6] = [
+            ("tool", &|| marks.invoke_free(0, 1, 20., 20., 90., 40.)),
+            ("select", &|| marks.invoke_select(0)),
+            ("page", &|| {
+                marks.invoke_pick(0, 300., 5.);
+            }),
+            ("organize", &|| {
+                ui.set_organize_mode(true);
+                pump();
+                ui.invoke_organize_rotate_page(0, 90);
+                ui.set_organize_mode(false);
+                pump();
+            }),
+            ("redo", &|| ui.invoke_organize_redo()),
+            ("remove", &|| marks.invoke_remove(0)),
+        ];
+        for (word, step) in steps {
+            marks.invoke_select(OWN as i32);
+            pump();
+            marks.set_draft(word.into());
+            step();
+            pump();
+            let kept = (0..marks.get_cards().row_count()).any(|r| text(r) == word);
+            assert!(kept, "lost: {word}");
+        }
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_save_waits_for_the_question_and_cancel_drops_everything() {
+    on_ui_thread(|| {
+        let (ui, saved) = window(certified_with_note(), "Certified.pdf", false);
+        let marks = ui.global::<Markup>();
+        marks.set_open(true);
+        marks.invoke_select(0);
+        marks.set_draft("new words".into());
+        ui.invoke_organize_save(false, false);
+        assert_ne!(marks.get_question(), "");
+        assert!(saved.borrow().is_empty(), "never without the words");
+        marks.invoke_answer(0);
+        assert!(saved.borrow().is_empty() && !ui.get_dirty());
+        assert_eq!(marks.get_draft(), "old");
+
+        marks.set_draft("new words".into());
+        ui.invoke_organize_save(false, false);
+        marks.invoke_answer(1);
+        let mut again = Session::open(saved.borrow().last().unwrap().clone()).unwrap();
+        assert_eq!(again.comments()[0].text, "new words");
+        let _ = ui.hide();
+    });
+}

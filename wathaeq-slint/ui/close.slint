@@ -7,15 +7,18 @@ export enum CloseAnswer { save, discard, cancel }
 
 export global CloseQuestion {
     in-out property <bool> open;
+    // What saving does to a signed or certified file.
+    in property <string> warning;
     callback answer(CloseAnswer);
-    out property <string> text: Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?";
+    out property <string> text: (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?")
+        + (self.warning == "" ? "" : " " + self.warning);
 }
 
 export component CloseBar inherits Rectangle {
     // Someone is typing in a field: taking the focus would drop letters not yet accepted.
     in property <bool> typing;
 
-    height: CloseQuestion.open ? 42px : 0px;
+    height: !CloseQuestion.open ? 0px : CloseQuestion.warning == "" ? 42px : 58px;
     clip: true;
     if CloseQuestion.open: FocusScope {
         width: 100%;
@@ -59,6 +62,7 @@ export component CloseBar inherits Rectangle {
                 font-weight: 500;
                 horizontal-alignment: Tokens.rtl ? right : left;
                 vertical-alignment: center;
+                wrap: word-wrap;
                 overflow: elide;
             }
             save := IconLabelButton {

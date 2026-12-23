@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Asks before a window with unsaved changes closes.
 
-use crate::{CloseAnswer, CloseQuestion, ViewerWindow};
+use crate::{CloseAnswer, CloseQuestion, Markup, ViewerWindow};
 use maktab_kit::window::{close_popups, request_close};
 use slint::{CloseRequestResponse, ComponentHandle, Weak};
 use std::cell::Cell;
@@ -47,7 +47,15 @@ impl CloseGuard {
         let Some(ui) = self.window.upgrade() else {
             return CloseRequestResponse::HideWindow;
         };
-        if self.discard.take() || !has_changes(&ui) {
+        if self.discard.take() {
+            return CloseRequestResponse::HideWindow;
+        }
+        ui.invoke_finish_typing();
+        if !ui.global::<Markup>().get_question().is_empty() {
+            // A comment still waits for an answer about a signed file.
+            return CloseRequestResponse::KeepWindowShown;
+        }
+        if !has_changes(&ui) {
             return CloseRequestResponse::HideWindow;
         }
         // The question must not end up under a menu or in a minimized window.
@@ -55,7 +63,9 @@ impl CloseGuard {
         if ui.window().is_minimized() {
             ui.window().set_minimized(false);
         }
-        ui.global::<CloseQuestion>().set_open(true);
+        let question = ui.global::<CloseQuestion>();
+        question.set_warning(ui.invoke_save_warning());
+        question.set_open(true);
         CloseRequestResponse::KeepWindowShown
     }
 
@@ -75,7 +85,7 @@ impl CloseGuard {
                 request_close(&ui);
             }
             CloseAnswer::Save => {
-                ui.invoke_organize_save(ui.get_save_compact(), ui.get_allow_decrypt_save());
+                ui.invoke_save_answered(ui.get_save_compact(), ui.get_allow_decrypt_save());
                 // Saving clears the changes only once the file is on disk. Until then the
                 // window stays, with the reason shown.
                 if has_changes(&ui) {
