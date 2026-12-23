@@ -9,10 +9,10 @@ use slint::{
 use std::{
     cell::{Cell, RefCell},
     ops::ControlFlow,
-    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
+    panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{atomic::AtomicBool, mpsc, Arc, OnceLock},
+    sync::{atomic::AtomicBool, mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use wathaeq_core::{encode_png, Document, Limits};
@@ -50,11 +50,19 @@ fn on_ui_thread(f: impl FnOnce() + Send + 'static) {
     });
     let (done, result) = mpsc::channel();
     tx.send(Box::new(move || {
-        let _ = done.send(catch_unwind(AssertUnwindSafe(f)));
+        // The test harness shows only what the test's own thread says.
+        let said = Arc::new(Mutex::new(String::new()));
+        let hook = Arc::clone(&said);
+        std::panic::set_hook(Box::new(move |info| {
+            *hook.lock().unwrap() = info.to_string();
+        }));
+        let failed = catch_unwind(AssertUnwindSafe(f)).is_err();
+        let _ = std::panic::take_hook();
+        let _ = done.send(failed.then(|| said.lock().unwrap().clone()));
     }))
     .unwrap();
-    if let Err(panic) = result.recv().unwrap() {
-        resume_unwind(panic);
+    if let Some(message) = result.recv().unwrap() {
+        panic!("{message}");
     }
 }
 
