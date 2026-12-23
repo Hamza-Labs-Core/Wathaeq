@@ -405,9 +405,9 @@ impl PdfBuilder {
         );
 
         let table = out.len();
-        // Ten digits is all that a line of the table has room for.
-        if table > 9_999_999_999 {
-            return Err(Error::BudgetExceeded("the file is too large".into()));
+        // The most a compact save writes too.
+        if u32::try_from(table).is_err() {
+            return Err(Error::BudgetExceeded("the locked file exceeds 4 GiB".into()));
         }
         out.extend_from_slice(
             format!("xref\n0 {}\n0000000000 65535 f\r\n", offsets.len() + 1).as_bytes(),
