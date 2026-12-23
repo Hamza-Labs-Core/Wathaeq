@@ -18,6 +18,7 @@ import {
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
 import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
+import { ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 
 export struct PageMetrics {
@@ -1647,9 +1648,17 @@ export component WathaeqViewer inherits Rectangle {
                             );
                             image-fit: fill;
                             accessible-role: image;
-                            accessible-label: root.rtl
-                                ? ("صفحة " + (page-idx + 1))
-                                : ("Page " + (page-idx + 1));
+                            accessible-label: ReadAloud.name(page-idx, root.rtl, ReadAloud.version);
+                        }
+
+                        // The text of the page for screen readers, line by line. Draws nothing.
+                        for line in ReadAloud.lines(page-idx, ReadAloud.version): Rectangle {
+                            x: line.x * root.scale * 1px;
+                            y: line.y * root.scale * 1px;
+                            width: line.w * root.scale * 1px;
+                            height: line.h * root.scale * 1px;
+                            accessible-role: text;
+                            accessible-label: line.text;
                         }
 
                         // Text selection and search highlights

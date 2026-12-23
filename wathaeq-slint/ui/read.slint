@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MPL-2.0
+// The text of the pages in view, for screen readers.
+
+// One line of a page, in page points of the turned page.
+export struct ReadLine {
+    text: string,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+}
+
+export global ReadAloud {
+    // Counts up whenever the name or the lines of a page can have changed.
+    in-out property <int> version;
+    // What a page is called: its number, and whether its text can be read.
+    // Only a screen reader asks for this, and that is what starts the reading.
+    pure callback name(page: int, rtl: bool, version: int) -> string;
+    // The lines of a page in reading order. None until a screen reader has asked for its name.
+    pure callback lines(page: int, version: int) -> [ReadLine];
+}

@@ -17,6 +17,7 @@ mod forms;
 mod layout;
 mod markup;
 mod paper;
+mod read;
 mod sign;
 mod tabs;
 #[cfg(feature = "test-probe")]
@@ -3539,6 +3540,7 @@ fn bind_session(
             s.set_rotation(rot.max(0) as u16);
             if let Some(w) = weak.upgrade() {
                 layout::show_sizes(&w, &s);
+                read::refresh(&w);
                 w.set_partial_notice(false);
                 forms::sync(&w, &mut s);
                 sign::sync(&w, &s);
@@ -3612,6 +3614,7 @@ fn bind_session(
                     marks.set_vec(vec![ver_base; new_count]);
                     w.set_pages(new_count as i32);
                     layout::show_sizes(w, s);
+                    read::refresh(w);
                     w.set_outline(Rc::new(VecModel::from(s.visible_outline())).into());
                     w.set_footer_meta(s.footer_meta(rtl_now).into());
                     w.set_partial_notice(false);
@@ -4237,6 +4240,7 @@ fn bind_session(
         })
     };
     layout::bind(win, &state);
+    read::bind(win, &state);
     markup::bind(
         win,
         markup::Parts {

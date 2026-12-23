@@ -17,6 +17,7 @@ import { Markup, MarkBox, MarkCard } from "markup.slint";
 import { Forms, FormBox, FormOption, FormMonth } from "forms.slint";
 import { Signing } from "sign.slint";
 import { PageLayout } from "layout.slint";
+import { ReadAloud, ReadLine } from "read.slint";
 import { Tabs, TabItem, TabStrip } from "tabs.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import {
@@ -26,7 +27,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, PageLayout, Tabs, TabItem, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, PageLayout, ReadAloud, ReadLine, Tabs, TabItem, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
