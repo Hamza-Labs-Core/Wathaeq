@@ -24,11 +24,14 @@ import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
+    MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit,
 } from "@maktab-kit/kit.slint";
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
 export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Protecting, PageLayout, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer }
+// The Settings and help windows of the Kit, and what fills them.
+export { MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -69,6 +72,15 @@ export component ViewerWindow inherits Window {
     if root.app-menu: MenuBar {
         Menu {
             title: root.rtl ? "وثائق" : "Wathaeq";
+            MenuItem {
+                title: KitText.settings;
+                activated => { MaktabSettings.open(); }
+            }
+            MenuItem {
+                title: KitText.help;
+                activated => { MaktabHelp.open(""); }
+            }
+            MenuSeparator {}
             MenuItem {
                 title: root.rtl ? "إنهاء وثائق" : "Quit Wathaeq";
                 role: quit;
@@ -366,7 +378,6 @@ export component ViewerWindow inherits Window {
             saved: root.on-device && !root.dirty && !root.password-required;
             unsaved: root.dirty;
             show-save: root.can-save;
-            show-language: true;
             can-rename: false;
             maximized: root.maximized;
             commands: root.commands;
@@ -392,14 +403,6 @@ export component ViewerWindow inherits Window {
                 if !root.update-installing {
                     root.organize-save(root.save-compact, root.allow-decrypt-save);
                 }
-            }
-            toggle-theme => {
-                root.dark = !root.dark;
-                Tokens.dark = root.dark;
-            }
-            toggle-language => {
-                root.rtl = !root.rtl;
-                Tokens.rtl = root.rtl;
             }
         }
         tab-strip := TabStrip {

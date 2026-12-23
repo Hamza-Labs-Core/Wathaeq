@@ -1826,6 +1826,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "guide-build"
+version = "0.1.31"
+dependencies = [
+ "maktab-kit",
+]
+
+[[package]]
 name = "guillotiere"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2910,8 +2917,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.14"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.14#4ef6db4cdaedc6d3d66452ba025640dc095f69b3"
+version = "0.9.19"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.19#ad20bdaf59560255ddd15a81ee4c33e73c75ee19"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -5681,6 +5688,7 @@ name = "wathaeq-slint"
 version = "0.1.31"
 dependencies = [
  "arboard",
+ "guide-build",
  "harfrust",
  "i-slint-backend-testing",
  "i-slint-core",
