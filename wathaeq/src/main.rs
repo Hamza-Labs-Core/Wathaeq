@@ -2063,7 +2063,7 @@ fn run() -> ExitCode {
         }
     };
 
-    let password = cli.password.as_deref().unwrap_or("");
+    let password = cli.password.as_deref().unwrap_or_default();
 
     if let Some(out_png) = cli.render_png {
         if let Err(err) = check_output_not_in_install_dir(&out_png) {

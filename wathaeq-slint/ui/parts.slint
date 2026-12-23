@@ -263,9 +263,9 @@ export component NumberingPanel inherits VerticalLayout {
         accessible-label: Tokens.rtl ? "نص التذييل" : "Footer text";
     }
     Across {
+        alignment: start;
         spacing: 6px;
         IconLabelButton {
-            horizontal-stretch: 1;
             icon: InsertIcons.page-numbers;
             enabled: root.enabled;
             label: Tokens.rtl ? "تطبيق على الصفحات" : "Apply to Pages";
