@@ -3,7 +3,10 @@
 mod common;
 
 use common::{click, on_ui_thread, picture, sample_book, sample_form, settle, wait_until};
-use slint::ComponentHandle;
+use slint::{
+    platform::{Key, WindowEvent},
+    ComponentHandle,
+};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -234,7 +237,18 @@ fn page_numbers_are_added_replaced_and_undone() {
             let file = shelf.files.lock().unwrap().pop().unwrap().1;
             open(file).page_text(page).unwrap().text.clone()
         };
-        numbers.set_look(2);
+        // The choice of a look answers to the keyboard.
+        assert_eq!(numbers.get_look(), 0);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::UpArrow.into() });
+        assert_eq!(numbers.get_place(), 4, "the first choice has the keyboard");
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::DownArrow.into() });
+        click(ui.window(), "شكل رقم الصفحة");
+        settle(ui.window());
+        for key in [Key::End, Key::Return] {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            settle(ui.window());
+        }
+        assert_eq!(numbers.get_look(), 2);
         numbers.set_header("فن الخط".into());
         click(ui.window(), "تطبيق على الصفحات");
         assert!(ui.get_dirty() && ui.get_error_text().is_empty());

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Page numbers, headers and footers, and making new files out of some of the pages.
-import { ComboBox, LineEdit } from "std-widgets.slint";
-import { Tokens, IconButton, IconLabelButton, AppIcons, EditIcons, InsertIcons } from "@maktab-kit/kit.slint";
+import { LineEdit } from "std-widgets.slint";
+import { Tokens, IconButton, IconLabelButton, Icon, AppIcons, EditIcons, InsertIcons, NavIcons } from "@maktab-kit/kit.slint";
 import { Across } from "across.slint";
 
 export global Numbering {
@@ -41,10 +41,143 @@ component Heading inherits Text {
     font-size: 11px;
     font-weight: 600;
     color: Tokens.ink-body;
+    horizontal-alignment: Tokens.rtl ? right : left;
 }
 
 component Field inherits LineEdit {
     height: 30px;
+    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+}
+
+// One of a few choices. The one of the standard widgets starts from the left in Arabic too.
+component Choices inherits Rectangle {
+    in property <string> label;
+    in property <[string]> model;
+    in property <bool> enabled: true;
+    in-out property <int> current;
+    private property <bool> open;
+    public function take() { keys.focus(); }
+    function pick(i: int) {
+        if i >= 0 && i < root.model.length { root.current = i; }
+    }
+    function move(key: string) -> bool {
+        if key == Key.UpArrow { root.pick(root.current - 1); return true; }
+        if key == Key.DownArrow { root.pick(root.current + 1); return true; }
+        if key == Key.Home { root.pick(0); return true; }
+        if key == Key.End { root.pick(root.model.length - 1); return true; }
+        return false;
+    }
+
+    height: 32px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: area.has-hover && root.enabled ? Tokens.border-strong : Tokens.border-control;
+    background: Tokens.control;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.model[root.current];
+    accessible-enabled: root.enabled;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-default => { if root.enabled { keys.focus(); list.show(); } }
+    accessible-action-expand => { if root.enabled { keys.focus(); list.show(); } }
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { list.show(); return accept; }
+            return root.move(e.text) ? accept : reject;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { keys.focus(); list.show(); }
+    }
+    Text {
+        x: Tokens.rtl ? 32px : 10px;
+        width: parent.width - 42px;
+        height: parent.height;
+        text: root.model[root.current];
+        font-size: 13px;
+        color: Tokens.ink;
+        vertical-alignment: center;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        overflow: elide;
+        accessible-role: none;
+    }
+    Icon {
+        x: Tokens.rtl ? 10px : parent.width - 26px;
+        width: 16px;
+        height: 16px;
+        icon: NavIcons.expand;
+        color: Tokens.ink-body;
+    }
+    if keys.has-focus: Rectangle {
+        border-radius: 4px;
+        border-width: 2px;
+        border-color: Tokens.focus;
+    }
+
+    list := PopupWindow {
+        x: 0px;
+        y: root.height + 2px;
+        width: root.width;
+        height: root.model.length * 28px + 8px;
+        close-policy: close-on-click-outside;
+        forward-focus: rows;
+        rows := FocusScope {
+            changed has-focus => { root.open = self.has-focus; }
+            key-pressed(e) => {
+                if e.text == Key.Return || e.text == Key.Escape || e.text == " " {
+                    list.close();
+                    return accept;
+                }
+                return root.move(e.text) ? accept : reject;
+            }
+        }
+        Rectangle {
+            background: Tokens.popover;
+            border-width: 1px;
+            border-color: Tokens.border-card;
+            border-radius: Tokens.radius;
+            VerticalLayout {
+                padding: 4px;
+                for name[i] in root.model: Rectangle {
+                    height: 28px;
+                    border-radius: 4px;
+                    background: over.has-hover ? Tokens.surface : transparent;
+                    accessible-role: list-item;
+                    accessible-label: name;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: root.current == i;
+                    accessible-item-index: i;
+                    accessible-item-count: root.model.length;
+                    accessible-action-default => { root.pick(i); list.close(); }
+                    over := TouchArea { clicked => { root.pick(i); list.close(); } }
+                    if root.current == i: Icon {
+                        x: Tokens.rtl ? parent.width - 22px : 6px;
+                        width: 14px;
+                        height: 14px;
+                        icon: AppIcons.check;
+                        color: Tokens.accent;
+                    }
+                    Text {
+                        x: Tokens.rtl ? 6px : 28px;
+                        width: parent.width - 34px;
+                        height: parent.height;
+                        text: name;
+                        font-size: 13px;
+                        color: Tokens.ink;
+                        vertical-alignment: center;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                        accessible-role: none;
+                    }
+                }
+            }
+        }
+    }
 }
 
 component ShortLabel inherits Text {
@@ -89,7 +222,7 @@ export component NumberingPanel inherits VerticalLayout {
         if self.wanted != 0 {
             Numbering.wanted = 0;
             self.reveal();
-            places.focus();
+            places.take();
         }
     }
     changed wanted => { self.take(); }
@@ -97,21 +230,19 @@ export component NumberingPanel inherits VerticalLayout {
 
     spacing: 12px;
     Heading { text: Tokens.rtl ? "أرقام الصفحات والترويسات" : "Page Numbers and Headers"; }
-    places := ComboBox {
-        height: 32px;
+    places := Choices {
         enabled: root.enabled;
-        accessible-label: Tokens.rtl ? "موضع رقم الصفحة" : "Place of the page number";
+        label: Tokens.rtl ? "موضع رقم الصفحة" : "Place of the page number";
         model: Tokens.rtl
             ? ["دون رقم", "أعلى اليسار", "أعلى الوسط", "أعلى اليمين", "أسفل اليسار", "أسفل الوسط", "أسفل اليمين"]
             : ["No number", "Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right"];
-        current-index <=> Numbering.place;
+        current <=> Numbering.place;
     }
-    if Numbering.place != 0: ComboBox {
-        height: 32px;
+    if Numbering.place != 0: Choices {
         enabled: root.enabled;
-        accessible-label: Tokens.rtl ? "شكل رقم الصفحة" : "Look of the page number";
+        label: Tokens.rtl ? "شكل رقم الصفحة" : "Look of the page number";
         model: Tokens.rtl ? ["1", "1 / 12", "صفحة 1 من 12"] : ["1", "1 / 12", "Page 1 of 12"];
-        current-index <=> Numbering.look;
+        current <=> Numbering.look;
     }
     if Numbering.place != 0: ShortField {
         enabled: root.enabled;
@@ -185,14 +316,13 @@ export component SplittingPanel inherits VerticalLayout {
         label: Tokens.rtl ? "استخراج إلى ملف جديد" : "Extract to a New File";
         clicked => { Splitting.extract(); }
     }
-    ComboBox {
-        height: 32px;
+    Choices {
         enabled: root.ready;
-        accessible-label: Tokens.rtl ? "طريقة التقسيم" : "Where to split";
+        label: Tokens.rtl ? "طريقة التقسيم" : "Where to split";
         model: Tokens.rtl
             ? ["كل عدد من الصفحات", "عند عناوين الفهرس", "حسب حجم الملف", "حسب نطاقات الصفحات"]
             : ["Every few pages", "At outline titles", "By file size", "By page ranges"];
-        current-index <=> Splitting.way;
+        current <=> Splitting.way;
     }
     if Splitting.way == 0: ShortField {
         enabled: root.ready;
