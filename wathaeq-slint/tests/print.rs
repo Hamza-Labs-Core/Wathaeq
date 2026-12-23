@@ -98,7 +98,7 @@ fn a_page_is_printed_as_it_is() {
             session.document().page_text(0).unwrap().text,
             printed.page_text(0).unwrap().text
         );
-        assert_eq!(printed.metadata().title.as_deref(), Some("Agreement"));
+        assert_eq!(printed.metadata().title.as_deref(), Some(session.title()));
         keep(
             &format!("agreement-{lang}"),
             &job,
@@ -115,7 +115,10 @@ fn several_pages_and_booklets_share_sheets() {
     setup.paper = Sized::A4;
     let two = build(&paper, &setup);
     assert_eq!(two.sheets.len(), 3);
-    assert!(two.sheets[0].0 > two.sheets[0].1, "lies on its side");
+    assert!(
+        two.sheets[0].0 < two.sheets[0].1,
+        "two wide pages lie above each other"
+    );
     keep("two", &two, &[ENGLISH, ENGLISH, ENGLISH]);
 
     setup.options.insert("layout", 6);
@@ -184,6 +187,8 @@ fn unsaved_changes_are_printed() {
     session.toggle_organizer_page(1, false, false);
     session.organize_rotate(90).unwrap();
     session.organize_delete_single(2).unwrap();
+    // As the window does after every change.
+    assert!(session.sync_live_document().unwrap());
     let paper = Paper::new(&session, 0);
     let job = build(&paper, &Setup::default());
     assert_eq!(job.sheets, [(w, h), (h, w)]);

@@ -1820,13 +1820,6 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     ("select-all", "Select all", "تحديد الكل", "Ctrl+A", false),
-    (
-        "print",
-        "Print or save as PDF…",
-        "طباعة أو حفظ بصيغة PDF…",
-        "Ctrl+P",
-        false,
-    ),
     ("next-page", "Next page", "الصفحة التالية", "PgDn", false),
     (
         "previous-page",
@@ -1898,6 +1891,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("save", "Save", "حفظ", "Ctrl+S", false),
     ("undo", "Undo", "تراجع", "Ctrl+Z", false),
     ("redo", "Redo", "إعادة", "Ctrl+Y", false),
+    (
+        "print",
+        "Print or save as PDF…",
+        "طباعة أو حفظ بصيغة PDF…",
+        "Ctrl+P",
+        false,
+    ),
     (
         "inspector",
         "Show or hide the inspector",
