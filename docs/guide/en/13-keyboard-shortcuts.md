@@ -1,0 +1,48 @@
+# Keyboard shortcuts
+
+On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
+
+## Read
+
+| Keys | Action |
+| --- | --- |
+| <kbd>Page Down</kbd>, <kbd>Ctrl+G</kbd> | Next page |
+| <kbd>Page Up</kbd> | Previous page |
+| <kbd>Home</kbd> | First page |
+| <kbd>End</kbd> | Last page |
+| <kbd>Ctrl+=</kbd>, <kbd>Ctrl++</kbd> | Zoom in |
+| <kbd>Ctrl+-</kbd> | Zoom out |
+| <kbd>Ctrl+0</kbd> | Fit width |
+| <kbd>Ctrl+R</kbd> | Rotate view clockwise |
+| <kbd>Ctrl+Shift+R</kbd> | Rotate view counter-clockwise |
+| <kbd>Ctrl+A</kbd> | Select all the text of the page |
+| <kbd>Ctrl+C</kbd> | Copy |
+| <kbd>Esc</kbd> | Close the protection details, or cancel a link |
+
+## Find
+
+| Keys | Action |
+| --- | --- |
+| <kbd>Ctrl+F</kbd> | Go to the search field |
+| <kbd>Enter</kbd> | Next match |
+
+## Organize pages
+
+| Keys | Action |
+| --- | --- |
+| <kbd>Ctrl+A</kbd> | Select all pages |
+| <kbd>Ctrl+Z</kbd> | Undo |
+| <kbd>Ctrl+Y</kbd>, <kbd>Ctrl+Shift+Z</kbd> | Redo |
+| <kbd>Ctrl+S</kbd> | Save |
+| <kbd>Ctrl</kbd> + click | Add a page to the selection, or take it out |
+| <kbd>Shift</kbd> + click | Select all pages from the last one you clicked |
+
+## Window and commands
+
+| Keys | Action |
+| --- | --- |
+| <kbd>Ctrl+K</kbd> | Open the command field |
+| <kbd>↑</kbd>, <kbd>↓</kbd> then <kbd>Enter</kbd> | Choose and run a command |
+| <kbd>Esc</kbd> | Close the command field |
+| <kbd>Ctrl+Shift+9</kbd> | Dark page or White page (dark theme only) |
+| <kbd>F6</kbd>, <kbd>Alt+U</kbd> | Go to the update notice, when there is one |
