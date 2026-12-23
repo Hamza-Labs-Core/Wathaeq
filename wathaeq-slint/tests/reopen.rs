@@ -755,7 +755,7 @@ fn words_that_do_not_fit_their_field_are_asked_about() {
     app.all_closed();
     let back = app.come_back(2);
     has(&back, &[ENGLISH, "error=[]"]);
-    has(&back, &["pages=1 ", "dirty=false", "error=[]"]);
+    has(&back, &["file=[form.pdf]", "dirty=false", "error=[]"]);
 }
 
 #[test]
