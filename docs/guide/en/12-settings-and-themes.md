@@ -4,7 +4,7 @@ Wathaeq has no settings window. Its choices are in the title bar and the toolbar
 
 ## Language
 
-Click the language button in the title bar. Its name is **Switch to English** when the interface is in Arabic, and **التبديل إلى العربية** when it is in English.
+Click **Language** in the title bar to switch between English and Arabic. In Arabic, the button is called **اللغة**.
 
 To choose the language at start, add `--lang=ar` or `--lang=en` when you start Wathaeq.
 
@@ -12,7 +12,7 @@ Wathaeq does not remember the language or the theme. The next time, it usually o
 
 ## Light and dark theme
 
-Click the appearance button in the title bar. Its name is **Switch dark and light appearance**.
+Click **Appearance** in the title bar.
 
 ## Dark page
 
@@ -35,7 +35,7 @@ Click **Sidebar** to show or hide it. The tabs are **Page thumbnails**, **Outlin
 
 ## Inspector
 
-Click **Inspector: overlays and export** in the actions bar to show or hide the inspector of **Organize mode**.
+Click **Inspector** in the actions bar to show or hide the inspector of **Organize mode**.
 
 ## About Wathaeq
 

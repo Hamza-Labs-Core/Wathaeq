@@ -72,6 +72,22 @@ fn unusable() -> Error {
 /// Write `text` on one line, `size` units high. Fails when the font lacks a letter or
 /// nothing can be seen.
 pub(crate) fn write_line(font: &[u8], text: &str, size: f32) -> Result<Line> {
+    write_letters(font, text, size, &mut None)
+}
+
+/// The first letter of `text` that `font` does not have.
+pub(crate) fn lacks(font: &[u8], text: &str) -> Option<char> {
+    let mut missing = None;
+    let _ = write_letters(font, text, 1.0, &mut missing);
+    missing
+}
+
+fn write_letters(
+    font: &[u8],
+    text: &str,
+    size: f32,
+    missing: &mut Option<char>,
+) -> Result<Line> {
     let face = FontRef::new(font).map_err(|_| unusable())?;
     let data = ShaperData::new(&face);
     let shaper = data.shaper(&face).build();
@@ -99,6 +115,8 @@ pub(crate) fn write_line(font: &[u8], text: &str, size: f32) -> Result<Line> {
             let shaped = shaper.shape(buffer, Default::default());
             for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
                 if info.glyph_id == 0 {
+                    let at = run.start + info.cluster as usize;
+                    *missing = text.get(at..).and_then(|rest| rest.chars().next());
                     return Err(Error::InvalidPdf("the font lacks a letter".into()));
                 }
                 pen.origin = (at + pos.x_offset as f32, pos.y_offset as f32);
@@ -153,6 +171,8 @@ mod tests {
         assert_eq!(curves(&both), alone[0] + alone[1]);
         assert!(write_line(HAND, "署", 100.0).is_err());
         assert!(write_line(HAND, "  ", 100.0).is_err());
+        assert_eq!(lacks(HAND, "Sara سارة"), None);
+        assert_eq!(lacks(HAND, "سارة Yağmur"), Some('ğ'));
         assert!(write_line(b"not a font", "a", 100.0).is_err());
     }
 }

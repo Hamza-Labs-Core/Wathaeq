@@ -426,13 +426,15 @@ impl PdfBuilder {
     /// Embed a `DecodedImage` as a PDF Image XObject (lossless `/DCTDecode` passthrough for JPEG,
     /// Flate-compressed pixels + optional `/SMask` for PNG/WebP/TIFF). Returns the Image XObject ID.
     pub fn try_embed_image_xobject(&mut self, img: &DecodedImage) -> Result<u32> {
-        self.embed_image_with_limits(img, None)
+        // The strictest limits a file is opened with.
+        self.embed_image_with_limits(img, Limits::attachment())
     }
 
+    /// Our own readers, with these `limits`, never refuse the picture.
     pub(crate) fn embed_image_with_limits(
         &mut self,
         img: &DecodedImage,
-        limits: Option<Limits>,
+        limits: Limits,
     ) -> Result<u32> {
         let cs = match img.color {
             ImageColor::Gray => b"DeviceGray".as_slice(),
@@ -484,15 +486,15 @@ impl PdfBuilder {
             if let Some(id) = mask {
                 dict.push((b"SMask".to_vec(), PdfVal::obj_ref(id)));
             }
-            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(pixels, 6);
-            let data = if limits.is_some_and(|l| {
-                pixels.len() > crate::preflight::expansion_limit(compressed.len(), l)
-            }) {
-                pixels.to_vec()
-            } else {
-                dict.push((b"Filter".to_vec(), PdfVal::name(b"FlateDecode")));
-                compressed
-            };
+            dict.push((b"Filter".to_vec(), PdfVal::name(b"FlateDecode")));
+            let mut data = miniz_oxide::deflate::compress_to_vec_zlib(pixels, 6);
+            if pixels.len() > crate::preflight::expansion_limit(data.len(), limits) {
+                // Large plain areas compress so well that they look like an attack. Empty
+                // stored blocks after the two header bytes make up for it.
+                let wanted = pixels.len().div_ceil(limits.max_stream_expansion_ratio.max(1));
+                let blocks = wanted.saturating_sub(data.len()).div_ceil(5);
+                data.splice(2..2, [0, 0, 0, 0xFF, 0xFF].repeat(blocks));
+            }
             self.try_add_object(PdfVal::Stream { dict, data })
         };
         let mask = img

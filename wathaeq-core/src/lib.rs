@@ -23,11 +23,13 @@ pub mod marks;
 pub mod outline;
 pub mod overlay;
 pub mod pages;
+mod png_rows;
 pub mod preflight;
 pub mod search;
 pub mod sign_picture;
 pub mod security;
 pub mod signature;
+mod stand_in;
 pub mod text;
 pub mod writer;
 
