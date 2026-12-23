@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MPL-2.0
+// The question asked once before exported page images could replace files of the same names.
+
+import { Tokens, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
+
+export enum ExportAnswer { keep-both, replace, cancel }
+
+export global ExportQuestion {
+    in-out property <bool> open;
+    // How many of these pages already have an image with this extension where it would go.
+    // An app that writes files answers this. Without an answer nothing is ever replaced.
+    callback taken([int], string) -> int;
+    callback answer(ExportAnswer);
+    out property <string> text: Tokens.rtl
+        ? "توجد في المجلد صور بالأسماء نفسها."
+        : "Images with the same names are already in the folder.";
+}
+
+export component ExportBar inherits Rectangle {
+    // Someone is typing in a field: taking the focus would drop letters not yet accepted.
+    in property <bool> typing;
+
+    height: ExportQuestion.open ? 42px : 0px;
+    clip: true;
+    if ExportQuestion.open: FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        accessible-role: groupbox;
+        accessible-label: ExportQuestion.text;
+        init => { if !root.typing { keep.focus-button(); } }
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                ExportQuestion.answer(ExportAnswer.cancel);
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            background: Tokens.warn-bg;
+            border-width: 1px;
+            border-color: Tokens.warn-border;
+        }
+        FlexboxLayout {
+            width: 100%;
+            height: 100%;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            flex-direction: Tokens.rtl ? row-reverse : row;
+            flex-wrap: no-wrap;
+            cross-axis-alignment: center;
+            StateIcon {
+                state: StateKind.warning;
+                text: ExportQuestion.text;
+                size: 16px;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: ExportQuestion.text;
+                color: Tokens.ink;
+                font-size: 12.5px;
+                font-weight: 500;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            keep := IconLabelButton {
+                primary: true;
+                icon: EditIcons.copy;
+                label: Tokens.rtl ? "الاحتفاظ بالكل" : "Keep both";
+                clicked => { ExportQuestion.answer(ExportAnswer.keep-both); }
+            }
+            IconLabelButton {
+                icon: AppIcons.export;
+                label: Tokens.rtl ? "استبدال" : "Replace";
+                clicked => { ExportQuestion.answer(ExportAnswer.replace); }
+            }
+            IconButton {
+                icon: AppIcons.close;
+                text: Tokens.rtl ? "إلغاء" : "Cancel";
+                clicked => { ExportQuestion.answer(ExportAnswer.cancel); }
+            }
+        }
+    }
+}

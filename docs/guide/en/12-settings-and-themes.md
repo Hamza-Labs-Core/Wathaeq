@@ -39,4 +39,4 @@ Click **Inspector** in the actions bar to show or hide the inspector of **Organi
 
 ## About Wathaeq
 
-Click **About Wathaeq** in the toolbar. The box has **Check for updates** and **Close**.
+Click **About Wathaeq** in the toolbar. The box shows the version, with a button to copy it, then **Check for updates** and **Close**.

@@ -22,7 +22,13 @@ The export runs in the background. The status bar says **Exporting pages in back
 
 The files go beside the PDF, one per page, named after it with the page number. For `report.pdf` the first page is `report-page-0001.png`.
 
-**If an image with the same name is already there, Wathaeq replaces it without asking.** To keep the images of an earlier export, move them to another folder first. The file you opened and the files you inserted are never replaced.
+If images with the same names are already there, Wathaeq asks once, before it writes anything:
+
+- **Keep both** gives the new images free names and leaves the old ones as they are.
+- **Replace** writes over the old images.
+- **Cancel**, or <kbd>Esc</kbd>, exports nothing.
+
+The file you opened and the files you inserted are never replaced.
 
 ## If a picture is incomplete
 

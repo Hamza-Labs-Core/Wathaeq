@@ -13,14 +13,15 @@ import {
 } from "viewer.slint";
 import { TitleBar } from "titlebar.slint";
 import { CloseBar, CloseQuestion, CloseAnswer } from "close.slint";
+import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
-    TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons,
+    TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
 } from "@maktab-kit/kit.slint";
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, CloseQuestion, CloseAnswer }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -39,6 +40,8 @@ export component ViewerWindow inherits Window {
     no-frame: root.custom-chrome;
     // Whether a save destination is wired (shows the quick-save button).
     in property <bool> can-save: false;
+    // Shown in About.
+    in property <string> version;
     // Whether the open document is a file on this device (shows "Saved on this device"
     // while there are no unsaved changes).
     in property <bool> on-device: false;
@@ -245,6 +248,7 @@ export component ViewerWindow inherits Window {
     callback select-all <=> view.select-all;
     callback copy <=> view.copy;
     callback copy-text(string);
+    callback copy-version();
     callback find <=> view.find;
     callback activate <=> view.activate;
     callback rotate-changed <=> view.rotate-changed;
@@ -429,15 +433,25 @@ export component ViewerWindow inherits Window {
             width: root.width;
             typing: root.inline-editor-focused;
         }
-        view-scope := FocusScope {
+        export-bar := ExportBar {
             x: 0px;
             y: close-bar.y + close-bar.height;
+            width: root.width;
+            typing: root.inline-editor-focused;
+        }
+        view-scope := FocusScope {
+            x: 0px;
+            y: export-bar.y + export-bar.height;
             width: root.width;
             height: max(0px, root.height - self.y);
             forward-focus: view;
             capture-key-pressed(e) => {
                 if CloseQuestion.open && e.text == Key.Escape {
                     CloseQuestion.answer(CloseAnswer.cancel);
+                    return accept;
+                }
+                if ExportQuestion.open && e.text == Key.Escape {
+                    ExportQuestion.answer(ExportAnswer.cancel);
                     return accept;
                 }
                 if root.inline-editor-focused || TextInputInterface.text-input-focused {
@@ -485,7 +499,7 @@ export component ViewerWindow inherits Window {
 
     about-popup := PopupWindow {
         width: 380px;
-        height: 256px;
+        height: 292px;
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
         Rectangle {
@@ -501,6 +515,22 @@ export component ViewerWindow inherits Window {
                     font-weight: 700;
                     horizontal-alignment: center;
                     color: Tokens.ink;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        text: (root.rtl ? "الإصدار " : "Version ") + root.version;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        color: Tokens.ink-body;
+                        accessible-role: text;
+                    }
+                    IconButton {
+                        icon: EditIcons.copy;
+                        text: root.rtl ? "نسخ رقم الإصدار" : "Copy version";
+                        clicked => { root.copy-version(); }
+                    }
                 }
                 AboutSlint {}
                 HorizontalLayout {
