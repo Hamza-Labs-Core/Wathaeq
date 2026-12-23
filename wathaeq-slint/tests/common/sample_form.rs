@@ -136,6 +136,11 @@ fn hex(text: &str) -> String {
 
 /// `level` is the DocMDP level the author certified the file with, 0 for none.
 pub fn bytes(rtl: bool, level: u8) -> Vec<u8> {
+    after(rtl, level, 0)
+}
+
+/// The same form behind some blank pages.
+pub fn after(rtl: bool, level: u8, blanks: usize) -> Vec<u8> {
     const INK: &str = "0.12 0.18 0.24";
     const TEAL: &str = "0.05 0.36 0.40";
     let w = words(rtl);
@@ -280,13 +285,17 @@ pub fn bytes(rtl: bool, level: u8) -> Vec<u8> {
     } else {
         ""
     };
+    let blank = widgets + p.fields.len();
+    let before: String = (blank..blank + blanks)
+        .map(|i| format!("{i} 0 R "))
+        .collect();
     let mut objects: Vec<Vec<u8>> = vec![
         format!(
             "<< /Type /Catalog /Pages 2 0 R {perms} /AcroForm << /Fields [{fields}] \
              /DA (/F1 12 Tf 0 g) /DR << /Font << /F1 10 0 R >> >> >> >>"
         )
         .into(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!("<< /Type /Pages /Kids [{before}3 0 R] /Count {} >>", blanks + 1).into(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Annots [{all}] \
              /Resources << /Font << /F1 10 0 R >> >> >>"
@@ -323,6 +332,9 @@ pub fn bytes(rtl: bool, level: u8) -> Vec<u8> {
     ];
     assert_eq!(objects.len() + 1, widgets);
     objects.extend(p.fields.into_iter().map(String::into_bytes));
+    for _ in 0..blanks {
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>".into());
+    }
 
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut table = String::from("0000000000 65535 f \n");
