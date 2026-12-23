@@ -216,6 +216,9 @@ impl Marks {
 /// An annotation read from a source page.
 struct Existing {
     index: usize,
+    /// Its own object, and the comment it answers.
+    object: Option<u32>,
+    answers: Option<u32>,
     kind: MarkKind,
     quads: Vec<Quad>,
     color: Option<[u8; 3]>,
@@ -430,10 +433,10 @@ fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
         .take(limits.max_page_annotations)
         .enumerate()
     {
-        let dict = match item {
-            MaybeRef::Ref(r) => xref.get::<HDict<'_>>(r.into()),
-            MaybeRef::NotRef(HObject::Dict(d)) => Some(d),
-            MaybeRef::NotRef(_) => None,
+        let (dict, object) = match item {
+            MaybeRef::Ref(r) => (xref.get::<HDict<'_>>(r.into()), Some(r.obj_number)),
+            MaybeRef::NotRef(HObject::Dict(d)) => (Some(d), None),
+            MaybeRef::NotRef(_) => (None, None),
         };
         let Some(dict) = dict else { continue };
         let Some(kind) = dict
@@ -453,6 +456,8 @@ fn read_existing(doc: &Document, page: usize) -> Vec<Existing> {
         }
         out.push(Existing {
             index,
+            object,
+            answers: dict.get_ref(b"IRT").map(|r| r.obj_number),
             kind,
             quads,
             color: read_color(&dict),
@@ -1141,6 +1146,46 @@ impl EditSession {
         Ok(true)
     }
 
+    /// The replies to a comment, and the replies to those. They go when it is deleted.
+    pub fn replies(&self, id: MarkId) -> Vec<MarkId> {
+        let (MarkRef::Existing(index), Some(doc)) = (id.mark, self.sources.get(id.source)) else {
+            return Vec::new();
+        };
+        let all = read_existing(doc, id.page);
+        let mut gone: BTreeSet<u32> = all
+            .iter()
+            .filter(|e| e.index == index)
+            .filter_map(|e| e.object)
+            .collect();
+        let mut found = BTreeSet::new();
+        loop {
+            let before = found.len();
+            for e in &all {
+                if e.index != index
+                    && e.answers.is_some_and(|to| gone.contains(&to))
+                    && found.insert(e.index)
+                {
+                    gone.extend(e.object);
+                }
+            }
+            if found.len() == before {
+                break;
+            }
+        }
+        let marks = &self.current.marks;
+        found
+            .into_iter()
+            .filter(|index| {
+                let key = (id.source, id.page, *index);
+                !marks.changed.get(&key).is_some_and(|c| c.deleted)
+            })
+            .map(|index| MarkId {
+                mark: MarkRef::Existing(index),
+                ..id
+            })
+            .collect()
+    }
+
     /// Delete a mark, with its pop-up window and replies.
     pub fn delete_mark(&mut self, id: MarkId) -> Result<()> {
         let Some(old) = self.find_mark(id) else {
@@ -1150,18 +1195,21 @@ impl EditSession {
             return Err(Error::InvalidPdf("that comment is locked".into()));
         }
         self.ensure_markable(id.source)?;
+        let replies = self.replies(id);
         self.push_undo_checkpoint();
         let marks = Arc::make_mut(&mut self.current.marks);
-        match id.mark {
-            MarkRef::New(n) => marks.added.retain(|a| a.id != n),
-            MarkRef::Existing(n) => {
-                marks.changed.insert(
-                    (id.source, id.page, n),
-                    Change {
-                        deleted: true,
-                        ..Change::default()
-                    },
-                );
+        for id in replies.into_iter().chain([id]) {
+            match id.mark {
+                MarkRef::New(n) => marks.added.retain(|a| a.id != n),
+                MarkRef::Existing(n) => {
+                    marks.changed.insert(
+                        (id.source, id.page, n),
+                        Change {
+                            deleted: true,
+                            ..Change::default()
+                        },
+                    );
+                }
             }
         }
         Ok(())

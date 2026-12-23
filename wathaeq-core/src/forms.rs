@@ -7,9 +7,11 @@
 
 use crate::document::{Document, Rect};
 use crate::error::{Error, Result};
+use crate::limits::Limits;
 use crate::marks::{EditNotice, Quad};
 use crate::overlay::form_text::TextFont;
 use crate::pages::EditSession;
+use crate::preflight::decode_stream_bounded;
 use crate::security::decode_pdf_string_bounded;
 use crate::writer::{
     convert_dict_preserving_refs, convert_maybe_ref_preserving, PdfBuilder, PdfVal,
@@ -18,6 +20,7 @@ use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
     Stream as HStream, String as HString,
 };
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -27,6 +30,12 @@ const MAX_WIDGETS: usize = 20_000;
 /// Longest value kept for one field, in characters.
 pub const MAX_FIELD_TEXT: usize = 32_000;
 const MAX_OPTIONS: usize = 4_096;
+/// Most choices kept for all lists of a form together.
+const MAX_CHOICES: usize = 100_000;
+/// Most text read from one form, in bytes. Real forms stay far below it.
+const MAX_FORM_TEXT: usize = 64 * 1024 * 1024;
+/// A longer font setting is not one.
+const MAX_STYLE: usize = 4_096;
 
 type ObjId = (u32, u16);
 
@@ -85,6 +94,8 @@ pub enum FieldProblem {
     Digits(usize),
     /// The font for filled-in text has no such letter.
     Letter(char),
+    /// More characters than the field takes.
+    TooLong(usize),
 }
 
 /// Name of a field within one editing session.
@@ -113,6 +124,8 @@ pub struct FormWidget {
     pub page: Option<usize>,
     /// Corners in PDF user space.
     pub quad: Quad,
+    /// First box of the field that is switched on and off together with this one.
+    pub twin: usize,
 }
 
 /// A field as shown to the person filling in the form.
@@ -197,7 +210,7 @@ struct RawField {
     ids: Vec<ObjId>,
     widgets: Vec<RawWidget>,
     /// What is stored, and what is shown.
-    options: Vec<(PdfVal, String)>,
+    options: Choices,
     max_len: Option<usize>,
     value: FieldValue,
     default: FieldValue,
@@ -246,86 +259,162 @@ fn lineage<'a>(dict: &HDict<'a>) -> Vec<HDict<'a>> {
     out
 }
 
-fn text_of(dict: &HDict<'_>, key: &[u8], cap: usize) -> Option<String> {
-    if let Some(s) = dict.get::<HString<'_>>(key) {
-        return Some(decode_pdf_string_bounded(s.as_bytes(), cap));
+/// Reads text of a form, up to one limit for the whole form. Fields can share objects, so a
+/// small file could otherwise ask for the same long text thousands of times.
+struct Reader {
+    limits: Limits,
+    /// Bytes left. Zero stops the reading of the form.
+    left: Cell<usize>,
+    choices: Cell<usize>,
+    lists: RefCell<HashMap<ObjId, (Choices, usize)>>,
+}
+
+/// What a list stores and shows.
+type Choices = Arc<[(PdfVal, String)]>;
+
+impl Reader {
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            left: Cell::new(MAX_FORM_TEXT),
+            choices: Cell::new(MAX_CHOICES),
+            lists: RefCell::default(),
+        }
     }
-    if let Some(n) = dict.get::<HName<'_>>(key) {
-        return Some(String::from_utf8_lossy(n.as_ref()).into_owned());
+
+    fn spent(&self) -> bool {
+        self.left.get() == 0
     }
-    let stream = dict.get::<HStream<'_>>(key)?;
-    let data = stream.decoded().ok()?;
-    Some(decode_pdf_string_bounded(&data, cap))
+
+    fn charge(&self, bytes: usize) -> Option<()> {
+        let left = self.left.get().saturating_sub(bytes);
+        self.left.set(left);
+        (left > 0).then_some(())
+    }
+
+    fn decode(&self, raw: &[u8]) -> Option<String> {
+        let cap = self.limits.max_string_bytes;
+        self.charge(raw.len().min(cap))?;
+        Some(decode_pdf_string_bounded(raw, cap))
+    }
+
+    fn text(&self, dict: &HDict<'_>, key: &[u8]) -> Option<String> {
+        if let Some(s) = dict.get::<HString<'_>>(key) {
+            return self.decode(s.as_bytes());
+        }
+        if let Some(n) = dict.get::<HName<'_>>(key) {
+            self.charge(n.as_ref().len())?;
+            return Some(String::from_utf8_lossy(n.as_ref()).into_owned());
+        }
+        let stream = dict.get::<HStream<'_>>(key)?;
+        match decode_stream_bounded(&stream, self.limits, self.left.get(), None, true, None) {
+            Ok((data, len)) => {
+                self.charge(len)?;
+                self.decode(&data?)
+            }
+            Err(_) => {
+                self.charge(self.limits.max_string_bytes)?;
+                None
+            }
+        }
+    }
+
+    /// The choices of a list. `None` when the form has too many to read them all.
+    fn choices(&self, chain: &[HDict<'_>]) -> Option<Choices> {
+        let Some(holder) = chain.iter().find(|d| d.get::<HArray<'_>>(b"Opt").is_some()) else {
+            return Some(Arc::from([]));
+        };
+        let id = holder
+            .get_ref(b"Opt")
+            .and_then(|r| obj_id(ObjectIdentifier::from(r)));
+        let known = id.and_then(|id| self.lists.borrow().get(&id).cloned());
+        let (list, size) = match known {
+            Some((list, size)) => {
+                self.charge(size)?;
+                (list, size)
+            }
+            None => {
+                let before = self.left.get();
+                let list = self.read_choices(&holder.get::<HArray<'_>>(b"Opt")?)?;
+                (list, before - self.left.get())
+            }
+        };
+        if let Some(id) = id {
+            let mut lists = self.lists.borrow_mut();
+            lists.entry(id).or_insert_with(|| (Arc::clone(&list), size));
+        }
+        let left = self.choices.get().checked_sub(list.len())?;
+        self.choices.set(left);
+        Some(list)
+    }
+
+    fn read_choices(&self, list: &HArray<'_>) -> Option<Choices> {
+        let text = |s: HString<'_>| {
+            Some((PdfVal::Str(s.as_bytes().to_vec()), self.decode(s.as_bytes())?))
+        };
+        list.iter::<HObject<'_>>()
+            .take(MAX_OPTIONS)
+            .map(|o| {
+                self.charge(16)?;
+                Some(match o {
+                    HObject::String(s) => text(s)?,
+                    HObject::Array(a) => {
+                        let mut parts = a.iter::<HString<'_>>();
+                        match (parts.next(), parts.next()) {
+                            (Some(stored), Some(shown)) => (text(stored)?.0, text(shown)?.1),
+                            (Some(one), None) => text(one)?,
+                            _ => (PdfVal::Null, String::new()),
+                        }
+                    }
+                    _ => (PdfVal::Null, String::new()),
+                })
+            })
+            .collect()
+    }
 }
 
 fn unix_lines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn read_options(chain: &[HDict<'_>], cap: usize) -> Vec<(PdfVal, String)> {
-    let Some(list) = chain.iter().find_map(|d| d.get::<HArray<'_>>(b"Opt")) else {
-        return Vec::new();
-    };
-    let text = |s: HString<'_>| {
-        (
-            PdfVal::Str(s.as_bytes().to_vec()),
-            decode_pdf_string_bounded(s.as_bytes(), cap),
-        )
-    };
-    list.iter::<HObject<'_>>()
-        .take(MAX_OPTIONS)
-        .map(|o| match o {
-            HObject::String(s) => text(s),
-            HObject::Array(a) => {
-                let mut parts = a.iter::<HString<'_>>();
-                let stored = parts.next().map(text);
-                let shown = parts.next().map(text);
-                match (stored, shown) {
-                    (Some((v, _)), Some((_, s))) => (v, s),
-                    (Some(one), None) => one,
-                    _ => (PdfVal::Null, String::new()),
-                }
-            }
-            _ => (PdfVal::Null, String::new()),
-        })
-        .collect()
-}
-
 /// Read a value stored under `key` the way `kind` uses it.
 fn read_value(
+    reader: &Reader,
     chain: &[HDict<'_>],
     key: &[u8],
     kind: FieldKind,
-    options: &[(PdfVal, String)],
-    cap: usize,
+    options: &Choices,
 ) -> FieldValue {
+    let cap = reader.limits.max_string_bytes;
     let holder = chain.iter().find(|d| d.contains_key(key));
     let plain = holder
-        .and_then(|d| text_of(d, key, cap))
+        .and_then(|d| reader.text(d, key))
         .map(|t| unix_lines(&t));
-    let position = |t: &str| {
-        options.iter().position(|(stored, shown)| {
-            matches!(stored, PdfVal::Str(s) if decode_pdf_string_bounded(s, cap) == t)
-                || shown == t
-        })
-    };
+    let mut places: HashMap<String, usize> = HashMap::new();
+    if holder.is_some() && matches!(kind, FieldKind::Combo | FieldKind::List) {
+        for (i, (stored, shown)) in options.iter().enumerate() {
+            if let PdfVal::Str(s) = stored {
+                places.entry(decode_pdf_string_bounded(s, cap)).or_insert(i);
+            }
+            places.entry(shown.clone()).or_insert(i);
+        }
+    }
     match kind {
         FieldKind::Text => FieldValue::Text(plain.unwrap_or_default()),
         FieldKind::Combo => {
             let t = plain.unwrap_or_default();
-            FieldValue::Text(position(&t).map_or(t, |i| options[i].1.clone()))
+            FieldValue::Text(places.get(&t).map_or(t, |i| options[*i].1.clone()))
         }
         FieldKind::List => {
             let mut items: Vec<usize> = match plain {
-                Some(t) => position(&t).into_iter().collect(),
+                Some(t) => places.get(&t).copied().into_iter().collect(),
                 None => holder
                     .and_then(|d| d.get::<HArray<'_>>(key))
                     .map(|a| {
                         a.iter::<HString<'_>>()
                             .take(MAX_OPTIONS)
-                            .filter_map(|s| {
-                                position(&decode_pdf_string_bounded(s.as_bytes(), cap))
-                            })
+                            .map_while(|s| reader.decode(s.as_bytes()))
+                            .filter_map(|s| places.get(&s).copied())
                             .collect()
                     })
                     .unwrap_or_default(),
@@ -340,8 +429,8 @@ fn read_value(
 }
 
 /// Text of a script, only ever read.
-fn script(actions: &HDict<'_>, key: &[u8], cap: usize) -> Option<String> {
-    text_of(&actions.get::<HDict<'_>>(key)?, b"JS", cap)
+fn script(reader: &Reader, actions: &HDict<'_>, key: &[u8]) -> Option<String> {
+    reader.text(&actions.get::<HDict<'_>>(key)?, b"JS")
 }
 
 /// The arguments of a script that is nothing but one call of `name`.
@@ -430,14 +519,14 @@ fn known_format(js: &str) -> Option<FieldFormat> {
 }
 
 /// Format settings, and whether the field depends on a script beyond them.
-fn read_format(chain: &[HDict<'_>], cap: usize) -> (FieldFormat, bool) {
+fn read_format(reader: &Reader, chain: &[HDict<'_>]) -> (FieldFormat, bool) {
     let Some(aa) = chain.iter().find_map(|d| d.get::<HDict<'_>>(b"AA")) else {
         return (FieldFormat::Plain, false);
     };
     let mut format = FieldFormat::Plain;
     let mut scripted = aa.contains_key(b"C") || aa.contains_key(b"V");
     for key in [&b"F"[..], b"K"] {
-        let Some(js) = script(&aa, key, cap) else {
+        let Some(js) = script(reader, &aa, key) else {
             continue;
         };
         match known_format(&js) {
@@ -466,7 +555,12 @@ fn read_form(doc: &Document) -> Vec<RawField> {
         return Vec::new();
     };
     let limits = doc.limits();
-    let cap = limits.max_string_bytes;
+    let reader = Reader::new(limits);
+    let style = |d: &HDict<'_>| {
+        d.get::<HString<'_>>(b"DA")
+            .filter(|s| s.as_bytes().len() <= MAX_STYLE)
+            .map(|s| s.as_bytes().to_vec())
+    };
     let xref = doc.raw_pdf().xref();
     let mut fields: Vec<RawField> = Vec::new();
     let mut by_name: HashMap<(String, FieldKind), usize> = HashMap::new();
@@ -532,8 +626,11 @@ fn read_form(doc: &Document) -> Vec<RawField> {
             ];
             let mut names: Vec<String> = chain
                 .iter()
-                .filter_map(|d| text_of(d, b"T", cap))
+                .filter_map(|d| reader.text(d, b"T"))
                 .collect();
+            if reader.spent() {
+                return fields;
+            }
             names.reverse();
             let name = if names.is_empty() {
                 format!("\u{0}{}", holder_id.0)
@@ -541,18 +638,25 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                 names.join(".")
             };
             let index = *by_name.entry((name, kind)).or_insert_with(|| {
-                let options = read_options(&chain, cap);
+                let listed = matches!(kind, FieldKind::Combo | FieldKind::List);
+                let options = if listed {
+                    reader.choices(&chain)
+                } else {
+                    Some(Arc::from([]))
+                };
+                // A list that cannot be read whole is left as it is.
+                let whole = options.is_some();
+                let options = options.unwrap_or_else(|| Arc::from([]));
                 let (format, scripted) = if kind == FieldKind::Text || kind == FieldKind::Combo {
-                    read_format(&chain, cap)
+                    read_format(&reader, &chain)
                 } else {
                     (FieldFormat::Plain, false)
                 };
-                let described = chain.iter().find_map(|d| text_of(d, b"TU", cap));
+                let described = chain.iter().find_map(|d| reader.text(d, b"TU"));
                 let da = chain
                     .iter()
-                    .find_map(|d| d.get::<HString<'_>>(b"DA"))
-                    .or_else(|| acro.get::<HString<'_>>(b"DA"))
-                    .map(|s| s.as_bytes().to_vec())
+                    .find_map(&style)
+                    .or_else(|| style(&acro))
                     .unwrap_or_default();
                 fields.push(RawField {
                     label: described
@@ -565,14 +669,14 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                     flags,
                     ids: Vec::new(),
                     widgets: Vec::new(),
-                    value: read_value(&chain, b"V", kind, &options, cap),
-                    default: read_value(&chain, b"DV", kind, &options, cap),
+                    value: read_value(&reader, &chain, b"V", kind, &options),
+                    default: read_value(&reader, &chain, b"DV", kind, &options),
                     options,
                     max_len: chain
                         .iter()
                         .find_map(|d| d.get::<i32>(b"MaxLen"))
                         .and_then(|n| usize::try_from(n).ok())
-                        .filter(|n| *n > 0),
+                        .filter(|n| *n > 0 && kind == FieldKind::Text),
                     da,
                     align: chain
                         .iter()
@@ -583,6 +687,7 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                     // A password must not be stored in the file, and a chosen file's
                     // contents would be. Neither is filled in here.
                     read_only: flags & READ_ONLY != 0
+                        || !whole
                         || kind == FieldKind::Text && flags & (PASSWORD | FILE) != 0,
                     top: chain
                         .iter()
@@ -592,6 +697,11 @@ fn read_form(doc: &Document) -> Vec<RawField> {
                 });
                 fields.len() - 1
             });
+            if reader.spent() {
+                // The last field may be cut short.
+                fields.truncate(index);
+                return fields;
+            }
             let field = &mut fields[index];
             if !field.ids.contains(&holder_id) {
                 field.ids.push(holder_id);
@@ -809,17 +919,76 @@ fn accept(format: &FieldFormat, typed: &str) -> std::result::Result<(String, Str
     }
 }
 
+/// The same for a value from the file or an earlier entry, where a number is always written
+/// with a point.
+fn settled(format: &FieldFormat, stored: &str) -> std::result::Result<(String, String), FieldProblem> {
+    let text = stored.trim();
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let plain = digits.contains(|c: char| c.is_ascii_digit())
+        && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && digits.matches('.').count() < 2;
+    if !plain || !matches!(format, FieldFormat::Number { .. }) {
+        return accept(format, stored);
+    }
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    let value = tidy_number(digits.len() < text.len(), whole, part);
+    let shown = show_number(format, &value);
+    Ok((value, shown))
+}
+
+/// A stored value the way it is typed into this field.
+fn as_typed(format: &FieldFormat, stored: String) -> String {
+    match format {
+        FieldFormat::Number { style: 2 | 3, .. } => stored.replace('.', ","),
+        _ => stored,
+    }
+}
+
+fn tidy_number(negative: bool, whole: &str, part: &str) -> String {
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let part = part.trim_end_matches('0');
+    let sign = if negative && !(whole == "0" && part.is_empty()) {
+        "-"
+    } else {
+        ""
+    };
+    if part.is_empty() {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{part}")
+    }
+}
+
 /// A plain decimal such as `-1234.5`, or `None`. Works on the digits, so nothing is rounded.
 fn read_number(format: &FieldFormat, text: &str) -> Option<String> {
     let FieldFormat::Number {
-        style, currency, ..
+        style,
+        currency,
+        percent,
+        ..
     } = format
     else {
         return None;
     };
-    let text: String = text.replace(currency.trim(), "").chars().map(western).collect();
-    let mark = if matches!(style, 2 | 3) { ',' } else { '.' };
-    let text = text.trim().trim_end_matches('%').trim();
+    let (mark, group) = if matches!(style, 2 | 3) {
+        (',', '.')
+    } else {
+        ('.', ',')
+    };
+    let text: String = text
+        .replace(currency.trim(), "")
+        .chars()
+        .map(|c| match c {
+            // The Arabic signs say which is which.
+            '\u{066B}' => mark,
+            '\u{066C}' => group,
+            _ => western(c),
+        })
+        .collect();
+    let text = text.trim();
+    let hundredths = *percent && text.ends_with('%');
+    let text = text.trim_end_matches('%').trim();
     let (negative, body) = match text.strip_prefix(['-', '\u{2212}']) {
         Some(rest) => (true, rest),
         None => match text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
@@ -827,39 +996,52 @@ fn read_number(format: &FieldFormat, text: &str) -> Option<String> {
             None => (false, text.strip_prefix('+').unwrap_or(text)),
         },
     };
-    // What is stored in the file always uses a point.
-    let mark = if mark == ',' && !body.contains(',') && body.matches('.').count() == 1 {
-        '.'
-    } else {
-        mark
-    };
-    let mut out = String::new();
-    let mut seen = false;
-    for c in body.chars() {
-        match c {
-            _ if c.is_ascii_digit() => out.push(c),
-            _ if c == mark && !seen => {
-                seen = true;
-                out.push('.');
-            }
-            ',' | '.' | '\'' | '\u{2019}' | ' ' | '\u{A0}' if c != mark && !seen => {}
-            _ => return None,
-        }
-    }
-    if !out.contains(|c: char| c.is_ascii_digit()) {
+    let body: String = body
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '\u{2019}' | ' ' | '\u{A0}' | '\u{202F}'))
+        .collect();
+    if !body.contains(|c: char| c.is_ascii_digit())
+        || !body.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.')
+    {
         return None;
     }
-    let (whole, part) = out.split_once('.').unwrap_or((&out, ""));
-    let whole = whole.trim_start_matches('0');
-    let whole = if whole.is_empty() { "0" } else { whole };
-    let part = part.trim_end_matches('0');
-    let zero = whole == "0" && part.is_empty();
-    let sign = if negative && !zero { "-" } else { "" };
-    Some(if part.is_empty() {
-        format!("{sign}{whole}")
-    } else {
-        format!("{sign}{whole}.{part}")
-    })
+    // Digits in threes after the first group, as in 1,234,567.
+    let whole_of = |text: &str, sep: char| -> Option<String> {
+        let mut groups = text.split(sep);
+        let first = groups.next()?;
+        let fits = (1..=3).contains(&first.len())
+            && !first.starts_with('0')
+            && first.bytes().all(|b| b.is_ascii_digit())
+            && groups.all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()));
+        fits.then(|| text.replace(sep, ""))
+    };
+    let count = |sep: char| body.matches(sep).count();
+    let split = |sep: char| body.split_once(sep).map(|(w, p)| (w.to_string(), p.to_string()));
+    let (whole, part) = match (count(mark), count(group)) {
+        (0, 0) => (body.clone(), String::new()),
+        (1, 0) => split(mark)?,
+        // The sign that only groups here, unless what follows cannot be a group.
+        (0, 1) => match whole_of(&body, group) {
+            Some(whole) => (whole, String::new()),
+            None => split(group)?,
+        },
+        (_, 0) => (whole_of(&body, mark)?, String::new()),
+        (0, _) => (whole_of(&body, group)?, String::new()),
+        // Both: the last one is the decimal mark, whichever the field uses.
+        _ => {
+            let at = body.rfind([',', '.'])?;
+            let (whole, part) = (&body[..at], &body[at + 1..]);
+            let sep = if body[at..].starts_with(',') { '.' } else { ',' };
+            (whole_of(whole, sep)?, part.to_string())
+        }
+    };
+    if !hundredths {
+        return Some(tidy_number(negative, &whole, &part));
+    }
+    // 25% is 0.25.
+    let padded = format!("{whole:0>3}");
+    let (whole, moved) = padded.split_at(padded.len() - 2);
+    Some(tidy_number(negative, whole, &format!("{moved}{part}")))
 }
 
 fn show_number(format: &FieldFormat, value: &str) -> String {
@@ -994,6 +1176,8 @@ struct Fonts<'a> {
     bytes: &'a [u8],
     embedded: Option<TextFont>,
     plain: Option<u32>,
+    /// Some letters were replaced because no font here has them.
+    gaps: bool,
 }
 
 /// Font, size and colour from a default appearance string.
@@ -1049,6 +1233,7 @@ impl<'a> Fonts<'a> {
             bytes,
             embedded: None,
             plain: None,
+            gaps: false,
         }
     }
 
@@ -1150,6 +1335,30 @@ impl<'a> Fonts<'a> {
         self.embedded
             .as_mut()
             .ok_or_else(|| Error::InvalidPdf("no font for filled-in text".into()))
+    }
+
+    /// `text` with a question mark for each letter the font lacks. The value itself keeps
+    /// every letter, and other apps are asked to draw it again.
+    fn readable(&mut self, face: &Face, text: &str) -> Result<String> {
+        if !matches!(face, Face::Embedded) {
+            return Ok(text.into());
+        }
+        let font = self.embedded()?;
+        let known = |line: &str| line.is_empty() || font.width(line).is_ok();
+        if text.split('\n').all(known) {
+            return Ok(text.into());
+        }
+        let out = text
+            .chars()
+            .map(|c| match c {
+                '\n' => c,
+                _ if font.width(&c.to_string()).is_ok() => c,
+                _ if c.is_whitespace() || c.is_control() => ' ',
+                _ => '?',
+            })
+            .collect();
+        self.gaps = true;
+        Ok(out)
     }
 
     /// Width in ems.
@@ -1480,6 +1689,7 @@ fn text_appearance(
     builder: &mut PdfBuilder,
 ) -> Result<PdfVal> {
     let face = fonts.face(style, text, builder)?;
+    let text = &fonts.readable(&face, text)?;
     let pad = f.border * 2.0 + if f.border > 0.0 { 0.0 } else { PAD };
     let (iw, ih) = ((f.w - 2.0 * pad).max(1.0), (f.h - 2.0 * f.border).max(1.0));
     let align = field
@@ -1619,6 +1829,7 @@ fn list_appearance(
                 .as_bytes(),
             );
         }
+        let shown = &fonts.readable(&face, shown)?;
         let wide = fonts.width(&face, shown)? * size;
         let align = field
             .align
@@ -1703,7 +1914,7 @@ pub(crate) fn write_entries(
             _ => None,
         };
         let (stored, drawn) = match value {
-            FieldValue::Text(t) => match accept(&field.format, t) {
+            FieldValue::Text(t) => match settled(&field.format, t) {
                 Ok(pair) => pair,
                 // Already checked when it was entered.
                 Err(_) => (t.clone(), t.clone()),
@@ -1814,23 +2025,28 @@ pub(crate) fn write_entries(
             updates.insert(id.0, dict);
         }
     }
+    let gaps = fonts.gaps;
     if let Some(font) = fonts.embedded.take() {
         font.finish(builder)?;
     }
 
-    // Adobe's second copy of the form would still show the old values.
+    // Adobe's second copy of the form would still show the old values. Letters missing here
+    // are drawn by apps that have them.
     let root = xref.root_id();
     let Some(catalog) = xref.get::<HDict<'_>>(root) else {
         return Ok(());
     };
     let Some(acro) = catalog
         .get::<HDict<'_>>(b"AcroForm")
-        .filter(|a| a.contains_key(b"XFA"))
+        .filter(|a| gaps || a.contains_key(b"XFA"))
     else {
         return Ok(());
     };
     let mut trimmed = convert_dict_preserving_refs(&acro, limits.max_depth, &[b"XFA"])?;
     trimmed.dict_remove(b"XFA");
+    if gaps {
+        trimmed.dict_set(b"NeedAppearances", PdfVal::Bool(true));
+    }
     let target = catalog.get_ref(b"AcroForm").map(ObjectIdentifier::from);
     match target.and_then(obj_id) {
         Some(id) => {
@@ -1922,14 +2138,23 @@ impl EditSession {
                     .get(&(source, index))
                     .unwrap_or(&f.value);
                 let at = out.fields.len();
+                let mut names: HashMap<&[u8], usize> = HashMap::new();
+                let together = f.kind == FieldKind::CheckBox
+                    || f.kind == FieldKind::Radio && f.flags & UNISON != 0;
                 let widgets: Vec<FormWidget> = f
                     .widgets
                     .iter()
-                    .map(|w| {
+                    .enumerate()
+                    .map(|(i, w)| {
                         let [x0, y0, x1, y1] = w.rect;
                         FormWidget {
                             page: shown.get(&w.page).copied().filter(|_| !w.hidden),
                             quad: [x0, y1, x1, y1, x0, y0, x1, y0],
+                            twin: if together {
+                                *names.entry(&w.on).or_insert(i)
+                            } else {
+                                i
+                            },
                         }
                     })
                     .collect();
@@ -1950,8 +2175,8 @@ impl EditSession {
                     label: f.label,
                     described: f.described,
                     text: match value {
-                        FieldValue::Text(t) => match accept(&f.format, t) {
-                            Ok((stored, _)) => stored,
+                        FieldValue::Text(t) => match settled(&f.format, t) {
+                            Ok((stored, _)) => as_typed(&f.format, stored),
                             Err(_) => t.clone(),
                         },
                         _ => String::new(),
@@ -1964,7 +2189,7 @@ impl EditSession {
                         FieldValue::Items(items) => items.clone(),
                         _ => Vec::new(),
                     },
-                    options: f.options.into_iter().map(|(_, s)| s).collect(),
+                    options: f.options.iter().map(|(_, s)| s.clone()).collect(),
                     required: f.flags & REQUIRED != 0 && !f.read_only,
                     read_only: f.read_only,
                     multiline: f.kind == FieldKind::Text && f.flags & MULTILINE != 0,
@@ -2002,8 +2227,20 @@ impl EditSession {
     /// What filling in the form would mean for the file.
     pub fn fill_notice(&self) -> EditNotice {
         match self.comment_notice() {
-            // Filling in is what these levels allow.
-            EditNotice::Certified(2 | 3) => EditNotice::Free,
+            // Filling in is what these levels allow, but it changes what others signed since.
+            EditNotice::Certified(2 | 3) => {
+                let signed = self.sources[0]
+                    .security_report()
+                    .signatures
+                    .iter()
+                    .filter(|s| s.contents_len > 0)
+                    .count();
+                if signed > 1 {
+                    EditNotice::Signed
+                } else {
+                    EditNotice::Free
+                }
+            }
             other => other,
         }
     }
@@ -2017,6 +2254,58 @@ impl EditSession {
         }
     }
 
+    /// The value to keep for a field, `None` when it has it already, or what is wrong with it.
+    fn prepare(
+        &self,
+        id: FieldId,
+        value: FieldValue,
+        font: &[u8],
+    ) -> Result<std::result::Result<Option<FieldValue>, FieldProblem>> {
+        let gone = || Error::InvalidPdf("that field no longer exists".into());
+        let form = read_form(self.sources.get(id.source).ok_or_else(gone)?);
+        let field = form.get(id.field).ok_or_else(gone)?;
+        if field.read_only {
+            return Ok(Err(FieldProblem::ReadOnly));
+        }
+        let old = self
+            .current
+            .marks
+            .entries
+            .values
+            .get(&(id.source, id.field))
+            .unwrap_or(&field.value);
+        let mut value = match clean_value(field, value) {
+            Ok(v) => v,
+            Err(problem) => return Ok(Err(problem)),
+        };
+        if *old == value && field.format == FieldFormat::Plain {
+            return Ok(Ok(None));
+        }
+        if let FieldValue::Text(t) = &mut value {
+            let (stored, drawn) = match accept(&field.format, t) {
+                Ok(pair) => pair,
+                Err(problem) => return Ok(Err(problem)),
+            };
+            // The author's own choices are always taken.
+            let listed = field.options.iter().any(|(_, shown)| shown == t);
+            if let Some(c) = missing_letter(font, &drawn)?.filter(|_| !listed) {
+                return Ok(Err(FieldProblem::Letter(c)));
+            }
+            *t = stored;
+        }
+        Ok(Ok((*old != value).then_some(value)))
+    }
+
+    /// Whether [`EditSession::fill_field`] would take this value.
+    pub fn check_field(
+        &self,
+        id: FieldId,
+        value: &FieldValue,
+        font: &Arc<[u8]>,
+    ) -> Result<std::result::Result<(), FieldProblem>> {
+        Ok(self.prepare(id, value.clone(), font)?.map(|_| ()))
+    }
+
     /// Put `value` into a field, drawn with `font` where the file's own fonts lack letters.
     /// Returns whether anything changed.
     pub fn fill_field(
@@ -2025,47 +2314,16 @@ impl EditSession {
         value: FieldValue,
         font: &Arc<[u8]>,
     ) -> Result<std::result::Result<bool, FieldProblem>> {
-        let doc = self
-            .sources
-            .get(id.source)
-            .cloned()
-            .ok_or_else(|| Error::InvalidPdf("that field no longer exists".into()))?;
-        let form = read_form(&doc);
-        let field = form
-            .get(id.field)
-            .ok_or_else(|| Error::InvalidPdf("that field no longer exists".into()))?;
-        if field.read_only {
-            return Ok(Err(FieldProblem::ReadOnly));
-        }
-        let key = (id.source, id.field);
-        let old = self
-            .current
-            .marks
-            .entries
-            .values
-            .get(&key)
-            .unwrap_or(&field.value);
-        let value = match clean_value(field, value) {
-            Ok(v) => v,
+        let value = match self.prepare(id, value, font)? {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(Ok(false)),
             Err(problem) => return Ok(Err(problem)),
         };
-        if *old == value {
-            return Ok(Ok(false));
-        }
-        if let FieldValue::Text(t) = &value {
-            let (_, drawn) = match accept(&field.format, t) {
-                Ok(pair) => pair,
-                Err(problem) => return Ok(Err(problem)),
-            };
-            if let Some(c) = missing_letter(font, &drawn)? {
-                return Ok(Err(FieldProblem::Letter(c)));
-            }
-        }
         self.ensure_markable(id.source)?;
         self.push_undo_checkpoint();
         let entries = &mut Arc::make_mut(&mut self.current.marks).entries;
         entries.font = Some(Arc::clone(font));
-        entries.values.insert(key, value);
+        entries.values.insert((id.source, id.field), value);
         Ok(Ok(true))
     }
 
@@ -2112,14 +2370,17 @@ fn clean_value(
                 return Err(FieldProblem::ReadOnly);
             }
             let many = field.kind == FieldKind::Text && field.flags & MULTILINE != 0;
+            let most = field.max_len.unwrap_or(MAX_FIELD_TEXT).min(MAX_FIELD_TEXT);
             let text: String = unix_lines(&t)
                 .chars()
                 .map(|c| if c == '\t' || c == '\n' && !many { ' ' } else { c })
                 .filter(|c| *c == '\n' || !c.is_control())
                 // Direction marks have no shape of their own.
                 .filter(|c| !matches!(*c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF))
-                .take(field.max_len.unwrap_or(MAX_FIELD_TEXT).min(MAX_FIELD_TEXT))
                 .collect();
+            if text.chars().nth(most).is_some() {
+                return Err(FieldProblem::TooLong(most));
+            }
             if field.kind == FieldKind::Combo
                 && field.flags & EDIT == 0
                 && !text.is_empty()
@@ -2219,7 +2480,23 @@ mod tests {
         assert_eq!(accept(&comma, "-1.234,56"), Ok(("-1234.56".into(), "(1.234,6)".into())));
         // Reading back what was stored gives the same value.
         assert_eq!(accept(&comma, "-1234.56"), Ok(("-1234.56".into(), "(1.234,6)".into())));
+        // A sign the field does not use for this is read the only way it makes sense.
+        let stored = |format: &FieldFormat, typed: &str| accept(format, typed).map(|p| p.0).ok();
+        assert_eq!(stored(&money, "1,5").as_deref(), Some("1.5"));
+        assert_eq!(stored(&money, "1,500").as_deref(), Some("1500"));
+        assert_eq!(stored(&money, "1.234.567,8").as_deref(), Some("1234567.8"));
+        assert_eq!(stored(&money, "1,23,4"), None);
+        assert_eq!(stored(&money, "1.2.3"), None);
+        assert_eq!(stored(&comma, "1.234").as_deref(), Some("1234"));
+        assert_eq!(stored(&comma, "1,5").as_deref(), Some("1.5"));
+        assert_eq!(stored(&comma, "1.5").as_deref(), Some("1.5"));
+        assert_eq!(stored(&comma, "٣٫٥٠١").as_deref(), Some("3.501"));
+        // In the file a point is a decimal mark, and typing shows the field's own.
+        assert_eq!(settled(&comma, "1.234").unwrap().0, "1.234");
+        assert_eq!(as_typed(&comma, "1.234".into()), "1,234");
+        assert_eq!(stored(&comma, "1,234").as_deref(), Some("1.234"));
         let percent = number("AFPercent_Format(1, 0)");
+        assert_eq!(accept(&percent, "25.5%"), Ok(("0.255".into(), "25.5%".into())));
         assert_eq!(accept(&percent, "0.255"), Ok(("0.255".into(), "25.5%".into())));
         assert_eq!(accept(&percent, "2"), Ok(("2".into(), "200.0%".into())));
     }
