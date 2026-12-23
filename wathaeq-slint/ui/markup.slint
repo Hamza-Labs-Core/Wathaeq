@@ -516,7 +516,7 @@ export component CommentsPanel inherits Rectangle {
                     clicked => { Markup.leave-reply(); }
                 }
                 if Markup.replying: IconButton {
-                    icon: EditIcons.check;
+                    icon: AppIcons.check;
                     text: root.rtl ? "إضافة الرد" : "Add the reply";
                     primary: true;
                     enabled: root.enabled && Markup.draft != "";
