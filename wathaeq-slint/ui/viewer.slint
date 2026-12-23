@@ -937,6 +937,7 @@ export component WathaeqViewer inherits Rectangle {
                 }
                 if Markup.replying {
                     Markup.leave-reply();
+                    keys.focus();
                     return accept;
                 }
                 if Markup.selected >= 0 {

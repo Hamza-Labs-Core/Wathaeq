@@ -3,8 +3,8 @@
 //! notes of their own that name the comment they answer (`/IRT`).
 
 use super::{
-    clean_text, quads_bounds, Added, EditSession, Existing, Mark, MarkId, MarkKind, MarkRef, Marks,
-    NewMark,
+    clean_text, quads_bounds, read_links, read_page, Added, EditSession, Existing, Mark, MarkId,
+    MarkKind, MarkRef, Marks, NewMark,
 };
 use crate::error::{Error, Result};
 use crate::writer::{PdfBuilder, PdfVal};
@@ -92,7 +92,11 @@ impl<'a> Said<'a> {
 
     /// The one that counts. Someone who took a decision back says nothing about the others.
     fn last(&self) -> Option<(&'a str, ReviewState)> {
-        self.0.iter().rev().find(|(_, s)| *s != ReviewState::None).copied()
+        self.0
+            .iter()
+            .rev()
+            .find(|(_, s)| *s != ReviewState::None)
+            .copied()
     }
 
     fn of(&self, author: &str) -> ReviewState {
