@@ -3,9 +3,9 @@
 //! stamp. It proves nothing about who signed, unlike a certificate signature.
 
 use crate::error::{Error, Result};
+use crate::handwriting::write_line;
 use crate::image_io::{decode_image, DecodedImage};
 use crate::limits::Limits;
-use crate::overlay::form_text::TextFont;
 use crate::writer::{PdfBuilder, PdfVal};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -14,6 +14,9 @@ use std::sync::Arc;
 const MAX_POINTS: usize = 20_000;
 /// Longest typed signature, in characters.
 const MAX_TYPED: usize = 200;
+/// Letter size of a typed signature, and the room around it.
+const TYPED_SIZE: f32 = 100.0;
+const MARGIN: f32 = 4.0;
 /// First line of a kept signature.
 const HEAD: &str = "wathaeq-signature 1 ";
 
@@ -220,9 +223,9 @@ impl SignPicture {
                 let (w, h) = (image.width as f32, image.height as f32);
                 Ok(if *turn > 4 { (h, w) } else { (w, h) })
             }
-            Self::Typed { .. } => {
-                let size = self.draw(&mut PdfBuilder::try_with_start_after(0)?)?.size;
-                Ok((size.0 as f32, size.1 as f32))
+            Self::Typed { text, font, .. } => {
+                let [x0, y0, x1, y1] = write_line(font, text, TYPED_SIZE)?.bounds;
+                Ok((x1 - x0 + 2.0 * MARGIN, y1 - y0 + 2.0 * MARGIN))
             }
         }
     }
@@ -264,21 +267,21 @@ impl SignPicture {
                 })
             }
             Self::Typed { text, font, ink } => {
-                const SIZE: f64 = 100.0;
-                const MARGIN: f64 = 4.0;
-                let mut pen = TextFont::new(builder, font)?;
-                let [x0, y0, x1, y1] = pen.extent(text)?.map(|v| v * SIZE);
-                if !(x1 > x0 && y1 > y0) {
-                    return Err(nothing());
-                }
-                let ops = pen.line(text, SIZE, MARGIN - x0, MARGIN - y0)?;
-                let (name, font) = pen.resource();
-                let fonts = PdfVal::Dict(vec![(name.as_bytes().to_vec(), PdfVal::obj_ref(font))]);
-                pen.finish(builder)?;
+                let line = write_line(font, text, TYPED_SIZE)?;
+                let [x0, y0, x1, y1] = line.bounds;
+                let (x, y) = (MARGIN - x0, MARGIN - y0);
+                let content = format!(
+                    "q\n1 0 0 1 {x:.3} {y:.3} cm\n{} rg\n{}f\nQ",
+                    color(*ink),
+                    line.path
+                );
                 Ok(Drawing {
-                    content: format!("q\n{} rg\n{ops}\nQ", color(*ink)).into_bytes(),
-                    resources: PdfVal::Dict(vec![(b"Font".to_vec(), fonts)]),
-                    size: (x1 - x0 + 2.0 * MARGIN, y1 - y0 + 2.0 * MARGIN),
+                    content: content.into_bytes(),
+                    resources: PdfVal::Dict(Vec::new()),
+                    size: (
+                        f64::from(x1 - x0 + 2.0 * MARGIN),
+                        f64::from(y1 - y0 + 2.0 * MARGIN),
+                    ),
                 })
             }
             Self::Image { image, turn, .. } => {

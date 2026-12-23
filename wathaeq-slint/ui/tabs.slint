@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Several open files in one window: the row of tabs, and the list of all of them.
-import { CheckBox, ListView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
+import { TickLine } from "across.slint";
 import { Tokens, Icon, IconButton, AppIcons, EditIcons, NavIcons, Tooltip } from "@maktab-kit/kit.slint";
 
 export struct TabItem {
@@ -257,7 +258,7 @@ component TabList inherits Rectangle {
             height: 1px;
             background: Tokens.border-card;
         }
-        CheckBox {
+        TickLine {
             x: 12px;
             y: parent.height - 40px;
             width: parent.width - 24px;

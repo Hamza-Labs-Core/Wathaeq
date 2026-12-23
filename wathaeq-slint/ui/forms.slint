@@ -4,6 +4,7 @@ import { ListView } from "std-widgets.slint";
 import {
     Tokens, Icon, IconShape, IconButton, AppIcons, EditIcons, NavIcons,
 } from "@maktab-kit/kit.slint";
+import { Across } from "across.slint";
 
 export struct FormBox {
     // Position in the Tab order.
@@ -368,7 +369,7 @@ export component FormMenu inherits Rectangle {
             padding: 6px;
             spacing: 4px;
             alignment: start;
-            HorizontalLayout {
+            Across {
                 height: 32px;
                 IconButton {
                     icon: NavIcons.previous;
@@ -443,7 +444,7 @@ export component FormBar inherits Rectangle {
     height: 36px;
     background: Forms.problem != "" ? Tokens.err-bg : Tokens.focus.with-alpha(Tokens.dark ? 0.14 : 0.1);
 
-    HorizontalLayout {
+    Across {
         padding-left: 12px;
         padding-right: 8px;
         spacing: 8px;
@@ -457,6 +458,7 @@ export component FormBar inherits Rectangle {
             }
         }
         words := Text {
+            horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
             horizontal-stretch: 1;
             text: Forms.problem != "" ? Forms.problem
                 : (Forms.available ? (root.rtl ? "هذا نموذج يمكنك تعبئته هنا." : "This is a form you can fill in here.") : "")
@@ -472,7 +474,7 @@ export component FormBar inherits Rectangle {
         }
         VerticalLayout {
             alignment: center;
-            HorizontalLayout {
+            Across {
                 spacing: 4px;
                 if Forms.available && Forms.missing != "": IconButton {
                     icon: NavIcons.next;

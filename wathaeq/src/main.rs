@@ -2020,6 +2020,7 @@ fn run() -> ExitCode {
                 tabs.set_parts_writer(Arc::new(parts::BesideSource));
                 let shown = Rc::downgrade(&tabs);
                 ask_before_replacing_images(&win, move || shown.upgrade()?.path());
+                win.set_app_menu(cfg!(target_os = "macos"));
                 win.on_link(|target| {
                     open_external_link_safely(target.as_str());
                 });

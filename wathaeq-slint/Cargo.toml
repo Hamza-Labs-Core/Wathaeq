@@ -27,7 +27,7 @@ tracing.workspace = true
 slint-build.workspace = true
 
 [dev-dependencies]
-harfrust = "=0.12.0"
+harfrust.workspace = true
 pdf-writer.workspace = true
 i-slint-core = { version = "=1.19.1", default-features = false }
 i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
