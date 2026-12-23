@@ -124,6 +124,8 @@ fn marks_are_printed() {
     assert!(mark.unwrap().is_some());
     let at = Some((400., 300.));
     session.place_note(0, at, false, [159, 211, 255], "").unwrap();
+    // As the window does after every edit.
+    assert!(session.sync_live_document().unwrap());
     let (w, h, before) = pixels(session.document(), 0);
     let differ = |a: &[u8], b: &[u8]| {
         let far = |(a, b): &(&u8, &u8)| a.abs_diff(**b) > 60;
