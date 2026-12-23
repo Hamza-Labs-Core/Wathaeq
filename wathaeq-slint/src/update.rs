@@ -9,7 +9,7 @@
 //!   closes until all of them have agreed
 //! - Install-directory guards that keep saves and exports out of the managed installation folder
 
-use crate::{CloseAnswer, CloseQuestion, PageView, UpdatePhase, ViewerWindow};
+use crate::{CloseAnswer, CloseQuestion, Markup, PageView, UpdatePhase, ViewerWindow};
 use maktab_kit::update::{
     awake, clock, decode_hex, default_install_dir,
     peers::{self, Answer, Handoff, Initiator, Progress, Request, Stopped},
@@ -1007,21 +1007,28 @@ impl UpdateRuntime {
         if exporting {
             return;
         }
-        let settled = || !crate::close::has_changes(&ui) && !has_unapplied(&ui);
-        if settled() {
-            // A note or a form value may still be only in its editor.
+        let question = ui.global::<CloseQuestion>();
+        if !question.get_open() {
+            // The words of an open note belong to the file as well.
             ui.invoke_finish_typing();
-            if settled() {
-                self.agree_to_update();
+            if !ui.global::<Markup>().get_question().is_empty() {
+                // A comment still waits for an answer about a signed file.
+                if !question.get_updating() {
+                    question.set_updating(true);
+                    crate::close::raise(&ui);
+                }
                 return;
             }
         }
         let changes = crate::close::has_changes(&ui);
-        let question = ui.global::<CloseQuestion>();
+        if !changes && !has_unapplied(&ui) {
+            self.agree_to_update();
+            return;
+        }
         question.set_updating(true);
+        question.set_warning(ui.invoke_save_warning());
         question.set_unapplied(!changes);
         if !question.get_open() {
-            question.set_warning(ui.invoke_save_warning());
             question.set_open(true);
             crate::close::raise(&ui);
         }
