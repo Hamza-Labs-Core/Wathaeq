@@ -6,7 +6,7 @@
 //! a change and goes as soon as the changes are saved or not wanted any more.
 
 use super::{Held, Tab, TabSet};
-use crate::{Recover, RecoverAnswer, Session, ViewerWindow};
+use crate::{markup::Action, Markup, Recover, RecoverAnswer, Session, ViewerWindow};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
@@ -25,6 +25,9 @@ const SOON: Duration = Duration::from_secs(5);
 /// A copy that takes long is made less often, so that at most this part of the time goes into it.
 const SHARE: u32 = 20;
 const LISTEN: Duration = Duration::from_millis(500);
+/// Before a copy that failed is tried once more at the end of the session. What stood in the way
+/// is often a virus scanner.
+const AGAIN: Duration = Duration::from_millis(100);
 
 /// At least a second for every this many bytes, so that a large file does not wear out the disk.
 const BYTES_A_SECOND: u64 = 4 << 20;
@@ -44,8 +47,10 @@ pub(super) struct Kept {
     /// What it was in the copy that is being made. There is only one at a time, so that a copy
     /// which is not needed any more is deleted soon.
     sent: Option<State>,
-    /// What it was when no copy was allowed.
+    /// What it was when no copy was allowed, or when a copy would have had nothing new.
     refused: Option<State>,
+    /// The last copy has not all of what waits for the answer to a question.
+    lacks: bool,
     failures: u32,
     /// The next copy is not made before.
     next: Option<Instant>,
@@ -76,7 +81,7 @@ fn needs(tab: &Tab) -> bool {
     let Ok(session) = open.state.try_borrow() else {
         return false;
     };
-    session.edit.is_dirty()
+    is_changed(&session)
         && tab
             .kept
             .as_ref()
@@ -98,6 +103,8 @@ enum Which {
     Due,
     /// All that have none on its way.
     All,
+    /// The same at the end of the session, but not those whose changes are not wanted.
+    End,
     /// All, because nobody asks again.
     Last,
 }
@@ -110,11 +117,17 @@ enum Outcome {
     Refused,
 }
 
-/// The edits, and the passwords for the saved file.
-type State = (u64, Option<Protection>);
+/// The edits, the passwords for the saved file, and what waits for the answer to a question.
+type State = (u64, Option<Protection>, Vec<Action>);
 
 fn state(session: &Session) -> State {
-    (session.edit.revision(), session.edit.protection().cloned())
+    let edit = &session.edit;
+    (edit.revision(), edit.protection().cloned(), session.waiting())
+}
+
+/// Something would be lost if the app stopped now.
+fn is_changed(session: &Session) -> bool {
+    session.edit.is_dirty() || !session.waiting().is_empty()
 }
 
 /// The number of a copy, what became of it, and how long to wait before the next one.
@@ -126,6 +139,8 @@ enum Job {
         session: Box<EditSession>,
         lock: Option<Box<Protection>>,
         source: PathBuf,
+        /// Something that waits for an answer is not in it.
+        late: bool,
     },
     Forget(u64),
 }
@@ -228,11 +243,20 @@ fn forget(copy: &Path) {
     }
 }
 
-fn keep(copy: &Path, session: &EditSession, lock: Option<&Protection>, source: &Path) -> Outcome {
+fn keep(
+    copy: &Path,
+    session: &EditSession,
+    lock: Option<&Protection>,
+    source: &Path,
+    late: bool,
+) -> Outcome {
     let written = match session.recovery_copy(lock) {
         Ok(bytes) => {
             let name = source.to_string_lossy();
-            write_whole(&source_of(copy), |out| out.write_all(name.as_bytes()))
+            // First, so that the copy is never there without it.
+            let marked = if late { write_whole(&late_of(copy), |_| Ok(())) } else { Ok(()) };
+            marked
+                .and_then(|()| write_whole(&source_of(copy), |out| out.write_all(name.as_bytes())))
                 .and_then(|()| write_whole(copy, |out| bytes.write_to(out)))
         }
         Err(Error::EncryptionUnsupported(why)) => {
@@ -246,7 +270,9 @@ fn keep(copy: &Path, session: &EditSession, lock: Option<&Protection>, source: &
     };
     match written {
         Ok(()) => {
-            let _ = fs::remove_file(late_of(copy));
+            if !late {
+                let _ = fs::remove_file(late_of(copy));
+            }
             Outcome::Kept
         }
         Err(err) => {
@@ -265,11 +291,12 @@ fn work(folder: &Path, jobs: &mpsc::Receiver<Job>, done: &Mutex<Vec<Report>>) {
                 session,
                 lock,
                 source,
+                late,
             } => {
                 let start = Instant::now();
                 let copy = copy_of(folder, number);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    keep(&copy, &session, lock.as_deref(), &source)
+                    keep(&copy, &session, lock.as_deref(), &source, late)
                 }));
                 let size = fs::metadata(&copy).map_or(0, |file| file.len());
                 let took = start.elapsed() * SHARE;
@@ -348,6 +375,16 @@ fn make_private(folder: &Path) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     fs::create_dir(folder)
+}
+
+/// The folder of a file as a sentence can have it, or nothing.
+fn folder_of(source: &Path) -> String {
+    let turns = |c: char| {
+        matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    let folder = source.parent().map(|f| f.to_string_lossy().into_owned());
+    let folder = folder.unwrap_or_default();
+    folder.chars().filter(|c| !c.is_control() && !turns(*c)).collect()
 }
 
 /// When a copy was made, with the day unless that is today.
@@ -481,11 +518,22 @@ impl TabSet {
         let ui = win.global::<Recover>();
         ui.set_sure(false);
         let rtl = win.get_rtl();
+        // Files in two folders can have the same name.
+        let folders: Vec<String> = files.iter().map(|f| folder_of(&f.source)).collect();
+        let alone = names.len() == 1;
         let isolated: Vec<String> = names
             .iter()
+            .zip(&folders)
             .take(NAMES)
-            .map(|name| format!("\u{2068}{name}\u{2069}"))
+            .map(|(name, folder)| match folder.as_str() {
+                folder if !alone && !folder.is_empty() => {
+                    format!("\u{2068}{name}\u{2069} (\u{2068}{folder}\u{2069})")
+                }
+                _ => format!("\u{2068}{name}\u{2069}"),
+            })
             .collect();
+        let folder = folders.first().filter(|folder| alone && !folder.is_empty());
+        ui.set_folder(folder.map_or(String::new(), |f| format!("\u{2068}{f}\u{2069}")).into());
         let mut listed = isolated.join(if rtl { "، " } else { ", " });
         let more = names.len().saturating_sub(NAMES);
         if more > 0 {
@@ -529,12 +577,17 @@ impl TabSet {
         // Those that cannot be read, and those that are offered again.
         let (mut unread, mut failed) = (Vec::new(), Vec::new());
         let mut late = false;
+        let mut no_adobe = false;
         for left in lost {
             for file in &left.files {
                 match self.open_copy(&file.copy, &file.source) {
                     Ok(i) => {
                         first = first.or(Some(i));
                         late |= file.late;
+                        no_adobe |= matches!(
+                            &self.tabs.borrow()[i].held,
+                            Held::Open(open) if open.state.borrow().lost_adobe_copy()
+                        );
                     }
                     Err(err) => {
                         tracing::warn!(%err, "a copy of unsaved changes cannot be opened");
@@ -566,11 +619,15 @@ impl TabSet {
                 .into(),
             );
         }
-        let said: Vec<String> = [(unread, false), (failed, true)]
+        let mut said: Vec<String> = [(unread, false), (failed, true)]
             .into_iter()
             .filter(|(names, _)| !names.is_empty())
             .map(|(names, again)| not_back(&names, again, win.get_rtl()))
             .collect();
+        if no_adobe {
+            // The question about it may have been open when the app stopped.
+            said.push(crate::forms::copy_warning(win.get_rtl()).into());
+        }
         if !said.is_empty() {
             win.set_error_text(said.join(" ").into());
         }
@@ -586,7 +643,7 @@ impl TabSet {
                 let state = state(&session);
                 (self.held(source, session), state)
             }
-            Err(Error::PasswordRequired) => (Held::Locked(bytes), (0, None)),
+            Err(Error::PasswordRequired) => (Held::Locked(bytes), (0, None, Vec::new())),
             // It belongs to a newer version, and stays for it.
             Err(err @ Error::NewerVersion) => return Err(err.to_string()),
             Err(err) => {
@@ -657,7 +714,7 @@ impl TabSet {
             }
             return;
         }
-        let clean = matches!(&tab.held, Held::Open(open) if !open.state.borrow().edit.is_dirty());
+        let clean = matches!(&tab.held, Held::Open(open) if !is_changed(&open.state.borrow()));
         if clean {
             // Saved, or undone: at once, so that nobody is asked about it later.
             self.forget_copy(tab);
@@ -765,17 +822,79 @@ impl TabSet {
         self.keep(Which::All);
     }
 
+    /// The session of the computer ends: when this returns, what is typed now is in the copies,
+    /// or `left` is over. Whether nothing is missing. It asks nothing, and the window can go on
+    /// after it.
+    pub fn keep_for_shutdown(self: &Rc<Self>, left: Duration) -> bool {
+        let start = Instant::now();
+        // In the middle of a command, the last regular copies are what is left.
+        let free = |tab: &Tab| match &tab.held {
+            Held::Open(open) => open.state.try_borrow_mut().is_ok(),
+            _ => true,
+        };
+        let idle = self
+            .tabs
+            .try_borrow_mut()
+            .is_ok_and(|tabs| tabs.iter().all(free));
+        let Some(win) = self.weak.upgrade().filter(|_| idle) else {
+            return false;
+        };
+        // Typed words that don't fit their field are in no copy.
+        let stuck = win.invoke_finish_last_words();
+        // A copy on its way can be older than the changes, and its report must not pass for
+        // that of the next one.
+        self.heard_all(start, left);
+        self.keep(Which::End);
+        self.heard_all(start, left);
+        if !self.all_kept() && start.elapsed() + AGAIN < left {
+            std::thread::sleep(AGAIN);
+            self.keep(Which::End);
+            self.heard_all(start, left);
+        }
+        !stuck && self.all_kept()
+    }
+
+    /// Every change that is wanted is in a copy now.
+    fn all_kept(&self) -> bool {
+        self.tabs.borrow().iter().all(|tab| match &tab.held {
+            Held::Open(open) if !tab.let_go => {
+                let session = open.state.borrow();
+                let copy = tab.kept.as_ref().filter(|k| k.refused.is_none() && !k.lacks);
+                !is_changed(&session)
+                    || copy.is_some_and(|k| k.copy.as_ref() == Some(&state(&session)))
+            }
+            _ => true,
+        })
+    }
+
+    /// Wait until no copy is on its way, but not longer than `left` from `start`.
+    fn heard_all(self: &Rc<Self>, start: Instant, left: Duration) {
+        loop {
+            self.listen();
+            let waits = |tab: &Tab| tab.kept.as_ref().is_some_and(|k| k.sent.is_some());
+            if !self.tabs.borrow().iter().any(waits) || start.elapsed() >= left {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn keep(self: &Rc<Self>, which: Which) {
         self.listen();
         let store = self.recovery.store.borrow();
         let Some(store) = store.as_ref() else { return };
+        let author = self.weak.upgrade().map(|win| win.global::<Markup>().get_author());
+        let author = author.unwrap_or_default();
         let mut tabs = self.tabs.borrow_mut();
         for tab in tabs.iter_mut() {
             let Held::Open(open) = &tab.held else {
                 continue;
             };
+            if which == Which::End && tab.let_go {
+                continue;
+            }
             let session = open.state.borrow();
-            if !session.edit.is_dirty() {
+            if !is_changed(&session) {
                 if let Some(kept) = tab.kept.take() {
                     store.send(Job::Forget(kept.number));
                 }
@@ -797,12 +916,28 @@ impl TabSet {
                 ..Kept::default()
             });
             let number = kept.number;
+            let lock = session.lock.clone().map(Box::new);
+            let (copy, whole) = if state.2.is_empty() {
+                (Some(session.edit.snapshot()), true)
+            } else {
+                drop(session);
+                open.state.borrow_mut().with_waiting(&author)
+            };
+            kept.lacks = !whole;
+            let Some(copy) = copy else {
+                // Nothing of what waits could go in, and there is nothing to offer.
+                kept.copy = None;
+                kept.refused = Some(state);
+                store.send(Job::Forget(number));
+                continue;
+            };
             kept.sent = Some(state);
             store.send(Job::Keep {
                 number,
-                session: Box::new(session.edit.snapshot()),
-                lock: session.lock.clone().map(Box::new),
+                session: Box::new(copy),
+                lock,
                 source: std::path::absolute(&tab.path).unwrap_or_else(|_| tab.path.clone()),
+                late: !whole,
             });
             if !store.listen.running() {
                 let set = Rc::downgrade(self);

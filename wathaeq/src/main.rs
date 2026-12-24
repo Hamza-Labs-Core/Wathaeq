@@ -2198,6 +2198,17 @@ fn show(win: &ViewerWindow, tabs: &Rc<TabSet>) -> ExitCode {
     if let Some(folder) = signing::own_file("unsaved") {
         tabs.keep_unsaved(&folder);
     }
+    // Shutdown, sign-out and Quit from the Dock do not close the window.
+    let keeps = Rc::downgrade(tabs);
+    maktab_kit::session::install(
+        win,
+        move |_, left| {
+            keeps
+                .upgrade()
+                .is_none_or(|tabs| tabs.keep_for_shutdown(left))
+        },
+        wathaeq_slint::is_closing,
+    );
     let ran = win.run();
     tabs.finish();
     // Files that are still being written get a moment to end. Then nothing half done may stay.

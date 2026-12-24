@@ -10,7 +10,7 @@ use super::{
 use slint::{Color, ComponentHandle, Model};
 use std::{rc::Rc, sync::atomic::Ordering};
 use wathaeq_core::{
-    measure_text, typed_text, untypable_letters, Error, Mark, MarkId, Quad, Rect, Result,
+    measure_text, typed_text, untypable_letters, EditSession, Error, Mark, MarkId, Quad, Rect, Result,
     MAX_MARK_TEXT, TEXT_SIZES,
 };
 
@@ -109,6 +109,27 @@ impl Session {
         let (quad, _) = self.refit(&old, was, text, size);
         self.edit
             .change_text(id, quad, text, size, color, &pdf_date())
+    }
+
+    /// Text that waits for the answer to a question, in a copy of the document. Whether it is there.
+    pub(crate) fn write_into(&mut self, copy: &mut EditSession, action: &Action, author: &str) -> bool {
+        let date = pdf_date();
+        match action {
+            Action::Type(page, to, text, size, color) => {
+                let rotation = self.options.rotation;
+                let quad = self.quad_of(*page, *to).map(|quad| upright(quad, rotation));
+                quad.and_then(|quad| copy.add_text(*page, quad, text, *size, *color, author.trim(), &date))
+                    .is_ok()
+            }
+            Action::Retype(id, text, size, color) => {
+                let Some((old, was)) = self.typed(*id) else {
+                    return false;
+                };
+                let (quad, _) = self.refit(&old, was, text, *size);
+                copy.change_text(*id, quad, text, *size, *color, &date).is_ok()
+            }
+            _ => false,
+        }
     }
 
     /// The box of typed text with other words or another size, and whether that is too high for

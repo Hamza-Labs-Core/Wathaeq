@@ -384,6 +384,9 @@ export component ViewerWindow inherits Window {
     // Before the window asks about unsaved changes: take in what is being typed, and say what
     // saving does to a signed file. True when the typed words don't fit their field.
     callback finish-typing() -> bool;
+    // The same when the session of the computer ends. True also when a comment or an answer to
+    // one could not take the words.
+    callback finish-last-words() -> bool;
     pure callback save-warning() -> string;
     // Save as the close question was answered. The warning was part of that question. False
     // when nothing could be saved.

@@ -2059,6 +2059,16 @@ fn by_rows(boxes: &mut [((usize, usize), Rect)], right_to_left: bool) {
 }
 
 impl EditSession {
+    /// Whether values were entered in a form that has Adobe's second copy of them. Saving drops
+    /// that copy.
+    pub fn drops_second_copy(&self) -> bool {
+        let filled: Vec<usize> = self.current.marks.entries.sources().collect();
+        self.active_source_indices()
+            .into_iter()
+            .filter(|source| filled.contains(source))
+            .any(|source| acro_form(&self.sources[source]).is_some_and(|a| a.contains_key(b"XFA")))
+    }
+
     /// Every field of the edited document, with its current value.
     pub fn form(&self) -> Form {
         let mut out = Form::default();

@@ -6,12 +6,22 @@ mod common;
 use common::{
     click, find, key, on_ui_thread, picture, sample_form, settle, tabbed, type_text, wait_until,
 };
-use slint::{platform::Key, ComponentHandle, Model};
+use maktab_kit::print::{
+    session::{Config, Printers},
+    system::{JobOptions, Printer},
+    Cancel, Printout, Result as PrintResult, Setup, Source, Tell,
+};
+use slint::platform::{Key, WindowEvent};
+use slint::{ComponentHandle, Model};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use wathaeq_core::{Allowed, EditSession, Error, Limits, Protection, SaveMode};
 use wathaeq_slint::{
-    CloseAnswer, CloseQuestion, Forms, Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
+    is_closing, print::Paper, print_window, CloseAnswer, CloseQuestion, Forms, Markup, PrintState,
+    Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -140,6 +150,8 @@ fn unsaved_changes_come_back_in_place_of_the_same_file() {
             assert!(asked(&ui));
             let text = ui.global::<Recover>().get_text();
             assert!(text.contains("عقد.pdf"), "{text}");
+            let parent = folder.0.to_str().unwrap();
+            assert!(text.contains(if rtl { "المجلد: " } else { "Folder: " }) && text.contains(parent));
             click(ui.window(), back);
             settle(ui.window());
             assert!(!asked(&ui));
@@ -162,6 +174,488 @@ fn unsaved_changes_come_back_in_place_of_the_same_file() {
             assert!(folder.is_empty());
             ui.hide().unwrap();
         }
+    });
+}
+
+#[test]
+fn the_end_of_the_session_keeps_what_is_typed_now() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("session");
+        let (a, b) = (folder.form("a.pdf"), folder.form("b.pdf"));
+        let before = std::fs::read(&a).unwrap();
+        let (ui, tabs, _) = folder.window(false, &[&a, &b]);
+        // Nothing is unsaved.
+        assert!(tabs.keep_for_shutdown(long));
+        assert!(folder.copies().is_empty());
+        // Two files, and nobody left the field in the second one. Nothing waits here for a copy.
+        tabs.select(0);
+        settle(ui.window());
+        fill(&ui, "Mona");
+        tabs.select(1);
+        settle(ui.window());
+        ui.global::<Forms>().invoke_focus(place(&ui).0);
+        settle(ui.window());
+        type_text(ui.window(), "Sa");
+        assert!(tabs.keep_for_shutdown(long));
+        assert_eq!(folder.copies().len(), 2);
+        assert!(!ui.get_unsaved_open());
+        assert_eq!(std::fs::read(&a).unwrap(), before);
+        // The shutdown was called off, and the person goes on.
+        fill(&ui, "Sami");
+        assert!(tabs.keep_for_shutdown(long));
+        assert_eq!(folder.copies().len(), 2);
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[]);
+        assert_eq!(ui.global::<Recover>().get_count(), 2);
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        let mut names: Vec<_> = (0..2)
+            .map(|i| {
+                tabs.select(i);
+                settle(ui.window());
+                place(&ui).1
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names[0], "Mona");
+        assert!(names[1].contains("Sami"), "{}", names[1]);
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+/// The first change to a signed file waits for an answer that nobody gives any more.
+#[test]
+fn the_end_of_the_session_keeps_what_waits_for_an_answer() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("waiting");
+        let path = folder.0.join("a.pdf");
+        std::fs::write(&path, sample_form::bytes(false, 1)).unwrap();
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        let half_typed = |text: &str| {
+            ui.global::<Forms>().invoke_focus(place(&ui).0);
+            settle(ui.window());
+            type_text(ui.window(), text);
+            assert!(tabs.keep_for_shutdown(long));
+            settle(ui.window());
+            // The question and the document stay as they are.
+            assert!(!ui.global::<Markup>().get_question().is_empty());
+            assert!(!ui.get_dirty() && !ui.get_can_undo());
+            assert_eq!(folder.copies().len(), 1);
+        };
+        // The shutdown was called off, and the person does not want the change.
+        half_typed("Mona");
+        ui.global::<Markup>().invoke_answer(0);
+        settle(ui.window());
+        assert_eq!(place(&ui).1, "");
+        wait_until("end of the copy", || folder.copies().is_empty());
+
+        half_typed("Sami");
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+        let (ui, tabs, _) = folder.window(false, &[]);
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert_eq!(place(&ui).1, "Sami");
+        assert!(ui.get_dirty());
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+/// Nobody said yes to losing something, so the copy has not lost it.
+#[test]
+fn what_would_delete_something_is_in_no_copy_before_the_answer() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("not-agreed");
+        let path = folder.0.join("a.pdf");
+        std::fs::write(&path, sample_form::bytes(false, 1)).unwrap();
+        // A signed file with a name in the form, and a comment.
+        let (ui, tabs, saved) = folder.window(false, &[&path]);
+        let marks = ui.global::<Markup>();
+        marks.invoke_free(0, 1, 20., 20., 90., 40.);
+        marks.invoke_answer(1);
+        settle(ui.window());
+        fill(&ui, "Mona");
+        assert!(ui.invoke_save_answered(false, false));
+        settle(ui.window());
+        std::fs::write(&path, &saved.borrow().last().unwrap().1).unwrap();
+        tabs.finish();
+        ui.hide().unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        let marks = ui.global::<Markup>();
+        for clear in [true, false] {
+            if clear {
+                ui.global::<Forms>().invoke_clear();
+            } else {
+                marks.invoke_select(0);
+                marks.invoke_remove(0);
+            }
+            settle(ui.window());
+            assert!(!marks.get_question().is_empty(), "clear: {clear}");
+            // It is missing, and there is nothing else to offer.
+            assert!(!tabs.keep_for_shutdown(long));
+            assert!(folder.copies().is_empty(), "clear: {clear}");
+            marks.invoke_answer(0);
+            settle(ui.window());
+            assert!(tabs.keep_for_shutdown(long));
+        }
+
+        // With words that wait too, there is a copy, and it says that something is missing.
+        ui.global::<Forms>().invoke_focus(place(&ui).0);
+        settle(ui.window());
+        type_text(ui.window(), "Sami");
+        ui.invoke_finish_typing();
+        ui.global::<Forms>().invoke_clear();
+        settle(ui.window());
+        assert!(!tabs.keep_for_shutdown(long));
+        assert_eq!(folder.copies().len(), 1);
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+        let (ui, tabs, _) = folder.window(false, &[]);
+        assert!(ui.global::<Recover>().get_late());
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert!(place(&ui).1.contains("Sami"), "{}", place(&ui).1);
+        assert_eq!(ui.global::<Markup>().get_cards().row_count(), 1);
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+/// The question about it was open when the app stopped.
+#[test]
+fn a_form_that_comes_back_says_that_the_adobe_copy_goes() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("adobe");
+        let path = folder.0.join("a.pdf");
+        // The fields have their own text style, so the shared one makes room for the copy.
+        let (old, new) = (b"/DA (/F1 12 Tf 0 g) ", b"/XFA (old)          ");
+        let mut form = sample_form::bytes(false, 0);
+        let at = form.windows(old.len()).position(|part| part == old).unwrap();
+        form[at..at + old.len()].copy_from_slice(new);
+        std::fs::write(&path, form).unwrap();
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        ui.global::<Forms>().invoke_focus(place(&ui).0);
+        settle(ui.window());
+        type_text(ui.window(), "Mona");
+        assert!(tabs.keep_for_shutdown(long));
+        assert!(ui.global::<Markup>().get_question().contains("XFA"));
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[]);
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert_eq!(place(&ui).1, "Mona");
+        assert!(ui.get_error_text().contains("XFA"), "{}", ui.get_error_text());
+        // There is nothing left to ask about.
+        fill(&ui, "Sami");
+        assert_eq!(ui.global::<Markup>().get_question(), "");
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn the_end_of_the_session_says_when_a_copy_is_missing() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("missing");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        fill(&ui, "Mona");
+        // The time is over. The copy is made all the same, if the app lives long enough.
+        assert!(!tabs.keep_for_shutdown(std::time::Duration::ZERO));
+        wait_until("a copy", || folder.copies().len() == 1);
+        assert!(tabs.keep_for_shutdown(long));
+
+        // The copy cannot be written.
+        let own = std::fs::read_dir(folder.unsaved()).unwrap().flatten();
+        let own = own.map(|f| f.path()).find(|p| p.is_dir()).unwrap();
+        std::fs::remove_dir_all(&own).unwrap();
+        fill(&ui, "Sami");
+        assert!(!tabs.keep_for_shutdown(long));
+        std::fs::create_dir(&own).unwrap();
+        assert!(tabs.keep_for_shutdown(long));
+        assert_eq!(folder.copies().len(), 1);
+        ui.invoke_organize_undo();
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn the_end_of_the_session_keeps_a_locked_file_locked() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("locked-end");
+        let path = folder.0.join("a.pdf");
+        let word = password();
+        let mut edit = EditSession::open(sample_form::bytes(false, 0), Limits::attachment()).unwrap();
+        let lock = Protection::new(&word, &none(), Allowed::default()).unwrap();
+        edit.protect(Some(lock)).unwrap();
+        std::fs::write(&path, edit.save_bytes(SaveMode::Compact).unwrap()).unwrap();
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        // Nothing can be unsaved before it is open.
+        assert!(tabs.keep_for_shutdown(long));
+        ui.invoke_unlock_password(word.as_str().into());
+        settle(ui.window());
+        ui.invoke_organize_rotate(90);
+        settle(ui.window());
+        assert!(tabs.keep_for_shutdown(long));
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+        let copy = std::fs::read(&folder.copies()[0]).unwrap();
+        let opened = EditSession::from_recovery(&copy, None, Limits::attachment());
+        assert!(matches!(opened, Err(Error::PasswordRequired)));
+        assert!(EditSession::from_recovery(&copy, Some(&word), Limits::attachment()).is_ok());
+    });
+}
+
+/// A page to print. Something is found out about it once its job was asked for, unless `asked`
+/// is missing.
+struct Page {
+    pdf: Vec<u8>,
+    asked: Option<Arc<AtomicBool>>,
+}
+impl Source for Page {
+    fn build(&self, _: &Setup, _: &Cancel) -> PrintResult<Printout> {
+        Ok(Printout {
+            pdf: self.pdf.clone(),
+            sheets: vec![(595., 842.)],
+            partial: false,
+            notes: vec![],
+            paper_only: None,
+            sides: None,
+        })
+    }
+    fn look(&self, _: &Setup, _: usize, cancel: &Cancel, tell: &Tell<'_>) -> PrintResult<()> {
+        let Some(asked) = &self.asked else {
+            return Ok(());
+        };
+        while !asked.load(Ordering::SeqCst) {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tell(vec![("Something is missing.".into(), "ينقص شيء.".into())]);
+        Ok(())
+    }
+}
+
+/// Has done its job when the test says so. Nothing reaches a real printer.
+struct Office {
+    may_end: Arc<AtomicBool>,
+}
+impl Printers for Office {
+    fn list(&self) -> PrintResult<Vec<Printer>> {
+        Ok(vec![Printer {
+            name: "Office".into(),
+            title: "Office".into(),
+            default: true,
+            duplex: true,
+            color: true,
+        }])
+    }
+    fn print(&self, _: &Printout, _: &JobOptions, cancel: &Cancel) -> PrintResult<()> {
+        while !self.may_end.load(Ordering::SeqCst) {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
+/// Opens the print window and prints. The job runs until the test lets it end, or it is held back.
+fn print(ui: &ViewerWindow, held: bool) -> Arc<AtomicBool> {
+    let may_end = Arc::new(AtomicBool::new(false));
+    let asked = held.then(|| Arc::new(AtomicBool::new(false)));
+    let page = Page {
+        pdf: sample_form::bytes(false, 0),
+        asked: asked.clone(),
+    };
+    let hooks = print_window::Hooks {
+        printers: Arc::new(Office {
+            may_end: Arc::clone(&may_end),
+        }),
+        ..Default::default()
+    };
+    print_window::open(ui, Config::new(false, "a"), Arc::new(page), hooks);
+    let state = ui.global::<PrintState>();
+    wait_until("printer", || {
+        state.invoke_refresh();
+        state.get_can_print()
+    });
+    state.invoke_print();
+    assert!(state.get_printing());
+    if let Some(asked) = asked {
+        asked.store(true, Ordering::SeqCst);
+        wait_until("held job", || {
+            state.invoke_refresh();
+            !state.get_why_not_printed().is_empty()
+        });
+        assert!(!state.get_printing());
+    }
+    settle(ui.window());
+    may_end
+}
+
+/// The end of the session copies what is not saved and leaves the print window alone. Quit from
+/// the Dock goes the way of the close button: a job that runs is asked about first, and one that
+/// was held back makes room for the question about the changes.
+#[test]
+fn the_end_of_the_session_and_quit_while_something_is_printed() {
+    on_ui_thread(|| {
+        for held in [false, true] {
+            let folder = Folder::new(if held { "print-held" } else { "print" });
+            let path = folder.form("a.pdf");
+            let (ui, tabs, _) = folder.window(false, &[&path]);
+            fill(&ui, "Mona");
+            assert!(!is_closing(&ui));
+            let may_end = print(&ui, held);
+            let state = ui.global::<PrintState>();
+            let question = ui.global::<CloseQuestion>();
+            assert_eq!(is_closing(&ui), !held);
+
+            assert!(tabs.keep_for_shutdown(Duration::from_secs(60)));
+            assert_eq!(folder.copies().len(), 1);
+            settle(ui.window());
+            // The shutdown was called off. The window is as it was, and asks nothing.
+            assert!(state.get_open() && !state.get_asking() && !question.get_open());
+            assert_eq!(state.get_printing(), !held);
+            assert_eq!(state.get_why_not_printed().is_empty(), !held);
+
+            let close = || {
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                settle(ui.window());
+            };
+            close();
+            assert!(ui.window().is_visible() && is_closing(&ui));
+            if !held {
+                assert!(state.get_asking() && !question.get_open());
+                may_end.store(true, Ordering::SeqCst);
+                wait_until("end of the job", || {
+                    state.invoke_refresh();
+                    !state.get_open()
+                });
+                // Nobody asks any more, and the window stays.
+                assert!(ui.window().is_visible() && !is_closing(&ui));
+                close();
+            }
+            assert!(!state.get_open() && question.get_open() && is_closing(&ui));
+            question.invoke_answer(CloseAnswer::Cancel);
+            settle(ui.window());
+            assert!(!is_closing(&ui));
+            tabs.stop_at_once();
+            ui.hide().unwrap();
+
+            let (ui, tabs, _) = folder.window(false, &[]);
+            click(ui.window(), "Get them back");
+            settle(ui.window());
+            assert_eq!(place(&ui).1, "Mona");
+            tabs.finish();
+            ui.hide().unwrap();
+        }
+    });
+}
+
+/// The bar that offers the copies is under the print window, and is there again after it.
+#[test]
+fn the_offer_waits_behind_the_print_window() {
+    on_ui_thread(|| {
+        let folder = Folder::new("print-offer");
+        let (a, b) = (folder.form("a.pdf"), folder.form("b.pdf"));
+        folder.stopped(&a, "Mona");
+        let (ui, tabs, _) = folder.window(false, &[&b]);
+        assert!(find(ui.window(), "Get them back").is_some());
+        print(&ui, true);
+        assert!(asked(&ui) && find(ui.window(), "Get them back").is_none());
+        // Nothing is changed in this window, and the offered copy stays.
+        assert!(tabs.keep_for_shutdown(Duration::from_secs(60)));
+        assert_eq!(folder.copies().len(), 1);
+        ui.global::<PrintState>().invoke_close();
+        settle(ui.window());
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert_eq!(place(&ui).1, "Mona");
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+/// A file that comes back is printed with its changes, and only as its author allows.
+#[test]
+fn what_comes_back_is_printed_as_its_author_allows() {
+    on_ui_thread(|| {
+        let first_sheet = |tabs: &Rc<TabSet>| {
+            let session = tabs.session().unwrap();
+            let paper = Paper::new(&session.borrow(), 0);
+            let job = paper.build(&Setup::default(), &Cancel::default()).unwrap();
+            (paper.allowed(), job.paper_only, job.sheets[0])
+        };
+        for (print, copy) in [(false, true), (true, false)] {
+            let folder = Folder::new("print-rights");
+            let path = folder.0.join("a.pdf");
+            let allowed = Allowed {
+                print,
+                copy,
+                ..Allowed::default()
+            };
+            let bytes = sample_form::bytes(false, 0);
+            let mut edit = EditSession::open(bytes, Limits::attachment()).unwrap();
+            // It opens without a password.
+            let lock = Protection::new(&none(), &password(), allowed).unwrap();
+            edit.protect(Some(lock)).unwrap();
+            std::fs::write(&path, edit.save_bytes(SaveMode::Compact).unwrap()).unwrap();
+
+            let (ui, tabs, _) = folder.window(false, &[&path]);
+            let (_, _, (w, h)) = first_sheet(&tabs);
+            ui.invoke_organize_rotate(90);
+            settle(ui.window());
+            assert!(ui.get_dirty());
+            assert!(tabs.keep_for_shutdown(Duration::from_secs(60)));
+            tabs.stop_at_once();
+            ui.hide().unwrap();
+
+            let (ui, tabs, _) = folder.window(false, &[]);
+            click(ui.window(), "Get them back");
+            settle(ui.window());
+            let (may_print, paper_only, sheet) = first_sheet(&tabs);
+            assert_eq!(may_print, print);
+            let why = paper_only.unwrap().0;
+            assert_eq!(why.contains("author"), !copy, "{why}");
+            assert_eq!(sheet, (h, w));
+            tabs.finish();
+            ui.hide().unwrap();
+        }
+    });
+}
+
+#[test]
+fn files_with_one_name_are_told_apart_by_their_folders() {
+    on_ui_thread(|| {
+        let folder = Folder::new("one-name");
+        let files = ["one", "two"].map(|name| {
+            std::fs::create_dir(folder.0.join(name)).unwrap();
+            folder.form(&format!("{name}/a.pdf"))
+        });
+        folder.all_stopped(&[&files[0], &files[1]], "Mona");
+        let (ui, tabs, _) = folder.window(false, &[]);
+        click(ui.window(), "Don't keep them");
+        settle(ui.window());
+        let text = ui.global::<Recover>().get_text();
+        for name in ["one", "two"] {
+            assert!(text.contains(folder.0.join(name).to_str().unwrap()), "{text}");
+        }
+        tabs.finish();
+        ui.hide().unwrap();
     });
 }
 
