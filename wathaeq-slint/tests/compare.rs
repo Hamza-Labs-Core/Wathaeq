@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Two files side by side in the real window.
+mod common;
+
+use common::{click, find, key, on_ui_thread, picture, settle, wait_until};
+use slint::platform::{Key, WindowEvent};
+use slint::{ComponentHandle, Model};
+use std::path::PathBuf;
+use std::rc::Rc;
+use wathaeq_core::{
+    measure_text, Allowed, EditSession, Limits, PageSize, Protection, Rect, SaveMode,
+};
+use wathaeq_slint::{CompareRow, Comparing, TabSet, ViewerWindow};
+
+struct Folder(PathBuf);
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn session(rtl: bool) -> EditSession {
+    let lang = if rtl { "ar" } else { "en" };
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../docs/samples/agreement-{lang}.pdf"));
+    EditSession::open(std::fs::read(path).unwrap(), Limits::attachment()).unwrap()
+}
+
+/// Write `text` on the first page, with its top at `y`.
+fn write(edit: &mut EditSession, rtl: bool, y: f32, text: &str) {
+    let doc = edit.base_document();
+    let page = doc.page_info(0).unwrap();
+    let (w, h) = measure_text(text, 11.0, None).unwrap();
+    let x = if rtl { page.width - 48.0 - w } else { 48.0 };
+    let quad = doc.display_quad(0, Rect { x, y, w, h }).unwrap();
+    let date = "D:20261224101500Z";
+    edit.add_text(0, quad, text, 11.0, [31, 63, 168], "", date)
+        .unwrap();
+}
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let folder =
+            std::env::temp_dir().join(format!("wathaeq-compare-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        Self(folder)
+    }
+
+    fn put(&self, name: &str, bytes: Vec<u8>) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// The agreement with a line of its own, and a second page that is empty or a photo.
+    fn versions(&self, rtl: bool) -> [PathBuf; 2] {
+        let (names, lines) = if rtl {
+            (
+                ["العقد - قديم.pdf", "العقد - جديد.pdf"],
+                [
+                    "يُدفع الباقي خلال 30 يومًا من الاستلام.",
+                    "يُدفع الباقي خلال 45 يومًا من الاستلام. التوصيل مجاني.",
+                ],
+            )
+        } else {
+            (
+                ["Agreement - old.pdf", "Agreement - new.pdf"],
+                [
+                    "The rest is due within 30 days of delivery.",
+                    "The rest is due within 45 days of delivery. Transport is free.",
+                ],
+            )
+        };
+        let mut old = session(rtl);
+        write(&mut old, rtl, 14.0, lines[0]);
+        old.insert_blank_pages(1, 1, PageSize::A4).unwrap();
+        let mut new = session(rtl);
+        write(&mut new, rtl, 14.0, lines[1]);
+        let photo = include_bytes!("library.jpg");
+        new.insert_image_page(1, photo, PageSize::A4, 40.0).unwrap();
+        [
+            self.put(names[0], old.save_bytes(SaveMode::Compact).unwrap()),
+            self.put(names[1], new.save_bytes(SaveMode::Compact).unwrap()),
+        ]
+    }
+}
+
+fn rows(ui: &ViewerWindow) -> Vec<CompareRow> {
+    ui.global::<Comparing>().get_rows().iter().collect()
+}
+
+/// Open `new` and compare it with `old`.
+fn compared(rtl: bool, old: PathBuf, new: PathBuf) -> (ViewerWindow, Rc<TabSet>) {
+    let (ui, tabs, _, _) = common::tabbed(rtl);
+    tabs.open(new);
+    settle(ui.window());
+    tabs.compare(old);
+    done(&ui);
+    (ui, tabs)
+}
+
+fn done(ui: &ViewerWindow) {
+    let comparing = ui.global::<Comparing>();
+    assert!(comparing.get_open());
+    wait_until("comparison", || !comparing.get_busy());
+    settle(ui.window());
+}
+
+#[test]
+fn changes_are_listed_marked_and_visited_with_keys() {
+    on_ui_thread(|| {
+        let folder = Folder::new("list");
+        let [old, new] = folder.versions(false);
+        let (ui, _tabs) = compared(false, old, new);
+        let comparing = ui.global::<Comparing>();
+        assert_eq!(comparing.get_problem(), "");
+        assert!(!comparing.get_incomplete());
+        assert_eq!(comparing.get_pictures(), 2);
+        let found = rows(&ui);
+        let words: Vec<(i32, &str, &str)> = found
+            .iter()
+            .map(|r| (r.kind, r.old.as_str(), r.new.as_str()))
+            .collect();
+        assert_eq!(
+            words,
+            [(2, "30", "45"), (0, "", "Transport is free."), (2, "", "")]
+        );
+        assert!(found[2].picture && found[2].new_page == 2);
+
+        // Both pages have a mark for the first one, and only the new one for the second.
+        let marks = |side: i32, page: i32, row: i32| {
+            let boxes = comparing.invoke_boxes(side, page, comparing.get_rows());
+            boxes.iter().filter(|b| b.row == row).count()
+        };
+        assert_eq!((marks(0, 0, 0), marks(1, 0, 0)), (1, 1));
+        assert_eq!((marks(0, 0, 1), marks(1, 0, 1)), (0, 1));
+        assert!(marks(0, 1, 2) > 0 && marks(1, 1, 2) > 0);
+
+        assert!(find(ui.window(), "Old, page 1").is_some());
+        assert_eq!(comparing.get_current(), 0);
+        key(ui.window(), Key::DownArrow);
+        assert_eq!(comparing.get_current(), 1);
+        key(ui.window(), Key::UpArrow);
+        key(ui.window(), Key::UpArrow);
+        assert_eq!(comparing.get_current(), 2, "around the ends");
+        click(ui.window(), "Next change");
+        assert_eq!(comparing.get_current(), 0);
+        click(
+            ui.window(),
+            "Added, Page 1: \u{2068}Transport is free.\u{2069}",
+        );
+        assert_eq!(comparing.get_current(), 1);
+
+        click(ui.window(), "Swap old and new");
+        settle(ui.window());
+        let swapped = rows(&ui);
+        assert_eq!(
+            (swapped[0].old.as_str(), swapped[0].new.as_str()),
+            ("45", "30")
+        );
+        assert_eq!(swapped[1].kind, 1);
+        assert_eq!(comparing.get_old().name, "Agreement - new.pdf");
+
+        key(ui.window(), Key::Escape);
+        settle(ui.window());
+        assert!(!comparing.get_open() && rows(&ui).is_empty());
+        assert!(!ui.get_dirty(), "the file is as it was");
+        // The keys are the page's again.
+        key(ui.window(), Key::End);
+        assert_eq!(ui.get_current_page(), 2);
+    });
+}
+
+/// A page with these drawing commands, and a small grey picture `/Im1` in these four shades.
+fn drawn(content: &str, shades: [u8; 4]) -> Vec<u8> {
+    let hex: String = shades.iter().map(|s| format!("{s:02X}")).collect();
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >>"
+            .to_string(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray \
+             /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{hex}>\nendstream",
+            hex.len() + 1
+        ),
+    ];
+    let mut out = String::from("%PDF-1.7\n");
+    let mut places = Vec::new();
+    for (n, object) in objects.iter().enumerate() {
+        places.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", n + 1));
+    }
+    let table = out.len();
+    out.push_str(&format!(
+        "xref\n0 {}\n0000000000 65535 f \n",
+        objects.len() + 1
+    ));
+    for place in places {
+        out.push_str(&format!("{place:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    out.into_bytes()
+}
+
+/// Lines of text, the first one at this height.
+fn lines(y: i32, lines: &[&str]) -> String {
+    let shown: String = lines.iter().map(|l| format!("({l}) Tj T* ")).collect();
+    format!("BT /F1 12 Tf 16 TL 72 {y} Td {shown}ET ")
+}
+
+const PHOTO: &str = "q 200 0 0 200 72 400 cm /Im1 Do Q ";
+const SHADES: [u8; 4] = [40, 90, 140, 190];
+
+/// The changes between two pages, and what is said about them.
+fn said(old: Vec<u8>, new: Vec<u8>) -> (Vec<CompareRow>, String) {
+    let folder = Folder::new("drawn");
+    let (old, new) = (folder.put("old.pdf", old), folder.put("new.pdf", new));
+    let (ui, _tabs) = compared(false, old, new);
+    assert_eq!(ui.global::<Comparing>().get_problem(), "");
+    let label = [
+        "No differences found.",
+        "No visible differences found. Small changes on scans can be missed.",
+        "The words are the same. On some pages, the place and look of the words were not compared.",
+        "Not everything could be compared.",
+    ];
+    let status = label.iter().find(|l| find(ui.window(), l).is_some());
+    let found = rows(&ui);
+    let _ = ui.hide();
+    (found, status.map_or(String::new(), |l| l.to_string()))
+}
+
+#[test]
+fn another_photo_or_drawing_beside_the_same_words_is_a_change() {
+    on_ui_thread(|| {
+        let words = ["The tenant pays for all of the water", "every month."];
+        let whole = ["The tenant pays for all of the water every month."];
+        // Another photo, and a line that is broken elsewhere.
+        let old = drawn(&(PHOTO.to_string() + &lines(700, &words)), SHADES);
+        let new = drawn(
+            &(PHOTO.to_string() + &lines(700, &whole)),
+            [190, 140, 90, 40],
+        );
+        let (found, _) = said(old.clone(), new);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].picture);
+
+        // A longer bar in a chart.
+        let bar = |wide: i32| format!("0.2 0.4 0.8 rg 72 600 {wide} 12 re f 0 g ");
+        let chart = |wide: i32| drawn(&(bar(wide) + &lines(700, &whole)), SHADES);
+        let (found, _) = said(chart(40), chart(90));
+        assert_eq!(found.len(), 1);
+        assert!(found[0].picture);
+
+        // The same words in a color that is hardly another one, also when they moved.
+        for new in [&whole[..], &words[..]] {
+            let grey = "0.12 g ".to_string() + &lines(700, new);
+            let (found, _) = said(drawn(&lines(700, &whole), SHADES), drawn(&grey, SHADES));
+            assert_eq!(found.len(), 1);
+            assert!(found[0].picture);
+        }
+
+        assert_eq!(
+            said(old.clone(), old),
+            (
+                Vec::new(),
+                "No visible differences found. Small changes on scans can be missed.".to_string()
+            )
+        );
+    });
+}
+
+fn other_page_numbers_are_named() {
+    let folder = Folder::new("numbers");
+    let [old, _] = folder.versions(false);
+    let (ui, _tabs) = compared(false, old.clone(), old);
+    let comparing = ui.global::<Comparing>();
+    assert!(!comparing.get_renumbered());
+    comparing.set_renumbered(true);
+    settle(ui.window());
+    assert!(find(
+        ui.window(),
+        "Only page numbers are different. Small changes on scans can be missed."
+    )
+    .is_some());
+    let _ = ui.hide();
+}
+
+#[test]
+fn only_what_was_compared_is_called_the_same() {
+    on_ui_thread(|| {
+        let whole = ["The tenant pays for all of the water every month."];
+        let words = ["The tenant pays for all of the water", "every month."];
+        let page = |content: String| drawn(&content, SHADES);
+        assert_eq!(
+            said(page(lines(700, &whole)), page(lines(700, &whole))).1,
+            "No differences found."
+        );
+        // The same words at another place.
+        let (found, status) = said(page(lines(700, &whole)), page(lines(700, &words)));
+        assert_eq!(found, []);
+        assert!(status.starts_with("The words are the same."), "{status}");
+
+        // Nobody takes another page number for a change, but it is said.
+        other_page_numbers_are_named();
+
+        // The words of a page changed, so its photo was not compared.
+        let folder = Folder::new("both");
+        let other = ["The tenant pays for all of the gas every month."];
+        let old = page(PHOTO.to_string() + &lines(700, &whole));
+        let new = page(PHOTO.to_string() + &lines(700, &other));
+        let (old, new) = (folder.put("old.pdf", old), folder.put("new.pdf", new));
+        let (ui, _tabs) = compared(false, old, new);
+        let comparing = ui.global::<Comparing>();
+        assert_eq!(rows(&ui).len(), 1);
+        assert_eq!(comparing.get_uncompared(), 1);
+        // Something can't be read, says the headline also beside the changes.
+        comparing.set_incomplete(true);
+        comparing.set_rows(Default::default());
+        settle(ui.window());
+        assert!(find(
+            ui.window(),
+            "Not everything could be compared. Some text or pictures can't be read, so changes may be missing. Pages whose pictures and drawings were not compared: 1."
+        )
+        .is_some());
+    });
+}
+
+#[test]
+fn a_file_compared_with_what_is_saved_of_it() {
+    on_ui_thread(|| {
+        let folder = Folder::new("saved");
+        let [old, _] = folder.versions(false);
+        let (ui, tabs) = compared(false, old.clone(), old.clone());
+        let comparing = ui.global::<Comparing>();
+        assert_eq!(rows(&ui).len(), 0);
+        assert!(find(
+            ui.window(),
+            "No visible differences found. Small changes on scans can be missed."
+        )
+        .is_some());
+
+        // A command for the page closes the comparison first.
+        ui.invoke_run_command("text".into());
+        settle(ui.window());
+        assert!(!comparing.get_open());
+        let typing = ui.global::<wathaeq_slint::Writing>();
+        typing.invoke_finish(true);
+        // Below everything on the page, because letters over each other are read as one word.
+        let page = session(false);
+        let text = page.base_document().page_text(0).unwrap().glyphs.clone();
+        let last = text.iter().map(|g| g.rect.y + g.rect.h).fold(0., f32::max);
+        typing.invoke_begin(0, 48., last + 12.);
+        typing.set_draft("Unsaved".into());
+        typing.invoke_finish(true);
+        settle(ui.window());
+        assert!(ui.get_dirty());
+        tabs.compare(old);
+        done(&ui);
+        let found = rows(&ui);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].kind, found[0].new.as_str()), (0, "Unsaved"));
+    });
+}
+
+#[test]
+fn a_locked_a_damaged_and_a_missing_file() {
+    on_ui_thread(|| {
+        let folder = Folder::new("locked");
+        let [old, new] = folder.versions(false);
+        let secret = format!("key-{}", std::process::id());
+        let mut edit =
+            EditSession::open(std::fs::read(&old).unwrap(), Limits::attachment()).unwrap();
+        // No second password.
+        let none = String::new();
+        let lock = Protection::new(&secret, &none, Allowed::default()).unwrap();
+        edit.protect(Some(lock)).unwrap();
+        let locked = folder.put("locked.pdf", edit.save_bytes(SaveMode::Compact).unwrap());
+        let (ui, tabs) = compared(false, locked, new);
+        let comparing = ui.global::<Comparing>();
+        assert!(comparing.get_locked() && !comparing.get_wrong());
+        assert!(find(ui.window(), "Password of the other file").is_some());
+        comparing.invoke_unlock(format!("{secret}x").into());
+        done(&ui);
+        assert!(comparing.get_locked() && comparing.get_wrong());
+        comparing.invoke_unlock(secret.as_str().into());
+        done(&ui);
+        assert!(!comparing.get_locked());
+        assert_eq!(rows(&ui).len(), 3);
+
+        for path in [
+            folder.put("damaged.pdf", b"no PDF".to_vec()),
+            folder.0.join("gone.pdf"),
+        ] {
+            tabs.compare(path);
+            done(&ui);
+            assert_eq!(comparing.get_problem(), "The other file can't be opened.");
+            assert_eq!(rows(&ui).len(), 0);
+        }
+
+        // Another tab closes it, also while it is still at work.
+        tabs.compare(old.clone());
+        tabs.open(old);
+        settle(ui.window());
+        assert!(!comparing.get_open());
+    });
+}
+
+#[test]
+#[ignore = "writes headless website PNGs to WATHAEQ_SHOTS"]
+fn screenshots() {
+    let Some(dir) = std::env::var_os("WATHAEQ_SHOTS").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    on_ui_thread(move || {
+        for (lang, rtl) in [("ar", true), ("en", false)] {
+            let folder = Folder::new("shots");
+            let [old, new] = folder.versions(rtl);
+            let (ui, _tabs) = compared(rtl, old, new);
+            for (theme, dark) in [("dark", true), ("light", false)] {
+                ui.set_dark(dark);
+                picture(&ui, &dir.join(format!("retina-{lang}-compare-{theme}.png")));
+            }
+            // The note is there in full in a narrow window too.
+            let comparing = ui.global::<Comparing>();
+            comparing.set_incomplete(true);
+            comparing.set_uncompared(12);
+            let size = slint::LogicalSize::new(640., 480.);
+            ui.window().set_size(size.to_physical(2.));
+            ui.window().dispatch_event(WindowEvent::Resized { size });
+            settle(ui.window());
+            let shot = ui.window().take_snapshot().unwrap();
+            let png = wathaeq_core::encode_png(shot.width(), shot.height(), shot.as_bytes());
+            let file = dir.join(format!("detail-{lang}-compare-narrow.png"));
+            std::fs::write(file, png.unwrap()).unwrap();
+            let _ = ui.hide();
+        }
+    });
+}
