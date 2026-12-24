@@ -802,6 +802,13 @@ impl Desk {
         if self.parts.installing.load(Ordering::SeqCst) {
             return false;
         }
+        // The outline is read again after the change, and a name being written goes with the old
+        // one. The keyboard of a new note belongs to its text.
+        if matches!(action, Action::Note(..)) {
+            super::bookmarks::settle_name(&win);
+        } else {
+            super::bookmarks::settle(&win);
+        }
         // Said while the text can still be corrected, not after a question.
         if !super::forms::fits(self, &win, &action) {
             return false;

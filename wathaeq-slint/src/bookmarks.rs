@@ -169,11 +169,28 @@ fn after_move(i: usize, block: &Range<usize>, new: usize) -> usize {
 
 /// Take the name that is being written, as before a save or when the window closes.
 pub(crate) fn settle(win: &ViewerWindow) {
-    let ui = win.global::<Bookmarks>();
-    if ui.get_editing() >= 0 {
-        ui.invoke_settle(true);
+    if settle_name(win) {
         // The field that had the keyboard is gone.
+        let ui = win.global::<Bookmarks>();
         ui.set_back(ui.get_back().wrapping_add(1));
+    }
+}
+
+/// [`settle`] for what takes the keyboard itself. True when a name was being written.
+pub(crate) fn settle_name(win: &ViewerWindow) -> bool {
+    let ui = win.global::<Bookmarks>();
+    let writing = ui.get_editing() >= 0;
+    if writing {
+        ui.invoke_settle(true);
+    }
+    writing
+}
+
+/// Take the text of a comment first: it loads the file again, which closes the name field.
+fn keep_comment(win: &ViewerWindow) {
+    let ui = win.global::<crate::Markup>();
+    if !ui.get_replying() {
+        ui.invoke_commit();
     }
 }
 
@@ -198,6 +215,7 @@ pub(crate) fn bind(
     let (weak, p) = (win.as_weak(), Rc::clone(&pane));
     ui.on_add(move |page, offset| {
         let Some(win) = weak.upgrade() else { return };
+        keep_comment(&win);
         win.global::<Bookmarks>().invoke_settle(true);
         let (name, page, at) = {
             let s = p.state.borrow();
@@ -225,6 +243,7 @@ pub(crate) fn bind(
     let (weak, p) = (win.as_weak(), Rc::clone(&pane));
     ui.on_edit(move || {
         let Some(win) = weak.upgrade() else { return };
+        keep_comment(&win);
         win.global::<Bookmarks>().invoke_settle(true);
         let ui = win.global::<Bookmarks>();
         let s = p.state.borrow();

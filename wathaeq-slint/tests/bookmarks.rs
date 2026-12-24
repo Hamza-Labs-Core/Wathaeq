@@ -6,7 +6,7 @@ use common::{click, find, key, on_ui_thread, picture, sample_book, settle, type_
 use slint::{platform::Key, ComponentHandle, Model};
 use std::path::PathBuf;
 use wathaeq_core::{Allowed, Document, EditSession, Limits, Protection, SaveMode};
-use wathaeq_slint::{BookmarkStep, Bookmarks, Session, ViewerWindow};
+use wathaeq_slint::{BookmarkStep, Bookmarks, Markup, Session, ViewerWindow};
 
 /// The sample book adds the chapters themselves after its six pages.
 const TWO_CHAPTERS: &str = "/Outlines << /First 19 0 R >>";
@@ -467,5 +467,46 @@ fn screenshots() {
             }
             ui.hide().unwrap();
         }
+    });
+}
+
+#[test]
+fn a_highlight_keeps_the_name_being_written() {
+    on_ui_thread(|| {
+        let (ui, _) = open(TWO_CHAPTERS, false);
+        let titles = ui.global::<Bookmarks>();
+        titles.set_chosen(0);
+        ui.invoke_select_all(0);
+        titles.invoke_edit();
+        titles.set_draft("Ink".into());
+        ui.global::<Markup>().invoke_press(1);
+        settle(ui.window());
+        assert_eq!(ui.global::<Markup>().get_cards().row_count(), 1);
+        assert!(shown(&ui)[0].starts_with("Ink"), "{}", shown(&ui)[0]);
+        ui.hide().unwrap();
+    });
+}
+
+/// A name goes to its title and a comment to its card, whichever is written first.
+#[test]
+fn a_new_note_takes_the_keyboard_from_a_name() {
+    on_ui_thread(|| {
+        let (ui, _) = open(TWO_CHAPTERS, false);
+        tool(&ui, "Pen: and ink");
+        press(&ui, Key::F2);
+        type_text(ui.window(), "Ink");
+        ui.invoke_run_command("note".into());
+        settle(ui.window());
+        assert!(shown(&ui)[0].starts_with("Ink"), "{}", shown(&ui)[0]);
+        let marks = ui.global::<Markup>();
+        assert_eq!(marks.get_cards().row_count(), 1);
+        type_text(ui.window(), "Hello");
+        assert_eq!(marks.get_draft(), "Hello");
+
+        ui.global::<Bookmarks>().invoke_edit();
+        settle(ui.window());
+        assert!(naming(&ui), "keeping the comment does not close the name");
+        assert_eq!(marks.get_cards().row_data(0).unwrap().text, "Hello");
+        ui.hide().unwrap();
     });
 }
