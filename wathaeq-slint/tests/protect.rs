@@ -2,7 +2,7 @@
 //! A password for saved files through the real window: typing it, the limits, saving, removing.
 mod common;
 
-use common::{click, find, key, on_ui_thread, picture, settle, type_text};
+use common::{click, find, key, on_ui_thread, picture, settle, tick, type_text};
 use slint::{
     platform::{Key, WindowEvent},
     ComponentHandle, LogicalSize,
@@ -124,7 +124,7 @@ fn limits_need_their_own_password_and_escape_forgets_what_was_typed() {
         ui.invoke_run_command("password".into());
         settle(ui.window());
         assert!(find(ui.window(), "Password to lift the limits").is_none());
-        click(ui.window(), "Print");
+        tick(ui.window(), "Print");
         settle(ui.window());
         assert!(panel.get_limits() && !panel.get_print());
         click(ui.window(), "Save with a password");
@@ -173,7 +173,7 @@ fn new_limits_do_not_drop_the_password_for_opening() {
 
             ui.invoke_run_command("password".into());
             settle(ui.window());
-            click(ui.window(), if rtl { "الطباعة" } else { "Print" });
+            tick(ui.window(), if rtl { "الطباعة" } else { "Print" });
             settle(ui.window());
             panel.set_owner(word(4).into());
             panel.set_owner_again(word(4).into());
