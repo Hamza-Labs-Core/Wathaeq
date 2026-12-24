@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What was marked is gone from the file, not only covered, and nothing else is.
 
+mod random_marks;
+
 use hayro_syntax::object::{Array, Dict, Object, Stream};
+use random_marks::{append, check, find, inside, pdf, stream, Came};
 use wathaeq_core::redact::{extras, Extras, PagePicture};
 use wathaeq_core::text::SourcePaint;
 use wathaeq_core::{
@@ -10,41 +13,6 @@ use wathaeq_core::{
 };
 
 /// A small PDF from object bodies 1.., with a classic xref table.
-fn pdf<T: AsRef<str>>(objects: &[T]) -> Vec<u8> {
-    let mut out = b"%PDF-1.7\n".to_vec();
-    append(&mut out, 1, objects, "");
-    out
-}
-
-/// Adds objects from number `first` on, with their own table.
-fn append<T: AsRef<str>>(out: &mut Vec<u8>, first: usize, objects: &[T], more: &str) {
-    let mut offsets = Vec::new();
-    for (i, body) in objects.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend_from_slice(
-            format!("{} 0 obj\n{}\nendobj\n", first + i, body.as_ref()).as_bytes(),
-        );
-    }
-    let table = out.len();
-    out.extend_from_slice(b"xref\n0 1\n0000000000 65535 f \n");
-    out.extend_from_slice(format!("{first} {}\n", objects.len()).as_bytes());
-    for o in offsets {
-        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-    }
-    let size = first + objects.len();
-    out.extend_from_slice(
-        format!("trailer\n<< /Size {size} /Root 1 0 R {more} >>\nstartxref\n{table}\n%%EOF\n")
-            .as_bytes(),
-    );
-}
-
-fn stream(dict: &str, data: &str) -> String {
-    format!(
-        "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
-        data.len()
-    )
-}
-
 const CATALOG: &str = "<< /Type /Catalog /Pages 2 0 R >>";
 const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>";
 
@@ -116,28 +84,8 @@ fn text(bytes: &[u8], page: usize) -> String {
     open(bytes).page_text(page).unwrap().text.clone()
 }
 
-/// Everything in the file, unpacked.
-fn inside(bytes: &[u8]) -> Vec<u8> {
-    let doc = open(bytes);
-    let mut out = bytes.to_vec();
-    for object in doc.raw_pdf().objects() {
-        match object {
-            Object::Stream(s) => {
-                out.extend_from_slice(s.dict().data());
-                out.extend_from_slice(&s.decoded_data().unwrap_or_default());
-            }
-            Object::Dict(d) => out.extend_from_slice(d.data()),
-            _ => {}
-        }
-        out.push(b'\n');
-    }
-    out
-}
-
 fn has(bytes: &[u8], needle: &str) -> bool {
-    inside(bytes)
-        .windows(needle.len())
-        .any(|w| w == needle.as_bytes())
+    find(&inside(bytes), needle)
 }
 
 /// Where the letters of a page are, with the spaces left out.
@@ -987,6 +935,7 @@ fn attached_files_go_from_every_page_unless_they_are_kept() {
     let all = Extras {
         outline: true,
         attachments: true,
+        hidden: false,
     };
     assert_eq!(extras(&open(&base)), all);
     let marked = [letters(0, 6, 91.0)];
@@ -1194,4 +1143,367 @@ fn a_font_that_another_page_uses_too_keeps_only_its_letters() {
             }
         }
     }
+}
+
+#[test]
+fn a_second_marked_page_does_not_keep_the_picture() {
+    let page = |c: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {c} 0 R \
+             /Resources 7 0 R >>"
+        )
+    };
+    let base = pdf(&[
+        CATALOG.to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        page(5),
+        page(6),
+        stream("", "q 80 0 0 80 40 120 cm /Im Do Q"),
+        stream("", "0 0 10 10 re f"),
+        "<< /XObject << /Im 8 0 R >> >>".into(),
+        stream(
+            "/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray \
+             /BitsPerComponent 8",
+            "ABCDEFGHIJKLMNOP",
+        ),
+    ]);
+    let second = RedactArea {
+        page: 1,
+        ..area(200.0, 100.0, 50.0, 50.0)
+    };
+    let new = redact(&base, &[area(41.0, 101.0, 38.0, 18.0), second]);
+    assert!(!has(&new.bytes, "ABCD") && !new.elsewhere);
+}
+
+#[test]
+fn a_marked_pattern_goes_when_a_line_follows() {
+    let tile = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 80 20] /XStep 80 \
+         /YStep 20 /Resources << /Font << /F1 5 0 R >> >>",
+        "BT /F1 10 Tf 0 5 Td (SECRET) Tj ET",
+    );
+    let base = one_page(
+        "/Pattern cs /P1 scn 40 195 80 20 re f 10 10 m 60 10 l S",
+        "/Pattern << /P1 6 0 R >>",
+        "",
+        &[tile],
+    );
+    let new = redact(&base, &[area(30.0, 75.0, 110.0, 40.0)]);
+    assert!(!has(&new.bytes, "SECRET") && !new.elsewhere);
+}
+
+#[test]
+fn a_field_nobody_can_see_does_not_repeat_it() {
+    let base = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R] >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> /Annots [7 0 R] >>"
+            .into(),
+        stream("", "BT /F1 10 Tf 40 200 Td (SECRET) Tj ET"),
+        FONT.into(),
+        "<< /FT /Tx /T (a) /V (SECRET) >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /V (SECRET) /F 2 \
+         /Rect [300 10 380 30] >>"
+            .into(),
+    ]);
+    assert!(!has(&redact(&base, &[letters(0, 6, 91.0)]).bytes, "SECRET"));
+}
+
+#[test]
+fn a_drawing_shown_twice_does_not_hide_a_lost_letter() {
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << /Font << /F1 7 0 R >> >>",
+        "BT /F1 10 Tf 0 5 Td (AB) Tj ET",
+    );
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /FirstChar 65 /LastChar 66 \
+                /Widths [600 600.25] >>";
+    let base = one_page(
+        "q 1 0 0 1 40 195 cm /Fm Do Q q 1 0 0 1 40 95 cm /Fm Do Q",
+        "/XObject << /Fm 6 0 R >>",
+        "",
+        &[form, font.into()],
+    );
+    let new = redact(
+        &base,
+        &[area(46.5, 91.0, 5.0, 12.0), area(46.5, 191.0, 5.0, 12.0)],
+    );
+    assert_eq!(new.counts.letters, 2);
+    assert!(!has(&new.bytes, "600.25"));
+}
+
+/// A picture of 2 by 1 with a mask of 80 by 10.
+fn fine_mask() -> Vec<u8> {
+    let mask: String = (0..800)
+        .map(|i| if i / 2 % 2 == 0 { '~' } else { '!' })
+        .collect();
+    one_page(
+        "q 80 0 0 10 40 200 cm /Im Do Q",
+        "/XObject << /Im 6 0 R >>",
+        "",
+        &[
+            stream(
+                "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray \
+                 /BitsPerComponent 8 /SMask 7 0 R",
+                "0@",
+            ),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 80 /Height 10 /ColorSpace /DeviceGray \
+                 /BitsPerComponent 8",
+                &mask,
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_mask_that_is_finer_than_its_picture_stays_fine() {
+    let new = redact(&fine_mask(), &[area(39.0, 85.0, 21.0, 20.0)]);
+    let doc = open(&new.bytes);
+    let pictures: Vec<_> = doc
+        .raw_pdf()
+        .objects()
+        .into_iter()
+        .filter_map(|o| match o {
+            Object::Stream(s) => {
+                let mask = s.dict().get::<Stream<'_>>(b"SMask")?;
+                Some((s.decoded_data().unwrap().to_vec(), mask))
+            }
+            _ => None,
+        })
+        .collect();
+    let [(picture, mask)] = &pictures[..] else {
+        panic!("{} pictures", pictures.len());
+    };
+    assert_eq!(picture.len(), 2);
+    assert!(picture[0] == 0 && picture[1] == b'@', "{picture:?}");
+    assert_eq!(mask.dict().get::<i32>(b"Width"), Some(80));
+    let mask = mask.decoded_data().unwrap();
+    // Nothing of the old shape is under the mark, and all of it is beside.
+    assert!(mask[..20].iter().all(|a| *a == 255), "{:?}", &mask[..24]);
+    assert_eq!(&mask[24..32], b"~~!!~~!!");
+}
+
+#[test]
+fn text_that_a_frame_hides_goes_from_a_marked_page() {
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << /Font << /F1 5 0 R >> >>",
+        "BT /F1 10 Tf 0 5 Td (inside) Tj 0 60 Td (HIDDEN) Tj ET",
+    );
+    let page = "BT /F1 10 Tf 40 250 Td (marked) Tj ET q 1 0 0 1 40 100 cm /Fm Do Q \
+                q 40 40 200 20 re W n BT /F1 10 Tf 40 45 Td (shown) Tj 0 50 Td (CLIPPED) Tj ET Q \
+                q 40 80 200 0.4 re W n 40 70 200 20 re f Q \
+                BT /F1 10 Tf 40 20 Td (free) Tj ET";
+    let base = one_page(page, "/XObject << /Fm 6 0 R >>", "", &[form]);
+    let new = redact(&base, &[letters(0, 6, 41.0)]);
+    for word in ["marked", "HIDDEN", "CLIPPED"] {
+        assert!(!has(&new.bytes, word), "{word}");
+    }
+    for word in ["inside", "shown", "free"] {
+        assert!(has(&new.bytes, word), "{word}");
+    }
+    assert!(new.counts.outside >= 2, "{:?}", new.counts);
+    // A thin line that is made by a frame can be seen.
+    assert!(content(&new.bytes).contains("40 70 200 20 re"), "it stays");
+}
+
+#[test]
+fn reading_threads_and_notes_of_a_printer_go_from_every_page() {
+    let page = |contents: usize, more: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> {more} >>"
+        )
+    };
+    let base = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /Threads [8 0 R] /DPartRoot 10 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".into(),
+        page(4, ""),
+        stream("", "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET"),
+        FONT.into(),
+        page(7, "/B [9 0 R] /DPart 11 0 R"),
+        stream("", "0 0 10 10 re f"),
+        "<< /Type /Thread /F 9 0 R /I << /Title (THREAD) >> >>".into(),
+        "<< /Type /Bead /T 8 0 R /N 9 0 R /V 9 0 R /P 6 0 R /R [0 0 9 9] >>".into(),
+        "<< /Type /DPartRoot /DPartRootNode 11 0 R >>".into(),
+        "<< /Type /DPart /Parent 10 0 R /Start 6 0 R /DPM << /Name (PRINTER) >> >>".into(),
+    ]);
+    let new = redact(&base, &[letters(0, 6, 91.0)]);
+    for word in ["THREAD", "PRINTER", "/Bead", "/DPart"] {
+        assert!(!has(&new.bytes, word), "{word}");
+    }
+}
+
+#[test]
+fn a_page_with_a_damaged_font_does_not_become_a_picture() {
+    let base = |file: &str| {
+        one_page(
+            "BT /F2 10 Tf 40 200 Td (abc) Tj ET",
+            &format!(
+                "/Font << /F2 << /Type /Font /Subtype /TrueType /BaseFont /Own \
+                 /FirstChar 97 /LastChar 99 /Widths [600 600 600] \
+                 /FontDescriptor << /Type /FontDescriptor /FontName /Own /Flags 32 {file} >> >> >>"
+            ),
+            "",
+            &[stream("", "This is not a font.")],
+        )
+    };
+    let options = RedactOptions {
+        pictures: [0].into(),
+        ..RedactOptions::default()
+    };
+    let marked = [letters(0, 1, 91.0)];
+    let broken = base("/FontFile2 6 0 R");
+    assert_eq!(
+        try_redact(&broken, &marked).unwrap_err(),
+        RedactError::Unreadable(vec![0])
+    );
+    assert_eq!(
+        with(&broken, &marked, &options).unwrap_err(),
+        RedactError::NotDrawn(0)
+    );
+    // Without a file, every app shows a font of its own.
+    let new = with(&base(""), &marked, &options).unwrap();
+    assert_eq!(new.counts.flat_pages, 1);
+}
+
+/// Two pages with hidden things on the second, and some that can be seen.
+fn with_hidden_things() -> Vec<u8> {
+    let page = |contents: usize, more: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> {more} >>"
+        )
+    };
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [8 0 R 9 0 R 12 0 R 15 0 R] \
+         /CO [8 0 R 9 0 R] >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".into(),
+        page(4, ""),
+        stream("", "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET"),
+        FONT.into(),
+        page(
+            7,
+            "/Annots [9 0 R 10 0 R 11 0 R 13 0 R 14 0 R 16 0 R 17 0 R 18 0 R \
+             << /Type /Annot /Subtype /Text /F 2 /Rect [9 9 20 20] /Contents (DIRECT) >>]",
+        ),
+        stream("", "0 0 10 10 re f"),
+        // No box on any page.
+        "<< /FT /Tx /T (none) /V (NOBOX) >>".into(),
+        // Its box is hidden.
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (hides) /V (HIDES) /TU (TIPTEXT) /F 2 \
+         /Rect [10 100 60 120] /AP << /N 19 0 R >> >>"
+            .into(),
+        "<< /Type /Annot /Subtype /Text /F 2 /Rect [70 100 90 120] /Contents (COMMENT) >>".into(),
+        // An answer has the flag, but is shown with its comment.
+        "<< /Type /Annot /Subtype /Text /F 30 /IRT 14 0 R /Rect [70 50 90 70] \
+         /Contents (answer) >>"
+            .into(),
+        // One value with a box that is shown and one that is not.
+        "<< /FT /Tx /T (both) /V (visible) /Kids [13 0 R 16 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 12 0 R /F 4 /Rect [100 100 160 120] >>".into(),
+        "<< /Type /Annot /Subtype /Text /F 4 /Rect [70 50 90 70] /Contents (remark) >>".into(),
+        // Beyond the page.
+        "<< /FT /Tx /T (far) /V (FARAWAY) /Kids [17 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 12 0 R /F 32 /Rect [200 100 260 120] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 15 0 R /F 4 /Rect [900 100 960 120] >>".into(),
+        // The form does not know it.
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (lost) /V (ORPHAN) /F 2 \
+         /Rect [10 10 60 30] >>"
+            .into(),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 50 20] /Resources << >>",
+            "0 0 5 5 re f % LOOKS",
+        ),
+    ])
+}
+
+#[test]
+fn what_nobody_can_see_goes_from_the_whole_file_unless_it_is_kept() {
+    let base = with_hidden_things();
+    assert!(extras(&open(&base)).hidden);
+    let gone = [
+        "NOBOX", "HIDES", "TIPTEXT", "COMMENT", "FARAWAY", "ORPHAN", "DIRECT", "LOOKS",
+    ];
+    let stay = ["visible", "remark", "answer", "(hides)"];
+    let marked = [letters(0, 6, 91.0)];
+    let new = redact(&base, &marked);
+    for word in gone {
+        assert!(!has(&new.bytes, word), "{word}");
+    }
+    for word in stay {
+        assert!(has(&new.bytes, word), "{word}");
+    }
+    assert_eq!(new.counts.hidden, 6, "{:?}", new.counts);
+    assert!(!extras(&open(&new.bytes)).hidden, "nothing is left to say");
+
+    let keep = RedactOptions {
+        keep_hidden: true,
+        ..RedactOptions::default()
+    };
+    let new = with(&base, &marked, &keep).unwrap();
+    for word in gone.iter().chain(&stay) {
+        assert!(has(&new.bytes, word), "{word}");
+    }
+    assert_eq!(new.counts.hidden, 0);
+}
+
+#[test]
+fn a_list_in_a_list_does_not_keep_a_removed_picture() {
+    let picture = "/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray \
+                   /BitsPerComponent 8";
+    let letter =
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] \
+                  /CharProcs << /a 9 0 R >> /Resources << /XObject << /Im 6 0 R >> >> \
+                  /Encoding << /Type /Encoding /Differences [97 /a] >> \
+                  /FirstChar 97 /LastChar 97 /Widths [10] >>";
+    let base = one_page(
+        "q 80 0 0 80 40 120 cm /Im Do Q /Fm Do BT /F3 10 Tf 300 20 Td (a) Tj ET",
+        "/XObject << /Im 6 0 R /Fm 7 0 R >> /Font << /F3 8 0 R >>",
+        "",
+        &[
+            stream(picture, "ABCDEFGHIJKLMNOP"),
+            // It names the picture twice, and draws neither.
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources \
+                 << /XObject << /Im 6 0 R /Same 10 0 R >> /Pattern << /P 11 0 R >> >>",
+                "/Pattern cs /P scn 0 0 1 rg 300 10 20 20 re f",
+            ),
+            letter.into(),
+            stream("", "10 0 0 0 10 10 d1 0 0 10 10 re f"),
+            stream(picture, "ABCDEFGHIJKLMNOP"),
+            stream(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] \
+                 /XStep 9 /YStep 9 /Resources << /XObject << /Im 6 0 R >> >>",
+                "/Im Do",
+            ),
+        ],
+    );
+    let new = redact(&base, &[area(41.0, 101.0, 38.0, 18.0)]);
+    assert!(!has(&new.bytes, "ABCD") && !new.elsewhere);
+}
+
+/// The same check as the fuzz target makes, on files that are the same each time.
+#[test]
+fn nothing_marked_is_left_in_files_made_at_random() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let (mut clean, mut refused) = (0, Vec::new());
+    for _ in 0..160 {
+        let data: Vec<u8> = (0..300)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        match check(&data) {
+            Came::Nothing => {}
+            Came::Clean => clean += 1,
+            Came::Refused(why) => refused.push(why),
+        }
+    }
+    // It must not pass because everything is refused.
+    assert!(clean > 0 && refused.is_empty(), "{clean} {refused:?}");
 }

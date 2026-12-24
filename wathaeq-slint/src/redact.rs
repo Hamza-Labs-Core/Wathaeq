@@ -281,11 +281,14 @@ impl Pen {
             let Extras {
                 outline,
                 attachments,
+                hidden,
             } = extras(&s.doc);
             ui.set_has_outline(outline);
             ui.set_has_attachments(attachments);
             ui.set_keep_outline(false);
             ui.set_keep_attachments(false);
+            ui.set_has_hidden(hidden);
+            ui.set_keep_hidden(false);
         }
         ui.set_report("".into());
         ui.set_open(true);
@@ -451,6 +454,7 @@ fn report(name: &str, done: &Redacted, options: &RedactOptions, had: Extras, rtl
         through,
         attachments,
         flat_pages,
+        hidden,
     } = done.counts;
     let kinds = [
         (letters, "letters", "الحروف"),
@@ -515,6 +519,11 @@ fn report(name: &str, done: &Redacted, options: &RedactOptions, had: Extras, rtl
         "حُذف أيضًا ما كان خارج الجزء الظاهر من هذه الصفحات.",
     );
     add(
+        hidden > 0,
+        &format!("Hidden form fields and comments that were removed or emptied: {hidden}."),
+        &format!("عدد الحقول والتعليقات المخفية التي حُذفت أو أُفرغت: {hidden}."),
+    );
+    add(
         done.elsewhere,
         "A removed picture or drawing is also used in another place of the file, where it stays.",
         "توجد صورة أو رسم مما حُذف في موضع آخر من الملف، وهو باقٍ هناك.",
@@ -543,6 +552,11 @@ fn report(name: &str, done: &Redacted, options: &RedactOptions, had: Extras, rtl
         had.attachments && options.keep_attachments,
         "Its attached files were kept and not searched.",
         "أُبقيت ملفاته المرفقة ولم تُفحص.",
+    );
+    add(
+        had.hidden && options.keep_hidden,
+        "Its hidden form fields and comments were kept and not searched.",
+        "أُبقيت حقوله وتعليقاته المخفية ولم تُفحص.",
     );
     text
 }
@@ -609,10 +623,24 @@ impl Maker {
             return Err(Some(refused(&RedactError::Nothing)));
         }
         let had = extras(&doc);
+        // Pages that were added since the bar was opened can bring more.
+        if had.outline && !ui.get_has_outline()
+            || had.attachments && !ui.get_has_attachments()
+            || had.hidden && !ui.get_has_hidden()
+        {
+            ui.set_has_outline(had.outline);
+            ui.set_has_attachments(had.attachments);
+            ui.set_has_hidden(had.hidden);
+            return Err(Some(failed(
+                "The file has more parts now that aren't searched. Choose which to keep, and try again. No file was made.",
+                "في الملف الآن أجزاء أخرى لا يُبحث فيها. اختر ما تريد إبقاءه ثم أعد المحاولة. لم يُنشأ أي ملف.",
+            )));
+        }
         let options = RedactOptions {
             // A choice counts only if it was on the screen.
             keep_outline: ui.get_keep_outline() && ui.get_has_outline(),
             keep_attachments: ui.get_keep_attachments() && ui.get_has_attachments(),
+            keep_hidden: ui.get_keep_hidden() && ui.get_has_hidden(),
             pictures,
             allow_decrypt: consent || protection.is_some(),
         };

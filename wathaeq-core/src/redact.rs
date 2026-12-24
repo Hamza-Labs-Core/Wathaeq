@@ -13,9 +13,11 @@
 
 mod cff;
 mod content;
+mod drawn;
 mod edge;
 mod flat;
 mod fonts;
+mod hidden;
 mod scrub;
 mod tidy;
 
@@ -29,7 +31,7 @@ use crate::writer::{
     inspect_pdf_base_xref, IncrementalWriter, PdfBuilder, PdfVal, SaveMode, SaveOptions,
 };
 use crate::Error;
-use content::{balanced, look, overlap, packed, tidied, Eraser, Seen, State};
+use content::{balanced, look, overlap, packed, Eraser, Seen, State};
 pub use flat::{DrawPage, PagePicture};
 use fonts::Loader;
 use hayro_interpret::kurbo::Rect as Area;
@@ -77,6 +79,8 @@ pub struct Counts {
     pub attachments: usize,
     /// Pages that became a picture.
     pub flat_pages: usize,
+    /// Form fields and comments in the whole file that nobody could see.
+    pub hidden: usize,
 }
 
 /// What the person decides before anything is removed.
@@ -86,6 +90,8 @@ pub struct RedactOptions {
     pub keep_outline: bool,
     /// Keep the attached files. They are not searched.
     pub keep_attachments: bool,
+    /// Keep form fields and comments that nobody can see. They are not searched.
+    pub keep_hidden: bool,
     /// Pages, from 0, that may become a picture because [`RedactError::Unreadable`] named them.
     pub pictures: BTreeSet<usize>,
     /// The new file of a locked one may be without a password.
@@ -99,6 +105,8 @@ pub struct Extras {
     pub outline: bool,
     /// It has attached files.
     pub attachments: bool,
+    /// It has form fields with a value, or comments, that nobody can see.
+    pub hidden: bool,
 }
 
 /// Looks for what [`Extras`] lists.
@@ -118,6 +126,8 @@ pub fn extras(doc: &Document) -> Extras {
     Extras {
         outline,
         attachments,
+        // What cannot be read may be there.
+        hidden: hidden::has_hidden(doc).unwrap_or(true),
     }
 }
 
@@ -242,6 +252,7 @@ impl EditSession {
         }
 
         let mut change = Change::new(&doc, &base)?;
+        change.hidden = !options.keep_hidden;
         let flat: BTreeSet<usize> = options
             .pictures
             .iter()
@@ -267,22 +278,36 @@ impl EditSession {
             let marked = marked.get(&page).map_or(&[][..], Vec::as_slice);
             let draw = draw.ok_or(RedactError::NotDrawn(page))?;
             change.flatten(page, &boxes, marked, draw)?;
+            change.removed.extend(drawn::all_on(&doc, page)?);
             change.counts.flat_pages += 1;
         }
         let touched: BTreeSet<usize> = marked.keys().chain(&flat).copied().collect();
-        change.tidy_other_pages(&touched)?;
+        change.conceal(&touched, &flat)?;
         change.leave_out(Keep {
             outline: options.keep_outline,
             attachments: options.keep_attachments,
         })?;
-        let removed = change.prints();
+        let removed = drawn::with_parts(&doc, &change.removed, &change.looks);
+        let mut prints = drawn::prints(&doc, &removed);
+        for val in change.builder.objects().values() {
+            // A mask that nothing was taken out of can be the same as before.
+            if let PdfVal::Stream { data, .. } = val {
+                prints.remove(&<[u8; 32]>::from(Sha256::digest(data)));
+            }
+        }
+        let gone: BTreeSet<u32> = removed.union(&change.unused).copied().collect();
         let counts = change.counts;
-        let bytes = change.write()?;
+        let mut bytes = change.write()?;
+        let mut changed = Document::open(bytes.clone(), limits)?;
+        if let Some(tidy) = drawn::tidy(&changed, &bytes, &gone, &prints)? {
+            changed = Document::open(tidy.clone(), limits)?;
+            bytes = tidy;
+        }
 
         // Written anew, so that the version before the change is not in the file.
-        let changed = Document::open(bytes.clone(), limits)?;
         let cleaned = fonts::clean(&doc, &changed, &bytes, &touched, &flat)?;
         bad.extend(cleaned.failed);
+        prints.extend(cleaned.letters);
         if !bad.is_empty() {
             return Err(RedactError::Unreadable(bad.into_iter().collect()));
         }
@@ -307,12 +332,8 @@ impl EditSession {
         if !bad.is_empty() {
             return Err(RedactError::Unreadable(bad.into_iter().collect()));
         }
-        let elsewhere = !removed.is_empty()
-            && new
-                .raw_pdf()
-                .objects()
-                .into_iter()
-                .any(|o| matches!(o, Object::Stream(s) if removed.contains(&print(&s))));
+        let first = touched.first().copied().unwrap_or(0);
+        let elsewhere = drawn::check(&new, &prints, &cleaned.files, first)?;
         let bytes = match self.protection() {
             Some(protection) => {
                 let mut edit = EditSession::try_from_document(new.into(), bytes)?;
@@ -339,6 +360,7 @@ fn check_page(old: &Document, new: &Document, page: usize, areas: Option<&[Area]
         let mut seen = Seen {
             areas: areas.unwrap_or_default(),
             visible: areas.map_or(all, |_| shown_part(raw)),
+            frames: Vec::new(),
             letters: Vec::new(),
         };
         look(
@@ -418,6 +440,17 @@ fn is_widget(dict: &PdfVal) -> bool {
     dict.dict_get(b"Subtype") == Some(&PdfVal::name(b"Widget")) || dict.dict_get(b"Rect").is_some()
 }
 
+/// Which annotations leave a page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Which {
+    /// Those in an area, and those that nobody can see.
+    Marked,
+    /// Only those that nobody can see.
+    Hidden,
+    /// All, but a value that has a box elsewhere stays.
+    All,
+}
+
 /// One revision that takes things out.
 struct Change<'a> {
     doc: &'a Document,
@@ -429,6 +462,10 @@ struct Change<'a> {
     gens: std::collections::HashMap<u32, u16>,
     removed: BTreeSet<u32>,
     unused: BTreeSet<u32>,
+    /// What removed annotations look like.
+    looks: BTreeSet<u32>,
+    /// What nobody can see goes as well.
+    hidden: bool,
     counts: Counts,
     names: usize,
 }
@@ -447,6 +484,8 @@ impl<'a> Change<'a> {
             info,
             removed: BTreeSet::new(),
             unused: BTreeSet::new(),
+            looks: BTreeSet::new(),
+            hidden: false,
             counts: Counts::default(),
             names: 0,
         })
@@ -507,6 +546,7 @@ impl<'a> Change<'a> {
             counts: &mut self.counts,
             removed: &mut self.removed,
             unused: &mut self.unused,
+            paints: BTreeMap::new(),
             refused: &refused,
             names: self.names,
             line: None,
@@ -539,27 +579,29 @@ impl<'a> Change<'a> {
         if let Some(resources) = resources {
             dict.dict_set(b"Resources", resources);
         }
-        self.erase_annotations(page, areas, &mut dict, false)?;
+        self.erase_annotations(page, areas, &mut dict, Which::Marked)?;
         self.put(id, gen, dict);
         Ok(())
     }
 
-    /// Comments, links and fields that reach into an area go whole, with their replies. With
-    /// `all` the others leave the page as well, but a value that has a box elsewhere stays.
+    /// Comments, links and fields that reach into an area go whole, with their replies. True when
+    /// any did.
     fn erase_annotations(
         &mut self,
         page: usize,
         areas: &[Area],
         dict: &mut PdfVal,
-        all: bool,
-    ) -> Outcome<()> {
+        which: Which,
+    ) -> Outcome<bool> {
+        let all = which == Which::All;
         let (raw, _) = self.page(page)?;
         let Some(annots) = raw.raw().get::<Array<'_>>(b"Annots") else {
-            return Ok(());
+            return Ok(false);
         };
         let visible = shown_part(raw);
         let mut hit = BTreeSet::new();
         let mut outside = BTreeSet::new();
+        let mut hidden = BTreeSet::new();
         let mut items = Vec::new();
         for (index, item) in annots.raw_iter().enumerate() {
             let annot = match &item {
@@ -569,7 +611,14 @@ impl<'a> Change<'a> {
             };
             let kind = annot.as_ref().and_then(|a| a.get::<Name<'_>>(b"Subtype"));
             let rect = annot.as_ref().and_then(|a| a.get::<[f64; 4]>(b"Rect"));
-            if let Some(r) = rect.filter(|_| kind.as_deref() != Some(b"Popup")) {
+            let widget = kind.as_deref() == Some(b"Widget");
+            let popup = kind.as_deref() == Some(b"Popup");
+            // The boxes of the form with a number are looked at with their fields.
+            let looks = !popup && !(widget && matches!(item, MaybeRef::Ref(_)));
+            if self.hidden && looks && annot.as_ref().is_some_and(hidden::is_hidden) {
+                hit.insert(index);
+                hidden.insert(index);
+            } else if let Some(r) = rect.filter(|_| !popup && which != Which::Hidden) {
                 let r = Area::from_points((r[0], r[1]), (r[2], r[3]));
                 // One without a size is never shown, and only holds a signature.
                 let sized = r.width() > 0.0 && r.height() > 0.0;
@@ -580,20 +629,25 @@ impl<'a> Change<'a> {
                     outside.insert(index);
                 }
             }
-            let widget = kind.as_deref() == Some(b"Widget");
             items.push((
                 convert_maybe_ref_preserving(item, 0, self.limits.max_depth)?,
                 widget,
+                annot,
             ));
         }
         if hit.is_empty() && !all {
-            return Ok(());
+            return Ok(false);
         }
         let gone = with_followers(self.doc, page, &hit);
         let mut kept = Vec::new();
         let mut fields = Vec::new();
         let mut owners = BTreeSet::new();
-        for (index, (val, widget)) in items.into_iter().enumerate() {
+        for (index, (val, widget, annot)) in items.into_iter().enumerate() {
+            if all || gone.contains(&index) {
+                if let Some(annot) = &annot {
+                    self.note_look_of(annot);
+                }
+            }
             if !gone.contains(&index) {
                 match val {
                     PdfVal::Ref(n, g) if all && widget => fields.push((n, g)),
@@ -602,7 +656,13 @@ impl<'a> Change<'a> {
                 }
                 continue;
             }
-            if outside.contains(&index) {
+            if hidden.contains(&index) {
+                self.counts.hidden += 1;
+                if widget {
+                    // Its field stays if it has another box.
+                    continue;
+                }
+            } else if outside.contains(&index) {
                 self.counts.outside += 1;
             } else if widget {
                 self.counts.fields += 1;
@@ -636,7 +696,7 @@ impl<'a> Change<'a> {
             let button = self.is_button(n, g)?;
             self.counts.emptied += usize::from(self.empty(n, g, button, 0)?);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The part of the form that holds the value of a box: the field itself, or what is above it.
@@ -701,6 +761,7 @@ impl<'a> Change<'a> {
             }
         } else if boxes {
             dict.dict_remove(b"AP");
+            self.note_look(id, gen);
         }
         let kids = self.without(dict.dict_get(b"Kids"), id)?;
         self.put(id, gen, dict);
@@ -844,31 +905,6 @@ impl<'a> Change<'a> {
         Ok(())
     }
 
-    /// Pages often share one list of pictures. A page that lists a removed one without showing it
-    /// would keep it in the file.
-    fn tidy_other_pages(&mut self, changed: &BTreeSet<usize>) -> Outcome<()> {
-        let gone: BTreeSet<u32> = self.removed.union(&self.unused).copied().collect();
-        if gone.is_empty() {
-            return Ok(());
-        }
-        for page in 0..self.doc.page_count() {
-            if changed.contains(&page) {
-                continue;
-            }
-            let (raw, (id, gen)) = self.page(page)?;
-            let data = raw.page_stream().unwrap_or_default();
-            // A page that is too long to be read stays as it is, and the check at the end says so.
-            let Ok(Some(resources)) = tidied(data, raw.resources(), &gone, self.limits) else {
-                continue;
-            };
-            if let Some(mut dict) = self.dict(id, gen)? {
-                dict.dict_set(b"Resources", resources);
-                self.put(id, gen, dict);
-            }
-        }
-        Ok(())
-    }
-
     /// A dictionary that can be an object of its own.
     fn resolved(&self, val: Option<&PdfVal>) -> Outcome<Option<PdfVal>> {
         match val {
@@ -876,21 +912,6 @@ impl<'a> Change<'a> {
             Some(val @ PdfVal::Dict(_)) => Ok(Some(val.clone())),
             _ => Ok(None),
         }
-    }
-
-    /// What the removed pictures and drawings look like in the file.
-    fn prints(&self) -> HashSet<[u8; 32]> {
-        self.doc
-            .raw_pdf()
-            .objects()
-            .into_iter()
-            .filter_map(|o| match o {
-                Object::Stream(s) if self.removed.contains(&s.obj_id().obj_number) => {
-                    Some(print(&s))
-                }
-                _ => None,
-            })
-            .collect()
     }
 
     fn write(mut self) -> Outcome<Vec<u8>> {

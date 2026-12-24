@@ -5,8 +5,9 @@
 //! that does not depend on the text, and the text is written with the new numbers.
 
 use super::cff;
-use super::content::{packed, parse, reach, string_of, tables, use_of, Kind, Op, Used};
-use super::{Change, RedactError};
+use super::content::{packed, parse, reach, string_of, tables, Kind, Op, Used};
+use super::drawn;
+use super::{print, Change, RedactError};
 use crate::document::Document;
 use crate::limits::Limits;
 use crate::writer::{convert_dict_preserving_refs, convert_maybe_ref_preserving, PdfVal};
@@ -449,6 +450,10 @@ pub(super) struct Cleaned {
     pub(super) pages: BTreeSet<usize>,
     /// The pages with a font that cannot be changed safely.
     pub(super) failed: BTreeSet<usize>,
+    /// The prints of the old files of the fonts. None of them may stay.
+    pub(super) files: HashSet<[u8; 32]>,
+    /// The same of single letters that are drawn by the file. They may, if another font has them.
+    pub(super) letters: HashSet<[u8; 32]>,
 }
 
 /// Takes the letters that nobody uses any more out of every font that lost text between `old`
@@ -468,7 +473,13 @@ pub(super) fn clean(
     for (key, used) in &before.fonts {
         match key {
             Key::Numbered(n) => {
-                if after.fonts.get(key).map_or(0, |u| u.count) != used.count {
+                // A drawing that is shown twice has its letters once here, and its two copies have
+                // them twice, so the number of letters alone can be the same by chance.
+                let same = after
+                    .fonts
+                    .get(key)
+                    .is_some_and(|u| u.count == used.count && u.codes == used.codes);
+                if !same && used.count > 0 {
                     lost.insert(*n);
                 }
             }
@@ -497,6 +508,30 @@ pub(super) fn clean(
     let related = related(&numbered, lost);
     let mut change = Change::new(now, bytes)?;
     let mut codes: BTreeMap<u32, Codes> = BTreeMap::new();
+    for n in related.keys() {
+        let Some(font) = numbered.get(n) else {
+            continue;
+        };
+        done.files.extend(font_file(font).map(|f| print(&f)));
+        if let Some(letters) = font.get::<Dict<'_>>(b"CharProcs") {
+            let used = after.fonts.get(&Key::Numbered(*n));
+            let kept: HashSet<_> = used.map_or_else(HashSet::new, |u| {
+                let font = u.font.as_ref();
+                let of = |code: &CharCode| match font?.glyph(font?.map_code(*code), *code) {
+                    FontGlyph::Type3(g) => g.program().map(|p| p.obj_id()),
+                    FontGlyph::Outline(_) => None,
+                };
+                u.codes.iter().filter_map(of).collect()
+            });
+            for name in letters.keys() {
+                if let Some(letter) = letters.get::<Stream<'_>>(&name) {
+                    if !kept.contains(&letter.obj_id()) {
+                        done.letters.insert(print(&letter));
+                    }
+                }
+            }
+        }
+    }
     for (n, id) in &related {
         let gen = crate::writer::checked_pdf_gen(id.gen_number)?;
         let used = after.fonts.get(&Key::Numbered(*n));
@@ -585,6 +620,19 @@ pub(super) fn clean(
     }
     done.bytes = Some(change.write()?);
     Ok(done)
+}
+
+/// Whether another font is shown in the place of one that the file holds, on this page. Its
+/// letters can be others than those the person sees in another app.
+pub(super) fn stands_in(doc: &Document, page: usize) -> bool {
+    let walk = Walk::of(doc, None);
+    let unread = walk.unread.contains(&page);
+    walk.fonts.values().any(|used| {
+        let here = used.pages.contains(&page) || unread && used.listed.contains(&page);
+        let about = descriptor(&used.dict);
+        let holds = about.is_some_and(|d| FILES.iter().any(|k| d.contains_key(k)));
+        here && holds && walk.loader.own(&used.dict).is_none()
+    })
 }
 
 /// Every font of the file that has a number.
@@ -989,6 +1037,9 @@ fn drawn_letters(
             b"FontDescriptor",
         ],
     )?;
+    let own = used.dict.get::<Dict<'_>>(b"Resources").map(Resources::new);
+    let none = Resources::new(Dict::empty());
+    let res = own.as_ref().unwrap_or(&none);
     let mut procs = Vec::new();
     let mut widths = Vec::new();
     let mut names = Used::new();
@@ -1011,16 +1062,16 @@ fn drawn_letters(
         let Ok(data) = program.decoded_data() else {
             return Ok(None);
         };
-        names.extend(parse(&data, limits)?.iter().filter_map(use_of));
+        names.extend(drawn::used(&parse(&data, limits)?, res, limits)?);
     }
     // Letters made of letters of another font, which may be the last ones that use those.
     if names.iter().any(|(kind, _)| *kind == Kind::Font) {
         return Ok(None);
     }
-    if let Some(res) = used.dict.get::<Dict<'_>>(b"Resources").map(Resources::new) {
-        reach(&mut names, &res, limits)?;
+    if own.is_some() {
+        reach(&mut names, res, limits)?;
         let mut lists = Vec::new();
-        for (key, list, kind) in tables(&res) {
+        for (key, list, kind) in tables(res) {
             let mut list = convert_dict_preserving_refs(list, limits.max_depth, &[])?;
             if let Some(entries) = list.dict_entries_mut() {
                 entries.retain(|(name, _)| kind.keeps(name, &names));

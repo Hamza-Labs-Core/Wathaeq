@@ -287,6 +287,7 @@ pub(super) fn scrub(val: &mut PdfVal, places: &Places<'_>) -> bool {
     ]
     .iter()
     .any(|k| val.dict_get(k).is_some());
+    let page = is(val, b"Type", b"Page");
     let file = [b"F".as_slice(), b"UF", b"Type"]
         .iter()
         .any(|k| val.dict_get(k).is_some());
@@ -300,6 +301,8 @@ pub(super) fn scrub(val: &mut PdfVal, places: &Places<'_>) -> bool {
         b"AA" => !places.is_dict_of(val, &EVENTS),
         b"StructParent" | b"StructParents" => !matches!(val, PdfVal::Int(_)),
         b"SE" => !shown,
+        // The order of reading through several pages, and what a printer notes about each.
+        b"B" | b"DPart" => !page,
         // Notes and small pictures that other apps left there. They can repeat all of it.
         b"PieceInfo" => false,
         b"Metadata" | b"Thumb" | b"LastModified" | b"OPI" | b"Alternates" | b"Ref" => !typed,

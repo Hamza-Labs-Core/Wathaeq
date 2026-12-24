@@ -600,6 +600,43 @@ fn apply(
             image,
         );
     }
+    box_edges(p, &layers, output.as_chunks_mut::<4>().0, w, sx);
+}
+
+/// A black box says that something was taken out, and on dark paper it can hardly be seen. It gets
+/// a thin light edge there. Only on the screen: the file and what is made from it stay as they are.
+fn box_edges(p: Paper, layers: &[Layer], output: &mut [Pixel], w: usize, scale: f32) {
+    if relative(p.page, [0; 3]) >= 3. {
+        return;
+    }
+    let mut line = p.page;
+    while contrast(line, p.page) < 3. {
+        line = line.map(|c| c.saturating_add(4));
+    }
+    let line = opaque(line);
+    // Smaller ones are letters and lines made of shapes.
+    let least = (4. * scale) as usize;
+    let within = |l: &Layer, of: &Layer| {
+        l.left < of.right && l.right > of.left && l.top < of.bottom && l.bottom > of.top
+    };
+    for (i, b) in layers.iter().enumerate() {
+        let black = matches!(b.paint, SourcePaint::Fill([0, 0, 0]));
+        if !black || b.right - b.left < least || b.bottom - b.top < least {
+            continue;
+        }
+        // Something on it means that it is a part of the design.
+        if layers[i + 1..].iter().any(|l| within(l, b)) {
+            continue;
+        }
+        for y in b.top..b.bottom {
+            let row = &mut output[y * w + b.left..y * w + b.right];
+            if y == b.top || y + 1 == b.bottom {
+                row.fill(line);
+            } else if let [first, .., last] = row {
+                (*first, *last) = (line, line);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -654,6 +691,44 @@ mod tests {
                 *px = opaque(mark);
             }
             assert!(pixels(&raster).as_bytes() == raster);
+        }
+    }
+
+    #[test]
+    fn a_black_box_has_a_light_edge_on_dark_paper_only() {
+        let fill = |left, right, rgb| Layer {
+            left,
+            right,
+            top: 10,
+            bottom: 30,
+            paint: SourcePaint::Fill(rgb),
+            mapped: [0; 3],
+        };
+        let text = Layer {
+            paint: SourcePaint::Text([255; 3]),
+            ..fill(72, 78, [0; 3])
+        };
+        let layers = [
+            fill(10, 40, [0; 3]),
+            fill(45, 47, [0; 3]),
+            fill(50, 65, [9, 0, 0]),
+            fill(70, 90, [0; 3]),
+            text,
+        ];
+        for (name, page) in [("dark", [0x1e; 3]), ("light", [255; 3])] {
+            let mut p = theme(1).unwrap();
+            p.page = page;
+            let mut pixels = vec![[0u8, 0, 0, 255]; 100 * 40];
+            box_edges(p, &layers, &mut pixels, 100, 1.);
+            let changed = pixels.iter().filter(|c| c[..3] != [0; 3]).count();
+            // Two rows of 30 and two columns of 18, on the first box alone.
+            let wanted = if name == "dark" { 96 } else { 0 };
+            assert_eq!(changed, wanted, "{name}");
+            if name == "dark" {
+                let at = |x: usize, y: usize| pixels[y * 100 + x];
+                assert!(at(10, 10) == at(39, 29) && at(20, 20) == [0, 0, 0, 255]);
+                assert!(contrast([at(10, 10)[0]; 3], page) >= 3.);
+            }
         }
     }
 

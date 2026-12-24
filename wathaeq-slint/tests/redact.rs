@@ -318,7 +318,7 @@ const FRAME: &str = "0 0 1 rg BT /F1 20 Tf 7 Tr 40 200 Td (SECRET kept) Tj ET 0 
 fn unclear(content: &str) -> Vec<u8> {
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R \
-         /Names << /EmbeddedFiles << /Names [(a) 7 0 R] >> >> >>"
+         /Names << /EmbeddedFiles << /Names [(a) 7 0 R] >> >> /AcroForm << /Fields [9 0 R] >> >>"
             .to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources \
@@ -333,6 +333,7 @@ fn unclear(content: &str) -> Vec<u8> {
         "<< /Title (HEADING) /Parent 5 0 R /Dest [3 0 R /Fit] >>".into(),
         "<< /Type /Filespec /F (name.txt) /EF << /F 8 0 R >> >>".into(),
         "<< /Type /EmbeddedFile /Length 6 >>\nstream\nSECRET\nendstream".into(),
+        "<< /FT /Tx /T (none) /V (SECRET) >>".into(),
     ];
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut table = String::from("0000000000 65535 f \n");
@@ -366,10 +367,14 @@ fn what_is_left_out_is_said_before_and_a_picture_needs_a_yes() {
             settle(ui.window());
             let outline = say("Keep the outline", "إبقاء الفهرس");
             let attached = say("Keep the attached files", "إبقاء الملفات المرفقة");
+            let hidden = say(
+                "Keep hidden form fields and comments",
+                "إبقاء الحقول والتعليقات المخفية",
+            );
             assert!(named(&ui, outline).is_none(), "nothing is marked yet");
             red.invoke_add_area(0, 35., 85., 80., 110.);
             settle(ui.window());
-            for label in [outline, attached] {
+            for label in [outline, attached, hidden] {
                 let tick = named(&ui, label).unwrap();
                 assert_eq!(tick.accessible_checked(), Some(false), "{label}");
             }
@@ -406,12 +411,13 @@ fn what_is_left_out_is_said_before_and_a_picture_needs_a_yes() {
             let doc = open(std::fs::read(&new).unwrap());
             assert_eq!(text(&doc), "");
             let kept = wathaeq_core::redact::extras(&doc);
-            assert!(kept.outline && !kept.attachments);
+            assert!(kept.outline && !kept.attachments && !kept.hidden);
             let report = red.get_report();
             for part in [
                 say("Pages that are pictures now: 1", "صارت صورًا: 1"),
                 say("outline was kept", "أُبقي فهرسه"),
                 say("attached files: 1", "الملفات المرفقة: 1"),
+                say("removed or emptied: 1", "حُذفت أو أُفرغت: 1"),
             ] {
                 assert!(report.contains(part), "{report}");
             }

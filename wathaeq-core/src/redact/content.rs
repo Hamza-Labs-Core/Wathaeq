@@ -5,6 +5,7 @@
 //! and the rest is written again. Where letters go, what stays beside them says itself where it is,
 //! on a whole point: a gap as wide as each letter would give the word away.
 
+use super::drawn::{self, Colours, Paints};
 use super::edge;
 use super::fonts::Loader;
 use super::tidy::{cut, short, tidy, Line, Pen, Piece};
@@ -27,7 +28,7 @@ use hayro_syntax::content::{TypedIter, UntypedIter};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Stream};
 use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 type Outcome<T> = std::result::Result<T, RedactError>;
 
@@ -219,6 +220,8 @@ pub(super) struct Changed {
     draws: bool,
     used: Used,
     added: Vec<(Kind, Vec<u8>, PdfVal)>,
+    /// Whether it is painted with the colours from before it.
+    paints: Paints,
 }
 
 #[derive(Clone)]
@@ -237,6 +240,8 @@ pub(super) struct State {
     leading: f64,
     pub(super) rise: f64,
     mode: f64,
+    /// The letters are drawings of the file itself.
+    type3: bool,
     line_width: f64,
     miter: f64,
     dashed: bool,
@@ -262,6 +267,7 @@ impl Default for State {
             leading: 0.0,
             rise: 0.0,
             mode: 0.0,
+            type3: false,
             line_width: 1.0,
             miter: 10.0,
             dashed: false,
@@ -305,6 +311,8 @@ pub(super) struct Eraser<'a, 'b> {
     pub(super) removed: &'b mut BTreeSet<u32>,
     /// The objects that a changed stream listed and does not use any more.
     pub(super) unused: &'b mut BTreeSet<u32>,
+    /// Which colours the new pictures and drawings are painted with, by number.
+    pub(super) paints: BTreeMap<u32, Paints>,
     /// Pictures too large to be opened.
     pub(super) refused: &'b HashSet<u32>,
     pub(super) names: usize,
@@ -495,6 +503,7 @@ impl<'a> Eraser<'a, '_> {
                             Some(PdfVal::Name(name)) => res.fonts.get::<Dict<'a>>(name),
                             _ => None,
                         };
+                        state.type3 = font.as_ref().is_some_and(is_type3);
                         state.unsure = !font.is_some_and(|f| self.fonts.sure(&f));
                     }
                     pen.set(op);
@@ -524,6 +533,23 @@ impl<'a> Eraser<'a, '_> {
         }
 
         let out = tidy(out, &touched);
+        // A pattern that is only set would stay in the file without being seen.
+        let new: BTreeMap<Vec<u8>, Paints> = added
+            .iter()
+            .filter(|(kind, ..)| *kind == Kind::XObject)
+            .filter_map(|(_, name, val)| {
+                Some((name.clone(), *self.paints.get(&val.as_ref_num()?)?))
+            })
+            .collect();
+        let ink = drawn::Ink {
+            mode: start.mode as i64,
+            drawn: start.type3,
+        };
+        let painted = Colours::new(self.limits)
+            .of(&out, res, ink, &new, depth)
+            .map_err(|_| RedactError::Unreadable(vec![self.page]))?;
+        let used = drawn::used_with(&out, &painted);
+        let out = drawn::strip(out, &painted);
         let mut content = Vec::with_capacity(data.len());
         for op in &out {
             op.write(&mut content);
@@ -531,8 +557,9 @@ impl<'a> Eraser<'a, '_> {
         Ok(Some(Changed {
             content,
             draws: out.iter().any(Op::draws),
-            used: out.iter().filter_map(use_of).collect(),
+            used,
             added,
+            paints: painted.inherited,
         }))
     }
 
@@ -593,7 +620,6 @@ impl<'a> Eraser<'a, '_> {
         }
         let mut probe = Probe {
             areas: self.areas,
-            visible: self.visible,
             runs: Vec::with_capacity(texts),
             on: false,
         };
@@ -657,7 +683,10 @@ impl<'a> Eraser<'a, '_> {
             .copied()
             .collect();
         let lengths = code_lengths(&all, &letters).ok_or(unreadable.clone())?;
-        let gone = |l: &Letter| l.hit || l.outside;
+        // What a frame hides was not seen by the person who marked the page.
+        let window = self.window(state);
+        let outside = |l: &Letter| !l.hit && !l.place.is_in(&[window]);
+        let gone = |l: &Letter| l.hit || outside(l);
         let cuts = letters.iter().any(gone);
         if !cuts && !pen.own && !pen.follows(first.at, state) {
             pen.flush(out);
@@ -761,8 +790,9 @@ impl<'a> Eraser<'a, '_> {
             .iter()
             .map(|sub| state.ctm * sub.path.clone())
             .collect();
+        let window = self.window(state);
         let judge = |path: &BezPath, half, fills, tiled| {
-            verdict(path, self.areas, &self.visible, half, fills, tiled)
+            verdict(path, self.areas, &window, half, fills, tiled)
         };
         if !paints && clip.is_none() {
             // It means nothing, but it is written there.
@@ -959,8 +989,13 @@ impl<'a> Eraser<'a, '_> {
     fn shade(&mut self, op: &Op, res: &Resources<'a>, state: &State) -> bool {
         const ALL: Rect = Rect::new(-1e7, -1e7, 1e7, 1e7);
         let region = state.clip.unwrap_or(ALL);
-        if !overlap(&region, &self.visible) {
+        let number = op
+            .called()
+            .and_then(|name| res.shadings.get_ref(name))
+            .map(|r| r.obj_number);
+        if !shows(&region, &self.visible) {
             self.counts.outside += 1;
+            self.removed.extend(number);
             return true;
         }
         if !self.areas.iter().any(|a| overlap(&region, a)) {
@@ -976,7 +1011,15 @@ impl<'a> Eraser<'a, '_> {
         }
         self.counts.drawings += 1;
         self.counts.whole_drawings += usize::from(!inside);
+        self.removed.extend(number);
         true
+    }
+
+    /// The part of the page where something drawn now can be seen.
+    fn window(&self, state: &State) -> Rect {
+        state
+            .clip
+            .map_or(self.visible, |c| c.intersect(self.visible))
     }
 
     fn form(
@@ -1040,6 +1083,8 @@ impl<'a> Eraser<'a, '_> {
                 draws: true,
                 used: Used::new(),
                 added: Vec::new(),
+                // Nobody looked, so both.
+                paints: (true, true),
             },
         };
         // An empty mask still hides everything, but an empty drawing is nothing.
@@ -1067,6 +1112,7 @@ impl<'a> Eraser<'a, '_> {
         let id = self
             .builder
             .try_add_object(packed(dict, changed.content, self.limits))?;
+        self.paints.insert(id, changed.paints);
         self.removed.insert(object.obj_id().obj_number);
         Ok(Picture::Replace(id))
     }
@@ -1103,6 +1149,7 @@ impl<'a> Eraser<'a, '_> {
             let font = dict
                 .get::<Array<'a>>(b"Font")
                 .and_then(|a| a.iter::<Dict<'a>>().next());
+            state.type3 = font.as_ref().is_some_and(is_type3);
             state.unsure = !font.is_some_and(|f| self.fonts.sure(&f));
         }
         if let Some(m) = dict.get::<f64>(b"ML") {
@@ -1152,7 +1199,7 @@ impl<'a> Eraser<'a, '_> {
     ) -> Outcome<Picture> {
         if id.is_some_and(|id| self.refused.contains(&id)) {
             let r = state.ctm.transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0));
-            if !overlap(&r, &self.visible) {
+            if !shows(&r, &self.window(state)) {
                 self.counts.outside += 1;
                 return Ok(Picture::Remove);
             }
@@ -1181,7 +1228,7 @@ impl<'a> Eraser<'a, '_> {
     ) -> Outcome<Picture> {
         let unit = Rect::new(0.0, 0.0, 1.0, 1.0);
         let shown = state.ctm.transform_rect_bbox(unit);
-        if !overlap(&shown, &self.visible) {
+        if !shows(&shown, &self.window(state)) {
             self.counts.outside += 1;
             return Ok(Picture::Remove);
         }
@@ -1232,11 +1279,10 @@ impl<'a> Eraser<'a, '_> {
         if blanked == image.width as usize * image.height as usize {
             return Ok(Picture::Remove);
         }
-        Ok(Picture::Replace(image.store(
-            photo,
-            self.builder,
-            self.limits,
-        )?))
+        let paints = (image.stencil, false);
+        let id = image.store(photo, self.builder, self.limits)?;
+        self.paints.insert(id, paints);
+        Ok(Picture::Replace(id))
     }
 
     /// The resources of a changed stream, without what it no longer uses.
@@ -1290,40 +1336,6 @@ pub(super) fn tables<'r, 'a>(res: &'r Resources<'a>) -> [Table<'r, 'a>; 7] {
     ]
 }
 
-/// The resources of a page that lists a removed object without drawing it, or `None` when there
-/// is nothing to tidy.
-pub(super) fn tidied(
-    data: &[u8],
-    res: &Resources<'_>,
-    gone: &BTreeSet<u32>,
-    limits: Limits,
-) -> Result<Option<PdfVal>> {
-    let is_gone = |val: &PdfVal| val.as_ref_num().is_some_and(|n| gone.contains(&n));
-    let lists = tables(res).iter().any(|(_, dict, _)| {
-        dict.keys().any(|k| {
-            dict.get_ref(&k)
-                .is_some_and(|r| gone.contains(&r.obj_number))
-        })
-    });
-    if !lists {
-        return Ok(None);
-    }
-    let mut used: Used = parse(data, limits)?.iter().filter_map(use_of).collect();
-    reach(&mut used, res, limits)?;
-    let mut changed = false;
-    let mut out = Vec::new();
-    for (key, dict, kind) in tables(res) {
-        let mut table = convert_dict_preserving_refs(dict, limits.max_depth, &[])?;
-        if let Some(entries) = table.dict_entries_mut() {
-            let before = entries.len();
-            entries.retain(|(name, val)| kind.keeps(name, &used) || !is_gone(val));
-            changed |= entries.len() != before;
-        }
-        out.push((key.to_vec(), table));
-    }
-    Ok(changed.then_some(PdfVal::Dict(out)))
-}
-
 pub(super) fn use_of(op: &Op) -> Option<(Kind, Vec<u8>)> {
     let kind = match op.name.as_slice() {
         b"Do" => Kind::XObject,
@@ -1341,6 +1353,11 @@ pub(super) fn use_of(op: &Op) -> Option<(Kind, Vec<u8>)> {
             let color = dict.dict_get(b"CS").or(dict.dict_get(b"ColorSpace"));
             return match color {
                 Some(PdfVal::Name(name)) => Some((Kind::Color, name.clone())),
+                // A list of colours that are numbers in another space.
+                Some(PdfVal::Array(items)) => match items.get(1) {
+                    Some(PdfVal::Name(name)) => Some((Kind::Color, name.clone())),
+                    _ => None,
+                },
                 _ => None,
             };
         }
@@ -1381,7 +1398,7 @@ pub(super) fn reach(used: &mut Used, res: &Resources<'_>, limits: Limits) -> Res
             let data = stream
                 .decoded_data()
                 .map_err(|_| Error::InvalidPdf("a drawing cannot be read".into()))?;
-            for one in parse(&data, limits)?.iter().filter_map(use_of) {
+            for one in drawn::used(&parse(&data, limits)?, res, limits)? {
                 if used.insert(one.clone()) {
                     todo.push(one);
                 }
@@ -1434,6 +1451,10 @@ fn follow(state: &mut State, op: &Op, res: &Resources<'_>) {
         b"SCN" => state.stroke_tile = tile(op, res),
         _ => {}
     }
+}
+
+fn is_type3(font: &Dict<'_>) -> bool {
+    font.contains_key(b"CharProcs")
 }
 
 /// The number of a pattern that can draw anything, or 0 when it has none.
@@ -1560,7 +1581,7 @@ fn verdict(
         return Verdict::Keep;
     }
     let bounds = path.bounding_box().inflate(half, half);
-    if !overlap(&bounds, visible) {
+    if !shows(&bounds, visible) {
         return Verdict::Outside;
     }
     if areas.iter().any(|a| contains(a, &bounds)) {
@@ -1636,6 +1657,14 @@ pub(super) fn overlap(r: &Rect, area: &Rect) -> bool {
     reach(r.x0, r.x1, area.x0, area.x1) && reach(r.y0, r.y1, area.y0, area.y1)
 }
 
+/// Whether some of it can be seen in `window`, which can be as thin as a line.
+fn shows(r: &Rect, window: &Rect) -> bool {
+    let reach = |low: f64, high: f64, from: f64, to: f64| {
+        high.min(to) - low.max(from) >= (0.25 * (high - low)).min(0.3).min(0.5 * (to - from))
+    };
+    reach(r.x0, r.x1, window.x0, window.x1) && reach(r.y0, r.y1, window.y0, window.y1)
+}
+
 /// How many bytes each letter's code has.
 fn code_lengths(bytes: &[u8], letters: &[Letter]) -> Option<Vec<usize>> {
     let value = |code: &[u8]| code.iter().fold(0u32, |v, b| v << 8 | u32::from(*b));
@@ -1676,8 +1705,7 @@ struct Letter {
     at: Point,
     vertical: bool,
     hit: bool,
-    /// Not in the part of the page that is shown.
-    outside: bool,
+    place: Place,
 }
 
 /// Runs a content stream through the interpreter.
@@ -1774,53 +1802,68 @@ impl<'a> Device<'a> for Ink {
     fn pop_transparency_group(&mut self) {}
 }
 
-/// Some of the letter's ink, or the place of a letter without ink, is in an area.
-pub(super) fn letter_hit<'a>(
-    glyph: &PositionedGlyph<'a>,
-    page: Affine,
-    paint: &Paint<'a>,
-    areas: &[Rect],
-) -> bool {
+/// Where a letter is on the page.
+struct Place {
+    ink: Option<Rect>,
+    /// For a letter without ink.
+    cell: Rect,
+}
+
+impl Place {
+    fn is_in(&self, areas: &[Rect]) -> bool {
+        let within = |r: &Rect| {
+            let mut areas = areas.iter().filter(|a| a.area() > 0.0);
+            areas.any(|a| shows(r, a))
+        };
+        self.ink.as_ref().is_some_and(within) || within(&self.cell)
+    }
+
+    /// Some of its ink, or of its place, is in an area.
+    fn is_hit(&self, areas: &[Rect]) -> bool {
+        let within = |r: &Rect| areas.iter().any(|a| overlap(r, a));
+        self.ink.as_ref().is_some_and(within) || within(&self.cell)
+    }
+}
+
+fn place_of<'a>(glyph: &PositionedGlyph<'a>, page: Affine, paint: &Paint<'a>) -> Place {
     let mut ink = Ink::default();
     ink.letter(glyph, page, paint);
-    if ink
-        .0
-        .is_some_and(|ink| areas.iter().any(|a| overlap(&ink, a)))
-    {
-        return true;
-    }
     let width = f64::from(width_of(glyph));
     let cell = match (&**glyph, ink.0) {
         // Drawn by the file itself, and nobody can say what.
         (Glyph::Type3(_), None) => Rect::new(0.0, -200.0, width, 900.0),
         _ => Rect::new(width * 0.2, 50.0, width * 0.8, 550.0),
     };
-    let cell = (page * glyph.transform()).transform_rect_bbox(cell);
-    areas.iter().any(|a| overlap(&cell, a))
+    Place {
+        ink: ink.0,
+        cell: (page * glyph.transform()).transform_rect_bbox(cell),
+    }
 }
 
 struct Probe<'p> {
     areas: &'p [Rect],
-    visible: Rect,
     runs: Vec<Option<Vec<Letter>>>,
     on: bool,
 }
 
 impl<'a> Device<'a> for Probe<'_> {
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
-        let (areas, visible) = (self.areas, self.visible);
+        let areas = self.areas;
         let vertical = run.writing_mode() != Default::default();
         // Filled and outlined text comes twice.
         if let Some(slot @ None) = self.runs.last_mut().filter(|_| self.on) {
             *slot = Some(
                 run.glyphs()
                     .iter()
-                    .map(|g| Letter {
-                        code: g.char_code(),
-                        at: g.transform() * Point::ZERO,
-                        vertical,
-                        hit: letter_hit(g, props.transform, &props.paint, areas),
-                        outside: !letter_hit(g, props.transform, &props.paint, &[visible]),
+                    .map(|g| {
+                        let place = place_of(g, props.transform, &props.paint);
+                        Letter {
+                            code: g.char_code(),
+                            at: g.transform() * Point::ZERO,
+                            vertical,
+                            hit: place.is_hit(areas),
+                            place,
+                        }
                     })
                     .collect(),
             );
@@ -1864,6 +1907,9 @@ pub(super) struct Drawn {
 pub(super) struct Seen<'p> {
     pub(super) areas: &'p [Rect],
     pub(super) visible: Rect,
+    /// What the frames around the current place leave, from the outermost, when something is
+    /// marked.
+    pub(super) frames: Vec<Rect>,
     pub(super) letters: Vec<Drawn>,
 }
 
@@ -1872,7 +1918,8 @@ impl<'a> Device<'a> for Seen<'_> {
         for glyph in run.glyphs() {
             let place = props.transform * glyph.transform();
             let [.., c, d, _, _] = place.as_coeffs();
-            let hit = |areas: &[Rect]| letter_hit(glyph, props.transform, &props.paint, areas);
+            let on = place_of(glyph, props.transform, &props.paint);
+            let window = self.frames.last().copied().unwrap_or(self.visible);
             let (text, ink) = match &**glyph {
                 Glyph::Outline(g) => (g.as_unicode(), g.outline().bounding_box()),
                 Glyph::Type3(g) => (g.as_unicode(), Rect::ZERO),
@@ -1882,12 +1929,17 @@ impl<'a> Device<'a> for Seen<'_> {
                 at: place * Point::ZERO,
                 size: c.hypot(d) * 1000.0,
                 ink,
-                gone: hit(self.areas) || !hit(&[self.visible]),
+                gone: on.is_hit(self.areas) || !on.is_in(&[window]),
             });
         }
     }
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
-    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_clip_path(&mut self, clip: &ClipPath) {
+        if !self.areas.is_empty() {
+            let before = self.frames.last().copied().unwrap_or(self.visible);
+            self.frames.push(before.intersect(clip.path.bounding_box()));
+        }
+    }
     fn push_transparency_group(
         &mut self,
         _: f32,
@@ -1898,7 +1950,9 @@ impl<'a> Device<'a> for Seen<'_> {
     ) {
     }
     fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
-    fn pop_clip(&mut self) {}
+    fn pop_clip(&mut self) {
+        self.frames.pop();
+    }
     fn pop_transparency_group(&mut self) {}
 }
 
@@ -1913,7 +1967,8 @@ struct Raster {
     /// One value for each pixel, or three.
     pixels: Vec<u8>,
     gray: bool,
-    alpha: Option<Vec<u8>>,
+    /// How much of it is seen. It can be finer or coarser than the picture.
+    alpha: Option<Box<Raster>>,
     /// A stencil: what is not black lets the current colour through.
     stencil: bool,
 }
@@ -1928,7 +1983,7 @@ impl<'a> Device<'a> for Pixels {
         if u64::from(image.width()) * u64::from(image.height()) > self.most {
             return;
         }
-        let slot = &mut self.image;
+        let (slot, most) = (&mut self.image, self.most);
         match &image {
             Image::Stencil(s) => s.with_stencil(|luma, _| *slot = Raster::gray(luma, true), None),
             Image::Raster(r) => r.with_rgba(
@@ -1945,7 +2000,12 @@ impl<'a> Device<'a> for Pixels {
                         }),
                     };
                     if let (Some(new), Some(alpha)) = (&mut new, alpha) {
-                        new.alpha = Some(resized(alpha, new.width, new.height));
+                        let count = u64::from(alpha.width) * u64::from(alpha.height);
+                        if count > most {
+                            *slot = None;
+                            return;
+                        }
+                        new.alpha = Raster::gray(alpha, false).map(Box::new);
                     }
                     *slot = new.filter(Raster::whole);
                 },
@@ -1969,23 +2029,6 @@ impl<'a> Device<'a> for Pixels {
     fn pop_transparency_group(&mut self) {}
 }
 
-/// A mask can be finer or coarser than its picture. Nearest is enough for a mask.
-fn resized(mask: LumaData, width: u32, height: u32) -> Vec<u8> {
-    if (mask.width, mask.height) == (width, height) {
-        return mask.data;
-    }
-    let mut out = Vec::with_capacity(width as usize * height as usize);
-    for y in 0..u64::from(height) {
-        let row = (y * u64::from(mask.height) / u64::from(height.max(1))) as usize;
-        for x in 0..u64::from(width) {
-            let col = (x * u64::from(mask.width) / u64::from(width.max(1))) as usize;
-            let at = row * mask.width as usize + col;
-            out.push(mask.data.get(at).copied().unwrap_or(255));
-        }
-    }
-    out
-}
-
 impl Raster {
     fn gray(luma: LumaData, stencil: bool) -> Option<Self> {
         Some(Self {
@@ -2006,14 +2049,14 @@ impl Raster {
 
     /// Blackens the pixels in the areas and says how many are black for that reason.
     fn blank(&mut self, ctm: Affine, areas: &[Rect]) -> usize {
-        self.blacken(ctm, areas, |cell, area| {
+        self.blacken(ctm, areas, 0, |cell, area| {
             cell.x1 > area.x0 && cell.x0 < area.x1 && cell.y1 > area.y0 && cell.y0 < area.y1
         })
     }
 
     /// Blackens the pixels of which nothing is in `window`.
     fn hide(&mut self, ctm: Affine, window: &Rect) -> usize {
-        self.blacken(ctm, &edge::around(window), |cell, _| {
+        self.blacken(ctm, &edge::around(window), 0, |cell, _| {
             cell.x1 <= window.x0
                 || cell.x0 >= window.x1
                 || cell.y1 <= window.y0
@@ -2025,8 +2068,13 @@ impl Raster {
         &mut self,
         ctm: Affine,
         areas: &[Rect],
-        goes: impl Fn(&Rect, &Rect) -> bool,
+        ink: u8,
+        goes: impl Fn(&Rect, &Rect) -> bool + Copy,
     ) -> usize {
+        // Nothing of the old shape may be left to see in the black.
+        if let Some(alpha) = &mut self.alpha {
+            alpha.blacken(ctm, areas, 255, goes);
+        }
         let (w, h) = (f64::from(self.width), f64::from(self.height));
         // Pixels go down, the page goes up.
         let place = ctm * Affine::new([1.0 / w, 0.0, 0.0, -1.0 / h, 0.0, 1.0]);
@@ -2050,10 +2098,7 @@ impl Raster {
                         continue;
                     }
                     done[at] = true;
-                    self.pixels[at * per..(at + 1) * per].fill(0);
-                    if let Some(a) = self.alpha.as_mut().and_then(|a| a.get_mut(at)) {
-                        *a = 255;
-                    }
+                    self.pixels[at * per..(at + 1) * per].fill(ink);
                 }
             }
         }
@@ -2090,7 +2135,11 @@ impl Raster {
             });
             return builder.try_add_object(packed(PdfVal::Dict(dict), bits, limits));
         }
-        let raw_jpeg = if photo && self.alpha.is_none() {
+        let mask = match self.alpha {
+            Some(alpha) => Some(alpha.store(false, builder, limits)?),
+            None => None,
+        };
+        let raw_jpeg = if photo {
             let mut rgba = Vec::with_capacity(self.width as usize * self.height as usize * 4);
             for p in self.pixels.chunks(if self.gray { 1 } else { 3 }) {
                 rgba.extend_from_slice(&[p[0], p[p.len() / 2], p[p.len() - 1], 255]);
@@ -2104,16 +2153,21 @@ impl Raster {
         } else {
             ImageColor::Rgb
         };
-        builder.embed_image_with_limits(
+        let id = builder.embed_image_with_limits(
             &DecodedImage {
                 width: self.width,
                 height: self.height,
                 color,
                 pixels: self.pixels,
-                alpha: self.alpha,
+                alpha: None,
                 raw_jpeg,
             },
             limits,
-        )
+        )?;
+        if let (Some(mask), Some(mut image)) = (mask, builder.objects().get(&id).cloned()) {
+            image.dict_set(b"SMask", PdfVal::obj_ref(mask));
+            builder.set_object(id, image);
+        }
+        Ok(id)
     }
 }

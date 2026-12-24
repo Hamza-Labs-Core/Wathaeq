@@ -2,7 +2,7 @@
 //! A page that cannot be proven clean can become a picture of itself: drawn as it is seen, with
 //! the black boxes in the pixels, and with nothing else of the old page.
 
-use super::{shown_part, Change, Outcome, RedactArea, RedactError};
+use super::{shown_part, Change, Outcome, RedactArea, RedactError, Which};
 use crate::document::Document;
 use crate::image_io::{encode_jpeg, DecodedImage, ImageColor};
 use crate::writer::{convert_dict_preserving_refs, PdfVal};
@@ -40,6 +40,9 @@ impl Change<'_> {
         draw: &DrawPage<'_>,
     ) -> Outcome<()> {
         let unsure = RedactError::Unsure(page);
+        if super::fonts::stands_in(self.doc, page) {
+            return Err(RedactError::NotDrawn(page));
+        }
         let (raw, (id, gen)) = self.page(page)?;
         let (w, h) = raw.render_dimensions();
         let (w, h) = (f64::from(w), f64::from(h));
@@ -122,7 +125,7 @@ impl Change<'_> {
         let resources = PdfVal::Dict(vec![(b"XObject".to_vec(), list)]);
         dict.dict_set(b"Resources", resources);
         dict.dict_set(b"Contents", PdfVal::obj_ref(content));
-        self.erase_annotations(page, marked, &mut dict, true)?;
+        self.erase_annotations(page, marked, &mut dict, Which::All)?;
         dict.dict_remove(b"Annots");
         self.put(id, gen, dict);
         Ok(())
