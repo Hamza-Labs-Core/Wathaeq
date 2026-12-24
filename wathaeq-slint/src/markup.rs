@@ -4,7 +4,7 @@
 
 use super::{
     page_rect_to_view,
-    save_as::{take_chosen, with_target},
+    save_as::{take_chosen, with_target, SaveTarget},
     view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session, Signing,
     ViewerWindow,
 };
@@ -12,7 +12,6 @@ use slint::{Color, ComponentHandle, Model, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -623,7 +622,7 @@ pub(crate) enum Action {
     Sign(Arc<SignPicture>, usize, f32),
     Move(MarkId, Rect),
     /// Compact, without encryption, and the file chosen for it.
-    Save(bool, bool, Option<PathBuf>),
+    Save(bool, bool, Option<SaveTarget>),
 }
 
 /// Which question is open.

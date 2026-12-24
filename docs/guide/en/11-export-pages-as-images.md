@@ -8,7 +8,7 @@ Export writes each page as a picture file. The PDF does not change. The pictures
 2. Find **Export Pages as Images**.
 3. Choose the format: **PNG**, **JPEG** or **WebP**.
 4. Choose the resolution: **72**, **150**, **300** or **600** dpi. A higher number gives a bigger, sharper picture.
-5. Click **Transparent background** for a picture with no background. Choose PNG or WebP for this, because JPEG has no transparency. Click **Grayscale** for a picture without colours.
+5. Click **Transparent background** for a picture with no background. Choose PNG or WebP for this, because JPEG has no transparency. Click **Grayscale** for a picture without colors.
 6. Click **Export Images**.
 
 The export runs in the background. The status bar says **Exporting pages in background…**, then **Exported N page images** and the name of the first file.
