@@ -348,6 +348,84 @@ fn a_scan_with_a_typed_page_number_is_compared_as_a_picture() {
 }
 
 #[test]
+fn numbers_of_bills_are_no_page_numbers() {
+    let bill = |n: usize| format!("Invoice {n}\nOne night\nBreakfast\nTax\nTotal 90\nThank you");
+    let bills = |from: usize| (from..from + 3).map(bill).collect::<Vec<_>>();
+    let compared = |old: &[String], new: &[String]| {
+        let strs = |v: &[String]| {
+            v.iter()
+                .map(|s| s.clone().leak() as &str)
+                .collect::<Vec<_>>()
+        };
+        compare(&strs(old), &strs(new))
+    };
+    let found = compared(&bills(1041), &bills(1051));
+    assert_eq!(found.changes.len(), 1);
+    let change = &found.changes[0];
+    assert_eq!(
+        (change.old.text.as_str(), change.new.text.as_str()),
+        ("Invoice 1041", "Invoice 1051")
+    );
+    assert_eq!((change.old.spots.len(), change.new.spots.len()), (3, 3));
+    assert!(!found.is_renumbered());
+    let found = compared(&bills(1041), &bills(1041));
+    assert!(found.changes.is_empty() && !found.is_renumbered());
+
+    // The same in Arabic digits.
+    let digits = |s: &String| -> String {
+        let arabic = |c: char| c.to_digit(10).and_then(|d| char::from_u32(0x660 + d));
+        s.chars().map(|c| arabic(c).unwrap_or(c)).collect()
+    };
+    let arabic = |from: usize| bills(from).iter().map(digits).collect::<Vec<_>>();
+    let found = compared(&arabic(1041), &arabic(1051));
+    assert_eq!(found.changes.len(), 1);
+    assert_eq!(found.changes[0].new.text, "Invoice ١٠٥١");
+
+    let numbered = |bodies: &[usize], all: usize| -> Vec<String> {
+        let pages = bodies.iter().enumerate();
+        pages
+            .map(|(i, n)| format!("{}Page {} of {all}", body(*n), i + 1))
+            .collect()
+    };
+    let old = numbered(&[1, 2, 3, 4], 4);
+    // Another page inside: the new one is the only change.
+    for new in [numbered(&[1, 9, 2, 3, 4], 5), {
+        let pages = numbered(&[1, 9, 2, 3, 4], 5);
+        pages.iter().map(digits).collect()
+    }] {
+        let old = if new[0].contains('١') {
+            old.iter().map(digits).collect()
+        } else {
+            old.clone()
+        };
+        let found = compared(&old, &new);
+        assert_eq!(found.changes.len(), 1);
+        assert_eq!(found.changes[0].kind(), ChangeKind::Added);
+        assert!(found.is_renumbered());
+    }
+    // A cover without a number: the numbers of the pages stay.
+    let plain = |from: usize| -> Vec<String> {
+        (0..4)
+            .map(|i| format!("{}Page {}", body(i), i + from))
+            .collect()
+    };
+    let mut new = plain(1);
+    new.insert(0, "Our plans for the year".into());
+    let found = compared(&plain(1), &new);
+    assert_eq!(found.changes.len(), 1);
+    assert_eq!(found.changes[0].new.page, 0);
+    assert!(!found.is_renumbered());
+    // The number of all pages is the only difference.
+    let found = compared(&numbered(&[1, 2, 3, 4], 4), &{
+        let mut more = numbered(&[1, 2, 3, 4], 5);
+        more.push(String::new());
+        more
+    });
+    assert_eq!(found.changes, []);
+    assert!(found.is_renumbered());
+}
+
+#[test]
 fn raised_and_circled_numbers_are_not_plain_ones() {
     for (a, b) in [("10²", "102"), ("H₂O", "H2O"), ("①", "1"), ("1½", "11⁄2")] {
         assert_eq!(changes(&[a], &[b]).len(), 1, "{a} {b}");

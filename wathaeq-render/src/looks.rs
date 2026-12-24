@@ -4,8 +4,8 @@
 //! further down is the same.
 
 use crate::{
-    compute_region_page_dimensions, region_preflight, render_region_checked_with_preflight,
-    PreflightReport, RegionPx, RenderCache, RenderOptions, Rendered, MAX_REGION_SCALE,
+    compute_region_page_dimensions, region_preflight, render_region, PreflightReport, RegionPx,
+    RenderCache, RenderOptions, Rendered, MAX_REGION_SCALE,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use wathaeq_core::{Document, Result};
@@ -133,8 +133,9 @@ impl<'a> Sheet<'a> {
                 bleed: 0,
             };
             let options = RenderOptions::default();
-            render_region_checked_with_preflight(
-                doc, page, scale, options, region, &report, cancel, cache,
+            // Steps in an enlarged scan would be at other places on a page that was moved.
+            render_region(
+                doc, page, scale, options, region, &report, cancel, cache, true,
             )
             .ok()
         };

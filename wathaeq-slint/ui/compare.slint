@@ -2,7 +2,7 @@
 // Two files side by side, and what changed between them. It lies over the open file.
 import { ListView } from "std-widgets.slint";
 import {
-    Tokens, IconShape, IconButton, IconLabelButton, AppIcons, NavIcons,
+    Tokens, IconShape, IconButton, IconLabelButton, AppIcons, NavIcons, StateIcon, StateKind,
 } from "@maktab-kit/kit.slint";
 import { Across } from "across.slint";
 import { Secret } from "secret.slint";
@@ -66,6 +66,8 @@ export global Comparing {
     in property <int> uncompared;
     // The place and look of the words was not compared everywhere.
     in property <bool> moved: false;
+    // Some pages have another page number, which is not listed.
+    in property <bool> renumbered: false;
     // Something can't be read or drawn, or there is too much of it.
     in property <bool> incomplete: false;
 
@@ -250,6 +252,16 @@ component Column inherits Rectangle {
     }
 }
 
+component LimitsSign inherits VerticalLayout {
+    alignment: center;
+    StateIcon {
+        state: StateKind.custom;
+        icon: AppIcons.info;
+        color: Tokens.focus;
+        text: Tokens.rtl ? "حدود المقارنة" : "What was not compared";
+    }
+}
+
 export component CompareView inherits Rectangle {
     in property <bool> invert;
     in property <int> paper;
@@ -271,11 +283,13 @@ export component CompareView inherits Rectangle {
                 : "Change \{Comparing.current + 1} of \{root.count}")
             + (Comparing.incomplete ? ". " + root.partly : "");
     private property <string> partly: Tokens.rtl
-        ? "تعذّرت مقارنة كل شيء." : "Not everything could be compared.";
+        ? "تعذّرت مقارنة بعض المحتوى." : "Not everything could be compared.";
     // Only what is certain is said here.
     private property <string> nothing: Comparing.incomplete ? root.partly
         : Comparing.uncompared > 0 || Comparing.moved
             ? (Tokens.rtl ? "الكلمات نفسها في الملفين." : "The words are the same.")
+        : Comparing.renumbered
+            ? (Tokens.rtl ? "أرقام الصفحات وحدها مختلفة." : "Only page numbers are different.")
         : Comparing.pictures > 0
             ? (Tokens.rtl ? "لا فرق ظاهرًا بين الملفين." : "No visible differences found.")
         : (Tokens.rtl ? "لا اختلاف بين الملفين." : "No differences found.");
@@ -290,6 +304,8 @@ export component CompareView inherits Rectangle {
         + (!Comparing.moved || root.count > 0 ? "" : Tokens.rtl
             ? " لم يُقارن موضع الكلمات وشكلها في بعض الصفحات."
             : " On some pages, the place and look of the words were not compared.")
+        + (!Comparing.renumbered || root.count > 0 || !(Comparing.incomplete || Comparing.uncompared > 0 || Comparing.moved)
+            ? "" : Tokens.rtl ? " أرقام بعض الصفحات مختلفة." : " Some page numbers are different.")
         + (Comparing.pictures == 0 ? "" : Tokens.rtl
             ? " قد لا تظهر الفروق الصغيرة في الصفحات الممسوحة."
             : " Small changes on scans can be missed.");
@@ -363,12 +379,6 @@ export component CompareView inherits Rectangle {
                 Line {
                     text: root.status;
                     font-weight: 600;
-                    accessible-role: none;
-                }
-                Line {
-                    text: root.limits;
-                    color: Tokens.ink-body;
-                    font-size: 11px;
                     horizontal-stretch: 1;
                     min-width: 0px;
                     accessible-role: none;
@@ -404,6 +414,29 @@ export component CompareView inherits Rectangle {
             }
         }
         Rectangle { height: 1px; background: Tokens.border-card; }
+        // What was not compared, in full also in a narrow window.
+        if root.limits != "": Rectangle {
+            background: Tokens.focus.with-alpha(Tokens.dark ? 0.14 : 0.1);
+            // Only a plain row knows the height of wrapped text, so the sign is written twice.
+            HorizontalLayout {
+                padding: 6px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                if !Tokens.rtl: LimitsSign { }
+                Text {
+                    text: root.limits;
+                    color: Tokens.ink;
+                    font-size: 12px;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    accessible-role: none;
+                }
+                if Tokens.rtl: LimitsSign { }
+            }
+        }
         if Comparing.locked: ask := Rectangle {
             height: 46px;
             background: Tokens.surface;

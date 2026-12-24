@@ -5,7 +5,7 @@ use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str};
 use std::sync::atomic::AtomicBool;
 use wathaeq_core::{encode_jpeg, Document, Limits};
 use wathaeq_render::looks::{differences, Place, Sheet, FINE};
-use wathaeq_render::{render_checked, RenderCache, RenderOptions};
+use wathaeq_render::{render_checked, RenderCache, RenderOptions, Rendered};
 
 const WIDE: f32 = 300.0;
 const HIGH: f32 = 220.0;
@@ -48,6 +48,8 @@ struct Scan {
     quality: u8,
     /// A pale field beside the total.
     pale: bool,
+    /// Saved again with half as many dots.
+    half: bool,
 }
 
 const PLAIN: Scan = Scan {
@@ -55,7 +57,31 @@ const PLAIN: Scan = Scan {
     by: (0.0, 0.0),
     quality: 85,
     pale: false,
+    half: false,
 };
+
+/// The same picture, half as wide and high.
+fn halved(drawn: Rendered) -> Rendered {
+    let (w, h) = (drawn.width as usize / 2, drawn.height as usize / 2);
+    let line = drawn.width as usize * 4;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..4 {
+                let at = y * 2 * line + x * 8 + c;
+                let four = [at, at + 4, at + line, at + line + 4];
+                let sum: u32 = four.iter().map(|i| u32::from(drawn.rgba[*i])).sum();
+                rgba.push((sum / 4) as u8);
+            }
+        }
+    }
+    Rendered {
+        width: w as u32,
+        height: h as u32,
+        rgba,
+        ..drawn
+    }
+}
 
 /// A scan of a bill with this total, and with nothing else on the page than the picture.
 fn scan(size: f32, total: &str, how: Scan) -> Document {
@@ -86,6 +112,7 @@ fn scan(size: f32, total: &str, how: Scan) -> Document {
     let options = RenderOptions::default();
     let typed = page(c.finish().to_vec(), None);
     let drawn = render_checked(&typed, 0, how.dpi / 72.0, options, &never).unwrap();
+    let drawn = if how.half { halved(drawn) } else { drawn };
     let bytes = encode_jpeg(drawn.width, drawn.height, &drawn.rgba, how.quality).unwrap();
     let mut c = Content::new();
     c.transform([WIDE, 0.0, 0.0, HIGH, 0.0, 0.0]);
@@ -150,6 +177,36 @@ fn the_same_scan_moved_or_saved_again_is_the_same() {
                 let places = found(&old, &scan(size, "Total 1350", how));
                 assert_eq!(places, [], "{size} {by:?} {quality}");
             }
+        }
+    }
+}
+
+#[test]
+fn scans_with_fewer_dots_are_compared_as_well() {
+    let coarse = Scan {
+        dpi: 150.0,
+        ..PLAIN
+    };
+    let moved = Scan {
+        by: (0.7, -1.3),
+        ..coarse
+    };
+    let fine = Scan {
+        dpi: 300.0,
+        ..PLAIN
+    };
+    let again = Scan {
+        half: true,
+        quality: 75,
+        ..fine
+    };
+    for size in [8.0, 10.0, 12.0] {
+        for (one, other) in [(coarse, moved), (fine, again)] {
+            let old = scan(size, "Total 1350", one);
+            let same = found(&old, &scan(size, "Total 1350", other));
+            assert_eq!(same, [], "{size} {}", one.dpi);
+            let new = found(&old, &scan(size, "Total 1850", other));
+            assert_eq!(new.len(), 1, "{size} {}", one.dpi);
         }
     }
 }
