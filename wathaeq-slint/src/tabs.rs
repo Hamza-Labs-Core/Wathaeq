@@ -148,7 +148,11 @@ pub struct TabSet {
     problem: RefCell<String>,
     /// Copies of unsaved changes, for when the app stops.
     recovery: Recovery,
+    /// Hears of each file that opens, or is saved under a new name.
+    opened: RefCell<Option<Opened>>,
 }
+
+type Opened = Box<dyn Fn(&Path)>;
 
 impl TabSet {
     pub(crate) fn bind(
@@ -171,6 +175,7 @@ impl TabSet {
             asked_from: Cell::new(None),
             problem: RefCell::default(),
             recovery: Recovery::default(),
+            opened: RefCell::default(),
         });
         *set.binding.tabs.borrow_mut() = Rc::downgrade(&set);
         let ui = win.global::<Tabs>();
@@ -237,6 +242,19 @@ impl TabSet {
         set
     }
 
+    /// Call `opened` with each file that opens from now on, or is saved under a new name. Files
+    /// that come back from the last time don't count.
+    #[cfg(feature = "recent-files")]
+    pub(crate) fn set_opened(&self, opened: Opened) {
+        *self.opened.borrow_mut() = Some(opened);
+    }
+
+    fn say_opened(&self, path: &Path) {
+        if let Some(opened) = self.opened.borrow().as_ref().filter(|_| path.is_file()) {
+            opened(path);
+        }
+    }
+
     /// Whether to open the same files the next time. A window started with one file of its own
     /// says no here, and so leaves the list of the other window alone.
     pub fn set_reopen(&self, on: bool) {
@@ -276,6 +294,7 @@ impl TabSet {
     pub(crate) fn try_open(self: &Rc<Self>, path: PathBuf) -> Result<(), String> {
         if let Some(i) = self.find(&path) {
             self.select(i);
+            self.say_opened(&path);
             return Ok(());
         }
         let held = self.load(&path)?;
@@ -507,6 +526,7 @@ impl TabSet {
 
     /// Put a file that was read in a new tab after the others. The last tab was left already.
     fn add(self: &Rc<Self>, path: PathBuf, held: Held) {
+        self.say_opened(&path);
         let at = {
             let mut tabs = self.tabs.borrow_mut();
             tabs.push(Tab::new(path, held));
@@ -706,6 +726,7 @@ impl TabSet {
         if let Some(file) = take_saved_as() {
             // The window reads this after the save as well.
             saved_as(&file);
+            self.say_opened(&file);
             if let Some(i) = current {
                 let tab = &mut self.tabs.borrow_mut()[i];
                 // After Save As the tab is the saved file, whatever name the next save has to take.

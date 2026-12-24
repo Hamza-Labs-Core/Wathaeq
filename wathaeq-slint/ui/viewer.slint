@@ -14,13 +14,14 @@ import { Across } from "across.slint";
 // by wathaeq-render with the document's own fonts.
 import {
     Tokens, Accents, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, Tooltip, TooltipState,
-    PageView, AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
+    PageView, RecentFiles, AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
 } from "@maktab-kit/kit.slint";
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
 import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
 import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
+import { RecentList } from "recent.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { RedactBar, RedactMark, RedactReport, Redacting } from "redact.slint";
 import { Bookmarks, OutlineEntry, OutlinePane } from "bookmarks.slint";
@@ -2036,18 +2037,35 @@ export component WathaeqViewer inherits Rectangle {
             }
 
             // Empty viewer welcome state when launched with no document (e.g. Start menu or update relaunch)
-            if root.pages == 0 && !root.password-required && !root.organize-mode: Rectangle {
+            if root.pages == 0 && !root.password-required && !root.organize-mode: welcome := Rectangle {
                 x: book.x;
                 y: 0px;
                 width: book.width;
                 height: parent.height;
                 background: transparent;
 
+                property <length> gap: 14px;
+                // The files opened last, when there is room for two of them.
+                property <length> list: RecentFiles.files.length > 0
+                    ? min(self.recent-full, parent.height - 196px - self.gap - 48px) : 0px;
+                property <length> recent-full: 46px + RecentFiles.files.length * 44px;
+                property <bool> listed: self.list >= min(self.recent-full, 134px);
+                property <length> top: max(0px,
+                    (self.height - 196px - (self.listed ? self.gap + self.list : 0px)) / 2);
+
+                if welcome.listed: RecentList {
+                    x: (parent.width - self.width) / 2;
+                    y: welcome.top + 196px + welcome.gap;
+                    width: min(460px, max(280px, parent.width - 48px));
+                    height: welcome.list;
+                    enabled: !root.update-installing;
+                }
+
                 Rectangle {
                     width: min(460px, max(280px, parent.width - 48px));
                     height: 196px;
                     x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
+                    y: welcome.top;
                     border-radius: 10px;
                     background: root.bg-surface;
                     border-width: 1px;

@@ -24,6 +24,8 @@ mod parts;
 mod places;
 mod protect;
 mod read;
+#[cfg(feature = "recent-files")]
+pub mod recent;
 mod redact;
 mod save_as;
 mod selection;
@@ -2332,15 +2334,15 @@ fn new_window_inner_with_spawner(
     let last = Rc::clone(&query);
     win.global::<Bookmarks>()
         .on_arrows(|titles| titles.iter().any(|title| title.has_children));
+    let weak = win.as_weak();
     win.on_filter_commands(move |items, text, organize, can_save| {
         *last.borrow_mut() = text.clone();
-        Rc::new(VecModel::from(palette_rows(
-            items.iter(),
-            &text,
-            organize,
-            can_save,
-        )))
-        .into()
+        let mut rows = palette_rows(items.iter(), &text, organize, can_save);
+        // Without a file there is nothing to search in, and Return takes the first row.
+        if weak.upgrade().is_some_and(|w| w.get_pages() == 0) {
+            rows.retain(|row| row.id != FIND_QUERY);
+        }
+        Rc::new(VecModel::from(rows)).into()
     });
     let weak = win.as_weak();
     win.on_command(move |id| {

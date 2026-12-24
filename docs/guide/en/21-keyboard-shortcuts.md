@@ -23,6 +23,17 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+C</kbd> | Copy |
 | <kbd>Esc</kbd> | Close the protection details, or cancel a link |
 
+## Recent files
+
+These keys work while the list on the page without a file has the focus.
+
+| Keys | Action |
+| --- | --- |
+| <kbd>↑</kbd>, <kbd>↓</kbd>, <kbd>Home</kbd>, <kbd>End</kbd> | Go to another file |
+| <kbd>Enter</kbd> | Open the file |
+| <kbd>→</kbd>, <kbd>←</kbd> | Go to the pin, and back |
+| <kbd>Delete</kbd> | Remove the file from the list |
+
 ## Find
 
 | Keys | Action |
