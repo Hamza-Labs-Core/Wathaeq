@@ -330,7 +330,7 @@ fn a_scan_with_a_typed_page_number_is_compared_as_a_picture() {
     found.pair_wordless(&[(0, 0), (1, 1)]);
     assert_eq!(found.changes, []);
     assert_eq!(found.running(0, 1).first(), Some(&(0..6)));
-    assert_eq!(found.running(1, 7), []);
+    assert!(found.running(1, 7).is_empty());
 
     // What the header says still counts, once for all pages.
     let old = ["Draft\n1", "Draft\n2", "Draft\n3"];
