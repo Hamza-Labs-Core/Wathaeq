@@ -257,7 +257,10 @@ impl Source for Page {
     }
 }
 
-struct Office;
+/// Takes a job only when the test asks again, and has done it when the test says so.
+struct Office {
+    root: PathBuf,
+}
 impl Printers for Office {
     fn list(&self) -> PrintResult<Vec<Printer>> {
         Ok(vec![Printer {
@@ -268,8 +271,14 @@ impl Printers for Office {
             color: true,
         }])
     }
-    fn print(&self, _: &Printout, _: &JobOptions, _: &Cancel) -> PrintResult<()> {
-        panic!("nobody asked again")
+    fn print(&self, _: &Printout, _: &JobOptions, cancel: &Cancel) -> PrintResult<()> {
+        std::fs::write(self.root.join("job-begun"), "").unwrap();
+        while !self.root.join("job-may-end").exists() {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(self.root.join("job-done"), "").unwrap();
+        Ok(())
     }
 }
 
@@ -283,7 +292,7 @@ fn print(ui: &ViewerWindow, held: bool) {
         asked: Arc::clone(&asked),
     };
     let hooks = print_window::Hooks {
-        printers: Arc::new(Office),
+        printers: Arc::new(Office { root: root.into() }),
         ..Default::default()
     };
     print_window::open(ui, Config::new(false, "a"), Arc::new(page), hooks);
@@ -392,6 +401,7 @@ fn obey(ui: &ViewerWindow, order: &str) {
         "print-change" => ui
             .global::<PrintState>()
             .invoke_write("copies".into(), "2".into()),
+        "print-again" => ui.global::<PrintState>().invoke_print(),
         "print-close" => ui.global::<PrintState>().invoke_close(),
         "check" => ui.invoke_check_updates(),
         "update" => ui.invoke_install_update(),
@@ -973,6 +983,7 @@ fn an_update_waits_while_a_print_job_is_held_back() {
     std::thread::sleep(Duration::from_secs(1));
     app.all_open();
     has(&[app.state("a")], &held);
+    assert!(!app.root.join("job-begun").exists());
     // Then come the files.
     app.tell("a", "print-close");
     app.until("a", &["printing=false", "status=[The update waits for files"]);
@@ -1001,8 +1012,37 @@ fn an_update_waits_until_the_window_of_a_held_job_closes() {
     std::thread::sleep(Duration::from_secs(1));
     app.all_open();
     has(&[app.state("a")], &["printing=true", "held=[]", waits]);
+    assert!(!app.root.join("job-begun").exists());
     app.tell("a", "print-close");
     app.all_closed();
+}
+
+/// Asked again, the held job is printed to its end. Only then the update goes on.
+#[test]
+fn an_update_goes_on_after_a_held_job_is_printed() {
+    let Some(mut app) = app("held-printed") else {
+        return;
+    };
+    app.open("a", "a.pdf");
+    app.until("a", &[ENGLISH, "dirty=false"]);
+    app.tell("a", "check");
+    app.until("a", &["Available"]);
+    app.tell("a", "print-held");
+    app.until("a", &["printing=true", HELD]);
+    app.tell("a", "update");
+    app.until("a", &["notice=[An update is waiting"]);
+    app.tell("a", "print-again");
+    let file = |name: &str| app.root.join(name);
+    let (begun, may_end, done) = (file("job-begun"), file("job-may-end"), file("job-done"));
+    app.wait("the job begins", || begun.exists());
+    // It asks this window ten times a second.
+    std::thread::sleep(Duration::from_secs(1));
+    app.all_open();
+    has(&[app.state("a")], &["printing=true", "held=[]"]);
+    assert!(!done.exists());
+    std::fs::write(may_end, "").unwrap();
+    app.all_closed();
+    assert!(done.exists());
 }
 
 /// The way to cancel the files is behind the print window.

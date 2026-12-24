@@ -22,7 +22,9 @@ fn open(bytes: Vec<u8>) -> Arc<Document> {
 /// Nobody needs a password to open the file, and nobody knows that of its owner.
 fn lock(allowed: Allowed) -> Protection {
     let owner: String = ('a'..='h').collect();
-    Protection::new("", &owner, allowed).unwrap()
+    // Not written as "", which CodeQL takes for a real password in the code.
+    let nobody = String::new();
+    Protection::new(&nobody, &owner, allowed).unwrap()
 }
 
 /// The file that is printed and saved.

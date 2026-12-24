@@ -1781,7 +1781,9 @@ pub(crate) fn declared_size(picture: &Dict<'_>) -> (u64, u64) {
 
 /// How many bytes the pixels of a picture of this size need, each row with one more for its
 /// predictor. A blank page packs a thousand times smaller, so for a picture this is allowed
-/// whatever the ratio. It is never more than a JPEG with four colours may have.
+/// whatever the ratio. It is never more than a JPEG with four colours may have: a very large
+/// blank picture with 16 bits for each colour needs more, and can still be refused. In RGB that
+/// begins at two thirds of the pixel limit, in CMYK at half of it.
 fn picture_bytes(picture: &Dict<'_>, (width, height): (u64, u64), limits: Limits) -> usize {
     let most = limits.max_image_pixels as u64;
     if width.saturating_mul(height) > most {

@@ -223,7 +223,9 @@ fn without_heavy(doc: &Document, base: Vec<u8>) -> Outcome<(Vec<u8>, BTreeSet<us
     let mut change = Change::new(doc, &base)?;
     let drawn = read_as_drawings(doc);
     let mut emptied = BTreeSet::new();
-    // Pages with content of their own unpack to less than ten times the file, however many.
+    // An assumption, not a rule of PDF: drawing commands seldom pack to less than a tenth of their
+    // size. With twice that and the total for a page, long documents should not get here. Pages
+    // after the limit are left out and named.
     let most = base.len().saturating_mul(20);
     let most = most.saturating_add(limits.max_total_decompressed_bytes);
     let mut read = 0;

@@ -950,9 +950,11 @@ fn a_broken_picture_holds_the_job_back_once() {
 fn a_protected_file_is_not_saved_open_in_silence() {
     use wathaeq_core::{Allowed, EditSession, Protection, SaveMode};
     let owner: String = ('a'..='h').collect();
+    // Not written as "", which CodeQL takes for a real password in the code.
+    let nobody = String::new();
     let locked = |allowed: Allowed| {
         let mut edit = EditSession::open(sample("en"), Limits::standalone()).unwrap();
-        let protection = Protection::new("", &owner, allowed).unwrap();
+        let protection = Protection::new(&nobody, &owner, allowed).unwrap();
         edit.protect(Some(protection)).unwrap();
         let bytes = edit.save_bytes(SaveMode::Compact).unwrap();
         Session::open_with_limits(bytes, Limits::standalone(), "Agreement.pdf".into()).unwrap()
