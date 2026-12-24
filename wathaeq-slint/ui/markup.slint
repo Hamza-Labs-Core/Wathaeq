@@ -2,14 +2,14 @@
 // Highlights, underlines, strikes and notes: the tool bar, the list at the side of the page
 // and their state. A host that embeds the viewer leaves `Markup.available` off and sees none
 // of it.
-import { LineEdit, ListView, TextEdit } from "std-widgets.slint";
+import { ListView, TextEdit } from "std-widgets.slint";
 import {
     Tokens, Icon, IconShape, IconButton, Tooltip, TooltipState,
     AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons,
 } from "@maktab-kit/kit.slint";
 import { Across, Answers } from "across.slint";
 import { RedactIcons, Redacting } from "redact.slint";
-import { Typing } from "typing.slint";
+import { KeptEdit, Typing } from "typing.slint";
 
 export struct MarkCard {
     id: int,
@@ -587,13 +587,12 @@ export component CommentsPanel inherits Rectangle {
                     return reject;
                 }
                 changed asked => { self.focus(); }
+                private property <int> again: Typing.again;
+                changed again => { if Typing.wanted == 2 { self.focus(); } }
                 // A reply stays here until something else is done, so that Tab reaches its buttons.
                 changed has-focus => {
-                    if self.has-focus {
-                        Typing.place = 2;
-                    } else if !Markup.replying {
-                        Markup.commit();
-                    }
+                    Typing.note(2, self.has-focus);
+                    if !self.has-focus && !Markup.replying { Markup.commit(); }
                 }
             }
             // The keys of the page do not reach these buttons, so Escape is answered here, before
@@ -643,7 +642,8 @@ export component CommentsPanel inherits Rectangle {
         Rectangle { height: 1px; background: Tokens.border-card; }
         VerticalLayout {
             padding: 8px;
-            LineEdit {
+            KeptEdit {
+                place: 13;
                 horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 height: 30px;
                 enabled: root.enabled;

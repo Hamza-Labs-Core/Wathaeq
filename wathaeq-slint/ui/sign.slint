@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Putting a picture of a signature on a page: the panel where it is made, and the frame that
 // moves and resizes it afterwards.
-import { LineEdit } from "std-widgets.slint";
+import { KeptEdit } from "typing.slint";
 import {
     Tokens, IconButton, IconLabelButton, AppIcons, EditIcons, InsertIcons,
 } from "@maktab-kit/kit.slint";
@@ -241,7 +241,8 @@ export component SignPanel inherits Rectangle {
                     vertical-alignment: center;
                 }
             }
-            if Signing.mode == 1: LineEdit {
+            if Signing.mode == 1: KeptEdit {
+                place: 12;
                 horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 height: 30px;
                 enabled: root.enabled;

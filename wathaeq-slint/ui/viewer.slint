@@ -2,9 +2,9 @@
 // Wathaeq (وثائق) embeddable read-only PDF viewer component.
 // Built from the Wathaeq warm paper-and-ink design system (light & dark, EN LTR & AR RTL).
 
-import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
+import { ListView, Palette, ScrollView } from "std-widgets.slint";
 import { Slide } from "slide.slint";
-import { Typing } from "typing.slint";
+import { KeptEdit, Typing } from "typing.slint";
 import { Across } from "across.slint";
 
 // The chrome colours come from the Maktab design tokens in Maktab-Kit, which every suite app
@@ -307,7 +307,7 @@ export component WathaeqViewer inherits Rectangle {
     // Password unlock & safe link confirmation states
     in-out property <bool> password-required: false;
     in property <string> password-error: "";
-    in-out property <string> pending-link-url: "";
+    in-out property <string> pending-link-url <=> Typing.address;
     in property <string> pending-link-host: "";
     in property <bool> pending-link-warning: false;
 
@@ -600,14 +600,15 @@ export component WathaeqViewer inherits Rectangle {
     // Answers the question about a web address, and gives the keys back to what was typed in.
     function close-link(open: bool) {
         let url = root.pending-link-url;
-        let place = root.organize-mode ? 0 : Typing.place;
+        let place = Typing.place;
         root.pending-link-url = "";
-        if place == 1 {
-            query.focus();
-        } else {
-            keys.focus();
-            if place == 2 { Markup.focus-editor += 1; }
-            if place == 3 { Forms.resume(); }
+        // For a field that is no longer there.
+        keys.focus();
+        if place == 3 {
+            // It was closed when it lost the keys.
+            Forms.resume();
+        } else if place != 0 {
+            Typing.give-back(place);
         }
         if open { root.confirm-link(url); }
     }
@@ -1255,7 +1256,8 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.step-rotation(false); }
                     }
 
-                    query := LineEdit {
+                    query := KeptEdit {
+                        place: 1;
                         horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                         // Flexible so the wider Alexandria UI labels never push the trailing toolbar
                         // buttons off-screen, but never narrower than its whole placeholder.
@@ -1267,7 +1269,6 @@ export component WathaeqViewer inherits Rectangle {
                         placeholder-text: root.rtl ? "بحث في المستند" : "Find in document";
                         accessible-label: root.rtl ? "بحث في المستند" : "Find in document";
                         accepted => { root.search(false); }
-                        changed has-focus => { if self.has-focus { Typing.place = 1; } }
                     }
 
                     IconButton {
@@ -1380,7 +1381,8 @@ export component WathaeqViewer inherits Rectangle {
                     spacing: 4px;
                     alignment: start;
 
-                    range-input := LineEdit {
+                    range-input := KeptEdit {
+                        place: 4;
                         horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                         width: root.compact ? 84px : 112px;
                         height: 28px;
@@ -1959,7 +1961,8 @@ export component WathaeqViewer inherits Rectangle {
                         }
                         Across {
                             spacing: 6px;
-                            open-path-input := LineEdit {
+                            open-path-input := KeptEdit {
+                                place: 5;
                                 horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                                 horizontal-stretch: 1;
                                 height: 32px;
@@ -2553,7 +2556,8 @@ export component WathaeqViewer inherits Rectangle {
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
-                        wm-input := LineEdit {
+                        wm-input := KeptEdit {
+                            place: 6;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
@@ -2663,7 +2667,8 @@ export component WathaeqViewer inherits Rectangle {
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
-                        bates-input := LineEdit {
+                        bates-input := KeptEdit {
+                            place: 7;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
@@ -3002,7 +3007,8 @@ export component WathaeqViewer inherits Rectangle {
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
-                        insert-path-input := LineEdit {
+                        insert-path-input := KeptEdit {
+                            place: 8;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
@@ -3010,7 +3016,8 @@ export component WathaeqViewer inherits Rectangle {
                             placeholder-text: root.rtl ? "مسار PDF أو صورة (PNG/JPEG/WebP/TIFF)" : "PDF or image file path…";
                             accessible-label: root.rtl ? "مسار ملف الإدراج أو الدمج" : "Insert or merge file path";
                         }
-                        insert-range-input := LineEdit {
+                        insert-range-input := KeptEdit {
+                            place: 9;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 28px;
                             enabled: !root.update-installing;
@@ -3175,7 +3182,8 @@ export component WathaeqViewer inherits Rectangle {
                                 clicked => { root.label-style = 3; }
                             }
                         }
-                        label-prefix-input := LineEdit {
+                        label-prefix-input := KeptEdit {
+                            place: 10;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
@@ -3330,7 +3338,8 @@ export component WathaeqViewer inherits Rectangle {
                             font-weight: 700;
                             color: root.ink-primary;
                         }
-                        pw-input := LineEdit {
+                        pw-input := KeptEdit {
+                            place: 11;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             input-type: InputType.password;
                             enabled: !root.update-installing;

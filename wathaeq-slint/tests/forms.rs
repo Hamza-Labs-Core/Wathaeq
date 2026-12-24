@@ -11,7 +11,7 @@ use slint::{
 };
 use std::path::PathBuf;
 use wathaeq_core::{EditSession, FieldValue, Form, Limits};
-use wathaeq_slint::{CloseAnswer, CloseQuestion, FormBox, Forms, Markup, ViewerWindow};
+use wathaeq_slint::{CloseAnswer, CloseQuestion, FormBox, Forms, Markup, Typing, ViewerWindow};
 
 fn open(rtl: bool) -> (ViewerWindow, common::Saved) {
     let title = if rtl {
@@ -497,10 +497,17 @@ fn a_full_field_takes_no_more_letters() {
     });
 }
 
-/// Asks about a web address, looks where the keys are, and answers.
+/// Asks about a web address from the help window, looks where the keys are, and answers.
 fn ask(ui: &ViewerWindow, answer: impl Into<slint::SharedString>) {
+    let window = |active: bool| {
+        ui.global::<Typing>().set_active(active);
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(active));
+        settle(ui.window());
+    };
+    window(false);
     ui.set_pending_link_url("https://example.com/".into());
-    settle(ui.window());
+    window(true);
     assert!(!ui.get_pending_link_url().is_empty(), "the question shows");
     // Nothing that is typed now may end up in the field.
     type_text(ui.window(), "x");
@@ -539,6 +546,30 @@ fn a_question_about_a_web_address_gives_the_keys_back() {
             type_text(ui.window(), " two");
             settle(ui.window());
             assert_eq!(marks.get_draft(), "one two");
+
+            // Any other field, such as the text of a watermark.
+            let labels = if rtl {
+                ["بحث في المستند", "نص العلامة المائية"]
+            } else {
+                ["Find in document", "Watermark text"]
+            };
+            for label in labels {
+                ui.set_organize_mode(label == labels[1]);
+                settle(ui.window());
+                click(ui.window(), label);
+                settle(ui.window());
+                assert!(ui.get_inline_editor_focused(), "{label}");
+                type_text(ui.window(), "abc");
+                ask(&ui, Key::Escape);
+                assert!(ui.get_inline_editor_focused(), "{label}");
+                type_text(ui.window(), "def");
+                settle(ui.window());
+            }
+            // The cursor stayed where it was.
+            let watermark = ui.get_watermark_text();
+            assert!(watermark.contains("abcdef"), "{watermark}");
+            ui.set_organize_mode(false);
+            settle(ui.window());
 
             // From the page, the keys go back to the page.
             ui.invoke_focus_viewer();

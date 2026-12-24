@@ -282,11 +282,8 @@ export component FormField inherits Rectangle {
                 changed again => { self.focus(); }
                 init => { self.focus(); self.select-all(); }
                 changed has-focus => {
-                    if self.has-focus {
-                        Typing.place = 3;
-                    } else {
-                        Forms.leave(root.box.place);
-                    }
+                    Typing.note(3, self.has-focus);
+                    if !self.has-focus { Forms.leave(root.box.place); }
                 }
             }
             if tools > 0px: TouchArea {
