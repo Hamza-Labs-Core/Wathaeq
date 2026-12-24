@@ -15,7 +15,10 @@ For `report.pdf` the new file is `report-redacted.pdf`, in the same folder. If t
 ## Mark faster
 
 - Select words first and then run the command. They are marked at once. This works for the search result that is showing too, so you need no mouse.
-- To mark a name everywhere, search for it and click **Mark every search result**. The search does not find words inside pictures and scans, or a name that is written in another way.
+- To mark a name everywhere, search for it and click **Mark every search result**. A name that is divided at the end of a line, a cell or a page is marked too, if it is clear that both parts belong together.
+- After that, the bar names the pages that you have to look through yourself. There, text lies over other text or isn't in plain lines, as with a watermark, a header printed over a heading, turned text, or a large first letter over several lines. Or some letters can't be read, the name may go on in another line, column or page, there was no time to look for such names, or the page is a picture, such as a scan, or mostly one.
+- When you change the pages, they are checked again, and **Black Out and Save a Copy** waits for that.
+- What can still be missed without a word from the bar: a name that is written in another way, words inside a picture or drawn as shapes on a page that also has other text, a divided name in columns with less room between them than about three quarters of the letter size, a name that goes on after a page with other words in between, a word cut without a hyphen that goes on in another column or page, and a text of up to four characters that is cut without a hyphen inside a longer word or number. Look through every page before you make the file.
 - A mark over words is as high as their letters and ends before the lines above and below. A letter is removed whole, even when only a part of it is in a mark.
 - Click a mark to take it away. **Remove the last mark** or <kbd>Ctrl+Z</kbd> takes back the last step.
 - Closing the bar keeps the marks while the file is open. When you close the file without making the new one, Wathaeq asks first. They also stay on their pages when you add page numbers, a watermark or comments, fill in a form, or add and move pages.

@@ -438,7 +438,7 @@ fn a_window_that_writes_files_closes_when_asked_again() {
                 assert_eq!(own.ui.get_error_text(), "");
                 close(&own);
             } else {
-                pump_for(600);
+                pump_for(1300);
                 close(&own);
             }
             wait_until("closed window", || !own.ui.window().is_visible());
@@ -479,15 +479,17 @@ fn each_job_is_warned_about_and_a_held_key_stops_nothing() {
 
         let slow = shelf.slow.lock().unwrap();
         start();
-        pump_for(600);
+        pump_for(1300);
         close(&own);
         assert!(window.is_visible() && warned());
+        // Some systems wait a second before a held key repeats, then it goes fast.
+        pump_for(1000);
         for _ in 0..12 {
             window.dispatch_event(WindowEvent::CloseRequested);
             pump_for(100);
             assert!(window.is_visible());
         }
-        pump_for(600);
+        pump_for(1300);
         close(&own);
         wait_until("closed window", || !window.is_visible());
         drop(slow);
@@ -514,7 +516,7 @@ fn closing_leaves_whole_files_or_none() {
         wait_until("the first file", || shelf.writing.load(Ordering::Relaxed));
         assert_eq!(std::fs::read(folder.join("a.csv")).unwrap(), b"");
         close(&own);
-        pump_for(600);
+        pump_for(1300);
         close(&own);
         wait_until("closed window", || !window.is_visible());
         assert!(!own.tabs.stop_writing(Duration::from_millis(50)));
