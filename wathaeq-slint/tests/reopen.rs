@@ -956,6 +956,9 @@ fn with_waiting_files(name: &str) -> Option<App> {
     Some(app)
 }
 
+/// What the print window says about a held job. The reason comes first.
+const HELD: &str = "held=[Some parts of this document could not be drawn. Nothing was printed yet.";
+
 /// Who asked for a job and did not see that it was held back would believe that it was printed.
 #[test]
 fn an_update_waits_while_a_print_job_is_held_back() {
@@ -963,7 +966,7 @@ fn an_update_waits_while_a_print_job_is_held_back() {
         return;
     };
     app.tell("a", "print-held");
-    let held = ["printing=true", "held=[Nothing was printed yet"];
+    let held = ["printing=true", HELD];
     app.until("a", &held);
     app.tell("a", "update");
     // It asks this window ten times a second.
@@ -988,7 +991,7 @@ fn an_update_waits_until_the_window_of_a_held_job_closes() {
     app.tell("a", "check");
     app.until("a", &["Available"]);
     app.tell("a", "print-held");
-    app.until("a", &["printing=true", "held=[Nothing was printed yet"]);
+    app.until("a", &["printing=true", HELD]);
     app.tell("a", "update");
     let waits = "notice=[An update is waiting";
     app.until("a", &[waits]);

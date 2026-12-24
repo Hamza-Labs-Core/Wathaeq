@@ -22,7 +22,7 @@ fn open(bytes: Vec<u8>) -> Arc<Document> {
 /// Nobody needs a password to open the file, and nobody knows that of its owner.
 fn lock(allowed: Allowed) -> Protection {
     let owner: String = ('a'..='h').collect();
-    Protection::new(&String::new(), &owner, allowed).unwrap()
+    Protection::new("", &owner, allowed).unwrap()
 }
 
 /// The file that is printed and saved.

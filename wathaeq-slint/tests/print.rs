@@ -949,7 +949,7 @@ fn a_protected_file_is_not_saved_open_in_silence() {
     let owner: String = ('a'..='h').collect();
     let locked = |allowed: Allowed| {
         let mut edit = EditSession::open(sample("en"), Limits::standalone()).unwrap();
-        let protection = Protection::new(&String::new(), &owner, allowed).unwrap();
+        let protection = Protection::new("", &owner, allowed).unwrap();
         edit.protect(Some(protection)).unwrap();
         let bytes = edit.save_bytes(SaveMode::Compact).unwrap();
         Session::open_with_limits(bytes, Limits::standalone(), "Agreement.pdf".into()).unwrap()
