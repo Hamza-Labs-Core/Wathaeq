@@ -28,6 +28,7 @@
 // window. `maktab_kit::console` keeps the command line and the errors working.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod attached;
 mod edited_copy;
 mod open_files;
 mod parts;
@@ -2025,6 +2026,7 @@ fn run() -> ExitCode {
                 open_files::wire(&win, &tabs);
                 wathaeq_slint::recent::install(&win, &tabs, wathaeq_slint::data_folder());
                 tabs.set_parts_writer(Arc::new(parts::BesideSource));
+                tabs.set_attached_store(Arc::new(attached::ChosenPlace));
                 let shown = Rc::downgrade(&tabs);
                 ask_before_replacing_images(&win, move || shown.upgrade()?.path());
                 win.set_app_menu(cfg!(target_os = "macos"));

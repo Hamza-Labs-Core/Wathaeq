@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Outline (bookmark) tree, named destinations, embedded-files listing, and page link annotations.
 
+use crate::attached::{named, stream_of, Named, Risk};
 use crate::document::{PageLink, Rect};
 use crate::limits::Limits;
 use crate::security::{decode_pdf_string_bounded, BlockedActionKind, LinkTarget};
@@ -45,14 +46,27 @@ impl fmt::Debug for OutlineItem {
 /// Read-only metadata for an embedded file inside `/Names -> /EmbeddedFiles`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EmbeddedFile {
-    /// Sanitized display filename (`/UF` or `/F`).
+    /// The name it can be saved under (`/UF` or `/F`): no folders, and nothing hides its ending.
     pub name: String,
     /// Optional human description (`/Desc`).
     pub description: Option<String>,
     /// Uncompressed/declared size in bytes if available (`/Params /Size`, else `/Length`).
     pub size_bytes: Option<usize>,
-    /// True if filename has a potentially executable extension (UI warning cue).
+    /// The name is one of a file that can run something, or misleads about what it is.
     pub potentially_executable: bool,
+    /// What the ending of the name says it can do.
+    pub risk: Option<Risk>,
+    /// The name looks like that of another kind of file.
+    pub misleading: bool,
+    /// Where its bytes are. `None` when they are not in this PDF.
+    pub(crate) stream: Option<ObjectIdentifier>,
+}
+
+impl EmbeddedFile {
+    /// The bytes of the file are in this PDF.
+    pub fn is_here(&self) -> bool {
+        self.stream.is_some()
+    }
 }
 
 impl fmt::Debug for EmbeddedFile {
@@ -517,16 +531,17 @@ fn walk_name_tree(
                     .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes))
                     .filter(|s| !s.is_empty())
                     .unwrap_or(fallback_name);
-                let name = sanitize_filename(&raw_name);
+                let Named {
+                    name,
+                    risk,
+                    misleading,
+                } = named(&raw_name);
+                let stream = stream_of(&filespec);
                 let description = filespec
                     .get::<PdfString<'_>>(b"Desc")
                     .map(|s| decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes));
-                let size_bytes = filespec
-                    .get::<Dict<'_>>(b"EF")
-                    .and_then(|ef| {
-                        ef.get::<Stream<'_>>(b"UF")
-                            .or_else(|| ef.get::<Stream<'_>>(b"F"))
-                    })
+                let size_bytes = stream
+                    .as_ref()
                     .and_then(|s| {
                         s.dict()
                             .get::<Dict<'_>>(b"Params")
@@ -534,12 +549,14 @@ fn walk_name_tree(
                             .or_else(|| s.dict().get::<i64>(b"Length"))
                     })
                     .and_then(|n| usize::try_from(n).ok());
-                let potentially_executable = is_dangerous_extension(&name);
                 out.push(EmbeddedFile {
                     name,
                     description,
                     size_bytes,
-                    potentially_executable,
+                    potentially_executable: risk.is_some() || misleading,
+                    risk,
+                    misleading,
+                    stream: stream.map(|s| s.obj_id()),
                 });
             }
         }
@@ -577,38 +594,6 @@ fn walk_name_tree(
             );
         }
     }
-}
-
-/// Strip BiDi overrides, zero-width spoofing characters, and ASCII controls from attachment filenames.
-fn sanitize_filename(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2060}'..='\u{2069}'
-                        | '\u{FEFF}'
-                )
-        })
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-fn is_dangerous_extension(name: &str) -> bool {
-    let cleaned = sanitize_filename(name);
-    let trimmed = cleaned.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    [
-        ".exe", ".bat", ".cmd", ".com", ".msi", ".msix", ".appx", ".ps1", ".vbs", ".vbe", ".js",
-        ".jse", ".wsf", ".scr", ".pif", ".cpl", ".msc", ".reg", ".scf", ".url", ".hta", ".lnk",
-        ".jar", ".app", ".dmg", ".pkg", ".sh", ".command", ".desktop", ".dll", ".iso", ".img",
-        ".vhd", ".vhdx", ".chm", ".apk", ".deb", ".rpm", ".html", ".htm", ".svg", ".svgz",
-        ".docm", ".xlsm", ".pptm",
-    ]
-    .iter()
-    .any(|ext| trimmed.ends_with(ext))
 }
 
 /// Extract clickable `/Link` annotations for one page in rendered top-left page coordinates.

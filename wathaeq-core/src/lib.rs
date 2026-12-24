@@ -13,6 +13,7 @@
 // First, so that the others have its macro.
 #[macro_use]
 mod pack;
+mod attached;
 mod bookmarks;
 pub mod compare;
 pub mod document;
@@ -49,6 +50,7 @@ mod stand_in;
 pub mod text;
 pub mod writer;
 
+pub use attached::{AttachedFile, Risk};
 pub use shaping::ARABIC_FONT;
 pub use shrink::Smaller;
 pub use bookmarks::BookmarkMove;

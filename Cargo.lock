@@ -1827,7 +1827,7 @@ dependencies = [
 
 [[package]]
 name = "guide-build"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "maktab-kit",
 ]
@@ -5638,7 +5638,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -5648,11 +5648,12 @@ dependencies = [
  "wathaeq-core",
  "wathaeq-render",
  "wathaeq-slint",
+ "xattr",
 ]
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "aes",
  "cbc",
@@ -5676,7 +5677,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "hayro",
  "image",
@@ -5687,7 +5688,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.48"
+version = "0.1.49"
 dependencies = [
  "arboard",
  "chrono",

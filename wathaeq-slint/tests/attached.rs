@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Saving the files inside a PDF through the real window.
+mod common;
+
+use common::{click, find, key, on_ui_thread, picture, settle, wait_until};
+use slint::platform::{Key, WindowEvent};
+use slint::ComponentHandle;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use wathaeq_slint::{Attached, AttachedStore, Chosen, NotStored, TabSet, ViewerWindow};
+
+/// Stands in for the windows of the system and the disk.
+#[derive(Default)]
+struct Shelf {
+    /// What the person chooses.
+    choice: Mutex<Option<PathBuf>>,
+    /// The names the system was asked to save, and the folders it was asked for.
+    asked: Mutex<Vec<String>>,
+    stored: Mutex<Vec<(PathBuf, Vec<u8>)>>,
+    unmarked: bool,
+    full: bool,
+}
+
+impl Shelf {
+    fn put(&self, file: PathBuf, bytes: &[u8]) -> Result<bool, NotStored> {
+        if self.full {
+            return Err(NotStored::Io(ErrorKind::StorageFull));
+        }
+        self.stored.lock().unwrap().push((file, bytes.into()));
+        Ok(!self.unmarked)
+    }
+    fn names(&self) -> Vec<String> {
+        let stored = self.stored.lock().unwrap();
+        let names = stored.iter().map(|(file, _)| file.file_name().unwrap());
+        names.map(|name| name.to_string_lossy().into()).collect()
+    }
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+}
+
+impl AttachedStore for Shelf {
+    fn ask_file(&self, _: &ViewerWindow, _: &Path, name: &str, then: Chosen) {
+        self.asked.lock().unwrap().push(name.into());
+        let chosen = self.choice.lock().unwrap().clone();
+        then(chosen);
+    }
+    fn ask_folder(&self, _: &ViewerWindow, _: &Path, then: Chosen) {
+        self.asked.lock().unwrap().push("folder".into());
+        let chosen = self.choice.lock().unwrap().clone();
+        then(chosen);
+    }
+    fn store(
+        &self,
+        file: &Path,
+        _: bool,
+        in_use: &[PathBuf],
+        bytes: &[u8],
+    ) -> Result<bool, NotStored> {
+        if in_use.iter().any(|open| open == file) {
+            return Err(NotStored::InUse);
+        }
+        self.put(file.into(), bytes)
+    }
+    fn store_in(&self, folder: &Path, name: &str, bytes: &[u8]) -> Result<bool, NotStored> {
+        self.put(folder.join(name), bytes)
+    }
+}
+
+/// A page with these files in the PDF.
+fn pdf(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 4 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>".into(),
+    ];
+    let names: String = (0..files.len())
+        .map(|i| format!("(f{i:03}) {} 0 R ", 5 + 2 * i))
+        .collect();
+    objects.push(format!("<< /Names [{names}] >>"));
+    for (i, (name, text)) in files.iter().enumerate() {
+        let hex: String = name.encode_utf16().map(|c| format!("{c:04X}")).collect();
+        objects.push(format!(
+            "<< /Type /Filespec /UF <FEFF{hex}> /EF << /F {} 0 R >> >>",
+            6 + 2 * i
+        ));
+        objects.push(format!(
+            "<< /Type /EmbeddedFile /Length {} >>\nstream\n{text}\nendstream",
+            text.len()
+        ));
+    }
+    let mut out = "%PDF-1.7\n".to_string();
+    let mut table = "0000000000 65535 f \n".to_string();
+    for (i, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+    }
+    let (start, size) = (out.len(), objects.len() + 1);
+    out += &format!(
+        "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+    );
+    out.into_bytes()
+}
+
+struct Opened {
+    ui: ViewerWindow,
+    _tabs: Rc<TabSet>,
+    shelf: Arc<Shelf>,
+    file: PathBuf,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let _ = self.ui.hide();
+        let _ = std::fs::remove_dir_all(self.file.parent().unwrap());
+    }
+}
+
+impl Opened {
+    fn new(name: &str, rtl: bool, files: &[(&str, &str)], shelf: Shelf) -> Self {
+        let folder =
+            std::env::temp_dir().join(format!("wathaeq-inside-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("report.pdf");
+        std::fs::write(&file, pdf(files)).unwrap();
+        let (ui, tabs, _, _) = common::tabbed(rtl);
+        let shelf = Arc::new(shelf);
+        shelf
+            .choice
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| folder.join("chosen"));
+        tabs.set_attached_store(Arc::clone(&shelf) as Arc<dyn AttachedStore>);
+        tabs.open(file.clone());
+        settle(ui.window());
+        ui.invoke_run_command("attachments".into());
+        settle(ui.window());
+        Self {
+            ui,
+            _tabs: tabs,
+            shelf,
+            file,
+        }
+    }
+
+    fn click(&self, label: &str) {
+        click(self.ui.window(), label);
+        self.finish();
+    }
+
+    fn finish(&self) {
+        wait_until("the attached files", || {
+            !self.ui.global::<Attached>().get_busy()
+        });
+        settle(self.ui.window());
+    }
+
+    fn sees(&self, label: &str) -> bool {
+        find(self.ui.window(), label).is_some()
+    }
+
+    fn title(&self) -> String {
+        self.ui.global::<Attached>().get_title().into()
+    }
+}
+
+const LIST: &str = "Save \u{2068}list.csv\u{2069}";
+const SETUP: &str = "Save \u{2068}setup.exe\u{2069}";
+
+#[test]
+fn a_harmless_file_goes_where_the_system_says() {
+    on_ui_thread(|| {
+        let own = Opened::new("one", false, &[("list.csv", "a,b")], Shelf::default());
+        // One file needs no button for all of them.
+        assert!(!own.sees("Save All Files"));
+        own.click(LIST);
+        assert_eq!(own.title(), "");
+        assert_eq!(own.shelf.asked(), ["list.csv"]);
+        assert_eq!(own.shelf.stored.lock().unwrap()[0].1, b"a,b");
+        assert_eq!(own.ui.get_status(), "Saved \u{2068}chosen\u{2069}.");
+
+        // Never over a file that is open here.
+        own.shelf.choice.lock().unwrap().replace(own.file.clone());
+        own.click(LIST);
+        assert!(own.ui.get_error_text().contains("open in Wathaeq"));
+
+        // Closing the window of the system saves nothing.
+        own.shelf.choice.lock().unwrap().take();
+        own.click(LIST);
+        assert_eq!(own.shelf.stored.lock().unwrap().len(), 1);
+        assert_eq!(own.ui.get_error_text(), "");
+        assert!(!own.ui.get_dirty());
+    });
+}
+
+#[test]
+fn a_program_is_asked_about_and_a_held_key_is_no_answer() {
+    on_ui_thread(|| {
+        let own = Opened::new("ask", false, &[("setup.exe", "MZ")], Shelf::default());
+        let window = own.ui.window();
+        own.click(SETUP);
+        assert_eq!(own.title(), "\u{2068}setup.exe\u{2069}");
+        assert!(own
+            .ui
+            .global::<Attached>()
+            .get_text()
+            .contains("This is a program."));
+        assert!(own.shelf.asked().is_empty());
+        // The key that pressed the button is still down.
+        for held in [Key::Return.into(), slint::SharedString::from(" ")] {
+            window.dispatch_event(WindowEvent::KeyPressRepeated { text: held });
+        }
+        settle(window);
+        assert_ne!(own.title(), "");
+        // Pressed anew it means Cancel.
+        key(window, Key::Return);
+        settle(window);
+        assert_eq!(own.title(), "");
+        assert!(own.shelf.asked().is_empty());
+
+        own.click(SETUP);
+        key(window, Key::Escape);
+        settle(window);
+        assert!(own.title().is_empty() && own.shelf.asked().is_empty());
+
+        // With the keyboard to the other answer.
+        own.click(SETUP);
+        key(window, Key::Tab);
+        key(window, Key::Return);
+        own.finish();
+        assert_eq!(own.shelf.asked(), ["setup.exe"]);
+        assert_eq!(own.shelf.names(), ["chosen"]);
+    });
+}
+
+#[test]
+fn all_files_are_saved_with_or_without_those_that_can_run() {
+    on_ui_thread(|| {
+        let files = [
+            ("list.csv", "a,b"),
+            ("setup.exe", "MZ"),
+            ("bill.pdf.txt", "hello"),
+            ("list.csv", "c,d"),
+        ];
+        let own = Opened::new("all", false, &files, Shelf::default());
+        own.click("Save All Files");
+        let text = own.ui.global::<Attached>().get_text();
+        assert!(
+            text.starts_with(
+                "\u{2068}setup.exe\u{2069}, a program\n\u{2068}bill.pdf.txt\u{2069}, a .txt file\n"
+            ),
+            "{text}"
+        );
+        own.click("Save only the others");
+        assert_eq!(own.shelf.asked(), ["folder"]);
+        assert_eq!(own.shelf.names(), ["list.csv", "list.csv"]);
+        assert_eq!(
+            own.ui.get_status(),
+            "Saved 2 files in \u{2068}chosen\u{2069}."
+        );
+
+        own.click("Save All Files");
+        own.click("Save all");
+        assert_eq!(own.shelf.names().len(), 6);
+
+        own.click("Save All Files");
+        own.click("Cancel");
+        assert_eq!(own.shelf.names().len(), 6);
+    });
+}
+
+#[test]
+fn a_full_disk_and_a_drive_without_marks_are_said() {
+    on_ui_thread(|| {
+        let full = Shelf {
+            full: true,
+            ..Shelf::default()
+        };
+        let files = [("a.csv", "1"), ("b.csv", "2")];
+        let own = Opened::new("full", false, &files, full);
+        own.click("Save \u{2068}a.csv\u{2069}");
+        assert!(own.ui.get_error_text().contains("StorageFull"));
+        own.click("Save All Files");
+        let said = own.ui.get_error_text();
+        assert!(
+            said.starts_with("Saved 0 files") && said.contains("b.csv"),
+            "{said}"
+        );
+        drop(own);
+
+        let stick = Shelf {
+            unmarked: true,
+            ..Shelf::default()
+        };
+        let own = Opened::new("stick", true, &files, stick);
+        own.click("حفظ كل الملفات");
+        let said = own.ui.get_status();
+        assert!(
+            said.starts_with("حُفظ ملفان في") && said.contains("لن يحذّرك النظام"),
+            "{said}"
+        );
+    });
+}
+
+/// `retina-{ar,en}-attached{,-question}-{dark,light}.png`, made on CI beside the other pictures.
+#[test]
+#[ignore = "writes pictures to WATHAEQ_SHOTS"]
+fn screenshots() {
+    let Some(dir) = std::env::var_os("WATHAEQ_SHOTS").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    on_ui_thread(move || {
+        for (lang, rtl, files) in [
+            (
+                "ar",
+                true,
+                [
+                    ("المبيعات.xlsx", "x"),
+                    ("فاتورة.pdf.exe", "MZ"),
+                    ("صورة المقر.jpg", "y"),
+                ],
+            ),
+            (
+                "en",
+                false,
+                [
+                    ("Sales.xlsx", "x"),
+                    ("invoice.pdf.exe", "MZ"),
+                    ("Office photo.jpg", "y"),
+                ],
+            ),
+        ] {
+            let own = Opened::new("shots", rtl, &files, Shelf::default());
+            let ui = &own.ui;
+            let paper = ui.global::<wathaeq_slint::PageView>();
+            paper.on_remember(|_| {});
+            for part in ["", "-question"] {
+                if !part.is_empty() {
+                    ui.global::<Attached>().invoke_save(1);
+                    own.finish();
+                }
+                for (theme, dark) in [("dark", true), ("light", false)] {
+                    ui.set_dark(dark);
+                    paper.set_choice(if dark { 1 } else { -1 });
+                    let name = format!("retina-{lang}-attached{part}-{theme}.png");
+                    picture(ui, &dir.join(name));
+                }
+            }
+        }
+    });
+}

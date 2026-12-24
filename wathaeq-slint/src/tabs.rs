@@ -652,6 +652,11 @@ impl TabSet {
         self.binding.installing_flag.load(Ordering::SeqCst)
     }
 
+    /// The files that are open, also those that are locked or gone.
+    pub(crate) fn open_paths(&self) -> Vec<PathBuf> {
+        self.tabs.borrow().iter().map(|tab| tab.path.clone()).collect()
+    }
+
     pub(crate) fn window(&self) -> Option<ViewerWindow> {
         self.weak.upgrade()
     }

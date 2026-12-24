@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+mod attached;
 mod bookmarks;
 mod close;
 mod compare;
@@ -39,6 +40,7 @@ pub use data::data_folder;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
+pub use attached::{AttachedStore, Chosen, NotStored};
 pub use parts::PartsWriter;
 pub use save_as::{save_target, SaveTarget};
 pub use shared::{in_arabic, start_settings};
@@ -2945,21 +2947,7 @@ fn bind_session(
 
     win.set_outline(Rc::new(VecModel::from(session.visible_outline())).into());
 
-    let att_entries: Vec<AttachmentEntry> = session
-        .document()
-        .embedded_files()
-        .iter()
-        .map(|f| AttachmentEntry {
-            name: f.name.clone().into(),
-            detail: f
-                .size_bytes
-                .map(|b| format!("{b} B"))
-                .unwrap_or_else(|| "—".to_string())
-                .into(),
-            warning: f.potentially_executable,
-        })
-        .collect();
-    win.set_attachments(Rc::new(VecModel::from(att_entries)).into());
+    win.set_attachments(attached::entries(session.edit.base_document()));
 
     let sig_entries: Vec<SignatureEntry> = session
         .document()
