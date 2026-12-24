@@ -20,6 +20,11 @@ fn sample(rtl: bool) -> Vec<u8> {
     .unwrap()
 }
 
+/// No password.
+fn none() -> String {
+    String::new()
+}
+
 /// Something to type, different for each `n`.
 fn word(n: u8) -> String {
     (0..8).map(|i| char::from(b'a' + (n + i) % 26)).collect()
@@ -245,7 +250,7 @@ fn new_limits_do_not_drop_the_password_for_opening() {
 fn limits_alone_do_not_open_a_file_that_had_a_password() {
     on_ui_thread(|| {
         let mut edit = EditSession::open(sample(false), Limits::attachment()).unwrap();
-        let lock = Protection::new(&word(1), &String::new(), Allowed::default()).unwrap();
+        let lock = Protection::new(&word(1), &none(), Allowed::default()).unwrap();
         edit.protect(Some(lock)).unwrap();
         let locked = edit.save_bytes(SaveMode::Compact).unwrap();
         let limits = Limits::attachment();
@@ -348,7 +353,7 @@ fn a_file_that_limits_people_gets_no_new_password() {
             ..Allowed::default()
         };
         edit.protect(Some(
-            Protection::new(&String::new(), &word(5), allowed).unwrap(),
+            Protection::new(&none(), &word(5), allowed).unwrap(),
         ))
         .unwrap();
         let locked = edit.save_bytes(SaveMode::Compact).unwrap();
