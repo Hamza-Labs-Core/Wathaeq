@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use wathaeq_slint::{Attached, AttachedStore, Chosen, NotStored, TabSet, ViewerWindow};
+use std::time::{Duration, Instant};
+use wathaeq_slint::{
+    Attached, AttachedStore, Chosen, CloseAnswer, CloseQuestion, NotStored, TabSet, ViewerWindow,
+};
 
 /// Stands in for the windows of the system and the disk.
 #[derive(Default)]
@@ -22,6 +25,8 @@ struct Shelf {
     stored: Mutex<Vec<(PathBuf, Vec<u8>)>>,
     unmarked: bool,
     full: bool,
+    /// Write real files, on a drive without hard links.
+    real: bool,
     /// Held while the disk is slow.
     slow: Mutex<()>,
     writing: AtomicBool,
@@ -69,9 +74,17 @@ impl AttachedStore for Shelf {
         self.put(file.into(), bytes)
     }
     fn store_in(&self, folder: &Path, name: &str, bytes: &[u8]) -> Result<bool, NotStored> {
-        self.writing.store(true, Ordering::Relaxed);
-        let _slow = self.slow.lock().unwrap();
-        self.put(folder.join(name), bytes)
+        let file = folder.join(name);
+        let wait = || {
+            self.writing.store(true, Ordering::Relaxed);
+            drop(self.slow.lock().unwrap());
+        };
+        if self.real {
+            wathaeq_core::write_by_taking_name(&file, bytes, |_| wait())?;
+        } else {
+            wait();
+        }
+        self.put(file, bytes)
     }
 }
 
@@ -112,7 +125,7 @@ fn pdf(files: &[(&str, &str)]) -> Vec<u8> {
 
 struct Opened {
     ui: ViewerWindow,
-    _tabs: Rc<TabSet>,
+    tabs: Rc<TabSet>,
     shelf: Arc<Shelf>,
     file: PathBuf,
 }
@@ -150,7 +163,7 @@ impl Opened {
         settle(ui.window());
         Self {
             ui,
-            _tabs: tabs,
+            tabs,
             shelf,
             file,
         }
@@ -384,6 +397,186 @@ fn files_that_would_fill_the_disk_are_not_saved_and_stopping_works() {
             "Stopped. Saved 1 file in \u{2068}chosen\u{2069}."
         );
         assert!(!own.sees("Stop"));
+    });
+}
+
+fn pump_for(ms: u64) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        common::pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn close(own: &Opened) {
+    let window = own.ui.window();
+    window.dispatch_event(WindowEvent::CloseRequested);
+    settle(window);
+}
+
+#[test]
+fn a_window_that_writes_files_closes_when_asked_again() {
+    on_ui_thread(|| {
+        let files = [("a.csv", "1"), ("b.csv", "2"), ("c.csv", "3")];
+        for waits in [true, false] {
+            let own = Opened::new("close", false, &files, Shelf::default());
+            let shelf = Arc::clone(&own.shelf);
+            let slow = shelf.slow.lock().unwrap();
+            click(own.ui.window(), "Save All Files");
+            wait_until("the first file", || shelf.writing.load(Ordering::Relaxed));
+            settle(own.ui.window());
+            // The second click of a double-click changes nothing.
+            let window = own.ui.window();
+            window.dispatch_event(WindowEvent::CloseRequested);
+            window.dispatch_event(WindowEvent::CloseRequested);
+            assert!(window.is_visible());
+            assert!(own.ui.get_error_text().contains("still writing files"));
+            if waits {
+                drop(slow);
+                own.finish();
+                assert_eq!(shelf.names(), ["a.csv", "b.csv", "c.csv"]);
+                assert_eq!(own.ui.get_error_text(), "");
+                close(&own);
+            } else {
+                pump_for(1300);
+                close(&own);
+            }
+            wait_until("closed window", || !own.ui.window().is_visible());
+        }
+    });
+}
+
+/// What the window said about one job is no warning about the next one, and a key that is held
+/// down does not say it twice.
+#[test]
+fn each_job_is_warned_about_and_a_held_key_stops_nothing() {
+    on_ui_thread(|| {
+        let files = [("a.csv", "1"), ("b.csv", "2"), ("c.csv", "3")];
+        let own = Opened::new("next", false, &files, Shelf::default());
+        let (window, shelf) = (own.ui.window(), Arc::clone(&own.shelf));
+        let warned = || own.ui.get_error_text().contains("still writing files");
+        let start = || {
+            shelf.writing.store(false, Ordering::Relaxed);
+            click(window, "Save All Files");
+            wait_until("the first file", || shelf.writing.load(Ordering::Relaxed));
+            settle(window);
+        };
+        let slow = shelf.slow.lock().unwrap();
+        start();
+        close(&own);
+        assert!(window.is_visible() && warned());
+        // The line follows the language, and goes away in the other one too.
+        own.ui.set_rtl(true);
+        pump_for(300);
+        assert!(own.ui.get_error_text().contains("يكتب ملفات"));
+        drop(slow);
+        own.finish();
+        pump_for(300);
+        assert_eq!(own.ui.get_error_text(), "");
+        own.ui.set_rtl(false);
+        settle(window);
+        assert_eq!(shelf.names().len(), 3);
+
+        let slow = shelf.slow.lock().unwrap();
+        start();
+        pump_for(1300);
+        close(&own);
+        assert!(window.is_visible() && warned());
+        // Some systems wait a second before a held key repeats, then it goes fast.
+        pump_for(1000);
+        for _ in 0..12 {
+            window.dispatch_event(WindowEvent::CloseRequested);
+            pump_for(100);
+            assert!(window.is_visible());
+        }
+        pump_for(1300);
+        close(&own);
+        wait_until("closed window", || !window.is_visible());
+        drop(slow);
+        assert!(own.tabs.stop_writing(Duration::from_secs(20)));
+        // The file that was being written is whole, and no other was begun.
+        assert_eq!(shelf.names().len(), 4);
+    });
+}
+
+/// A window that closes while a file has its name but no content yet.
+#[test]
+fn closing_leaves_whole_files_or_none() {
+    on_ui_thread(|| {
+        let shelf = Shelf {
+            real: true,
+            ..Shelf::default()
+        };
+        let own = Opened::new("whole", false, &[("a.csv", "1"), ("b.csv", "2")], shelf);
+        let (window, shelf) = (own.ui.window(), Arc::clone(&own.shelf));
+        let folder = own.file.with_file_name("chosen");
+        std::fs::create_dir(&folder).unwrap();
+        let slow = shelf.slow.lock().unwrap();
+        click(window, "Save All Files");
+        wait_until("the first file", || shelf.writing.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read(folder.join("a.csv")).unwrap(), b"");
+        close(&own);
+        pump_for(1300);
+        close(&own);
+        wait_until("closed window", || !window.is_visible());
+        assert!(!own.tabs.stop_writing(Duration::from_millis(50)));
+        drop(slow);
+        assert!(own.tabs.stop_writing(Duration::from_secs(20)));
+        let names: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["a.csv"]);
+        assert_eq!(std::fs::read(folder.join("a.csv")).unwrap(), b"1");
+    });
+}
+
+/// Neither the question about a file nor the window of the system comes over the one about
+/// closing, and nothing is forgotten.
+#[test]
+fn what_is_ready_waits_for_the_question_about_closing() {
+    on_ui_thread(|| {
+        let files = [("list.csv", "a,b"), ("setup.exe", "MZ")];
+        let own = Opened::new("wait", false, &files, Shelf::default());
+        let window = own.ui.window();
+        let question = own.ui.global::<CloseQuestion>();
+        own.ui.invoke_organize_insert_blank();
+        // The harmless file goes on to the window of the system, the other one is asked about.
+        let rounds: [(i32, &str, &[&str]); 2] = [
+            (0, "", &["list.csv"]),
+            (1, "\u{2068}setup.exe\u{2069}", &[]),
+        ];
+        for (index, title, asked) in rounds {
+            close(&own);
+            assert!(question.get_open());
+            own.ui.global::<Attached>().invoke_save(index);
+            pump_for(500);
+            assert!(question.get_open() && own.shelf.asked().is_empty());
+            assert_eq!(own.title(), "");
+            key(window, Key::Escape);
+            own.finish();
+            assert!(!question.get_open());
+            assert_eq!(own.title(), title);
+            // Reading the list empties it for the next round.
+            assert_eq!(own.shelf.asked(), asked);
+        }
+        assert_eq!(own.shelf.names(), ["chosen"]);
+        // The question about closing comes over the one about the file, which then has the
+        // keyboard again.
+        let shows = || common::text_starting(window, "\u{2068}setup.exe\u{2069}. ").is_some();
+        assert!(shows());
+        close(&own);
+        assert!(question.get_open() && !shows());
+        key(window, Key::Escape);
+        settle(window);
+        assert!(!question.get_open() && shows());
+        key(window, Key::Escape);
+        settle(window);
+        assert_eq!(own.title(), "");
+        assert!(window.is_visible() && own.ui.get_dirty());
+        close(&own);
+        question.invoke_answer(CloseAnswer::Discard);
+        wait_until("closed window", || !window.is_visible());
     });
 }
 

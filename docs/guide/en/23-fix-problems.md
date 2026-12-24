@@ -8,8 +8,8 @@ Wathaeq looks for a new version by itself. You can also check at any time.
 2. When a new version is ready, a bar under the title bar says **Version x.y.z is available.** Click **Update now**.
 3. Nothing is installed until you choose it. Each update is checked against the publisher's signature before it runs.
 
-- All Wathaeq windows close for the update. A window with unsaved changes first asks whether to save them, and names the file. If several files in a window have changes, it asks about each one in turn. Choose **Save**, **Don't save** or **Cancel**. If you cancel in any window, every window stays open and nothing is installed.
-- While Wathaeq waits for your answer, you can also click **Cancel update** in the bar.
+- All Wathaeq windows close for the update. A window with unsaved changes first asks whether to save them, and names the file. If several files in a window have changes, it asks about each one in turn. Choose **Save**, **Cancel update** or **Discard changes**. If you cancel in any window, every window stays open and nothing is installed.
+- While Wathaeq waits for another window, you can also click **Cancel update** in the bar.
 - While a check runs, click **Cancel update check** to stop it.
 - While the update installs, you cannot edit. When it is done, your documents open again on the page where you were. A window with several files brings back all its tabs. If you saved during the update, the saved copy opens.
 - A document with a password asks for it again. If a file was moved or deleted, Wathaeq names it and opens the others.

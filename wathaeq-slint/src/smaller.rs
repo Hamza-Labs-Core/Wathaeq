@@ -137,7 +137,7 @@ impl Shrinker {
         win.set_error_text("".into());
         win.set_status("".into());
         // An update waits until the file is written.
-        let flight = ExportFlightGuard::enter(tabs.exports());
+        let flight = ExportFlightGuard::enter(tabs.exports(), &job.stop);
         let weak = self.weak.clone();
         let spawned = std::thread::Builder::new()
             .name("wathaeq-smaller".into())

@@ -15,6 +15,7 @@
 mod pack;
 mod attached;
 mod bookmarks;
+mod divided;
 pub mod compare;
 pub mod document;
 pub mod error;
@@ -51,6 +52,8 @@ mod shrink;
 pub mod signature;
 mod stand_in;
 pub mod text;
+#[cfg(not(target_arch = "wasm32"))]
+mod unfinished;
 pub mod writer;
 
 pub use attached::{AttachedFile, AttachedLook, Risk};
@@ -110,10 +113,13 @@ pub use signature::{
     RevisionSignatureReport, SignatureKind, SignedSlices, TrustPolicy, TrustStatus,
     VerificationStatus, VriEvidence,
 };
-pub use text::{Caret, GlyphBox, PageText};
+pub use divided::{find_divided, Divided};
+pub use text::{covers, Caret, GlyphBox, PageText};
 #[cfg(not(target_arch = "wasm32"))]
 pub use writer::{
     write_atomic, write_atomic_create_new, write_atomic_create_new_with, write_atomic_stream,
-    write_atomic_with,
+    write_atomic_with, write_by_taking_name,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use unfinished::abandon_unfinished_files;
 pub use writer::{PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions, Written};

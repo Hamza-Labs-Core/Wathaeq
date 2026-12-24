@@ -228,6 +228,13 @@ fn files(n: usize) -> (String, String) {
     (en, ar.format(n as u64))
 }
 
+fn nothing_saved() -> Said {
+    done(
+        "Stopped. Nothing was saved.".into(),
+        "أُوقف العمل، ولم يُحفظ شيء.".into(),
+    )
+}
+
 fn not_read(name: &str, err: &Error) -> Said {
     failed(
         &format!("\u{2068}{name}\u{2069} couldn't be read from this PDF ({err})."),
@@ -428,9 +435,7 @@ impl Saver {
 
     /// Work on many files that the window can stop.
     fn start_many(&self, work: impl FnOnce(&AtomicBool) -> Ready + Send + 'static) {
-        let stop = Arc::<AtomicBool>::default();
-        self.stop.replace(Arc::clone(&stop));
-        self.start(move || work(&stop));
+        self.start(work);
         if let Some(win) = self.weak.upgrade() {
             let ui = win.global::<Attached>();
             ui.set_can_stop(ui.get_busy());
@@ -456,7 +461,7 @@ impl Saver {
     }
 
     /// Do `work` beside the window, which stays usable.
-    fn start(&self, work: impl FnOnce() -> Ready + Send + 'static) {
+    fn start(&self, work: impl FnOnce(&AtomicBool) -> Ready + Send + 'static) {
         let (Some(win), Some(tabs)) = (self.weak.upgrade(), self.tabs.upgrade()) else {
             return;
         };
@@ -464,13 +469,15 @@ impl Saver {
         win.set_error_text("".into());
         win.set_status("".into());
         // An update waits until the files are written.
-        let flight = ExportFlightGuard::enter(tabs.exports());
+        let stop = Arc::<AtomicBool>::default();
+        self.stop.replace(Arc::clone(&stop));
+        let flight = ExportFlightGuard::enter(tabs.exports(), &stop);
         let (weak, send) = (self.weak.clone(), self.send.clone());
         let spawned = std::thread::Builder::new()
             .name("wathaeq-attached".into())
             .spawn(move || {
                 // Whatever happens, the window must not wait for ever.
-                let work = std::panic::AssertUnwindSafe(work);
+                let work = std::panic::AssertUnwindSafe(|| work(&stop));
                 let ready = std::panic::catch_unwind(work).unwrap_or_else(|_| {
                     Ready::Said(failed(
                         "The attached file couldn't be read.",
@@ -492,15 +499,13 @@ impl Saver {
 
     fn save(&self, index: usize) {
         let Some(from) = self.from() else { return };
-        self.start(
-            move || match from.doc.attached_file(index, &AtomicBool::new(false)) {
-                Ok(file) => Ready::One(from, index, file),
-                Err(err) => {
-                    let file = from.doc.embedded_files().get(index);
-                    Ready::Said(not_read(file.map_or("", |f| f.name.as_str()), &err))
-                }
-            },
-        );
+        self.start(move |stop| match from.doc.attached_file(index, stop) {
+            Ok(file) => Ready::One(from, index, file),
+            Err(err) => {
+                let file = from.doc.embedded_files().get(index);
+                Ready::Said(not_read(file.map_or("", |f| f.name.as_str()), &err))
+            }
+        });
     }
 
     fn save_all(&self) {
@@ -508,10 +513,7 @@ impl Saver {
         self.start_many(move |stop| {
             match from.doc.look_at_attached(MOST_TOGETHER, stop) {
                 Ok(looks) => Ready::All(from, looks.into_iter().map(Look::from).collect()),
-                Err(Error::Cancelled) => Ready::Said(done(
-                    "Stopped. Nothing was saved.".into(),
-                    "أُوقف العمل، ولم يُحفظ شيء.".into(),
-                )),
+                Err(Error::Cancelled) => Ready::Said(nothing_saved()),
                 Err(_) => Ready::Said(failed(
                     "These files take more than 1 GB together, so nothing was saved. You can save them one by one.",
                     "حجم هذه الملفات معًا أكثر من 1 غيغابايت، فلم يُحفظ شيء. يمكنك حفظها واحدًا واحدًا.",
@@ -521,8 +523,20 @@ impl Saver {
     }
 
     fn ready(self: &Rc<Self>) {
+        // The question about closing comes first. The window calls again when it is over.
+        if self
+            .weak
+            .upgrade()
+            .is_none_or(|win| crate::close::holds(&win))
+        {
+            return;
+        }
         while let Ok(ready) = self.receive.try_recv() {
             self.busy(false);
+            // An update that is being installed closes the window.
+            if !matches!(ready, Ready::Said(_)) && self.in_use().is_none() {
+                continue;
+            }
             match ready {
                 Ready::Said(said) => self.say(said),
                 Ready::One(from, index, file) => {
@@ -635,7 +649,10 @@ impl Saver {
                         return;
                     };
                     let store = Arc::clone(&saver.store);
-                    saver.start(move || {
+                    saver.start(move |stop| {
+                        if stop.load(Ordering::Relaxed) {
+                            return Ready::Said(nothing_saved());
+                        }
                         Ready::Said(save_one(store.as_ref(), &file, &to, new, &in_use))
                     });
                 };

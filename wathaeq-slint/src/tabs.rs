@@ -14,12 +14,13 @@ use super::{
 };
 use disk::{offline, Answer, Ask, SOON};
 use recover::{Kept, Recovery};
+use crate::exports::Exports;
 use slint::{ComponentHandle, VecModel, Weak};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::Ordering,
     mpsc, Arc,
 };
 use std::time::{Duration, Instant};
@@ -110,9 +111,20 @@ impl Tab {
 
     /// Whether an update would lose something here.
     fn asks_before_update(&self) -> bool {
-        let queued =
-            matches!(&self.held, Held::Open(o) if !o.state.borrow().merge_queue().is_empty());
-        !self.let_go && (queued || self.unsaved())
+        !self.let_go && self.asks()
+    }
+
+    /// Whether closing would lose something here.
+    fn asks(&self) -> bool {
+        self.left_out() || self.unsaved()
+    }
+
+    /// Files wait in the merge queue, or places are marked to black out. Saving leaves them out.
+    fn left_out(&self) -> bool {
+        matches!(&self.held, Held::Open(o) if {
+            let session = o.state.borrow();
+            !session.merge_queue().is_empty() || session.marked.is_unused()
+        })
     }
 
     fn name(&self) -> String {
@@ -243,6 +255,8 @@ impl TabSet {
         });
         let s = Rc::clone(&set);
         ui.on_leaving(move || s.closing.set(true));
+        let s = Rc::clone(&set);
+        ui.on_left_to_ask(move || s.left_to_ask(false));
         let s = Rc::clone(&set);
         ui.on_drop_current(move || {
             if let Some(i) = s.current.get() {
@@ -697,8 +711,8 @@ impl TabSet {
         self.weak.upgrade()
     }
 
-    /// Counts the files being written, which an update waits for.
-    pub(crate) fn exports(&self) -> Arc<AtomicUsize> {
+    /// The files being written, which an update waits for.
+    pub(crate) fn exports(&self) -> Arc<Exports> {
         Arc::clone(&self.binding.active_exports)
     }
 
@@ -720,6 +734,8 @@ impl TabSet {
             return;
         };
         win.global::<CloseQuestion>().set_open(false);
+        win.global::<CloseQuestion>().set_unapplied(false);
+        win.global::<CloseQuestion>().set_total(0);
         win.global::<Tabs>().set_closing_tab(false);
         self.asked_from.set(None);
         if self.closing.take() {
@@ -745,13 +761,28 @@ impl TabSet {
         })
     }
 
+    /// How many files the question still has to go through, with the one that is showing.
+    pub(crate) fn left_to_ask(&self, updating: bool) -> i32 {
+        let current = self.current.get();
+        let tabs = self.tabs.borrow();
+        let others = tabs.iter().enumerate().filter(|(i, tab)| {
+            let asks = if updating {
+                tab.asks_before_update()
+            } else {
+                tab.asks()
+            };
+            Some(*i) != current && asks
+        });
+        others.count() as i32 + 1
+    }
+
     fn other_unsaved(&self) -> Option<usize> {
         let current = self.current.get();
         self.tabs
             .borrow()
             .iter()
             .enumerate()
-            .position(|(i, t)| Some(i) != current && t.unsaved())
+            .position(|(i, t)| Some(i) != current && t.asks())
     }
 
     fn load(&self, path: &Path) -> Result<Held, String> {
@@ -1112,7 +1143,7 @@ impl TabSet {
             return save_as::stay_open(&win);
         }
         if self.current.get() != Some(i) {
-            if !self.tabs.borrow()[i].unsaved() {
+            if !self.tabs.borrow()[i].asks() {
                 return self.remove(i);
             }
             self.select(i);
@@ -1127,8 +1158,11 @@ impl TabSet {
         }
         // The answer is about this tab alone, also when the window asked before.
         self.drop_question();
-        if stuck || self.tabs.borrow()[i].unsaved() {
+        let changes = stuck || self.tabs.borrow()[i].unsaved();
+        let asks = changes || self.tabs.borrow()[i].left_out();
+        if asks {
             win.global::<Tabs>().set_closing_tab(true);
+            win.global::<CloseQuestion>().set_unapplied(!changes);
             win.global::<CloseQuestion>().invoke_ask();
         } else {
             self.remove(i);
@@ -1274,6 +1308,13 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     redacting.set_report("".into());
     redacting.set_count(0);
     redacting.set_lost(0);
+    redacting.set_over(Default::default());
+    redacting.set_unread(Default::default());
+    redacting.set_pictures(Default::default());
+    redacting.set_divided(Default::default());
+    redacting.set_unchecked(Default::default());
+    redacting.set_mostly_pictures(Default::default());
+    redacting.set_checking(false);
     redacting.set_asks_lost(false);
     // Page numbers written for the last file.
     let splitting = win.global::<Splitting>();
