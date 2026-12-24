@@ -4,6 +4,7 @@
 mod random_marks;
 
 use hayro_syntax::object::{Array, Dict, Object, Stream};
+use hayro_syntax::Filter;
 use random_marks::{append, check, find, inside, pdf, stream, Came};
 use wathaeq_core::redact::{extras, text_marks, text_strips, Extras, PagePicture};
 use wathaeq_core::text::SourcePaint;
@@ -2547,6 +2548,33 @@ fn a_file_with_something_too_large_is_refused() {
     }
 }
 
+/// The size of the largest stream in the file, unpacked. The reader does not unpack one that says it
+/// is in another file, so this does it with the bytes that are here. It fails for what it cannot
+/// unpack, and passes over nothing.
+fn largest_part(bytes: &[u8]) -> usize {
+    let mut most = 0;
+    for object in open(bytes).raw_pdf().objects() {
+        let Object::Stream(part) = object else {
+            continue;
+        };
+        let mut data = part.raw_data().into_owned();
+        for filter in part.filters() {
+            data = match filter {
+                Filter::AsciiHexDecode => {
+                    let digits = data.iter().filter_map(|&b| char::from(b).to_digit(16));
+                    let digits: Vec<u8> = digits.map(|digit| digit as u8).collect();
+                    let byte = |two: &[u8]| two[0] * 16 + two.get(1).unwrap_or(&0);
+                    digits.chunks(2).map(byte).collect()
+                }
+                Filter::FlateDecode => miniz_oxide::inflate::decompress_to_vec_zlib(&data).unwrap(),
+                _ => panic!("a stream that is packed in another way"),
+            };
+        }
+        most = most.max(data.len());
+    }
+    most
+}
+
 /// The same parts are no reason to refuse a file where no page uses them. Black-out never works on
 /// the file itself: it first writes a copy with only what the pages use, and everything that it
 /// reads and that is in the new file comes from there. So what is not read is not kept either, and
@@ -2563,13 +2591,13 @@ fn what_no_page_uses_is_left_out_and_not_refused() {
             ),
         ] {
             let base = beside(&[page], &more);
-            assert!(inside(&base).len() > MOST, "{what}: it is there before");
+            assert!(largest_part(&base) > MOST, "{what}: it is there before");
             let new = try_redact(&base, &[letters(0, 6, 91.0)]);
             let new = new.unwrap_or_else(|error| panic!("{what}: {error:?}"));
             assert_eq!(new.counts.letters, 6, "{what}");
             assert!(!has(&new.bytes, "SECRET"), "{what}");
-            // All that is in the new file, unpacked.
-            assert!(inside(&new.bytes).len() < MOST, "{what}: it is still there");
+            let left = largest_part(&new.bytes);
+            assert!(left < MOST, "{what}: it is still there, {left}");
         }
     }
 }
