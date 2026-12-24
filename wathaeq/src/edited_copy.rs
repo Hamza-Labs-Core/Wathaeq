@@ -10,7 +10,7 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use wathaeq_core::{write_atomic, write_atomic_create_new_with, write_atomic_with};
+use wathaeq_core::{write_atomic, write_atomic_create_new_with, write_by_taking_name};
 use wathaeq_slint::drives::{self, InUse};
 use wathaeq_slint::SaveTarget;
 
@@ -279,20 +279,10 @@ pub(crate) fn create_new_with(
 ) -> std::io::Result<()> {
     match write_atomic_create_new_with(path, bytes, ready) {
         Err(err) if err.kind() != ErrorKind::AlreadyExists => {
-            take_name_then_write(path, bytes, ready)
+            write_by_taking_name(path, bytes, ready)
         }
         done => done,
     }
-}
-
-fn take_name_then_write(path: &Path, bytes: &[u8], ready: &dyn Fn(&Path)) -> std::io::Result<()> {
-    drop(OpenOptions::new().write(true).create_new(true).open(path)?);
-    write_atomic_with(path, bytes, ready).inspect_err(|_| {
-        // Only the empty file from above is ours to remove.
-        if std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0) {
-            let _ = std::fs::remove_file(path);
-        }
-    })
 }
 
 #[cfg(test)]
@@ -644,9 +634,9 @@ mod tests {
     fn a_disk_without_links_still_gets_a_new_file_only() {
         let dir = folder("no-links");
         let path = dir.join("a-edited.pdf");
-        take_name_then_write(&path, b"one", &|_| {}).unwrap();
+        write_by_taking_name(&path, b"one", |_| {}).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
-        let err = take_name_then_write(&path, b"two", &|_| {}).unwrap_err();
+        let err = write_by_taking_name(&path, b"two", |_| {}).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
         std::fs::remove_dir_all(dir).unwrap();

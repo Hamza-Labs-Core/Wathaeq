@@ -25,6 +25,8 @@ struct Shelf {
     stored: Mutex<Vec<(PathBuf, Vec<u8>)>>,
     unmarked: bool,
     full: bool,
+    /// Write real files, on a drive without hard links.
+    real: bool,
     /// Held while the disk is slow.
     slow: Mutex<()>,
     writing: AtomicBool,
@@ -72,9 +74,17 @@ impl AttachedStore for Shelf {
         self.put(file.into(), bytes)
     }
     fn store_in(&self, folder: &Path, name: &str, bytes: &[u8]) -> Result<bool, NotStored> {
-        self.writing.store(true, Ordering::Relaxed);
-        let _slow = self.slow.lock().unwrap();
-        self.put(folder.join(name), bytes)
+        let file = folder.join(name);
+        let wait = || {
+            self.writing.store(true, Ordering::Relaxed);
+            drop(self.slow.lock().unwrap());
+        };
+        if self.real {
+            wathaeq_core::write_by_taking_name(&file, bytes, |_| wait())?;
+        } else {
+            wait();
+        }
+        self.put(file, bytes)
     }
 }
 
@@ -115,7 +125,7 @@ fn pdf(files: &[(&str, &str)]) -> Vec<u8> {
 
 struct Opened {
     ui: ViewerWindow,
-    _tabs: Rc<TabSet>,
+    tabs: Rc<TabSet>,
     shelf: Arc<Shelf>,
     file: PathBuf,
 }
@@ -153,7 +163,7 @@ impl Opened {
         settle(ui.window());
         Self {
             ui,
-            _tabs: tabs,
+            tabs,
             shelf,
             file,
         }
@@ -433,6 +443,89 @@ fn a_window_that_writes_files_closes_when_asked_again() {
             }
             wait_until("closed window", || !own.ui.window().is_visible());
         }
+    });
+}
+
+/// What the window said about one job is no warning about the next one, and a key that is held
+/// down does not say it twice.
+#[test]
+fn each_job_is_warned_about_and_a_held_key_stops_nothing() {
+    on_ui_thread(|| {
+        let files = [("a.csv", "1"), ("b.csv", "2"), ("c.csv", "3")];
+        let own = Opened::new("next", false, &files, Shelf::default());
+        let (window, shelf) = (own.ui.window(), Arc::clone(&own.shelf));
+        let warned = || own.ui.get_error_text().contains("still writing files");
+        let start = || {
+            shelf.writing.store(false, Ordering::Relaxed);
+            click(window, "Save All Files");
+            wait_until("the first file", || shelf.writing.load(Ordering::Relaxed));
+            settle(window);
+        };
+        let slow = shelf.slow.lock().unwrap();
+        start();
+        close(&own);
+        assert!(window.is_visible() && warned());
+        // The line follows the language, and goes away in the other one too.
+        own.ui.set_rtl(true);
+        pump_for(300);
+        assert!(own.ui.get_error_text().contains("يكتب ملفات"));
+        drop(slow);
+        own.finish();
+        pump_for(300);
+        assert_eq!(own.ui.get_error_text(), "");
+        own.ui.set_rtl(false);
+        settle(window);
+        assert_eq!(shelf.names().len(), 3);
+
+        let slow = shelf.slow.lock().unwrap();
+        start();
+        pump_for(600);
+        close(&own);
+        assert!(window.is_visible() && warned());
+        for _ in 0..12 {
+            window.dispatch_event(WindowEvent::CloseRequested);
+            pump_for(100);
+            assert!(window.is_visible());
+        }
+        pump_for(600);
+        close(&own);
+        wait_until("closed window", || !window.is_visible());
+        drop(slow);
+        assert!(own.tabs.stop_writing(Duration::from_secs(20)));
+        // The file that was being written is whole, and no other was begun.
+        assert_eq!(shelf.names().len(), 4);
+    });
+}
+
+/// A window that closes while a file has its name but no content yet.
+#[test]
+fn closing_leaves_whole_files_or_none() {
+    on_ui_thread(|| {
+        let shelf = Shelf {
+            real: true,
+            ..Shelf::default()
+        };
+        let own = Opened::new("whole", false, &[("a.csv", "1"), ("b.csv", "2")], shelf);
+        let (window, shelf) = (own.ui.window(), Arc::clone(&own.shelf));
+        let folder = own.file.with_file_name("chosen");
+        std::fs::create_dir(&folder).unwrap();
+        let slow = shelf.slow.lock().unwrap();
+        click(window, "Save All Files");
+        wait_until("the first file", || shelf.writing.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read(folder.join("a.csv")).unwrap(), b"");
+        close(&own);
+        pump_for(600);
+        close(&own);
+        wait_until("closed window", || !window.is_visible());
+        assert!(!own.tabs.stop_writing(Duration::from_millis(50)));
+        drop(slow);
+        assert!(own.tabs.stop_writing(Duration::from_secs(20)));
+        let names: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["a.csv"]);
+        assert_eq!(std::fs::read(folder.join("a.csv")).unwrap(), b"1");
     });
 }
 

@@ -309,6 +309,79 @@ fn marks_that_are_not_used_are_asked_about() {
     });
 }
 
+fn pump_for(ms: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        common::pump();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_double_click_on_close_anyway_answers_for_one_file_only() {
+    on_ui_thread(|| {
+        let (ui, tabs, folder) = marked("double", false);
+        let question = ui.global::<CloseQuestion>();
+        let files = || ui.global::<Tabs>().get_items().row_count();
+        let other = folder.0.join("other.pdf");
+        std::fs::write(&other, sample(false)).unwrap();
+        tabs.open(other);
+        settle(ui.window());
+        ui.global::<Redacting>()
+            .invoke_add_area(0, 10., 10., 60., 40.);
+        assert_eq!(ui.global::<Redacting>().get_count(), 1);
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        assert!(question.get_open() && question.get_unapplied());
+        pump_for(700);
+        common::click(ui.window(), "Close anyway");
+        wait_until("the question about the next file", || {
+            files() == 1 && question.get_open()
+        });
+        common::click(ui.window(), "Close anyway");
+        settle(ui.window());
+        assert!(question.get_open() && ui.window().is_visible() && files() == 1);
+        // The keyboard starts at the answer that changes nothing.
+        common::key(ui.window(), slint::platform::Key::Return);
+        settle(ui.window());
+        assert!(!question.get_open() && ui.window().is_visible());
+        assert_eq!(ui.global::<Redacting>().get_count(), 3);
+        let _ = ui.hide();
+    });
+}
+
+/// The bar says what is still left out once the new file is there. With nothing left it goes
+/// away, and the new file shows.
+#[test]
+fn the_bar_about_closing_follows_the_new_file() {
+    on_ui_thread(|| {
+        for typed in [true, false] {
+            let (ui, _tabs, _folder) = marked("follows", false);
+            let question = ui.global::<CloseQuestion>();
+            let files = || ui.global::<Tabs>().get_items().row_count();
+            if typed {
+                ui.set_watermark_text("Draft 7".into());
+            }
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            assert!(question.get_open() && question.get_unapplied());
+            assert!(ui.get_close_question().contains("not blacked out"));
+            ui.global::<Redacting>().invoke_apply();
+            if typed {
+                wait_until("the shorter question", || {
+                    ui.get_close_question()
+                        == "Some files or text are not in the document yet. Close anyway?"
+                });
+                assert!(question.get_open() && files() == 1);
+                question.invoke_answer(CloseAnswer::Cancel);
+            }
+            wait_until("the tab of the new file", || files() == 2);
+            assert!(!question.get_open() && ui.window().is_visible());
+            let _ = ui.hide();
+        }
+    });
+}
+
 /// The question is about the file that shows, so the new file waits.
 #[test]
 fn the_new_file_does_not_come_behind_the_question_about_closing() {
