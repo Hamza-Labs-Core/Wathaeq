@@ -118,7 +118,8 @@ impl Comparer {
         let runs = align::runs(&old.ids(), &new.ids(), cancel)?;
         let pairs = pairs(&old, &new, &runs);
         let mut changes = Vec::new();
-        for (a, b) in gaps(&old, &new, runs) {
+        let sign = |id: u32| !self.words.name(id).contains(char::is_alphanumeric);
+        for (a, b) in gaps(&old, &new, runs, sign) {
             if self.same_but_for_a_line_end(&old.words[a.clone()], &new.words[b.clone()]) {
                 continue;
             }
@@ -375,8 +376,13 @@ impl<'a> Stream<'a> {
 }
 
 /// What lies between the runs. One or two equal words between larger changes belong to the change,
-/// so that a new sentence is one change and not five.
-fn gaps(old: &Stream, new: &Stream, runs: Vec<Run>) -> Vec<(Range<usize>, Range<usize>)> {
+/// so that a new sentence is one change and not five. `sign` tells signs from words.
+fn gaps(
+    old: &Stream,
+    new: &Stream,
+    runs: Vec<Run>,
+    sign: impl Fn(u32) -> bool,
+) -> Vec<(Range<usize>, Range<usize>)> {
     let mut found: Vec<(Range<usize>, Range<usize>)> = Vec::new();
     let (mut i, mut j) = (0, 0);
     let end = Run {
@@ -384,9 +390,24 @@ fn gaps(old: &Stream, new: &Stream, runs: Vec<Run>) -> Vec<(Range<usize>, Range<
         new: new.words.len(),
         len: 0,
     };
-    for run in runs.into_iter().chain([end]) {
+    for mut run in runs.into_iter().chain([end]) {
         if run.old > i || run.new > j {
-            let gap = (i..run.old, j..run.new);
+            let mut gap = (i..run.old, j..run.new);
+            // Between two full stops either one can be the new one. A sentence ends with its own.
+            while run.len > 0 && gap.0.is_empty() != gap.1.is_empty() {
+                let (words, at) = if gap.0.is_empty() {
+                    (&new.words, &gap.1)
+                } else {
+                    (&old.words, &gap.0)
+                };
+                let id = words[at.start].word.id;
+                if id != words[at.end].word.id || !sign(id) {
+                    break;
+                }
+                gap.0 = gap.0.start + 1..gap.0.end + 1;
+                gap.1 = gap.1.start + 1..gap.1.end + 1;
+                (run.old, run.new, run.len) = (run.old + 1, run.new + 1, run.len - 1);
+            }
             match found.last_mut() {
                 Some(last) if belongs(last, &gap) => {
                     last.0.end = gap.0.end;
