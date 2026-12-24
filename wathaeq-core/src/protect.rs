@@ -10,9 +10,8 @@ use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::writer::{write_indirect_object, PdfBuilder, PdfVal, RealFormat};
 use aes::cipher::{
-    block_padding::{NoPadding, Padding, Pkcs7},
-    consts::U16,
-    Block, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
+    block_padding::{NoPadding, Pkcs7},
+    Block, BlockDecrypt, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
 };
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::fmt;
@@ -286,16 +285,31 @@ impl Protection {
             return None;
         }
         let wrap = hash(&password, &salts[8..], &[]);
-        let key = decrypt::<NoPadding>(&wrap, &[0; 16], user_key)?;
+        let key: [u8; 32] = decrypt_blocks(&wrap, user_key).try_into().ok()?;
         let (iv, data) = data.split_at_checked(16)?;
-        decrypt::<Pkcs7>(key.as_slice().try_into().ok()?, iv.try_into().ok()?, data)
+        cbc::Decryptor::<aes::Aes256>::new_from_slices(&key, iv)
+            .ok()?
+            .decrypt_padded_vec_mut::<Pkcs7>(data)
+            .ok()
     }
 }
 
-fn decrypt<P: Padding<U16>>(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
-    cbc::Decryptor::<aes::Aes256>::new(key.into(), iv.into())
-        .decrypt_padded_vec_mut::<P>(data)
-        .ok()
+/// What [`encrypt_blocks`] was given.
+fn decrypt_blocks(key: &[u8; 32], data: &[u8]) -> Vec<u8> {
+    let cipher = aes::Aes256::new(key.into());
+    let mut out: Vec<u8> = Vec::with_capacity(data.len());
+    for (i, block) in data.as_chunks::<16>().0.iter().enumerate() {
+        let mut block = Block::<aes::Aes256>::clone_from_slice(block);
+        cipher.decrypt_block(&mut block);
+        // Each block but the first was mixed with the encrypted one before it.
+        if let Some(before) = i.checked_sub(1) {
+            for (b, p) in block.iter_mut().zip(&data[before * 16..]) {
+                *b ^= p;
+            }
+        }
+        out.extend_from_slice(&block);
+    }
+    out
 }
 
 fn drop_crypt_filter(dict: &mut Vec<(Vec<u8>, PdfVal)>) {

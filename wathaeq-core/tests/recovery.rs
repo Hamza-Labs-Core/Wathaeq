@@ -231,20 +231,20 @@ fn a_copy_never_allows_more_than_the_file() {
         copy: false,
         ..Allowed::default()
     };
-    let mut edit = session(locked("", &word(5), allowed), None);
+    let mut edit = session(locked(&none(), &word(5), allowed), None);
     edit.rotate_pages(&[0], 90).unwrap();
-    let lock = EditSession::lock_of(edit.base_document(), "").unwrap();
+    let lock = EditSession::lock_of(edit.base_document(), &none()).unwrap();
     assert!(!lock.asks_to_open());
     assert_eq!(lock.allowed(), allowed);
     let new = back(&edit.recovery_bytes(Some(&lock)).unwrap(), None).unwrap();
     assert!(!new.can_protect() && new.requires_decrypt_consent());
-    assert!(EditSession::lock_of(session(sample(), None).base_document(), "").is_none());
+    assert!(EditSession::lock_of(session(sample(), None).base_document(), &none()).is_none());
 }
 
 #[test]
 fn pages_of_another_locked_file_stay_locked() {
     let limits = Limits::attachment();
-    let asks = locked(&word(2), "", Allowed::default());
+    let asks = locked(&word(2), &none(), Allowed::default());
     let asks = Arc::new(Document::open_with(asks, Some(&word(2)), limits).unwrap());
     let mut edit = session(sample(), None);
     edit.insert_from_document(1, asks, None).unwrap();
@@ -258,7 +258,7 @@ fn pages_of_another_locked_file_stay_locked() {
         copy: false,
         ..Allowed::default()
     };
-    let limited = Document::open(locked("", &word(5), limited), limits).unwrap();
+    let limited = Document::open(locked(&none(), &word(5), limited), limits).unwrap();
     edit.insert_from_document(1, Arc::new(limited), None)
         .unwrap();
     let new = back(&edit.recovery_bytes(None).unwrap(), None).unwrap();
