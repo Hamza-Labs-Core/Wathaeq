@@ -174,6 +174,11 @@ fn changes_are_listed_marked_and_visited_with_keys() {
 
 /// A page with these drawing commands, and a small grey picture `/Im1` in these four shades.
 fn drawn(content: &str, shades: [u8; 4]) -> Vec<u8> {
+    made(content, "Helvetica", (2, 2, &shades))
+}
+
+/// The same with this font, and a grey picture of this width and height.
+fn made(content: &str, font: &str, (wide, high, shades): (usize, usize, &[u8])) -> Vec<u8> {
     let hex: String = shades.iter().map(|s| format!("{s:02X}")).collect();
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
@@ -185,9 +190,9 @@ fn drawn(content: &str, shades: [u8; 4]) -> Vec<u8> {
             "<< /Length {} >>\nstream\n{content}\nendstream",
             content.len()
         ),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        format!("<< /Type /Font /Subtype /Type1 /BaseFont /{font} >>"),
         format!(
-            "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray \
+            "<< /Type /XObject /Subtype /Image /Width {wide} /Height {high} /ColorSpace /DeviceGray \
              /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{hex}>\nendstream",
             hex.len() + 1
         ),
@@ -228,17 +233,20 @@ fn said(old: Vec<u8>, new: Vec<u8>) -> (Vec<CompareRow>, String) {
     let (old, new) = (folder.put("old.pdf", old), folder.put("new.pdf", new));
     let (ui, _tabs) = compared(false, old, new);
     assert_eq!(ui.global::<Comparing>().get_problem(), "");
-    let label = [
-        "No differences found.",
-        "No visible differences found. Small changes in pictures can be missed.",
-        "The words are the same. On some pages, the place and look of the words were not compared.",
-        "Not everything could be compared.",
-        "Not everything could be compared. Pages that are scans or pictures and were not compared: 1.",
+    let starts = [
+        "No differences",
+        "No visible",
+        "The words are the same.",
+        "Not everything ",
+        "Changes: ",
+        "Change ",
     ];
-    let status = label.iter().find(|l| find(ui.window(), l).is_some());
+    let status = starts
+        .iter()
+        .find_map(|start| common::text_starting(ui.window(), start));
     let found = rows(&ui);
     let _ = ui.hide();
-    (found, status.map_or(String::new(), |l| l.to_string()))
+    (found, status.expect("a status"))
 }
 
 #[test]
@@ -278,6 +286,124 @@ fn another_photo_or_drawing_beside_the_same_words_is_a_change() {
                 "No visible differences found. Small changes in pictures can be missed."
                     .to_string()
             )
+        );
+    });
+}
+
+/// Something is listed, or the window does not say that the files are the same.
+fn is_told(old: Vec<u8>, new: Vec<u8>, what: &str) {
+    for (old, new) in [(old.clone(), new.clone()), (new, old)] {
+        let (found, status) = said(old, new);
+        assert!(
+            !found.is_empty() || !status.starts_with("No "),
+            "{what}: {status}"
+        );
+    }
+}
+
+/// A number as on a pocket calculator, with its bars as (x, y, w, h). A digit is 4 points wide
+/// and 8 high, and a bar is 0.8 thick.
+fn bars(number: &str) -> Vec<[f32; 4]> {
+    // Top, both upper sides, middle, both lower sides, bottom.
+    let all = [
+        [0.0, 7.2, 4.0, 0.8],
+        [0.0, 4.0, 0.8, 4.0],
+        [3.2, 4.0, 0.8, 4.0],
+        [0.0, 3.6, 4.0, 0.8],
+        [0.0, 0.0, 0.8, 4.0],
+        [3.2, 0.0, 0.8, 4.0],
+        [0.0, 0.0, 4.0, 0.8],
+    ];
+    let mut out = Vec::new();
+    for (n, digit) in number.chars().enumerate() {
+        let on = match digit {
+            '0' => "1110111",
+            '1' => "0010010",
+            '2' => "1011101",
+            '3' => "1011011",
+            '5' => "1101011",
+            '6' => "1101111",
+            '8' => "1111111",
+            _ => panic!("no bars for {digit}"),
+        };
+        let lit = all.iter().zip(on.chars()).filter(|(_, on)| *on == '1');
+        out.extend(lit.map(|(b, _)| [b[0] + 6.0 * n as f32, b[1], b[2], b[3]]));
+    }
+    out
+}
+
+#[test]
+fn a_small_change_never_ends_in_no_differences() {
+    on_ui_thread(|| {
+        // Another font with letters of the same width.
+        let text = "BT /F1 10 Tf 72 700 Td (The tenant pays for all of the water) Tj ET ";
+        for (font, other) in [
+            ("Helvetica", "Helvetica-Oblique"),
+            ("Courier", "Courier-Oblique"),
+        ] {
+            let page = |font: &str| made(text, font, (2, 2, &SHADES));
+            is_told(page(font), page(other), other);
+            let (found, status) = said(page(font), page(font));
+            assert_eq!((found.len(), status.as_str()), (0, "No differences found."));
+        }
+
+        // Digits that are no text: drawn as shapes, or dots of a picture on a third of the page.
+        let shapes = |number: &str| {
+            let bars = bars(number).into_iter();
+            let bars: String = bars
+                .map(|[x, y, w, h]| format!("{} {} {w} {h} re f ", 72.0 + x, 500.0 + y))
+                .collect();
+            made(&(bars + text), "Helvetica", (2, 2, &SHADES))
+        };
+        let dots = |number: &str| {
+            // Two dots to the point.
+            let (wide, high) = (400, 200);
+            let mut shades = vec![255u8; wide * high];
+            for [x, y, w, h] in bars(number) {
+                for row in (y * 2.0) as usize..((y + h) * 2.0).ceil() as usize {
+                    for at in (x * 2.0) as usize..((x + w) * 2.0).ceil() as usize {
+                        shades[(150 - row) * wide + 40 + at] = 30;
+                    }
+                }
+            }
+            let place = "q 500 0 0 250 48 300 cm /Im1 Do Q ";
+            made(
+                &(place.to_string() + text),
+                "Helvetica",
+                (wide, high, &shades),
+            )
+        };
+        for (a, b) in [
+            ("1260", "1280"),
+            ("1350", "1850"),
+            ("1250", "1260"),
+            ("1300", "1380"),
+        ] {
+            is_told(shapes(a), shapes(b), "shapes");
+            is_told(dots(a), dots(b), "dots");
+        }
+
+        // A thin and pale line.
+        let line = "0.9 G 0.5 w 72 400 m 400 400 l S ".to_string() + text;
+        let page = |content: &str| made(content, "Helvetica", (2, 2, &SHADES));
+        is_told(page(text), page(&line), "a pale line");
+
+        // The lines are broken elsewhere, and a picture changed under one of them.
+        let under = |shades: [u8; 4], words: &[&str]| {
+            drawn(
+                &("q 60 0 0 12 72 698 cm /Im1 Do Q ".to_string() + &lines(700, words)),
+                shades,
+            )
+        };
+        let whole = under(SHADES, &["The tenant pays for all of the water"]);
+        let broken = under(
+            [190, 140, 90, 40],
+            &["The tenant pays", "for all of the water"],
+        );
+        let (found, status) = said(whole, broken);
+        assert!(
+            !found.is_empty() || status.contains("with nothing marked: 1."),
+            "{status}"
         );
     });
 }

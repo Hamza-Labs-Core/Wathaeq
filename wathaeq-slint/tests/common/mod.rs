@@ -217,6 +217,20 @@ pub fn find(window: &slint::Window, label: &str) -> Option<(f32, f32)> {
     })
 }
 
+/// A text on the window that begins like this.
+pub fn text_starting(window: &slint::Window, start: &str) -> Option<String> {
+    let root = ItemRc::new_root(WindowInner::from_pub(window).component());
+    root.visit_descendants(|item| {
+        let label = item.accessible_string_property(AccessibleStringProperty::Label);
+        match label {
+            Some(label) if label.starts_with(start) && item.is_visible() => {
+                ControlFlow::Break(label.to_string())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    })
+}
+
 pub fn tap(window: &slint::Window, (x, y): (f32, f32)) {
     let position = LogicalPosition::new(x, y);
     window.dispatch_event(WindowEvent::PointerMoved { position });

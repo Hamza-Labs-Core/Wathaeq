@@ -159,12 +159,21 @@ pub(crate) enum Chosen {
     ByItself,
 }
 
-/// Everything after this would hold up the window when the drive of `path` is gone.
+/// Everything after this would hold up the window when the drive of `path` is gone. The window
+/// has waited for it already, so this does not wait again.
 pub(crate) fn check_drive(path: &Path, chosen: Chosen, rtl: bool) -> Result<(), String> {
-    if drives::answers(path, drives::PATIENT) {
+    let Err(kind) = drives::check(path, drives::PATIENT) else {
         return Ok(());
-    }
-    Err(failure(path, &ErrorKind::TimedOut.into(), chosen, rtl))
+    };
+    let kind = match kind {
+        ErrorKind::NotFound
+        | ErrorKind::NotADirectory
+        | ErrorKind::PermissionDenied
+        | ErrorKind::InvalidFilename => kind,
+        // A drive that can't even say whether the folder is there has many names for that.
+        _ => ErrorKind::TimedOut,
+    };
+    Err(failure(path, &kind.into(), chosen, rtl))
 }
 
 /// Why `path` could not be written and what to do, in words for the window.
@@ -191,7 +200,14 @@ pub(crate) fn failure(path: &Path, err: &Error, chosen: Chosen, rtl: bool) -> St
             ("This folder is not there.", "هذا المجلد غير موجود."),
             folder,
         ),
-        ErrorKind::TimedOut => (("The drive does not answer.", "القرص لا يستجيب."), folder),
+        ErrorKind::TimedOut
+        | ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::NetworkDown
+        | ErrorKind::NotConnected
+        | ErrorKind::StaleNetworkFileHandle => {
+            (("The drive does not answer.", "القرص لا يستجيب."), folder)
+        }
         ErrorKind::IsADirectory => (
             ("There is a folder with this name.", "يوجد مجلد بهذا الاسم."),
             name,
@@ -271,6 +287,7 @@ fn take_name_then_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path_occupied;
     use std::time::{Duration, Instant};
 
     fn folder(name: &str) -> PathBuf {
@@ -575,6 +592,41 @@ mod tests {
         }
         // The drive is being asked again now, which can keep the folder there for a moment.
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The drive is gone, and the system says so each time after a while.
+    #[test]
+    fn a_drive_that_answers_with_an_error_ends_the_save() {
+        let dir = folder("error-drive");
+        let (near, far) = (dir.join("near"), dir.join("far"));
+        for folder in [&near, &far] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let (lost, kept) = (far.join("a.pdf"), near.join("b.pdf"));
+        for file in [&lost, &kept] {
+            std::fs::write(file, b"keep").unwrap();
+        }
+        let copy = EditedCopy::new(lost.clone());
+        save(&copy, &[], b"before");
+        for how in [ErrorKind::TimedOut, ErrorKind::HostUnreachable] {
+            let gone = drives::fail(&far, how);
+            let start = Instant::now();
+            for copy in [&copy, &EditedCopy::new(lost.clone())] {
+                let said = copy.save(&[], None, None, false, b"x").unwrap_err();
+                assert!(said.starts_with("The drive does not answer."), "{said}");
+            }
+            // Another file is saved all the same.
+            let other = EditedCopy::new(kept.clone());
+            let open = std::slice::from_ref(&lost);
+            other.save(open, None, None, false, b"x").unwrap();
+            assert!(start.elapsed() < Duration::from_secs(2));
+            // A name is asked for only once.
+            assert_eq!(path_occupied(&lost).unwrap_err().kind(), how);
+            drop(gone);
+        }
+        assert_eq!(std::fs::read(far.join("a-edited.pdf")).unwrap(), b"before");
+        assert!(path_occupied(&lost).unwrap() && !path_occupied(&far.join("c.pdf")).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

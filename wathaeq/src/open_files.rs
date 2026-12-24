@@ -108,7 +108,8 @@ fn as_pdf(chosen: &Path) -> Result<PathBuf, String> {
     let mut name = chosen.file_name().unwrap_or_default().to_os_string();
     name.push(".pdf");
     let path = chosen.with_file_name(&name);
-    if path_occupied(&path) {
+    // The save says so when the drive is gone.
+    if path_occupied(&path).unwrap_or(false) {
         return Err(name.to_string_lossy().into_owned());
     }
     Ok(path)

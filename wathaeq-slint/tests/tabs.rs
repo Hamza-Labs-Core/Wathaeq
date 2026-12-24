@@ -454,6 +454,66 @@ fn changes_of_a_file_on_a_lost_drive_can_be_saved_elsewhere() {
     });
 }
 
+/// The window goes on while a save waits, and saves once the drive answers or is given up.
+#[test]
+fn a_save_waits_for_its_drive_beside_the_window() {
+    on_ui_thread(|| {
+        let folder = Folder::new("slow-save");
+        let (ui, tabs, _) = saving(Limits::attachment());
+        let (slow, other) = (folder.form("far/a.pdf"), folder.book("b.pdf"));
+        tabs.open(other);
+        tabs.open(slow.clone());
+        settle(ui.window());
+        let soon = std::time::Duration::from_millis(900);
+
+        // A plain save, on a drive that wakes up.
+        let gone = silence(&folder.0.join("far"));
+        fill(&ui, "Amal");
+        let start = std::time::Instant::now();
+        ui.invoke_organize_save(false, false);
+        assert!(start.elapsed() < soon);
+        let made = folder.0.join("far").join("a.edited.pdf");
+        assert!(ui.get_status().contains("has not answered yet"));
+        assert!(ui.get_dirty() && !made.exists());
+        drop(gone);
+        wait_until("saved file", || !ui.get_dirty());
+        assert_eq!(name_in(&std::fs::read(&made).unwrap()), "Amal");
+        assert_eq!(ui.get_error_text(), "");
+
+        // Save As, to a drive that wakes up.
+        let gone = silence(&folder.0.join("far"));
+        let chosen = folder.0.join("far").join("c.pdf");
+        let start = std::time::Instant::now();
+        tabs.save_as(&slow, chosen.clone());
+        assert!(start.elapsed() < soon && !chosen.exists());
+        drop(gone);
+        wait_until("chosen file", || chosen.exists());
+        assert_eq!(titles(&ui), ["b.pdf", "c.pdf"]);
+
+        // Another file shows by the time the drive answers. Neither of the two is saved.
+        std::fs::remove_file(&chosen).unwrap();
+        let gone = silence(&folder.0.join("far"));
+        ui.invoke_organize_save(false, false);
+        tabs.select(0);
+        drop(gone);
+        wait_until("line", || ui.get_error_text().contains("Nothing was saved"));
+        assert!(!chosen.exists() && !folder.0.join("b.edited.pdf").exists());
+
+        // Closing does not wait either: the window stays, and says why.
+        tabs.select(1);
+        settle(ui.window());
+        let gone = silence(&folder.0.join("far"));
+        let start = std::time::Instant::now();
+        assert!(!ui.invoke_save_answered(false, false));
+        assert!(start.elapsed() < soon);
+        assert!(ui.get_error_text().contains("has not answered yet"));
+        drop(gone);
+        wait_until("save", || ui.invoke_save_answered(false, false));
+        assert!(chosen.exists());
+        let _ = ui.hide();
+    });
+}
+
 #[test]
 fn a_file_of_the_last_time_that_is_open_by_another_name_shows_once() {
     on_ui_thread(|| {
