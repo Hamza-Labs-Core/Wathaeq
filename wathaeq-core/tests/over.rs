@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A word is found where other text lies over it, and such a page is known.
 
+use std::f32::consts::FRAC_1_SQRT_2;
 use wathaeq_core::{find_matches, Document, Limits, PageText, Rect};
 
 /// One page of 400 by 300 points with this content. Letters of `/F1` and `/F2` are 0.6 of the size
-/// wide, and `/F2` writes the Arabic letters of [`ARABIC`] with the codes from `0` on.
+/// wide, and `/F2` writes the Arabic letters of [`ARABIC`] with the codes from `0` on. The last one
+/// is a sign that only the font knows.
 fn page(content: &str) -> PageText {
     let letters: String = ARABIC
         .chars()
@@ -63,7 +65,7 @@ fn page(content: &str) -> PageText {
     text
 }
 
-const ARABIC: &str = "سميرعقدلتوبانه";
+const ARABIC: &str = "سميرعقدلتوبانه\u{E001}";
 
 fn put(font: &str, size: f32, x: f32, y: f32, codes: &str) -> String {
     format!("BT /{font} {size} Tf {x} {y} Td ({codes}) Tj ET\n")
@@ -90,6 +92,16 @@ fn places(text: &PageText, word: &str) -> Vec<Rect> {
 
 fn is_at(r: &Rect, x: f32, w: f32) -> bool {
     (r.x - x).abs() < 0.5 && (r.w - w).abs() < 1.0
+}
+
+#[test]
+fn letters_that_only_the_font_knows_cannot_be_read() {
+    let own = |codes: &str| page(&put("F2", 10.0, 40.0, 200.0, codes)).unread;
+    assert!(own(">>") && own("0>"));
+    assert!(
+        !own(">") && !own("01"),
+        "a bullet, and letters that are known"
+    );
 }
 
 #[test]
@@ -214,8 +226,8 @@ fn a_replaced_text_on_a_turned_line_is_covered_where_it_is_drawn() {
     for i in 0..10 {
         // The middle of each letter.
         let (along, up) = (6.0 * i as f32 + 3.0, 3.5);
-        let x = 100.0 + (along - up) * 0.7071;
-        let y = 200.0 - (along + up) * 0.7071;
+        let x = 100.0 + (along - up) * FRAC_1_SQRT_2;
+        let y = 200.0 - (along + up) * FRAC_1_SQRT_2;
         assert!(found.iter().any(|r| r.contains(x, y)), "{i}: {found:?}");
     }
     for r in &found {

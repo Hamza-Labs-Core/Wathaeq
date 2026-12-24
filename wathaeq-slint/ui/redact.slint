@@ -39,6 +39,8 @@ export global Redacting {
     in property <PagesToCheck> unread;
     in property <PagesToCheck> pictures;
     in property <PagesToCheck> divided;
+    // Pages that there was no time to look at for divided names.
+    in property <PagesToCheck> unchecked;
     // The pages are being read again after a change, and the new file waits for that.
     in property <bool> checking: false;
     // They were read again.
@@ -220,6 +222,12 @@ export component RedactBar inherits Rectangle {
             text: Tokens.rtl
                 ? "في " + root.page-names(Redacting.divided) + " قد يكون اسم بحثت عنه مقسومًا بين سطرين أو عمودين أو صفحتين. راجعها قبل إنشاء الملف."
                 : "On " + root.page-names(Redacting.divided) + " a name you searched for may be divided between lines, columns or pages. Look there before you make the file.";
+        }
+        if Redacting.unchecked.count > 0 && !Redacting.busy: Words {
+            font-weight: 600;
+            text: Tokens.rtl
+                ? "لم يُفحص كل شيء. قد يفوت اسم مقسوم بين سطرين أو عمودين أو صفحتين في " + root.page-names(Redacting.unchecked) + ". راجعها قبل إنشاء الملف."
+                : "Not everything could be checked. On " + root.page-names(Redacting.unchecked) + " a name that is divided between lines, columns or pages can be missed. Look there before you make the file.";
         }
         if Redacting.pictures.count > 0 && !Redacting.busy: Words {
             font-weight: 600;

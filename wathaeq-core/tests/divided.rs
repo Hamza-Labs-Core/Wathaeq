@@ -2,7 +2,7 @@
 //! A name that is divided between lines, cells, columns or pages is marked, or its page is named.
 
 use pdf_writer::{Content, Finish, Name, Pdf, Rect as Area, Ref, Str};
-use wathaeq_core::{find_divided, find_matches, Document, Limits, Rect};
+use wathaeq_core::{find_divided, find_matches, Document, GlyphBox, Limits, PageText, Rect};
 
 type Line<'a> = (f32, f32, &'a str);
 
@@ -55,7 +55,7 @@ fn document(pages: &[&[Line]], picture: bool) -> Document {
 fn look(pages: &[&[Line]], name: &str) -> (Vec<(usize, i32, i32)>, Vec<usize>) {
     let doc = document(pages, false);
     let texts = (0..doc.page_count()).map(|page| doc.page_text(page).ok());
-    let found = find_divided(texts, name);
+    let found = find_divided(texts, name, || false);
     let place = |(page, r): &(usize, Rect)| (*page, r.x.round() as i32, r.w.round() as i32);
     (found.marks.iter().map(place).collect(), found.unsure)
 }
@@ -154,6 +154,154 @@ fn a_name_that_goes_on_on_the_next_page_is_marked_or_named() {
 }
 
 #[test]
+fn text_between_two_pages_leaves_no_name_out() {
+    let note = |y| (40., y, "See the contract");
+    let first: Line = (40., 100., "signed by Jane");
+    let second: Line = (40., 250., "Smith agreed");
+    let notes = [first, note(76.), note(64.), note(52.), note(40.), note(28.)];
+    let found = look(&[&notes, &[second]], "Jane Smith");
+    assert_eq!(found, (vec![], vec![0, 1]));
+    let letter = |y| (40., y, "Law office");
+    let [a, b, c, d, e] = [290., 278., 266., 254., 242.].map(letter);
+    let below = [a, b, c, d, e, (40., 230., "Smith agreed")];
+    let found = look(&[&[first], &below], "Jane Smith");
+    assert_eq!(found, (vec![], vec![0, 1]));
+    // A page without words is no end.
+    let found = look(&[&[first], &[], &[second]], "Jane Smith");
+    assert_eq!(found, (vec![(0, 100, 24), (2, 40, 30)], vec![]));
+    // The name begins inside a word.
+    let found = look(&[&[(40., 40., "for MacJane")], &[second]], "Jane Smith");
+    assert_eq!(found, (vec![], vec![0, 1]));
+}
+
+/// Pages of lines, each at `x` with letters `step` apart: one box for each, or one for them all.
+fn made(lines: &[(f32, f32, bool, &str)]) -> PageText {
+    let mut page = PageText::default();
+    for (i, &(x, step, together, words)) in lines.iter().enumerate() {
+        if i > 0 {
+            page.text.push('\n');
+        }
+        let ends = words.char_indices().map(|(at, c)| at + c.len_utf8());
+        let ends: Vec<usize> = ends
+            .filter(|end| !together || *end == words.len())
+            .collect();
+        let mut from = 0;
+        for (n, end) in ends.into_iter().enumerate() {
+            let byte_start = page.text.len();
+            page.text.push_str(&words[from..end]);
+            from = end;
+            page.glyphs.push(GlyphBox {
+                byte_start,
+                byte_end: page.text.len(),
+                rect: Rect {
+                    x: x + n as f32 * step,
+                    y: 100. + i as f32 * 12.,
+                    w: step.abs(),
+                    h: 11.5,
+                },
+            });
+        }
+    }
+    page
+}
+
+#[test]
+fn a_name_behind_a_short_arabic_word_names_its_pages() {
+    let second = made(&[(300., -6., false, "حداد وقع")]);
+    for short in ["", "و", "ل", "ب", "ف"] {
+        let first = made(&[(300., -6., false, &format!("محمد {short}سمير"))]);
+        let found = find_divided([Some(&first), Some(&second)], "سمير حداد", || false);
+        if short.is_empty() {
+            assert!(found.unsure.is_empty() && !found.marks.is_empty());
+        } else {
+            assert_eq!(
+                (found.unsure, found.marks.len()),
+                (vec![0, 1], 0),
+                "{short}"
+            );
+        }
+    }
+}
+
+#[test]
+fn spaces_at_the_ends_of_a_replaced_text_hide_no_name() {
+    for (first, second) in [
+        ("Jane ", "Smith"),
+        ("Jane", " Smith"),
+        (" Jane ", " Smith "),
+    ] {
+        // The text of another cell is between them.
+        let mut page = made(&[
+            (40., 30., true, first),
+            (200., 6., false, "Total"),
+            (40., 30., true, second),
+        ]);
+        for glyph in &mut page.glyphs {
+            glyph.rect.y = if glyph.byte_start < first.len() + 6 {
+                100.
+            } else {
+                112.
+            };
+        }
+        assert!(find_matches(0, &page.text, "Jane Smith").is_empty());
+        let found = find_divided([Some(&page)], "Jane Smith", || false);
+        assert_eq!(
+            (found.marks.len(), found.unsure),
+            (2, vec![]),
+            "{first}{second}"
+        );
+    }
+}
+
+#[test]
+fn a_word_or_an_address_that_is_cut_anywhere_names_its_page() {
+    let all: [(&[&str], &str); 6] = [
+        (&["signed by S", "mith in May"], "Smith"),
+        (&["signed by Smit", "h in May"], "Smith"),
+        (&["S", "mi", "th"], "Smith"),
+        (
+            &["write to jane.smith@", "company.com"],
+            "jane.smith@company.com",
+        ),
+        (
+            &["write to jane", ".smith@company.com"],
+            "jane.smith@company.com",
+        ),
+        (&["write to janesmith@", "company.com"], "smith@company.com"),
+    ];
+    for (lines, name) in all {
+        let rows = lines.iter().enumerate();
+        let one: Vec<Line> = rows
+            .map(|(i, words)| (40., 200. - 12. * i as f32, *words))
+            .collect();
+        assert_eq!(look(&[&one], name), (vec![], vec![0]), "{lines:?}");
+        // Between two pages it is the same.
+        let (last, before) = one.split_last().unwrap();
+        let found = look(&[before, &[*last]], name);
+        assert_eq!(found, (vec![], vec![0, 1]), "{lines:?}");
+    }
+    // Other words are no part of it.
+    let page: &[Line] = &[(40., 200., "signed by Smi"), (40., 188., "these are")];
+    assert_eq!(look(&[page], "Smith"), (vec![], vec![]));
+}
+
+#[test]
+fn pages_that_there_was_no_time_for_are_named() {
+    let doc = document(&[&[(40., 40., "Jane")], &[(40., 250., "Smith")]], false);
+    let texts = || (0..2).map(|page| doc.page_text(page).ok());
+    let found = find_divided(texts(), "Jane Smith", || true);
+    assert_eq!((found.marks.len(), found.unchecked), (0, vec![0, 1]));
+    // Nobody knows how the first page goes on.
+    let asked = std::cell::Cell::new(0);
+    let found = find_divided(texts(), "Jane Smith", || {
+        asked.replace(asked.get() + 1) == 1
+    });
+    assert_eq!((found.marks.len(), found.unchecked), (0, vec![0, 1]));
+    let found = find_divided(texts(), "Jane Smith", || false);
+    assert_eq!((found.marks.len(), found.unchecked), (2, vec![]));
+}
+
+#[test]
 fn signs_that_look_the_same_are_the_same() {
     for (text, name) in [
         ("O\u{2019}Brien", "O'Brien"),
@@ -180,9 +328,16 @@ fn a_page_that_is_a_picture_is_known() {
     };
     let words = "It was signed by both sides and by the client";
     let stamp: &[Line] = &[(40., 20., "Page 4")];
-    let full: &[Line] = &[(40., 200., words)];
+    let full = [200., 188., 176., 164., 152., 140.].map(|y| (40., y, words));
+    let full: &[Line] = &full;
+    let two: &[Line] = &[
+        (40., 32., "CONFIDENTIAL - SUBJECT TO PROTECTIVE ORDER"),
+        (40., 20., "ABC0001234"),
+    ];
     assert!(is_picture(&[], true));
     assert!(is_picture(stamp, true), "a page number says nothing of it");
+    assert!(is_picture(two, true), "a stamp of two lines on a scan");
+    assert!(!is_picture(two, false));
     assert!(!is_picture(full, true));
     assert!(!is_picture(&[], false), "an empty page");
     assert!(!is_picture(stamp, false));

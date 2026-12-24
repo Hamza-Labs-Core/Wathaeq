@@ -4249,7 +4249,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
             let mut two_byte = None;
             for g in glyphs {
                 let text = match g.as_unicode() {
-                    None | Some(BfString::Char('\0' | '\u{FFFD}')) => {
+                    said if over::is_unknown(said.as_ref()) => {
                         let is_letter = !hides
                             || !is_blank(g, *two_byte.get_or_insert_with(|| has_two_byte_font(g)));
                         frame.unknown += usize::from(is_letter);
@@ -4257,6 +4257,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
                     }
                     Some(BfString::Char(ch)) => normalize_extracted_piece(ch.encode_utf8(&mut [0; 4])),
                     Some(BfString::String(s)) => normalize_extracted_piece(&s),
+                    None => continue,
                 };
                 if text.is_empty() {
                     continue;
@@ -4375,12 +4376,14 @@ impl Device<'_> for TextExtractorDevice<'_> {
                     self.last = Some(new);
                 }
             } else {
-                let is_letter = match &known {
-                    Some(BfString::Char(ch)) => ch.is_alphabetic(),
-                    Some(BfString::String(s)) => s.chars().any(char::is_alphabetic),
+                // `None` for a sign that only this font knows.
+                let is_own = over::is_unknown(known.as_ref())
+                    && !is_blank(glyph, *two_byte.get_or_insert_with(|| has_two_byte_font(glyph)));
+                let is_letter = (!is_own).then(|| match &known {
+                    Some(BfString::Char(ch)) => ch.is_alphanumeric(),
+                    Some(BfString::String(s)) => s.chars().any(char::is_alphanumeric),
                     None => false,
-                };
-                let is_letter = Some(is_letter);
+                });
                 let new = over::Drawing::new([x, baseline_y], self.turn, est_w, is_letter);
                 self.unread |= seen && new.is_part_of_a_word(self.last.as_ref(), font_size);
                 self.last = Some(new);

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use wathaeq_core::redact::{extras, redact, text_marks, text_strips, Counts, Extras, PagePicture};
 use wathaeq_core::{
-    covers, find_divided, Document, EditSession, Error, GlyphBox, OverlayLayer, PagePlace,
+    covers, find_divided, Divided, Document, EditSession, Error, GlyphBox, OverlayLayer, PagePlace,
     PageText, Rect, RedactArea, RedactError, RedactOptions, Redacted, WatermarkContent,
 };
 use wathaeq_render::{render_checked, RenderOptions};
@@ -57,9 +57,11 @@ pub(crate) struct Marked {
     /// page is a picture.
     over: HashSet<u64>,
     unread: HashSet<u64>,
-    pictures: HashSet<u64>,
-    /// Pages where one of the names that were looked for may be divided.
+    scans: HashSet<u64>,
+    /// Pages where one of the names that were looked for may be divided, and those that there was
+    /// no time to look at.
     divided: HashSet<u64>,
+    unchecked: HashSet<u64>,
     /// The pages are being read again after a change.
     reading: Option<Reading>,
 }
@@ -212,8 +214,9 @@ impl Marked {
         for pages in [
             &mut self.over,
             &mut self.unread,
-            &mut self.pictures,
+            &mut self.scans,
             &mut self.divided,
+            &mut self.unchecked,
         ] {
             pages.clear();
         }
@@ -356,17 +359,19 @@ impl Session {
         self.areas_of(page, parts, None, quick)
     }
 
-    /// Everything the last search looked for, and the pages where it may be divided. The search
+    /// Everything the last search looked for, with the pages where it may be divided. The search
     /// reads a page as people do and can miss a word that lies over other text or goes on in the
     /// next line of a cell, so these are looked for as well.
-    fn found_areas(&self) -> (Vec<RedactArea>, Vec<usize>) {
+    fn found_areas(&self) -> (Vec<RedactArea>, Divided) {
         let start = Instant::now();
         // Only pages that were searched are asked, so nothing is read here.
         let known = AtomicBool::new(true);
         let mut areas = Vec::new();
         let pages = 0..self.doc.page_count();
         let texts = pages.map(|page| self.doc.page_text_cancellable(page, &known).ok());
-        let divided = find_divided(texts, &self.last_query);
+        // The rest of the time is for the marks.
+        let is_late = || start.elapsed() > LONGEST / 2;
+        let divided = find_divided(texts, &self.last_query, is_late);
         for page in 0..self.doc.page_count() {
             let more = divided.marks.iter().filter(|(on, _)| *on == page);
             let more: Vec<Rect> = more.map(|(_, rect)| *rect).collect();
@@ -382,7 +387,7 @@ impl Session {
             let also = Some((self.last_query.as_str(), more));
             areas.extend(self.areas_of(page, &parts, also, quick));
         }
-        (areas, divided.unsure)
+        (areas, divided)
     }
 
     /// Work out again on which pages a search can miss a word. True while pages are still being
@@ -401,7 +406,7 @@ impl Session {
             for (pages, is_one) in [
                 (&mut self.marked.over, text.over),
                 (&mut self.marked.unread, text.unread || text.truncated),
-                (&mut self.marked.pictures, text.picture),
+                (&mut self.marked.scans, text.picture),
             ] {
                 if is_one {
                     pages.insert(place.id());
@@ -506,8 +511,9 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     let marked = &session.marked;
     ui.set_over(marked.to_check(&marked.over));
     ui.set_unread(marked.to_check(&marked.unread));
-    ui.set_pictures(marked.to_check(&marked.pictures));
+    ui.set_pictures(marked.to_check(&marked.scans));
     ui.set_divided(marked.to_check(&marked.divided));
+    ui.set_unchecked(marked.to_check(&marked.unchecked));
     ui.set_asks_lost(session.marked.asks_lost);
     ui.set_version(ui.get_version().wrapping_add(1));
     // A title can be added while the bar is open.
@@ -706,9 +712,13 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
         p.change(|s| {
             let (areas, divided) = s.found_areas();
             let places = &s.marked.places;
-            let divided = divided.iter().filter_map(|page| places.get(*page));
-            let divided: Vec<u64> = divided.map(PagePlace::id).collect();
-            s.marked.divided.extend(divided);
+            let ids = |pages: &[usize]| -> Vec<u64> {
+                let pages = pages.iter().filter_map(|page| places.get(*page));
+                pages.map(PagePlace::id).collect()
+            };
+            let (unsure, unchecked) = (ids(&divided.unsure), ids(&divided.unchecked));
+            s.marked.divided.extend(unsure);
+            s.marked.unchecked.extend(unchecked);
             nothing = areas.is_empty();
             found_none = s.matches.is_empty();
             s.marked.looked = true;

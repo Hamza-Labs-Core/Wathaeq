@@ -13,6 +13,7 @@ use super::{
 use crate::document::Rect;
 use crate::limits::Limits;
 use crate::search::{find_matches, normalize_for_search};
+use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::page::Rotation;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -32,6 +33,8 @@ const NAME_GAP: f32 = 1.0;
 const MOST_SQUARES: f32 = 4096.0;
 /// Less than this many letters are only a stamp or a title on a picture.
 const FEW_LETTERS: usize = 40;
+/// The same on a picture that takes nearly the whole page, as a scan with a stamp of some lines.
+const FEW_ON_A_SCAN: usize = 200;
 /// Lines are laid level this far down, where nothing is cut off at the edge of the page.
 const DOWN: f32 = 1000.0;
 
@@ -275,11 +278,21 @@ pub fn covers(k: &Rect, r: &Rect) -> bool {
         && k.y + k.h >= r.y + r.h - NEAR
 }
 
+/// Whether the file does not say what is drawn: nothing at all, or a sign of its own.
+pub(super) fn is_unknown(said: Option<&BfString>) -> bool {
+    let is_own = |c: char| matches!(c, '\0' | '\u{FFFD}' | '\u{E000}'..='\u{F8FF}');
+    match said {
+        None => true,
+        Some(BfString::Char(c)) => is_own(*c),
+        Some(BfString::String(text)) => text.chars().any(is_own),
+    }
+}
+
 /// Where a letter was drawn.
 pub(super) struct Drawing {
     from: [f32; 2],
     to: [f32; 2],
-    /// Whether it is a letter or a sign. `None` when nobody knows.
+    /// Whether it is a letter or a digit, or a sign. `None` when nobody knows.
     is_letter: Option<bool>,
 }
 
@@ -359,7 +372,8 @@ pub(super) fn add_reading(readings: &mut Option<Box<PageText>>, new: Box<PageTex
 }
 
 /// Whether the words of a page are in a picture, as those of a scan are: it has no letters but
-/// pictures or many drawn shapes, or a few letters and a picture over half of the page.
+/// pictures or many drawn shapes, or a few letters and a picture over half of the page. On one that
+/// takes nearly all of it there can be some more.
 pub(super) fn is_picture(
     text: &PageText,
     paints: &[(Rect, SourcePaint)],
@@ -367,10 +381,10 @@ pub(super) fn is_picture(
 ) -> bool {
     let count = |t: &PageText| {
         let letters = t.text.chars().filter(|c| c.is_alphanumeric());
-        letters.take(FEW_LETTERS).count()
+        letters.take(FEW_ON_A_SCAN).count()
     };
     let letters = text.readings().map(count).max().unwrap_or(0);
-    if letters >= FEW_LETTERS {
+    if letters >= FEW_ON_A_SCAN {
         return false;
     }
     let (mut covered, mut shapes) = (0.0f32, 0usize);
@@ -385,7 +399,9 @@ pub(super) fn is_picture(
             _ => {}
         }
     }
-    covered >= w * h * 0.5 || letters == 0 && (covered > 0.0 || shapes >= 20)
+    covered >= w * h * 0.8
+        || letters < FEW_LETTERS && covered >= w * h * 0.5
+        || letters == 0 && (covered > 0.0 || shapes >= 20)
 }
 
 /// Where a letter or a word is on the page. `None` when its own box is right.
