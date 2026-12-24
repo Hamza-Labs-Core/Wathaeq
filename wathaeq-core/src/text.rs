@@ -528,7 +528,7 @@ pub(crate) fn extract_page_text(
         *r = apply_page_rotation(base_w, base_h, page.rotation(), *r);
     }
     result.shapes = device.shapes;
-    if page.rotation() != Rotation::None {
+    if !matches!(page.rotation(), Rotation::None) {
         let place = |[x, y]: [f32; 2]| {
             let (w, h) = (0., 0.);
             let r = apply_page_rotation(base_w, base_h, page.rotation(), Rect { x, y, w, h });
