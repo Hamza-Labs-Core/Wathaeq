@@ -58,6 +58,8 @@ pub(crate) struct Marked {
     over: HashSet<u64>,
     unread: HashSet<u64>,
     scans: HashSet<u64>,
+    /// The same, but with some words of their own.
+    stamped: HashSet<u64>,
     /// Pages where one of the names that were looked for may be divided, and those that there was
     /// no time to look at.
     divided: HashSet<u64>,
@@ -215,6 +217,7 @@ impl Marked {
             &mut self.over,
             &mut self.unread,
             &mut self.scans,
+            &mut self.stamped,
             &mut self.divided,
             &mut self.unchecked,
         ] {
@@ -403,10 +406,12 @@ impl Session {
                 unread.push(place.id());
                 continue;
             };
+            let has_words = text.text.chars().any(char::is_alphanumeric);
             for (pages, is_one) in [
                 (&mut self.marked.over, text.over),
                 (&mut self.marked.unread, text.unread || text.truncated),
-                (&mut self.marked.scans, text.picture),
+                (&mut self.marked.scans, text.picture && !has_words),
+                (&mut self.marked.stamped, text.picture && has_words),
             ] {
                 if is_one {
                     pages.insert(place.id());
@@ -512,6 +517,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     ui.set_over(marked.to_check(&marked.over));
     ui.set_unread(marked.to_check(&marked.unread));
     ui.set_pictures(marked.to_check(&marked.scans));
+    ui.set_mostly_pictures(marked.to_check(&marked.stamped));
     ui.set_divided(marked.to_check(&marked.divided));
     ui.set_unchecked(marked.to_check(&marked.unchecked));
     ui.set_asks_lost(session.marked.asks_lost);

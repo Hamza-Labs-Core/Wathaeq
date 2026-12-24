@@ -1050,6 +1050,74 @@ fn a_name_printed_over_other_text_is_marked_and_its_page_is_named() {
     });
 }
 
+/// Pages with a picture all over them, and these words on it.
+fn on_pictures(pages: &[&str]) -> Vec<u8> {
+    use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
+    let mut pdf = Pdf::new();
+    let [root, tree, font, image] = [1, 2, 3, 4].map(Ref::new);
+    let page = |i: usize| Ref::new(10 + 2 * i as i32);
+    let content = |i: usize| Ref::new(11 + 2 * i as i32);
+    pdf.catalog(root).pages(tree);
+    pdf.pages(tree)
+        .kids((0..pages.len()).map(page))
+        .count(pages.len() as i32);
+    pdf.type1_font(font).base_font(Name(b"Courier"));
+    let mut gray = pdf.image_xobject(image, &[200]);
+    gray.width(1).height(1).bits_per_component(8);
+    gray.color_space().device_gray();
+    gray.finish();
+    for (i, words) in pages.iter().enumerate() {
+        let mut one = pdf.page(page(i));
+        one.parent(tree)
+            .media_box(Rect::new(0., 0., 400., 300.))
+            .contents(content(i));
+        let mut resources = one.resources();
+        resources.fonts().pair(Name(b"F"), font);
+        resources.x_objects().pair(Name(b"P"), image);
+        resources.finish();
+        one.finish();
+        let mut art = Content::new();
+        art.save_state()
+            .transform([400., 0., 0., 300., 0., 0.])
+            .x_object(Name(b"P"))
+            .restore_state();
+        art.begin_text()
+            .set_font(Name(b"F"), 10.)
+            .next_line(40., 20.)
+            .show(Str(words.as_bytes()))
+            .end_text();
+        pdf.stream(content(i), &art.finish());
+    }
+    pdf.finish()
+}
+
+#[test]
+fn pages_with_a_big_picture_are_named_as_what_they_are() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let name = if rtl { "pictures-ar" } else { "pictures" };
+            let bytes = on_pictures(&["", "Our plan", "Our team"]);
+            let (ui, _tabs, _folder) = window(name, rtl, &bytes);
+            let red = ui.global::<Redacting>();
+            ui.invoke_run_command("redact".into());
+            search(&ui, "Smith");
+            red.invoke_mark_found();
+            assert_eq!(red.get_pictures().pages, "1");
+            assert_eq!(red.get_mostly_pictures().pages, "2–3");
+            settle(ui.window());
+            let said = if rtl {
+                ["الصفحة 1 صورة", "الصفحات 2–3 معظمها صور"]
+            } else {
+                ["Page 1 is a picture", "Pages 2–3 are mostly pictures"]
+            };
+            for line in said {
+                assert!(text_starting(ui.window(), line).is_some(), "{line}");
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
 #[test]
 fn a_name_that_is_divided_is_marked_or_its_page_is_named() {
     let table: &[_] = &[

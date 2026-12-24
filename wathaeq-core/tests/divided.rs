@@ -255,34 +255,52 @@ fn spaces_at_the_ends_of_a_replaced_text_hide_no_name() {
 
 #[test]
 fn a_word_or_an_address_that_is_cut_anywhere_names_its_page() {
-    let all: [(&[&str], &str); 6] = [
-        (&["signed by S", "mith in May"], "Smith"),
-        (&["signed by Smit", "h in May"], "Smith"),
-        (&["S", "mi", "th"], "Smith"),
+    // Whether it is looked for on the next page as well.
+    let all: [(&[&str], &str, bool); 9] = [
+        (&["signed by S", "mith in May"], "Smith", false),
+        (&["signed by Smit", "h in May"], "Smith", false),
+        (&["signed by Smi", "ths agreed"], "Smith", false),
+        (&["call +96655", "1234567 now"], "551234567", false),
+        (&["signed by Al", "i in May"], "Ali", false),
+        (&["S", "mi", "th"], "Smith", false),
         (
             &["write to jane.smith@", "company.com"],
             "jane.smith@company.com",
+            true,
         ),
         (
             &["write to jane", ".smith@company.com"],
             "jane.smith@company.com",
+            true,
         ),
-        (&["write to janesmith@", "company.com"], "smith@company.com"),
+        (
+            &["write to janesmith@", "company.com"],
+            "smith@company.com",
+            true,
+        ),
     ];
-    for (lines, name) in all {
+    for (lines, name, far) in all {
         let rows = lines.iter().enumerate();
         let one: Vec<Line> = rows
             .map(|(i, words)| (40., 200. - 12. * i as f32, *words))
             .collect();
         assert_eq!(look(&[&one], name), (vec![], vec![0]), "{lines:?}");
-        // Between two pages it is the same.
         let (last, before) = one.split_last().unwrap();
         let found = look(&[before, &[*last]], name);
-        assert_eq!(found, (vec![], vec![0, 1]), "{lines:?}");
+        let pages = if far { vec![0, 1] } else { vec![] };
+        assert_eq!(found, (vec![], pages), "{lines:?}");
     }
     // Other words are no part of it.
-    let page: &[Line] = &[(40., 200., "signed by Smi"), (40., 188., "these are")];
-    assert_eq!(look(&[page], "Smith"), (vec![], vec![]));
+    let page: &[Line] = &[(40., 200., "signed by Al"), (40., 188., "its owner")];
+    assert_eq!(look(&[page], "Ali"), (vec![], vec![]));
+    let page: &[Line] = &[
+        (40., 200., "it was an"),
+        (250., 200., "and then"),
+        (40., 188., "old house"),
+        (40., 176., "and a yard"),
+    ];
+    let next: &[Line] = &[(40., 250., "and more")];
+    assert_eq!(look(&[page, next], "Anand"), (vec![], vec![]));
 }
 
 #[test]

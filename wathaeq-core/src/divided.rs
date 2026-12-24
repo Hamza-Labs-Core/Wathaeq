@@ -67,11 +67,16 @@ enum At {
     Sign,
 }
 
+/// Half of a name with this many letters or more hardly ever begins or ends a line by chance.
+const LONG_NAME: usize = 5;
+
 /// The two ends of a name that is divided there.
 struct Split<'q> {
     head: &'q str,
     tail: &'q str,
     at: At,
+    /// Of a name with [`LONG_NAME`] letters or more.
+    long: bool,
 }
 
 /// How a cell ends with the first part of a name.
@@ -84,7 +89,8 @@ struct End {
     /// The word goes on somewhere, or can do so. If not, it is a word like any other, and only a
     /// rest that ends like a word says more.
     goes_on: bool,
-    /// The rest can be in another place than the next line.
+    /// The rest can be in another place than the next line. A word without a hyphen is only looked
+    /// for right below, because its halves are often words that stand anywhere, as "an" and "and".
     far: bool,
 }
 
@@ -108,6 +114,7 @@ struct Rest {
 
 fn splits(name: &str) -> Vec<Split<'_>> {
     let mut all = Vec::new();
+    let long = name.chars().nth(LONG_NAME - 1).is_some();
     let mut before = ' ';
     for (i, c) in name.char_indices() {
         let (head, tail) = name.split_at(i);
@@ -116,16 +123,32 @@ fn splits(name: &str) -> Vec<Split<'_>> {
                 head,
                 tail: &tail[1..],
                 at: At::Break,
+                long,
             });
         } else if before == '-' && c != ' ' && head.len() > 1 {
             let at = At::Break;
-            all.push(Split { head, tail, at });
+            all.push(Split {
+                head,
+                tail,
+                at,
+                long,
+            });
         } else if before.is_alphanumeric() && c.is_alphanumeric() {
             let at = At::Word;
-            all.push(Split { head, tail, at });
+            all.push(Split {
+                head,
+                tail,
+                at,
+                long,
+            });
         } else if before != ' ' && c != ' ' {
             let at = At::Sign;
-            all.push(Split { head, tail, at });
+            all.push(Split {
+                head,
+                tail,
+                at,
+                long,
+            });
         }
         before = c;
     }
@@ -166,12 +189,16 @@ impl Cell {
         let goes_on = has_hyphen || split.at == At::Break;
         let sure = split.at == At::Break
             || has_hyphen && has_two(split.head) && has_two(split.tail) && whole;
-        (goes_on || likely).then_some(End {
+        (goes_on || likely || split.at == At::Word && split.long).then_some(End {
             start,
             whole,
             sure,
             goes_on,
-            far: likely || split.at == At::Break,
+            far: match split.at {
+                At::Break => true,
+                At::Word => has_hyphen && likely,
+                At::Sign => likely,
+            },
         })
     }
 
@@ -476,7 +503,12 @@ impl<'a> Sheet<'a> {
                         self.marked.extend(head);
                         self.marked.extend(rest.spans);
                     }
-                    Ok(rest) if end.goes_on || rest.whole || is_long(split.tail) => {
+                    Ok(rest)
+                        if end.goes_on
+                            || rest.whole
+                            || is_long(split.tail)
+                            || split.at == At::Word && split.long =>
+                    {
                         unsure = true;
                     }
                     rest if end.far => {

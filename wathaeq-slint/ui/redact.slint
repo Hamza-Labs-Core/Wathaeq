@@ -38,6 +38,8 @@ export global Redacting {
     in property <PagesToCheck> over;
     in property <PagesToCheck> unread;
     in property <PagesToCheck> pictures;
+    // Pages with some words on a big picture.
+    in property <PagesToCheck> mostly-pictures;
     in property <PagesToCheck> divided;
     // Pages that there was no time to look at for divided names.
     in property <PagesToCheck> unchecked;
@@ -240,6 +242,20 @@ export component RedactBar inherits Rectangle {
                 : Tokens.rtl
                 ? "الصفحات " + Redacting.pictures.pages + " صور، فلا يمكن البحث في كلماتها."
                 : "Pages " + Redacting.pictures.pages + " are pictures: their words can't be searched.";
+        }
+        if Redacting.mostly-pictures.count > 0 && !Redacting.busy: Words {
+            font-weight: 600;
+            text: Redacting.mostly-pictures.all
+                ? (Tokens.rtl
+                    ? "كل الصفحات معظمها صور، فلا يمكن البحث في الكلمات التي داخل الصور."
+                    : "All pages are mostly pictures: words in the pictures can't be searched.")
+                : Redacting.mostly-pictures.count == 1
+                ? (Tokens.rtl
+                    ? "معظم الصفحة " + Redacting.mostly-pictures.pages + " صورة، فلا يمكن البحث في الكلمات التي داخل الصورة."
+                    : "Page " + Redacting.mostly-pictures.pages + " is mostly a picture: words in the picture can't be searched.")
+                : Tokens.rtl
+                ? "الصفحات " + Redacting.mostly-pictures.pages + " معظمها صور، فلا يمكن البحث في الكلمات التي داخل الصور."
+                : "Pages " + Redacting.mostly-pictures.pages + " are mostly pictures: words in the pictures can't be searched.";
         }
         if Redacting.asks-lost && !Redacting.busy: Across {
             alignment: start;
