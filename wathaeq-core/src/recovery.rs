@@ -3,9 +3,10 @@
 
 use crate::document::Document;
 use crate::error::{Error, Result};
-use crate::overlay::{OverlayLayer, WatermarkContent};
-use crate::pages::{EditSession, SaveMode, SaveOptions};
+use crate::overlay::WatermarkContent;
+use crate::pages::{EditSession, OverlayLayer};
 use crate::protect::{Allowed, Protection};
+use crate::writer::{SaveMode, SaveOptions};
 use std::sync::Arc;
 
 impl EditSession {

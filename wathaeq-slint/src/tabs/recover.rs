@@ -63,7 +63,7 @@ pub(super) struct Store {
 /// What a window that stopped left behind. The lock keeps other windows away from it.
 struct Lost {
     folder: PathBuf,
-    lock: Option<File>,
+    lock: File,
     files: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -210,10 +210,13 @@ impl Store {
 
 /// A folder that only this person can read.
 fn make_private(folder: &Path) -> io::Result<()> {
-    let mut make = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
-    make.create(folder)
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(folder)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(folder)
 }
 
 /// What windows left that are not there any more.
@@ -239,7 +242,7 @@ fn lost_in(all: &Path) -> Vec<Lost> {
         files.sort();
         let left = Lost {
             folder,
-            lock: Some(lock),
+            lock,
             files,
         };
         if left.files.is_empty() {
