@@ -673,8 +673,8 @@ fn undo_during_a_drag_drops_it() {
             let marks = ui.global::<Markup>();
             if title {
                 let titles = ui.global::<Bookmarks>();
+                // It keeps the name it comes with. Another name would be a second step to undo.
                 titles.invoke_add(0, 0.);
-                titles.set_draft("First".into());
                 titles.invoke_settle(true);
             }
             marks.invoke_press(1);
@@ -697,7 +697,7 @@ fn undo_during_a_drag_drops_it() {
             key(ui.window(), 'z');
             ui.window()
                 .dispatch_event(WindowEvent::KeyReleased { text });
-            assert!(!ui.get_dirty(), "undone");
+            assert!(!ui.get_dirty(), "not undone, title {title}");
             assert_eq!(chosen(&ui), [0; 6]);
             let_go(&ui, end);
             assert_eq!(marks.get_cards().row_count(), 0);
