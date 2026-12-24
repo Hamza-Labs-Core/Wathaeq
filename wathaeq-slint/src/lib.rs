@@ -2306,6 +2306,8 @@ fn new_window_inner_with_spawner(
     // The query the rows were last filtered for: the in-document search row finds it.
     let query = Rc::new(RefCell::new(slint::SharedString::new()));
     let last = Rc::clone(&query);
+    win.global::<Bookmarks>()
+        .on_arrows(|titles| titles.iter().any(|title| title.has_children));
     win.on_filter_commands(move |items, text, organize, can_save| {
         *last.borrow_mut() = text.clone();
         Rc::new(VecModel::from(palette_rows(
