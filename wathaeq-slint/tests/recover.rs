@@ -140,8 +140,8 @@ fn unsaved_changes_come_back_in_place_of_the_same_file() {
             assert!(asked(&ui));
             let text = ui.global::<Recover>().get_text();
             assert!(text.contains("عقد.pdf"), "{text}");
-            let place = folder.0.to_str().unwrap();
-            assert!(text.contains(if rtl { "المجلد: " } else { "Folder: " }) && text.contains(place));
+            let parent = folder.0.to_str().unwrap();
+            assert!(text.contains(if rtl { "المجلد: " } else { "Folder: " }) && text.contains(parent));
             click(ui.window(), back);
             settle(ui.window());
             assert!(!asked(&ui));
