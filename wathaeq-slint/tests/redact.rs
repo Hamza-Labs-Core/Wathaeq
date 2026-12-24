@@ -303,7 +303,8 @@ fn what_the_pointer_began_ends_on_its_own_page() {
                     marks.set_tool(0);
                     wait_until("pages", || ui.get_pages() == 2 + more);
                     settle(ui.window());
-                    assert_eq!(pages(), [more]);
+                    // The new page brings two comments of its own.
+                    assert_eq!(pages(), [0, 0, more]);
                 }
             }
             let _ = ui.hide();

@@ -846,9 +846,11 @@ fn pages_wait_as_long_as_the_left_button_is_down_and_no_longer() {
 
         // On the buttons of a card, which are not part of the card itself.
         for name in ["Rotate page 2 90° CW", "Select page 2"] {
+            let gone = late();
+            settle(ui.window());
+            // The line about the files moves the grid down.
             let (x, y) = find(ui.window(), name).unwrap();
             let at = LogicalPosition::new(x, y);
-            let gone = late();
             pointer.go(at);
             pointer.button(at, false, true);
             drop(gone);
@@ -857,8 +859,10 @@ fn pages_wait_as_long_as_the_left_button_is_down_and_no_longer() {
             let gap = before(&ui, 2);
             pointer.go(gap);
             pointer.button(gap, false, false);
-            wait_until("page after the button", || ui.get_pages() == 31);
-            assert_eq!(ui.get_error_text(), "");
+            wait_until("page after the button", || {
+                assert_eq!(ui.get_error_text(), "", "{name}");
+                ui.get_pages() == 31
+            });
             ui.invoke_organize_undo();
             settle(ui.window());
         }
