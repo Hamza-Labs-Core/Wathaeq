@@ -36,7 +36,7 @@ Click **Compact save** in the actions bar to change the way the file is written.
 - **Incremental** is the default. It keeps the original content of the file and adds your changes at the end. Use it for a signed PDF. Another reader can still report that the file changed after it was signed.
 - **Compact** writes the whole file anew and leaves out what is no longer used. The signatures of a signed PDF are no longer valid in the new file.
 
-In **Incremental** mode, a page you delete is no longer shown, but its content can stay in the file. If the content is private, use **Compact**.
+In **Incremental** mode, a page you delete is no longer shown, but its content can stay in the file. Hidden pictures of a deleted page can stay in the file with **Compact** too. If a page is private, [export the pages you want to send as images](11-export-pages-as-images.md) instead.
 
 ## An encrypted file
 
