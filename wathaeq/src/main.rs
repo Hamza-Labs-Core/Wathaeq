@@ -63,6 +63,7 @@ use wathaeq_slint::update::{
     safe_default_output_dir, saved_as,
     validate_output_path_outside_install_dir,
 };
+use wathaeq_slint::drives::{self, InUse};
 use wathaeq_slint::{
     after_update, save_target, window_with_tabs, ExportQuestion, ExportTarget, Session, TabSet, ViewerWindow,
 };
@@ -215,16 +216,16 @@ fn publish_safe_edited_pdf_in_dir(
     rtl: bool,
     pdf_bytes: &[u8],
 ) -> Result<(PathBuf, bool), String> {
+    edited_copy::check_drive(base_path, edited_copy::Chosen::ByItself, rtl)?;
     let stem = base_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("document");
     let (parent, redirected) = resolve_output_dir(base_path, install_dir, fallback_override);
 
-    let collides = |candidate: &Path| -> bool {
-        same_file_target(base_path, candidate)
-            || extra_inputs.iter().any(|p| same_file_target(p, candidate))
-    };
+    let base = base_path.to_path_buf();
+    let in_use = InUse::of(extra_inputs.iter().chain([&base]));
+    let collides = |candidate: &Path| in_use.has(candidate);
 
     let first = parent.join(format!("{stem}-edited.pdf"));
     if !collides(&first) {
@@ -357,7 +358,8 @@ fn count_taken_page_images(
 /// Let `win` ask before exported images take the place of others next to the file it shows.
 fn ask_before_replacing_images(win: &ViewerWindow, shown: impl Fn() -> Option<PathBuf> + 'static) {
     win.global::<ExportQuestion>().on_taken(move |pages, ext| {
-        shown().map_or(0, |base| {
+        let shown = shown().filter(|base| drives::answers(base, drives::SOON));
+        shown.map_or(0, |base| {
             let install_dir = default_managed_install_dir();
             count_taken_page_images(&base, pages.iter(), &ext, install_dir.as_deref())
         })
@@ -387,10 +389,9 @@ fn publish_safe_export_page_in_dir(
         .unwrap_or("document");
     let (parent, redirected) = resolve_output_dir(base_path, install_dir, fallback_override);
 
-    let collides = |candidate: &Path| -> bool {
-        same_file_target(base_path, candidate)
-            || extra_inputs.iter().any(|p| same_file_target(p, candidate))
-    };
+    let base = base_path.to_path_buf();
+    let in_use = InUse::of(extra_inputs.iter().chain([&base]));
+    let collides = |candidate: &Path| in_use.has(candidate);
 
     let first = parent.join(format!("{stem}-page-{:04}.{ext}", page + 1));
     if !collides(&first) {
@@ -568,47 +569,10 @@ fn read_bounded(path: &Path, max_bytes: usize) -> std::result::Result<Vec<u8>, E
     Ok(buf)
 }
 
-/// Normalize a path for same-file comparison, handling non-existent output paths via parent canonicalization.
-fn normalized_identity(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        let parent_dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(canon_parent) = std::fs::canonicalize(parent_dir) {
-            return canon_parent.join(name);
-        }
-    }
-    path.to_path_buf()
-}
-
-/// Return true if `input` and `output` refer to the same filesystem target (protecting source PDFs),
-/// comparing native `(dev, ino)` identities for existing paths (catching hard links) and falling
-/// back to canonicalized paths for nonexistent output targets.
+/// Return true if `input` and `output` refer to the same file (protecting source PDFs), also as
+/// hard links or when `output` is not there yet.
 fn same_file_target(input: &Path, output: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(input), std::fs::metadata(output)) {
-            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
-                return true;
-            }
-        }
-    }
-    let a = normalized_identity(input);
-    let b = normalized_identity(output);
-    #[cfg(windows)]
-    {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
+    drives::is_same_file(input, output)
 }
 
 /// Launch a user-confirmed, strictly validated and normalized `http`/`https`/`mailto` link
@@ -2644,8 +2608,7 @@ mod cli_tests {
         assert_eq!(wathaeq_core::format_page_label(&labels2, 0), "1");
         assert_eq!(wathaeq_core::format_page_label(&labels2, 1), "i");
 
-        // 11. Round 3: hard-link alias detection on Unix!
-        #[cfg(unix)]
+        // 11. Round 3: hard-link alias detection!
         {
             let alias = dir.join("src-hardlink.pdf");
             if std::fs::hard_link(&src_pdf, &alias).is_ok() {

@@ -28,6 +28,9 @@ pub(super) struct PageWords {
     pub(super) lines: Vec<Range<usize>>,
 }
 
+/// Page numbers, and how far each is from the position of its page.
+type Numbers = Vec<(i64, i64)>;
+
 /// A header or footer.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Line {
@@ -37,8 +40,7 @@ pub(super) struct Line {
     pub(super) words: Range<usize>,
     pub(super) range: Range<usize>,
     pub(super) text: String,
-    /// The page numbers in it, and how far each is from the position of the page.
-    pub(super) numbers: Vec<(i64, i64)>,
+    pub(super) numbers: Numbers,
 }
 
 /// Every word that was read, with a number.
@@ -236,7 +238,7 @@ pub(super) fn running(
             }
         }
     }
-    let mut keys: [Vec<(String, Vec<(i64, i64)>)>; 2] = Default::default();
+    let mut keys: [Vec<(String, Numbers)>; 2] = Default::default();
     let mut on_pages: [HashMap<String, HashSet<usize>>; 2] = Default::default();
     for (side, edges) in edges.iter().enumerate() {
         let pages = [old.len(), new.len()][side] as i64;
@@ -250,8 +252,9 @@ pub(super) fn running(
             };
             let numbers = e.numbers.iter().enumerate();
             let numbers = numbers.filter(|(i, n)| is_page(*i, n.0));
-            let numbers: Vec<(i64, i64)> =
-                numbers.map(|(_, (n, _))| (*n, n - e.page as i64)).collect();
+            let numbers: Numbers = numbers
+                .map(|(_, (n, _))| (*n, n - e.page as i64))
+                .collect();
             let mut key = e.pattern.clone();
             for (slot, (n, id)) in e.numbers.iter().enumerate() {
                 key.push('\u{1}');

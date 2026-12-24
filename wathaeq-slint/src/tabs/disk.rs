@@ -2,6 +2,7 @@
 //! Asks a drive about a file without holding up the window. A network drive that is gone can take
 //! half a minute to say so, and nothing else happens in the window as long as it is waited for.
 
+use crate::drives;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
@@ -27,9 +28,8 @@ pub type Ask = Arc<dyn Fn(&Path) -> Answer + Send + Sync>;
 
 pub(super) fn ask(path: &Path) -> Answer {
     match path.metadata() {
-        // Some drives cannot say the one name of a file that is there.
         Ok(_) => Answer {
-            real: path.canonicalize().ok(),
+            real: drives::ask_and_wait(path).map(|said| said.real),
             ..Answer::default()
         },
         Err(err) => Answer {

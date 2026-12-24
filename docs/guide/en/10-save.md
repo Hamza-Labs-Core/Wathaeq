@@ -25,6 +25,8 @@ From then on the tab shows the new file, and **Save** updates it. The file you o
 
 If another program changed the new file in the meantime, **Save** leaves it alone and writes a new one, with `-edited` added to the name. The tab then shows that name.
 
+If the network drive of a file is gone, use **Save As** to save your changes in another place. Files on other drives are saved as usual.
+
 If the file cannot be written, a line says why, for example that you cannot write in this folder. Nothing is saved then, and your changes stay in the window.
 
 ## Two ways to save
