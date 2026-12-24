@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// A flattened bookmark item from `/Outlines`.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct OutlineItem {
     /// Decoded bookmark title.
     pub title: String,
@@ -27,6 +27,8 @@ pub struct OutlineItem {
     pub depth: usize,
     /// Whether this entry has child bookmarks.
     pub has_children: bool,
+    /// The place on the page, in the page's own units, if the title names one.
+    pub at: Option<(f32, f32)>,
 }
 
 impl fmt::Debug for OutlineItem {
@@ -331,6 +333,7 @@ fn walk_outline_siblings(
             page,
             depth,
             has_children: child_ref.is_some(),
+            at: place_of(&dict),
         });
 
         if let Some(child) = child_ref {
@@ -352,6 +355,26 @@ fn walk_outline_siblings(
             Some(next) => current = next.into(),
             None => break,
         }
+    }
+}
+
+/// Left and top of an explicit `/XYZ` or `/FitH` destination. A missing left edge counts as 0.
+fn place_of(dict: &Dict<'_>) -> Option<(f32, f32)> {
+    let dest = dict.get::<Array<'_>>(b"Dest").or_else(|| {
+        let action = dict.get::<Dict<'_>>(b"A")?;
+        action.get::<Array<'_>>(b"D")
+    })?;
+    let parts: Vec<Object<'_>> = dest.iter::<Object<'_>>().take(4).collect();
+    let number = |i: usize| match parts.get(i) {
+        Some(Object::Number(n)) => Some(n.as_f64() as f32).filter(|n| n.is_finite()),
+        _ => None,
+    };
+    match parts.get(1) {
+        Some(Object::Name(n)) if n.as_ref() == b"XYZ" => {
+            Some((number(2).unwrap_or(0.0), number(3)?))
+        }
+        Some(Object::Name(n)) if n.as_ref() == b"FitH" => Some((0.0, number(2)?)),
+        _ => None,
     }
 }
 

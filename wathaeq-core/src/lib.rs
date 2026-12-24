@@ -13,6 +13,7 @@
 // First, so that the others have its macro.
 #[macro_use]
 mod pack;
+mod bookmarks;
 pub mod document;
 pub mod error;
 pub mod export;
@@ -44,6 +45,7 @@ pub mod text;
 pub mod writer;
 
 pub use shaping::ARABIC_FONT;
+pub use bookmarks::BookmarkMove;
 pub use document::{Document, Metadata, PageInfo, PageLink, Rect};
 pub use error::{Error, Result};
 pub use export::{
