@@ -19,6 +19,8 @@ struct Layer {
     bottom: usize,
     paint: SourcePaint,
     mapped: Rgb,
+    /// A light fill that is the paper of the page.
+    paper: bool,
 }
 
 type Pixel = [u8; 4];
@@ -141,6 +143,14 @@ fn unknown_ink(p: Paper, rgb: Rgb, bg: Rgb, mapped_bg: Rgb) -> Pixel {
         };
     }
     opaque(result)
+}
+
+/// How large a part of the page a fill has to be to stand for the paper.
+const PAGE: f32 = 0.78;
+
+/// A page that has a light colour of its own turns dark like white paper, with a hint of it.
+fn page_fill(p: Paper, rgb: Rgb) -> Rgb {
+    limit_contrast(p.page, p.shading(rgb), relative(WHITE, rgb))
 }
 
 fn mapped_fill(p: Paper, rgb: Rgb, behind_text: bool) -> Rgb {
@@ -322,7 +332,8 @@ fn apply(
         match paint {
             SourcePaint::Image => image_area += r.w * r.h,
             SourcePaint::Fill(rgb) => {
-                designed |= r.w * r.h >= area * 0.78 && *rgb != [255; 3];
+                // A page that is dark already stays as it is.
+                designed |= r.w * r.h >= area * PAGE && is_dark(*rgb);
                 has_vectors = true;
             }
             _ => has_vectors = true,
@@ -357,6 +368,7 @@ fn apply(
             bottom: (((r.y + r.h) * sy + margin).ceil() as usize).min(h),
             paint,
             mapped: p.page,
+            paper: r.w * r.h >= area * PAGE && matches!(paint, SourcePaint::Fill(c) if !is_dark(c)),
         };
         if layer.left >= layer.right || layer.top >= layer.bottom {
             continue;
@@ -369,7 +381,11 @@ fn apply(
             SourcePaint::Text(c) | SourcePaint::Type3(c) | SourcePaint::Rule(c) => p.ink(c),
             SourcePaint::Fill(c) => {
                 fills += 1;
-                mapped_fill(p, c, false)
+                if layer.paper {
+                    page_fill(p, c)
+                } else {
+                    mapped_fill(p, c, false)
+                }
             }
             SourcePaint::Image => p.page,
         };
@@ -393,7 +409,7 @@ fn apply(
             for &j in backgrounds.iter().rev() {
                 let bg = &mut layers[j];
                 if (bg.left..bg.right).contains(&x) && (bg.top..bg.bottom).contains(&y) {
-                    if let SourcePaint::Fill(c) = bg.paint {
+                    if let (SourcePaint::Fill(c), false) = (bg.paint, bg.paper) {
                         bg.mapped = mapped_fill(p, c, true);
                     }
                     break;
@@ -674,6 +690,63 @@ mod tests {
                 *px = opaque(mark);
             }
             assert!(pixels(&raster).as_bytes() == raster);
+        }
+    }
+
+    #[test]
+    fn a_page_with_a_light_colour_of_its_own_turns_dark() {
+        use pdf_writer::{Name, Pdf, Rect, Ref};
+        use wathaeq_core::Limits;
+        let cream = [250, 243, 224];
+        let number = |c: [u8; 3]| c.map(|v| format!("{:.4}", f32::from(v) / 255.)).join(" ");
+        for fill in [cream, [255, 240, 120], [140, 200, 230]] {
+            for ink in [[0; 3], [140, 26, 26], [13, 60, 120]] {
+                let mut pdf = Pdf::new();
+                let [root, pages, page, stream, font] = [1, 2, 3, 4, 5].map(Ref::new);
+                pdf.catalog(root).pages(pages);
+                pdf.pages(pages).kids([page]).count(1);
+                pdf.page(page)
+                    .parent(pages)
+                    .media_box(Rect::new(0., 0., 200., 200.))
+                    .contents(stream)
+                    .resources()
+                    .fonts()
+                    .pair(Name(b"F1"), font);
+                pdf.type1_font(font).base_font(Name(b"Helvetica-Bold"));
+                let content = format!(
+                    "{} rg 0 0 200 200 re f {} rg BT /F1 40 Tf 20 135 Td (HILL) Tj ET",
+                    number(fill),
+                    number(ink)
+                );
+                pdf.stream(stream, content.as_bytes());
+                let doc = Document::open(pdf.finish(), Limits::standalone()).unwrap();
+                let stop = AtomicBool::new(false);
+                let cache = RenderCache::new();
+                let white = render_screen_with_cache(&doc, 0, 1., 0, &stop, &cache).unwrap();
+                let source = white.rgba().as_chunks::<4>().0;
+                for mode in 1..=3 {
+                    let mut key = RenderKey::new(0, 1., false, Default::default());
+                    key.paper = mode;
+                    let mut mapped = super::super::Pixels::clone_from_slice(white.rgba(), 200, 200);
+                    apply(&doc, key, white.rgba(), &mut mapped, &stop);
+                    let output = mapped.as_bytes().as_chunks::<4>().0;
+                    let page = theme(mode).unwrap().page;
+                    let [r, g, b, _] = output[190 * 200 + 100];
+                    let ground = [r, g, b];
+                    assert!(contrast(ground, page) < 1.5, "{fill:?}: {ground:?}");
+                    let mut letters = 0;
+                    for (_, to) in source
+                        .iter()
+                        .zip(output)
+                        .filter(|(s, _)| **s == opaque(ink))
+                    {
+                        letters += 1;
+                        let to = [to[0], to[1], to[2]];
+                        assert!(contrast(to, ground) >= 4.5, "{ink:?} on {fill:?}: {to:?}");
+                    }
+                    assert!(letters > 100, "{ink:?} on {fill:?}: {letters}");
+                }
+            }
         }
     }
 
