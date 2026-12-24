@@ -75,6 +75,12 @@ Slint is used under its royalty-free license (`LicenseRef-Slint-Royalty-free-2.0
 
 The viewer's toolbar buttons and states are icons with tooltips from Maktab-Kit 0.2.0 (`IconButton`, `StateIcon`). A host that embeds `WathaeqViewer` compiles it with Maktab-Kit v0.2.0 as its `maktab-kit` library and places one `TooltipLayer { width: 100%; height: 100%; }` last in its window, so the tooltips show; the standalone window already does. The kit's controls need no desktop backend.
 
+## Printing
+
+Press **Ctrl+P** (macOS **⌘P**) or choose **Print** in the toolbar. The preview shows the sheets as they will come out. Choose the printer, copies, pages, paper, orientation, size, both sides and color. Put 2, 4, 6, 9 or 16 pages on a side, or fold a booklet. A booklet of an Arabic document is bound on the right; for a scan without text, choose the reading order yourself. For a booklet on a printer that prints one side, print the front sides, put the paper back, and print the back sides. **Save as PDF** writes the same sheets with text that can still be selected and searched. Changes that are not saved yet are printed too. A document whose author does not allow printing is not printed.
+
+اضغط **Ctrl+P** (macOS **⌘P**) أو اختر **طباعة** من شريط الأدوات. تعرض المعاينة الأوراق كما ستخرج من الطابعة. اختر الطابعة وعدد النسخ والصفحات والورق والاتجاه والحجم والوجهين واللون. يمكنك وضع صفحتين أو 4 أو 6 أو 9 أو 16 صفحة على الوجه الواحد، أو طباعة كتيّب يُجلَّد من اليمين إذا كان المستند عربيًا. وإن كان المستند صورًا ممسوحة بلا نص، فاختر اتجاه القراءة بنفسك. وإن كانت طابعتك تطبع على وجه واحد، فاطبع الأوجه الأمامية ثم أعد الورق واطبع الأوجه الخلفية. يحفظ **حفظ بصيغة PDF** الأوراق نفسها بنص قابل للتحديد والبحث. وتُطبع أيضًا التغييرات التي لم تُحفظ بعد. ولا يُطبع مستند لا يسمح صاحبه بطباعته.
+
 ## Page view and shortcuts
 
 In dark mode, pages open on a dark gray page. For the original colors, press **Ctrl+Shift+9** (macOS **⌘⇧9**) or choose **White page** in the title toolbar. Open the adjacent **Page view** arrow to choose Graphite, Slate or Warm charcoal. The app remembers the last choice. Press **Ctrl+K** to find the same commands by name.

@@ -10,6 +10,8 @@
 use super::content::{lists_of, packed, parse, Op};
 use super::{calls, checked_pdf_gen, drawn, read_letters, same_letter, words, Change, Outcome};
 use crate::document::Document;
+use crate::limits::Limits;
+use crate::preflight::{decode_stream_bounded, drawing_data, StreamDecodeErr};
 use crate::writer::{convert_dict_preserving_refs, PdfVal};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::Resources;
@@ -21,10 +23,11 @@ type Lists<'l, 'a> = &'l [&'l Resources<'a>];
 /// The layers of a file that are off.
 pub(super) struct Layers {
     off: HashSet<Id>,
+    limits: Limits,
 }
 
 /// The entry says which layer something is on, or which ones together decide it.
-pub(super) fn is_layer(dict: &Dict<'_>) -> bool {
+pub(crate) fn is_layer(dict: &Dict<'_>) -> bool {
     dict.get::<Name<'_>>(b"Type").as_deref() == Some(b"OCG".as_slice()) || is_membership(dict)
 }
 
@@ -54,6 +57,7 @@ impl Layers {
         let catalog = xref.get::<Dict<'_>>(xref.root_id())?;
         let all = catalog.get::<Dict<'_>>(b"OCProperties");
         let mut off = HashSet::new();
+        let limits = doc.limits();
         let Some(all) = all else {
             // Several together can be off even so.
             let decides = |o: &Object<'_>| match o {
@@ -62,7 +66,7 @@ impl Layers {
                 _ => false,
             };
             let any = doc.raw_pdf().objects().into_iter().any(|o| decides(&o));
-            return any.then_some(Self { off });
+            return any.then_some(Self { off, limits });
         };
         if let Some(set) = all.get::<Dict<'_>>(b"D") {
             if set.get::<Name<'_>>(b"BaseState").as_deref() == Some(b"OFF".as_slice()) {
@@ -73,7 +77,59 @@ impl Layers {
             }
             off.extend(numbers(&set, b"OFF"));
         }
-        Some(Self { off })
+        Some(Self { off, limits })
+    }
+
+    /// The same for paper: a layer can say that it is printed although it is not shown, or the
+    /// other way round. The file has to name the layers for which that counts.
+    pub(super) fn on_paper(doc: &Document) -> Option<Self> {
+        let mut layers = Self::read(doc)?;
+        let xref = doc.raw_pdf().xref();
+        let catalog = xref.get::<Dict<'_>>(xref.root_id());
+        let all = catalog.and_then(|c| c.get::<Dict<'_>>(b"OCProperties"));
+        let set = all.and_then(|all| all.get::<Dict<'_>>(b"D"));
+        let Some(rules) = set.and_then(|set| set.get::<Array<'_>>(b"AS")) else {
+            return Some(layers);
+        };
+        let mut printed: BTreeMap<(u32, i32), bool> = BTreeMap::new();
+        for rule in rules.iter::<Dict<'_>>() {
+            let kinds = rule.get::<Array<'_>>(b"Category");
+            let named = |n: Name<'_>| n.as_ref() == b"Print";
+            if rule.get::<Name<'_>>(b"Event").as_deref() != Some(b"Print".as_slice())
+                || !kinds.is_some_and(|k| k.iter::<Name<'_>>().any(named))
+            {
+                continue;
+            }
+            for id in numbers(&rule, b"OCGs") {
+                let usage = xref
+                    .get::<Dict<'_>>(id)
+                    .and_then(|layer| layer.get::<Dict<'_>>(b"Usage"))
+                    .and_then(|usage| usage.get::<Dict<'_>>(b"Print"));
+                let state = usage.and_then(|p| p.get::<Name<'_>>(b"PrintState"));
+                if let Some(state) = state {
+                    let on = printed
+                        .entry((id.obj_number, id.gen_number))
+                        .or_insert(true);
+                    *on &= state.as_ref() != b"OFF";
+                }
+            }
+        }
+        for ((number, gen), on) in printed {
+            let id = Id::new(number, gen);
+            if on {
+                layers.off.remove(&id);
+            } else {
+                layers.off.insert(id);
+            }
+        }
+        Some(layers)
+    }
+
+    /// Those that are off, in order.
+    pub(super) fn numbers_off(&self) -> Vec<Id> {
+        let mut off: Vec<Id> = self.off.iter().copied().collect();
+        off.sort_unstable_by_key(|id| (id.obj_number, id.gen_number));
+        off
     }
 
     /// What draws the pages knows a layer by its number.
@@ -106,7 +162,7 @@ impl Layers {
     }
 
     /// The number of the layer that hides a picture, a drawing or a comment.
-    fn over(&self, dict: &Dict<'_>) -> Option<u32> {
+    pub(super) fn over(&self, dict: &Dict<'_>) -> Option<u32> {
         let layer = dict.get::<Dict<'_>>(b"OC")?;
         match dict.get_ref(b"OC").map(Id::from) {
             Some(id) => self.hides(Some(&layer), id).then_some(id.obj_number),
@@ -117,22 +173,12 @@ impl Layers {
     /// A comment or a field is on a layer that is off. When it has a look that can be drawn, only
     /// the layer of that counts.
     pub(super) fn hides_annotation(&self, annot: &Dict<'_>) -> bool {
-        let looks = annot.get::<Dict<'_>>(b"AP");
-        let look = match looks.and_then(|l| l.get::<Object<'_>>(b"N")) {
-            Some(Object::Stream(s)) => Some(s),
-            // Only one of them is shown.
-            Some(Object::Dict(states)) => {
-                let now = annot.get::<Name<'_>>(b"AS");
-                let now = now.and_then(|n| states.get::<Stream<'_>>(&n));
-                now.or_else(|| states.get::<Stream<'_>>(b"Off"))
-            }
-            _ => None,
-        };
+        let look = crate::paper::look_of(annot);
         if look.as_ref().is_some_and(|s| self.over(s.dict()).is_some()) {
             return true;
         }
         let drawn = |s: &Stream<'_>| {
-            s.dict().get::<[f32; 4]>(b"BBox").is_some() && s.decoded_data().is_ok()
+            s.dict().get::<[f32; 4]>(b"BBox").is_some() && drawing_data(s, self.limits).is_some()
         };
         self.over(annot).is_some() && !look.as_ref().is_some_and(drawn)
     }
@@ -567,7 +613,7 @@ fn take_out(change: &mut Change<'_>, layers: &Layers, flat: &BTreeSet<usize>) ->
             || dict.contains_key(b"BBox");
         if let Some(layer) = layers.over(dict) {
             if form {
-                if s.decoded_data().is_ok_and(|data| data.is_empty()) {
+                if drawing_data(s, limits).is_some_and(|data| data.is_empty()) {
                     continue;
                 }
                 found.looks.insert(id.obj_number);
@@ -598,8 +644,16 @@ fn take_out(change: &mut Change<'_>, layers: &Layers, flat: &BTreeSet<usize>) ->
         if !layers.matters(lists) {
             continue;
         }
-        // No app can show it.
-        let Ok(data) = s.decoded_data() else { continue };
+        let most = limits.max_total_decompressed_bytes;
+        let data = match decode_stream_bounded(s, limits, most, None, true, None) {
+            Ok((Some(data), _)) => data,
+            // It is packed as a picture. No app can show it.
+            Ok((None, _)) | Err(StreamDecodeErr::ImageTooLarge) => continue,
+            Err(_) => {
+                unclear.insert(id.obj_number);
+                continue;
+            }
+        };
         let ops = parse(&data, limits).map_err(|_| Unclear);
         match ops.and_then(|ops| without(ops, layers, lists, &mut found)) {
             Ok(None) => {}

@@ -784,6 +784,8 @@ pub struct PdfCopier<'a> {
     pruned: HashSet<ObjectIdentifier>,
     duplicated_annots: Vec<(u32, u32)>,
     copied_count: usize,
+    no_layers: bool,
+    for_paper: bool,
     needs: Needs,
     /// Some pages are left out, so nothing that stands for the whole document may come along.
     partial: bool,
@@ -837,6 +839,8 @@ impl<'a> PdfCopier<'a> {
             pruned: HashSet::new(),
             duplicated_annots: Vec::new(),
             copied_count: 0,
+            no_layers: false,
+            for_paper: false,
             needs: Needs::new(limits.clamped()),
             partial: false,
             no_structure: false,
@@ -844,6 +848,18 @@ impl<'a> PdfCopier<'a> {
             typed_with: None,
             layers: None,
         }
+    }
+
+    /// Copy what is on layers as if it was on none. The new file then shows all of it, and does
+    /// not have the names of the layers.
+    pub(crate) fn drop_layers(&mut self) {
+        self.no_layers = true;
+    }
+
+    /// Copy drawings for paper: without what other apps keep in them for themselves, and not at
+    /// all when nobody can say what they use. Such a page is left out and named.
+    pub(crate) fn for_paper(&mut self) {
+        self.for_paper = true;
     }
 
     /// Some pages of the document are left out.
@@ -1334,10 +1350,24 @@ impl<'a> PdfCopier<'a> {
                 "dict nesting exceeded max_depth".to_string(),
             ));
         }
+        if self.no_layers && crate::redact::layers::is_layer(dict) {
+            return Ok(PdfVal::Dict(Vec::new()));
+        }
+        // An attached file is on no page, whatever leads to it.
+        if self.for_paper && dict.get::<HDict<'_>>(b"EF").is_some() {
+            return Ok(PdfVal::Dict(Vec::new()));
+        }
         let mut entries = Vec::new();
+        let mut lists = None;
+        if self.for_paper && dict.contains_key(b"CharProcs") {
+            let limits = self.limits;
+            lists = crate::redact::needed::of_font(dict, self, limits, dst, depth + 1)?;
+        }
         for (key, val) in dict.entries() {
             let k = key.as_ref();
-            if skip_keys.contains(&k) {
+            // A letter or a colour can have this name too.
+            let files = self.for_paper && k == b"AF" && is_list_of_files(dict);
+            if files || skip_keys.contains(&k) || lists.is_some() && k == b"Resources" {
                 continue;
             }
             let list = match k {
@@ -1380,6 +1410,9 @@ impl<'a> PdfCopier<'a> {
             };
             entries.push((k.to_vec(), converted));
         }
+        if let Some(lists) = lists {
+            entries.push((b"Resources".to_vec(), lists));
+        }
         Ok(PdfVal::Dict(entries))
     }
 
@@ -1392,6 +1425,10 @@ impl<'a> PdfCopier<'a> {
         depth: usize,
     ) -> Result<PdfVal> {
         let list = match stream.dict().get::<HDict<'_>>(b"Resources") {
+            Some(_) if self.for_paper => {
+                let limits = self.limits;
+                crate::redact::needed::of_stream(stream, self, limits, dst, depth + 1)?
+            }
             Some(list) => {
                 let names = self.needs.drawing(stream, &list);
                 self.only_used(&list, names, dst, depth + 1)?
@@ -1399,6 +1436,16 @@ impl<'a> PdfCopier<'a> {
             None => None,
         };
         let skip: &[&[u8]] = match list {
+            _ if self.for_paper => &[
+                b"Length",
+                b"Resources",
+                b"PieceInfo",
+                b"Metadata",
+                b"AF",
+                b"Alternates",
+                b"OPI",
+                b"Ref",
+            ],
             Some(_) => &[b"Length", b"Resources"],
             None => &[b"Length"],
         };
@@ -1645,6 +1692,17 @@ fn convert_dict_preserving_refs_inner(
         entries.push((key, converted));
     }
     Ok(PdfVal::Dict(entries))
+}
+
+/// Whether `/AF` leads to files, as it does in anything that can have attached files.
+fn is_list_of_files(dict: &HDict<'_>) -> bool {
+    match dict.get::<HObject<'_>>(b"AF") {
+        Some(HObject::Dict(_)) => true,
+        Some(HObject::Array(files)) => files
+            .iter::<HObject<'_>>()
+            .all(|file| matches!(file, HObject::Dict(_))),
+        _ => false,
+    }
 }
 
 /// Fallibly convert a PDF object generation number (`i32`) into a valid `u16` (`0..=65535`),

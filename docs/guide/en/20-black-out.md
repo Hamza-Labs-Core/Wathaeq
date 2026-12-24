@@ -10,7 +10,7 @@ Remove names, numbers, pictures or anything else from a PDF before you share it.
 
 For `report.pdf` the new file is `report-redacted.pdf`, in the same folder. If that name is taken, it is `report-redacted-2.pdf`. It opens in a tab of its own, with a line that says what was removed.
 
-**Look through the new file before you share it.** Send the new file, not the one you started from.
+**Look through the new file before you share it.** Send or print the new file, not the one you started from. While your marks are on the page, Wathaeq does not print it, because nothing is taken out yet.
 
 ## Mark faster
 

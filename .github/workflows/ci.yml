@@ -66,6 +66,44 @@ jobs:
           if-no-files-found: warn
       - run: cargo test --release --locked -j 4 --no-fail-fast
         if: ${{ !cancelled() }}
+        env:
+          WATHAEQ_PRINT_OUT: ${{ runner.temp }}/print
+      # Text, fonts and pages as programs that share no code with ours read them.
+      - name: Read the PDFs with Poppler and PDFium
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y poppler-utils
+          python3 -m venv "$RUNNER_TEMP/pdf"
+          "$RUNNER_TEMP/pdf/bin/pip" install --quiet pypdfium2==4.30.0 pillow==12.0.0
+          kit=$(grep -om1 'Maktab-Kit?.*#[0-9a-f]\{7\}' Cargo.lock | tail -c 8)
+          check=$(ls ~/.cargo/git/checkouts/maktab-kit-*/"$kit"/.github/scripts/check_pdf.py)
+          for file in "$RUNNER_TEMP"/print/*.pdf; do
+            "$RUNNER_TEMP/pdf/bin/python" "$check" "$file" --any-order --own-fonts \
+              --lines "${file%.pdf}.txt" --png "$RUNNER_TEMP/print/pages"
+          done
+      - name: Capture the print window at 2x
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+          WATHAEQ_PRINT_OUT: ${{ runner.temp }}/print
+        run: cargo test --release --locked -j 4 -p wathaeq-slint --test print print_window_captures -- --ignored
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && runner.os == 'Linux'
+        with:
+          name: print
+          path: ${{ runner.temp }}/print
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        # The print window, also with a warning and with an update that waits: English and Arabic, dark and light.
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        with:
+          name: wathaeq-print-window
+          path: |
+            ${{ runner.temp }}/print/window-*@2x.png
+            ${{ runner.temp }}/print/warning-*@2x.png
+            ${{ runner.temp }}/print/update-*@2x.png
+          if-no-files-found: error
       - name: Compare cold white and Graphite renders
         if: ${{ !cancelled() }}
         env:
@@ -215,7 +253,7 @@ jobs:
       # The same check as in the release, with the Kit of release.yml.
       - name: Every library in the app has its license text
         if: ${{ !cancelled() }}
-        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.35
+        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.40
         with:
           package: wathaeq
           title: Wathaeq

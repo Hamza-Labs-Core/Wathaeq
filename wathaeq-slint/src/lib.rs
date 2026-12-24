@@ -46,6 +46,7 @@ pub mod drives;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
+pub mod print;
 pub use attached::{AttachedStore, Chosen, NotStored};
 pub use parts::PartsWriter;
 pub use save_as::{save_target, SaveTarget};
@@ -82,6 +83,7 @@ use wathaeq_render::{
 pub use wathaeq_render::{PARTIAL_NOTICE, PARTIAL_NOTICE_AR};
 
 slint::include_modules!();
+maktab_kit::print_window!(ViewerWindow);
 
 /// Page cache cap (96 MiB, matching `Nosos`).
 const PAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
@@ -2129,6 +2131,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("save-as", "Save As", "حفظ باسم", "Ctrl+Shift+S", false),
     ("undo", "Undo", "تراجع", "Ctrl+Z", false),
     ("redo", "Redo", "إعادة", "Ctrl+Y", false),
+    (
+        "print",
+        "Print or save as PDF…",
+        "طباعة أو حفظ بصيغة PDF…",
+        "Ctrl+P",
+        false,
+    ),
     ("inspector", "Inspector", "لوحة الخصائص", "", true),
     (
         "page-numbers",
@@ -3100,6 +3109,7 @@ fn bind_session(
 
     drop(session);
     state.borrow_mut().paper = win.get_paper_mode();
+    print::bind(win, Rc::clone(&state));
     // One switch for the window, whatever file shows in it.
     state.borrow_mut().set_invert_paper(win.get_invert_paper());
     let done_rx = Rc::new(RefCell::new(done_rx));

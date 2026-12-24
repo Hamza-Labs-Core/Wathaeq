@@ -35,14 +35,15 @@ import { AttachmentEntry, Attached, AttachedAnswer, AttachedQuestion } from "att
 import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
-    MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit,
+    PrintState, PrintRow, PrintRowKind, PrintPanel, StateIcon, StateKind,
+    CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit,
     RecentFile, RecentFiles,
-    CaretKeys, FileNames, UnsavedAnswer, UnsavedOccasion, UnsavedDialog,
+    FileNames, UnsavedAnswer, UnsavedOccasion, UnsavedDialog,
 } from "@maktab-kit/kit.slint";
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, PagesToCheck, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Waiting, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, PagesToCheck, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Waiting, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace, PrintState, PrintRow, PrintRowKind }
 // The Settings and help windows of the Kit, and what fills them.
 export { FileNames, CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
@@ -129,6 +130,16 @@ export component ViewerWindow inherits Window {
     callback install-update();
     callback dismiss-update();
     callback update-lang-changed(bool);
+    // An update waits until the print window closes.
+    in property <bool> update-waits-for-print: false;
+    // Why there is nothing to print, for a message of the print window; empty when it says all.
+    pure callback why-no-pages(message: string, arabic: bool) -> string;
+    // Shown above the print window.
+    out property <string> print-notice:
+        root.update-waits-for-print
+            ? (Tokens.rtl ? "هناك تحديث ينتظر هذه النافذة. اطبع، أو أغلقها ليتابع." : "An update is waiting for this window. Print, or close it, and the update goes on.")
+        : root.why-no-pages(PrintState.message, Tokens.rtl);
+    private property <length> print-bar-height: root.print-notice != "" ? 36px : 0px;
 
     // Focus the update banner directly (F6 / Alt+U) without synthetic Tab timers.
     // Never transfer focus while any text input / inline editor has keyboard focus
@@ -148,7 +159,8 @@ export component ViewerWindow inherits Window {
 
     // Restore keyboard focus to the document viewer unless an update install is freezing edits.
     public function focus-viewer() {
-        if root.update-installing { return; }
+        // The document rests behind the print window.
+        if root.update-installing || PrintState.open { return; }
         view.focus();
     }
 
@@ -233,7 +245,7 @@ export component ViewerWindow inherits Window {
 
     // Keys that open, close and change files. True when one of them was pressed.
     function file-key(e: KeyEvent) -> bool {
-        if !Tabs.available || root.update-installing || !e.modifiers.control || e.modifiers.alt {
+        if !Tabs.available || root.update-installing || PrintState.open || !e.modifiers.control || e.modifiers.alt {
             return false;
         }
         if e.text == Key.Tab || e.text == Key.Backtab {
@@ -254,6 +266,7 @@ export component ViewerWindow inherits Window {
 
     // Run one of the viewer's existing commands by its name (see `WathaeqViewer.run-command`).
     public function run-command(id: string) {
+        if PrintState.open && id != "theme" && id != "language" { return; }
         if root.update-installing || !Tabs.run(id) { view.run-command(id); }
     }
 
@@ -386,6 +399,8 @@ export component ViewerWindow inherits Window {
     // The text of many pages was read for the clipboard.
     callback text-read();
     callback copy <=> view.copy;
+    // Open the print window over the document.
+    callback print <=> view.print;
     callback copy-text(string);
     callback copy-version();
     callback find <=> view.find;
@@ -453,22 +468,22 @@ export component ViewerWindow inherits Window {
             document: root.doc-title;
             saved: root.on-device && !root.dirty && !root.password-required;
             unsaved: root.dirty;
-            show-save: root.can-save;
+            show-save: root.can-save && !PrintState.open;
             can-rename: false;
             maximized: root.maximized;
-            commands: root.commands;
+            commands: PrintState.open ? [] : root.commands;
             installed: root.installed;
             maximize-hovered: root.maximize-hovered;
             maximize-pressed: root.maximize-pressed;
             chrome(action) => { root.chrome(action); }
             command(id) => {
                 root.command(id);
-                if !root.update-installing {
+                if !root.update-installing && !PrintState.open {
                     view.focus();
                 }
             }
             launch(index) => {
-                if !root.update-installing {
+                if !root.update-installing && !PrintState.open {
                     root.launch(index);
                 }
             }
@@ -476,12 +491,15 @@ export component ViewerWindow inherits Window {
                 return root.filter-commands(items, query, root.organize-mode, root.can-save);
             }
             save => {
-                if !root.update-installing {
+                if !root.update-installing && !PrintState.open {
                     root.organize-save(root.save-compact, root.allow-decrypt-save);
                 }
             }
         }
+        // What the print window covers is not there while it is open: no click, no Tab and no screen
+        // reader gets to it, and nothing shows through.
         tab-strip := TabStrip {
+            visible: !PrintState.open;
             x: 0px;
             y: root.custom-chrome ? Tokens.titlebar-height : 0px;
             width: root.width;
@@ -489,6 +507,7 @@ export component ViewerWindow inherits Window {
             done => { root.focus-viewer(); }
         }
         banner-scope := FocusScope {
+            visible: !PrintState.open;
             x: 0px;
             y: tab-strip.y + tab-strip.height;
             width: root.width;
@@ -566,18 +585,21 @@ export component ViewerWindow inherits Window {
             }
         }
         close-bar := CloseBar {
+            visible: !PrintState.open;
             x: 0px;
             y: banner-scope.y + banner-scope.height;
             width: root.width;
             typing: root.inline-editor-focused;
         }
         export-bar := ExportBar {
+            visible: !PrintState.open;
             x: 0px;
             y: close-bar.y + close-bar.height;
             width: root.width;
             typing: root.inline-editor-focused;
         }
         recover-bar := RecoverBar {
+            visible: !PrintState.open;
             x: 0px;
             y: export-bar.y + export-bar.height;
             width: root.width;
@@ -585,6 +607,7 @@ export component ViewerWindow inherits Window {
             enabled: !root.update-installing;
         }
         view-scope := FocusScope {
+            visible: !PrintState.open;
             x: 0px;
             y: recover-bar.y + recover-bar.height;
             width: root.width;
@@ -635,6 +658,49 @@ export component ViewerWindow inherits Window {
         }
     }
 
+    // What the print window itself has no words for.
+    if PrintState.open && root.print-notice != "": Rectangle {
+        y: root.custom-chrome ? Tokens.titlebar-height : 0px;
+        width: parent.width;
+        height: root.print-bar-height;
+        background: Tokens.canvas;
+        // This colour alone is see-through.
+        Rectangle { background: Tokens.warn-bg; }
+        // The document under it does not get the pointer.
+        TouchArea { scroll-event(e) => { accept } }
+        FlexboxLayout {
+            width: 100%;
+            height: 100%;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            flex-direction: Tokens.rtl ? row-reverse : row;
+            flex-wrap: no-wrap;
+            cross-axis-alignment: center;
+            StateIcon {
+                state: StateKind.warning;
+                text: root.print-notice;
+                size: 16px;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.print-notice;
+                color: Tokens.ink;
+                font-size: 12.5px;
+                font-weight: 500;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+    // Over the document and under the title bar, which still moves the window.
+    if PrintState.open: PrintPanel {
+        y: (root.custom-chrome ? Tokens.titlebar-height : 0px) + root.print-bar-height;
+        width: parent.width;
+        height: parent.height - self.y;
+    }
+
     // A recent file that is not where it was.
     if RecentFiles.missing != "" && !CloseQuestion.open: GoneQuestion {
         width: 100%;
@@ -648,7 +714,6 @@ export component ViewerWindow inherits Window {
         height: 100%;
         answered => { root.focus-viewer(); }
     }
-
     // Last, so the edges lie above the content.
     if root.custom-chrome && !root.maximized: Rectangle {
         border-width: 1px;

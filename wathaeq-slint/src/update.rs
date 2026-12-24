@@ -929,8 +929,10 @@ struct UpdateRuntime {
     /// Typed words that don't fit their field when the question opened. Closing drops them.
     stuck: Cell<bool>,
     asked: RefCell<Option<Asked>>,
-    /// The person was shown that the update waits for the files of this window.
+    /// The person was shown that the update waits for the files or the print job of this window.
     shown: Cell<bool>,
+    /// A print job was held back while the update waited, and its window is still open.
+    held: Cell<bool>,
     asked_timer: slint::Timer,
     startup_timer: RefCell<Option<slint::Timer>>,
     recheck_timer: RefCell<Option<slint::Timer>>,
@@ -985,6 +987,7 @@ impl UpdateRuntime {
             Request::Prepare(answer) => {
                 *self.asked.borrow_mut() = Some(Asked(answer));
                 self.shown.set(false);
+                self.held.set(false);
                 self.consider();
                 if self.asked.borrow().is_some() {
                     let weak = Rc::downgrade(self);
@@ -1025,17 +1028,41 @@ impl UpdateRuntime {
             .state
             .lock()
             .is_ok_and(|state| state.active_exports.busy());
-        // So is a save that waits for its drive.
-        if exporting || ui.global::<Tabs>().get_saves_waiting() > 0 {
+        // So is a save that waits for its drive, a job on its way to the printer, or a PDF to its
+        // file.
+        if exporting
+            || ui.global::<Tabs>().get_saves_waiting() > 0
+            || crate::print_window::busy(&ui)
+        {
             return;
         }
-        if crate::waiting::holds_update(&ui) {
-            // The update can have been started in another window.
+        // A changed choice drops the held job. The wish to print ends only with the window.
+        let printing = ui.global::<crate::PrintState>().get_open();
+        let held = crate::print::is_held(&ui) || (self.held.get() && printing);
+        if held != self.held.replace(held) {
+            ui.set_update_waits_for_print(held);
+            if !held {
+                self.shown.set(false);
+            }
+        }
+        if held {
+            // The window says that nothing was printed yet, and why.
             if !self.shown.replace(true) {
                 crate::close::raise(&ui);
             }
             return;
         }
+        if crate::waiting::holds_update(&ui) {
+            // The update can have been started in another window.
+            if !self.shown.replace(true) {
+                // Files wait behind the print window, and so does the way to cancel them.
+                crate::print_window::dismiss(&ui);
+                crate::close::raise(&ui);
+            }
+            return;
+        }
+        // An idle print window makes room for the question.
+        crate::print_window::dismiss(&ui);
         let tabs = self.tabs();
         // The user let the changes of this tab go when the update asked about them.
         let let_go = tabs.as_ref().is_some_and(|tabs| tabs.is_let_go());
@@ -1198,6 +1225,8 @@ impl UpdateRuntime {
 
     fn end_question(&self, ui: &ViewerWindow) {
         self.asked_timer.stop();
+        self.held.set(false);
+        ui.set_update_waits_for_print(false);
         let question = ui.global::<CloseQuestion>();
         if question.get_updating() {
             question.set_open(false);
@@ -2180,6 +2209,7 @@ pub(crate) fn bind_window_updater_with_spawner(
         stuck: Cell::new(false),
         asked: RefCell::new(None),
         shown: Cell::new(false),
+        held: Cell::new(false),
         asked_timer: slint::Timer::default(),
         startup_timer: RefCell::new(None),
         recheck_timer: RefCell::new(None),

@@ -5,9 +5,9 @@
 use super::adding::Added;
 use super::waiting::Progress;
 use super::{
-    parse_page_list_ordered, read_in_steps, Attached, CloseQuestion, Comparing,
-    Dropping, ExportQuestion, Markup, MergeQueueItem, Protecting, RecentFiles, Redacting, Session,
-    TabSet, ViewerWindow,
+    parse_page_list_ordered, read_in_steps, Attached, CloseQuestion, Comparing, Dropping,
+    ExportQuestion, Markup, MergeQueueItem, PrintState, Protecting, RecentFiles, Redacting,
+    Session, TabSet, ViewerWindow,
 };
 use maktab_kit::drops::Drag;
 use slint::{ComponentHandle, LogicalPosition};
@@ -249,16 +249,22 @@ impl TabSet {
     }
 }
 
-/// A question or a report waits for an answer, or someone is typing a password, which is gone when
-/// another file shows.
-fn question(win: &ViewerWindow) -> bool {
+/// A question or a report waits for an answer.
+pub(crate) fn waits_for_answer(win: &ViewerWindow) -> bool {
     win.global::<CloseQuestion>().get_open()
         || win.global::<ExportQuestion>().get_open()
         || !win.global::<Redacting>().get_report().is_empty()
         || !win.global::<Markup>().get_question().is_empty()
-        || win.global::<Protecting>().get_open()
         || !win.global::<RecentFiles>().get_missing().is_empty()
         || !win.global::<Attached>().get_title().is_empty()
+}
+
+/// The same, or the document is being printed, or someone is typing a password, which is gone when
+/// another file shows.
+fn question(win: &ViewerWindow) -> bool {
+    waits_for_answer(win)
+        || win.global::<PrintState>().get_open()
+        || win.global::<Protecting>().get_open()
         || win.get_password_started()
         // The file to compare with needs its password.
         || win.global::<Comparing>().get_locked()

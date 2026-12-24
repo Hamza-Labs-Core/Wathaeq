@@ -84,6 +84,7 @@
 | <kbd>Ctrl+Tab</kbd>، <kbd>Ctrl+Shift+Tab</kbd> | الملف المفتوح التالي أو السابق |
 | <kbd>Ctrl+W</kbd> | إغلاق هذا الملف |
 | <kbd>Ctrl+K</kbd> | فتح حقل الأوامر |
+| <kbd>Ctrl+P</kbd> | طباعة أو حفظ بصيغة PDF |
 | <kbd>↑</kbd>، <kbd>↓</kbd> ثم <kbd>Enter</kbd> | اختيار أمر وتشغيله |
 | <kbd>Esc</kbd> | إغلاق حقل الأوامر |
 | <kbd>F1</kbd> | فتح المساعدة |

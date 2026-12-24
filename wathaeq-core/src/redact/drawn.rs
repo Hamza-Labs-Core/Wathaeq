@@ -215,7 +215,7 @@ impl Colours {
             return Ok(*known);
         }
         // Nobody knows, so both.
-        let Ok(data) = object.decoded_data() else {
+        let Some(data) = crate::preflight::drawing_data(&object, self.limits) else {
             return Ok((true, true));
         };
         let ops = parse(&data, self.limits)?;

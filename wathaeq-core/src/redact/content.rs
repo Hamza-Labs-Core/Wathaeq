@@ -1427,9 +1427,8 @@ pub(super) fn reach(used: &mut Used, res: &Resources<'_>, limits: Limits) -> Res
             if stream.dict().contains_key(b"Resources") {
                 continue;
             }
-            let data = stream
-                .decoded_data()
-                .map_err(|_| Error::InvalidPdf("a drawing cannot be read".into()))?;
+            let data = crate::preflight::drawing_data(&stream, limits)
+                .ok_or_else(|| Error::InvalidPdf("a drawing cannot be read".into()))?;
             for one in drawn::used(&parse(&data, limits)?, res, limits)? {
                 if used.insert(one.clone()) {
                     todo.push(one);

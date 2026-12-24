@@ -333,6 +333,20 @@ pub fn preflight_page(
     limits: Limits,
     cancel: Option<&AtomicBool>,
 ) -> Result<PreflightReport> {
+    inspect_page(page, limits, cancel, false)
+}
+
+/// The same with the comments that are only for paper.
+pub(crate) fn preflight_paper(page: &Page<'_>, limits: Limits) -> Result<PreflightReport> {
+    inspect_page(page, limits, None, true)
+}
+
+fn inspect_page(
+    page: &Page<'_>,
+    limits: Limits,
+    cancel: Option<&AtomicBool>,
+    for_paper: bool,
+) -> Result<PreflightReport> {
     let limits = limits.clamped();
     let mut ctx = PreflightCtx {
         limits,
@@ -370,7 +384,7 @@ pub fn preflight_page(
     // 3. Inspect visible annotation appearance streams (`/Annots` -> `/AP` -> `/N`).
     //    Per `hayro-interpret/src/interpret/mod.rs:187-190,671-673`, `interpret()` restores the
     //    page's graphics/text state before annotations execute, so annotations start clean.
-    inspect_page_annotations(page, resources, &mut ctx)?;
+    inspect_page_annotations(page, resources, for_paper, &mut ctx)?;
 
     Ok(ctx.report)
 }
@@ -466,9 +480,11 @@ fn decode_page_contents(page: &Page<'_>, ctx: &mut PreflightCtx<'_>) -> Result<V
 fn inspect_page_annotations<'a>(
     page: &Page<'a>,
     resources: &Resources<'a>,
+    for_paper: bool,
     ctx: &mut PreflightCtx<'_>,
 ) -> Result<()> {
     const ANNOTATION_HIDDEN: u32 = 1 << 1;
+    const ANNOTATION_PRINT: u32 = 1 << 2;
     const ANNOTATION_NO_VIEW: u32 = 1 << 5;
 
     let Some(annots) = page.raw().get::<Array<'_>>(b"Annots") else {
@@ -484,21 +500,11 @@ fn inspect_page_annotations<'a>(
             return Ok(());
         }
         let flags = annot.get::<u32>(b"F").unwrap_or(0);
-        if flags & (ANNOTATION_HIDDEN | ANNOTATION_NO_VIEW) != 0 {
+        let printed = for_paper && flags & ANNOTATION_PRINT != 0;
+        if flags & ANNOTATION_HIDDEN != 0 || flags & ANNOTATION_NO_VIEW != 0 && !printed {
             continue;
         }
-        let ap_stream =
-            annot
-                .get::<Dict<'_>>(b"AP")
-                .and_then(|ap| match ap.get::<Object<'_>>(b"N")? {
-                    Object::Stream(s) => Some(s),
-                    Object::Dict(states) => annot
-                        .get::<Name<'_>>(b"AS")
-                        .and_then(|st| states.get::<Stream<'_>>(st))
-                        .or_else(|| states.get::<Stream<'_>>(b"Off")),
-                    _ => None,
-                });
-        if let Some(stream) = ap_stream {
+        if let Some(stream) = crate::paper::look_of(&annot) {
             let _ = inspect_form_stream(
                 &stream,
                 resources,
@@ -1618,18 +1624,7 @@ fn inspect_image(
     let bytes_before = ctx.report.total_decoded_bytes;
     let fn_visits_before = ctx.function_visits;
     let dict = stream.dict();
-    // Match `hayro-interpret/src/x_object/image.rs:108-109` (checks `/W` & `/H` before `/Width` & `/Height`);
-    // take the maximum of short and long keys so neither can spoof a smaller dimension.
-    let iw = dict
-        .get::<i64>(b"W")
-        .unwrap_or(0)
-        .max(dict.get::<i64>(b"Width").unwrap_or(0))
-        .max(0) as u64;
-    let ih = dict
-        .get::<i64>(b"H")
-        .unwrap_or(0)
-        .max(dict.get::<i64>(b"Height").unwrap_or(0))
-        .max(0) as u64;
+    let (iw, ih) = declared_size(dict);
     if iw.saturating_mul(ih) > ctx.limits.max_image_pixels as u64 {
         ctx.report.record(PreflightViolation::ImageTooLarge);
         if let Some(key) = memo_key {
@@ -1732,16 +1727,7 @@ fn inspect_inline_image(
     ctx.check_cancel()?;
     let bytes_before = ctx.report.total_decoded_bytes;
     let dict = stream.dict();
-    let iw = dict
-        .get::<i64>(b"W")
-        .unwrap_or(0)
-        .max(dict.get::<i64>(b"Width").unwrap_or(0))
-        .max(0) as u64;
-    let ih = dict
-        .get::<i64>(b"H")
-        .unwrap_or(0)
-        .max(dict.get::<i64>(b"Height").unwrap_or(0))
-        .max(0) as u64;
+    let (iw, ih) = declared_size(dict);
     if iw.saturating_mul(ih) > ctx.limits.max_image_pixels as u64 {
         ctx.report.record(PreflightViolation::ImageTooLarge);
         return Ok(0);
@@ -1778,6 +1764,76 @@ fn inspect_inline_image(
         }
     }
     Ok(ctx.report.total_decoded_bytes.saturating_sub(bytes_before))
+}
+
+/// The width and height that a picture says it has.
+///
+/// `hayro-interpret/src/x_object/image.rs:108-109` checks `/W` & `/H` before `/Width` & `/Height`.
+/// The larger of the short and the long key counts, so neither can spoof a smaller dimension.
+pub(crate) fn declared_size(picture: &Dict<'_>) -> (u64, u64) {
+    let side = |short: &[u8], long: &[u8]| {
+        let short = picture.get::<i64>(short).unwrap_or(0);
+        let long = picture.get::<i64>(long).unwrap_or(0);
+        short.max(long).max(0) as u64
+    };
+    (side(b"W", b"Width"), side(b"H", b"Height"))
+}
+
+/// How many bytes the pixels of a picture of this size need, each row with one more for its
+/// predictor. A blank page packs a thousand times smaller, so for a picture this is allowed
+/// whatever the ratio. It is never more than a JPEG with four colours may have: a very large
+/// blank picture with 16 bits for each colour needs more, and can still be refused. In RGB that
+/// begins at two thirds of the pixel limit, in CMYK at half of it.
+fn picture_bytes(picture: &Dict<'_>, (width, height): (u64, u64), limits: Limits) -> usize {
+    let most = limits.max_image_pixels as u64;
+    if width.saturating_mul(height) > most {
+        return 0;
+    }
+    let is_mask = [b"IM".as_slice(), b"ImageMask"]
+        .iter()
+        .any(|key| picture.get::<bool>(*key) == Some(true));
+    let bits = if is_mask {
+        1
+    } else {
+        let bits = picture.get::<i64>(b"BPC");
+        let bits = bits.or_else(|| picture.get::<i64>(b"BitsPerComponent"));
+        colors_of(picture) * bits.unwrap_or(8).clamp(1, 16) as u64
+    };
+    let row = width.saturating_mul(bits).div_ceil(8).saturating_add(1);
+    let all = row.saturating_mul(height).min(most.saturating_mul(4));
+    usize::try_from(all).unwrap_or(usize::MAX)
+}
+
+/// How many numbers a pixel of this picture has. Four when it is not clear.
+fn colors_of(picture: &Dict<'_>) -> u64 {
+    let named = |name: &[u8]| match name {
+        b"DeviceGray" | b"G" | b"CalGray" | b"Indexed" | b"I" | b"Separation" => 1,
+        b"DeviceRGB" | b"RGB" | b"CalRGB" | b"Lab" => 3,
+        _ => 4,
+    };
+    let space = picture.get::<Object<'_>>(b"CS");
+    match space.or_else(|| picture.get::<Object<'_>>(b"ColorSpace")) {
+        Some(Object::Name(name)) => named(&name),
+        Some(Object::Array(list)) => {
+            let mut list = list.iter::<Object<'_>>();
+            match (list.next(), list.next()) {
+                (Some(Object::Name(kind)), Some(Object::Array(inks)))
+                    if *kind == *b"DeviceN" =>
+                {
+                    inks.raw_iter().take(32).count() as u64
+                }
+                (Some(Object::Name(kind)), Some(Object::Stream(profile)))
+                    if *kind == *b"ICCBased" =>
+                {
+                    let count = profile.dict().get::<i64>(b"N");
+                    count.unwrap_or(4).clamp(1, 4) as u64
+                }
+                (Some(Object::Name(kind)), _) => named(&kind),
+                _ => 4,
+            }
+        }
+        _ => 4,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1944,6 +2000,13 @@ pub(crate) fn decode_stream_bounded(
     )
 }
 
+/// What a drawing consists of, or `None` when it cannot be read or is too much for `limits`.
+pub(crate) fn drawing_data(stream: &Stream<'_>, limits: Limits) -> Option<Vec<u8>> {
+    let most = limits.max_total_decompressed_bytes;
+    let read = decode_stream_bounded(stream, limits, most, None, true, None);
+    read.ok()?.0
+}
+
 /// Strictly bounded streaming decoder with exact `hayro-syntax 0.10.0` filter parity.
 ///
 /// Reusable both pre-open (raw XRef / ObjStm streams before `Pdf::new_with_password`) and
@@ -1996,7 +2059,8 @@ fn decode_raw_bytes_bounded_inner(
 
     let raw_len = raw.len();
     let ratio_cap = expansion_limit(raw_len, limits);
-    let hard_cap = limits.max_stream_bytes.min(remaining_total).min(ratio_cap);
+    let own_cap = image_dims.map_or(0, |size| picture_bytes(dict, size, limits));
+    let hard_cap = limits.max_stream_bytes.min(ratio_cap).max(own_cap).min(remaining_total);
 
     let filters_and_params = extract_filters_and_params(dict);
     let active: Vec<(Filter, Dict<'_>)> = filters_and_params
