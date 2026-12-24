@@ -93,6 +93,24 @@ fn normalize_for_search_cancellable(
     Ok((normalized, map))
 }
 
+/// One space for any spaces and line ends in a row, and where in the original text it all is.
+fn with_single_spaces(text: &str, map: &[(usize, usize)]) -> (String, Vec<(usize, usize)>) {
+    let mut out = String::with_capacity(text.len());
+    let mut places: Vec<(usize, usize)> = Vec::with_capacity(map.len());
+    for (at, ch) in text.char_indices() {
+        if !ch.is_whitespace() {
+            out.push(ch);
+            places.extend_from_slice(&map[at..at + ch.len_utf8()]);
+        } else if let Some(last) = places.last_mut().filter(|_| out.ends_with(' ')) {
+            last.1 = map[at].1;
+        } else {
+            out.push(' ');
+            places.push(map[at]);
+        }
+    }
+    (out, places)
+}
+
 fn is_combining_mark(ch: char) -> bool {
     matches!(
         ch,
@@ -160,12 +178,15 @@ pub fn find_matches_bounded(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(Error::Cancelled);
     }
-    let (needle, _) = normalize_for_search_cancellable(query.trim(), cancel)?;
+    let needle = normalize_for_search_cancellable(query.trim(), cancel)?;
+    let (needle, _) = with_single_spaces(&needle.0, &needle.1);
     if needle.is_empty() {
         return Ok((Vec::new(), false));
     }
 
-    let (norm_haystack, offset_map) = normalize_for_search_cancellable(haystack, cancel)?;
+    // Words that follow each other can stand on two lines.
+    let whole = normalize_for_search_cancellable(haystack, cancel)?;
+    let (norm_haystack, offset_map) = with_single_spaces(&whole.0, &whole.1);
     if norm_haystack.len() < needle.len() {
         return Ok((Vec::new(), false));
     }

@@ -1275,6 +1275,7 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     redacting.set_count(0);
     redacting.set_lost(0);
     redacting.set_over(0);
+    redacting.set_checking(false);
     redacting.set_asks_lost(false);
     // Page numbers written for the last file.
     let splitting = win.global::<Splitting>();

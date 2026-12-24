@@ -182,7 +182,6 @@ fn a_replaced_text_on_a_turned_line_is_covered_where_it_is_drawn() {
     };
     // Up the page from 50 to 110 from below, with the letters to the left of the line.
     let text = page(&line("0 1 -1 0", 100.0, 50.0));
-    assert!(text.over);
     let found = places(&text, "Smith");
     assert_eq!(found.len(), 1, "{found:?}");
     let r = found[0];
@@ -215,6 +214,163 @@ fn a_replaced_text_on_a_turned_line_is_covered_where_it_is_drawn() {
             "{found:?}"
         );
     }
+}
+
+#[test]
+fn a_replaced_text_on_two_lines_or_beside_other_text_leaves_no_letter_out() {
+    let text = page(
+        "/Span << /ActualText (Jane Smith) >> BDC BT /F1 10 Tf 0 1 -1 0 100 100 Tm \
+         (xxxxxxxxxx) Tj ET EMC\n",
+    );
+    let found = places(&text, "Smith");
+    for i in 0..10 {
+        let y = 197.0 - 6.0 * i as f32;
+        assert!(found.iter().any(|r| r.contains(96.5, y)), "{i}: {found:?}");
+    }
+
+    // The word is divided between the end of a line and the start of the next one.
+    let text = page(&format!(
+        "{}/Span << /ActualText (Smithson) >> BDC {}{}EMC\n{}",
+        put("F1", 10.0, 40.0, 200.0, "Signed by"),
+        put("F1", 10.0, 300.0, 200.0, "Smith-"),
+        put("F1", 10.0, 40.0, 188.0, "son"),
+        put("F1", 10.0, 64.0, 188.0, "in May"),
+    ));
+    let found = places(&text, "Smithson");
+    let is_marked = |x: f32, y: f32| found.iter().any(|r| r.contains(x, y));
+    assert!(
+        is_marked(303.0, 97.0) && is_marked(333.0, 97.0),
+        "{found:?}"
+    );
+    assert!(
+        is_marked(43.0, 109.0) && is_marked(55.0, 109.0),
+        "{found:?}"
+    );
+    assert!(
+        !is_marked(60.0, 97.0) && !is_marked(80.0, 109.0),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_name_that_goes_on_in_the_next_line_is_found() {
+    let text = page(&format!(
+        "{}{}",
+        put("F1", 10.0, 40.0, 200.0, "It was signed by Jane"),
+        put("F1", 10.0, 40.0, 188.0, "Smith on Monday"),
+    ));
+    let found = places(&text, "Jane  Smith");
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(is_at(&found[0], 142.0, 24.0), "{found:?}");
+    assert!(is_at(&found[1], 40.0, 30.0), "{found:?}");
+    assert!(places(&text, "JaneSmith").is_empty());
+    let up = |x: f32, words: &str| format!("BT /F1 10 Tf 0 1 -1 0 {x} 50 Tm ({words}) Tj ET\n");
+    let text = page(&format!(
+        "{}{}",
+        up(100.0, "signed by Jane"),
+        up(112.0, "Smith today")
+    ));
+    assert!(!text.over);
+    let found = places(&text, "Jane Smith");
+    assert_eq!(found.len(), 9, "one for each letter: {found:?}");
+}
+
+#[test]
+fn words_that_step_up_along_a_line_hide_no_name() {
+    let words = |step: f32| -> String {
+        let word = |i: usize| match i {
+            5 => "Jane",
+            6 => "Owen",
+            _ => "word",
+        };
+        (0..14)
+            .map(|i| {
+                put(
+                    "F1",
+                    8.0,
+                    20.0 + 24.0 * i as f32,
+                    100.0 + step * i as f32,
+                    word(i),
+                )
+            })
+            .collect()
+    };
+    for step in [1.0, -1.0, 2.0] {
+        let text = page(&words(step));
+        assert!(
+            !places(&text, "Jane Owen").is_empty(),
+            "{step}: {}",
+            text.text
+        );
+    }
+    // A step that no line has: nobody knows, so the page is named.
+    assert!(page(&words(4.5)).over);
+}
+
+#[test]
+fn plain_pages_are_not_named() {
+    // A form with a string for every letter.
+    let letters: String = (0..3200)
+        .map(|i| {
+            put(
+                "F1",
+                9.0,
+                5.0 + 5.5 * (i % 70) as f32,
+                290.0 - 6.2 * (i / 70) as f32,
+                "a",
+            )
+        })
+        .collect();
+    let text = page(&letters);
+    assert!(!text.over, "{} letters", text.text.len());
+
+    // The cells of a table are not all at the same height.
+    let rows: String = (0..10)
+        .map(|i| {
+            let y = 250.0 - 20.0 * i as f32;
+            let cell = |x: f32, up: f32, words: &str| put("F1", 10.0, x, y + up, words);
+            let row = format!("BT /F1 10 Tf 40 {y} Td [(Name) -20000 (Total)] TJ ET\n");
+            format!(
+                "{row}{}{}",
+                cell(120.0, 4.0, "Jane Smith"),
+                cell(320.0, 2.0, "250")
+            )
+        })
+        .collect();
+    let text = page(&rows);
+    assert!(!text.over, "{}", text.text);
+
+    // A page that lies on its side, and the same with a name over a heading.
+    let up = |size: f32, x: f32, y: f32, words: &str| {
+        format!("BT /F1 {size} Tf 0 1 -1 0 {x} {y} Tm ({words}) Tj ET\n")
+    };
+    let lines: String = (0..10)
+        .map(|i| {
+            up(
+                10.0,
+                60.0 + 14.0 * i as f32,
+                40.0,
+                "Signed by Jane Smith today",
+            )
+        })
+        .collect();
+    let text = page(&lines);
+    assert!(!text.over, "{}", text.text);
+    for word in ["Jane", "Smith"] {
+        let found = places(&text, word);
+        for i in 0..10 {
+            let (x, y) = (
+                56.5 + 14.0 * i as f32,
+                if word == "Jane" { 186.0 } else { 155.0 },
+            );
+            assert!(
+                found.iter().any(|r| r.contains(x, y)),
+                "{word} {i}: {found:?}"
+            );
+        }
+    }
+    let over = format!("{lines}{}", up(20.0, 70.0, 40.0, "Quarterly report"));
+    assert!(page(&over).over);
 }
 
 #[test]
@@ -301,7 +457,7 @@ fn turned_text_hides_no_name() {
         format!("BT /{font} 10 Tf {turn} {x} {y} Tm ({codes}) Tj ET\n")
     };
     let text = page(&turned("-1 0 0 -1", "F1", 300.0, 200.0, "Jane Smith"));
-    assert!(text.over);
+    assert!(!text.over, "all of it is turned the same way");
     let found = places(&text, "Smith");
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(is_at(&found[0], 240.0, 30.0), "{found:?}");
@@ -320,7 +476,6 @@ fn turned_text_hides_no_name() {
         up("F2", 130.0, &drawn("العميل")),
         up("F2", 100.0, &drawn("سمير"))
     ));
-    assert!(text.over);
     let found = places(&text, "العميل سمير");
     assert!(!found.is_empty());
     let found = places(&text, "سمير");

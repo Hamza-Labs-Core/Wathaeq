@@ -63,6 +63,8 @@ pub(crate) struct Marked {
 struct Reading {
     doc: Weak<Document>,
     stop: Arc<AtomicBool>,
+    /// Nothing more comes, whether every page could be read or not.
+    done: Arc<AtomicBool>,
 }
 
 impl Drop for Reading {
@@ -75,22 +77,30 @@ impl Reading {
     /// The bar hears when it is done.
     fn start(doc: &Arc<Document>, win: &ViewerWindow) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
         let (all, stopped, weak) = (Arc::clone(doc), Arc::clone(&stop), win.as_weak());
+        let end = Arc::clone(&done);
         let read = move || {
-            for page in 0..all.page_count() {
-                if stopped.load(Ordering::Relaxed) {
-                    return;
+            // Whatever happens, the bar must not wait for ever.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for page in 0..all.page_count() {
+                    if stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = all.page_text_cancellable(page, &stopped);
                 }
-                let _ = all.page_text_cancellable(page, &stopped);
-            }
+            }));
+            end.store(true, Ordering::Relaxed);
             let _ = weak.upgrade_in_event_loop(|w| w.global::<Redacting>().invoke_read_again());
         };
         let thread = std::thread::Builder::new().name("wathaeq-read-again".into());
-        // Without a thread the pages are named as they were before.
-        let _ = thread.spawn(read);
+        if thread.spawn(read).is_err() {
+            done.store(true, Ordering::Relaxed);
+        }
         Self {
             doc: Arc::downgrade(doc),
             stop,
+            done,
         }
     }
 
@@ -351,14 +361,14 @@ impl Session {
         areas
     }
 
-    /// Work out again on which pages a search can miss a word. Pages that are not read yet stay as
-    /// they were until they are.
-    fn look_again(&mut self, win: &ViewerWindow) {
+    /// Work out again on which pages a search can miss a word. True while pages are still being
+    /// read; those stay as they were. A page that cannot be read is one to look at.
+    fn look_again(&mut self, win: &ViewerWindow) -> bool {
         if !self.marked.looked {
-            return;
+            return false;
         }
         let known = AtomicBool::new(true);
-        let mut all_read = true;
+        let mut unread = Vec::new();
         for (page, place) in self.marked.places.iter().enumerate() {
             match self.doc.page_text_cancellable(page, &known) {
                 Ok(text) if text.over => {
@@ -367,13 +377,20 @@ impl Session {
                 Ok(_) => {
                     self.marked.over.remove(&place.id());
                 }
-                Err(_) => all_read = false,
+                Err(_) => unread.push(place.id()),
             }
         }
-        let reading = self.marked.reading.as_ref();
-        if !all_read && !reading.is_some_and(|r| r.is_of(&self.doc)) {
-            self.marked.reading = Some(Reading::start(&self.doc, win));
+        if unread.is_empty() {
+            return false;
         }
+        let reading = self.marked.reading.take().filter(|r| r.is_of(&self.doc));
+        let reading = reading.unwrap_or_else(|| Reading::start(&self.doc, win));
+        let done = reading.done.load(Ordering::Relaxed);
+        self.marked.reading = Some(reading);
+        if done {
+            self.marked.over.extend(unread);
+        }
+        !done
     }
 
     /// What a search that found nothing has to add, or nothing.
@@ -384,17 +401,14 @@ impl Session {
             let text = self.doc.page_text_cancellable(*page, &known);
             text.is_ok_and(|t| t.over)
         };
-        let pages: Vec<usize> = (0..self.doc.page_count())
-            .filter(over)
-            .map(|p| p + 1)
-            .collect();
-        let numbers = ranges(&pages);
-        Some(match (pages.len(), rtl) {
-            (0, _) => return None,
-            (1, false) => format!("a word can be missed on page {numbers}"),
-            (1, true) => format!("قد تفوت كلمة في صفحة {numbers}"),
-            (_, false) => format!("a word can be missed on pages {numbers}"),
-            (_, true) => format!("قد تفوت كلمة في الصفحات {numbers}"),
+        let pages: Vec<usize> = (0..self.doc.page_count()).filter(over).collect();
+        // The status bar has no room for a list. The bar for blacking out shows it.
+        Some(match (pages.as_slice(), rtl) {
+            ([], _) => return None,
+            ([page], false) => format!("a word can be missed on page {}", page + 1),
+            ([page], true) => format!("قد تفوت كلمة في الصفحة {}", page + 1),
+            (many, false) => format!("a word can be missed on {} pages", many.len()),
+            (many, true) => format!("قد تفوت كلمة في صفحات عددها {}", many.len()),
         })
     }
 
@@ -449,8 +463,9 @@ impl Session {
 
 /// Show the marks of the session. Called after every edit as well.
 pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
-    session.look_again(win);
+    let checking = session.look_again(win);
     let ui = win.global::<Redacting>();
+    ui.set_checking(checking);
     ui.set_count(session.marked.areas.len() as i32);
     ui.set_lost(session.marked.lost() as i32);
     let over = session.marked.over();
@@ -935,7 +950,8 @@ impl Maker {
             let lost = s.marked.lost() > 0 && !s.marked.without_lost;
             s.marked.asks_lost = lost && !s.marked.areas.is_empty();
             sync(&win, &mut s);
-            if s.marked.asks_lost {
+            // The bar says so. Its pages to look at come before the new file.
+            if s.marked.asks_lost || ui.get_checking() {
                 return Err(None);
             }
             let pictures = s.marked.pictures.clone();

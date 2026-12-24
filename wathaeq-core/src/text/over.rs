@@ -7,10 +7,7 @@
 //! straight across the page. Where neither way is sure to read a line as people see it, the page is
 //! named as one to look at.
 
-use super::{
-    apply_page_rotation, assemble_logical_page_text, rotation_degrees, GlyphBox, PageText,
-    RawCluster,
-};
+use super::{assemble_logical_page_text, rotation_degrees, GlyphBox, PageText, RawCluster};
 use crate::document::Rect;
 use crate::limits::Limits;
 use crate::search::find_matches_bounded;
@@ -26,6 +23,10 @@ const SQUARE: f32 = 16.0;
 const MOST_LOOKS: usize = 8_000_000;
 /// So high are most letters, by the size of the font.
 const HEIGHT: f32 = 0.7;
+/// Words of one name leave no more room between them, by the size of the font.
+const NAME_GAP: f32 = 1.0;
+/// Lines are laid level this far down, where nothing is cut off at the edge of the page.
+const DOWN: f32 = 1000.0;
 
 /// Where a letter stands, the way it is turned.
 #[derive(Clone, Copy)]
@@ -39,7 +40,8 @@ pub(super) struct Spot {
 
 impl Spot {
     fn of(c: &RawCluster) -> Self {
-        c.place.unwrap_or(Self {
+        let whole = c.place.as_ref().and_then(|place| place.whole);
+        whole.unwrap_or(Self {
             at: [c.rect.x, c.baseline_y],
             turn: c.turn,
             width: c.rect.w,
@@ -63,6 +65,14 @@ impl Spot {
     /// The upright boxes around it. A long word on a slant has several, or its box would cover much
     /// of the page.
     fn boxes(&self) -> Vec<Rect> {
+        if is_level(self.turn) {
+            return vec![Rect {
+                x: self.at[0],
+                y: self.at[1] - self.size * 0.85,
+                w: self.width.max(1.0),
+                h: self.size * 1.15,
+            }];
+        }
         let rise = self.width * self.turn[0].abs().min(self.turn[1].abs());
         let count = (rise / (self.size * HEIGHT)).floor().clamp(1.0, 500.0);
         let width = self.width / count;
@@ -118,12 +128,19 @@ impl Spot {
     }
 }
 
-/// All that is drawn for one replaced text, along the line it begins with. Nobody knows which
-/// letter of the text is where in it.
+/// Where a letter or a word stands on the page.
+#[derive(Clone)]
+pub(super) struct Place {
+    /// All of it as one, when it is turned.
+    whole: Option<Spot>,
+    parts: Vec<Spot>,
+}
+
+/// All that is drawn for one replaced text. Nobody knows which letter of the text is where in it,
+/// so a word in it is wherever something is drawn.
 pub(super) struct Drawn {
-    first: Spot,
-    along: (f32, f32),
-    up: (f32, f32),
+    /// Letters that follow each other on one line.
+    parts: Vec<Spot>,
     turned: bool,
 }
 
@@ -134,6 +151,11 @@ impl Drawn {
         turn: [f32; 2],
         letters: impl Iterator<Item = ([f32; 2], f32, f32)>,
     ) {
+        let all = all.get_or_insert(Self {
+            parts: Vec::new(),
+            turned: false,
+        });
+        all.turned |= !is_level(turn);
         for (at, width, size) in letters {
             let spot = Spot {
                 at,
@@ -141,37 +163,60 @@ impl Drawn {
                 width,
                 size,
             };
-            let all = all.get_or_insert(Self {
-                first: spot,
-                along: (0.0, width),
-                up: (0.0, size * HEIGHT),
-                turned: false,
-            });
-            all.turned |= !is_level(turn);
-            for corner in spot.corners() {
-                let (along, up) = all.first.seen(corner);
-                all.along = (all.along.0.min(along), all.along.1.max(along));
-                all.up = (all.up.0.min(up), all.up.1.max(up));
+            if let Some(last) = all.parts.last_mut() {
+                let (along, up) = last.seen(at);
+                if same_turn(last.turn, turn)
+                    && up.abs() <= size * 0.1
+                    && (last.size - size).abs() <= size * 0.1
+                    && along <= last.width + size * NAME_GAP
+                    && along + width >= -size * NAME_GAP
+                {
+                    let (from, to) = (along.min(0.0), last.width.max(along + width));
+                    last.at = last.point(from, 0.0);
+                    last.width = to - from;
+                    continue;
+                }
             }
+            all.parts.push(spot);
         }
     }
 
-    /// Where it is, if any of it is turned.
-    pub(super) fn place(&self) -> Option<([f32; 2], Spot)> {
-        let ((from, to), (low, high)) = (self.along, self.up);
-        let spot = Spot {
-            at: self.first.point(from, low),
+    /// Where it is, and how it is turned. `None` when it is one level part, whose box is right.
+    pub(super) fn place(self) -> Option<([f32; 2], Place)> {
+        let first = *self.parts.first()?;
+        if !self.turned {
+            let place = Place {
+                whole: None,
+                parts: self.parts,
+            };
+            return (place.parts.len() > 1).then_some((first.turn, place));
+        }
+        let (mut from, mut to, mut low, mut high) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for corner in self.parts.iter().flat_map(Spot::corners) {
+            let (along, up) = first.seen(corner);
+            (from, to) = (from.min(along), to.max(along));
+            (low, high) = (low.min(up), high.max(up));
+        }
+        let whole = Spot {
+            at: first.point(from, low),
             width: to - from,
             size: (high - low) / HEIGHT,
-            ..self.first
+            ..first
         };
-        self.turned.then_some((self.first.turn, spot))
+        let place = Place {
+            whole: Some(whole),
+            parts: self.parts,
+        };
+        Some((first.turn, place))
     }
 }
 
-/// Where a turned letter or word is on the page. `None` when its own box is right.
+/// Where a letter or a word is on the page. `None` when its own box is right.
 pub(super) fn boxes(c: &RawCluster) -> Option<Vec<Rect>> {
-    (c.place.is_some() || c.turn[0] < 0.9).then(|| Spot::of(c).boxes())
+    match &c.place {
+        Some(place) => Some(place.parts.iter().flat_map(Spot::boxes).collect()),
+        None => (c.turn[0] < 0.9).then(|| Spot::of(c).boxes()),
+    }
 }
 
 /// The same letter once more, moved by less than its width.
@@ -204,13 +249,66 @@ fn is_level([a, b]: [f32; 2]) -> bool {
 }
 
 pub(super) fn has_turned(clusters: &[RawCluster]) -> bool {
-    let is_turned = |c: &RawCluster| c.place.is_some() || !is_level(c.turn);
+    let is_turned = |c: &RawCluster| !is_level(Spot::of(c).turn);
     clusters.iter().any(|c| !is_blank(c) && is_turned(c))
+}
+
+/// The quarter or half turn that all the text of the page has in common.
+pub(super) fn common_turn(clusters: &[RawCluster]) -> Option<[f32; 2]> {
+    let mut turns = clusters.iter().filter(|c| !is_blank(c));
+    let [a, b] = Spot::of(turns.next()?).turn;
+    let turn = if a.abs() > b.abs() {
+        [a.signum(), 0.0]
+    } else {
+        [0.0, b.signum()]
+    };
+    let has_it = |c: &RawCluster| {
+        let [a, b] = Spot::of(c).turn;
+        (a - turn[0]).abs() <= 0.002 && (b - turn[1]).abs() <= 0.002
+    };
+    let all = clusters.iter().filter(|c| !is_blank(c)).all(has_it);
+    (all && !is_level(turn)).then_some(turn)
+}
+
+/// A page whose text is all turned like this, as it is when the text runs from left to right. The
+/// letters are marked where they are on the page.
+pub(super) fn laid_level(
+    clusters: &[RawCluster],
+    turn: [f32; 2],
+    (w, h): (f32, f32),
+) -> Vec<RawCluster> {
+    let corner = Spot {
+        at: [
+            if turn[0] < 0.0 { w } else { 0.0 },
+            if turn[1] < 0.0 { h } else { 0.0 },
+        ],
+        turn,
+        width: 0.0,
+        size: 0.0,
+    };
+    clusters.iter().map(|c| level(&corner, c)).collect()
+}
+
+type Squares = HashMap<(i32, i32), Vec<usize>>;
+
+/// The squares that a box touches. `None` when it is so far away that it is on no page.
+fn squares_of(r: &Rect) -> Option<Vec<(i32, i32)>> {
+    let far = 20_000.0;
+    let near = [r.x, r.y, r.x + r.w, r.y + r.h]
+        .iter()
+        .all(|v| v.abs() < far);
+    let square = |v: f32| (v / SQUARE).floor() as i32;
+    near.then(|| {
+        let across = square(r.x)..=square(r.x + r.w);
+        across
+            .flat_map(|x| (square(r.y)..=square(r.y + r.h)).map(move |y| (x, y)))
+            .collect()
+    })
 }
 
 /// Whether a letter is set large, over several lines, with the rest of its word beside its top.
 /// The large letter is read with the last of these lines.
-fn has_large_first_letter(clusters: &[RawCluster], looks: &mut usize) -> bool {
+fn has_large_first_letter(clusters: &[RawCluster], squares: &Squares, looks: &mut usize) -> bool {
     let is_text = |c: &RawCluster| c.text.chars().any(char::is_alphabetic);
     clusters.chunk_by(|a, b| a.run_id == b.run_id).any(|run| {
         let mut letters = run.iter().filter(|c| !is_blank(c));
@@ -226,8 +324,20 @@ fn has_large_first_letter(clusters: &[RawCluster], looks: &mut usize) -> bool {
         if size < 9.0 {
             return false;
         }
-        *looks += clusters.len();
-        clusters.iter().any(|c| {
+        // Where the rest can begin.
+        let beside = Spot {
+            at: spot.point(width * 0.7, size * 0.2),
+            width: width * 0.3 + size * 0.35,
+            size: size * 0.65 / HEIGHT,
+            ..spot
+        };
+        let Some(mine) = squares_of(&beside.bounds()) else {
+            return false;
+        };
+        *looks += mine.len();
+        let near = mine.iter().filter_map(|s| squares.get(s)).flatten();
+        near.map(|&i| &clusters[i]).any(|c| {
+            *looks += 1;
             let (along, _, up) = spot.part(c);
             c.font_size * 1.6 <= size
                 && (width * 0.7..=width + size * 0.35).contains(&along)
@@ -240,9 +350,9 @@ fn has_large_first_letter(clusters: &[RawCluster], looks: &mut usize) -> bool {
 
 /// Number the pieces of the page: strings that go on where an earlier one ended. True if someone
 /// has to look at the page of this size: letters of different strings lie over each other, or text
-/// does not run straight across it.
-pub(super) fn find_pieces(clusters: &mut [RawCluster], (w, h): (f32, f32)) -> bool {
-    let mut squares: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+/// does not run straight across it. It may when all the text has a turn in `common`.
+pub(super) fn find_pieces(clusters: &mut [RawCluster], (w, h): (f32, f32), common: bool) -> bool {
+    let mut squares = Squares::new();
     let mut looks = 0usize;
     let mut over = false;
     let mut lines = Lines::default();
@@ -264,26 +374,14 @@ pub(super) fn find_pieces(clusters: &mut [RawCluster], (w, h): (f32, f32)) -> bo
                 continue;
             }
             let spot = Spot::of(letter);
-            let square = |v: f32| (v / SQUARE).floor() as i32;
             let r = spot.bounds();
-            // What is so far away is on no page.
-            let far = 20_000.0;
-            if ![r.x, r.y, r.x + r.w, r.y + r.h]
-                .iter()
-                .all(|v| v.abs() < far)
-            {
+            let Some(mine) = squares_of(&r) else {
                 echo = false;
                 continue;
-            }
+            };
             // Nobody misses a letter that a cropped page hides.
             let seen = r.x < w && r.x + r.w > 0.0 && r.y < h && r.y + r.h > 0.0;
-            over |= seen && is_letter(letter) && has_turned(std::slice::from_ref(letter));
-            let mut mine = Vec::new();
-            for x in square(r.x)..=square(r.x + r.w) {
-                for y in square(r.y)..=square(r.y + r.h) {
-                    mine.push((x, y));
-                }
-            }
+            over |= seen && is_letter(letter) && !common && !is_level(spot.turn);
             looks += mine.len();
             let near = |test: &mut dyn FnMut(&RawCluster) -> bool| {
                 let known = mine.iter().filter_map(|s| squares.get(s));
@@ -321,14 +419,72 @@ pub(super) fn find_pieces(clusters: &mut [RawCluster], (w, h): (f32, f32)) -> bo
             c.piece = piece;
         }
     }
-    over || has_large_first_letter(clusters, &mut looks) || looks > MOST_LOOKS
+    over || lines.unsure
+        || has_large_first_letter(clusters, &squares, &mut looks)
+        || looks > MOST_LOOKS
+}
+
+/// Letters without room between them, along a line.
+#[derive(Clone, Copy)]
+struct Part {
+    from: f32,
+    to: f32,
+    /// How far above the line it begins and ends. A line of a scan can rise word by word.
+    begins: f32,
+    ends: f32,
+    size: f32,
 }
 
 /// A piece of the page: strings on one line that leave each other room.
 struct Line {
     first: Spot,
-    /// Where it has letters, along the line.
-    filled: Vec<(f32, f32)>,
+    /// Where it has letters.
+    filled: Vec<Part>,
+    /// The lowest and the highest of them.
+    low: f32,
+    high: f32,
+}
+
+impl Line {
+    fn new(first: Spot) -> Self {
+        Self {
+            first,
+            filled: Vec::new(),
+            low: 0.0,
+            high: 0.0,
+        }
+    }
+
+    fn add(&mut self, parts: Vec<Part>) {
+        for part in parts {
+            self.low = self.low.min(part.begins).min(part.ends);
+            self.high = self.high.max(part.begins).max(part.ends);
+            fill(&mut self.filled, part);
+        }
+    }
+
+    /// The room between `parts` and what is nearest to them here, how much higher or lower that is,
+    /// and its size. `None` when they lie over each other.
+    fn nearest(&self, parts: &[Part], size: f32) -> Option<(f32, f32, f32)> {
+        let mut best: Option<(f32, f32, f32)> = None;
+        for mine in parts {
+            for other in &self.filled {
+                if mine.to.min(other.to) - mine.from.max(other.from) > size * 0.2 {
+                    return None;
+                }
+                let (gap, up) = if mine.from + mine.to >= other.from + other.to {
+                    (mine.from - other.to, mine.begins - other.ends)
+                } else {
+                    (other.from - mine.to, mine.ends - other.begins)
+                };
+                let gap = gap.max(0.0);
+                if best.is_none_or(|(least, ..)| gap < least) {
+                    best = Some((gap, up.abs(), other.size));
+                }
+            }
+        }
+        best
+    }
 }
 
 #[derive(Default)]
@@ -336,6 +492,8 @@ struct Lines {
     all: Vec<Line>,
     /// The piece that was drawn last.
     last: usize,
+    /// A word follows closely after another one that is in another piece.
+    unsure: bool,
 }
 
 impl Lines {
@@ -345,63 +503,91 @@ impl Lines {
         let Some(first) = run.iter().find(|c| !is_blank(c)).map(Spot::of) else {
             return self.last;
         };
-        let mut best: Option<(f32, usize, Vec<(f32, f32)>)> = None;
-        for (i, line) in self.all.iter().enumerate().rev() {
+        // How far it is from each line that has room for it.
+        let mut best: Option<((bool, f32), usize)> = None;
+        let mut close: Vec<usize> = Vec::new();
+        for (i, line) in self.all.iter().enumerate() {
             *looks += 1;
             if *looks > MOST_LOOKS {
                 break;
             }
-            let size = line.first.size.min(first.size);
-            let away = line.first.seen(first.at).1.abs();
+            let up = line.first.seen(first.at).1;
             if !same_turn(line.first.turn, first.turn)
-                || away > size * 0.35
-                || best.as_ref().is_some_and(|(least, ..)| away >= *least)
+                || up < line.low - first.size * 2.0
+                || up > line.high + first.size * 2.0
             {
                 continue;
             }
             let mine = filled(&line.first, run);
             *looks += mine.len() * line.filled.len();
-            let is_free = mine.iter().all(|(from, to)| {
-                let mut others = line.filled.iter();
-                others.all(|(a, b)| to.min(*b) - from.max(*a) <= size * 0.2)
-            });
-            if is_free {
-                best = Some((away, i, mine));
+            let size = line.first.size.min(first.size);
+            let Some((gap, away, near)) = line.nearest(&mine, size) else {
+                continue;
+            };
+            let least = near.min(first.size);
+            if least >= near.max(first.size) * 0.8
+                && gap <= first.size * NAME_GAP
+                && away < least * 0.8
+            {
+                close.push(i);
+            }
+            // The words before it can be small and raised, so the line itself counts as well.
+            let far = away + gap * 0.02;
+            let score = if away <= least * 0.35 {
+                (false, far)
+            } else if up.abs() <= size * 0.35 {
+                (true, far)
+            } else {
+                continue;
+            };
+            if best.is_none_or(|(least, _)| score < least) {
+                best = Some((score, i));
             }
         }
-        self.last = if let Some((_, i, mine)) = best {
-            let line = &mut self.all[i];
-            for part in mine {
-                fill(&mut line.filled, part, line.first.size);
-            }
-            i
-        } else {
-            let filled = filled(&first, run);
-            self.all.push(Line { first, filled });
-            self.all.len() - 1
-        };
+        self.last = best.map_or(self.all.len(), |(_, i)| i);
+        self.unsure |= close.iter().any(|i| *i != self.last) && run.iter().any(is_letter);
+        if self.last == self.all.len() {
+            self.all.push(Line::new(first));
+        }
+        let line = &mut self.all[self.last];
+        let mine = filled(&line.first, run);
+        line.add(mine);
         self.last
     }
 }
 
 /// Where the letters of `run` are along the line of `first`.
-fn filled(first: &Spot, run: &[RawCluster]) -> Vec<(f32, f32)> {
+fn filled<'a>(first: &Spot, run: impl IntoIterator<Item = &'a RawCluster>) -> Vec<Part> {
     let mut all = Vec::new();
-    for c in run.iter().filter(|c| !is_blank(c)) {
-        let (from, to, _) = first.part(c);
-        fill(&mut all, (from, to), first.size);
+    for c in run.into_iter().filter(|c| !is_blank(c)) {
+        let (from, to, up) = first.part(c);
+        let part = Part {
+            from,
+            to,
+            begins: up,
+            ends: up,
+            size: Spot::of(c).size,
+        };
+        fill(&mut all, part);
     }
     all
 }
 
 /// Add a part, to the last one if it goes on there.
-fn fill(all: &mut Vec<(f32, f32)>, (from, to): (f32, f32), size: f32) {
+fn fill(all: &mut Vec<Part>, new: Part) {
     match all.last_mut() {
-        Some((a, b)) if from <= *b + size * 0.1 && to >= *a - size * 0.1 => {
-            *a = a.min(from);
-            *b = b.max(to);
+        Some(last)
+            if new.from <= last.to + last.size * 0.1 && new.to >= last.from - last.size * 0.1 =>
+        {
+            if new.from < last.from {
+                (last.from, last.begins) = (new.from, new.begins);
+            }
+            if new.to > last.to {
+                (last.to, last.ends) = (new.to, new.ends);
+            }
+            last.size = last.size.max(new.size);
         }
-        _ => all.push((from, to)),
+        _ => all.push(new),
     }
 }
 
@@ -444,9 +630,18 @@ impl Torn {
                 .lines
                 .insert(c.piece, self.line)
                 .is_some_and(|line| line != self.line);
-            // A raised number in its line is no other text. Words of the same size are.
+            // A raised number in its line is no other text. Words of the same size are, unless they
+            // stand in a wide gap, as the cells of a table do.
             let between = match last.insert(c.piece, i) {
-                Some(before) => &items[before + 1..i],
+                Some(before) => {
+                    let end = items[before].rect.x + items[before].rect.w;
+                    let is_near = c.rect.x - end <= c.font_size * NAME_GAP;
+                    if is_near {
+                        &items[before + 1..i]
+                    } else {
+                        &[]
+                    }
+                }
                 None => &[],
             };
             self.looks += between.len();
@@ -503,36 +698,28 @@ pub(super) fn read_apart<'a>(
             .iter()
             .zip(spaces)
             .filter(|(_, is_under)| !is_under)
-            .map(|(c, _)| level(&first, c))
+            .map(|(c, _)| on_line(&first, c))
             .collect();
-        let line = assemble_logical_page_text(letters, w, h, Rotation::None, limits, false, cancel);
+        let line = assemble_logical_page_text(letters, w, h, rot, limits, false, cancel);
         let before = out.text.len();
         out.text.push_str(&line.text);
         out.truncated |= line.truncated;
-        for g in line.glyphs {
-            for r in put_back(&first, g.rect) {
-                out.glyphs.push(GlyphBox {
-                    byte_start: g.byte_start + before,
-                    byte_end: g.byte_end + before,
-                    rect: apply_page_rotation(w, h, rot, r),
-                });
-            }
-        }
+        out.glyphs.extend(line.glyphs.into_iter().map(|g| GlyphBox {
+            byte_start: g.byte_start + before,
+            byte_end: g.byte_end + before,
+            ..g
+        }));
     }
     out
 }
 
 /// Which of these are spaces of one string where another one has a word.
 fn spaces_under_words(first: &Spot, piece: &[&RawCluster]) -> Vec<bool> {
-    let mut words: Vec<(f32, f32, usize)> = Vec::new();
+    let mut words: Vec<(Part, usize)> = Vec::new();
     for run in piece.chunk_by(|a, b| a.run_id == b.run_id) {
-        let mut parts = Vec::new();
-        for c in run.iter().filter(|c| !is_blank(c)) {
-            let (from, to, _) = first.part(c);
-            fill(&mut parts, (from, to), first.size);
-        }
         let id = run[0].run_id;
-        words.extend(parts.into_iter().map(|(from, to)| (from, to, id)));
+        let parts = filled(first, run.iter().copied());
+        words.extend(parts.into_iter().map(|part| (part, id)));
     }
     let mut looks = 0;
     let is_under = |c: &&RawCluster| {
@@ -544,25 +731,30 @@ fn spaces_under_words(first: &Spot, piece: &[&RawCluster]) -> Vec<bool> {
         let middle = (start + end) / 2.0;
         words
             .iter()
-            .any(|&(from, to, id)| id != c.run_id && from < middle && middle < to)
+            .any(|(part, id)| *id != c.run_id && part.from < middle && middle < part.to)
     };
     piece.iter().map(is_under).collect()
 }
 
-/// Lines are laid level this far down, where nothing is cut off at the edge of the page.
-const DOWN: f32 = 1000.0;
-
-/// The letter as it is when the line of `first` runs from left to right, not to be taken apart
-/// again.
+/// The letter as it is when the line of `first` runs from left to right. It is still marked where
+/// it is on the page.
 fn level(first: &Spot, c: &RawCluster) -> RawCluster {
     let mut c = c.clone();
-    c.piece = ECHO;
-    if is_level(first.turn) {
+    let spot = Spot::of(&c);
+    if is_level(first.turn) && is_level(spot.turn) {
         return c;
     }
     let (along, end, up) = first.part(&c);
-    c.font_size = Spot::of(&c).size;
-    (c.turn, c.place) = ([1.0, 0.0], None);
+    let parts = c
+        .place
+        .take()
+        .map_or_else(|| vec![spot], |place| place.parts);
+    c.place = Some(Place {
+        whole: Some(spot),
+        parts,
+    });
+    c.turn = [1.0, 0.0];
+    c.font_size = spot.size;
     c.baseline_y = DOWN - up;
     c.rect = Rect {
         x: along,
@@ -573,20 +765,25 @@ fn level(first: &Spot, c: &RawCluster) -> RawCluster {
     c
 }
 
-/// The upright boxes on the page around a letter or a word that was laid level.
-fn put_back(first: &Spot, r: Rect) -> Vec<Rect> {
-    if is_level(first.turn) {
-        return vec![r];
+/// The letter on the one line of its piece, which is not to be taken apart again.
+fn on_line(first: &Spot, c: &RawCluster) -> RawCluster {
+    let mut c = level(first, c);
+    c.piece = ECHO;
+    let line = if is_level(first.turn) {
+        first.at[1]
+    } else {
+        DOWN
+    };
+    if !c.is_mark && c.baseline_y != line {
+        let spot = Spot::of(&c);
+        c.place.get_or_insert_with(|| Place {
+            whole: None,
+            parts: vec![spot],
+        });
+        c.rect.y += line - c.baseline_y;
+        c.baseline_y = line;
     }
-    let size = r.h / 1.15;
-    let up = DOWN - (r.y + size * 0.85);
-    Spot {
-        at: first.point(r.x, up),
-        turn: first.turn,
-        width: r.w,
-        size,
-    }
-    .boxes()
+    c
 }
 
 impl PageText {

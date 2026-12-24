@@ -371,8 +371,8 @@ struct RawCluster {
     turn: [f32; 2],
     /// Strings that go on where the one before ended have the same number.
     piece: usize,
-    /// Where a turned word stands of which only the text as a whole is known.
-    place: Option<over::Spot>,
+    /// Where it is on the page, if its own box does not say so.
+    place: Option<over::Place>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -570,11 +570,21 @@ pub(crate) fn extract_page_text(
         device.flush_actual_text(frame);
     }
 
-    let over = over::find_pieces(&mut device.clusters, (base_w, base_h));
-    let turned = over::has_turned(&device.clusters).then(|| {
-        let place = (base_w, base_h, page.rotation());
-        Box::new(over::read_apart(device.clusters.iter(), place, limits, cancel))
-    });
+    let common = over::common_turn(&device.clusters);
+    let mut over = over::find_pieces(&mut device.clusters, (base_w, base_h), common.is_some());
+    let turned = if let Some(turn) = common {
+        // Such a page is read like any other once it is laid level.
+        let (w, h, rot) = (base_w, base_h, page.rotation());
+        let level = over::laid_level(&device.clusters, turn, (w, h));
+        let mut all = assemble_logical_page_text(level, w, h, rot, limits, false, cancel);
+        over |= all.over;
+        Some(all.apart.take().unwrap_or_else(|| Box::new(all)))
+    } else {
+        over::has_turned(&device.clusters).then(|| {
+            let place = (base_w, base_h, page.rotation());
+            Box::new(over::read_apart(device.clusters.iter(), place, limits, cancel))
+        })
+    };
     let mut result = assemble_logical_page_text(
         device.clusters,
         base_w,
@@ -600,7 +610,8 @@ pub(crate) fn extract_page_text(
     result.complex_paint = device.complex_paint;
     result.unknown_letters = device.unknown_letters;
     result.guessed_letters = device.guessed_letters;
-    result.over |= over;
+    // The lines of a turned page say nothing when they are read as if it were level.
+    result.over = over || result.over && common.is_none();
     result.apart = turned.or(result.apart);
     result
 }
@@ -712,8 +723,8 @@ impl TextExtractorDevice<'_> {
             let before = self.clusters.len();
             self.push_cluster(&replacement, rect, baseline_y, font_size, 0.0, run_id, true);
             let place = frame.drawn.and_then(|drawn| drawn.place());
-            if let (Some(new), Some((turn, spot))) = (self.clusters.get_mut(before), place) {
-                (new.turn, new.place) = (turn, Some(spot));
+            if let (Some(new), Some((turn, place))) = (self.clusters.get_mut(before), place) {
+                (new.turn, new.place) = (turn, Some(place));
             }
         }
     }

@@ -29,7 +29,9 @@ export global Redacting {
     // On how many pages a search can miss a word, once search results were marked, and which.
     in property <int> over: 0;
     in property <string> over-pages;
-    // The pages were read again after a change.
+    // The pages are being read again after a change, and the new file waits for that.
+    in property <bool> checking: false;
+    // They were read again.
     callback read-again();
     // The bar asks to check that everything is marked before the new file is made.
     in property <bool> asks-lost: false;
@@ -144,7 +146,7 @@ export component RedactBar inherits Rectangle {
                 icon: AppIcons.save;
                 label: Tokens.rtl ? "حجب وحفظ نسخة" : "Black Out and Save a Copy";
                 primary: true;
-                enabled: root.ready && Redacting.count > 0 && Redacting.question == "" && !Redacting.asks-lost;
+                enabled: root.ready && Redacting.count > 0 && Redacting.question == "" && !Redacting.asks-lost && !Redacting.checking;
                 clicked => { Redacting.apply(); }
             }
             IconButton {
@@ -177,6 +179,9 @@ export component RedactBar inherits Rectangle {
             text: Tokens.rtl
                 ? "تحديدات أُزيلت بعد تغيير في الصفحات: " + Redacting.lost + ". تأكد من تحديد كل ما تريد حجبه."
                 : "Marks removed after a change to the pages: " + Redacting.lost + ". Check that everything you want to black out is marked.";
+        }
+        if Redacting.checking && !Redacting.busy: Words {
+            text: Tokens.rtl ? "يجري فحص الصفحات…" : "Checking pages…";
         }
         // A search can miss a word there, so its results are never all there is.
         if Redacting.over > 0 && !Redacting.busy: Words {

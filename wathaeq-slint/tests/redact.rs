@@ -1007,13 +1007,31 @@ fn a_name_printed_over_other_text_is_marked_and_its_page_is_named() {
         assert_eq!(red.get_over_pages(), "2; 4");
         // The pages are looked at again when they change.
         ui.invoke_organize_apply_watermark("Draft".into(), 0.4, 45, false, false);
+        assert!(red.get_checking());
+        settle(ui.window());
         wait_until("all pages", || red.get_over_pages() == "1–4");
+        wait_until("the end of the check", || !red.get_checking());
         assert_eq!(red.get_over(), 4);
+        search(&ui, "Miller");
+        let said = "No matches · a word can be missed on 4 pages";
+        assert_eq!(ui.get_status(), said);
+        search(&ui, "Smith");
         ui.invoke_organize_undo();
         wait_until("two pages", || red.get_over_pages() == "2; 4");
         assert_eq!(red.get_count(), 5);
         red.invoke_undo();
         assert_eq!(red.get_count(), 0, "one press takes them all back");
+        let _ = ui.hide();
+
+        let first = (10., 40., 200., "It was signed by Jane");
+        let second = (10., 40., 188., "Smith on Monday");
+        let (ui, _tabs, _folder) = window("two-lines", false, &lines(&[&[first, second]]));
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        search(&ui, "Jane Smith");
+        assert_eq!(ui.get_status(), "Match 1 of 1");
+        red.invoke_mark_found();
+        assert_eq!((red.get_count(), red.get_over()), (2, 0));
         let _ = ui.hide();
 
         let bytes = lines(&[&[below]]);
