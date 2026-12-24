@@ -837,6 +837,9 @@ export component WathaeqViewer inherits Rectangle {
     // Choose what to black out in a copy.
     function redact() {
         if root.pages == 0 || root.update-installing { return; }
+        // Typed words go onto the page first, so that a mark can cover them.
+        Writing.finish(false);
+        if Writing.open { return; }
         root.organize-mode = false;
         Signing.open = false;
         Redacting.start();

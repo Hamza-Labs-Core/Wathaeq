@@ -2,6 +2,7 @@
 // Text typed straight onto a page: the field it is written in, and what the bar offers for it.
 import { Tokens, IconButton, Field } from "@maktab-kit/kit.slint";
 import { Places } from "places.slint";
+import { Typing } from "typing.slint";
 
 // How much room the words need, in page points.
 export struct WritingRoom {
@@ -95,7 +96,11 @@ export component TypeField inherits Rectangle {
         accessible-role: text-input;
         accessible-label: root.rtl ? "نص على الصفحة" : "Text on the page";
         init => { self.focus(); }
+        // It is still open after a question about a web address when a letter can't be written.
+        private property <int> again: Typing.again;
+        changed again => { if Typing.wanted == 14 { self.focus(); } }
         changed has-focus => {
+            Typing.note(14, self.has-focus);
             if !self.has-focus && Writing.open {
                 Writing.finish(false);
                 // Another program is in front now, for example.

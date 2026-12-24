@@ -9,7 +9,7 @@ use slint::{
 };
 use std::path::PathBuf;
 use wathaeq_core::{EditSession, Limits, Mark};
-use wathaeq_slint::{Markup, Signing, Writing, ViewerWindow};
+use wathaeq_slint::{Markup, Redacting, Signing, ViewerWindow, Writing};
 
 fn agreement(rtl: bool) -> Vec<u8> {
     let lang = if rtl { "ar" } else { "en" };
@@ -136,6 +136,27 @@ fn a_save_takes_what_is_being_typed_and_waits_for_a_letter_the_font_lacks() {
         ui.invoke_organize_save(false, false);
         assert!(!typing.get_open() && ui.get_error_text().is_empty());
         assert_eq!(typed(&saved.borrow()[0])[0].text, "ok");
+    });
+}
+
+#[test]
+fn blacking_out_begins_after_the_typed_words_are_on_the_page() {
+    on_ui_thread(|| {
+        let (ui, _) = open(false);
+        let (typing, black_out) = (ui.global::<Writing>(), ui.global::<Redacting>());
+        typing.invoke_begin(0, 100., 100.);
+        settle(ui.window());
+        type_text(ui.window(), "Paid \u{4e2d}");
+        click(ui.window(), "Black out for good");
+        settle(ui.window());
+        // The font has no such letter: the words stay in the field.
+        assert!(typing.get_open() && !black_out.get_open());
+
+        typing.set_draft("Paid".into());
+        click(ui.window(), "Black out for good");
+        settle(ui.window());
+        assert!(!typing.get_open() && ui.get_dirty() && black_out.get_open());
+        assert_eq!(ui.global::<Markup>().get_tool(), 5);
     });
 }
 
