@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
-    after_update, save_target, update::saved_as, window_with_tabs_and_update_backend, CloseAnswer,
-    CloseQuestion, DriveAnswer, ExportQuestion, ExportTarget, Forms, Markup, Splitting, TabItem, TabSet, Tabs,
-    ViewerWindow,
+    after_update, drives::silence, save_target, update::saved_as,
+    window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, DriveAnswer, ExportQuestion,
+    ExportTarget, Forms, Markup, Splitting, TabItem, TabSet, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -427,6 +427,30 @@ fn a_drive_that_is_slow_does_not_hold_up_the_window() {
             assert_eq!(ui.get_error_text(), "");
             let _ = ui.hide();
         }
+    });
+}
+
+#[test]
+fn changes_of_a_file_on_a_lost_drive_can_be_saved_elsewhere() {
+    on_ui_thread(|| {
+        let folder = Folder::new("lost-drive");
+        let (ui, tabs, kept_out) = saving(Limits::attachment());
+        let (lost, other) = (folder.form("far/a.pdf"), folder.book("b.pdf"));
+        tabs.open(other.clone());
+        tabs.open(lost.clone());
+        settle(ui.window());
+        let _gone = silence(&folder.0.join("far"));
+        fill(&ui, "Amal");
+        let start = std::time::Instant::now();
+        let safe = folder.0.join("safe.pdf");
+        tabs.save_as(&lost, safe.clone());
+        settle(ui.window());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(ui.get_error_text(), "");
+        assert_eq!(name_in(&std::fs::read(&safe).unwrap()), "Amal");
+        assert_eq!(*kept_out.borrow(), [other]);
+        assert_eq!(titles(&ui), ["b.pdf", "safe.pdf"]);
+        let _ = ui.hide();
     });
 }
 

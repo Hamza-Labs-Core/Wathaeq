@@ -174,8 +174,8 @@ impl List {
         // Not answered at once.
         if self.turn.get() == turn {
             if let Some(win) = self.win.upgrade() {
-                let mut opening = self.opening.borrow_mut();
-                if let Some((path, said)) = opening.as_mut() {
+                let mut waiting = self.opening.borrow_mut();
+                if let Some((path, said)) = waiting.as_mut() {
                     *said = opening(path, win.get_rtl()).into();
                     win.set_status(said.clone());
                 }

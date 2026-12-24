@@ -30,6 +30,10 @@ chrono.workspace = true
 # What has the keyboard. Slint has no public way to ask.
 i-slint-core = { version = "=1.19.1", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# The number of a file on its drive, which all its names share.
+winapi-util = "0.1.11"
+
 [build-dependencies]
 slint-build.workspace = true
 # Checks the user guide and puts it into the app.
