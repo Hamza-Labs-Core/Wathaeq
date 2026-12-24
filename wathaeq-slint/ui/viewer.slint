@@ -4,6 +4,7 @@
 
 import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 import { Slide } from "slide.slint";
+import { Typing } from "typing.slint";
 import { Across } from "across.slint";
 
 // The chrome colours come from the Maktab design tokens in Maktab-Kit, which every suite app
@@ -12,7 +13,7 @@ import { Across } from "across.slint";
 // installed on the user's machine. Rendered PDF page content is unaffected: pages are rasterised
 // by wathaeq-render with the document's own fonts.
 import {
-    Tokens, Accents, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, Tooltip,
+    Tokens, Accents, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, Tooltip, TooltipState,
     PageView, AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
 } from "@maktab-kit/kit.slint";
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
@@ -596,6 +597,21 @@ export component WathaeqViewer inherits Rectangle {
         root.search(back);
     }
 
+    // Answers the question about a web address, and gives the keys back to what was typed in.
+    function close-link(open: bool) {
+        let url = root.pending-link-url;
+        let place = root.organize-mode ? 0 : Typing.place;
+        root.pending-link-url = "";
+        if place == 1 {
+            query.focus();
+        } else {
+            keys.focus();
+            if place == 2 { Markup.focus-editor += 1; }
+            if place == 3 { Forms.resume(); }
+        }
+        if open { root.confirm-link(url); }
+    }
+
     // Never forcibly steal focus from an active inline LineEdit (moving focus in Slint clears
     // uncommitted IME preedit instead of committing it). Report clean only when no inline editor
     // is focused or holds unapplied text edits.
@@ -803,6 +819,9 @@ export component WathaeqViewer inherits Rectangle {
     keys := FocusScope {
         width: 100%;
         height: 100%;
+        changed has-focus => {
+            if self.has-focus && root.pending-link-url == "" { Typing.place = 0; }
+        }
         key-released(e) => {
             root.shift-held = e.modifiers.shift;
             root.ctrl-held = e.modifiers.control || e.modifiers.meta;
@@ -947,7 +966,7 @@ export component WathaeqViewer inherits Rectangle {
                     return accept;
                 }
                 if root.pending-link-url != "" {
-                    root.pending-link-url = "";
+                    root.close-link(false);
                     return accept;
                 }
                 if Markup.question != "" {
@@ -1248,6 +1267,7 @@ export component WathaeqViewer inherits Rectangle {
                         placeholder-text: root.rtl ? "بحث في المستند" : "Find in document";
                         accessible-label: root.rtl ? "بحث في المستند" : "Find in document";
                         accepted => { root.search(false); }
+                        changed has-focus => { if self.has-focus { Typing.place = 1; } }
                     }
 
                     IconButton {
@@ -1594,44 +1614,56 @@ export component WathaeqViewer inherits Rectangle {
                 : Tokens.focus.with-alpha(Tokens.dark ? 0.14 : 0.1);
             border-width: 1px;
             border-color: root.pending-link-warning ? root.accent-coral : root.accent-blue;
-            Across {
-                padding: 6px;
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-                alignment: space-between;
-                if root.pending-link-warning: StateIcon {
-                    state: StateKind.warning;
-                    text: root.rtl ? "رابط غير آمن" : "Unsafe link";
-                }
-                Text {
-                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                    horizontal-stretch: 1;
-                    text: (root.rtl ? "فتح رابط خارجي: " : "Open external link: ")
-                        + (root.pending-link-host != "" ? root.pending-link-host : root.pending-link-url);
-                    color: root.ink-primary;
-                    font-size: 12px;
-                    font-weight: 500;
-                    vertical-alignment: center;
-                    overflow: elide;
+            accessible-role: groupbox;
+            accessible-label: root.rtl ? "فتح رابط خارجي" : "Open external link";
+            // The keys of the page do not reach these buttons, so Escape is answered here.
+            FocusScope {
+                focus-on-click: false;
+                focus-on-tab-navigation: false;
+                capture-key-pressed(e) => {
+                    if e.text == Key.Escape {
+                        TooltipState.hide();
+                        root.close-link(false);
+                        return accept;
+                    }
+                    return reject;
                 }
                 Across {
-                    spacing: 6px;
-                    // The bar's primary action keeps its label; Cancel is an icon.
-                    IconLabelButton {
-                        icon: InsertIcons.link;
-                        label: root.rtl ? "فتح" : "Open";
-                        primary: true;
-                        clicked => {
-                            let u = root.pending-link-url;
-                            root.pending-link-url = "";
-                            root.confirm-link(u);
-                        }
+                    padding: 6px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    alignment: space-between;
+                    if root.pending-link-warning: StateIcon {
+                        state: StateKind.warning;
+                        text: root.rtl ? "رابط غير آمن" : "Unsafe link";
                     }
-                    IconButton {
-                        icon: AppIcons.close;
-                        text: root.rtl ? "إلغاء" : "Cancel";
-                        clicked => { root.pending-link-url = ""; }
+                    Text {
+                        horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        horizontal-stretch: 1;
+                        text: (root.rtl ? "فتح رابط خارجي: " : "Open external link: ")
+                            + (root.pending-link-host != "" ? root.pending-link-host : root.pending-link-url);
+                        color: root.ink-primary;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Across {
+                        spacing: 6px;
+                        // The bar's primary action keeps its label; Cancel is an icon.
+                        IconLabelButton {
+                            icon: InsertIcons.link;
+                            label: root.rtl ? "فتح" : "Open";
+                            primary: true;
+                            clicked => { root.close-link(true); }
+                        }
+                        IconButton {
+                            icon: AppIcons.close;
+                            text: root.rtl ? "إلغاء" : "Cancel";
+                            init => { self.focus-button(); }
+                            clicked => { root.close-link(false); }
+                        }
                     }
                 }
             }

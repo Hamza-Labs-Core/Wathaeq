@@ -5,6 +5,7 @@ import {
     Tokens, Icon, IconShape, IconButton, AppIcons, EditIcons, NavIcons,
 } from "@maktab-kit/kit.slint";
 import { Across } from "across.slint";
+import { Typing } from "typing.slint";
 
 export struct FormBox {
     // Position in the Tab order.
@@ -82,6 +83,8 @@ export global Forms {
     // Put the old text back and leave the field.
     callback revert();
     callback leave(int);
+    // Go on with the text field that was left last.
+    callback resume();
     callback toggle(int);
     callback choose(int);
     callback step(int);
@@ -278,7 +281,13 @@ export component FormField inherits Rectangle {
                 private property <int> again: Forms.again;
                 changed again => { self.focus(); }
                 init => { self.focus(); self.select-all(); }
-                changed has-focus => { if !self.has-focus { Forms.leave(root.box.place); } }
+                changed has-focus => {
+                    if self.has-focus {
+                        Typing.place = 3;
+                    } else {
+                        Forms.leave(root.box.place);
+                    }
+                }
             }
             if tools > 0px: TouchArea {
                 x: root.rtl ? 0px : parent.width - self.width;

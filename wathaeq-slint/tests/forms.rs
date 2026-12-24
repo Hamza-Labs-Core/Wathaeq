@@ -496,3 +496,57 @@ fn a_full_field_takes_no_more_letters() {
         let _ = ui.hide();
     });
 }
+
+/// Asks about a web address, looks where the keys are, and answers.
+fn ask(ui: &ViewerWindow, answer: impl Into<slint::SharedString>) {
+    ui.set_pending_link_url("https://example.com/".into());
+    settle(ui.window());
+    assert!(!ui.get_pending_link_url().is_empty(), "the question shows");
+    // Nothing that is typed now may end up in the field.
+    type_text(ui.window(), "x");
+    settle(ui.window());
+    press(ui, answer);
+    settle(ui.window());
+    assert!(ui.get_pending_link_url().is_empty(), "it is answered");
+}
+
+#[test]
+fn a_question_about_a_web_address_gives_the_keys_back() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let w = sample_form::words(rtl);
+            let (ui, saved) = open(rtl);
+            // A form field: Escape and Enter both leave the question, which starts on Cancel.
+            focus(&ui, w.name);
+            type_text(ui.window(), "Sara");
+            ask(&ui, Key::Escape);
+            press(&ui, Key::End);
+            type_text(ui.window(), " Ali");
+            ask(&ui, Key::Return);
+            press(&ui, Key::End);
+            type_text(ui.window(), " B");
+            ui.invoke_organize_save(false, false);
+            let name = value(&read(saved.borrow().last().unwrap()), w.name);
+            assert_eq!(name, "Sara Ali B");
+
+            // A comment.
+            let marks = ui.global::<Markup>();
+            marks.invoke_place_note(0, 520., 300.);
+            settle(ui.window());
+            type_text(ui.window(), "one");
+            settle(ui.window());
+            ask(&ui, Key::Escape);
+            type_text(ui.window(), " two");
+            settle(ui.window());
+            assert_eq!(marks.get_draft(), "one two");
+
+            // From the page, the keys go back to the page.
+            ui.invoke_focus_viewer();
+            settle(ui.window());
+            ask(&ui, Key::Escape);
+            assert!(!ui.get_inline_editor_focused());
+            assert_eq!(marks.get_draft(), "one two");
+            let _ = ui.hide();
+        }
+    });
+}

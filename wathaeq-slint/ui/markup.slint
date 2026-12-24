@@ -9,6 +9,7 @@ import {
 } from "@maktab-kit/kit.slint";
 import { Across, Answers } from "across.slint";
 import { RedactIcons, Redacting } from "redact.slint";
+import { Typing } from "typing.slint";
 
 export struct MarkCard {
     id: int,
@@ -587,7 +588,13 @@ export component CommentsPanel inherits Rectangle {
                 }
                 changed asked => { self.focus(); }
                 // A reply stays here until something else is done, so that Tab reaches its buttons.
-                changed has-focus => { if !self.has-focus && !Markup.replying { Markup.commit(); } }
+                changed has-focus => {
+                    if self.has-focus {
+                        Typing.place = 2;
+                    } else if !Markup.replying {
+                        Markup.commit();
+                    }
+                }
             }
             // The keys of the page do not reach these buttons, so Escape is answered here, before
             // the button: that would only close its own tooltip, which Tab opens at once.
