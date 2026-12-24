@@ -1437,6 +1437,7 @@ pub fn impose_for_print(
             opts.include_annotations,
             opts.grayscale,
             limits,
+            None,
         )?;
         form_cache.insert(src_idx, (fid, pw, ph));
     }
@@ -1614,11 +1615,21 @@ pub(crate) fn page_to_form_xobject(
     include_annotations: bool,
     limits: Limits,
 ) -> Result<(u32, f64, f64)> {
-    page_to_form_xobject_opts(doc, page_idx, copier, builder, include_annotations, false, limits)
+    page_to_form_xobject_opts(
+        doc,
+        page_idx,
+        copier,
+        builder,
+        include_annotations,
+        false,
+        limits,
+        None,
+    )
 }
 
+/// `paper` says which annotations are on layers that are not printed.
 #[allow(clippy::too_many_arguments)]
-fn page_to_form_xobject_opts(
+pub(crate) fn page_to_form_xobject_opts(
     doc: &Document,
     page_idx: usize,
     copier: &mut PdfCopier<'_>,
@@ -1626,6 +1637,7 @@ fn page_to_form_xobject_opts(
     include_annotations: bool,
     grayscale: bool,
     limits: Limits,
+    paper: Option<&crate::redact::paper::OnPaper>,
 ) -> Result<(u32, f64, f64)> {
     let pages = doc.raw_pdf().pages();
     let raw_page = pages.get(page_idx).ok_or(Error::PageOutOfBounds {
@@ -1714,6 +1726,9 @@ fn page_to_form_xobject_opts(
                 let flags = adict.get::<i32>(b"F").unwrap_or(0);
                 // ISO 32000-1 §12.5.3 Table 165: Print bit (0x04) must be set and Hidden bit (0x02) must be clear.
                 if (flags & 0x04) == 0 || (flags & 0x02) != 0 {
+                    continue;
+                }
+                if paper.is_some_and(|paper| paper.hides(&adict)) {
                     continue;
                 }
                 let Some(rect) = adict.get::<HRect>(b"Rect") else {

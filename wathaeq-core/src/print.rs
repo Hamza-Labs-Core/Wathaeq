@@ -2,11 +2,12 @@
 //! Pages of a document on the sheets of a print job: one or more to a side,
 //! or folded into a booklet. The pages stay text and shapes.
 use crate::export::{
-    append_placed_form_ops, compute_booklet_spreads, finish_imposed_sheet, page_to_form_xobject,
-    PrintScale,
+    append_placed_form_ops, compute_booklet_spreads, finish_imposed_sheet,
+    page_to_form_xobject_opts, PrintScale,
 };
+pub use crate::paper::{may_print, NotPrinted, PaperDocument};
 use crate::writer::{PdfBuilder, PdfCopier, PdfVal};
-use crate::{Document, EncryptionInfo, Error, Result};
+use crate::{Document, Error, Result};
 use std::collections::HashMap;
 
 /// Empty edge of a sheet that holds several pages, and between them, in points.
@@ -173,7 +174,7 @@ pub fn arrange(sizes: &[(f32, f32)], chosen: &[usize], options: &SheetOptions) -
 /// Writes the sheets as a PDF. The text stays text, and what is printed of
 /// the comments and form fields is drawn too.
 pub fn write_sheets(
-    doc: &Document,
+    paper: &PaperDocument,
     sheets: &[Sheet],
     scale: PrintScale,
     title: &str,
@@ -183,12 +184,14 @@ pub fn write_sheets(
     if sheets.is_empty() {
         return Err(Error::InvalidPdf("no page to print".into()));
     }
+    let doc = &*paper.0.doc;
     let limits = doc.limits();
     let mut builder = PdfBuilder::new();
     let catalog = builder.try_alloc_id()?;
     let tree = builder.try_alloc_id()?;
     let mut copier = PdfCopier::new(doc.raw_pdf(), limits);
     copier.mark_source_pages_tree_pruned();
+    copier.drop_layers();
     let mut forms: HashMap<usize, (u32, f64, f64)> = HashMap::new();
     let mut kids = Vec::with_capacity(sheets.len());
     for sheet in sheets {
@@ -201,8 +204,20 @@ pub fn write_sheets(
             let (form, width, height) = match forms.get(&page) {
                 Some(&form) => form,
                 None => {
-                    let form =
-                        page_to_form_xobject(doc, page, &mut copier, &mut builder, true, limits)?;
+                    // What is meant to be hidden must not be printed.
+                    if paper.0.unclear.contains(&page) {
+                        return Err(Error::InvalidPdf("unclear layers".into()));
+                    }
+                    let form = page_to_form_xobject_opts(
+                        doc,
+                        page,
+                        &mut copier,
+                        &mut builder,
+                        true,
+                        false,
+                        limits,
+                        Some(&paper.0),
+                    )?;
                     forms.insert(page, form);
                     form
                 }
@@ -286,16 +301,6 @@ pub fn reads_rtl(doc: &Document) -> bool {
     right > left
 }
 
-/// Whether the author lets the document be printed. Only an encrypted
-/// document can say no.
-pub fn may_print(doc: &Document) -> bool {
-    allows_printing(&doc.security_report().encryption)
-}
-
-fn allows_printing(encryption: &EncryptionInfo) -> bool {
-    !encryption.encrypted || encryption.permissions.is_none_or(|p| p & 4 != 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,19 +356,6 @@ mod tests {
                 assert!(*x >= 0. && *y >= 0. && x + width <= w && y + height <= h);
             }
         }
-    }
-
-    #[test]
-    fn only_a_locked_document_forbids_printing() {
-        let locked = |encrypted, permissions| EncryptionInfo {
-            encrypted,
-            permissions,
-            ..EncryptionInfo::default()
-        };
-        assert!(allows_printing(&locked(false, Some(0))));
-        assert!(allows_printing(&locked(true, None)));
-        assert!(allows_printing(&locked(true, Some(-4))));
-        assert!(!allows_printing(&locked(true, Some(-8))));
     }
 
     #[test]

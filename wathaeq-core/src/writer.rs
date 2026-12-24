@@ -752,6 +752,7 @@ pub struct PdfCopier<'a> {
     pruned: HashSet<ObjectIdentifier>,
     duplicated_annots: Vec<(u32, u32)>,
     copied_count: usize,
+    no_layers: bool,
 }
 
 impl<'a> PdfCopier<'a> {
@@ -764,7 +765,14 @@ impl<'a> PdfCopier<'a> {
             pruned: HashSet::new(),
             duplicated_annots: Vec::new(),
             copied_count: 0,
+            no_layers: false,
         }
+    }
+
+    /// Copy what is on layers as if it was on none. The new file then shows all of it, and does
+    /// not have the names of the layers.
+    pub(crate) fn drop_layers(&mut self) {
+        self.no_layers = true;
     }
 
     /// Drain `(canonical_annot_id, duplicate_annot_id)` pairs created when a source page
@@ -951,6 +959,9 @@ impl<'a> PdfCopier<'a> {
             return Err(Error::BudgetExceeded(
                 "dict nesting exceeded max_depth".to_string(),
             ));
+        }
+        if self.no_layers && crate::redact::layers::is_layer(dict) {
+            return Ok(PdfVal::Dict(Vec::new()));
         }
         let mut entries = Vec::new();
         for (key, val) in dict.entries() {

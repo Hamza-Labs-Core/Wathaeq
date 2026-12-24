@@ -9,12 +9,13 @@ use maktab_kit::print::{
     Cancel, Error, Printout, Result, Setup, Source,
 };
 use slint::ComponentHandle;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use wathaeq_core::print::{
-    arrange, may_print, reads_rtl, write_sheets, Arrangement, Faces, SheetOptions,
+    arrange, reads_rtl, write_sheets, Arrangement, Faces, NotPrinted, PaperDocument, SheetOptions,
 };
-use wathaeq_core::{Document, PrintScale};
+use wathaeq_core::{format_page_label, read_page_labels, Document, PrintScale};
 
 /// What the desktop does for the print window. Tests bring their own, so that
 /// nothing reaches a real printer.
@@ -58,6 +59,19 @@ pub struct Paper {
     current: usize,
     chosen: Vec<usize>,
     what: Vec<What>,
+    /// The authors of the file and of the pages put into it allow these.
+    may_print: bool,
+    may_copy: bool,
+    /// The file has a protection that a PDF from here would not have.
+    locked: bool,
+    /// The user agreed to an open copy of it already.
+    open_copy: bool,
+    /// The pages have other names than their numbers.
+    named: bool,
+    /// The document without what is hidden on paper, once it is needed.
+    on_paper: Mutex<Option<Arc<PaperDocument>>>,
+    /// The pages that turned out to be damaged.
+    damaged: Mutex<BTreeSet<usize>>,
 }
 
 impl Paper {
@@ -79,7 +93,19 @@ impl Paper {
                 what.push(What::Chosen);
             }
         }
+        let labels = read_page_labels(&doc);
+        let is_other = |page| format_page_label(&labels, page) != (page + 1).to_string();
+        // What was changed is not locked any more in memory: the files it
+        // comes from are asked.
+        let edit = session.edit_session();
         Self {
+            may_print: edit.may_print(),
+            may_copy: edit.may_copy(),
+            locked: edit.requires_decrypt_consent() || edit.protection().is_some(),
+            open_copy: false,
+            named: !labels.is_empty() && (0..count).any(is_other),
+            on_paper: Mutex::default(),
+            damaged: Mutex::default(),
             title: title.unwrap_or_default().to_string_lossy().into_owned(),
             current: current.min(count.saturating_sub(1)),
             doc,
@@ -88,9 +114,53 @@ impl Paper {
         }
     }
 
+    /// The user agreed, or did not, to a copy of a locked file without its
+    /// protection.
+    #[must_use]
+    pub fn open_copy(self, agreed: bool) -> Self {
+        Self {
+            open_copy: agreed,
+            ..self
+        }
+    }
+
     /// Whether the author of the document lets it be printed.
     pub fn allowed(&self) -> bool {
-        may_print(&self.doc)
+        self.may_print
+    }
+
+    /// The document as it goes on paper. It is made once for all choices.
+    fn on_paper(&self) -> wathaeq_core::Result<Arc<PaperDocument>> {
+        let mut known = self.on_paper.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(paper) = &*known {
+            return Ok(Arc::clone(paper));
+        }
+        let paper = Arc::new(PaperDocument::new(&self.doc)?);
+        *known = Some(Arc::clone(&paper));
+        Ok(paper)
+    }
+
+    /// Why the pages must not be saved as a PDF, in English and Arabic.
+    fn paper_only(&self, setup: &Setup, left: NotPrinted) -> Option<(String, String)> {
+        let (english, arabic) = if !self.may_copy {
+            (
+                "The author does not allow taking pages out of this file, so they can only be printed.",
+                "لا يسمح صاحب هذا الملف باستخراج صفحات منه، فيمكن طباعتها فقط.",
+            )
+        } else if left.marked > 0 {
+            (
+                "Another app marked parts of these pages to be blacked out, but they can still be read. They are printed as you see them, and cannot be saved as a PDF.",
+                "حدّد تطبيق آخر أجزاء من هذه الصفحات لحجبها، لكن قراءتها ما زالت ممكنة. ستُطبع كما تراها، ولا يمكن حفظها بصيغة PDF.",
+            )
+        } else if self.locked && setup.option("open-copy") == 0 {
+            (
+                "This file is protected and the PDF would not be. If that is fine, turn on “PDF without protection”.",
+                "هذا الملف محمي، ولن يكون ملف PDF محميًا. إن كان ذلك مناسبًا، ففعّل «ملف PDF دون حماية».",
+            )
+        } else {
+            return None;
+        };
+        Some((english.into(), arabic.into()))
     }
 
     /// The name offered for a saved PDF: not that of the document, which has
@@ -141,13 +211,22 @@ impl Paper {
                 ("Right to left", "من اليمين إلى اليسار"),
             ],
         });
+        if self.locked && self.may_copy {
+            config.extras.push(Extra {
+                id: "open-copy",
+                label: ("PDF without protection", "ملف PDF دون حماية"),
+                choices: Vec::new(),
+            });
+            let agreed = self.open_copy.into();
+            config.setup.options.insert("open-copy", agreed);
+        }
         config
     }
 }
 
 impl Source for Paper {
     fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
-        let pages = match self.what.get(setup.option("what")) {
+        let mut pages = match self.what.get(setup.option("what")) {
             Some(What::Current) => vec![self.current],
             Some(What::Chosen) => {
                 // The range counts the pages of the document here too.
@@ -184,37 +263,141 @@ impl Source for Paper {
             .iter()
             .map(|page| (page.width, page.height))
             .collect();
-        let sheets = arrange(&sizes, &pages, &options);
         let scale = match setup.scale {
             Scale::Fit | Scale::Width => PrintScale::Fit,
             Scale::Actual => PrintScale::Actual,
             Scale::Percent(percent) => PrintScale::CustomPercent(percent.into()),
         };
         let stop = || cancel.is_cancelled();
-        let pdf =
-            write_sheets(&self.doc, &sheets, scale, &self.title, rtl, &stop).map_err(|error| {
-                match error {
-                    wathaeq_core::Error::Cancelled => Error::Cancelled,
-                    error => {
-                        tracing::warn!(%error, "the document could not be laid out for printing");
-                        Error::Document(error.to_string())
+        let failed = |error| match error {
+            wathaeq_core::Error::Cancelled => Error::Cancelled,
+            error => {
+                tracing::warn!(%error, "the document could not be laid out for printing");
+                Error::Document(error.to_string())
+            }
+        };
+        let paper = self.on_paper().map_err(failed)?;
+        cancel.check()?;
+        let mut damaged = self.damaged();
+        // One damaged page does not keep the others from the paper.
+        let (pdf, sheets, printed) = loop {
+            let mut good = pages.clone();
+            good.retain(|page| !damaged.contains(page));
+            if good.is_empty() {
+                return Err(Error::Document("no page can be printed".into()));
+            }
+            let sheets = arrange(&sizes, &good, &options);
+            match write_sheets(&paper, &sheets, scale, &self.title, rtl, &stop) {
+                Ok(pdf) => break (pdf, sheets, good),
+                Err(wathaeq_core::Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => {
+                    let found = paper.damaged(&good, &stop).map_err(failed)?;
+                    if found.is_empty() {
+                        return Err(failed(error));
                     }
+                    damaged.extend(found);
+                    let mut known = self.damaged.lock().unwrap_or_else(PoisonError::into_inner);
+                    known.extend(&damaged);
                 }
-            })?;
+            }
+        };
+        pages.retain(|page| damaged.contains(page));
+        let left = paper.not_printed(&printed);
         Ok(Printout {
             pdf,
             sheets: sheets.iter().map(|sheet| sheet.size).collect(),
             // Pages over the safety limits are not on screen either.
-            partial: self.doc.has_unexposed_pages(),
+            partial: self.doc.has_unexposed_pages() || !pages.is_empty(),
+            notes: notes(&pages, left, self.named),
+            paper_only: self.paper_only(setup, left),
             sides: (arrangement == Arrangement::Booklet(Faces::Both)).then_some(Sides::ShortEdge),
         })
     }
 }
 
+impl Paper {
+    fn damaged(&self) -> BTreeSet<usize> {
+        let known = self.damaged.lock();
+        known.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// What the user should know about the pages, in English and Arabic: those that
+/// are missing, what is not on the others, and how the pages are counted.
+fn notes(missing: &[usize], left: NotPrinted, named: bool) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    // More would fill the window.
+    const SHOWN: usize = 12;
+    let list = |comma: &str| {
+        let numbers = missing
+            .iter()
+            .take(SHOWN)
+            .map(|page| (page + 1).to_string());
+        let mut list = numbers.collect::<Vec<_>>().join(comma);
+        if missing.len() > SHOWN {
+            list.push('…');
+        }
+        list
+    };
+    match missing.len() {
+        0 => {}
+        1 => out.push((
+            format!("Page {} could not be prepared and is left out.", list("")),
+            format!("تعذّر تجهيز الصفحة {}، فتُركت.", list("")),
+        )),
+        _ => out.push((
+            format!(
+                "Pages that could not be prepared are left out: {}.",
+                list(", ")
+            ),
+            format!("تعذّر تجهيز هذه الصفحات، فتُركت: {}.", list("، ")),
+        )),
+    }
+    match left.comments {
+        0 => {}
+        1 => out.push((
+            "One comment is not printed.".into(),
+            "لن يُطبع تعليق واحد.".into(),
+        )),
+        n => out.push((
+            format!("{n} comments are not printed."),
+            match (n, n % 100) {
+                (2, _) => "لن يُطبع تعليقان.".into(),
+                (_, 3..=10) => format!("لن تُطبع {n} تعليقات."),
+                (_, 11..) => format!("لن يُطبع {n} تعليقًا."),
+                _ => format!("لن يُطبع {n} تعليق."),
+            },
+        )),
+    }
+    match left.fields {
+        0 => {}
+        1 => out.push((
+            "One filled form field is not printed.".into(),
+            "لن يُطبع حقل معبأ واحد.".into(),
+        )),
+        n => out.push((
+            format!("{n} filled form fields are not printed."),
+            match (n, n % 100) {
+                (2, _) => "لن يُطبع حقلان معبآن.".into(),
+                (_, 3..=10) => format!("لن تُطبع {n} حقول معبأة."),
+                (_, 11..) => format!("لن يُطبع {n} حقلًا معبأ."),
+                _ => format!("لن يُطبع {n} حقل معبأ."),
+            },
+        )),
+    }
+    if named {
+        out.push((
+            "Pages are counted from the first one, not by their labels.".into(),
+            "تُعدّ الصفحات من أولها، لا بتسمياتها.".into(),
+        ));
+    }
+    out
+}
+
 /// Opens the print window over the document.
 pub fn open(win: &ViewerWindow, session: &Session, desktop: Desktop) {
     let page = usize::try_from(win.get_current_page() - 1).unwrap_or(0);
-    let paper = Paper::new(session, page);
+    let paper = Paper::new(session, page).open_copy(win.get_allow_decrypt_save());
     let arabic = win.get_rtl();
     if !paper.allowed() {
         let words = if arabic {
@@ -274,7 +457,7 @@ pub(crate) fn bind(win: &ViewerWindow, session: std::rc::Rc<std::cell::RefCell<S
     let weak = win.as_weak();
     win.on_print(move || {
         let Some(win) = weak.upgrade() else { return };
-        if win.get_update_installing() {
+        if win.get_update_installing() || win.global::<crate::PrintState>().get_open() {
             return;
         }
         // What is still being typed belongs on the paper too, unless it cannot

@@ -1023,9 +1023,12 @@ impl UpdateRuntime {
             .state
             .lock()
             .is_ok_and(|state| state.active_exports.load(Ordering::Acquire) != 0);
-        if exporting {
+        // So is a job on its way to the printer, or a PDF to its file.
+        if exporting || crate::print_window::busy(&ui) {
             return;
         }
+        // An idle print window makes room for the question.
+        crate::print_window::dismiss(&ui);
         let tabs = self.tabs();
         // The user let the changes of this tab go when the update asked about them.
         let let_go = tabs.as_ref().is_some_and(|tabs| tabs.is_let_go());

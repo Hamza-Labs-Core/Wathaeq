@@ -24,7 +24,7 @@ pub(super) struct Layers {
 }
 
 /// The entry says which layer something is on, or which ones together decide it.
-pub(super) fn is_layer(dict: &Dict<'_>) -> bool {
+pub(crate) fn is_layer(dict: &Dict<'_>) -> bool {
     dict.get::<Name<'_>>(b"Type").as_deref() == Some(b"OCG".as_slice()) || is_membership(dict)
 }
 
@@ -74,6 +74,58 @@ impl Layers {
             off.extend(numbers(&set, b"OFF"));
         }
         Some(Self { off })
+    }
+
+    /// The same for paper: a layer can say that it is printed although it is not shown, or the
+    /// other way round. The file has to name the layers for which that counts.
+    pub(super) fn on_paper(doc: &Document) -> Option<Self> {
+        let mut layers = Self::read(doc)?;
+        let xref = doc.raw_pdf().xref();
+        let catalog = xref.get::<Dict<'_>>(xref.root_id());
+        let all = catalog.and_then(|c| c.get::<Dict<'_>>(b"OCProperties"));
+        let set = all.and_then(|all| all.get::<Dict<'_>>(b"D"));
+        let Some(rules) = set.and_then(|set| set.get::<Array<'_>>(b"AS")) else {
+            return Some(layers);
+        };
+        let mut printed: BTreeMap<(u32, i32), bool> = BTreeMap::new();
+        for rule in rules.iter::<Dict<'_>>() {
+            let kinds = rule.get::<Array<'_>>(b"Category");
+            let named = |n: Name<'_>| n.as_ref() == b"Print";
+            if rule.get::<Name<'_>>(b"Event").as_deref() != Some(b"Print".as_slice())
+                || !kinds.is_some_and(|k| k.iter::<Name<'_>>().any(named))
+            {
+                continue;
+            }
+            for id in numbers(&rule, b"OCGs") {
+                let usage = xref
+                    .get::<Dict<'_>>(id)
+                    .and_then(|layer| layer.get::<Dict<'_>>(b"Usage"))
+                    .and_then(|usage| usage.get::<Dict<'_>>(b"Print"));
+                let state = usage.and_then(|p| p.get::<Name<'_>>(b"PrintState"));
+                if let Some(state) = state {
+                    let on = printed
+                        .entry((id.obj_number, id.gen_number))
+                        .or_insert(true);
+                    *on &= state.as_ref() != b"OFF";
+                }
+            }
+        }
+        for ((number, gen), on) in printed {
+            let id = Id::new(number, gen);
+            if on {
+                layers.off.remove(&id);
+            } else {
+                layers.off.insert(id);
+            }
+        }
+        Some(layers)
+    }
+
+    /// Those that are off, in order.
+    pub(super) fn numbers_off(&self) -> Vec<Id> {
+        let mut off: Vec<Id> = self.off.iter().copied().collect();
+        off.sort_unstable_by_key(|id| (id.obj_number, id.gen_number));
+        off
     }
 
     /// What draws the pages knows a layer by its number.

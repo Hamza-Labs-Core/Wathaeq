@@ -349,6 +349,12 @@ fn ctrl_p_prints_and_saves() {
         .unwrap();
     ui.invoke_command(print.id);
     assert!(state.get_open());
+    // The document rests behind the window: no command reaches it.
+    let page = ui.get_current_page();
+    ui.invoke_run_command("next-page".into());
+    ui.invoke_focus_viewer();
+    assert_eq!(ui.get_current_page(), page);
+    assert!(state.get_open() && !ui.get_viewer_has_focus());
     wait(&ui, |s| s.get_can_save());
     state.invoke_save();
     wait(&ui, |s| !s.get_open());
@@ -433,4 +439,121 @@ fn print_window_captures() {
         }
         ui.hide().unwrap();
     }
+}
+
+/// Two pages of 400 by 300 points: a word on a layer that is off, and nothing
+/// but a reference to contents that are not in the file.
+fn hidden_and_damaged() -> Vec<u8> {
+    let content = "/OC /L1 BDC BT /F1 40 Tf 40 200 Td (SECRET) Tj ET EMC";
+    let page = |contents: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} \
+             /Resources << /Font << /F1 6 0 R >> /Properties << /L1 7 0 R >> >> >>"
+        )
+    };
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >>] >> \
+         /OCProperties << /OCGs [7 0 R] /D << /OFF [7 0 R] >> >> >>"
+            .into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        page("5 0 R"),
+        page("99 0 R"),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".into(),
+        "<< /Type /OCG /Name (Prices) >>".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut table = String::from("0000000000 65535 f \n");
+    for (i, body) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let (at, size) = (out.len(), objects.len() + 1);
+    let end = format!(
+        "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n"
+    );
+    out.extend_from_slice(end.as_bytes());
+    out
+}
+
+/// What is hidden leaves no ink, and a damaged page does not stop the others.
+#[test]
+fn hidden_layers_and_damaged_pages_are_left_out() {
+    let limits = Limits::standalone();
+    let session = Session::open_with_limits(hidden_and_damaged(), limits, "Plan.pdf".into());
+    let session = session.unwrap();
+    let paper = Paper::new(&session, 0);
+    let job = build(&paper, &Setup::default());
+    assert_eq!((job.sheets.len(), job.partial), (1, true));
+    assert!(job.paper_only.is_none());
+    let english: Vec<&str> = job.notes.iter().map(|n| n.0.as_str()).collect();
+    assert_eq!(
+        english,
+        [
+            "Page 2 could not be prepared and is left out.",
+            "Pages are counted from the first one, not by their labels.",
+        ]
+    );
+    let doc = Document::open(job.pdf, limits).unwrap();
+    assert!(!doc.page_text(0).unwrap().text.contains("SECRET"));
+    let (_, _, rgba) = pixels(&doc, 0);
+    assert!(rgba.iter().all(|&v| v == 255), "there is ink");
+    // Again, now that it is known, and alone.
+    assert_eq!(build(&paper, &Setup::default()).sheets.len(), 1);
+    let alone = Paper::new(&session, 1).build(&with("what", 1), &Cancel::default());
+    assert!(matches!(alone, Err(Error::Document(_))));
+}
+
+/// A protected file is printed, and saved as an open PDF only when the user
+/// says so. What its author keeps back stays so.
+#[test]
+fn a_protected_file_is_not_saved_open_in_silence() {
+    use wathaeq_core::{Allowed, EditSession, Protection, SaveMode};
+    let locked = |allowed: Allowed| {
+        let mut edit = EditSession::open(sample("en"), Limits::standalone()).unwrap();
+        let protection = Protection::new("", "owner", allowed).unwrap();
+        edit.protect(Some(protection)).unwrap();
+        let bytes = edit.save_bytes(SaveMode::Compact).unwrap();
+        Session::open_with_limits(bytes, Limits::standalone(), "Agreement.pdf".into()).unwrap()
+    };
+    let offers = |paper: &Paper| {
+        let extras = paper.config(false).extras;
+        extras.iter().any(|extra| extra.id == "open-copy")
+    };
+    let free = Paper::new(&copies("en", 1), 0);
+    assert!(!offers(&free) && build(&free, &Setup::default()).paper_only.is_none());
+
+    let session = locked(Allowed::default());
+    let paper = Paper::new(&session, 0);
+    assert!(paper.allowed() && offers(&paper));
+    let setup = paper.config(false).setup;
+    let why = build(&paper, &setup).paper_only.unwrap();
+    assert!(why.0.contains("protected"));
+    let agreed = build(&paper, &with("open-copy", 1));
+    assert!(agreed.paper_only.is_none() && !agreed.pdf.is_empty());
+    // The user agreed when saving.
+    let paper = Paper::new(&session, 0).open_copy(true);
+    let setup = paper.config(false).setup;
+    assert!(build(&paper, &setup).paper_only.is_none());
+
+    let kept = locked(Allowed {
+        copy: false,
+        ..Allowed::default()
+    });
+    let paper = Paper::new(&kept, 0).open_copy(true);
+    assert!(paper.allowed() && !offers(&paper));
+    let why = build(&paper, &with("open-copy", 1)).paper_only.unwrap();
+    assert!(why.0.contains("author"));
+
+    let mut banned = locked(Allowed {
+        print: false,
+        ..Allowed::default()
+    });
+    banned.toggle_organizer_page(0, false, false);
+    banned.organize_rotate(90).unwrap();
+    assert!(banned.sync_live_document().unwrap());
+    assert!(!Paper::new(&banned, 0).allowed());
 }

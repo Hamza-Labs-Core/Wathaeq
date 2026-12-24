@@ -111,13 +111,24 @@ Wathaeq never runs the scripts of a PDF.
 
 1. Press <kbd>Ctrl+P</kbd>, click **Print**, or run **Print or save as PDF…** from the command field.
 2. Look at the pages. They are the pages that will come out, with the changes you made.
-3. Choose the printer, copies, pages, paper, margins, scale, sides and color. **Pages per side** puts 2, 4, 6 or 9 pages on one side of the paper. You can also print a booklet.
+3. Choose the printer, copies, pages, paper, scale, sides and color. **Pages per side** puts 2, 4, 6, 9 or 16 pages on one side of the paper. You can also print a booklet.
 4. Click **Print**, or click **Save as PDF** to save the pages as you see them there.
 
-A PDF saved from the print window has the pages only, without links, bookmarks or form fields. To keep those, use [Save](10-save.md).
+A PDF saved from the print window has the pages only, without links, bookmarks, form fields, attached files or signatures. To keep those, use [Save](10-save.md).
+
+The window tells you what is not on the pages:
+
+- **Hidden layers** are not printed, and what is on them is not in the saved PDF. A layer or a watermark that is only for the screen stays on the screen, and one that is only for print is printed.
+- **Comments and form fields** that their file does not mean for paper are not printed. The window says how many.
+- **Damaged pages** are left out, and the others are printed. The window names them.
+- **A protected file** is printed as it is. Its saved PDF would be open to everyone, so you have to turn on **PDF without protection** first. If the author does not allow copying, the pages can only be printed.
+- **Parts that another app marked to be blacked out** can still be read. Such pages can be printed, but not saved as a PDF.
 
 Limits of printing:
 
+- The window counts pages from the first one. In **Pages**, type these numbers, not page labels such as iv or A-3.
+- A PDF has its margins on the page, so there is no choice of margins.
+- A page that is cropped is printed cropped, but the text outside the crop stays in the saved PDF. To take it out, [black it out](20-black-out.md).
 - On Windows, each page goes to the printer as a picture of up to 600 dots per inch.
 - On macOS and Linux, a print job uses one paper size: that of the first page, or the usual paper of the printer if it does not have that size. A larger page becomes smaller to fit.
 - A PDF saved from the print window has no accessibility tags. A screen reader can read its words, but does not learn what is a heading, a list or a table.
