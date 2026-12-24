@@ -13,7 +13,7 @@ A PDF that you double-click in its folder opens in a window of its own.
 
 - Click a tab. The row of tabs appears when two or more files are open. In Arabic the tabs start on the right.
 - Press <kbd>Ctrl+Tab</kbd> for the next file and <kbd>Ctrl+Shift+Tab</kbd> for the one before.
-- When a tab has the keyboard, <kbd>←</kbd> and <kbd>→</kbd> move along the tabs.
+- Press <kbd>Tab</kbd> until the row of tabs has the focus. Then <kbd>←</kbd> and <kbd>→</kbd> move along the tabs.
 - Click **All open files** at the end of the tabs for a list.
 
 Each file keeps its page, its zoom, its changes and its own **Undo**. A dot marks a file with unsaved changes.

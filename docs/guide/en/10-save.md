@@ -23,6 +23,10 @@ If the PDF is in the Wathaeq program folder, the new file goes to your Documents
 
 From then on the tab shows the new file, and **Save** updates it. The file you opened stays as it was.
 
+If another program changed the new file in the meantime, **Save** leaves it alone and writes a new one, with `-edited` added to the name. The tab then shows that name.
+
+If the file cannot be written, a line says why, for example that you cannot write in this folder. Nothing is saved then, and your changes stay in the window.
+
 ## Two ways to save
 
 Click **Compact save** in the actions bar to change the way the file is written. When the button is on, files are saved as **Compact**; otherwise as **Incremental**.
@@ -34,7 +38,9 @@ In **Incremental** mode, a page you delete is no longer shown, but its content c
 
 ## An encrypted file
 
-Wathaeq cannot save an encrypted file as an encrypted file. **Save** shows an error, in English, until you agree to a copy without encryption:
+The passwords of an encrypted file don't go into the new file. To lock the new file too, [give it a password](19-file-password.md#save-with-a-password).
+
+Otherwise **Save** shows an error, in English, until you agree to a copy without encryption:
 
 1. In **Organize mode**, click **Confirm saving an unencrypted Compact copy**, near the end of the actions bar.
 2. Click **Save**.

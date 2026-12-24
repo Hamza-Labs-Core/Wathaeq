@@ -133,6 +133,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aes"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
+dependencies = [
+ "cfg-if",
+ "cipher",
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -560,6 +571,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-padding"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
+dependencies = [
+ "generic-array",
+]
+
+[[package]]
 name = "block2"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -716,6 +736,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cbc"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -768,6 +797,16 @@ dependencies = [
  "num-traits",
  "wasm-bindgen",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "cipher"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
+dependencies = [
+ "crypto-common 0.1.7",
+ "inout",
 ]
 
 [[package]]
@@ -1806,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "guide-build"
-version = "0.1.29"
+version = "0.1.34"
 dependencies = [
  "maktab-kit",
 ]
@@ -2581,6 +2620,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "inout"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
+dependencies = [
+ "block-padding",
+ "generic-array",
+]
+
+[[package]]
 name = "input"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2923,7 +2972,7 @@ dependencies = [
 [[package]]
 name = "maktab-kit"
 version = "0.9.21"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=023ad2fe5c6d041a49a8c7a1a804f7f8191b46cc#023ad2fe5c6d041a49a8c7a1a804f7f8191b46cc"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=ae265eafdf11d2d2a229167d5bf247cdf4c1336a#ae265eafdf11d2d2a229167d5bf247cdf4c1336a"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -2947,7 +2996,7 @@ dependencies = [
 [[package]]
 name = "maktab-print"
 version = "0.9.13"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=023ad2fe5c6d041a49a8c7a1a804f7f8191b46cc#023ad2fe5c6d041a49a8c7a1a804f7f8191b46cc"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=ae265eafdf11d2d2a229167d5bf247cdf4c1336a#ae265eafdf11d2d2a229167d5bf247cdf4c1336a"
 dependencies = [
  "hayro",
  "image",
@@ -5702,7 +5751,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.29"
+version = "0.1.34"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -5716,13 +5765,17 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.29"
+version = "0.1.34"
 dependencies = [
+ "aes",
+ "cbc",
+ "getrandom 0.3.4",
  "harfrust",
  "hayro-interpret",
  "hayro-syntax",
  "miniz_oxide 0.8.9",
  "pdf-writer 0.16.0",
+ "sha2 0.10.9",
  "skrifa 0.44.0",
  "tracing",
  "tracing-appender",
@@ -5735,7 +5788,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.29"
+version = "0.1.34"
 dependencies = [
  "hayro",
  "image",
@@ -5746,7 +5799,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.29"
+version = "0.1.34"
 dependencies = [
  "arboard",
  "guide-build",

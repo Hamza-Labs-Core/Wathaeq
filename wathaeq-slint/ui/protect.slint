@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MPL-2.0
+// Passwords for the files saved from this window.
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Tokens, IconButton, IconLabelButton, AppIcons } from "@maktab-kit/kit.slint";
+import { Across, TickLine } from "across.slint";
+
+export global Protecting {
+    // Files can be saved from here.
+    in property <bool> available: false;
+    in-out property <bool> open: false;
+    // Saved files get a password already.
+    in property <bool> on: false;
+    in-out property <string> password;
+    in-out property <string> password-again;
+    // The one that lifts the limits below.
+    in-out property <string> owner;
+    in-out property <string> owner-again;
+    in-out property <bool> print: true;
+    in-out property <bool> copy: true;
+    in-out property <bool> change: true;
+    in-out property <bool> comment: true;
+    in-out property <string> problem;
+    out property <bool> limits: !self.print || !self.copy || !self.change || !self.comment;
+
+    // Open the panel, unless this file takes no password.
+    callback start();
+    // Forget what was typed, and close.
+    callback close();
+    callback apply();
+    callback remove();
+    // Some other apps may not take this password.
+    pure callback may-be-refused(string) -> bool;
+}
+
+component RefusedNote inherits Text {
+    text: Tokens.rtl
+        ? "قد لا تفتح بعض التطبيقات الأخرى الملف بكلمة المرور هذه. لتجنب ذلك، استخدم حروفًا عربية فقط، أو حروفًا لاتينية وأرقامًا فقط."
+        : "Some other apps may not open the file with this password. To be safe, use only Arabic letters, or only Latin letters and digits.";
+    font-size: 11px;
+    color: Tokens.warn-ink;
+    wrap: word-wrap;
+    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    accessible-role: text;
+}
+
+component Heading inherits Text {
+    font-size: 11px;
+    font-weight: 600;
+    color: Tokens.ink-body;
+    wrap: word-wrap;
+    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+}
+
+component Secret inherits LineEdit {
+    height: 30px;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    min-width: 60px;
+    input-type: InputType.password;
+    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    // It got the keyboard, so it has to be in view.
+    callback reveal();
+    edited => { Protecting.problem = ""; }
+    changed has-focus => { if self.has-focus { self.reveal(); } }
+}
+
+export component ProtectPanel inherits Rectangle {
+    in property <bool> rtl;
+    in property <bool> enabled: true;
+    callback done();
+
+    function leave() {
+        Protecting.close();
+        root.done();
+    }
+
+    background: Tokens.popover;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Tokens.border-control;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 6px;
+    drop-shadow-color: #00000055;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: root.rtl ? "كلمة مرور للملف" : "File password";
+
+    // Clicks beside the controls stay in the panel.
+    TouchArea { }
+    FocusScope {
+        focus-on-click: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.leave();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 8px;
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Across {
+                    spacing: 4px;
+                    Text {
+                        horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        text: root.rtl ? "كلمة مرور للملف" : "File password";
+                        horizontal-stretch: 1;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Tokens.ink;
+                        vertical-alignment: center;
+                    }
+                    IconButton {
+                        icon: AppIcons.close;
+                        text: root.rtl ? "إغلاق" : "Close";
+                        clicked => { root.leave(); }
+                    }
+                }
+            }
+            // In a small window the fields scroll, and the button below them stays.
+            area := ScrollView {
+                vertical-stretch: 1;
+                min-height: 60px;
+                preferred-height: fields.preferred-height;
+                content-width: self.width;
+                content-height: fields.preferred-height;
+
+                function show(top: length, tall: length) {
+                    let y = -self.content-y;
+                    if top < y {
+                        self.content-y = -max(0px, top - 24px);
+                    } else if top + tall > y + self.height {
+                        self.content-y = -max(0px, top + tall + 4px - self.height);
+                    }
+                }
+
+                fields := VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    if Protecting.on: Across {
+                        spacing: 8px;
+                        Heading {
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            text: root.rtl ? "للملفات المحفوظة من هنا كلمة مرور." : "Files saved from here have a password.";
+                        }
+                        IconLabelButton {
+                            icon: AppIcons.unlock;
+                            label: root.rtl ? "إزالة كلمة المرور" : "Remove the password";
+                            enabled: root.enabled;
+                            clicked => {
+                                Protecting.remove();
+                                root.done();
+                            }
+                        }
+                    }
+                    Heading { text: root.rtl ? "كلمة المرور لفتح الملف" : "Password to open the file"; }
+                    Across {
+                        spacing: 8px;
+                        Secret {
+                            enabled: root.enabled;
+                            text <=> Protecting.password;
+                            placeholder-text: root.rtl ? "كلمة المرور" : "Password";
+                            accessible-label: root.rtl ? "كلمة المرور لفتح الملف" : "Password to open the file";
+                            init => { self.focus(); }
+                            accepted => { Protecting.apply(); }
+                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                        }
+                        Secret {
+                            enabled: root.enabled;
+                            text <=> Protecting.password-again;
+                            placeholder-text: root.rtl ? "مرة أخرى" : "Again";
+                            accessible-label: root.rtl ? "كلمة المرور لفتح الملف مرة أخرى" : "Password to open the file, again";
+                            accepted => { Protecting.apply(); }
+                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                        }
+                    }
+                    if Protecting.may-be-refused(Protecting.password): RefusedNote { }
+                    Heading { text: root.rtl ? "يُسمح لمن يفتحه بما يلي" : "People who open it may"; }
+                    TickLine {
+                        text: root.rtl ? "الطباعة" : "Print";
+                        enabled: root.enabled;
+                        checked <=> Protecting.print;
+                        reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                    }
+                    TickLine {
+                        text: root.rtl ? "نسخ النص والصور" : "Copy text and pictures";
+                        enabled: root.enabled;
+                        checked <=> Protecting.copy;
+                        reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                    }
+                    TickLine {
+                        text: root.rtl ? "تغيير الصفحات ومحتواها" : "Change the pages and what is on them";
+                        enabled: root.enabled;
+                        checked <=> Protecting.change;
+                        reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                    }
+                    TickLine {
+                        text: root.rtl ? "إضافة التعليقات وتعبئة النماذج" : "Add comments and fill in forms";
+                        enabled: root.enabled;
+                        checked <=> Protecting.comment;
+                        reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                    }
+                    if Protecting.limits: Heading {
+                        text: root.rtl
+                            ? "كلمة مرور أخرى لرفع هذه القيود. قد لا تلتزم بعض التطبيقات بالقيود."
+                            : "Another password, to lift these limits. Some apps don't follow the limits.";
+                    }
+                    if Protecting.limits: Across {
+                        spacing: 8px;
+                        Secret {
+                            enabled: root.enabled;
+                            text <=> Protecting.owner;
+                            placeholder-text: root.rtl ? "كلمة المرور" : "Password";
+                            accessible-label: root.rtl ? "كلمة المرور لرفع القيود" : "Password to lift the limits";
+                            accepted => { Protecting.apply(); }
+                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                        }
+                        Secret {
+                            enabled: root.enabled;
+                            text <=> Protecting.owner-again;
+                            placeholder-text: root.rtl ? "مرة أخرى" : "Again";
+                            accessible-label: root.rtl ? "كلمة المرور لرفع القيود مرة أخرى" : "Password to lift the limits, again";
+                            accepted => { Protecting.apply(); }
+                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                        }
+                    }
+                    if Protecting.limits && Protecting.may-be-refused(Protecting.owner): RefusedNote { }
+                    Text {
+                        horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        text: root.rtl
+                            ? "وثائق لا يحتفظ بكلمة المرور. إن نسيتها فلا سبيل إلى فتح الملف."
+                            : "Wathaeq doesn't keep the password. If you forget it, the file can't be opened.";
+                        font-size: 11px;
+                        color: Tokens.ink-body;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                if Protecting.problem != "": Text {
+                    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    text: Protecting.problem;
+                    font-size: 12px;
+                    color: Tokens.err-ink;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                }
+                Across {
+                    alignment: end;
+                    IconLabelButton {
+                        icon: AppIcons.lock;
+                        label: root.rtl ? "حفظ بكلمة مرور" : "Save with a password";
+                        primary: true;
+                        enabled: root.enabled;
+                        clicked => { Protecting.apply(); }
+                    }
+                }
+            }
+        }
+    }
+}

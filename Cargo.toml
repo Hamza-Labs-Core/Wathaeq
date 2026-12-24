@@ -5,7 +5,7 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.29"
+version = "0.1.34"
 edition = "2021"
 rust-version = "1.95"
 license = "MPL-2.0"
@@ -18,7 +18,7 @@ miniz_oxide = { version = "0.8", default-features = false, features = ["with-all
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2"] }
 slint-build = "=1.19.1"
 # The shared Maktab chrome. Desktop UI crates only: never in the wasm32 core and render crates.
-maktab-kit = { version = "0.9.21", git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", rev = "023ad2fe5c6d041a49a8c7a1a804f7f8191b46cc", default-features = false }
+maktab-kit = { version = "0.9.21", git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", rev = "ae265eafdf11d2d2a229167d5bf247cdf4c1336a", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
@@ -30,6 +30,11 @@ unicode-casefold = "0.2"
 unicode-normalization = "0.1"
 arboard = { version = "3", default-features = false }
 url = "2.5"
+# Passwords for saved files.
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+sha2 = "0.10"
+getrandom = "0.3"
 rfd = "0.18"
 pdf-writer = "0.16.0"
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -4,7 +4,7 @@
 
 use super::{
     page_rect_to_view,
-    save_as::{take_chosen, with_target},
+    save_as::{take_chosen, with_target, SaveTarget},
     view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session, Signing,
     ViewerWindow,
 };
@@ -12,7 +12,6 @@ use slint::{Color, ComponentHandle, Model, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -613,7 +612,7 @@ pub(crate) enum Action {
     Sign(Arc<SignPicture>, usize, f32),
     Move(MarkId, Rect),
     /// Compact, without encryption, and the file chosen for it.
-    Save(bool, bool, Option<PathBuf>),
+    Save(bool, bool, Option<SaveTarget>),
 }
 
 /// Which question is open.
@@ -785,10 +784,12 @@ impl Desk {
         let filling = matches!(action, Action::Fill(..) | Action::ClearForm);
         let signing = matches!(action, Action::Sign(..) | Action::Move(..));
         let rtl = win.get_rtl();
-        let (notice, dirty, pages, copy) = {
+        let (notice, dirty, pages, copy, locked) = {
             let s = self.parts.state.borrow();
+            // A file with a password is always written anew.
+            let locked = s.edit.protection().is_some();
             let notice = match action {
-                Action::Save(compact, ..) => s.edit.save_notice(compact),
+                Action::Save(compact, ..) => s.edit.save_notice(compact || locked),
                 _ if filling => s.edit.fill_notice(),
                 _ => s.edit.comment_notice(),
             };
@@ -797,11 +798,13 @@ impl Desk {
                 s.edit.is_dirty(),
                 !s.edit.pages_untouched(),
                 s.has_adobe_copy(),
+                locked,
             )
         };
         let signed = matches!(notice, EditNotice::Signed | EditNotice::Certified(_));
         match action {
             Action::Save(compact, ..) => {
+                let compact = compact || locked;
                 if signed && dirty && (compact || pages || !self.told.get()) {
                     let text = warning(notice, pages, compact, rtl);
                     self.ask(&win, Asked::Save, action, text);
@@ -1232,12 +1235,13 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
             return SharedString::new();
         };
         let s = d.parts.state.borrow();
-        let notice = s.edit.save_notice(win.get_save_compact());
+        let compact = win.get_save_compact() || s.edit.protection().is_some();
+        let notice = s.edit.save_notice(compact);
         if !matches!(notice, EditNotice::Signed | EditNotice::Certified(_)) {
             return SharedString::new();
         }
         let pages = !s.edit.pages_untouched();
-        warning(notice, pages, win.get_save_compact(), win.get_rtl()).into()
+        warning(notice, pages, compact, win.get_rtl()).into()
     });
     let d = Rc::clone(&desk);
     win.on_save_answered(move |compact, decrypt| {

@@ -8,6 +8,7 @@ use crate::image_io::decode_image;
 use crate::limits::Limits;
 use crate::outline::OutlineItem;
 use crate::overlay::{apply_overlays_to_builder, merge_oc_properties, CreatedOcg};
+use crate::protect::{allows_everything, Protection};
 use crate::security::decode_pdf_string_bounded;
 use crate::writer::{
     checked_pdf_gen, convert_dict_preserving_refs, convert_maybe_ref_preserving,
@@ -1551,6 +1552,9 @@ pub struct EditSession {
     pub(crate) next_mark_id: u64,
     /// A source had to be rebuilt before comments could be added.
     pub(crate) repaired: bool,
+    /// Passwords for the files saved from here on, and those of the last one that was saved.
+    protection: Option<Arc<Protection>>,
+    saved_protection: Option<Arc<Protection>>,
 }
 
 impl EditSession {
@@ -1617,6 +1621,8 @@ impl EditSession {
             redo_revs: Vec::new(),
             next_mark_id: 1,
             repaired: false,
+            protection: None,
+            saved_protection: None,
         }
     }
 
@@ -1640,6 +1646,8 @@ impl EditSession {
             redo_revs: Vec::new(),
             next_mark_id: self.next_mark_id,
             repaired: self.repaired,
+            protection: None,
+            saved_protection: None,
         }
     }
 
@@ -1726,12 +1734,42 @@ impl EditSession {
 
     /// True if there are unsaved changes relative to the last `mark_saved()` / initial open.
     pub fn is_dirty(&self) -> bool {
-        self.revision != self.saved_revision
+        self.revision != self.saved_revision || self.protection != self.saved_protection
     }
 
     /// Mark the current edit revision as saved to disk (call ONLY after persistence succeeds).
     pub fn mark_saved(&mut self) {
         self.saved_revision = self.revision;
+        self.saved_protection.clone_from(&self.protection);
+    }
+
+    /// Whether files saved from here may get passwords. Not when the author of one that is in
+    /// use keeps something back: a new password would lift that.
+    pub fn can_protect(&self) -> bool {
+        self.active_source_indices()
+            .into_iter()
+            .all(|idx| !self.is_restricted(idx))
+    }
+
+    fn is_restricted(&self, source: usize) -> bool {
+        let encryption = &self.sources[source].security_report().encryption;
+        encryption.encrypted && !allows_everything(encryption.permissions)
+    }
+
+    /// Lock every file saved from here on, or stop doing so. Undo leaves this alone.
+    pub fn protect(&mut self, protection: Option<Protection>) -> Result<()> {
+        if protection.is_some() && !self.can_protect() {
+            return Err(Error::EncryptionUnsupported(
+                "the author of this file limits what may be done with it".into(),
+            ));
+        }
+        self.protection = protection.map(Arc::new);
+        Ok(())
+    }
+
+    /// The passwords the next saved file gets.
+    pub fn protection(&self) -> Option<&Protection> {
+        self.protection.as_deref()
     }
 
     /// True if `undo()` can revert an operation.
@@ -2652,7 +2690,25 @@ impl EditSession {
 
     /// Materialize the current edited document to PDF bytes using explicit [`SaveOptions`].
     #[tracing::instrument(level = "info", skip(self), fields(mode = ?options.mode, allow_decrypt = options.allow_decrypt, pages = self.current.pages.len()))]
+    ///
+    /// With a [`Protection`] the file is always written anew, whatever `options` says.
     pub fn save_bytes_with_options(&self, options: SaveOptions) -> Result<Vec<u8>> {
+        self.save_locked(options, self.protection())
+    }
+
+    /// The document as it is now, without the passwords the saved file gets.
+    pub(crate) fn save_open(&self, options: SaveOptions) -> Result<Vec<u8>> {
+        self.save_locked(options, None)
+    }
+
+    fn save_locked(
+        &self,
+        mut options: SaveOptions,
+        protection: Option<&Protection>,
+    ) -> Result<Vec<u8>> {
+        if protection.is_some() {
+            options.mode = SaveMode::Compact;
+        }
         let active_sources = self.active_source_indices();
         for &idx in &active_sources {
             ensure_not_truncated(&self.sources[idx], "save edited PDF")?;
@@ -2693,7 +2749,15 @@ impl EditSession {
         if !options.allow_decrypt
             && active_sources
                 .iter()
-                .any(|&idx| self.sources[idx].security_report().encryption.encrypted)
+                .any(|&idx| match protection {
+                    // What was locked stays locked, and does not open for everyone.
+                    Some(protection) => {
+                        self.is_restricted(idx)
+                            || !protection.asks_to_open()
+                                && self.sources[idx].security_report().encryption.encrypted
+                    }
+                    None => self.sources[idx].security_report().encryption.encrypted,
+                })
         {
             return Err(Error::EncryptionUnsupported(
                 "source PDF is encrypted; saving would write decrypted content — confirm explicitly with allow_decrypt / --allow-decrypt"
@@ -2707,15 +2771,25 @@ impl EditSession {
                     return Ok(bytes);
                 }
             }
-            return view.save_bytes_with_options(options);
+            return view.save_locked(options, protection);
         }
         match options.mode {
-            SaveMode::Compact => self.build_compact(),
+            SaveMode::Compact => {
+                let builder = self.build_whole()?;
+                match protection {
+                    Some(protection) => builder.finish_protected(protection, self.limits),
+                    None => builder.finish_compact(self.limits),
+                }
+            }
             SaveMode::Incremental => self.build_incremental(),
         }
     }
 
     pub(crate) fn build_compact(&self) -> Result<Vec<u8>> {
+        self.build_whole()?.finish_compact(self.limits)
+    }
+
+    fn build_whole(&self) -> Result<PdfBuilder> {
         let mut builder = PdfBuilder::new();
         let catalog_id = builder.try_alloc_id()?;
         let pages_id = builder.try_alloc_id()?;
@@ -3113,7 +3187,7 @@ impl EditSession {
             }
         }
 
-        builder.finish_compact(self.limits)
+        Ok(builder)
     }
 
     fn build_incremental(&self) -> Result<Vec<u8>> {

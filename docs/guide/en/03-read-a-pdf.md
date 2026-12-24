@@ -70,7 +70,7 @@ Wathaeq never runs the scripts of a PDF.
 
 1. Press <kbd>Ctrl+P</kbd>, click **Print**, or run **Print or save as PDF…** from the command field.
 2. Look at the pages. They are the pages that will come out, with the changes you made.
-3. Choose the printer, copies, pages, paper, margins, scale, sides and colour. **Pages per side** puts 2, 4, 6 or 9 pages on one side of the paper. You can also print a booklet.
+3. Choose the printer, copies, pages, paper, margins, scale, sides and color. **Pages per side** puts 2, 4, 6 or 9 pages on one side of the paper. You can also print a booklet.
 4. Click **Print**, or click **Save as PDF** to save the pages as you see them there.
 
 A PDF saved from the print window has the pages only, without links, bookmarks or form fields. To keep those, use [Save](10-save.md).

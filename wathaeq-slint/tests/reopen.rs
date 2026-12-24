@@ -27,7 +27,8 @@ use wathaeq_slint::{
     update::{parse_release_public_key, saved_as, UpdateBackend, RELEASE_PUB_HEX},
     window_after_update, window_editable_with_update_backend,
     window_locked_editable_with_update_backend, window_with_tabs_and_update_backend, CloseAnswer,
-    CloseQuestion, ExportTarget, Forms, Markup, PageLayout, PageView, Session, Tabs, ViewerWindow,
+    CloseQuestion, ExportTarget, Forms, Markup, PageLayout, PageView, Protecting, Session, Tabs,
+    ViewerWindow,
 };
 
 /// What a window process should do: its part, its name, the test folder and the file it opens,
@@ -251,6 +252,14 @@ fn obey(ui: &ViewerWindow, order: &str) {
         "select" => ui.invoke_select_all(number(0) as i32),
         "unlock" => ui.invoke_unlock_password(rest[0].into()),
         "edit" => ui.invoke_organize_insert_blank(),
+        "lock" => {
+            let panel = ui.global::<Protecting>();
+            panel.invoke_start();
+            panel.set_password(rest[0].into());
+            panel.set_password_again(rest[0].into());
+            panel.invoke_apply();
+        }
+        "keep" => ui.invoke_organize_save(false, false),
         "note" => {
             let marks = ui.global::<Markup>();
             marks.invoke_place_note(0, 520., 300.);
@@ -775,6 +784,41 @@ fn every_tab_of_every_window_comes_back() {
     app.until(&many, &["tab=2 ", "locked=true"]);
     app.tell(&many, "unlock secret");
     app.until(&many, &["page=3 into=40 zoom=6", "locked=false"]);
+}
+
+#[test]
+fn a_tab_with_a_password_comes_back_locked() {
+    let Some(mut app) = app("protected") else { return };
+    app.open("a", "a.pdf|عقد جديد.pdf");
+    app.tell("a", "tab 0");
+    app.until("a", &["tab=0 ", ENGLISH]);
+    app.tell("a", "lock swordfish");
+    app.until("a", &["dirty=false", "error=[]"]);
+    let locked = app.root.join("a-edited.pdf");
+    let opens = |file: &Path| {
+        let bytes = std::fs::read(file).unwrap();
+        Session::open_with_limits(bytes, Limits::standalone(), String::new()).is_ok()
+    };
+    assert!(!opens(&locked));
+    // A change that is let go: the locked file comes back, not the open one it was made from.
+    app.tell("a", "edit");
+    app.until("a", &["dirty=true"]);
+    app.update_from("a");
+    app.until("a", &["asked=true"]);
+    app.tell("a", "discard");
+    app.all_closed();
+    let back = app.come_back(1);
+    let tabs = "tabs=[a-edited.pdf|عقد جديد.pdf] tab=0 ";
+    has(&back, &[tabs, "locked=true", "error=[]"]);
+    let a = app.with_tabs(tabs);
+    app.tell(&a, "unlock swordfish");
+    app.until(&a, &["locked=false", "pages=1 ", ENGLISH]);
+    // Without asking for it, no open copy is made.
+    app.tell(&a, "edit");
+    app.until(&a, &["dirty=true"]);
+    app.tell(&a, "keep");
+    app.until(&a, &["dirty=true", "allow_decrypt"]);
+    assert!(!opens(&locked) && !app.root.join("a-edited-edited.pdf").exists());
 }
 
 #[test]
