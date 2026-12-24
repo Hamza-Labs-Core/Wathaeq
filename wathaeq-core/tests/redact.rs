@@ -18,12 +18,18 @@ const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>";
 
 /// One page of 400 by 300 points. Object 4 is its content, 5 the font, 6.. are `more`.
 fn one_page(content: &str, resources: &str, extra: &str, more: &[String]) -> Vec<u8> {
+    // Of two lists with one name only the first counts.
+    let fonts = if resources.contains("/Font <<") {
+        ""
+    } else {
+        "/Font << /F1 5 0 R >>"
+    };
     let mut objects = vec![
         CATALOG.to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
-             /Resources << /Font << /F1 5 0 R >> {resources} >> {extra} >>"
+             /Resources << {fonts} {resources} >> {extra} >>"
         ),
         stream("", content),
         FONT.into(),
@@ -962,9 +968,10 @@ fn attached_files_go_from_every_page_unless_they_are_kept() {
 
 #[test]
 fn a_page_that_cannot_be_read_becomes_a_picture_if_the_person_agrees() {
+    // A surface that is seen through letters.
     let base = one_page(
-        "BT /F2 10 Tf 40 200 Td [(ab) <8182>] TJ ET",
-        "/Font << /F2 << /Type /Font /Subtype /Type0 /BaseFont /None >> >>",
+        "q BT /F1 10 Tf 7 Tr 40 200 Td (abcdefgh) Tj ET 0 0 400 300 re f Q",
+        "",
         "/CropBox [20 20 380 260] /Annots [6 0 R]",
         &["<< /Type /Annot /Subtype /Link /Rect [300 40 380 60] /Contents (LINK) >>".into()],
     );
@@ -979,7 +986,7 @@ fn a_page_that_cannot_be_read_becomes_a_picture_if_the_person_agrees() {
     };
     let new = with(&base, &marked, &agreed).unwrap();
     assert_eq!(new.counts.flat_pages, 1);
-    for word in ["LINK", "/None", "(ab)", "/Font"] {
+    for word in ["LINK", "/Courier", "abcdefgh", "/Font"] {
         assert!(!has(&new.bytes, word), "{word}");
     }
     let doc = open(&new.bytes);
@@ -1362,6 +1369,22 @@ fn a_page_with_a_damaged_font_does_not_become_a_picture() {
         with(&broken, &marked, &options).unwrap_err(),
         RedactError::NotDrawn(0)
     );
+    // Text without any font is not shown, and nobody would know that it was there.
+    for (font, resources) in [
+        ("/F9", "/Font << /F1 5 0 R >>"),
+        (
+            "/F2",
+            "/Font << /F2 << /Type /Font /Subtype /Type0 /BaseFont /None >> >>",
+        ),
+    ] {
+        let content = format!("BT {font} 10 Tf 40 200 Td (abc) Tj ET");
+        let lost = one_page(&content, resources, "", &[]);
+        assert_eq!(
+            with(&lost, &marked, &options).unwrap_err(),
+            RedactError::NotDrawn(0),
+            "{font}"
+        );
+    }
     // Without a file, every app shows a font of its own.
     let new = with(&base(""), &marked, &options).unwrap();
     assert_eq!(new.counts.flat_pages, 1);

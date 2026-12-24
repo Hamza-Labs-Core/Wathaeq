@@ -134,6 +134,8 @@ struct Walk<'a, 'n> {
     )>,
     /// The pages that cannot be read to the end.
     unread: BTreeSet<usize>,
+    /// The pages with text that has no font, so nothing is shown there.
+    unshown: BTreeSet<usize>,
     new: Option<&'n BTreeMap<u32, Codes>>,
     /// The streams with new codes, and the pages they are on.
     streams: BTreeMap<u32, (Vec<u8>, BTreeSet<usize>)>,
@@ -149,6 +151,7 @@ impl<'a, 'n> Walk<'a, 'n> {
             page: 0,
             seen: HashSet::new(),
             unread: BTreeSet::new(),
+            unshown: BTreeSet::new(),
             new,
             streams: BTreeMap::new(),
             contents: BTreeMap::new(),
@@ -342,6 +345,10 @@ impl<'a, 'n> Walk<'a, 'n> {
                 _ if op.shows_text() => {
                     if let Some(key) = &font {
                         changed |= self.text(key, op)?;
+                    }
+                    let loaded = font.as_ref().and_then(|key| self.fonts.get(key));
+                    if has_letters(op) && loaded.is_none_or(|used| used.font.is_none()) {
+                        self.unshown.insert(page);
                     }
                 }
                 _ => {}
@@ -622,16 +629,28 @@ pub(super) fn clean(
     Ok(done)
 }
 
-/// Whether another font is shown in the place of one that the file holds, on this page. Its
-/// letters can be others than those the person sees in another app.
-pub(super) fn stands_in(doc: &Document, page: usize) -> bool {
+/// It shows text, and the text is not empty.
+fn has_letters(op: &Op) -> bool {
+    let full = |val: &PdfVal| matches!(val, PdfVal::Str(s) if !s.is_empty());
+    match op.args.last() {
+        Some(PdfVal::Array(items)) => items.iter().any(full),
+        Some(val) => full(val),
+        None => false,
+    }
+}
+
+/// Whether a picture of this page can lack text, or show other letters than another app does:
+/// the page cannot be read to the end, a font is missing, or another font is shown in the place
+/// of one that the file holds.
+pub(super) fn may_lack_text(doc: &Document, page: usize) -> bool {
     let walk = Walk::of(doc, None);
-    let unread = walk.unread.contains(&page);
+    if walk.unread.contains(&page) || walk.unshown.contains(&page) {
+        return true;
+    }
     walk.fonts.values().any(|used| {
-        let here = used.pages.contains(&page) || unread && used.listed.contains(&page);
         let about = descriptor(&used.dict);
         let holds = about.is_some_and(|d| FILES.iter().any(|k| d.contains_key(k)));
-        here && holds && walk.loader.own(&used.dict).is_none()
+        used.pages.contains(&page) && holds && walk.loader.own(&used.dict).is_none()
     })
 }
 

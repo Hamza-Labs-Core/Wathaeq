@@ -40,7 +40,7 @@ impl Change<'_> {
         draw: &DrawPage<'_>,
     ) -> Outcome<()> {
         let unsure = RedactError::Unsure(page);
-        if super::fonts::stands_in(self.doc, page) {
+        if super::fonts::may_lack_text(self.doc, page) {
             return Err(RedactError::NotDrawn(page));
         }
         let (raw, (id, gen)) = self.page(page)?;
