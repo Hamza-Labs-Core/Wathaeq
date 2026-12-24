@@ -125,6 +125,13 @@ pub(crate) fn not_written(err: &std::io::Error) -> Said {
     )
 }
 
+fn stopped() -> Said {
+    done(
+        "Stopped. No new files were kept.".into(),
+        "أُوقف العمل، ولم تبقَ أي ملفات جديدة.".into(),
+    )
+}
+
 fn not_made(err: &Error) -> Said {
     failed(
         &format!("The new files couldn't be made ({err})."),
@@ -163,6 +170,9 @@ impl Job {
             Ok(bytes) => bytes,
             Err(err) => return not_made(&err),
         };
+        if self.stop.load(Ordering::Relaxed) {
+            return stopped();
+        }
         match self.writer.extracted(&self.source, &bytes) {
             Ok(path) => {
                 let name = name_of(&path);
@@ -225,10 +235,7 @@ impl Job {
                 self.writer.abandon(&folder, &names);
                 match (trouble, err) {
                     (Some(said), _) => said,
-                    (None, Error::Cancelled) => done(
-                        "Stopped. No new files were kept.".into(),
-                        "أُوقف التقسيم، ولم تبقَ أي ملفات جديدة.".into(),
-                    ),
+                    (None, Error::Cancelled) => stopped(),
                     (None, err) => not_made(&err),
                 }
             }
@@ -299,7 +306,7 @@ impl Cutter {
         win.set_error_text("".into());
         win.set_status("".into());
         // An update waits until the files are written.
-        let flight = ExportFlightGuard::enter(tabs.exports());
+        let flight = ExportFlightGuard::enter(tabs.exports(), &job.stop);
         let weak = self.weak.clone();
         let spawned = std::thread::Builder::new()
             .name("wathaeq-parts".into())

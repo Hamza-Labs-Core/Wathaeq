@@ -14,12 +14,13 @@ use super::{
 };
 use disk::{offline, Answer, Ask, SOON};
 use recover::{Kept, Recovery};
+use crate::exports::Exports;
 use slint::{ComponentHandle, VecModel, Weak};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::Ordering,
     mpsc, Arc,
 };
 use std::time::{Duration, Instant};
@@ -710,8 +711,8 @@ impl TabSet {
         self.weak.upgrade()
     }
 
-    /// Counts the files being written, which an update waits for.
-    pub(crate) fn exports(&self) -> Arc<AtomicUsize> {
+    /// The files being written, which an update waits for.
+    pub(crate) fn exports(&self) -> Arc<Exports> {
         Arc::clone(&self.binding.active_exports)
     }
 

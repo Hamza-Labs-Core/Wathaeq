@@ -10,7 +10,7 @@
 //! - Install-directory guards that keep saves and exports out of the managed installation folder
 
 use crate::{
-    tabs::NextTab, CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, TabSet, Tabs,
+    exports::Exports, tabs::NextTab, CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, TabSet, Tabs,
     Typing, UpdatePhase, ViewerWindow,
 };
 use maktab_kit::update::{
@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -877,7 +877,7 @@ struct UpdateState {
     cancel_install: Arc<AtomicBool>,
     /// This window agreed to close: no edits until the update lets it go.
     installing_flag: Arc<AtomicBool>,
-    active_exports: Arc<AtomicUsize>,
+    active_exports: Arc<Exports>,
     /// The file that comes back after an update.
     document: Option<PathBuf>,
     backend: Arc<dyn UpdateBackend>,
@@ -1021,7 +1021,7 @@ impl UpdateRuntime {
         let exporting = self
             .state
             .lock()
-            .is_ok_and(|state| state.active_exports.load(Ordering::Acquire) != 0);
+            .is_ok_and(|state| state.active_exports.busy());
         // So is a save that waits for its drive, a job on its way to the printer, or a PDF to its
         // file.
         if exporting
@@ -1702,7 +1702,7 @@ pub(crate) type Drain = Rc<dyn Fn()>;
 /// window constructor.
 pub(crate) struct WindowUpdaterBinding {
     pub(crate) installing_flag: Arc<AtomicBool>,
-    pub(crate) active_exports: Arc<AtomicUsize>,
+    pub(crate) active_exports: Arc<Exports>,
     /// Tell the window how exports ended, also those of files that are not showing now.
     pub(crate) export_drains: Rc<RefCell<Vec<Drain>>>,
     /// Set by a window that holds several files.
@@ -2100,7 +2100,7 @@ pub(crate) fn bind_window_updater_with_spawner(
     spawner: WorkerSpawner,
 ) -> WindowUpdaterBinding {
     let installing_flag = Arc::new(AtomicBool::new(false));
-    let active_exports = Arc::new(AtomicUsize::new(0));
+    let active_exports = Arc::<Exports>::default();
     let close_guard = crate::close::CloseGuard::bind(ui, Arc::clone(&active_exports));
 
     let (config, installed, active_doc_path, backend): (
