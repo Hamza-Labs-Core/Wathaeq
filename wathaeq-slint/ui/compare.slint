@@ -62,6 +62,8 @@ export global Comparing {
     in property <int> version;
     // Pages with scans or pictures that were compared by their look.
     in property <int> pictures;
+    // Scans that are not the same in every dot. What is different on them is not known.
+    in property <int> scans;
     // Pages whose pictures and drawings were not compared.
     in property <int> uncompared;
     // The place and look of the words was not compared everywhere.
@@ -281,11 +283,11 @@ export component CompareView inherits Rectangle {
             : Tokens.rtl
                 ? "التغيير \{Comparing.current + 1} من \{root.count}"
                 : "Change \{Comparing.current + 1} of \{root.count}")
-            + (Comparing.incomplete ? ". " + root.partly : "");
+            + (Comparing.incomplete || Comparing.scans > 0 ? ". " + root.partly : "");
     private property <string> partly: Tokens.rtl
         ? "تعذّرت مقارنة بعض المحتوى." : "Not everything could be compared.";
     // Only what is certain is said here.
-    private property <string> nothing: Comparing.incomplete ? root.partly
+    private property <string> nothing: Comparing.incomplete || Comparing.scans > 0 ? root.partly
         : Comparing.uncompared > 0 || Comparing.moved
             ? (Tokens.rtl ? "الكلمات نفسها في الملفين." : "The words are the same.")
         : Comparing.renumbered
@@ -298,17 +300,20 @@ export component CompareView inherits Rectangle {
         : (Comparing.incomplete ? (Tokens.rtl
             ? " بعض النص أو الصور لا يمكن قراءته، فقد لا تظهر كل التغييرات."
             : " Some text or pictures can't be read, so changes may be missing.") : "")
+        + (Comparing.scans == 0 ? "" : Tokens.rtl
+            ? " عدد الصفحات الممسوحة أو المصورة التي لم تُقارن: \{Comparing.scans}."
+            : " Pages that are scans or pictures and were not compared: \{Comparing.scans}.")
         + (Comparing.uncompared == 0 ? "" : Tokens.rtl
             ? " عدد الصفحات التي لم تُقارن صورها ورسومها: \{Comparing.uncompared}."
             : " Pages whose pictures and drawings were not compared: \{Comparing.uncompared}.")
         + (!Comparing.moved || root.count > 0 ? "" : Tokens.rtl
             ? " لم يُقارن موضع الكلمات وشكلها في بعض الصفحات."
             : " On some pages, the place and look of the words were not compared.")
-        + (!Comparing.renumbered || root.count > 0 || !(Comparing.incomplete || Comparing.uncompared > 0 || Comparing.moved)
+        + (!Comparing.renumbered || root.count > 0 || !(Comparing.incomplete || Comparing.scans > 0 || Comparing.uncompared > 0 || Comparing.moved)
             ? "" : Tokens.rtl ? " أرقام بعض الصفحات مختلفة." : " Some page numbers are different.")
         + (Comparing.pictures == 0 ? "" : Tokens.rtl
-            ? " قد لا تظهر الفروق الصغيرة في الصفحات الممسوحة."
-            : " Small changes on scans can be missed.");
+            ? " قد لا تظهر الفروق الصغيرة في الصور."
+            : " Small changes in pictures can be missed.");
 
     background: Tokens.canvas;
     accessible-role: groupbox;
