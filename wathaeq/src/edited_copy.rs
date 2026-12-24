@@ -487,16 +487,16 @@ mod tests {
         let original = dir.join("a.pdf");
         std::fs::write(&original, b"keep").unwrap();
         let copy = EditedCopy::new(original.clone());
-        let mut links = vec![];
+        let links = [dir.join("folder").join("..").join("a.pdf")];
         #[cfg(unix)]
-        {
+        let links = {
             let hard = dir.join("hard.pdf");
             std::fs::hard_link(&original, &hard).unwrap();
             let soft = dir.join("soft.pdf");
             std::os::unix::fs::symlink(&original, &soft).unwrap();
-            links.extend([hard, soft]);
-        }
-        links.push(dir.join("folder").join("..").join("a.pdf"));
+            let [up] = links;
+            [up, hard, soft]
+        };
         std::fs::create_dir(dir.join("folder")).unwrap();
         for link in links {
             let said = copy.save_as(&replacing(&link), &[], None, false, b"new");
