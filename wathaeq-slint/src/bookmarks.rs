@@ -134,6 +134,7 @@ impl Pane {
             }
         };
         let closed = std::mem::take(&mut s.collapsed_outline);
+        s.only_titles = true;
         (self.refresh)(win, &mut s);
         s.collapsed_outline = closed.into_iter().filter_map(|i| moved(i, new)).collect();
         let count = s.doc.outline().len();

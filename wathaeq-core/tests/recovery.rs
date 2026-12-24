@@ -202,12 +202,16 @@ fn a_copy_of_a_newer_version_is_known_by_its_beginning() {
     let mut copy = edit.recovery_bytes(None).unwrap();
     assert!(!EditSession::is_newer_recovery(&copy));
     assert!(!EditSession::is_newer_recovery(FROM_0_1_36));
-    copy[16..20].copy_from_slice(&1000u32.to_le_bytes());
+    copy[16..20].copy_from_slice(&50u32.to_le_bytes());
     assert!(EditSession::is_newer_recovery(&copy[..64]));
     assert!(!EditSession::is_newer_recovery(&copy[..18]));
     assert!(matches!(back(&copy, None), Err(Error::NewerVersion)));
-    copy[16..20].fill(0);
-    assert!(matches!(back(&copy, None), Err(Error::InvalidPdf(_))));
+    // No version can have these: they are damaged.
+    for version in [0, 1000, u32::MAX] {
+        copy[16..20].copy_from_slice(&version.to_le_bytes());
+        assert!(!EditSession::is_newer_recovery(&copy), "{version}");
+        assert!(matches!(back(&copy, None), Err(Error::InvalidPdf(_))));
+    }
 }
 
 #[test]
