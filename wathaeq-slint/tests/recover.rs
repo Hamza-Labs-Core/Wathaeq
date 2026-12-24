@@ -102,6 +102,11 @@ fn fill(ui: &ViewerWindow, text: &str) {
     assert!(ui.get_dirty());
 }
 
+/// No password.
+fn none() -> String {
+    String::new()
+}
+
 /// Another one each time.
 fn password() -> String {
     let now = std::time::SystemTime::now()
@@ -268,7 +273,7 @@ fn the_copy_of_a_locked_file_asks_for_its_password() {
         let word = password();
         let bytes = sample_form::bytes(false, 0);
         let mut edit = EditSession::open(bytes, Limits::attachment()).unwrap();
-        let lock = Protection::new(&word, &String::new(), Allowed::default()).unwrap();
+        let lock = Protection::new(&word, &none(), Allowed::default()).unwrap();
         edit.protect(Some(lock)).unwrap();
         std::fs::write(&path, edit.save_bytes(SaveMode::Compact).unwrap()).unwrap();
 
@@ -440,7 +445,7 @@ fn a_copy_without_the_latest_changes_says_so() {
         let word = password();
         let mut other =
             EditSession::open(sample_form::bytes(false, 0), Limits::attachment()).unwrap();
-        let lock = Protection::new(&word, &String::new(), Allowed::default()).unwrap();
+        let lock = Protection::new(&word, &none(), Allowed::default()).unwrap();
         other.protect(Some(lock)).unwrap();
         let other = other.save_bytes(SaveMode::Compact).unwrap();
         let session = tabs.session().unwrap();
