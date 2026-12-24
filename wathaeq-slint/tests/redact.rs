@@ -103,6 +103,11 @@ fn finish(ui: &ViewerWindow) {
     settle(ui.window());
 }
 
+/// No password.
+fn none() -> String {
+    String::new()
+}
+
 #[test]
 fn marked_words_are_gone_from_the_copy_and_the_file_stays() {
     on_ui_thread(|| {
@@ -229,7 +234,7 @@ fn a_locked_file_needs_a_choice_first() {
     on_ui_thread(|| {
         let word: String = (0..9u8).map(|i| char::from(b'c' + i)).collect();
         let mut edit = EditSession::open(sample(false), Limits::standalone()).unwrap();
-        let lock = Protection::new(&word, &String::new(), Allowed::default()).unwrap();
+        let lock = Protection::new(&word, &none(), Allowed::default()).unwrap();
         edit.protect(Some(lock)).unwrap();
         let bytes = edit.save_bytes(SaveMode::Compact).unwrap();
         let (ui, _tabs, folder) = window("locked", false, &bytes);
