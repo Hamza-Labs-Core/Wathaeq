@@ -115,6 +115,16 @@ fn what_is_missing_or_damaged_is_said() {
                 "/Filter /FlateDecode",
                 Some(&packed[..packed.len() / 2]),
             ),
+            (
+                "(mixed.txt)",
+                "/Filter [/FlateDecode /NoSuchFilter]",
+                Some(&packed),
+            ),
+            (
+                "(plain.txt)",
+                "/Filter [/FlateDecode] /DecodeParms [null]",
+                Some(&packed),
+            ),
         ]),
         Limits::attachment(),
     )
@@ -127,6 +137,9 @@ fn what_is_missing_or_damaged_is_said() {
     assert!(read(&doc, 3).is_err());
     assert!(read(&doc, 4).unwrap().damaged);
     assert!(read(&doc, 5).is_err());
+    let plain = read(&doc, 6).unwrap();
+    assert!(!plain.damaged && plain.bytes == [7; 9_000]);
+    assert!(read(&doc, 7).is_err());
     let stop = AtomicBool::new(true);
     assert!(matches!(doc.attached_file(1, &stop), Err(Error::Cancelled)));
 }

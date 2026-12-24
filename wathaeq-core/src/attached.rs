@@ -5,7 +5,7 @@
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::limits::Limits;
-use crate::preflight::{decode_stream_bounded, StreamDecodeErr};
+use crate::preflight::{decode_stream_bounded, has_unknown_filter, StreamDecodeErr};
 use hayro_syntax::object::{Dict, Object, ObjectIdentifier, Stream};
 use hayro_syntax::Filter;
 use std::collections::HashMap;
@@ -462,6 +462,11 @@ impl Document {
             .xref()
             .get::<Stream<'_>>(id)
             .ok_or_else(missing)?;
+        if has_unknown_filter(stream.dict()) {
+            return Err(Error::InvalidPdf(
+                "the attached file is packed in an unknown way".into(),
+            ));
+        }
         let limits = Limits {
             max_stream_bytes: most,
             max_stream_expansion_ratio: MOST_PACKED,
