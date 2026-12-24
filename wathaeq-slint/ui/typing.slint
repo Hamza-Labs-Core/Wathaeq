@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: MPL-2.0
+import { LineEdit } from "std-widgets.slint";
+
+// Where someone is typing. A question about a web address takes the keys and gives them back here.
+export global Typing {
+    // The number of the field, or 0 for the page. It stays behind the question and behind another
+    // window, where the field itself has lost the keys already.
+    in-out property <int> place;
+    // False while another window has the keyboard.
+    in property <bool> active: true;
+    // The address the question is about.
+    in-out property <string> address;
+    // Which field takes the keys, whenever `again` changes.
+    out property <int> wanted;
+    out property <int> again;
+
+    public function note(field: int, focused: bool) {
+        if focused {
+            root.place = field;
+        } else if root.place == field && root.active && root.address == "" {
+            root.place = 0;
+        }
+    }
+    public function give-back(field: int) {
+        root.wanted = field;
+        root.again += 1;
+    }
+}
+
+// A field that gets the keys back. Each has a number of its own: 1 to 19 are in viewer.slint,
+// forms.slint, markup.slint and sign.slint, 20 to 39 in parts.slint, 40 on in protect.slint.
+export component KeptEdit inherits LineEdit {
+    in property <int> place;
+    private property <int> again: Typing.again;
+    changed again => { if Typing.wanted == root.place { root.focus(); } }
+    changed has-focus => { Typing.note(root.place, self.has-focus); }
+}

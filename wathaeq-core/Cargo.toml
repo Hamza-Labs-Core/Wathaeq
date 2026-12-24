@@ -15,6 +15,7 @@ logging = ["dep:tracing-subscriber", "dep:tracing-appender"]
 aes.workspace = true
 cbc.workspace = true
 harfrust.workspace = true
+hayro-font.workspace = true
 hayro-interpret.workspace = true
 hayro-syntax.workspace = true
 miniz_oxide.workspace = true

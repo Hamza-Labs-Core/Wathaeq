@@ -32,6 +32,8 @@ pub enum Error {
         /// Available page count.
         count: usize,
     },
+    /// A newer version of the app made this copy of unsaved changes.
+    NewerVersion,
     /// Operation was cooperatively cancelled.
     Cancelled,
 }
@@ -48,6 +50,12 @@ impl fmt::Display for Error {
             Self::BudgetExceeded(msg) => write!(f, "document budget exceeded: {msg}"),
             Self::PageOutOfBounds { page, count } => {
                 write!(f, "page index {page} out of bounds (page count: {count})")
+            }
+            Self::NewerVersion => {
+                write!(
+                    f,
+                    "a newer version of the app made this copy of unsaved changes"
+                )
             }
             Self::Cancelled => write!(f, "operation canceled"),
         }

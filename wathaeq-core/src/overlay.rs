@@ -605,7 +605,7 @@ fn shape_and_reorder_visual(text: &str, rtl_hint: bool) -> Vec<(char, String)> {
 }
 
 /// Build a valid PDF `/ToUnicode` CMap stream mapping 1-byte or 2-byte glyph codes to UTF-16BE.
-fn build_tounicode_cmap(mappings: &[(u16, String)], two_byte: bool) -> PdfVal {
+pub(crate) fn build_tounicode_cmap(mappings: &[(u16, String)], two_byte: bool) -> PdfVal {
     let mut cmap = String::from(
         "/CIDInit /ProcSet findresource begin\n\
          12 dict begin\n\

@@ -11,7 +11,7 @@ use slint::{
 };
 use std::path::PathBuf;
 use wathaeq_core::{EditSession, FieldValue, Form, Limits};
-use wathaeq_slint::{CloseAnswer, CloseQuestion, FormBox, Forms, Markup, ViewerWindow};
+use wathaeq_slint::{CloseAnswer, CloseQuestion, FormBox, Forms, Markup, Typing, ViewerWindow};
 
 fn open(rtl: bool) -> (ViewerWindow, common::Saved) {
     let title = if rtl {
@@ -501,5 +501,90 @@ fn a_full_field_takes_no_more_letters() {
         assert_eq!(boxed(&ui, w.name).text, "Sarh");
         assert_eq!(ui.global::<Forms>().get_problem(), "");
         let _ = ui.hide();
+    });
+}
+
+/// Asks about a web address from the help window, looks where the keys are, and answers.
+fn ask(ui: &ViewerWindow, answer: impl Into<slint::SharedString>) {
+    let window = |active: bool| {
+        ui.global::<Typing>().set_active(active);
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(active));
+        settle(ui.window());
+    };
+    window(false);
+    ui.set_pending_link_url("https://example.com/".into());
+    window(true);
+    assert!(!ui.get_pending_link_url().is_empty(), "the question shows");
+    // Nothing that is typed now may end up in the field.
+    type_text(ui.window(), "x");
+    settle(ui.window());
+    press(ui, answer);
+    settle(ui.window());
+    assert!(ui.get_pending_link_url().is_empty(), "it is answered");
+}
+
+#[test]
+fn a_question_about_a_web_address_gives_the_keys_back() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let w = sample_form::words(rtl);
+            let (ui, saved) = open(rtl);
+            // A form field: Escape and Enter both leave the question, which starts on Cancel.
+            focus(&ui, w.name);
+            type_text(ui.window(), "Sara");
+            ask(&ui, Key::Escape);
+            // The next letters go on where the last ones ended, and replace nothing.
+            type_text(ui.window(), " AliB");
+            press(&ui, Key::LeftArrow);
+            ask(&ui, Key::Return);
+            type_text(ui.window(), " ");
+            ui.invoke_organize_save(false, false);
+            let name = value(&read(saved.borrow().last().unwrap()), w.name);
+            assert_eq!(name, "Sara Ali B");
+
+            // A comment.
+            let marks = ui.global::<Markup>();
+            marks.invoke_place_note(0, 520., 300.);
+            settle(ui.window());
+            type_text(ui.window(), "one");
+            settle(ui.window());
+            ask(&ui, Key::Escape);
+            type_text(ui.window(), " two");
+            settle(ui.window());
+            assert_eq!(marks.get_draft(), "one two");
+
+            // Any other field, such as the text of a watermark.
+            let labels = if rtl {
+                ["بحث في المستند", "نص العلامة المائية"]
+            } else {
+                ["Find in document", "Watermark text"]
+            };
+            for label in labels {
+                ui.set_organize_mode(label == labels[1]);
+                settle(ui.window());
+                click(ui.window(), label);
+                settle(ui.window());
+                assert!(ui.get_inline_editor_focused(), "{label}");
+                type_text(ui.window(), "abc");
+                ask(&ui, Key::Escape);
+                assert!(ui.get_inline_editor_focused(), "{label}");
+                type_text(ui.window(), "def");
+                settle(ui.window());
+            }
+            // The cursor stayed where it was.
+            let watermark = ui.get_watermark_text();
+            assert!(watermark.contains("abcdef"), "{watermark}");
+            ui.set_organize_mode(false);
+            settle(ui.window());
+
+            // From the page, the keys go back to the page.
+            ui.invoke_focus_viewer();
+            settle(ui.window());
+            ask(&ui, Key::Escape);
+            assert!(!ui.get_inline_editor_focused());
+            assert_eq!(marks.get_draft(), "one two");
+            let _ = ui.hide();
+        }
     });
 }

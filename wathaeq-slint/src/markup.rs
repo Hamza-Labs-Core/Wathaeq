@@ -606,6 +606,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     ui.set_selected(index.map_or(-1, |i| i as i32));
     ui.set_version(ui.get_version().wrapping_add(1));
     super::sign::sync(win, session);
+    super::redact::sync(win, session);
     if more {
         let weak = win.as_weak();
         slint::Timer::single_shot(Duration::from_millis(60), move || {
@@ -811,6 +812,13 @@ impl Desk {
         };
         if self.parts.installing.load(Ordering::SeqCst) {
             return false;
+        }
+        // The outline is read again after the change, and a name being written goes with the old
+        // one. The keyboard of a new note belongs to its text.
+        if matches!(action, Action::Note(..)) {
+            super::bookmarks::settle_name(&win);
+        } else {
+            super::bookmarks::settle(&win);
         }
         // Said while the text can still be corrected, not after a question.
         if !super::forms::fits(self, &win, &action) {
@@ -1259,6 +1267,9 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     super::sign::bind(win, &desk);
     let f = Rc::clone(&filler);
     win.on_organize_save(move |compact, decrypt| {
+        if let Some(win) = d.weak.upgrade() {
+            super::bookmarks::settle(&win);
+        }
         if f.commit() {
             d.request(Action::Save(compact, decrypt, take_chosen()));
         }
@@ -1266,6 +1277,9 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     let d = Rc::clone(&desk);
     let f = Rc::clone(&filler);
     win.on_finish_typing(move || {
+        if let Some(win) = d.weak.upgrade() {
+            super::bookmarks::settle(&win);
+        }
         d.commit();
         !f.commit()
     });
@@ -1288,6 +1302,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         let Some(win) = d.weak.upgrade() else {
             return false;
         };
+        super::bookmarks::settle(&win);
         d.commit();
         // A change that waits for an answer is not in the file yet.
         if !filler.settle() || !d.pending.borrow().is_empty() {
