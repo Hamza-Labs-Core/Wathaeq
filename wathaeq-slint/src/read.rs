@@ -200,12 +200,13 @@ fn link_name(words: Option<String>, target: &ActivatedTarget, rtl: bool) -> Stri
     }
 }
 
-/// The words of a page inside an area.
-fn words_in(text: &PageText, area: Rect) -> String {
+/// The words of a page inside an area, without what a cropped page hides.
+fn words_in(text: &PageText, info: PageInfo, area: Rect) -> String {
     let mut out = String::new();
     let mut end = 0;
     let inside = text.glyphs.iter().filter(|g| {
-        area.contains(g.rect.x + g.rect.w / 2.0, g.rect.y + g.rect.h / 2.0)
+        !off_page(info, &g.rect)
+            && area.contains(g.rect.x + g.rect.w / 2.0, g.rect.y + g.rect.h / 2.0)
     });
     for g in inside {
         if g.byte_start != end {
@@ -532,7 +533,9 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
             let Some((area, target)) = links.get(link.max(0) as usize) else {
                 return Default::default();
             };
-            let words = wanted.with(&ask(&wanted), |text| words_in(text, *area));
+            let read = ask(&wanted);
+            let info = state.doc.page_info(wanted.page).ok();
+            let words = info.and_then(|info| wanted.with(&read, |text| words_in(text, info, *area)));
             link_name(words, target, rtl).into()
         });
     }
@@ -709,8 +712,8 @@ mod tests {
     fn a_link_is_named_after_its_words_and_where_it_leads() {
         let text = page(&["See the terms", "here"]);
         let area = |x, y, w| Rect { x, y, w, h: 12.0 };
-        assert_eq!(words_in(&text, area(40.0, 0.0, 90.0)), "the terms");
-        assert_eq!(words_in(&text, area(0.0, 200.0, 90.0)), "");
+        assert_eq!(words_in(&text, PAPER, area(40.0, 0.0, 90.0)), "the terms");
+        assert_eq!(words_in(&text, PAPER, area(0.0, 200.0, 90.0)), "");
         let web = ActivatedTarget::ExternalUri("https://example.com/terms".into());
         let words = || Some("the terms".to_string());
         assert_eq!(link_name(words(), &web, false), "Link: the terms, example.com");

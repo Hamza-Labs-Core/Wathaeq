@@ -191,6 +191,20 @@ fn what_a_cropped_page_hides_is_not_read_aloud() {
 }
 
 #[test]
+fn a_link_over_the_edge_of_a_cropped_page_is_named_after_what_is_seen() {
+    on_ui_thread(|| {
+        let extra = "/CropBox [0 0 200 300] /Annots [<< /Type /Annot /Subtype /Link \
+                     /Rect [30 240 390 280] /A << /S /URI /URI (https://example.com/) >> >>]";
+        let more = "BT /F1 20 Tf 250 250 Td (HIDDEN) Tj ET";
+        let (ui, _) = window_of(cropped(&["one"], extra, more));
+        let read = ui.global::<ReadAloud>();
+        let name = || read.invoke_link_name(0, 0, false, 0);
+        wait_until("words of the link", || name() != "Link: example.com");
+        assert_eq!(name(), "Link: one, example.com");
+    });
+}
+
+#[test]
 fn a_short_copy_clears_the_message_of_a_long_one() {
     on_ui_thread(|| {
         let (ui, copied) = window(&["one", "two", "three", "four", "five", "six"]);

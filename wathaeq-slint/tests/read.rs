@@ -150,6 +150,13 @@ const LINKS: [&str; 2] = [
 ];
 const WEB: &str = "Link: terms, example.com";
 
+/// Wait for the words of the first link. The page is read in the background, and until then the
+/// link has only the name of its site.
+fn words_known(ui: &ViewerWindow) {
+    let read = ui.global::<ReadAloud>();
+    wait_until(WEB, || read.invoke_link_name(0, 0, false, 0) == WEB);
+}
+
 /// Every text and picture in the order a screen reader goes through them.
 fn heard(ui: &ViewerWindow) -> Vec<(bool, String, f32)> {
     fn walk(item: &ItemRc, out: &mut Vec<(bool, String, f32)>) {
@@ -424,6 +431,7 @@ fn holding_enter_on_a_link_is_no_answer_to_the_question() {
             ui.on_confirm_link(move |url| log.borrow_mut().push(url.to_string()));
             ui.invoke_focus_viewer();
             settle(ui.window());
+            words_known(&ui);
             reach(&ui, WEB);
             hold(&ui, text.clone());
             assert!(opened.borrow().is_empty());
@@ -442,6 +450,7 @@ fn the_keyboard_goes_on_when_its_link_is_gone() {
         let (ui, _) = common::window(with_annotations(&LINKS, &[]), "Links.pdf", false);
         ui.invoke_focus_viewer();
         settle(ui.window());
+        words_known(&ui);
         reach(&ui, WEB);
         for page in [2, 3] {
             key(ui.window(), Key::PageDown);
@@ -468,6 +477,46 @@ fn the_keyboard_goes_on_when_its_link_is_gone() {
 }
 
 #[test]
+fn the_view_stays_where_it_is_when_the_page_of_a_link_returns() {
+    on_ui_thread(|| {
+        let (ui, _) = common::window(with_annotations(&LINKS, &[]), "Links.pdf", false);
+        ui.set_zoom(3.);
+        ui.invoke_focus_viewer();
+        ui.invoke_jump(0, 0.);
+        settle(ui.window());
+        let top = ui.get_scroll_y();
+        let press = |to: Key| {
+            key(ui.window(), to);
+            settle(ui.window());
+            ui.get_scroll_y()
+        };
+        let down = || {
+            let second = press(Key::PageDown);
+            assert!(press(Key::PageDown) < second && second < top);
+            assert_eq!(ui.get_current_page(), 3);
+            second
+        };
+        words_known(&ui);
+        reach(&ui, WEB);
+
+        down();
+        // The end of the first page, with the link above what is seen.
+        ui.set_scroll_y(-1300.);
+        settle(ui.window());
+        settle(ui.window());
+        assert!((ui.get_scroll_y() + 1300.).abs() < 1., "{}", ui.get_scroll_y());
+
+        let second = down();
+        assert!((press(Key::PageUp) - second).abs() < 1., "{}", ui.get_scroll_y());
+        assert!((press(Key::PageUp) - top).abs() < 1., "{}", ui.get_scroll_y());
+
+        down();
+        assert!((press(Key::Home) - top).abs() < 1., "{}", ui.get_scroll_y());
+        assert_eq!(ui.get_current_page(), 1);
+    });
+}
+
+#[test]
 fn tab_goes_from_link_to_link_and_back() {
     on_ui_thread(|| {
         let (ui, _) = common::window(with_annotations(&LINKS, &[]), "Links.pdf", false);
@@ -479,7 +528,9 @@ fn tab_goes_from_link_to_link_and_back() {
             settle(ui.window());
             focused(&ui)
         };
-        assert_eq!(tab(Key::Tab), WEB);
+        // The words can come after the keyboard. The name is whole then, without another key.
+        assert!([WEB, "Link: example.com"].contains(&tab(Key::Tab).as_str()));
+        wait_until(WEB, || focused(&ui) == WEB);
         assert_eq!(tab(Key::Tab), second);
         assert_eq!(tab(Key::Backtab), WEB);
         assert_eq!(tab(Key::Tab), second);

@@ -79,7 +79,8 @@ export component PageLink inherits Rectangle {
         if root.current { root.reveal(root.absolute-position.y, root.height); }
         root.tell();
     }
-    init => { root.arrive(); }
+    // Coming into view again with its page is no reason to scroll.
+    init => { root.tell(); }
     changed current => { root.arrive(); }
     changed left => { root.tell(); }
     changed top => { root.tell(); }
