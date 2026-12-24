@@ -286,6 +286,13 @@ fn text_that_is_not_applied_is_asked_about() {
                 assert!(!question.get_updating() && !ui.get_unsaved_open());
                 assert!(ui.window().is_visible());
                 pump();
+                if answer == on {
+                    // The second click of a double-click is no answer.
+                    click(ui.window(), answer);
+                    pump();
+                    assert!(question.get_open() && ui.window().is_visible());
+                    wait_for_the_pointer();
+                }
                 click(ui.window(), answer);
                 pump();
                 assert!(!question.get_open());
@@ -298,7 +305,7 @@ fn text_that_is_not_applied_is_asked_about() {
             ui.set_watermark_text("Draft 7".into());
             close(&ui);
             ui.invoke_organize_insert_blank();
-            pump();
+            wait_for_the_pointer();
             click(ui.window(), on);
             wait_until("question", || ui.get_unsaved_open());
             assert!(ui.window().is_visible());

@@ -18,6 +18,7 @@ mod bookmarks;
 mod close;
 mod compare;
 mod data;
+mod exports;
 mod files;
 mod forms;
 mod layout;
@@ -40,6 +41,7 @@ mod tabs;
 mod waiting;
 mod writing;
 pub use data::data_folder;
+use exports::ExportFlightGuard;
 pub mod drives;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
@@ -62,7 +64,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use wathaeq_core::{
     classify_link, parse_page_list_ordered, parse_page_selection, AtomicInsertSource, BatesConfig,
@@ -2904,23 +2906,6 @@ fn window_locked_inner(
     Ok(win)
 }
 
-struct ExportFlightGuard {
-    active_exports: Arc<AtomicUsize>,
-}
-
-impl ExportFlightGuard {
-    fn enter(active_exports: Arc<AtomicUsize>) -> Self {
-        active_exports.fetch_add(1, Ordering::AcqRel);
-        Self { active_exports }
-    }
-}
-
-impl Drop for ExportFlightGuard {
-    fn drop(&mut self) {
-        self.active_exports.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Populate `win` properties and wire all background render/search/interaction callbacks for `session`.
 fn bind_session_inner(
     win: &ViewerWindow,
@@ -3170,7 +3155,7 @@ fn bind_session(
         for earlier in drains.borrow().iter() {
             earlier();
         }
-        if active_exports.load(Ordering::Acquire) == 0 {
+        if !active_exports.busy() {
             drains.borrow_mut().clear();
         }
         drains.borrow_mut().push(Rc::new(drain));
@@ -4552,7 +4537,7 @@ fn bind_session(
                             );
                         }
 
-                        let flight_guard = ExportFlightGuard::enter(active_exports);
+                        let flight_guard = ExportFlightGuard::enter(active_exports, &cancel);
 
                         let weak_bg = weak.clone();
                         let opts = ImageExportOptions {

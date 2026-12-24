@@ -66,6 +66,17 @@ export component CloseBar inherits Rectangle {
     in property <bool> typing;
 
     private property <bool> shown: CloseQuestion.open && CloseQuestion.unapplied;
+    // The second click of a double-click was meant for the question before, or for what was here
+    // before this one. So the pointer waits each time the question is asked.
+    private property <int> asked: CloseQuestion.asked;
+    private property <int> read-for: -1;
+    private property <bool> awake: root.read-for == root.asked;
+    changed asked => { wait.restart(); }
+    wait := Timer {
+        interval: 500ms;
+        running: root.shown && !root.awake;
+        triggered => { root.read-for = root.asked; }
+    }
     height: root.shown ? 42px : 0px;
     clip: true;
     if root.shown: FocusScope {
@@ -75,7 +86,10 @@ export component CloseBar inherits Rectangle {
         focus-on-tab-navigation: false;
         accessible-role: groupbox;
         accessible-label: CloseQuestion.text;
+        // Each question starts at the answer that changes nothing.
+        property <int> turn: root.asked;
         init => { if !root.typing { first.focus-button(); } }
+        changed turn => { if !root.typing { first.focus-button(); } }
         // A key that is held down since before the question came answers nothing.
         capture-key-pressed(e) => {
             if e.repeat && (e.text == Key.Return || e.text == " ") { return accept; }
@@ -124,12 +138,18 @@ export component CloseBar inherits Rectangle {
                 label: Tokens.rtl ? "العودة إلى المستند" : "Go back";
                 clicked => { CloseQuestion.answer(CloseAnswer.cancel); }
             }
-            IconLabelButton {
-                icon: CloseQuestion.updating ? AppIcons.import : AppIcons.check;
-                label: CloseQuestion.updating
-                    ? (Tokens.rtl ? "التحديث على أي حال" : "Update anyway")
-                    : Tokens.rtl ? "الإغلاق على أي حال" : "Close anyway";
-                clicked => { CloseQuestion.answer(CloseAnswer.discard); }
+            Rectangle {
+                width: go-on.width;
+                height: go-on.height;
+                go-on := IconLabelButton {
+                    icon: CloseQuestion.updating ? AppIcons.import : AppIcons.check;
+                    label: CloseQuestion.updating
+                        ? (Tokens.rtl ? "التحديث على أي حال" : "Update anyway")
+                        : Tokens.rtl ? "الإغلاق على أي حال" : "Close anyway";
+                    clicked => { CloseQuestion.answer(CloseAnswer.discard); }
+                }
+                // Takes the presses that come too early.
+                TouchArea { enabled: !root.awake; }
             }
         }
     }
