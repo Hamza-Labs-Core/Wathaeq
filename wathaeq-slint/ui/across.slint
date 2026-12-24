@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { Tokens, Icon, IconButton, IconLabelButton, AppIcons } from "@maktab-kit/kit.slint";
+import { Tokens, Icon, IconLabelButton, AppIcons } from "@maktab-kit/kit.slint";
 
 // Things side by side: from the left in English, from the right in Arabic.
 export component Across inherits FlexboxLayout {
@@ -26,9 +26,9 @@ export component Answers inherits Across {
     }
     VerticalLayout {
         alignment: center;
-        IconButton {
+        IconLabelButton {
             icon: AppIcons.close;
-            text: Tokens.rtl ? "إلغاء" : "Cancel";
+            label: Tokens.rtl ? "إلغاء" : "Cancel";
             clicked => { root.no(); }
         }
     }
