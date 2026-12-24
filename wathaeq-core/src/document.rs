@@ -394,7 +394,7 @@ impl Document {
         })?;
         Ok(slot.get_or_init(|| {
             let raw_page = &self.pdf.pages()[page];
-            extract_page_text(raw_page, self.limits, None)
+            extract_page_text(raw_page, self.limits, None, &[])
         }))
     }
 
@@ -411,11 +411,19 @@ impl Document {
             return Err(Error::Cancelled);
         }
         let raw_page = &self.pdf.pages()[page];
-        let extracted = extract_page_text(raw_page, self.limits, Some(cancel));
+        let extracted = extract_page_text(raw_page, self.limits, Some(cancel), &[]);
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
         Ok(slot.get_or_init(|| extracted))
+    }
+
+    /// The text of `page` without what its annotations, such as form fields and comments, write in
+    /// one of the `areas` (in rendered page points). Not cached.
+    pub fn page_text_without(&self, page: usize, areas: &[Rect]) -> Result<PageText> {
+        self.page_info(page)?;
+        let raw_page = &self.pdf.pages()[page];
+        Ok(extract_page_text(raw_page, self.limits, None, areas))
     }
 
     /// Lazily extract and cache link annotations for `page`.
