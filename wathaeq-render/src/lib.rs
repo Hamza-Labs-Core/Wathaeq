@@ -829,7 +829,8 @@ pub fn render_region_checked_with_preflight<'a>(
     )
 }
 
-/// The same. With `smooth`, pictures that are drawn larger than they are get no steps.
+/// The same. With `exact`, letters are drawn right where they stand and not at the next pixel, and
+/// pictures that are drawn larger than they are get no steps.
 #[allow(clippy::too_many_arguments)]
 fn render_region<'a>(
     doc: &'a Document,
@@ -840,7 +841,7 @@ fn render_region<'a>(
     preflight: &PreflightReport,
     cancel: &AtomicBool,
     cache: &RenderCache<'a>,
-    smooth: bool,
+    exact: bool,
 ) -> Result<Rendered> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
@@ -1009,7 +1010,10 @@ fn render_region<'a>(
             Affine::translate((-(exp_left as f64), -(exp_top as f64))) * page_transform;
 
         let render_settings = RenderSettings {
-            force_image_interpolation: smooth,
+            force_image_interpolation: exact,
+            // Both move letters to whole or quarter pixels.
+            hinting: !exact,
+            glyph_caching: !exact,
             ..RenderSettings::default()
         };
         render_into(

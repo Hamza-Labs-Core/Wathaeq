@@ -66,7 +66,7 @@ struct Found {
     /// Pages that are scans or pictures, and are not the same in every dot. What is different on
     /// them is not known.
     scans: usize,
-    /// Pages that don't look quite the same, with nothing certain enough to be listed.
+    /// Pages with a difference that is not certain enough to be listed.
     unsure: usize,
     /// Pages whose pictures and drawings were not compared, because their words are different or
     /// they have no page to compare with.
@@ -1110,15 +1110,30 @@ fn compare(
             let sheets = (&mut old, &mut new);
             let (w, h) = look.size(0, a);
             let counts = |x: f32, y: f32| !but.iter().any(|r| holds(r, 4.0, x * w, y * h));
+            // Words with another color are listed for it.
+            let colored: Vec<Rect> = plan
+                .colored
+                .get(&(a, b))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .copied()
+                .collect();
+            let unlisted = |x: f32, y: f32| {
+                counts(x, y) && !colored.iter().any(|r| holds(r, 1.0, x * w, y * h))
+            };
             let found = match how {
-                How::All(_) => differences(sheets.0, sheets.1, |_, _| true, counts, cancel)?,
+                How::All(_) => differences(sheets.0, sheets.1, counts, unlisted, cancel)?,
                 How::Pictures => {
                     let (pictures, letters) = (look.on_pictures(a, b), look.at_letters(a, b));
                     // A picture is not listed for the letters on it, which moved. But what is
                     // under them was not compared then.
-                    let noted = |x: f32, y: f32| pictures(x * w, y * h) && counts(x, y);
-                    let listed = |x: f32, y: f32| noted(x, y) && !letters(x * w, y * h);
-                    differences(sheets.0, sheets.1, listed, &noted, cancel)?
+                    let noted = |x: f32, y: f32| pictures(x * w, y * h) && unlisted(x, y);
+                    let listed = |x: f32, y: f32| {
+                        let (px, py) = (x * w, y * h);
+                        pictures(px, py) && counts(x, y) && !letters(px, py)
+                    };
+                    differences(sheets.0, sheets.1, listed, noted, cancel)?
                 }
                 How::Scan => {
                     if !same(sheets.0, sheets.1, counts, cancel)? {
@@ -1132,7 +1147,7 @@ fn compare(
         if seen.is_none() {
             caches = [RenderCache::new(), RenderCache::new()];
         }
-        let Some((Difference { places, any }, partial)) = seen.flatten() else {
+        let Some((Difference { places, more, dots }, partial)) = seen.flatten() else {
             incomplete = true;
             continue;
         };
@@ -1154,8 +1169,8 @@ fn compare(
             let [old, new] = areas;
             looks.push((Some((a, old)), Some((b, new))));
         }
-        let drawn = matches!(how, How::Scan) || look.drawn_alike(a, b);
-        if !listed && (any || !drawn) {
+        // A box can be drawn as a line, or before another one, and look the same.
+        if more || (dots && !listed && !look.drawn_alike(a, b)) {
             unsure += 1;
         }
     }

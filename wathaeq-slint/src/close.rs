@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Asks before a window with unsaved changes closes, by hand or for an update.
 
-use crate::{CloseAnswer, CloseQuestion, Markup, Tabs, ViewerWindow};
+use crate::{save_as, CloseAnswer, CloseQuestion, Markup, Tabs, ViewerWindow};
 use maktab_kit::window::{close_popups, request_close};
 use slint::{CloseRequestResponse, ComponentHandle, Weak};
 use std::cell::Cell;
@@ -71,6 +71,11 @@ impl CloseGuard {
         };
         if self.discard.take() {
             return CloseRequestResponse::HideWindow;
+        }
+        if ui.global::<Tabs>().get_saves_waiting() > 0 {
+            show(&ui);
+            save_as::stay_open(&ui);
+            return CloseRequestResponse::KeepWindowShown;
         }
         let stuck = ui.invoke_finish_typing();
         if !ui.global::<Markup>().get_question().is_empty() {

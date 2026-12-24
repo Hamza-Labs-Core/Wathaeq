@@ -4,7 +4,8 @@
 //! again when another tab is chosen.
 
 use super::{
-    bind_session, compare::Desk, drives, forms, markup, read_bounded_local_file, save_target,
+    bind_session, compare::Desk, drives, forms, markup, read_bounded_local_file, save_as,
+    save_target,
     update::{
         restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
     },
@@ -1081,6 +1082,13 @@ impl TabSet {
         };
         if i >= self.tabs.borrow().len() {
             return;
+        }
+        let waits = match &self.tabs.borrow()[i].held {
+            Held::Open(open) => save_as::waits(&open.state),
+            _ => false,
+        };
+        if waits {
+            return save_as::stay_open(&win);
         }
         if self.current.get() != Some(i) {
             if !self.tabs.borrow()[i].unsaved() {
