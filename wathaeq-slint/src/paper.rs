@@ -603,6 +603,19 @@ fn apply(
     }
     events.sort_unstable();
     let mut events = events.into_iter().peekable();
+    let outlined = layers.iter().any(|l| l.outlined);
+    // The first rows that belong to a fill, and that no longer do. They can be a row later than
+    // the first one it touches, and a row earlier than the last.
+    let mut turns = vec![false; if outlined { h } else { 0 }];
+    for l in layers.iter().filter(|_| outlined) {
+        if matches!(l.paint, SourcePaint::Fill(_)) {
+            for edge in [l.edges[1], l.edges[3]] {
+                if let Some(turn) = turns.get_mut((edge - 0.5).ceil() as usize) {
+                    *turn = true;
+                }
+            }
+        }
+    }
     let mut active = std::collections::BTreeSet::<usize>::new();
     // The rows of the shapes that are active.
     let mut shapes = HashMap::<usize, Vec<scan::Row>>::new();
@@ -627,7 +640,6 @@ fn apply(
     let mut spans: Vec<Span> = Vec::new();
     let mut cells = vec![Cell::default(); w];
     // The fill that each pixel belongs to, for the outlines.
-    let outlined = layers.iter().any(|l| l.outlined);
     let mut owners = vec![0u16; if outlined { w * h } else { 0 }];
     let mut owner = vec![0u16; if outlined { w } else { 0 }];
     // A few marks can lie outside the text device's bounds. More than
@@ -665,6 +677,7 @@ fn apply(
             }
             dirty = true;
         }
+        dirty |= outlined && turns[y];
         if dirty || !shapes.is_empty() {
             dirty = false;
             cells.fill(Cell::default());
@@ -1227,6 +1240,16 @@ mod tests {
         for (p, output) in shown("q 50 50 40 40 re W n 0 0 0 rg 0 0 200 200 re f Q").1 {
             assert!(contrast(at(&output, 130, 70), p.page) >= 3.);
             assert_eq!(at(&output, 10, 10), p.page);
+        }
+    }
+
+    #[test]
+    fn the_line_around_a_fill_is_at_its_edge() {
+        // The edges lie between two pixels, and the page has other things only far from them.
+        let fill = format!("{TEAL} 10 120.6 180 69.7 re f 1 1 1 rg {HILL}");
+        for (p, output) in shown(&fill).1 {
+            let lines = (0..200).filter(|&row| at(&output, row, 185) == p.edge);
+            assert_eq!(lines.collect::<Vec<_>>(), [10, 78]);
         }
     }
 
