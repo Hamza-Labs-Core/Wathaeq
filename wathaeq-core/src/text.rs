@@ -26,6 +26,8 @@ use std::sync::Arc;
 use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 use unicode_normalization::UnicodeNormalization;
 
+mod over;
+
 /// A single extracted glyph (or ligature cluster) with its UTF-8 byte range in `PageText::text`
 /// and its bounding rectangle in top-left rendered page points.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +103,11 @@ pub struct PageText {
     pub unknown_letters: bool,
     /// True if some of these letters are in the text as a guess, so they can be wrong.
     pub guessed_letters: bool,
+    /// Letters of different strings lie over each other, so `text` can mix them.
+    pub over: bool,
+    /// When a line of `text` mixes what was drawn apart: the same page, string by string in the
+    /// order of the file. Without its paints.
+    pub apart: Option<Box<PageText>>,
 }
 
 impl fmt::Debug for PageText {
@@ -359,6 +366,10 @@ struct RawCluster {
     in_reversed_chars: bool,
     /// Font and colour, to compare with other glyphs.
     style: u64,
+    /// The way the line runs, in unrotated page space.
+    turn: [f32; 2],
+    /// Strings that go on where the one before ended have the same number.
+    piece: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -527,6 +538,7 @@ pub(crate) fn extract_page_text(
         run_seq: 0,
         last_fill_sig: None,
         style: 0,
+        turn: [1.0, 0.0],
         unknown_letters: false,
         guessed_letters: false,
         paper: (base_w, base_h),
@@ -554,6 +566,7 @@ pub(crate) fn extract_page_text(
         device.flush_actual_text(frame);
     }
 
+    let over = over::find_pieces(&mut device.clusters);
     let mut result = assemble_logical_page_text(
         device.clusters,
         base_w,
@@ -579,6 +592,7 @@ pub(crate) fn extract_page_text(
     result.complex_paint = device.complex_paint;
     result.unknown_letters = device.unknown_letters;
     result.guessed_letters = device.guessed_letters;
+    result.over = over;
     result
 }
 
@@ -604,6 +618,8 @@ struct TextExtractorDevice<'c> {
     last_fill_sig: Option<RunSig>,
     /// The style of the string being drawn.
     style: u64,
+    /// The way the string being drawn runs.
+    turn: [f32; 2],
     /// A letter was left out or guessed.
     unknown_letters: bool,
     /// A letter was guessed.
@@ -669,6 +685,8 @@ impl TextExtractorDevice<'_> {
             is_actual_text,
             in_reversed_chars: self.reversed_chars_depth > 0,
             style: self.style,
+            turn: self.turn,
+            piece: 0,
         });
     }
 
@@ -2956,6 +2974,7 @@ fn assemble_logical_page_text(
     // Precompute per-line bounds & pure/stream directions so mixed-script lines can use
     // neighboring-line & page-edge alignment before falling back to majority script.
     let mut dir_inputs: Vec<LineDirectionInput> = Vec::with_capacity(lines.len());
+    let mut torn = over::Torn::default();
     for (line_idx, line) in lines.iter_mut().enumerate() {
         if line_idx.is_multiple_of(64) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return PageText {
@@ -2970,6 +2989,7 @@ fn assemble_logical_page_text(
                 .total_cmp(&b.rect.x)
                 .then_with(|| a.stream_idx.cmp(&b.stream_idx))
         });
+        torn.look(&line.items);
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut rtl_strong = 0usize;
@@ -3031,6 +3051,11 @@ fn assemble_logical_page_text(
             latin_label: known_rtl.is_none() && starts_with_latin_label(&line.items),
         });
     }
+
+    let apart = torn.found.then(|| {
+        let items = lines.iter().flat_map(|line| &line.items);
+        Box::new(over::read_apart(items, (base_w, base_h, page_rot), limits, cancel))
+    });
 
     let (line_dirs, _dir_steps, dir_cancelled) =
         resolve_line_directions(&dir_inputs, base_w, cancel);
@@ -3647,6 +3672,7 @@ fn assemble_logical_page_text(
 
     out.rotation = rotation_degrees(page_rot);
     out.truncated = collection_truncated || assembly_truncated;
+    out.apart = apart;
     out
 }
 
@@ -4024,6 +4050,13 @@ impl Device<'_> for TextExtractorDevice<'_> {
         }
         let colour = self.solid(&props);
         self.style = run_style(&glyphs[0], colour);
+        let [a, b, ..] = (props.transform * glyphs[0].transform()).as_coeffs();
+        let length = a.hypot(b);
+        self.turn = if length.is_normal() {
+            [(a / length) as f32, (b / length) as f32]
+        } else {
+            [1.0, 0.0]
+        };
         if !matches!(mode, DrawMode::Invisible) {
             if let Some(rgb) = colour {
                 let (mut bounds, _, em) = run_bounds(props.transform, glyphs);
@@ -4913,6 +4946,7 @@ mod tests {
                 rect: Rect { x: i as f32 * 6., y: 0., w: 6., h: 12. },
                 baseline_y: 10., font_size: 12., char_space: 0., stream_idx: i,
                 run_id: 1, is_mark: false, is_actual_text: false, in_reversed_chars: false, style: 0,
+                turn: [1., 0.], piece: 0,
             }).collect();
             assert_eq!(plain_run_direction(&items), rtl);
         }

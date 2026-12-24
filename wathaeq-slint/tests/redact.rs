@@ -919,3 +919,104 @@ fn a_page_that_cannot_be_shown_whole_does_not_become_a_picture() {
         assert_eq!(red.get_count(), 1, "the marks stay");
     });
 }
+
+/// Pages with these lines: the size of the letters, the place from the lower left, and the words.
+fn lines(pages: &[&[(f32, f32, f32, &str)]]) -> Vec<u8> {
+    use pdf_writer::{Content, Name, Pdf, Rect, Ref, Str};
+    let mut pdf = Pdf::new();
+    let [root, tree, font] = [1, 2, 3].map(Ref::new);
+    let page = |i: usize| Ref::new(10 + 2 * i as i32);
+    let content = |i: usize| Ref::new(11 + 2 * i as i32);
+    pdf.catalog(root).pages(tree);
+    pdf.pages(tree)
+        .kids((0..pages.len()).map(page))
+        .count(pages.len() as i32);
+    pdf.type1_font(font).base_font(Name(b"Courier"));
+    for (i, lines) in pages.iter().enumerate() {
+        pdf.page(page(i))
+            .parent(tree)
+            .media_box(Rect::new(0., 0., 400., 300.))
+            .contents(content(i))
+            .resources()
+            .fonts()
+            .pair(Name(b"F"), font);
+        let mut art = Content::new();
+        for &(size, x, y, words) in *lines {
+            art.begin_text()
+                .set_font(Name(b"F"), size)
+                .next_line(x, y)
+                .show(Str(words.as_bytes()))
+                .end_text();
+        }
+        pdf.stream(content(i), &art.finish());
+    }
+    pdf.finish()
+}
+
+#[test]
+fn a_name_printed_over_other_text_is_marked_and_its_page_is_named() {
+    let heading = (20., 40., 200., "Quarterly report");
+    let header = (10., 45., 205., "Jane Smith");
+    let below = (10., 40., 100., "Signed by Jane Smith");
+    on_ui_thread(move || {
+        // The search alone finds nothing here.
+        let bytes = lines(&[&[heading, header]]);
+        assert!(!text(&open(bytes.clone())).contains("Smith"));
+        let (ui, _tabs, folder) = window("over", false, &bytes);
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        search(&ui, "Miller");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 0);
+        assert!(
+            ui.get_status().contains("No matches"),
+            "{}",
+            ui.get_status()
+        );
+        assert_eq!(red.get_over(), 1, "nothing found is no clean result either");
+        search(&ui, "Smith");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 1);
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 1, "nothing is marked twice");
+        assert_eq!(red.get_over_pages(), "1");
+        settle(ui.window());
+        let said = text_starting(ui.window(), "On page 1 text lies over other text");
+        assert!(said.is_some());
+        red.invoke_apply();
+        finish(&ui);
+        let new = open(std::fs::read(folder.0.join("new.pdf")).unwrap());
+        let page = new.page_text(0).unwrap();
+        assert!(page.found_apart("Smith", &[]).is_empty());
+        assert!(page.found_apart("Jane", &[]).len() == 1 || page.text.contains("Jane"));
+        assert_eq!(red.get_over(), 0, "it was about the other file");
+        let _ = ui.hide();
+
+        // Together with what the search does find, and with the pages that need a look.
+        let bytes = lines(&[
+            &[below],
+            &[heading, header, below],
+            &[below],
+            &[header, heading],
+        ]);
+        let (ui, _tabs, _folder) = window("over-more", false, &bytes);
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        search(&ui, "Smith");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 5);
+        assert_eq!(red.get_over_pages(), "2; 4");
+        red.invoke_undo();
+        assert_eq!(red.get_count(), 0, "one press takes them all back");
+        let _ = ui.hide();
+
+        let bytes = lines(&[&[below]]);
+        let (ui, _tabs, _folder) = window("over-none", false, &bytes);
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        search(&ui, "Smith");
+        red.invoke_mark_found();
+        assert_eq!((red.get_count(), red.get_over()), (1, 0));
+        let _ = ui.hide();
+    });
+}

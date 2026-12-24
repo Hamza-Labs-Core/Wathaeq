@@ -10,7 +10,7 @@ use super::{
 };
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +27,8 @@ use wathaeq_render::{render_checked, RenderOptions};
 const TOOL: i32 = 5;
 /// Smallest free area worth marking, in points.
 const MIN_AREA: f32 = 3.0;
+/// So many page numbers are shown.
+const MOST_NUMBERS: usize = 12;
 /// Marking every search result takes no longer than this, or a bit more.
 const LONGEST: Duration = Duration::from_secs(2);
 
@@ -51,6 +53,8 @@ pub(crate) struct Marked {
     asked: BTreeSet<usize>,
     /// Pages that may become pictures.
     pictures: BTreeSet<usize>,
+    /// Pages with text over other text, by their numbers, since search results were marked.
+    over: HashSet<u64>,
 }
 
 impl Marked {
@@ -114,6 +118,15 @@ impl Marked {
         here.filter_map(|place| self.lost.get(&place.id())).sum()
     }
 
+    /// The numbers to show for the pages with text over other text.
+    fn over(&self) -> Vec<usize> {
+        let places = self.places.iter().enumerate();
+        places
+            .filter(|(_, place)| self.over.contains(&place.id()))
+            .map(|(i, _)| i + 1)
+            .collect()
+    }
+
     /// The new file is made.
     fn done(&mut self) {
         self.clear();
@@ -125,6 +138,7 @@ impl Marked {
     fn clear(&mut self) {
         self.areas.clear();
         self.steps.clear();
+        self.over.clear();
         self.forget_answer();
     }
 
@@ -259,13 +273,48 @@ impl Session {
     /// The places of some text on its page, as high as its letters. The same letters go when
     /// `quick`, but tails can look out of a mark.
     fn text_areas(&self, page: usize, parts: &[(usize, usize)], quick: bool) -> Vec<RedactArea> {
+        self.areas_of(page, parts, None, quick)
+    }
+
+    /// Everything the last search looked for. The search reads a page as people do and can miss a
+    /// word that lies over other text, so each string on such a page is looked at alone as well.
+    fn found_areas(&self) -> Vec<RedactArea> {
+        let start = Instant::now();
+        // Only pages that were searched are asked, so nothing is read here.
+        let known = AtomicBool::new(true);
+        let mut areas = Vec::new();
+        for page in 0..self.doc.page_count() {
+            let from = self.matches.partition_point(|m| m.page < page);
+            let found = self.matches[from..].iter().take_while(|m| m.page == page);
+            let parts: Vec<_> = found.map(|m| (m.start, m.end)).collect();
+            let text = self.doc.page_text_cancellable(page, &known);
+            if parts.is_empty() && !text.is_ok_and(|t| t.apart.is_some()) {
+                continue;
+            }
+            // The window must not stand still for a long file.
+            let quick = start.elapsed() > LONGEST;
+            areas.extend(self.areas_of(page, &parts, Some(&self.last_query), quick));
+        }
+        areas
+    }
+
+    fn areas_of(
+        &self,
+        page: usize,
+        parts: &[(usize, usize)],
+        query: Option<&str>,
+        quick: bool,
+    ) -> Vec<RedactArea> {
         let Ok(text) = self.doc.page_text(page) else {
             return Vec::new();
         };
         let parts = parts.iter();
-        let lines: Vec<Rect> = parts
+        let mut lines: Vec<Rect> = parts
             .flat_map(|(start, end)| text.selection_rects(*start..*end))
             .collect();
+        if let Some(query) = query {
+            lines.extend(text.found_apart(query, &lines));
+        }
         let marks = if quick {
             text_strips(&self.doc, page, &lines)
         } else {
@@ -303,6 +352,14 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     let ui = win.global::<Redacting>();
     ui.set_count(session.marked.areas.len() as i32);
     ui.set_lost(session.marked.lost() as i32);
+    let over = session.marked.over();
+    ui.set_over(over.len() as i32);
+    let shown = over.iter().take(MOST_NUMBERS).map(usize::to_string);
+    let mut numbers = shown.collect::<Vec<_>>().join("; ");
+    if over.len() > MOST_NUMBERS {
+        numbers.push_str("; …");
+    }
+    ui.set_over_pages(numbers.into());
     ui.set_asks_lost(session.marked.asks_lost);
     ui.set_version(ui.get_version().wrapping_add(1));
     // A title can be added while the bar is open.
@@ -484,7 +541,7 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
     });
     let p = Rc::clone(&pen);
     ui.on_mark_found(move || {
-        if p.state.borrow().matches.is_empty() {
+        if p.state.borrow().last_query.trim().is_empty() {
             if let Some(win) = p.window() {
                 win.set_status(
                     if win.get_rtl() {
@@ -497,17 +554,23 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
             }
             return;
         }
+        let mut nothing = false;
         p.change(|s| {
-            let start = Instant::now();
-            let mut areas = Vec::new();
-            for found in s.matches.chunk_by(|a, b| a.page == b.page) {
-                let parts: Vec<_> = found.iter().map(|m| (m.start, m.end)).collect();
-                // The window must not stand still for a long file.
-                let quick = start.elapsed() > LONGEST;
-                areas.extend(s.text_areas(found[0].page, &parts, quick));
-            }
+            let areas = s.found_areas();
+            nothing = areas.is_empty();
+            let known = AtomicBool::new(true);
+            let places = s.marked.places.iter().enumerate();
+            let over = places.filter(|(page, _)| {
+                let text = s.doc.page_text_cancellable(*page, &known);
+                text.is_ok_and(|t| t.over)
+            });
+            s.marked.over = over.map(|(_, place)| place.id()).collect();
             s.marked.add(areas)
         });
+        if let Some(win) = p.window().filter(|_| nothing) {
+            let status = p.state.borrow().format_search_status(win.get_rtl());
+            win.set_status(status.into());
+        }
         let capped = p.state.borrow().matches_capped;
         if let Some(win) = p.window().filter(|_| capped) {
             say(

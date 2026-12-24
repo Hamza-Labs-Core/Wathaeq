@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: MPL-2.0
+//! A word is found where other text lies over it, and such a page is known.
+
+use wathaeq_core::{find_matches, Document, Limits, PageText, Rect};
+
+/// One page of 400 by 300 points with this content. Letters of `/F1` and `/F2` are 0.6 of the size
+/// wide, and `/F2` writes the Arabic letters of [`ARABIC`] with the codes from `a` on.
+fn page(content: &str) -> PageText {
+    let letters: String = ARABIC
+        .chars()
+        .enumerate()
+        .map(|(i, c)| format!("<{:02X}> <{:04X}>\n", 0x61 + i, c as u32))
+        .collect();
+    let map = format!(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+         /CMapName /Letters def\n/CMapType 2 def\n\
+         1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+         {} beginbfchar\n{letters}endbfchar\nendcmap\nend\nend\n",
+        ARABIC.chars().count()
+    );
+    let stream = |data: &str| format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >>"
+            .into(),
+        stream(content),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /ToUnicode 7 0 R >>".into(),
+        stream(&map),
+    ];
+    let mut out = "%PDF-1.7\n".to_string();
+    let mut places = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        places.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+    }
+    let table = out.len();
+    out.push_str(&format!(
+        "xref\n0 {}\n0000000000 65535 f \n",
+        objects.len() + 1
+    ));
+    for place in places {
+        out.push_str(&format!("{place:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF",
+        objects.len() + 1
+    ));
+    let doc = Document::open(out.into_bytes(), Limits::standalone()).unwrap();
+    doc.page_text(0).unwrap().clone()
+}
+
+const ARABIC: &str = "سميرعقدلتوبانه";
+
+fn put(font: &str, size: f32, x: f32, y: f32, codes: &str) -> String {
+    format!("BT /{font} {size} Tf {x} {y} Td ({codes}) Tj ET\n")
+}
+
+/// The codes that draw `words` from the left edge, as most programs do.
+fn drawn(words: &str) -> String {
+    let code = |c: char| match ARABIC.chars().position(|a| a == c) {
+        Some(at) => char::from(b'a' + at as u8),
+        None => c,
+    };
+    words.chars().rev().map(code).collect()
+}
+
+/// Everywhere the word is: in the text of the page, and in the strings that lie over others.
+fn places(text: &PageText, word: &str) -> Vec<Rect> {
+    let mut all: Vec<Rect> = find_matches(0, &text.text, word)
+        .iter()
+        .flat_map(|m| text.selection_rects(m.start..m.end))
+        .collect();
+    all.extend(text.found_apart(word, &all));
+    all
+}
+
+fn is_at(r: &Rect, x: f32, w: f32) -> bool {
+    (r.x - x).abs() < 0.5 && (r.w - w).abs() < 1.0
+}
+
+#[test]
+fn a_header_over_a_heading_hides_no_name() {
+    let heading = put("F1", 20.0, 40.0, 200.0, "Quarterly report");
+    let header = put("F1", 10.0, 45.0, 205.0, "Jane Smith");
+    for content in [format!("{heading}{header}"), format!("{header}{heading}")] {
+        let text = page(&content);
+        assert!(
+            !text.text.contains("Smith"),
+            "nothing to test: {}",
+            text.text
+        );
+        assert!(text.over);
+        let found = places(&text, "smith");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(is_at(&found[0], 75.0, 30.0), "{found:?}");
+        assert_eq!(places(&text, "Quarterly report").len(), 1);
+        assert_eq!(places(&text, "Miller").len(), 0);
+    }
+}
+
+#[test]
+fn a_name_drawn_in_parts_over_a_heading_is_found() {
+    let text = page(&format!(
+        "{}{}{}{}",
+        put("F1", 20.0, 40.0, 200.0, "Quarterly report"),
+        put("F1", 10.0, 45.0, 205.0, "Jane Smi"),
+        put("F1", 10.0, 93.0, 205.0, "th"),
+        put("F1", 10.0, 40.0, 100.0, "Another line"),
+    ));
+    let found = places(&text, "Smith");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(is_at(&found[0], 75.0, 30.0), "{found:?}");
+}
+
+#[test]
+fn words_printed_twice_to_look_bold_are_found_once() {
+    let words = "Jane Smith and Jane Miller";
+    for shift in [0.0, 0.3, 1.5] {
+        let line = |x: f32| put("F1", 10.0, x, 200.0, words);
+        let by_line = format!("{}{}", line(40.0), line(40.0 + shift));
+        let each = |parts: Vec<(usize, String)>| -> String {
+            let twice = |(at, part): &(usize, String)| {
+                let x = 40.0 + 6.0 * *at as f32;
+                let one = |x: f32| put("F1", 10.0, x, 200.0, part);
+                format!("{}{}", one(x), one(x + shift))
+            };
+            parts.iter().map(twice).collect()
+        };
+        let mut at = 0;
+        let split = words.split_inclusive(' ').map(|word| {
+            at += word.len();
+            (at - word.len(), word.to_string())
+        });
+        let by_word = each(split.collect());
+        let single = words.chars().enumerate().map(|(i, c)| (i, c.to_string()));
+        let by_letter = each(single.collect());
+        for (how, content) in [("line", by_line), ("word", by_word), ("letter", by_letter)] {
+            let text = page(&content);
+            assert!(!text.over, "{how} {shift}: {}", text.text);
+            for (word, times) in [("Smith", 1), ("Jane", 2)] {
+                let found = places(&text, word);
+                assert_eq!(found.len(), times, "{how} {shift} {word}: {found:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn arabic_lines_over_each_other_hide_no_name() {
+    let heading = put("F2", 20.0, 40.0, 200.0, &drawn("عقد توريد"));
+    let header = put("F2", 10.0, 45.0, 205.0, &drawn("العميل سمير"));
+    for content in [format!("{heading}{header}"), format!("{header}{heading}")] {
+        let text = page(&content);
+        assert!(
+            !text.text.contains("سمير"),
+            "nothing to test: {}",
+            text.text
+        );
+        assert!(text.over);
+        let found = places(&text, "سمير");
+        assert_eq!(found.len(), 1, "{found:?}");
+        // The last word of the line is on its left.
+        assert!(is_at(&found[0], 45.0, 24.0), "{found:?}");
+    }
+    let twice = [40.0, 40.4].map(|x| put("F2", 10.0, x, 200.0, &drawn("العميل سمير")));
+    let text = page(&twice.concat());
+    assert!(!text.over);
+    assert_eq!(places(&text, "سمير").len(), 1);
+}
+
+#[test]
+fn a_watermark_across_the_text_hides_no_name() {
+    let lines: String = (0..14)
+        .map(|n| {
+            put(
+                "F1",
+                10.0,
+                40.0,
+                260.0 - 14.0 * n as f32,
+                "Jane Smith signed for the client",
+            )
+        })
+        .collect();
+    let mark = "BT /F1 60 Tf 0.7071 0.7071 -0.7071 0.7071 90 70 Tm (DRAFT) Tj ET\n";
+    for content in [format!("{lines}{mark}"), format!("{mark}{lines}")] {
+        let text = page(&content);
+        assert!(text.over);
+        let found = places(&text, "Smith signed for the client");
+        assert_eq!(found.len(), 14, "{found:?}");
+        // And so is the watermark, letter by letter.
+        assert!(!places(&text, "draft").is_empty());
+    }
+}
+
+#[test]
+fn a_large_first_letter_hides_no_name() {
+    let text = page(&format!(
+        "{}{}{}{}",
+        put("F1", 40.0, 40.0, 200.0, "T"),
+        put("F1", 10.0, 66.0, 224.0, "his was agreed with"),
+        put("F1", 10.0, 66.0, 212.0, "Jane Smith and signed"),
+        put("F1", 10.0, 66.0, 200.0, "by both sides in May"),
+    ));
+    assert!(!text.over, "{}", text.text);
+    assert_eq!(places(&text, "Jane Smith").len(), 1, "{}", text.text);
+}
+
+#[test]
+fn pages_without_text_over_text_are_left_alone() {
+    // Close lines, raised and lowered numbers, columns, and a bold word that is drawn last.
+    let text = page(&format!(
+        "{}{}{}{}{}{}{}",
+        put("F1", 10.0, 40.0, 200.0, "The client     agreed to 10 m"),
+        put("F1", 10.0, 40.0, 191.0, "every page of this document"),
+        put("F1", 6.0, 214.0, 204.0, "2"),
+        put("F1", 6.0, 214.0, 198.0, "1"),
+        put("F1", 10.0, 240.0, 200.0, "Second column"),
+        put("F1", 10.0, 40.0, 182.0, "_____ - ....."),
+        put("F1", 10.0, 103.0, 200.0, "Jane"),
+    ));
+    assert!(!text.over, "{}", text.text);
+    assert_eq!(places(&text, "Jane").len(), 1);
+    // Letters drawn one by one up the page.
+    let up: String = (0..9)
+        .map(|i| format!("BT /F1 10 Tf 0 1 -1 0 40 {} Tm (I) Tj ET\n", 50 + 6 * i))
+        .collect();
+    assert!(!page(&up).over);
+    for lang in ["en", "ar"] {
+        let path = format!(
+            "{}/../docs/samples/agreement-{lang}.pdf",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let doc = Document::open(std::fs::read(path).unwrap(), Limits::standalone()).unwrap();
+        for page in 0..doc.page_count() {
+            let text = doc.page_text(page).unwrap();
+            assert!(!text.over, "{lang} {page}: {}", text.text);
+        }
+    }
+}
