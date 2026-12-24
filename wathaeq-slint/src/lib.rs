@@ -30,7 +30,7 @@ pub use data::data_folder;
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub use parts::PartsWriter;
-pub use save_as::save_target;
+pub use save_as::{save_target, SaveTarget};
 pub use shared::{in_arabic, start_settings};
 pub use tabs::TabSet;
 pub mod update;
@@ -4269,8 +4269,13 @@ fn bind_session(
                     Ok(msg) => {
                         // Clear dirty ONLY after durable persistence succeeds!
                         s.mark_saved();
+                        // The tab is the file from Save As, and goes along when a later save had
+                        // to take another name.
+                        let tabs = updater_binding.tabs.borrow().upgrade();
+                        let mut moved = None;
                         if let Some(file) = update::take_saved_as() {
-                            if save_target().is_some() {
+                            moved = tabs.filter(|tabs| tabs.path().as_ref() == Some(&file));
+                            if moved.is_some() {
                                 s.renamed(tabs::name(&file));
                                 w.set_doc_title(s.title().into());
                             }
@@ -4280,11 +4285,8 @@ fn bind_session(
                         w.set_error_text("".into());
                         w.set_status(msg.into());
                         drop(s);
-                        if save_target().is_some() {
-                            let tabs = updater_binding.tabs.borrow().upgrade();
-                            if let Some(tabs) = tabs {
-                                tabs.refresh();
-                            }
+                        if let Some(tabs) = moved {
+                            tabs.refresh();
                         }
                     }
                     Err(err) => w.set_error_text(err.into()),

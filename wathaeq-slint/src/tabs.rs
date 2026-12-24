@@ -413,6 +413,10 @@ impl TabSet {
         }
     }
 
+    pub(crate) fn installing(&self) -> bool {
+        self.binding.installing_flag.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn window(&self) -> Option<ViewerWindow> {
         self.weak.upgrade()
     }
@@ -692,7 +696,8 @@ impl TabSet {
             saved_as(&file);
             if let Some(i) = current {
                 let tab = &mut self.tabs.borrow_mut()[i];
-                if save_target().is_some() {
+                // After Save As the tab is the saved file, whatever name the next save has to take.
+                if save_target().is_some() || tab.saved.as_ref() == Some(&tab.path) {
                     tab.path = file.clone();
                 }
                 tab.saved = Some(file);

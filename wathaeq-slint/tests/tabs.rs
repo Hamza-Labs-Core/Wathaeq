@@ -578,6 +578,14 @@ fn saving_never_writes_over_a_file_open_in_another_tab() {
 
 /// A window whose saves go where Save As says, or beside the file.
 fn saving(limits: Limits) -> (ViewerWindow, Rc<TabSet>, Rc<RefCell<Vec<PathBuf>>>) {
+    saving_and_keeping(limits, common::Kept::default())
+}
+
+/// The same, with the list of files for the next start.
+fn saving_and_keeping(
+    limits: Limits,
+    kept: common::Kept,
+) -> (ViewerWindow, Rc<TabSet>, Rc<RefCell<Vec<PathBuf>>>) {
     let kept_out = Rc::new(RefCell::new(Vec::new()));
     let seen = Rc::clone(&kept_out);
     let (ui, tabs) = window_with_tabs_and_update_backend(
@@ -590,7 +598,14 @@ fn saving(limits: Limits) -> (ViewerWindow, Rc<TabSet>, Rc<RefCell<Vec<PathBuf>>
                 move |bytes: Vec<u8>, _: bool, inputs: &[PathBuf]| {
                     *seen.borrow_mut() = inputs.to_vec();
                     if let Some(target) = save_target() {
-                        base.replace(target);
+                        if target.new && target.path.exists() {
+                            return Err("Taken".into());
+                        }
+                        base.replace(target.path);
+                    } else if base.borrow().with_extension("changed").exists() {
+                        // Another program changed the file, so this save takes another name.
+                        let next = base.borrow().with_extension("next.pdf");
+                        base.replace(next);
                     }
                     let out = base.borrow();
                     std::fs::write(&*out, bytes).map_err(|_| "Save failed".to_string())?;
@@ -600,7 +615,7 @@ fn saving(limits: Limits) -> (ViewerWindow, Rc<TabSet>, Rc<RefCell<Vec<PathBuf>>
                 |_, _: &ExportTarget| Ok(String::new()),
             )
         },
-        |_| {},
+        move |files| *kept.borrow_mut() = files.map(|(paths, i)| (paths.to_vec(), i)),
         common::update_config(),
         false,
         Arc::new(common::NoUpdates),
@@ -654,6 +669,11 @@ fn save_as_moves_the_tab_to_the_chosen_file() {
         tabs.save_as(&chosen, late.clone());
         settle(ui.window());
         assert!(!late.exists());
+        assert_eq!(ui.get_error_text(), "Nothing was saved, because another file is showing now. Go back to the file and save it again.");
+        ui.set_rtl(true);
+        tabs.save_as(&chosen, late.clone());
+        assert!(ui.get_error_text().contains("لم يُحفظ شيء"));
+        ui.set_rtl(false);
         // The other tab keeps its hands off the file, and a save that fails changes no name.
         tabs.save_as(&other, folder.0.join("none").join("c.pdf"));
         settle(ui.window());
@@ -667,6 +687,77 @@ fn save_as_moves_the_tab_to_the_chosen_file() {
         tabs.open(original);
         settle(ui.window());
         assert_eq!(titles(&ui), ["b.pdf", "عقد جديد.pdf", "a.pdf"]);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn the_tab_goes_along_when_a_later_save_takes_another_name() {
+    on_ui_thread(|| {
+        let folder = Folder::new("save-as-moved");
+        let kept = Rc::new(RefCell::new(None));
+        let (ui, tabs, _) = saving_and_keeping(Limits::attachment(), Rc::clone(&kept));
+        let original = folder.form("a.pdf");
+        tabs.open(original.clone());
+        tabs.set_reopen(true);
+        settle(ui.window());
+        fill(&ui, "Sara");
+        // A plain save leaves the tab with the file that was opened.
+        ui.invoke_organize_save(false, false);
+        settle(ui.window());
+        assert_eq!((titles(&ui), tabs.path()), (vec!["a.pdf".to_string()], Some(original.clone())));
+
+        let chosen = folder.0.join("y.pdf");
+        tabs.save_as(&original, chosen.clone());
+        settle(ui.window());
+        assert_eq!(titles(&ui), ["y.pdf"]);
+        assert_eq!(*kept.borrow(), Some((vec![chosen.clone()], 0)));
+        std::fs::write(chosen.with_extension("changed"), "").unwrap();
+        let next = folder.0.join("y.next.pdf");
+        ui.invoke_organize_save(false, false);
+        settle(ui.window());
+        assert_eq!(name_in(&std::fs::read(&next).unwrap()), "Sara");
+        assert_eq!(titles(&ui), ["y.next.pdf"]);
+        assert_eq!(ui.get_doc_title(), "y.next.pdf");
+        assert_eq!(tabs.path(), Some(next.clone()));
+        assert_eq!(*kept.borrow(), Some((vec![next.clone()], 0)));
+        let _ = ui.hide();
+
+        // The next start opens that file, with what was saved.
+        let (ui, tabs, _) = saving(Limits::attachment());
+        let (paths, current) = kept.borrow().clone().unwrap();
+        tabs.restore(paths, current);
+        settle(ui.window());
+        assert_eq!(titles(&ui), ["y.next.pdf"]);
+        assert_eq!(tabs.path(), Some(next));
+        assert!(!ui.get_dirty() && ui.get_error_text().is_empty());
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_name_taken_while_the_question_is_open_is_not_replaced() {
+    on_ui_thread(|| {
+        let folder = Folder::new("save-as-taken");
+        let (ui, tabs, _) = saving(Limits::attachment());
+        let file = folder.file("a.pdf", &sample_form::bytes(false, 2));
+        tabs.open(file.clone());
+        settle(ui.window());
+        fill(&ui, "Sara");
+        ui.invoke_finish_typing();
+        ui.set_save_compact(true);
+        let marks = ui.global::<Markup>();
+        let chosen = folder.0.join("b.pdf");
+        tabs.save_as(&file, chosen.clone());
+        settle(ui.window());
+        assert!(!marks.get_question().is_empty());
+        std::fs::write(&chosen, "another program").unwrap();
+        marks.invoke_answer(1);
+        settle(ui.window());
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"another program");
+        assert_eq!(ui.get_error_text(), "Taken");
+        assert!(ui.get_dirty());
+        assert_eq!(titles(&ui), ["a.pdf"]);
         let _ = ui.hide();
     });
 }
