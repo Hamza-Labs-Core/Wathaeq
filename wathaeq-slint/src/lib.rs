@@ -2289,15 +2289,15 @@ fn new_window_inner_with_spawner(
     // The query the rows were last filtered for: the in-document search row finds it.
     let query = Rc::new(RefCell::new(slint::SharedString::new()));
     let last = Rc::clone(&query);
+    let weak = win.as_weak();
     win.on_filter_commands(move |items, text, organize, can_save| {
         *last.borrow_mut() = text.clone();
-        Rc::new(VecModel::from(palette_rows(
-            items.iter(),
-            &text,
-            organize,
-            can_save,
-        )))
-        .into()
+        let mut rows = palette_rows(items.iter(), &text, organize, can_save);
+        // Without a file there is nothing to search in, and Return takes the first row.
+        if weak.upgrade().is_some_and(|w| w.get_pages() == 0) {
+            rows.retain(|row| row.id != FIND_QUERY);
+        }
+        Rc::new(VecModel::from(rows)).into()
     });
     let weak = win.as_weak();
     win.on_command(move |id| {
