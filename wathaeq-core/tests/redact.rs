@@ -152,7 +152,7 @@ fn words_are_taken_out_and_the_rest_stays_where_it_was() {
     for (t, r) in &after {
         let old = before
             .iter()
-            .any(|(b, q)| b == t && (q.x - r.x).abs() < 0.05);
+            .any(|(b, q)| b == t && (q.x - r.x).abs() < 0.55);
         assert!(old, "{t} moved to {}", r.x);
     }
     assert!(has(&new.bytes, "0 g"), "a box in its place");
@@ -187,8 +187,9 @@ fn every_way_to_show_text_keeps_its_place() {
     assert_eq!(kept.len(), after.len());
     for (a, b) in kept.iter().zip(&after) {
         assert_eq!(a.0, b.0);
+        // What follows a gap begins on a whole point.
         assert!(
-            (a.1.x - b.1.x).abs() < 0.1 && (a.1.y - b.1.y).abs() < 0.1,
+            (a.1.x - b.1.x).abs() < 0.55 && (a.1.y - b.1.y).abs() < 0.1,
             "{a:?} {b:?}"
         );
     }
@@ -361,8 +362,10 @@ fn comments_with_their_replies_and_fields_with_their_values_go() {
     let new = redact(&base, &[area]);
     assert_eq!((new.counts.comments, new.counts.fields), (1, 2));
     assert!(!has(&new.bytes, "SECRET"));
-    // A field that is also shown somewhere else keeps its value.
-    assert!(has(&new.bytes, "shared") && has(&new.bytes, "other"));
+    // A field that is also shown somewhere else is empty there.
+    assert_eq!(new.counts.emptied, 1);
+    assert!(!has(&new.bytes, "shared") && has(&new.bytes, "other"));
+    assert!(has(&new.bytes, "(two)"), "the field itself stays");
     let doc = open(&new.bytes);
     let raw = &doc.raw_pdf().pages()[0];
     assert_eq!(
@@ -528,4 +531,304 @@ fn a_page_with_loose_brackets_keeps_its_box_in_place() {
 fn is_page(s: &Stream<'_>) -> bool {
     s.decoded_data()
         .is_ok_and(|d| d.starts_with(b"q\nq\n2 0 0 2 0 0 cm"))
+}
+
+/// What the first page draws.
+fn content(bytes: &[u8]) -> String {
+    let doc = open(bytes);
+    let content = doc.raw_pdf().pages()[0].page_stream().unwrap().to_vec();
+    String::from_utf8_lossy(&content).into_owned()
+}
+
+fn area(x: f32, y: f32, w: f32, h: f32) -> RedactArea {
+    RedactArea {
+        page: 0,
+        rect: Rect { x, y, w, h },
+    }
+}
+
+/// The page with `make(word)`, without the `wide` points from 40 on.
+fn without(make: &dyn Fn(&str) -> String, word: &str, wide: f32) -> String {
+    let base = pdf(&[
+        CATALOG.to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources \
+         << /Font << /F1 5 0 R /F3 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>"
+            .into(),
+        stream("", &make(word)),
+        FONT.into(),
+    ]);
+    let new = redact(&base, &[area(40.0, 89.0, wide, 14.0)]);
+    let content = content(&new.bytes);
+    for part in ["SE", "ALI", "lit", "fil"] {
+        assert!(!content.contains(part), "{content}");
+    }
+    assert!(text_of(&new.bytes).contains("after"), "{content}");
+    content
+}
+
+fn text_of(bytes: &[u8]) -> String {
+    text(bytes, 0)
+}
+
+#[test]
+fn two_words_under_the_same_box_leave_the_same_page() {
+    type Make = dyn Fn(&str) -> String;
+    let each = |word: &str, one: &dyn Fn(usize, char) -> String| -> String {
+        word.chars().enumerate().map(|(i, c)| one(i, c)).collect()
+    };
+    let ways: [(&str, Box<Make>); 7] = [
+        // One string, with what follows placed by itself.
+        (
+            "string",
+            Box::new(|w| format!("BT /F1 10 Tf 40 200 Td ({w}) Tj 80 0 Td (after) Tj ET")),
+        ),
+        // Adjusted between the letters.
+        (
+            "adjusted",
+            Box::new(|w| {
+                let letters: Vec<String> = w.chars().map(|c| format!("({c})")).collect();
+                let all = letters.join(" 12.5 ");
+                format!("BT /F1 10 Tf 40 200 Td [{all}] TJ 80 0 Td (after) Tj ET")
+            }),
+        ),
+        // Each letter goes to its own place.
+        (
+            "moves",
+            Box::new(move |w| {
+                let letters = each(w, &|i, c| {
+                    format!("{} 0 Td ({c}) Tj ", if i == 0 { 0.0 } else { 6.1 })
+                });
+                let back = 6.1 * (w.len() - 1) as f64;
+                format!(
+                    "BT /F1 10 Tf 40 200 Td {letters} {} 0 Td (after) Tj ET",
+                    80.0 - back
+                )
+            }),
+        ),
+        // Each letter is a block of its own, with its own settings.
+        (
+            "blocks",
+            Box::new(move |w| {
+                let letters = each(w, &|i, c| {
+                    format!(
+                        "q 0 0 1 rg /P << /MCID {i} >> BDC BT /F1 10 Tf 1 0 0 1 {} 200 Tm ({c}) Tj ET EMC Q\n",
+                        40 + 7 * i
+                    )
+                });
+                format!("{letters} BT /F1 10 Tf 120 200 Td (after) Tj ET")
+            }),
+        ),
+        // The page moves for each of them.
+        (
+            "places",
+            Box::new(move |w| {
+                let letters = each(w, &|i, c| {
+                    format!(
+                        "q 1 0 0 1 {} 200 cm BT /F1 10 Tf ({c}) Tj ET Q\n",
+                        40 + 7 * i
+                    )
+                });
+                format!("{letters} q 1 0 0 1 120 200 cm BT /F1 10 Tf (after) Tj ET Q")
+            }),
+        ),
+        // The same without going back.
+        (
+            "steps",
+            Box::new(move |w| {
+                let letters = each(w, &|_, c| {
+                    format!("BT /F1 10 Tf 0 g ({c}) Tj ET 1 0 0 1 7 0 cm\n")
+                });
+                let left = 80 - 7 * w.len();
+                format!(
+                    "1 0 0 1 40 200 cm {letters} 1 0 0 1 {left} 0 cm BT /F1 10 Tf (after) Tj ET"
+                )
+            }),
+        ),
+        (
+            "lines",
+            Box::new(|w| {
+                format!("BT /F1 10 Tf 20 TL 40 220 Td (top) Tj ({w}) ' 80 0 Td (after) Tj ET")
+            }),
+        ),
+    ];
+    for (name, make) in &ways {
+        let one = without(make, "SECRET", 60.0);
+        for other in ["ALI", "SEVEN", "S"] {
+            assert_eq!(one, without(make, other, 60.0), "{name}: {other}");
+        }
+    }
+}
+
+#[test]
+fn letters_of_another_width_do_not_show_in_what_follows() {
+    // Both are 7.22 wide in all, but not their letters.
+    let make: &dyn Fn(&str) -> String =
+        &|w| format!("BT /F3 10 Tf 40.6 200 Td ({w}) Tj ( after) Tj ET");
+    let one = without(make, "lit", 7.0);
+    assert_eq!(one, without(make, "fil", 7.0), "{one}");
+    // The place of the next word says no more than the box does.
+    let x = one.split(" Tm").next().unwrap().rsplit(' ').nth(1).unwrap();
+    assert!(x.parse::<f64>().unwrap().fract() == 0.0, "{one}");
+}
+
+#[test]
+fn the_widths_of_removed_letters_do_not_stay() {
+    let base = one_page(
+        "BT /F1 10 Tf 40 200 Td (Name: SECRET end) Tj ET",
+        "",
+        "",
+        &[],
+    );
+    let content = content(&redact(&base, &[letters(6, 6, 91.0)]).bytes);
+    for list in content.split('[').skip(1) {
+        let list = list.split(']').next().unwrap();
+        assert!(
+            list.split_whitespace().all(|w| w.parse::<f64>().is_err()),
+            "{content}"
+        );
+    }
+    assert!(
+        !content.contains("3600") && !content.contains("-600"),
+        "{content}"
+    );
+}
+
+#[test]
+fn what_the_file_keeps_beside_its_pages_goes() {
+    let base = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 6 0 R \
+         /Metadata 8 0 R /Lang (en) /OpenAction << /S /JavaScript /JS (SECRET1) >> \
+         /Dests << /SECRET2 [3 0 R /Fit] >> \
+         /Names << /JavaScript << /Names [(a) << /S /JavaScript /JS (SECRET3) >>] >> \
+         /Dests << /Names [(SECRET4) [3 0 R /XYZ 0 0 0]] >> >> /AcroForm << /Fields [] /XFA (SECRET5) >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /StructParents 0 \
+         /AA << /O << /S /JavaScript /JS (SECRET6) >> >> /Annots [9 0 R 10 0 R] \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .into(),
+        stream("", "/Span << /MCID 0 >> BDC BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET EMC"),
+        FONT.into(),
+        "<< /Type /StructTreeRoot /K 7 0 R >>".into(),
+        "<< /Type /StructElem /S /Span /P 6 0 R /Pg 3 0 R /K 0 /Alt (SECRET7) /ActualText (HIDDEN) >>"
+            .into(),
+        stream("/Type /Metadata /Subtype /XML", "<x>SECRET8</x>"),
+        "<< /Type /Annot /Subtype /Link /Rect [300 10 380 30] /Dest (SECRET4) /StructParent 1 >>"
+            .into(),
+        "<< /Type /Annot /Subtype /Link /Rect [300 40 380 60] \
+         /A << /S /GoTo /D /SECRET2 /Next << /S /JavaScript /JS (SECRET9) >> >> >>"
+            .into(),
+        "<< /Title (SECRET0) >>".into(),
+    ]);
+    let base = String::from_utf8(base).unwrap();
+    let base = base.replace("/Root 1 0 R", "/Root 1 0 R /Info 11 0 R");
+    let new = redact(base.as_bytes(), &[letters(0, 6, 91.0)]);
+    assert!(!has(&new.bytes, "SECRET") && !has(&new.bytes, "HIDDEN"));
+    assert!(!has(&new.bytes, "StructElem") && has(&new.bytes, "/Lang"));
+    // The links still go where they went.
+    let doc = open(&new.bytes);
+    let annots = doc.raw_pdf().pages()[0]
+        .raw()
+        .get::<Array<'_>>(b"Annots")
+        .unwrap();
+    let links: Vec<Dict<'_>> = annots.iter::<Dict<'_>>().collect();
+    assert!(links[0].get::<Array<'_>>(b"Dest").is_some());
+    let action = links[1].get::<Dict<'_>>(b"A").unwrap();
+    assert!(action.get::<Array<'_>>(b"D").is_some());
+}
+
+#[test]
+fn a_marked_pattern_goes() {
+    let tile = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 80 20] /XStep 80 \
+         /YStep 20 /Resources << /Font << /F1 5 0 R >> >>",
+        "BT /F1 10 Tf 0 5 Td (SECRET) Tj ET",
+    );
+    let lists = "/Pattern << /P1 6 0 R >>";
+    let fill = "/Pattern cs /P1 scn 40 195 80 20 re f";
+    let marked = [area(30.0, 75.0, 110.0, 40.0)];
+    let base = one_page(fill, lists, "", std::slice::from_ref(&tile));
+    let new = redact(&base, &marked);
+    assert!(!has(&new.bytes, "SECRET") && !new.elsewhere);
+    assert_eq!(new.counts.drawings, 1);
+    // Also used where nothing is marked.
+    let base = one_page(&format!("{fill} 40 20 80 20 re f"), lists, "", &[tile]);
+    let new = redact(&base, &marked);
+    assert!(has(&new.bytes, "SECRET") && new.elsewhere, "and it says so");
+}
+
+#[test]
+fn a_bar_that_ends_in_a_mark_and_a_gradient_do_not_stay() {
+    let shading = "/Shading << /Sh1 << /ShadingType 2 /ColorSpace /DeviceGray \
+                   /Coords [100 0 133 0] /Function \
+                   << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >>";
+    let mark = [area(30.0, 50.0, 120.0, 60.0)];
+    let base = one_page(
+        "40 100 20 137 re f q 100 200 33 20 re W n /Sh1 sh Q",
+        shading,
+        "",
+        &[],
+    );
+    let new = redact(&base, &mark);
+    assert!(
+        !has(&new.bytes, "20 137 re") && !has(&new.bytes, "/Sh1") && !has(&new.bytes, "33 20 re")
+    );
+    assert_eq!((new.counts.drawings, new.counts.whole_drawings), (2, 1));
+    // A background goes on on every side, so it tells nothing, but the report must know.
+    let base = one_page("0.9 g 0 0 400 300 re f /Sh1 sh", shading, "", &[]);
+    let new = redact(&base, &mark);
+    assert_eq!((new.counts.drawings, new.counts.through), (0, 2));
+    assert!(has(&new.bytes, "/Sh1 sh"));
+}
+
+#[test]
+fn what_a_cropped_page_hides_goes_as_well() {
+    let content =
+        "BT /F1 10 Tf 40 200 Td (SECRET kept) Tj ET BT /F1 10 Tf 40 280 Td (BEYOND) Tj ET \
+                   40 285 10 5 re f q 20 0 0 10 200 285 cm /Im Do Q";
+    let image = stream(
+        "/Type /XObject /Subtype /Image /Width 4 /Height 1 /ColorSpace /DeviceGray \
+         /BitsPerComponent 8",
+        "WXYZ",
+    );
+    let note = "<< /Type /Annot /Subtype /Text /Rect [350 280 370 295] /Contents (AWAY) >>";
+    let base = one_page(
+        content,
+        "/XObject << /Im 6 0 R >>",
+        "/CropBox [20 20 380 260] /Annots [7 0 R]",
+        &[image, note.into()],
+    );
+    // The page is shown from its own corner, 20 to the right and 40 further down.
+    let new = redact(&base, &[area(20.0, 51.0, 36.0, 12.0)]);
+    assert_eq!((new.counts.letters, new.counts.outside), (6, 6 + 3));
+    for word in ["SECRET", "BEYOND", "WXYZ", "AWAY"] {
+        assert!(!has(&new.bytes, word), "{word}");
+    }
+    assert_eq!(text_of(&new.bytes).trim(), "kept");
+}
+
+#[test]
+fn arabic_text_of_the_file_itself_is_taken_out() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/samples/agreement-ar.pdf");
+    let base = std::fs::read(path).unwrap();
+    let doc = open(&base);
+    let page = doc.page_text(0).unwrap();
+    let word = "\u{62a}\u{648}\u{642}\u{64a}\u{639}";
+    let times = page.text.matches(word).count();
+    let start = page.text.find(word).unwrap();
+    let areas: Vec<RedactArea> = page
+        .selection_rects(start..start + word.len())
+        .into_iter()
+        .map(|r| area(r.x, r.y + 0.1 * r.h, r.w, 0.8 * r.h))
+        .collect();
+    assert!(!areas.is_empty());
+    let new = redact(&base, &areas);
+    assert!(new.counts.letters > 0);
+    let after = text_of(&new.bytes);
+    assert_eq!(after.matches(word).count(), times - 1);
+    // The words around it are still in order.
+    let line = page.text[..start].rsplit('\n').next().unwrap().trim();
+    assert!(after.contains(line), "{line:?} in {after}");
 }

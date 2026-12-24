@@ -3,11 +3,15 @@
 //!
 //! The result is a new file. The letters, pictures and drawings in the areas are taken out of the
 //! page contents, comments and form fields that reach into them are removed, and a black box is
-//! drawn in their place. The file is then written anew, so no earlier version of it stays inside.
+//! drawn in their place. What the file keeps besides its pages and could repeat them (document
+//! information, the reading structure, scripts, names of places) is left out. The file is then
+//! written anew, so no earlier version of it stays inside.
 //! Before it is given back, the pages are read again: nothing may be left in an area, and what
 //! was beside it must still be where it was.
 
 mod content;
+mod scrub;
+mod tidy;
 
 use crate::document::{Document, Rect};
 use crate::limits::Limits;
@@ -54,6 +58,12 @@ pub struct Counts {
     pub comments: usize,
     /// Form fields.
     pub fields: usize,
+    /// Form fields with a box in another place, which is empty now.
+    pub emptied: usize,
+    /// Things on the marked pages that lie outside the part that is shown.
+    pub outside: usize,
+    /// Surfaces and lines that run through a marked area and stay as they are.
+    pub through: usize,
 }
 
 /// A document without what was marked.
@@ -151,6 +161,7 @@ impl EditSession {
             change.erase_page(page, areas)?;
         }
         change.tidy_other_pages(&marked)?;
+        change.leave_out()?;
         let removed = change.prints();
         let counts = change.counts;
         let bytes = change.write()?;
@@ -194,6 +205,7 @@ fn check_page(old: &Document, new: &Document, page: usize, areas: &[Area]) -> Ou
         let raw = pages.get(page)?;
         let mut seen = Seen {
             areas,
+            visible: shown_part(raw),
             letters: Vec::new(),
         };
         look(
@@ -209,10 +221,12 @@ fn check_page(old: &Document, new: &Document, page: usize, areas: &[Area]) -> Ou
     };
     let kept: Vec<_> = before.iter().filter(|l| !l.3).collect();
     let same = kept.len() == after.len()
-        && kept
-            .iter()
-            .zip(&after)
-            .all(|(a, b)| a.0 == b.0 && !b.3 && a.1.distance(b.1) <= 0.05 + a.2.abs() * 0.01);
+        && kept.iter().zip(&after).all(|(a, b)| {
+            // What follows a gap moves to a whole point.
+            let near = 0.55 + a.2.abs() * 0.01;
+            let moved = a.1 - b.1;
+            a.0 == b.0 && moved.x.abs() <= near && moved.y.abs() <= near
+        });
     if same {
         Ok(())
     } else {
@@ -220,8 +234,51 @@ fn check_page(old: &Document, new: &Document, page: usize, areas: &[Area]) -> Ou
     }
 }
 
+/// The part of the page that is shown.
+fn shown_part(page: &hayro_syntax::page::Page<'_>) -> Area {
+    let r = page.intersected_crop_box();
+    if r.width() > 0.0 && r.height() > 0.0 {
+        Area::new(r.x0, r.y0, r.x1, r.y1)
+    } else {
+        Area::new(-1e7, -1e7, 1e7, 1e7)
+    }
+}
+
+/// The black boxes. The marks of words end where their letters do, which would tell their width
+/// exactly, so the boxes end on whole points, and those that touch become one.
+fn boxes(areas: &[Area]) -> Vec<Area> {
+    let mut boxes: Vec<Area> = Vec::new();
+    let mut sorted: Vec<Area> = areas
+        .iter()
+        .map(|r| {
+            let (x0, y0) = (r.x0.round(), r.y0.round());
+            Area::new(
+                x0,
+                y0,
+                r.x1.round().max(x0 + 1.0),
+                r.y1.round().max(y0 + 1.0),
+            )
+        })
+        .collect();
+    sorted.sort_by(|a, b| a.y0.total_cmp(&b.y0).then(a.x0.total_cmp(&b.x0)));
+    for r in sorted {
+        match boxes.last_mut() {
+            Some(last) if last.y0 == r.y0 && last.y1 == r.y1 && r.x0 - last.x1 <= 2.0 => {
+                last.x1 = last.x1.max(r.x1);
+            }
+            _ => boxes.push(r),
+        }
+    }
+    boxes
+}
+
 fn print(s: &Stream<'_>) -> [u8; 32] {
     Sha256::digest(s.raw_data()).into()
+}
+
+/// A box of a form, on its own or together with its field.
+fn is_widget(dict: &PdfVal) -> bool {
+    dict.dict_get(b"Subtype") == Some(&PdfVal::name(b"Widget")) || dict.dict_get(b"Rect").is_some()
 }
 
 /// One revision that takes things out.
@@ -234,6 +291,7 @@ struct Change<'a> {
     updates: BTreeMap<u32, PdfVal>,
     gens: std::collections::HashMap<u32, u16>,
     removed: BTreeSet<u32>,
+    unused: BTreeSet<u32>,
     counts: Counts,
     names: usize,
 }
@@ -251,6 +309,7 @@ impl<'a> Change<'a> {
             gens: info.obj_gens.clone(),
             info,
             removed: BTreeSet::new(),
+            unused: BTreeSet::new(),
             counts: Counts::default(),
             names: 0,
         })
@@ -306,11 +365,14 @@ impl<'a> Change<'a> {
             limits: self.limits,
             page,
             areas,
+            visible: shown_part(raw),
             builder: &mut self.builder,
             counts: &mut self.counts,
             removed: &mut self.removed,
+            unused: &mut self.unused,
             refused: &refused,
             names: self.names,
+            line: None,
         };
         let changed = eraser.erase(data, res, &State::default(), 0)?;
         let resources = match &changed {
@@ -319,26 +381,16 @@ impl<'a> Change<'a> {
         };
         self.names = eraser.names;
 
-        let mut dict = convert_dict_preserving_refs(
-            raw.raw(),
-            self.limits.max_depth,
-            // A small picture of the page, and notes other apps keep about it.
-            &[b"Thumb", b"PieceInfo", b"Metadata", b"StructParents"],
-        )?;
+        let mut dict = convert_dict_preserving_refs(raw.raw(), self.limits.max_depth, &[])?;
+        scrub::page(&mut dict);
         let mut content = b"q\n".to_vec();
         match changed {
             Some(changed) => content.extend(changed.content),
             None => content.extend(balanced(data, self.limits)?),
         }
         content.extend_from_slice(b"\nQ\nq 0 g\n");
-        for r in areas {
-            let line = format!(
-                "{:.3} {:.3} {:.3} {:.3} re\n",
-                r.x0,
-                r.y0,
-                r.width(),
-                r.height()
-            );
+        for r in boxes(areas) {
+            let line = format!("{} {} {} {} re\n", r.x0, r.y0, r.width(), r.height());
             content.extend_from_slice(line.as_bytes());
         }
         content.extend_from_slice(b"f\nQ\n");
@@ -359,7 +411,9 @@ impl<'a> Change<'a> {
         let Some(annots) = raw.raw().get::<Array<'_>>(b"Annots") else {
             return Ok(());
         };
+        let visible = shown_part(raw);
         let mut hit = BTreeSet::new();
+        let mut outside = BTreeSet::new();
         let mut items = Vec::new();
         for (index, item) in annots.raw_iter().enumerate() {
             let annot = match &item {
@@ -371,8 +425,13 @@ impl<'a> Change<'a> {
             let rect = annot.as_ref().and_then(|a| a.get::<[f64; 4]>(b"Rect"));
             if let Some(r) = rect.filter(|_| kind.as_deref() != Some(b"Popup")) {
                 let r = Area::from_points((r[0], r[1]), (r[2], r[3]));
+                // One without a size is never shown, and only holds a signature.
+                let sized = r.width() > 0.0 && r.height() > 0.0;
                 if areas.iter().any(|a| overlap(&r, a)) {
                     hit.insert(index);
+                } else if sized && !overlap(&r, &visible) {
+                    hit.insert(index);
+                    outside.insert(index);
                 }
             }
             let widget = kind.as_deref() == Some(b"Widget");
@@ -387,18 +446,32 @@ impl<'a> Change<'a> {
         let all = with_followers(self.doc, page, &hit);
         let mut kept = Vec::new();
         let mut fields = Vec::new();
+        let mut owners = BTreeSet::new();
         for (index, (val, widget)) in items.into_iter().enumerate() {
             if !all.contains(&index) {
                 kept.push(val);
                 continue;
             }
-            if widget {
+            if outside.contains(&index) {
+                self.counts.outside += 1;
+            } else if widget {
                 self.counts.fields += 1;
             } else if hit.contains(&index) {
                 self.counts.comments += 1;
             }
-            if let PdfVal::Ref(n, g) = val {
+            let id = match &val {
+                PdfVal::Ref(n, g) => Some((*n, *g)),
+                val => match val.dict_get(b"Parent") {
+                    Some(PdfVal::Ref(n, g)) if widget => {
+                        owners.insert(self.owner(*n, *g)?);
+                        None
+                    }
+                    _ => None,
+                },
+            };
+            if let Some((n, g)) = id {
                 if widget {
+                    owners.insert(self.owner(n, g)?);
                     fields.push((n, g));
                 } else {
                     self.put(n, g, PdfVal::Null);
@@ -409,7 +482,84 @@ impl<'a> Change<'a> {
         for (n, g) in fields {
             self.erase_field(n, g)?;
         }
-        self.erase_form_copy()
+        for (n, g) in owners {
+            let button = self.is_button(n, g)?;
+            self.counts.emptied += usize::from(self.empty(n, g, button, 0)?);
+        }
+        Ok(())
+    }
+
+    /// The part of the form that holds the value of a box: the field itself, or what is above it.
+    fn owner(&self, mut id: u32, mut gen: u16) -> Outcome<(u32, u16)> {
+        let mut field = None;
+        for _ in 0..self.limits.max_depth {
+            let Some(dict) = self.dict(id, gen)? else {
+                break;
+            };
+            let holds = [b"V".as_slice(), b"DV", b"RV"]
+                .iter()
+                .any(|k| dict.dict_get(k).is_some());
+            let named = dict.dict_get(b"T").is_some();
+            if holds && field.is_some() {
+                return Ok((id, gen));
+            }
+            if named && field.is_none() {
+                field = Some((id, gen));
+                if holds {
+                    break;
+                }
+            }
+            match dict.dict_get(b"Parent") {
+                Some(PdfVal::Ref(n, g)) => (id, gen) = (*n, *g),
+                _ => break,
+            }
+        }
+        Ok(field.unwrap_or((id, gen)))
+    }
+
+    fn is_button(&self, mut id: u32, mut gen: u16) -> Outcome<bool> {
+        for _ in 0..self.limits.max_depth {
+            let Some(dict) = self.dict(id, gen)? else {
+                break;
+            };
+            if let Some(kind) = dict.dict_get(b"FT") {
+                return Ok(*kind == PdfVal::name(b"Btn"));
+            }
+            match dict.dict_get(b"Parent") {
+                Some(PdfVal::Ref(n, g)) => (id, gen) = (*n, *g),
+                _ => break,
+            }
+        }
+        Ok(false)
+    }
+
+    /// Takes the value out of what is left of a field. True when it still has a box.
+    fn empty(&mut self, id: u32, gen: u16, button: bool, depth: usize) -> Outcome<bool> {
+        if depth > self.limits.max_depth {
+            return Err(Error::BudgetExceeded("a form with too many levels".into()).into());
+        }
+        let Some(mut dict) = self.dict(id, gen)? else {
+            return Ok(false);
+        };
+        for key in [b"V".as_slice(), b"DV", b"RV", b"I"] {
+            dict.dict_remove(key);
+        }
+        let mut boxes = is_widget(&dict);
+        if boxes && button {
+            if dict.dict_get(b"AS").is_some() {
+                dict.dict_set(b"AS", PdfVal::name(b"Off"));
+            }
+        } else if boxes {
+            dict.dict_remove(b"AP");
+        }
+        let kids = self.without(dict.dict_get(b"Kids"), id)?;
+        self.put(id, gen, dict);
+        for kid in kids {
+            if let PdfVal::Ref(n, g) = kid {
+                boxes |= self.empty(n, g, button, depth + 1)?;
+            }
+        }
+        Ok(boxes)
     }
 
     /// Removes one box of a form, and the field with its value when that was its last box.
@@ -447,14 +597,48 @@ impl<'a> Change<'a> {
         self.put_form(at, form)
     }
 
-    /// Some forms keep all values a second time, in a form of their own.
-    fn erase_form_copy(&mut self) -> Outcome<()> {
-        if self.counts.fields == 0 {
-            return Ok(());
-        }
+    /// What is not on the pages: see [`scrub`].
+    fn leave_out(&mut self) -> Outcome<()> {
+        // Some forms keep all values a second time, in a form of their own.
         if let Some((at, mut form)) = self.form()? {
             if form.dict_remove(b"XFA").is_some() {
                 self.put_form(at, form)?;
+            }
+        }
+        let root = self.xref().root_id();
+        let gen = checked_pdf_gen(root.gen_number)?;
+        if let Some(mut dict) = self.dict(root.obj_number, gen)? {
+            let names = match dict.dict_get(b"Names") {
+                Some(PdfVal::Ref(n, g)) => self.dict(*n, *g)?,
+                other => other.cloned(),
+            };
+            scrub::catalog(&mut dict, names);
+            self.put(root.obj_number, gen, dict);
+        }
+        if let Some(info) = self.info.info_ref {
+            let gen = checked_pdf_gen(info.gen_number)?;
+            self.put(info.obj_number, gen, PdfVal::Dict(Vec::new()));
+        }
+        let places = scrub::Places::read(self.xref(), self.limits)?;
+        let ids: Vec<(u32, u16)> = self.info.obj_gens.iter().map(|(n, g)| (*n, *g)).collect();
+        for (id, gen) in ids {
+            let mut val = match self.updates.get(&id) {
+                Some(val) => val.clone(),
+                None => {
+                    let at = ObjectIdentifier::new(id, i32::from(gen));
+                    match self.xref().get::<Object<'_>>(at) {
+                        Some(o @ (Object::Dict(_) | Object::Array(_))) => {
+                            let depth = self.limits.max_depth;
+                            convert_maybe_ref_preserving(MaybeRef::NotRef(o), 0, depth)?
+                        }
+                        _ => continue,
+                    }
+                }
+            };
+            if scrub::is_script(&val) {
+                self.put(id, gen, PdfVal::Null);
+            } else if scrub::scrub(&mut val, &places) {
+                self.put(id, gen, val);
             }
         }
         Ok(())
@@ -512,7 +696,8 @@ impl<'a> Change<'a> {
     /// Pages often share one list of pictures. A page that lists a removed one without showing it
     /// would keep it in the file.
     fn tidy_other_pages(&mut self, marked: &BTreeMap<usize, Vec<Area>>) -> Outcome<()> {
-        if self.removed.is_empty() {
+        let gone: BTreeSet<u32> = self.removed.union(&self.unused).copied().collect();
+        if gone.is_empty() {
             return Ok(());
         }
         for page in 0..self.doc.page_count() {
@@ -522,8 +707,7 @@ impl<'a> Change<'a> {
             let (raw, (id, gen)) = self.page(page)?;
             let data = raw.page_stream().unwrap_or_default();
             // A page that is too long to be read stays as it is, and the check at the end says so.
-            let Ok(Some(resources)) = tidied(data, raw.resources(), &self.removed, self.limits)
-            else {
+            let Ok(Some(resources)) = tidied(data, raw.resources(), &gone, self.limits) else {
                 continue;
             };
             if let Some(mut dict) = self.dict(id, gen)? {

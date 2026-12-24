@@ -13,6 +13,7 @@
 #![deny(unsafe_code)]
 
 mod close;
+mod data;
 mod forms;
 mod layout;
 mod markup;
@@ -26,6 +27,7 @@ mod selection;
 mod shared;
 mod sign;
 mod tabs;
+pub use data::data_folder;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
