@@ -349,6 +349,16 @@ fn higher_than_page(rtl: bool) -> String {
     .into()
 }
 
+/// The same when the lines are short because the text begins near the side of the page.
+fn higher_beside_edge(rtl: bool) -> String {
+    if rtl {
+        "النص أطول من الصفحة لأن أسطره قصيرة هنا. ابدأه أبعد عن حافة الصفحة، أو صغّر حجمه أو اختصره."
+    } else {
+        "The text is taller than the page, because its lines are short here. Begin it further from the edge, make it smaller or shorten it."
+    }
+    .into()
+}
+
 /// Said when the file does not take the words.
 pub(crate) fn failure(err: &Error, rtl: bool) -> String {
     if rtl {
@@ -362,10 +372,22 @@ pub(crate) fn failure(err: &Error, rtl: bool) -> String {
 /// field is still open.
 pub(crate) fn is_stuck(win: &ViewerWindow) -> bool {
     let ui = win.global::<Writing>();
-    ui.get_open() && {
-        win.invoke_finish_typing();
-        ui.get_open()
+    // Then nobody can see the field to help it. It comes to the last page, once.
+    let lost = ui.get_page() >= win.get_pages();
+    if ui.get_open() {
+        ui.invoke_finish(false);
     }
+    ui.get_open() && !lost
+}
+
+/// Before the pages change: put what is being typed in its place. False when that is not possible
+/// and the pages have to stay as they are.
+pub(crate) fn make_way(win: &ViewerWindow) -> bool {
+    if is_stuck(win) {
+        return false;
+    }
+    super::bookmarks::settle(win);
+    true
 }
 
 /// Show the size and colour of the selected text in the bar.
@@ -463,6 +485,7 @@ fn open(desk: &Desk, win: &ViewerWindow, place: Place, text: &str) {
     stand(desk, win, place);
     let ui = win.global::<Writing>();
     ui.set_draft(text.into());
+    ui.set_refused("".into());
     ui.set_open(true);
 }
 
@@ -543,15 +566,28 @@ pub(crate) fn finish(desk: &Desk, keyboard: bool) -> bool {
         return true;
     }
     let rtl = win.get_rtl();
+    let mut place = desk.typing.get();
+    let pages = desk.parts.state.try_borrow().map(|s| s.doc.page_count());
+    if let Some(last) = pages.ok().filter(|n| *n > 0 && place.page >= *n) {
+        place.page = last - 1;
+        stand(desk, &win, place);
+    }
     let text = typed_text(&ui.get_draft());
-    let refuse = |problem: String| {
+    let refuse = |mut problem: String| {
+        if keyboard {
+            problem.push_str(if rtl {
+                " اضغط Esc مرة أخرى للخروج دون كتابته."
+            } else {
+                " Press Esc again to leave without it."
+            });
+            ui.set_refused(ui.get_draft());
+        }
         win.set_error_text(problem.into());
         false
     };
     if let Some(problem) = problem(&text, rtl) {
         return refuse(problem);
     }
-    let place = desk.typing.get();
     let old = place
         .id
         .and_then(|id| desk.parts.state.borrow_mut().typed(id));
@@ -571,9 +607,14 @@ pub(crate) fn finish(desk: &Desk, keyboard: bool) -> bool {
             let right = right_to_left(&text, rtl);
             let seen = desk.parts.state.borrow().seen_size(place.page);
             let (wide, high) = seen.unwrap_or((NARROWEST, f32::MAX));
-            let (w, h) = measured(&text, size, limit(place, wide, right));
+            let room = limit(place, wide, right);
+            let (w, h) = measured(&text, size, room);
             if h > high + 0.5 {
-                return refuse(higher_than_page(rtl));
+                return refuse(if room < wide / 2.0 {
+                    higher_beside_edge(rtl)
+                } else {
+                    higher_than_page(rtl)
+                });
             }
             let to = Rect {
                 x: if right { place.right - w } else { place.left },
@@ -670,6 +711,15 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>) {
     });
     let d = Rc::clone(desk);
     ui.on_restyle(move || restyle(&d));
+    let weak = win.as_weak();
+    ui.on_leave(move || {
+        if let Some(win) = weak.upgrade() {
+            let ui = win.global::<Writing>();
+            ui.set_open(false);
+            ui.set_draft("".into());
+            win.set_error_text("".into());
+        }
+    });
     let d = Rc::clone(desk);
     ui.on_turned(move |from| turned(&d, from.max(0) as u16));
 }

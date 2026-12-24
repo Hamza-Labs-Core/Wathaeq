@@ -619,6 +619,9 @@ export component WathaeqViewer inherits Rectangle {
 
     // The pages can change from here on, so a name being written goes to its title first.
     function organize() {
+        // Words that can't go onto their page yet keep the page where it is.
+        Writing.finish(false);
+        if Writing.open { return; }
         Bookmarks.settle(true);
         root.organize-mode = true;
     }
@@ -761,9 +764,9 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "save" { root.organize-save(root.save-compact, root.allow-decrypt-save); }
         else if id == "undo" { root.organize-undo(); }
         else if id == "redo" { root.organize-redo(); }
-        else if id == "inspector" { root.organize(); root.inspector-open = !root.inspector-open; }
-        else if id == "page-numbers" { root.organize(); root.inspector-open = true; Numbering.wanted = 1; }
-        else if id == "split" { root.organize(); root.inspector-open = true; Splitting.wanted = 1; }
+        else if id == "inspector" { root.organize(); if root.organize-mode { root.inspector-open = !root.inspector-open; } }
+        else if id == "page-numbers" { root.organize(); if root.organize-mode { root.inspector-open = true; Numbering.wanted = 1; } }
+        else if id == "split" { root.organize(); if root.organize-mode { root.inspector-open = true; Splitting.wanted = 1; } }
         else if id == "save-mode" { root.save-compact = !root.save-compact; }
         else if id == "insert-blank" { root.organize-insert-blank(); }
         else if id == "delete-pages" { root.organize-delete(); }

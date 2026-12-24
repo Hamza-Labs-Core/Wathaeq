@@ -35,6 +35,10 @@ export global Writing {
     callback edit();
     // Put the words on the page. True when that was asked for with the keyboard.
     callback finish(bool);
+    // These words could not go onto the page when they were finished with the keyboard.
+    in property <string> refused;
+    // Close the field without them. What was on the page stays as it was.
+    callback leave();
     // The view was turned from this rotation.
     callback turned(int);
     // The size or colour was chosen, also for the selected text.
@@ -114,6 +118,13 @@ export component TypeField inherits Rectangle {
             }
         }
         key-pressed(e) => {
+            if e.text == Key.Escape && Writing.refused != "" && Writing.refused == Writing.draft {
+                if !e.repeat {
+                    Writing.leave();
+                    root.done();
+                }
+                return accept;
+            }
             if e.text == Key.Escape || (e.text == Key.Return && e.modifiers.control) {
                 Writing.finish(true);
                 if !Writing.open { root.done(); }
