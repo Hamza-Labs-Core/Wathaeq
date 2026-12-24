@@ -5689,6 +5689,7 @@ name = "wathaeq-slint"
 version = "0.1.39"
 dependencies = [
  "arboard",
+ "chrono",
  "guide-build",
  "harfrust",
  "i-slint-backend-testing",

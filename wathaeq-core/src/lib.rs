@@ -10,6 +10,9 @@
 
 #![forbid(unsafe_code)]
 
+// First, so that the others have its macro.
+#[macro_use]
+mod pack;
 pub mod document;
 pub mod error;
 pub mod export;
@@ -30,6 +33,8 @@ pub mod preflight;
 mod protect;
 mod reading;
 pub mod redact;
+mod recovery;
+pub use recovery::RecoveryCopy;
 pub mod search;
 pub mod sign_picture;
 pub mod security;

@@ -11,7 +11,7 @@ use crate::limits::Limits;
 use crate::writer::{write_indirect_object, PdfBuilder, PdfVal, RealFormat};
 use aes::cipher::{
     block_padding::{NoPadding, Pkcs7},
-    Block, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
+    Block, BlockDecrypt, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
 };
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::fmt;
@@ -162,6 +162,16 @@ impl Protection {
         })
     }
 
+    /// Opens with `open`, which may be empty, and nobody has the other password.
+    pub(crate) fn with_unknown_owner(open: &str, allowed: Allowed) -> Option<Self> {
+        let owner: String = random::<32>()
+            .ok()?
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Self::new(open, &owner, allowed).ok()
+    }
+
     /// What people with only the password for opening may do.
     pub fn allowed(&self) -> Allowed {
         self.allowed
@@ -248,6 +258,58 @@ impl Protection {
         );
         Ok(out)
     }
+}
+
+packed!(struct Allowed { print, copy, change, comment });
+packed!(struct Protection {
+    key, user, user_key, owner, owner_key, perms, allowed, asks_to_open,
+});
+
+/// Bytes in `/U`, and in `/UE`.
+const USER: usize = 48;
+const USER_KEY: usize = 32;
+
+impl Protection {
+    /// `data` encrypted as in a file. It opens with the password for opening.
+    pub(crate) fn seal(&self, data: &[u8]) -> Result<Vec<u8>> {
+        Ok([self.user.as_slice(), &self.user_key, &self.encrypt(data)?].concat())
+    }
+
+    /// What [`Protection::seal`] got, or `None` if `password` is another one.
+    pub(crate) fn unseal(sealed: &[u8], password: &str) -> Option<Vec<u8>> {
+        let password = prepare(password).ok()?;
+        let (user, rest) = sealed.split_at_checked(USER)?;
+        let (user_key, data) = rest.split_at_checked(USER_KEY)?;
+        let (check, salts) = user.split_at(32);
+        if hash(&password, &salts[..8], &[]) != check {
+            return None;
+        }
+        let wrap = hash(&password, &salts[8..], &[]);
+        let key: [u8; 32] = decrypt_blocks(&wrap, user_key).try_into().ok()?;
+        let (iv, data) = data.split_at_checked(16)?;
+        cbc::Decryptor::<aes::Aes256>::new_from_slices(&key, iv)
+            .ok()?
+            .decrypt_padded_vec_mut::<Pkcs7>(data)
+            .ok()
+    }
+}
+
+/// What [`encrypt_blocks`] was given.
+fn decrypt_blocks(key: &[u8; 32], data: &[u8]) -> Vec<u8> {
+    let cipher = aes::Aes256::new(key.into());
+    let mut out: Vec<u8> = Vec::with_capacity(data.len());
+    for (i, block) in data.as_chunks::<16>().0.iter().enumerate() {
+        let mut block = Block::<aes::Aes256>::clone_from_slice(block);
+        cipher.decrypt_block(&mut block);
+        // Each block but the first was mixed with the encrypted one before it.
+        if let Some(before) = i.checked_sub(1) {
+            for (b, p) in block.iter_mut().zip(&data[before * 16..]) {
+                *b ^= p;
+            }
+        }
+        out.extend_from_slice(&block);
+    }
+    out
 }
 
 fn drop_crypt_filter(dict: &mut Vec<(Vec<u8>, PdfVal)>) {

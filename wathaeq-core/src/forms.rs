@@ -1869,6 +1869,9 @@ impl Entries {
     }
 }
 
+packed!(enum FieldValue { 0: Text { 0: text }, 1: On { 0: widget }, 2: Items { 0: options } });
+packed!(struct Entries { values, font });
+
 /// Write the entered values of `source` into the objects of one revision.
 pub(crate) fn write_entries(
     doc: &Document,

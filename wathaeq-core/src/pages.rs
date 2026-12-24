@@ -1532,20 +1532,21 @@ pub struct EditablePageSummary {
 /// organization, overlays, non-destructive Undo/Redo, and Incremental or Compact/GC saving.
 pub struct EditSession {
     pub(crate) sources: Vec<Arc<Document>>,
-    pub(crate) base_bytes: Vec<u8>,
-    images: Vec<Arc<crate::image_io::DecodedImage>>,
+    /// Shared, because it can be large and copies of a session are made while someone works.
+    pub(crate) base_bytes: Arc<Vec<u8>>,
+    pub(crate) images: Vec<Arc<crate::image_io::DecodedImage>>,
     pub(crate) limits: Limits,
     pub(crate) current: DocumentPatch,
     undo_stack: Vec<DocumentPatch>,
     redo_stack: Vec<DocumentPatch>,
     /// Next unique monotonic `PageSlot::slot_id`.
-    next_slot_id: u64,
+    pub(crate) next_slot_id: u64,
     /// Unique monotonic revision ID of the current state (never reused after undo + branch).
-    revision: u64,
+    pub(crate) revision: u64,
     /// Next unique revision ID to allocate on any new edit.
-    next_revision: u64,
+    pub(crate) next_revision: u64,
     /// Revision ID of the last persisted state (`is_dirty()` compares `revision != saved_revision`).
-    saved_revision: u64,
+    pub(crate) saved_revision: u64,
     /// Stack of revision IDs matching `undo_stack` and `redo_stack`.
     undo_revs: Vec<u64>,
     redo_revs: Vec<u64>,
@@ -1553,7 +1554,7 @@ pub struct EditSession {
     /// A source had to be rebuilt before comments could be added.
     pub(crate) repaired: bool,
     /// Passwords for the files saved from here on, and those of the last one that was saved.
-    protection: Option<Arc<Protection>>,
+    pub(crate) protection: Option<Arc<Protection>>,
     saved_protection: Option<Arc<Protection>>,
 }
 
@@ -1599,7 +1600,7 @@ impl EditSession {
         let existing_labels = read_page_labels(&doc);
         Self {
             sources: vec![doc],
-            base_bytes,
+            base_bytes: Arc::new(base_bytes),
             images: Vec::new(),
             limits,
             current: DocumentPatch {
@@ -1632,7 +1633,7 @@ impl EditSession {
         current.marks = marks;
         Self {
             sources: self.sources.clone(),
-            base_bytes: self.base_bytes.clone(),
+            base_bytes: Arc::clone(&self.base_bytes),
             images: self.images.clone(),
             limits: self.limits,
             current,
@@ -2709,7 +2710,7 @@ impl EditSession {
         self.save_locked(options, None)
     }
 
-    fn save_locked(
+    pub(crate) fn save_locked(
         &self,
         mut options: SaveOptions,
         protection: Option<&Protection>,
@@ -3767,7 +3768,7 @@ impl EditSession {
 
         if updates.is_empty() {
             // No modifications at all — return verbatim bytes!
-            return Ok(self.base_bytes.clone());
+            return Ok(self.base_bytes.to_vec());
         }
 
         let mut obj_gens = base_info.obj_gens;

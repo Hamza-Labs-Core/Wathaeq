@@ -229,7 +229,7 @@ impl Marks {
         self.added.is_empty() && self.changed.is_empty()
     }
 
-    fn sources(&self) -> BTreeSet<usize> {
+    pub(crate) fn sources(&self) -> BTreeSet<usize> {
         self.added
             .iter()
             .map(|a| a.source)
@@ -238,6 +238,19 @@ impl Marks {
             .collect()
     }
 }
+
+packed!(enum MarkKind {
+    0: Highlight {}, 1: Underline {}, 2: StrikeOut {}, 3: Note {}, 4: TextBox {}, 5: Signature {},
+    6: Other {},
+});
+packed!(enum MarkRef { 0: Existing { 0: index }, 1: New { 0: id } });
+packed!(struct NewMark { kind, quads, color, text, author, date });
+packed!(enum ReviewState {
+    0: None {}, 1: Accepted {}, 2: Rejected {}, 3: Cancelled {}, 4: Completed {},
+});
+packed!(struct Added { id, source, page, mark, art, answers, state });
+packed!(struct Change { quad, color, text, date, deleted });
+packed!(struct Marks { added, changed, entries });
 
 /// An annotation read from a source page.
 struct Existing {
@@ -1182,7 +1195,7 @@ impl EditSession {
             ));
         }
         if source == 0 {
-            self.base_bytes = bytes;
+            self.base_bytes = Arc::new(bytes);
         }
         self.sources[source] = rebuilt;
         self.repaired = true;
@@ -1500,7 +1513,7 @@ impl EditSession {
             }
             view.sources[source] = Arc::new(patched);
             if source == 0 {
-                view.base_bytes = bytes;
+                view.base_bytes = Arc::new(bytes);
             }
         }
         Ok(view)
@@ -1524,7 +1537,7 @@ impl EditSession {
 
     /// The saved file when marks are the only change: the original plus one revision.
     pub(crate) fn marks_only_bytes(&self, view: &EditSession) -> Option<Vec<u8>> {
-        self.pages_untouched().then(|| view.base_bytes.clone())
+        self.pages_untouched().then(|| view.base_bytes.to_vec())
     }
 }
 
