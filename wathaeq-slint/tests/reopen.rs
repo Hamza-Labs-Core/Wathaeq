@@ -4,7 +4,7 @@
 //! installer is replaced.
 mod common;
 
-use common::{sample_book, sample_form};
+use common::{press_button, sample_book, sample_form, READING};
 use maktab_kit::print::{
     session::{Config, Printers},
     system::{JobOptions, Printer},
@@ -401,7 +401,7 @@ fn obey(ui: &ViewerWindow, order: &str) {
         "print-change" => ui
             .global::<PrintState>()
             .invoke_write("copies".into(), "2".into()),
-        "print-again" => ui.global::<PrintState>().invoke_print(),
+        "print-again" => press_button(ui.window(), "Print"),
         "print-close" => ui.global::<PrintState>().invoke_close(),
         "check" => ui.invoke_check_updates(),
         "update" => ui.invoke_install_update(),
@@ -1031,6 +1031,8 @@ fn an_update_goes_on_after_a_held_job_is_printed() {
     app.until("a", &["printing=true", HELD]);
     app.tell("a", "update");
     app.until("a", &["notice=[An update is waiting"]);
+    // One click, once the message could be read.
+    std::thread::sleep(READING);
     app.tell("a", "print-again");
     let file = |name: &str| app.root.join(name);
     let (begun, may_end, done) = (file("job-begun"), file("job-may-end"), file("job-done"));

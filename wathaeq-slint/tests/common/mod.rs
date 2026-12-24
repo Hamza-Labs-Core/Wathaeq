@@ -204,6 +204,17 @@ pub fn tick(window: &slint::Window, label: &str) {
     tap(window, at);
 }
 
+/// Click a button, also when a heading or a group has the same name.
+pub fn press_button(window: &slint::Window, label: &str) {
+    let at = find_where(window, label, |role| role == AccessibleRole::Button)
+        .unwrap_or_else(|| panic!("no button labelled {label:?}"));
+    tap(window, at);
+}
+
+/// For this long after a job was held back the print window takes no click: one that was on its
+/// way is no answer to what it says. The Kit waits 0.7 seconds.
+pub const READING: Duration = Duration::from_secs(1);
+
 fn find_where(
     window: &slint::Window,
     label: &str,

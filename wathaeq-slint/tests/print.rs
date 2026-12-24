@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Printing and "Save as PDF" from the viewer. The printers only take notes.
+mod common;
+
+use common::{press_button, READING};
 use i_slint_backend_testing::ElementHandle;
 use maktab_kit::files::{self, Answer};
 use maktab_kit::print::{
@@ -994,13 +997,19 @@ fn the_toolbar_is_not_there_while_the_print_window_is_open() {
 fn a_broken_picture_holds_the_job_back_once() {
     i_slint_backend_testing::init_no_event_loop();
     let words = [
-        (false, "Page 2 has a picture", "Nothing was printed yet"),
-        (true, "في الصفحة 2 صورة", "لم يُطبع شيء بعد"),
+        (
+            false,
+            "Print",
+            "Page 2 has a picture",
+            "Nothing was printed yet",
+        ),
+        (true, "طباعة", "في الصفحة 2 صورة", "لم يُطبع شيء بعد"),
     ];
-    for (jobs, (arabic, note, held)) in words.into_iter().enumerate() {
+    for (jobs, (arabic, button, note, held)) in words.into_iter().enumerate() {
         let broken = || plan(pictures(&[false, true]));
         let nothing = |_: Vec<u8>, _: bool, _: &[PathBuf]| Ok(String::new());
         let ui = window_editable(broken(), arabic, nothing, |_, _| Ok(String::new())).unwrap();
+        ui.window().set_size(LogicalSize::new(1360., 840.));
         ui.show().unwrap();
         print_and_be_held(&ui, &broken(), Arc::new(Office));
         let state = ui.global::<PrintState>();
@@ -1008,12 +1017,10 @@ fn a_broken_picture_holds_the_job_back_once() {
         let why = state.get_why_not_printed();
         assert!(why.contains(held), "{why}");
         assert_eq!(OFFICE.load(Ordering::SeqCst), jobs);
-        wait(&ui, |state| {
-            if state.get_open() && state.get_can_print() && !state.get_printing() {
-                state.invoke_print();
-            }
-            !state.get_open()
-        });
+        // One click, once the message could be read.
+        std::thread::sleep(READING);
+        press_button(ui.window(), button);
+        wait(&ui, |state| !state.get_open());
         assert_eq!(OFFICE.load(Ordering::SeqCst), jobs + 1);
         ui.hide().unwrap();
     }
