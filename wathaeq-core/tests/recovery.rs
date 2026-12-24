@@ -22,6 +22,11 @@ fn word(n: u32) -> String {
         .collect()
 }
 
+/// No password.
+fn none() -> String {
+    String::new()
+}
+
 fn session(bytes: Vec<u8>, word: Option<&str>) -> EditSession {
     let doc = Document::open_with(bytes.clone(), word, Limits::attachment()).unwrap();
     EditSession::try_from_document(doc.into(), bytes).unwrap()
@@ -199,7 +204,7 @@ fn a_copy_of_a_locked_file_opens_with_the_same_password_only() {
 
     // Another password was chosen for the saved file. The file still has the old one.
     edit.protect(Some(
-        Protection::new(&word(7), "", Allowed::default()).unwrap(),
+        Protection::new(&word(7), &none(), Allowed::default()).unwrap(),
     ))
     .unwrap();
     let copy = edit.snapshot().recovery_bytes(Some(&lock)).unwrap();
@@ -211,7 +216,7 @@ fn a_copy_of_a_locked_file_opens_with_the_same_password_only() {
 #[test]
 fn passwords_chosen_for_the_saved_file_are_not_forgotten() {
     let mut edit = session(sample(), None);
-    let chosen = Protection::new(&word(3), "", Allowed::default()).unwrap();
+    let chosen = Protection::new(&word(3), &none(), Allowed::default()).unwrap();
     edit.protect(Some(chosen)).unwrap();
     let copy = edit.recovery_bytes(None).unwrap();
     assert!(matches!(back(&copy, None), Err(Error::PasswordRequired)));

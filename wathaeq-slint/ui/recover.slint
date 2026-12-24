@@ -2,6 +2,7 @@
 // Asked once at the start, when the app stopped the last time before changes were saved.
 
 import { Tokens, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
+import { Across } from "across.slint";
 
 export enum RecoverAnswer { get-back, drop, later }
 
@@ -44,8 +45,37 @@ export component RecoverBar inherits Rectangle {
     in property <bool> typing;
     in property <bool> enabled: true;
 
-    height: Recover.open ? 42px : 0px;
+    // The room that the buttons take. They are only there while the bar is.
+    private property <length> taken;
+
+    // As many lines as the names of the files need.
+    height: Recover.open ? max(42px, words.preferred-height + 16px) : 0px;
     clip: true;
+    background: Tokens.warn-bg;
+    border-width: 1px;
+    border-color: Tokens.warn-border;
+    sign := StateIcon {
+        x: Tokens.rtl ? root.width - self.width - 12px : 12px;
+        y: (root.height - self.height) / 2;
+        visible: Recover.open;
+        state: StateKind.warning;
+        text: Recover.text;
+        size: 16px;
+    }
+    words := Text {
+        x: Tokens.rtl ? root.taken + 20px : 36px;
+        y: (root.height - self.height) / 2;
+        width: max(1px, root.width - root.taken - 56px);
+        height: self.preferred-height;
+        visible: Recover.open;
+        text: Recover.text;
+        color: Tokens.ink;
+        font-size: 12.5px;
+        font-weight: 500;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
     if Recover.open: FocusScope {
         width: 100%;
         height: 100%;
@@ -65,35 +95,14 @@ export component RecoverBar inherits Rectangle {
             }
             return reject;
         }
-        Rectangle {
-            background: Tokens.warn-bg;
-            border-width: 1px;
-            border-color: Tokens.warn-border;
-        }
-        FlexboxLayout {
-            width: 100%;
+        Across {
+            x: Tokens.rtl ? 12px : parent.width - self.width - 12px;
+            width: self.preferred-width;
             height: 100%;
-            padding-left: 12px;
-            padding-right: 12px;
             spacing: 8px;
-            flex-direction: Tokens.rtl ? row-reverse : row;
-            flex-wrap: no-wrap;
             cross-axis-alignment: center;
-            StateIcon {
-                state: StateKind.warning;
-                text: Recover.text;
-                size: 16px;
-            }
-            Text {
-                horizontal-stretch: 1;
-                text: Recover.text;
-                color: Tokens.ink;
-                font-size: 12.5px;
-                font-weight: 500;
-                horizontal-alignment: Tokens.rtl ? right : left;
-                vertical-alignment: center;
-                overflow: elide;
-            }
+            init => { root.taken = self.preferred-width; }
+            changed preferred-width => { root.taken = self.preferred-width; }
             if !Recover.sure: IconLabelButton {
                 init => { if !root.typing { self.focus-button(); } }
                 primary: true;
