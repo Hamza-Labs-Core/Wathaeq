@@ -338,7 +338,7 @@ fn a_drop_does_not_take_a_password_that_is_being_typed() {
         ui.set_password_required(true);
         settle(ui.window());
         assert!(!ui.get_password_started());
-        click(ui.window(), "Enter document password");
+        click(ui.window(), "Password");
         type_text(ui.window(), "ab");
         settle(ui.window());
         assert!(ui.get_password_started());
