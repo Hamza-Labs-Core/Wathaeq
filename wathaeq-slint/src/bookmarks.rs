@@ -4,7 +4,7 @@
 use super::{
     page_rect_to_view, view_to_page, BookmarkStep, Bookmarks, RefreshReader, Session, ViewerWindow,
 };
-use slint::{ComponentHandle, VecModel};
+use slint::{ComponentHandle, SharedString, VecModel};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -51,7 +51,13 @@ impl Session {
             .quad_display(page, &[x, y, x, y, x, y, x, y])
             .ok()?;
         let info = self.doc.page_info(page).ok()?;
-        Some(page_rect_to_view(info, self.options.rotation, on_page).y)
+        let y = page_rect_to_view(info, self.options.rotation, on_page).y;
+        // A place that is not on the page means the page.
+        let height = match self.options.rotation {
+            90 | 270 => info.width,
+            _ => info.height,
+        };
+        Some(y).filter(|y| (0.0..=height).contains(y))
     }
 
     /// The same point in the page's own units.
@@ -91,6 +97,8 @@ struct Pane {
     state: Rc<RefCell<Session>>,
     refresh: RefreshReader,
     installing: Arc<AtomicBool>,
+    /// The name in the field when it opened.
+    was: RefCell<SharedString>,
 }
 
 impl Pane {
@@ -184,6 +192,7 @@ pub(crate) fn bind(
         state: Rc::clone(state),
         refresh: Rc::clone(refresh),
         installing: Arc::clone(installing),
+        was: RefCell::default(),
     });
 
     let (weak, p) = (win.as_weak(), Rc::clone(&pane));
@@ -221,7 +230,9 @@ pub(crate) fn bind(
         let s = p.state.borrow();
         let item = chosen(&win).and_then(|i| s.doc.outline().get(i));
         if let Some(item) = item.filter(|_| !p.installing.load(Ordering::SeqCst)) {
-            ui.set_draft(item.title.as_str().into());
+            let name = SharedString::from(item.title.as_str());
+            p.was.replace(name.clone());
+            ui.set_draft(name);
             ui.set_editing(ui.get_chosen());
         }
     });
@@ -236,11 +247,7 @@ pub(crate) fn bind(
         // First, because the field that goes away asks again.
         ui.set_editing(-1);
         let name = ui.get_draft();
-        let same = {
-            let s = p.state.borrow();
-            let item = s.doc.outline().get(index);
-            item.is_none_or(|item| item.title.as_str() == name.trim())
-        };
+        let same = name == *p.was.borrow();
         // A title without a name keeps the one it had.
         if keep && !same && !name.trim().is_empty() {
             p.change(
@@ -325,9 +332,8 @@ pub(crate) fn forget(win: &ViewerWindow, count: usize) {
     if ui.get_chosen() >= count as i32 {
         ui.set_chosen(-1);
     }
-    if ui.get_editing() >= count as i32 {
-        ui.set_editing(-1);
-    }
+    // The name was for a title of the outline before, and must not go to another one.
+    ui.set_editing(-1);
 }
 
 #[cfg(test)]
