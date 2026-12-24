@@ -104,6 +104,11 @@ impl Marked {
         }
     }
 
+    /// Places are marked, and no new file was made yet.
+    pub(crate) fn is_unused(&self) -> bool {
+        !self.areas.is_empty()
+    }
+
     /// How many marks were removed from the pages that are there. What was on a deleted page is
     /// not in the new file anyway.
     fn lost(&self) -> usize {
@@ -869,13 +874,17 @@ impl Maker {
     }
 
     fn finished(&self) {
+        let (Some(win), Some(tabs)) = (self.weak.upgrade(), self.tabs.upgrade()) else {
+            return;
+        };
+        // The question about closing is about the file that shows. The window calls again when it
+        // is over.
+        if crate::close::holds(&win) {
+            return;
+        }
         let made = self.made.lock().ok().and_then(|mut slot| slot.take());
-        let (Some(win), Some(tabs), Some(running), Some(made)) = (
-            self.weak.upgrade(),
-            self.tabs.upgrade(),
-            self.running.take(),
-            made,
-        ) else {
+        let Some(made) = made else { return };
+        let Some(running) = self.running.take() else {
             return;
         };
         let ui = win.global::<Redacting>();

@@ -953,16 +953,21 @@ fn closing_with_files_on_the_way_says_that_they_will_be_missing() {
                 ui.window().dispatch_event(WindowEvent::CloseRequested);
                 settle(ui.window());
                 assert!(question.get_open());
-                question.get_text().contains(line)
+                question.get_warning().contains(line)
             };
             assert!(!ask());
             question.invoke_answer(CloseAnswer::Cancel);
             let gone = silence(&far);
             tabs.add_files(vec![slow], "", Some(0));
             assert!(ask());
-            question.invoke_answer(CloseAnswer::Cancel);
-            ui.global::<Waiting>().invoke_cancel();
+            // Nothing comes in behind the question.
             drop(gone);
+            pass(600);
+            assert!(question.get_open());
+            assert_eq!(ui.get_pages(), 2);
+            question.invoke_answer(CloseAnswer::Cancel);
+            wait_until("the late page", || ui.get_pages() == 3);
+            assert!(!question.get_open());
         }
     });
 }

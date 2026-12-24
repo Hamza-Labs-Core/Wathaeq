@@ -265,9 +265,10 @@ fn question(win: &ViewerWindow) -> bool {
         || !win.get_pending_link_url().is_empty()
 }
 
-/// The same, or two files are compared, which ends when another file shows.
+/// The same, or two files are compared, which ends when another file shows, or the window is about
+/// to close.
 pub(crate) fn asking(win: &ViewerWindow) -> bool {
-    question(win) || win.global::<Comparing>().get_open()
+    question(win) || crate::close::settles(win) || win.global::<Comparing>().get_open()
 }
 
 fn over(win: &ViewerWindow, at: Option<LogicalPosition>) {

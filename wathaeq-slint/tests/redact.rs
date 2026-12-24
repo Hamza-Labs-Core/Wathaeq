@@ -419,6 +419,71 @@ fn marked(name: &str, rtl: bool) -> (ViewerWindow, Rc<TabSet>, Folder) {
 }
 
 #[test]
+fn marks_that_are_not_used_are_asked_about() {
+    on_ui_thread(|| {
+        let (ui, tabs, folder) = marked("unused", false);
+        let question = ui.global::<CloseQuestion>();
+        let close = || {
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+        };
+        let bar = "What you marked to black out is not blacked out yet. Close anyway?";
+        // Also when another file shows.
+        let other = folder.0.join("other.pdf");
+        std::fs::write(&other, sample(false)).unwrap();
+        tabs.open(other);
+        settle(ui.window());
+        close();
+        assert!(question.get_open() && question.get_unapplied());
+        assert_eq!(ui.get_close_question(), bar);
+        assert!(common::find(ui.window(), bar).is_some());
+        question.invoke_answer(CloseAnswer::Cancel);
+        settle(ui.window());
+        assert!(ui.window().is_visible());
+        assert_eq!(ui.global::<Redacting>().get_count(), 3);
+
+        // Saving leaves them out, so the bar follows.
+        ui.invoke_organize_insert_blank();
+        let at = ui.global::<Tabs>().get_current() as usize;
+        tabs.close(at);
+        assert!(question.get_open() && !question.get_unapplied());
+        question.invoke_answer(CloseAnswer::Save);
+        settle(ui.window());
+        assert!(!ui.get_dirty() && question.get_open() && question.get_unapplied());
+        assert_eq!(ui.global::<Tabs>().get_items().row_count(), 2);
+        question.invoke_answer(CloseAnswer::Discard);
+        settle(ui.window());
+        assert_eq!(ui.global::<Tabs>().get_items().row_count(), 1);
+        close();
+        assert!(!ui.window().is_visible());
+    });
+}
+
+/// The question is about the file that shows, so the new file waits.
+#[test]
+fn the_new_file_does_not_come_behind_the_question_about_closing() {
+    on_ui_thread(|| {
+        let (ui, _tabs, folder) = marked("behind", false);
+        let question = ui.global::<CloseQuestion>();
+        let files = || ui.global::<Tabs>().get_items().row_count();
+        ui.invoke_organize_insert_blank();
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        assert!(question.get_open());
+        ui.global::<Redacting>().invoke_apply();
+        wait_until("the new file", || folder.0.join("new.pdf").exists());
+        for _ in 0..60 {
+            common::pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(question.get_open() && files() == 1);
+        question.invoke_answer(CloseAnswer::Cancel);
+        wait_until("the tab of the new file", || files() == 2);
+        assert!(!question.get_open() && !ui.global::<Redacting>().get_busy());
+    });
+}
+
+#[test]
 fn marks_stay_on_the_same_content_and_removed_ones_are_counted() {
     type Change = fn(&ViewerWindow);
     let watermark: Change = |ui| {

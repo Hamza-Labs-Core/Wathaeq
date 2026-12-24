@@ -258,7 +258,8 @@ fn now(
     to: Target,
 ) -> Now {
     // An update that is being installed can fail, and then everything goes on.
-    if installing.load(Ordering::SeqCst) {
+    // So can a window whose question about unsaved changes is still open.
+    if installing.load(Ordering::SeqCst) || crate::close::settles(win) {
         return Now::Wait;
     }
     let Some(session) = session.upgrade() else {

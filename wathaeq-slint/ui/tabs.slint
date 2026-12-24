@@ -42,6 +42,8 @@ export global Tabs {
     // The window asks about a file because it is closing: what goes from here on still comes back
     // the next time.
     callback leaving();
+    // How many files are left to ask about, with the current one.
+    callback left-to-ask() -> int;
     // Close the current tab without asking.
     callback drop-current();
     // The window stays open after all.

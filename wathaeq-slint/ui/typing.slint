@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import { LineEdit } from "text-box.slint";
 
-// Where someone is typing. A question about a web address takes the keys and gives them back here.
+// Where someone is typing. A question about a web address, or about unsaved changes, takes the
+// keys and gives them back here.
 export global Typing {
     // The number of the field, or 0 for the page. It stays behind the question and behind another
     // window, where the field itself has lost the keys already.
@@ -10,6 +11,8 @@ export global Typing {
     in property <bool> active: true;
     // The address the question is about.
     in-out property <string> address;
+    // The question about unsaved changes has the keys.
+    in-out property <bool> asking;
     // Which field takes the keys, whenever `again` changes.
     out property <int> wanted;
     out property <int> again;
@@ -17,7 +20,7 @@ export global Typing {
     public function note(field: int, focused: bool) {
         if focused {
             root.place = field;
-        } else if root.place == field && root.active && root.address == "" {
+        } else if root.place == field && root.active && root.address == "" && !root.asking {
             root.place = 0;
         }
     }

@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use wathaeq_slint::{Attached, AttachedStore, Chosen, NotStored, TabSet, ViewerWindow};
+use std::time::{Duration, Instant};
+use wathaeq_slint::{
+    Attached, AttachedStore, Chosen, CloseAnswer, CloseQuestion, NotStored, TabSet, ViewerWindow,
+};
 
 /// Stands in for the windows of the system and the disk.
 #[derive(Default)]
@@ -384,6 +387,94 @@ fn files_that_would_fill_the_disk_are_not_saved_and_stopping_works() {
             "Stopped. Saved 1 file in \u{2068}chosen\u{2069}."
         );
         assert!(!own.sees("Stop"));
+    });
+}
+
+fn pump_for(ms: u64) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        common::pump();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn close(own: &Opened) {
+    let window = own.ui.window();
+    window.dispatch_event(WindowEvent::CloseRequested);
+    settle(window);
+}
+
+#[test]
+fn a_window_that_writes_files_closes_when_asked_again() {
+    on_ui_thread(|| {
+        let files = [("a.csv", "1"), ("b.csv", "2"), ("c.csv", "3")];
+        for waits in [true, false] {
+            let own = Opened::new("close", false, &files, Shelf::default());
+            let shelf = Arc::clone(&own.shelf);
+            let slow = shelf.slow.lock().unwrap();
+            click(own.ui.window(), "Save All Files");
+            wait_until("the first file", || shelf.writing.load(Ordering::Relaxed));
+            settle(own.ui.window());
+            // The second click of a double-click changes nothing.
+            let window = own.ui.window();
+            window.dispatch_event(WindowEvent::CloseRequested);
+            window.dispatch_event(WindowEvent::CloseRequested);
+            assert!(window.is_visible());
+            assert!(own.ui.get_error_text().contains("still writing files"));
+            if waits {
+                drop(slow);
+                own.finish();
+                assert_eq!(shelf.names(), ["a.csv", "b.csv", "c.csv"]);
+                assert_eq!(own.ui.get_error_text(), "");
+                close(&own);
+            } else {
+                pump_for(600);
+                close(&own);
+            }
+            wait_until("closed window", || !own.ui.window().is_visible());
+        }
+    });
+}
+
+/// Neither the question about a file nor the window of the system comes over the one about
+/// closing, and nothing is forgotten.
+#[test]
+fn what_is_ready_waits_for_the_question_about_closing() {
+    on_ui_thread(|| {
+        let files = [("list.csv", "a,b"), ("setup.exe", "MZ")];
+        let own = Opened::new("wait", false, &files, Shelf::default());
+        let window = own.ui.window();
+        let question = own.ui.global::<CloseQuestion>();
+        own.ui.invoke_organize_insert_blank();
+        for (index, title) in [(0, ""), (1, "\u{2068}setup.exe\u{2069}")] {
+            close(&own);
+            assert!(question.get_open());
+            own.ui.global::<Attached>().invoke_save(index);
+            pump_for(500);
+            assert!(question.get_open() && own.shelf.asked().is_empty());
+            assert_eq!(own.title(), "");
+            key(window, Key::Escape);
+            own.finish();
+            assert!(!question.get_open());
+            assert_eq!(own.title(), title);
+        }
+        assert_eq!(own.shelf.names(), ["chosen"]);
+        // The question about closing comes over the one about the file, which then has the
+        // keyboard again.
+        let shows = || common::text_starting(window, "\u{2068}setup.exe\u{2069}. ").is_some();
+        assert!(shows());
+        close(&own);
+        assert!(question.get_open() && !shows());
+        key(window, Key::Escape);
+        settle(window);
+        assert!(!question.get_open() && shows());
+        key(window, Key::Escape);
+        settle(window);
+        assert_eq!(own.title(), "");
+        assert!(window.is_visible() && own.ui.get_dirty());
+        close(&own);
+        question.invoke_answer(CloseAnswer::Discard);
+        wait_until("closed window", || !window.is_visible());
     });
 }
 

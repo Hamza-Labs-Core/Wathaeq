@@ -182,7 +182,7 @@ fn state(ui: &ViewerWindow) -> String {
     let layout = ui.global::<PageLayout>();
     let tabs = ui.global::<Tabs>();
     let names: Vec<_> = tabs.get_items().iter().map(|t| t.title).collect();
-    let words = question.get_open().then(|| question.get_text());
+    let words = question.get_open().then(|| ui.get_close_question());
     format!(
         "{:?} [{}] file=[{}] pages={} page={} into={:.0} zoom={} turned={} single={} dark={} \
          rtl={} paper={} all={} selected=[{}] locked={} dirty={} asked={} waits={} frozen={} \
@@ -911,12 +911,12 @@ fn each_changed_tab_is_asked_about_before_the_update() {
     let first = [
         "tab=0 ",
         "asked=true",
-        "Save your changes to “\u{2068}a.pdf\u{2069}” before updating?",
+        "Save changes to “\u{2068}a.pdf\u{2069}” before updating?",
     ];
     let second = [
         "tab=1 ",
         "asked=true",
-        "Save your changes to “\u{2068}عقد جديد.pdf\u{2069}” before updating?",
+        "Save changes to “\u{2068}عقد جديد.pdf\u{2069}” before updating?",
     ];
     app.until("b", &first);
     app.tell("b", "discard");

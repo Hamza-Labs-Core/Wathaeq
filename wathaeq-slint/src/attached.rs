@@ -521,8 +521,20 @@ impl Saver {
     }
 
     fn ready(self: &Rc<Self>) {
+        // The question about closing comes first. The window calls again when it is over.
+        if self
+            .weak
+            .upgrade()
+            .is_none_or(|win| crate::close::holds(&win))
+        {
+            return;
+        }
         while let Ok(ready) = self.receive.try_recv() {
             self.busy(false);
+            // An update that is being installed closes the window.
+            if !matches!(ready, Ready::Said(_)) && self.in_use().is_none() {
+                continue;
+            }
             match ready {
                 Ready::Said(said) => self.say(said),
                 Ready::One(from, index, file) => {
