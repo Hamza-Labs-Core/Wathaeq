@@ -4,7 +4,7 @@
 //! again when another tab is chosen.
 
 use super::{
-    bind_session, compare::Desk, forms, markup, read_bounded_local_file, save_target,
+    bind_session, compare::Desk, drives, forms, markup, read_bounded_local_file, save_target,
     update::{
         restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
     },
