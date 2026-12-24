@@ -715,12 +715,12 @@ mod tests {
             let stop = AtomicBool::new(false);
             let cache = RenderCache::new();
             let white = render_screen_with_cache(&doc, 0, 1., 0, &stop, &cache).unwrap();
-            let source = white.rgba.as_chunks::<4>().0;
+            let source = white.rgba().as_chunks::<4>().0;
             for mode in 1..=3 {
                 let mut key = RenderKey::new(0, 1., false, Default::default());
                 key.paper = mode;
-                let mut mapped = super::super::Pixels::clone_from_slice(&white.rgba, 200, 200);
-                apply(&doc, key, &white.rgba, &mut mapped, &stop);
+                let mut mapped = super::super::Pixels::clone_from_slice(white.rgba(), 200, 200);
+                apply(&doc, key, white.rgba(), &mut mapped, &stop);
                 let output = mapped.as_bytes().as_chunks::<4>().0;
                 let page = theme(mode).unwrap().page;
                 assert_eq!(output[190 * 200 + 100], opaque(page));
