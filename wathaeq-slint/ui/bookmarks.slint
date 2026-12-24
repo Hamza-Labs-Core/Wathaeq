@@ -38,6 +38,8 @@ export global Bookmarks {
     callback step(by: int) -> int;
     // How far down its page a title leads, in page points as shown.
     pure callback offset(int) -> float;
+    // Whether one of these titles has others under it, and so an arrow.
+    pure callback arrows([OutlineEntry]) -> bool;
 }
 
 export component OutlinePane inherits Rectangle {
@@ -53,6 +55,8 @@ export component OutlinePane inherits Rectangle {
     callback done();
 
     private property <length> line: 30px;
+    // Room for the arrows, only when there are any.
+    private property <length> arrows: Bookmarks.arrows(root.entries) ? 32px : 0px;
     private property <int> chosen: Bookmarks.chosen;
     private property <int> naming: Bookmarks.editing;
     private property <int> back: Bookmarks.back;
@@ -230,7 +234,7 @@ export component OutlinePane inherits Rectangle {
                     property <bool> naming: Bookmarks.editing == entry.index;
                     property <length> indent: 8px + entry.depth * 12px;
                     // Also without an arrow, so that what is under a title begins further in.
-                    property <length> toggle-space: 32px;
+                    property <length> toggle-space: root.arrows;
                     height: root.line;
                     width: root.width - 4px;
                     background: self.picked ? Tokens.accent-soft : transparent;
