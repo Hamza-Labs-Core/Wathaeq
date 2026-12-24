@@ -70,10 +70,17 @@ pub(crate) fn holds(ui: &ViewerWindow) -> bool {
         || !ui.window().is_visible()
 }
 
-/// Whether the window was asked to close and is still on that way: it asks about changes or a
-/// print job, or a save or a print job has to end first. Quit from the Dock of macOS waits for it.
+/// Whether something keeps the window open that was asked to close: it asks about changes, a
+/// signed file or a print job, or files, a print job or an update have to be done first. Quit from
+/// the Dock of macOS waits as long as that is so, and goes on if the window closes then. The end
+/// of a print job closes no window: whoever wants to quit after it chooses Quit once more.
 pub fn is_closing(ui: &ViewerWindow) -> bool {
-    ui.global::<CloseQuestion>().get_open()
+    let question = ui.global::<CloseQuestion>();
+    question.get_open()
+        || question.invoke_writing()
+        || ui.get_close_waits_for_print()
+        || ui.get_update_installing()
+        || !ui.global::<Markup>().get_question().is_empty()
         || ui.global::<Tabs>().get_saves_waiting() > 0
         || crate::print_window::busy(ui)
 }
@@ -149,6 +156,8 @@ pub(crate) struct CloseGuard {
     told: Cell<Option<(u64, Instant)>>,
     /// The question was answered, so the window closes without saying it again.
     agreed: Cell<bool>,
+    /// When the window was asked to close last while a print job is held back.
+    held: Cell<Option<Instant>>,
 }
 
 impl CloseGuard {
@@ -161,11 +170,15 @@ impl CloseGuard {
             exports,
             told: Cell::new(None),
             agreed: Cell::new(false),
+            held: Cell::new(None),
         });
         maktab_kit::install_unsaved! { ui: ui, types: crate }
         let answers = Rc::clone(&guard);
         ui.global::<CloseQuestion>()
             .on_answer(move |answer| answers.answer(answer));
+        let writes = Arc::clone(&guard.exports);
+        ui.global::<CloseQuestion>()
+            .on_writing(move || writes.busy());
         let asks = Rc::clone(&guard);
         ui.global::<CloseQuestion>().on_ask(move || asks.ask());
         let weak = ui.as_weak();
@@ -231,6 +244,22 @@ impl CloseGuard {
         true
     }
 
+    /// A print job was held back, and the window has not said yet that closing drops it. Someone
+    /// who did not see that would believe that it was printed.
+    fn drops_job(&self, ui: &ViewerWindow) -> bool {
+        if !crate::print::is_held(ui) {
+            return false;
+        }
+        let last = self.held.replace(Some(Instant::now()));
+        if !ui.get_close_waits_for_print() {
+            ui.set_close_waits_for_print(true);
+            raise(ui);
+            return true;
+        }
+        // Held down, the keys ask again and again. Only a new press counts.
+        last.is_some_and(|at| at.elapsed() < HELD_KEY)
+    }
+
     pub(crate) fn response(&self) -> CloseRequestResponse {
         let response = self.decide();
         if response == CloseRequestResponse::HideWindow {
@@ -251,6 +280,9 @@ impl CloseGuard {
         // A job on its way to the printer: the print window asks first. So does
         // the window that asks where to save the PDF.
         if crate::print_window::hold_close(&ui) || crate::print_window::busy(&ui) {
+            return CloseRequestResponse::KeepWindowShown;
+        }
+        if self.drops_job(&ui) {
             return CloseRequestResponse::KeepWindowShown;
         }
         // The question must not end up under the print window.

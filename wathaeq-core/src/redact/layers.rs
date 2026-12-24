@@ -8,7 +8,11 @@
 //! size, language or readers do nothing there. What is on the screen can be marked.
 
 use super::content::{lists_of, packed, parse, Op};
-use super::{calls, checked_pdf_gen, drawn, read_letters, same_letter, words, Change, Outcome};
+use super::needed::shown_content;
+use super::{
+    bounds, calls, can_be_looked_at, checked_pdf_gen, drawn, read_letters, same_letter, words,
+    Change, Outcome,
+};
 use crate::document::Document;
 use crate::limits::Limits;
 use crate::preflight::{decode_stream_bounded, drawing_data, StreamDecodeErr};
@@ -552,6 +556,8 @@ pub(super) fn has_any(doc: &Document) -> Outcome<bool> {
     let Some(layers) = Layers::read(doc) else {
         return Ok(false);
     };
+    // The changed pages are all held until the end.
+    bounds::check(doc)?;
     let mut change = Change::new(doc, &[])?;
     let found = take_out(&mut change, &layers, &BTreeSet::new())?;
     Ok(!found.is_nothing())
@@ -568,7 +574,9 @@ fn take_out(change: &mut Change<'_>, layers: &Layers, flat: &BTreeSet<usize>) ->
         if flat.contains(&page) || !layers.matters(&lists) {
             continue;
         }
-        let ops = parse(raw.page_stream().unwrap_or_default(), limits).map_err(|_| Unclear);
+        let ops = shown_content(raw, limits)
+            .and_then(|data| parse(&data, limits))
+            .map_err(|_| Unclear);
         match ops.and_then(|ops| without(ops, layers, &lists, &mut found)) {
             Ok(None) => {}
             Ok(Some(ops)) => {
@@ -717,7 +725,8 @@ pub(super) fn clear(
     let new = Document::open(bytes.clone(), doc.limits())?;
     // Everything that was shown still is, where it was, and nothing else.
     for page in 0..doc.page_count() {
-        if !flat.contains(&page) && !calls::same_on(doc, &new, page) {
+        let looks = || can_be_looked_at(doc, page) && calls::same_on(doc, &new, page);
+        if !flat.contains(&page) && !looks() {
             found.bad.insert(page);
             continue;
         }

@@ -194,7 +194,7 @@ fn is_empty(text: &PdfString<'_>) -> bool {
 /// Whether the author lets the document be printed. Only an encrypted
 /// document can say no.
 pub fn may_print(doc: &Document) -> bool {
-    allows(&doc.security_report().encryption, 4)
+    allows(&doc.security_report().encryption, PRINT)
 }
 
 /// `bit` is that of the permission in the file.
@@ -202,10 +202,17 @@ fn allows(encryption: &EncryptionInfo, bit: i32) -> bool {
     permissions(encryption) & bit != 0
 }
 
-/// All of them for a file that has none.
+/// The one for printing at all, and the one for printing as well as the printer can.
+const PRINT: i32 = 4;
+const FINE: i32 = 2048;
+
+/// All of them for a file that has none, and for its owner.
 fn permissions(encryption: &EncryptionInfo) -> i32 {
-    let some = encryption.permissions.filter(|_| encryption.encrypted);
-    some.unwrap_or(-1)
+    // The oldest kind of lock knows only the first six.
+    let old = encryption.revision.is_some_and(|revision| revision < 3);
+    encryption
+        .binding()
+        .map_or(-1, |bits| if old { bits | FINE } else { bits })
 }
 
 /// What the authors of a document allow.
@@ -213,6 +220,8 @@ fn permissions(encryption: &EncryptionInfo) -> i32 {
 pub struct Rights {
     /// Printing it.
     pub print: bool,
+    /// Printing it only as a picture that is not fine enough to make a good copy from.
+    pub only_coarse: bool,
     /// Taking contents out of it, as an open PDF does.
     pub copy: bool,
 }
@@ -239,7 +248,8 @@ impl EditSession {
             }
         }
         Rights {
-            print: all & 4 != 0,
+            print: all & PRINT != 0,
+            only_coarse: all & PRINT != 0 && all & FINE == 0,
             copy: all & 16 != 0,
         }
     }
@@ -272,5 +282,22 @@ mod tests {
         assert!(!allows(&locked(true, Some(-8)), 4));
         assert!(allows(&locked(true, Some(-8)), 16));
         assert!(!allows(&locked(true, Some(-20)), 16));
+        let owner = EncryptionInfo {
+            opened_by_owner: true,
+            ..locked(true, Some(0))
+        };
+        assert!(allows(&owner, PRINT) && allows(&owner, 16));
+    }
+
+    #[test]
+    fn the_oldest_locks_know_nothing_about_quality() {
+        let locked = |revision| EncryptionInfo {
+            encrypted: true,
+            revision: Some(revision),
+            permissions: Some(!FINE),
+            ..EncryptionInfo::default()
+        };
+        assert!(allows(&locked(2), FINE));
+        assert!(!allows(&locked(3), FINE) && !allows(&locked(6), FINE));
     }
 }

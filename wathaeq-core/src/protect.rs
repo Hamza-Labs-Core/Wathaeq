@@ -411,6 +411,31 @@ fn encrypt_blocks(key: &[u8; 32], data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Whether this is the password that lifts all limits of a file, by its `/O` and `/U`. Asked in the
+/// same way as when the file is opened. Older revisions than 5 need methods that are not here, so
+/// for them it says no, and the limits stay.
+pub(crate) fn is_owner_password(password: &str, revision: i32, owner: &[u8], user: &[u8]) -> bool {
+    let (Some(owner), Some(user)) = (owner.get(..USER), user.get(..USER)) else {
+        return false;
+    };
+    let (check, salts) = owner.split_at(32);
+    let is = |password: &[u8]| {
+        let password = &password[..password.len().min(MAX_PASSWORD_BYTES)];
+        let found: [u8; 32] = match revision {
+            5 => Sha256::new()
+                .chain_update(password)
+                .chain_update(&salts[..8])
+                .chain_update(user)
+                .finalize()
+                .into(),
+            6 => hash(password, &salts[..8], user),
+            _ => return false,
+        };
+        found == *check
+    };
+    is(password.as_bytes()) || prepare(password).is_ok_and(|other| is(&other))
+}
+
 /// Algorithm 2.B of ISO 32000-2.
 fn hash(password: &[u8], salt: &[u8], user: &[u8]) -> [u8; 32] {
     let mut k = Sha256::new()

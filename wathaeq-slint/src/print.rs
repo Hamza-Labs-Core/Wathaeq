@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use wathaeq_core::print::{
-    arrange, reads_rtl, write_sheets, Arrangement, Faces, NotPrinted, PaperDocument, Sheet,
-    SheetOptions,
+    arrange, reads_rtl, write_pictures, write_sheets, Arrangement, Faces, NotPrinted,
+    PaperDocument, Sheet, SheetOptions, SheetPicture,
 };
 use wathaeq_core::{format_page_label, read_page_labels, Document, PrintScale};
 use wathaeq_render::{render_checked, PartialReason, RenderOptions};
@@ -65,6 +65,8 @@ pub struct Paper {
     /// The authors of the file and of the pages put into it allow these.
     may_print: bool,
     may_copy: bool,
+    /// They allow printing in low quality only.
+    only_coarse: bool,
     /// The file has a protection that a PDF from here would not have.
     locked: bool,
     /// The user agreed to an open copy of it already.
@@ -113,6 +115,7 @@ impl Paper {
         Self {
             may_print: rights.print,
             may_copy: rights.copy,
+            only_coarse: rights.only_coarse,
             locked: edit.requires_decrypt_consent() || edit.protection().is_some(),
             open_copy: false,
             named: OnceLock::new(),
@@ -349,6 +352,12 @@ impl Source for Paper {
                 }
             }
         };
+        // Also for a saved PDF, which would be as good as the file otherwise.
+        let pdf = if self.only_coarse {
+            self.as_pictures(pdf, &sheets, rtl, cancel)?
+        } else {
+            pdf
+        };
         let mut missing = plan.pages;
         missing.retain(|page| damaged.contains(page));
         let left = paper.not_printed(&printed);
@@ -364,6 +373,12 @@ impl Source for Paper {
             notes.push((
                 "Only the current page is printed. What is typed in Pages does not count.".into(),
                 "تُطبع الصفحة الحالية فقط، ولا يُؤخذ بما هو مكتوب في «الصفحات».".into(),
+            ));
+        }
+        if self.only_coarse {
+            notes.push((
+                "The author allows printing only in low quality, so the pages are printed as pictures.".into(),
+                "لا يسمح صاحب هذا الملف بالطباعة إلا بجودة منخفضة، فتُطبع الصفحات كصور.".into(),
             ));
         }
         // Otherwise it is the reason not to save them.
@@ -406,7 +421,61 @@ impl Source for Paper {
     }
 }
 
+/// Dots for each point where only low quality is allowed: 150 for an inch, the most that other apps
+/// print then.
+const COARSE: f32 = 150. / 72.;
+
 impl Paper {
+    /// The same sheets, each as one picture without text or shapes.
+    fn as_pictures(
+        &self,
+        pdf: Vec<u8>,
+        sheets: &[Sheet],
+        rtl: bool,
+        cancel: &Cancel,
+    ) -> Result<Vec<u8>> {
+        let limits = self.doc.limits();
+        let doc = Document::open(pdf, limits).map_err(failed)?;
+        let next = AtomicUsize::new(0);
+        let draw = || -> Result<Vec<(usize, SheetPicture)>> {
+            let mut drawn = Vec::new();
+            loop {
+                cancel.check()?;
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= sheets.len() {
+                    return Ok(drawn);
+                }
+                let options = RenderOptions::default();
+                let sheet = render_checked(&doc, index, COARSE, options, cancel.flag());
+                let sheet = sheet.map_err(failed)?;
+                let picture = SheetPicture {
+                    width: sheet.width,
+                    height: sheet.height,
+                    jpeg: sheet.to_jpeg(85).map_err(failed)?,
+                };
+                drawn.push((index, picture));
+            }
+        };
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let drawn = std::thread::scope(|scope| {
+            let workers = cores.min(4).min(sheets.len());
+            let workers: Vec<_> = (0..workers).map(|_| scope.spawn(draw)).collect();
+            let done = workers.into_iter().map(|worker| {
+                let lost = |_| Err(Error::Document("a page could not be drawn".into()));
+                worker.join().unwrap_or_else(lost)
+            });
+            // All have to end, also after one that failed.
+            done.collect::<Vec<_>>()
+        });
+        let mut all: BTreeMap<usize, SheetPicture> = BTreeMap::new();
+        for drawn in drawn {
+            all.extend(drawn?);
+        }
+        let sizes = sheets.iter().map(|sheet| sheet.size);
+        let pictures = sizes.zip(all.into_values()).collect();
+        write_pictures(pictures, &self.title, rtl, limits).map_err(failed)
+    }
+
     fn plan(&self, setup: &Setup) -> Result<Plan> {
         let pages = match self.what.get(setup.option("what")) {
             Some(What::Current) => vec![self.current],

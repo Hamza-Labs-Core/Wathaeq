@@ -295,7 +295,7 @@ impl Cutter {
         let mut s = state.borrow_mut();
         let encryption = &s.edit.base_document().security_report().encryption;
         // Bit 5 allows taking content out of the document.
-        if encryption.encrypted && encryption.permissions.is_some_and(|p| p & 16 == 0) {
+        if encryption.binding().is_some_and(|p| p & 16 == 0) {
             return Err(Some(failed(
                 "The author of this file doesn't allow taking pages out of it.",
                 "لا يسمح صاحب هذا الملف باستخراج صفحات منه.",

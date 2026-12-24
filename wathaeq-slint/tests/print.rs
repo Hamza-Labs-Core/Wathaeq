@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wathaeq_core::marks::MarkKind;
-use wathaeq_core::{merge_sources, Document, Limits, MergeInput};
+use wathaeq_core::{extract_embedded_images, merge_sources, Document, Limits, MergeInput};
 use wathaeq_render::{render_checked, RenderOptions};
 use wathaeq_slint::print::{open, Desktop, Paper};
 use wathaeq_slint::print_window::{self, Hooks};
@@ -1078,4 +1078,73 @@ fn a_protected_file_is_not_saved_open_in_silence() {
     banned.organize_rotate(90).unwrap();
     assert!(banned.sync_live_document().unwrap());
     assert!(!Paper::new(&banned, 0).allowed());
+}
+
+/// Such a file is printed as pictures, and a PDF from it is not better than the paper.
+#[test]
+fn a_file_for_low_quality_only_is_printed_as_pictures() {
+    use wathaeq_core::{Allowed, EditSession, Protection, SaveMode};
+    let owner: String = ('a'..='h').collect();
+    // Not written as "", which CodeQL takes for a real password in the code.
+    let nobody = String::new();
+    let mut edit = EditSession::open(sample("en"), Limits::standalone()).unwrap();
+    let allowed = Allowed {
+        print: false,
+        ..Allowed::default()
+    };
+    let protection = Protection::new(&nobody, &owner, allowed).unwrap();
+    edit.protect(Some(protection)).unwrap();
+    let mut bytes = edit.save_bytes(SaveMode::Compact).unwrap();
+    // Printing is allowed again, but not in full quality.
+    let (before, after) = (b"/P -2056", b"/P -2052");
+    let mut places = 0..bytes.len() - before.len();
+    let at = places.find(|&at| bytes[at..].starts_with(before)).unwrap();
+    bytes[at..][..after.len()].copy_from_slice(after);
+    let open = |password: Option<&str>| {
+        let (bytes, title) = (bytes.clone(), "Agreement.pdf".into());
+        Session::open_with(bytes, password, Limits::standalone(), title).unwrap()
+    };
+    let says_so = |job: &Printout| {
+        job.notes
+            .iter()
+            .any(|(note, _)| note.contains("low quality"))
+    };
+
+    let session = open(None);
+    let paper = Paper::new(&session, 0);
+    assert!(paper.allowed());
+    let job = build(&paper, &Setup::default());
+    assert!(says_so(&job) && !job.partial);
+    let printed = Document::open(job.pdf.clone(), Limits::standalone()).unwrap();
+    assert_eq!(printed.page_count(), job.sheets.len());
+    for (page, size) in job.sheets.iter().enumerate() {
+        let info = printed.page_info(page).unwrap();
+        assert!((info.width - size.0).abs() < 0.1 && (info.height - size.1).abs() < 0.1);
+        assert_eq!(printed.page_text(page).unwrap().text, "", "only a picture");
+        let found = extract_embedded_images(&printed, Some(&[page]));
+        let found = found.unwrap();
+        assert_eq!(found.len(), 1);
+        let finest = size.0 * 150. / 72. + 1.;
+        assert!(
+            found[0].width as f32 <= finest,
+            "{} {finest}",
+            found[0].width
+        );
+        let (w, h, before) = pixels(session.document(), page);
+        let (pw, ph, after) = pixels(&printed, page);
+        assert_eq!((w, h), (pw, ph));
+        let far = before.iter().zip(&after);
+        let far = far.filter(|(a, b)| a.abs_diff(**b) > 120).count();
+        assert!(
+            far * 100 < before.len(),
+            "page {page} looks the same: {far}"
+        );
+    }
+
+    // The owner prints it as it is.
+    let session = open(Some(&owner));
+    let job = build(&Paper::new(&session, 0), &Setup::default());
+    assert!(!says_so(&job));
+    let printed = Document::open(job.pdf, Limits::standalone()).unwrap();
+    assert!(printed.page_text(0).unwrap().text.contains(ENGLISH[1]));
 }

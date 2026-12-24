@@ -6,6 +6,7 @@ mod common;
 use common::{
     click, find, key, on_ui_thread, picture, sample_form, settle, tabbed, type_text, wait_until,
 };
+use maktab_kit::files::{self, Answer};
 use maktab_kit::print::{
     session::{Config, Printers},
     system::{JobOptions, Printer},
@@ -246,6 +247,8 @@ fn the_end_of_the_session_keeps_what_waits_for_an_answer() {
             assert!(!ui.global::<Markup>().get_question().is_empty());
             assert!(!ui.get_dirty() && !ui.get_can_undo());
             assert_eq!(folder.copies().len(), 1);
+            // Quit from the Dock waits for the answer.
+            assert!(is_closing(&ui));
         };
         // The shutdown was called off, and the person does not want the change.
         half_typed("Mona");
@@ -420,11 +423,12 @@ fn the_end_of_the_session_keeps_a_locked_file_locked() {
     });
 }
 
-/// A page to print. Something is found out about it once its job was asked for, unless `asked`
-/// is missing.
+/// A page to print. Its job waits for `asked`, and then something is found out about it if it
+/// `tells`.
 struct Page {
     pdf: Vec<u8>,
     asked: Option<Arc<AtomicBool>>,
+    tells: bool,
 }
 impl Source for Page {
     fn build(&self, _: &Setup, _: &Cancel) -> PrintResult<Printout> {
@@ -445,7 +449,9 @@ impl Source for Page {
             cancel.check()?;
             std::thread::sleep(Duration::from_millis(5));
         }
-        tell(vec![("Something is missing.".into(), "ينقص شيء.".into())]);
+        if self.tells {
+            tell(vec![("Something is missing.".into(), "ينقص شيء.".into())]);
+        }
         Ok(())
     }
 }
@@ -480,6 +486,7 @@ fn print(ui: &ViewerWindow, held: bool) -> Arc<AtomicBool> {
     let page = Page {
         pdf: sample_form::bytes(false, 0),
         asked: asked.clone(),
+        tells: true,
     };
     let hooks = print_window::Hooks {
         printers: Arc::new(Office {
@@ -509,7 +516,7 @@ fn print(ui: &ViewerWindow, held: bool) -> Arc<AtomicBool> {
 
 /// The end of the session copies what is not saved and leaves the print window alone. Quit from
 /// the Dock goes the way of the close button: a job that runs is asked about first, and one that
-/// was held back makes room for the question about the changes.
+/// was held back is named once before it makes room for the question about the changes.
 #[test]
 fn the_end_of_the_session_and_quit_while_something_is_printed() {
     on_ui_thread(|| {
@@ -547,8 +554,16 @@ fn the_end_of_the_session_and_quit_while_something_is_printed() {
                 });
                 // Nobody asks any more, and the window stays.
                 assert!(ui.window().is_visible() && !is_closing(&ui));
+            } else {
+                let notice = "Nothing was printed yet. Close again";
+                assert!(ui.get_print_notice().starts_with(notice));
+                assert!(state.get_open() && !question.get_open());
+                // The second click of a double-click drops nothing.
                 close();
+                assert!(state.get_open() && !question.get_open());
+                std::thread::sleep(Duration::from_millis(1300));
             }
+            close();
             assert!(!state.get_open() && question.get_open() && is_closing(&ui));
             question.invoke_answer(CloseAnswer::Cancel);
             settle(ui.window());
@@ -560,6 +575,103 @@ fn the_end_of_the_session_and_quit_while_something_is_printed() {
             click(ui.window(), "Get them back");
             settle(ui.window());
             assert_eq!(place(&ui).1, "Mona");
+            tabs.finish();
+            ui.hide().unwrap();
+        }
+    });
+}
+
+/// Quit asks whether to stop the job. Stopped, it takes only the print window with it, and the next
+/// Quit closes the window.
+#[test]
+fn stopping_the_job_at_quit_leaves_the_window_open() {
+    on_ui_thread(|| {
+        let folder = Folder::new("print-stop");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        print(&ui, false);
+        let state = ui.global::<PrintState>();
+        for answer in ["Keep printing", "Stop printing"] {
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            assert!(state.get_asking() && is_closing(&ui));
+            click(ui.window(), answer);
+            settle(ui.window());
+            assert!(!state.get_asking() && ui.window().is_visible());
+            assert_eq!(state.get_printing(), answer == "Keep printing");
+        }
+        assert!(!state.get_open() && !is_closing(&ui));
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        assert!(!ui.window().is_visible());
+        tabs.finish();
+    });
+}
+
+/// A PDF on its way to its file is not cut off: the end of the session leaves it alone, and Quit
+/// asks. Once it is saved or stopped, Quit asks about the changes.
+#[test]
+fn the_end_of_the_session_and_quit_while_a_pdf_is_saved() {
+    on_ui_thread(|| {
+        for stops in [false, true] {
+            let folder = Folder::new(if stops { "pdf-stopped" } else { "pdf" });
+            let path = folder.form("a.pdf");
+            let (ui, tabs, _) = folder.window(false, &[&path]);
+            fill(&ui, "Mona");
+            let file = folder.0.join("a (print).pdf");
+            let place = file.clone();
+            files::stand_in_save(move |_| Answer::Files(vec![place.clone()]));
+            let may_end = Arc::new(AtomicBool::new(false));
+            let page = Page {
+                pdf: sample_form::bytes(false, 0),
+                asked: Some(Arc::clone(&may_end)),
+                tells: false,
+            };
+            let hooks = print_window::Hooks {
+                printers: Arc::new(Office {
+                    may_end: Arc::clone(&may_end),
+                }),
+                ..Default::default()
+            };
+            print_window::open(&ui, Config::new(false, "a"), Arc::new(page), hooks);
+            let state = ui.global::<PrintState>();
+            let question = ui.global::<CloseQuestion>();
+            wait_until("pages", || {
+                state.invoke_refresh();
+                state.get_can_save()
+            });
+            state.invoke_save();
+            wait_until("job", || state.get_saving());
+
+            assert!(tabs.keep_for_shutdown(Duration::from_secs(60)));
+            assert_eq!(folder.copies().len(), 1);
+            settle(ui.window());
+            assert!(state.get_saving() && !state.get_asking() && !question.get_open());
+
+            let close = || {
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                settle(ui.window());
+            };
+            close();
+            assert!(ui.window().is_visible() && is_closing(&ui));
+            assert!(state.get_asking() && !question.get_open());
+            assert!(!file.exists());
+            if stops {
+                click(ui.window(), "Stop saving");
+            } else {
+                may_end.store(true, Ordering::SeqCst);
+            }
+            wait_until("end of the job", || {
+                state.invoke_refresh();
+                !state.get_open()
+            });
+            settle(ui.window());
+            assert_eq!(file.exists(), !stops);
+            assert!(ui.window().is_visible() && !is_closing(&ui));
+            close();
+            assert!(question.get_open() && is_closing(&ui));
+            question.invoke_answer(CloseAnswer::Cancel);
+            settle(ui.window());
             tabs.finish();
             ui.hide().unwrap();
         }
@@ -590,7 +702,8 @@ fn the_offer_waits_behind_the_print_window() {
     });
 }
 
-/// A file that comes back is printed with its changes, and only as its author allows.
+/// A file that comes back is printed with its changes, and only as its author allows, whether or
+/// not it needs a password to open.
 #[test]
 fn what_comes_back_is_printed_as_its_author_allows() {
     on_ui_thread(|| {
@@ -600,7 +713,20 @@ fn what_comes_back_is_printed_as_its_author_allows() {
             let job = paper.build(&Setup::default(), &Cancel::default()).unwrap();
             (paper.allowed(), job.paper_only, job.sheets[0])
         };
-        for (print, copy) in [(false, true), (true, false)] {
+        for (print, copy, word) in [
+            (false, true, none()),
+            (true, false, none()),
+            (false, true, password()),
+            (true, false, password()),
+        ] {
+            let unlock = |ui: &ViewerWindow| {
+                assert_eq!(ui.get_password_required(), !word.is_empty());
+                if !word.is_empty() {
+                    ui.invoke_unlock_password(word.as_str().into());
+                    settle(ui.window());
+                    assert!(!ui.get_password_required());
+                }
+            };
             let folder = Folder::new("print-rights");
             let path = folder.0.join("a.pdf");
             let allowed = Allowed {
@@ -610,12 +736,13 @@ fn what_comes_back_is_printed_as_its_author_allows() {
             };
             let bytes = sample_form::bytes(false, 0);
             let mut edit = EditSession::open(bytes, Limits::attachment()).unwrap();
-            // It opens without a password.
-            let lock = Protection::new(&none(), &password(), allowed).unwrap();
+            let owner = format!("{}-owner", password());
+            let lock = Protection::new(&word, &owner, allowed).unwrap();
             edit.protect(Some(lock)).unwrap();
             std::fs::write(&path, edit.save_bytes(SaveMode::Compact).unwrap()).unwrap();
 
             let (ui, tabs, _) = folder.window(false, &[&path]);
+            unlock(&ui);
             let (_, _, (w, h)) = first_sheet(&tabs);
             ui.invoke_organize_rotate(90);
             settle(ui.window());
@@ -627,6 +754,7 @@ fn what_comes_back_is_printed_as_its_author_allows() {
             let (ui, tabs, _) = folder.window(false, &[]);
             click(ui.window(), "Get them back");
             settle(ui.window());
+            unlock(&ui);
             let (may_print, paper_only, sheet) = first_sheet(&tabs);
             assert_eq!(may_print, print);
             let why = paper_only.unwrap().0;

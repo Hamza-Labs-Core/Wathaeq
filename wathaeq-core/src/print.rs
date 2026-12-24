@@ -5,9 +5,10 @@ use crate::export::{
     append_placed_form_ops, compute_booklet_spreads, finish_imposed_sheet,
     page_to_form_xobject_opts, PrintScale,
 };
+use crate::image_io::{DecodedImage, ImageColor};
 pub use crate::paper::{may_print, NotPrinted, PaperDocument, Rights};
 use crate::writer::{PdfBuilder, PdfCopier, PdfVal};
-use crate::{Document, Error, Result};
+use crate::{Document, Error, Limits, Result};
 use std::collections::HashMap;
 
 /// Empty edge of a sheet that holds several pages, and between them, in points.
@@ -240,6 +241,66 @@ pub fn write_sheets(
         let id = finish_imposed_sheet(&mut builder, tree, w, h, ops.as_bytes(), names)?;
         kids.push(PdfVal::obj_ref(id));
     }
+    finish(&mut builder, (catalog, tree), kids, title, rtl)?;
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
+    builder.finish_compact(limits)
+}
+
+/// One side of paper as a picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetPicture {
+    /// Pixels across.
+    pub width: u32,
+    /// Pixels down.
+    pub height: u32,
+    /// The picture as a JPEG file.
+    pub jpeg: Vec<u8>,
+}
+
+/// The same as [`write_sheets`] for sheets that were drawn before: nothing but one picture on each,
+/// with the size of the sheet in points.
+pub fn write_pictures(
+    sheets: Vec<((f32, f32), SheetPicture)>,
+    title: &str,
+    rtl: bool,
+    limits: Limits,
+) -> Result<Vec<u8>> {
+    if sheets.is_empty() {
+        return Err(Error::InvalidPdf("no page to print".into()));
+    }
+    let mut builder = PdfBuilder::new();
+    let catalog = builder.try_alloc_id()?;
+    let tree = builder.try_alloc_id()?;
+    let mut kids = Vec::with_capacity(sheets.len());
+    for ((w, h), picture) in sheets {
+        let picture = DecodedImage {
+            width: picture.width,
+            height: picture.height,
+            color: ImageColor::Rgb,
+            pixels: Vec::new(),
+            alpha: None,
+            raw_jpeg: Some(picture.jpeg),
+        };
+        let picture = builder.embed_image_with_limits(&picture, limits)?;
+        let ops = format!("q {w} 0 0 {h} 0 0 cm /P0 Do Q\n");
+        let names = vec![(b"P0".to_vec(), PdfVal::obj_ref(picture))];
+        let id = finish_imposed_sheet(&mut builder, tree, w, h, ops.as_bytes(), names)?;
+        kids.push(PdfVal::obj_ref(id));
+    }
+    finish(&mut builder, (catalog, tree), kids, title, rtl)?;
+    builder.finish_compact(limits)
+}
+
+/// What a printed file has besides its pages.
+fn finish(
+    builder: &mut PdfBuilder,
+    (catalog, tree): (u32, u32),
+    kids: Vec<PdfVal>,
+    title: &str,
+    rtl: bool,
+) -> Result<()> {
     let key = |name: &[u8], value| (name.to_vec(), value);
     builder.set_object(
         tree,
@@ -264,10 +325,7 @@ pub fn write_sheets(
         key(b"Creator", PdfVal::text_str("Wathaeq")),
     ]))?;
     builder.set_info_id(Some(info));
-    if cancelled() {
-        return Err(Error::Cancelled);
-    }
-    builder.finish_compact(limits)
+    Ok(())
 }
 
 /// Whether the document is read from right to left: it says so, or most of

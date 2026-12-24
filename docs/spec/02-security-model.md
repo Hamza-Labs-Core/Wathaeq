@@ -40,6 +40,15 @@ Every untrusted document passes through `wathaeq_core::Limits`. Two default prof
 | **Text extraction per page** | `256 KiB` UTF-8 | `2 MiB` UTF-8 | Truncate page text cleanly, flag `truncated` |
 | **Font parsing / embedded fonts** | Never register attachment fonts into OS/process global font cache; per-document scoped & memory-capped (`32 MiB`) | Same — strictly document-scoped | Fallback to bundled OFL fonts |
 
+### Black-out refuses instead of skipping
+Rendering may leave out what is over a limit and say so. Black-out may not: a part that nobody could read would stay in the new file while the person believes that it is gone. So before anything is removed, `redact/bounds.rs` walks everything that can be reached from the catalog. It returns `RedactError::TooLarge`, and no file is written, when
+- a stream that black-out reads is over the stream, ratio or total limits above, whatever the stream says that it is. Only what is named as a picture and also says so follows the rules for pictures. Attached files, XML metadata and private data of other apps are not read.
+- a stream says that its content is in another file, or has a filter that cannot be resolved.
+- one page has more content than the limit of a stream, or all pages or all streams together have more than the total limit plus `20×` the size of the file.
+- a page or drawing has more letters than the limit of drawing ops, or more than `8×` as many values.
+
+Every later read has the same limits, and a page that is over them then is refused as unreadable.
+
 ### Partial-Render Transparency (`Rendered::partial`)
 Matching `Nosos`:
 - Whenever a page hits an image, XObject-recursion, or drawing-op budget, rendering **never silently pretends the page is complete**.

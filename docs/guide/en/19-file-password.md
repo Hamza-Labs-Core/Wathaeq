@@ -38,4 +38,5 @@ Open **File password** again and click **Remove the password**. The next file yo
 - The file is encrypted with AES-256. Some old PDF apps cannot open it.
 - The whole file is written anew, as with **Compact save**. A signed file loses its valid signatures, and Wathaeq asks before it saves.
 - Extracted pages, split files and exported pictures have no password.
-- If the author of a file limits what may be done with it, Wathaeq does not change its passwords. The same goes for limits you set yourself: after you close the file and open it again, Wathaeq cannot change or lift them. Keep the file without limits as well.
+- If the author of a file limits what may be done with it, Wathaeq does not change its passwords. The same goes for limits you set yourself, after you close the file and open it again. Keep the file without limits as well.
+- The limits do not bind you if Wathaeq asks for a password and you type the owner password, the one that lifts them. This works for files with AES-256 encryption, such as those from Wathaeq. In older files the limits stay, and so they do in a file that opens without a password, because Wathaeq does not ask for one there.

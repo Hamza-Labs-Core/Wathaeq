@@ -1946,7 +1946,7 @@ pub(crate) fn has_unknown_filter(dict: &Dict<'_>) -> bool {
     inspect_stream_filters(dict).1 || lost(b"F") || lost(b"Filter")
 }
 
-fn has_unresolved_filter_or_params(dict: &Dict<'_>) -> bool {
+pub(crate) fn has_unresolved_filter_or_params(dict: &Dict<'_>) -> bool {
     for key in [b"F".as_slice(), b"Filter", b"DP", b"DecodeParms"] {
         if !dict.contains_key(key) {
             continue;
@@ -1978,6 +1978,13 @@ pub(crate) fn has_non_crypt_or_unresolved_filter(dict: &Dict<'_>) -> bool {
     }
     let (filters, has_unknown) = inspect_stream_filters(dict);
     has_unknown || filters.iter().any(|(f, _)| *f != Filter::Crypt)
+}
+
+/// Whether the dictionary says that the content is in another file. `hayro` reads the bytes that
+/// are here all the same, and without a limit.
+pub(crate) fn is_external(dict: &Dict<'_>) -> bool {
+    let file = dict.get::<Object<'_>>(b"F");
+    matches!(file, Some(Object::String(_) | Object::Dict(_)))
 }
 
 pub(crate) fn decode_stream_bounded(
@@ -2047,10 +2054,7 @@ fn decode_raw_bytes_bounded_inner(
         return Err(StreamDecodeErr::Cancelled);
     }
     // External streams (`/F` as string or dict) are blocked and never decoded.
-    if matches!(
-        dict.get::<Object<'_>>(b"F"),
-        Some(Object::String(_) | Object::Dict(_))
-    ) {
+    if is_external(dict) {
         return Ok((keep_output.then(Vec::new), 0));
     }
     if has_unresolved_filter_or_params(dict) {

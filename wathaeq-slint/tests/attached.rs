@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wathaeq_slint::{
-    Attached, AttachedStore, Chosen, CloseAnswer, CloseQuestion, NotStored, TabSet, ViewerWindow,
+    is_closing, Attached, AttachedStore, Chosen, CloseAnswer, CloseQuestion, NotStored, TabSet,
+    ViewerWindow,
 };
 
 /// Stands in for the windows of the system and the disk.
@@ -431,11 +432,14 @@ fn a_window_that_writes_files_closes_when_asked_again() {
             window.dispatch_event(WindowEvent::CloseRequested);
             assert!(window.is_visible());
             assert!(own.ui.get_error_text().contains("still writing files"));
+            // Quit from the Dock waits for the files.
+            assert!(is_closing(&own.ui));
             if waits {
                 drop(slow);
                 own.finish();
                 assert_eq!(shelf.names(), ["a.csv", "b.csv", "c.csv"]);
                 assert_eq!(own.ui.get_error_text(), "");
+                assert!(!is_closing(&own.ui));
                 close(&own);
             } else {
                 pump_for(1300);

@@ -33,7 +33,7 @@ use std::{
 };
 use wathaeq_core::Limits;
 use wathaeq_slint::{
-    new_window_with_update_backend,
+    is_closing, new_window_with_update_backend,
     update::{
         is_path_inside_dir, parse_release_public_key, safe_default_output_dir,
         validate_output_path_outside_install_dir, UpdateBackend, RELEASE_PUB_HEX,
@@ -498,6 +498,7 @@ fn delayed_handoff_blocks_close_requested_freezes_edits_and_ime_and_rejects_over
             ui.window().is_visible(),
             "real CloseRequested during update handoff MUST keep window shown"
         );
+        assert!(is_closing(&ui), "Quit from the Dock waits for the update");
 
         // 4. Attempt organizer edits, keyboard shortcuts, IME composition, save, and overlapping checks.
         let wm_before = ui.get_watermark_text().to_string();

@@ -169,8 +169,8 @@ impl EditSession {
     fn bookmarks_now(&self) -> Result<Vec<Entry>> {
         let encryption = &self.sources[0].security_report().encryption;
         // Bit 4 allows changes, and bit 11 allows changing the pages and the outline.
-        let allowed = encryption.permissions.is_none_or(|p| p & (8 | 1024) != 0);
-        if encryption.encrypted && !allowed {
+        let allowed = encryption.binding().is_none_or(|p| p & (8 | 1024) != 0);
+        if !allowed {
             return Err(Error::EncryptionUnsupported(
                 "the author of this file does not allow its bookmarks to be changed".into(),
             ));

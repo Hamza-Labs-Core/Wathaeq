@@ -139,6 +139,7 @@ The window tells you what is not on the pages:
 - **Pictures and fonts that cannot be drawn** can be missing or look different. Wathaeq looks for them once the preview shows, and the window names their pages as it finds them.
 - **Parts that you marked but did not black out yet** can still be read. [Black them out](20-black-out.md) first. If you closed the black-out bar, the window tells you. The pages cannot be saved as a PDF.
 - **A protected file** is printed as it is. Its saved PDF would be open to everyone, so you have to turn on **PDF without protection** first. If the author does not allow copying, the pages can only be printed.
+- **A file that allows printing in low quality only** is printed as pictures of 150 dots per inch. A PDF saved from the print window has these pictures too, without text.
 - **Parts that another app marked to be blacked out** can still be read. Such pages can be printed, but not saved as a PDF.
 
 If you click **Print** or **Save as PDF** before all pages are checked, Wathaeq first finishes the check, for up to ten seconds. If it finds something, or if the time is not enough, the window tells you so and nothing is printed or saved yet. Click again to go on anyway.
@@ -152,4 +153,6 @@ Limits of printing:
 - On macOS and Linux, a print job uses one paper size: that of the first page, or the usual paper of the printer if it does not have that size. A larger page becomes smaller to fit.
 - A PDF saved from the print window has no accessibility tags. A screen reader can read its words, but does not learn what is a heading, a list or a table.
 
-A document that does not allow printing is not printed.
+If you close the window while a print job is held back, Wathaeq first says that nothing was printed. Close it again to leave without printing.
+
+A document that does not allow printing is not printed, unless you opened it with its [owner password](19-file-password.md#good-to-know).

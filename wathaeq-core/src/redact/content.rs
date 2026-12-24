@@ -8,6 +8,7 @@
 use super::drawn::{self, Colours, Paints};
 use super::edge;
 use super::fonts::Loader;
+use super::needed::drawing;
 use super::tidy::{cut, short, tidy, Line, Pen, Piece};
 use super::{words, Counts, RedactError};
 use crate::document::Document;
@@ -163,7 +164,71 @@ impl Op {
     }
 }
 
+/// Whether a stream has more values, or letters in its text, than any page needs. Each of them
+/// takes many times its size in the file when it is read.
+pub(super) fn is_inflated(data: &[u8], limits: Limits) -> bool {
+    let most = limits.max_ops_per_page;
+    // Each takes a byte at least.
+    if data.len() <= most {
+        return false;
+    }
+    let (mut values, mut letters) = (most.saturating_mul(8), most);
+    let mut read = UntypedIter::new(data);
+    while let Some(next) = read.next() {
+        let name: &[u8] = next.operator;
+        let shows = matches!(name, b"Tj" | b"TJ" | b"'" | b"\"");
+        for value in next.operands() {
+            count(value, &mut values, limits.max_depth);
+            if shows {
+                letters = letters.saturating_sub(letters_in(value));
+            }
+        }
+        if values == 0 || letters == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Takes the number of values in this one from `left`, until nothing is left.
+fn count(value: &Object<'_>, left: &mut usize, depth: usize) {
+    *left = left.saturating_sub(1);
+    let mut inner = |value: MaybeRef<Object<'_>>| {
+        match value {
+            MaybeRef::NotRef(value) if depth > 0 => count(&value, left, depth - 1),
+            _ => *left = left.saturating_sub(1),
+        }
+        *left > 0
+    };
+    match value {
+        Object::Array(items) => {
+            items.raw_iter().all(&mut inner);
+        }
+        Object::Dict(dict) => {
+            dict.entries().all(|(_, value)| inner(value));
+        }
+        _ => {}
+    }
+}
+
+fn letters_in(text: &Object<'_>) -> usize {
+    match text {
+        Object::String(text) => text.as_bytes().len(),
+        Object::Array(items) => {
+            let all = items.raw_iter().map(|item| match item {
+                MaybeRef::NotRef(Object::String(text)) => text.as_bytes().len(),
+                _ => 0,
+            });
+            all.sum()
+        }
+        _ => 0,
+    }
+}
+
 pub(super) fn parse(data: &[u8], limits: Limits) -> Result<Vec<Op>> {
+    if is_inflated(data, limits) {
+        return Err(Error::BudgetExceeded("too much on one page".into()));
+    }
     let mut ops = Vec::new();
     let mut read = UntypedIter::new(data);
     while let Some(next) = read.next() {
@@ -329,6 +394,9 @@ pub(super) struct Eraser<'a, 'b> {
     /// Pictures too large to be opened.
     pub(super) refused: &'b HashSet<u32>,
     pub(super) names: usize,
+    /// How large the new drawings of all pages are together. One that something is taken out of is
+    /// written anew each time it is drawn.
+    pub(super) written: &'b mut usize,
     /// Where text was taken out last.
     pub(super) line: Option<Line>,
     pub(super) fonts: &'b mut Loader<'a>,
@@ -517,7 +585,7 @@ impl<'a> Eraser<'a, '_> {
                             _ => None,
                         };
                         state.type3 = font.as_ref().is_some_and(is_type3);
-                        state.unsure = !font.is_some_and(|f| self.fonts.sure(&f));
+                        state.unsure = !font.is_some_and(|f| self.fonts.sure(&f, self.limits));
                     }
                     pen.set(op);
                 }
@@ -1039,9 +1107,8 @@ impl<'a> Eraser<'a, '_> {
         depth: usize,
         mask: bool,
     ) -> Outcome<Picture> {
-        let data = object
-            .decoded_data()
-            .map_err(|_| RedactError::Unreadable(vec![self.page]))?;
+        let data =
+            drawing(object, self.limits).map_err(|_| RedactError::Unreadable(vec![self.page]))?;
         let own = object
             .dict()
             .get::<Dict<'a>>(b"Resources")
@@ -1099,6 +1166,10 @@ impl<'a> Eraser<'a, '_> {
         // An empty mask still hides everything, but an empty drawing is nothing.
         if !changed.draws && !mask {
             return Ok(Picture::Remove);
+        }
+        *self.written = self.written.saturating_add(changed.content.len());
+        if *self.written > self.limits.max_total_decompressed_bytes {
+            return Err(Error::BudgetExceeded("too many drawings".into()).into());
         }
         let mut dict = convert_dict_preserving_refs(
             object.dict(),
@@ -1159,7 +1230,7 @@ impl<'a> Eraser<'a, '_> {
                 .get::<Array<'a>>(b"Font")
                 .and_then(|a| a.iter::<Dict<'a>>().next());
             state.type3 = font.as_ref().is_some_and(is_type3);
-            state.unsure = !font.is_some_and(|f| self.fonts.sure(&f));
+            state.unsure = !font.is_some_and(|f| self.fonts.sure(&f, self.limits));
         }
         if let Some(m) = dict.get::<f64>(b"ML") {
             state.miter = m;
@@ -1942,11 +2013,19 @@ pub(super) struct Seen<'p> {
     /// marked.
     pub(super) frames: Vec<Rect>,
     pub(super) letters: Vec<Drawn>,
+    /// How many may be noted.
+    pub(super) most: usize,
+    /// There were more.
+    pub(super) full: bool,
 }
 
 impl<'a> Device<'a> for Seen<'_> {
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
         for glyph in run.glyphs() {
+            self.full |= self.letters.len() >= self.most;
+            if self.full {
+                return;
+            }
             let place = props.transform * glyph.transform();
             let [.., c, d, _, _] = place.as_coeffs();
             let on = place_of(glyph, props.transform, &props.paint);

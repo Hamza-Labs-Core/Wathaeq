@@ -7,6 +7,7 @@
 use super::cff;
 use super::content::{packed, parse, reach, string_of, tables, Kind, Op, Used};
 use super::drawn;
+use super::needed::{drawing, shown_content};
 use super::{print, Change, RedactError};
 use crate::document::Document;
 use crate::limits::Limits;
@@ -56,7 +57,7 @@ impl<'a> Loader<'a> {
     }
 
     /// Whether the letters of this font are drawn where and as this app thinks.
-    pub(super) fn sure(&mut self, dict: &Dict<'a>) -> bool {
+    pub(super) fn sure(&mut self, dict: &Dict<'a>, limits: Limits) -> bool {
         let id = dict.obj_id();
         if let Some(known) = id.and_then(|id| self.known.get(&id)) {
             return *known;
@@ -64,7 +65,7 @@ impl<'a> Loader<'a> {
         let drawn = dict.get::<Dict<'a>>(b"CharProcs").is_none_or(|letters| {
             letters.keys().all(|k| {
                 let letter = letters.get::<Stream<'a>>(&k);
-                letter.is_some_and(|s| s.decoded_data().is_ok())
+                letter.is_some_and(|s| drawing(&s, limits).is_ok())
             })
         });
         let sure = drawn
@@ -163,9 +164,8 @@ impl<'a, 'n> Walk<'a, 'n> {
                 continue;
             }
             walk.page = i;
-            let data = page.page_stream().unwrap_or_default();
-            let read = walk
-                .stream(data, page.resources(), None, None, 0)
+            let read = shown_content(page, walk.limits)
+                .and_then(|data| walk.stream(&data, page.resources(), None, None, 0))
                 .map(|new| {
                     if let Some(new) = new {
                         walk.contents.insert(i, new);
@@ -245,9 +245,7 @@ impl<'a, 'n> Walk<'a, 'n> {
         if !first {
             return Ok(());
         }
-        let data = stream
-            .decoded_data()
-            .map_err(|_| Error::InvalidPdf("a drawing cannot be read".into()))?;
+        let data = drawing(stream, self.limits)?;
         let own = own.map(Resources::new);
         let (res, around) = match &own {
             Some(own) => (own, Some(id)),
@@ -1133,7 +1131,7 @@ fn drawn_letters(
         let gen = crate::writer::checked_pdf_gen(id.gen_number)?;
         let name = cff::name_of(i + 1).into_bytes();
         procs.push((name, PdfVal::Ref(id.obj_number, gen)));
-        let Ok(data) = program.decoded_data() else {
+        let Ok(data) = drawing(program, limits) else {
             return Ok(None);
         };
         names.extend(drawn::used(&parse(&data, limits)?, res, limits)?);

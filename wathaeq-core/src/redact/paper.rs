@@ -2,7 +2,8 @@
 //! A document as it goes on paper. What is on a layer that is off for printing is taken out by the
 //! rules of black-out, so that it is neither drawn nor somewhere in the file.
 
-use super::content::{lists_of, packed};
+use super::bounds::not_only_pictures;
+use super::content::packed;
 use super::layers::{clear, Layers};
 use super::needed::read_content;
 use super::{
@@ -13,9 +14,8 @@ use crate::pages::EditSession;
 use crate::preflight::{declared_size, decode_stream_bounded, preflight_paper};
 use crate::writer::{PdfVal, SaveMode, SaveOptions};
 use crate::{Error, Result};
-use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Stream};
-use hayro_syntax::page::Resources;
-use std::collections::{BTreeSet, HashSet};
+use hayro_syntax::object::{Dict, Name, Object, Stream};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// A document without what its layers hide from paper.
@@ -121,99 +121,6 @@ fn without_hidden(doc: &Arc<Document>) -> Outcome<OnPaper> {
     })
 }
 
-/// The streams that are read as drawings by what points to them, whatever they call themselves.
-fn read_as_drawings(doc: &Document) -> HashSet<u32> {
-    let mut drawn: HashSet<u32> = HashSet::new();
-    let mut lists = lists_of(doc);
-    let mut fonts: Vec<Dict<'_>> = Vec::new();
-    for page in doc.raw_pdf().pages().iter() {
-        lists.push(page.resources().clone());
-        let page = page.raw();
-        drawn.extend(page.get_ref(b"Contents").map(|id| id.obj_number));
-        let parts = page.get::<Array<'_>>(b"Contents");
-        for part in parts.iter().flat_map(Array::raw_iter) {
-            if let MaybeRef::Ref(id) = part {
-                drawn.insert(id.obj_number);
-            }
-        }
-        let Some(annots) = page.get::<Array<'_>>(b"Annots") else {
-            continue;
-        };
-        let looks = annots.iter::<Dict<'_>>();
-        for looks in looks.filter_map(|annot| annot.get::<Dict<'_>>(b"AP")) {
-            for key in [b"N".as_slice(), b"R", b"D"] {
-                match looks.get::<Object<'_>>(key) {
-                    Some(Object::Stream(look)) => {
-                        drawn.insert(look.obj_id().obj_number);
-                    }
-                    Some(Object::Dict(states)) => drawn.extend(streams_in(&states)),
-                    _ => {}
-                }
-            }
-        }
-    }
-    let xref = doc.raw_pdf().xref();
-    let root = xref.get::<Dict<'_>>(xref.root_id());
-    let form = root.and_then(|root| root.get::<Dict<'_>>(b"AcroForm"));
-    let list = form.and_then(|form| form.get::<Dict<'_>>(b"DR"));
-    lists.extend(list.map(Resources::new));
-    for object in doc.raw_pdf().objects() {
-        if let Object::Dict(font) = object {
-            if font.contains_key(b"CharProcs") {
-                fonts.push(font);
-            }
-        }
-    }
-    // A font has lists, and they have fonts. Each is looked at once.
-    let mut seen: HashSet<(usize, usize)> = HashSet::new();
-    let mut is_new = |dict: &Dict<'_>| {
-        let data = dict.data();
-        seen.insert((data.as_ptr() as usize, data.len()))
-    };
-    loop {
-        if let Some(font) = fonts.pop() {
-            if is_new(&font) {
-                let letters = font.get::<Dict<'_>>(b"CharProcs");
-                drawn.extend(letters.iter().flat_map(streams_in));
-                let own = font.get::<Dict<'_>>(b"Resources");
-                lists.extend(own.map(Resources::new));
-            }
-            continue;
-        }
-        let Some(list) = lists.pop() else { break };
-        if is_new(&list.fonts) {
-            let named = list.fonts.keys();
-            fonts.extend(named.filter_map(|name| list.fonts.get::<Dict<'_>>(&name)));
-        }
-        if is_new(&list.patterns) {
-            drawn.extend(streams_in(&list.patterns));
-        }
-        if !is_new(&list.ext_g_states) {
-            continue;
-        }
-        for name in list.ext_g_states.keys() {
-            let Some(state) = list.ext_g_states.get::<Dict<'_>>(&name) else {
-                continue;
-            };
-            let mask = state.get::<Dict<'_>>(b"SMask");
-            let group = mask.and_then(|mask| mask.get::<Stream<'_>>(b"G"));
-            drawn.extend(group.map(|group| group.obj_id().obj_number));
-            let font = state.get::<Array<'_>>(b"Font");
-            if let Some(Object::Dict(font)) = font.and_then(|font| font.iter::<Object<'_>>().next())
-            {
-                fonts.push(font);
-            }
-        }
-    }
-    drawn
-}
-
-/// The numbers of the streams that this list names.
-fn streams_in(list: &Dict<'_>) -> Vec<u32> {
-    let named = list.keys().filter_map(|name| list.get_ref(&name));
-    named.map(|id| id.obj_number).collect()
-}
-
 /// The file with nothing in the drawings that cannot be read within the limits: all that follows
 /// reads them whole. The pages that show one are left out, see [`OnPaper::is_clear`]. A page can
 /// also join many parts, and many pages can share a large one: those without their content are
@@ -221,7 +128,7 @@ fn streams_in(list: &Dict<'_>) -> Vec<u32> {
 fn without_heavy(doc: &Document, base: Vec<u8>) -> Outcome<(Vec<u8>, BTreeSet<usize>)> {
     let limits = doc.limits();
     let mut change = Change::new(doc, &base)?;
-    let drawn = read_as_drawings(doc);
+    let other = not_only_pictures(doc);
     let mut emptied = BTreeSet::new();
     // An assumption, not a rule of PDF: drawing commands seldom pack to less than a tenth of their
     // size. With twice that and the total for a page, long documents should not get here. Pages
@@ -255,7 +162,7 @@ fn without_heavy(doc: &Document, base: Vec<u8>) -> Outcome<(Vec<u8>, BTreeSet<us
             continue;
         }
         let is_picture = dict.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Image".as_slice())
-            && !drawn.contains(&id.obj_number)
+            && !other.contains(&id.obj_number)
             && ![b"BBox".as_slice(), b"Resources", b"PatternType"]
                 .iter()
                 .any(|key| dict.contains_key(*key));
@@ -491,10 +398,35 @@ mod tests {
             bomb(),
             bomb(),
         ]);
-        let found = read_as_drawings(&doc);
+        let found = not_only_pictures(&doc);
         assert!((5..=10).all(|id| found.contains(&id)), "{found:?}");
         let paper = on_paper(&doc).unwrap();
         all_can_be_read(&paper);
         assert!(!paper.is_clear(0));
+    }
+
+    /// The same for what a font is made of, and for a drawing with the name of something else.
+    #[test]
+    fn fonts_that_call_themselves_pictures_have_the_limits_too() {
+        let bomb = || bomb("/Type /XObject /Subtype /Image /Width 1 /Height 1");
+        let doc = file(&[
+            LAYERED.into(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".into(),
+            LAYER.into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 5 0 R /Resources << \
+             /Font << /XObject << /Type /Font /Subtype /TrueType /BaseFont /Big /ToUnicode 6 0 R \
+             /FontDescriptor << /Type /FontDescriptor /FontName /Big /Flags 4 \
+             /FontFile2 7 0 R >> >> >> /XObject << /P 9 0 R >> \
+             /Pattern << /Metadata 8 0 R >> >> >>"
+                .into(),
+            content("BT /XObject 9 Tf (A) Tj ET"),
+            bomb(),
+            bomb(),
+            bomb(),
+            bomb(),
+        ]);
+        let found = not_only_pictures(&doc);
+        assert!((5..=8).all(|id| found.contains(&id)), "{found:?}");
+        assert!(!found.contains(&9), "that one is a picture");
     }
 }

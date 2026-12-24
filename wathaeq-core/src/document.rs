@@ -9,8 +9,8 @@ use crate::outline::{
 };
 use crate::search::{find_matches_bounded, SearchMatch};
 use crate::security::{
-    decode_pdf_string_bounded, scan_security, verify_xref_prev_chain, LinkTarget, SecurityReport,
-    XrefChainOutcome,
+    decode_pdf_string_bounded, is_owner, scan_security, verify_xref_prev_chain, LinkTarget,
+    SecurityReport, XrefChainOutcome,
 };
 use crate::stand_in::StandIns;
 use crate::text::{extract_page_text, PageText};
@@ -255,6 +255,8 @@ impl Document {
             )));
         }
         security.embedded_files = embedded_files.len();
+        security.encryption.opened_by_owner = security.encryption.encrypted
+            && password.is_some_and(|p| is_owner(&pdf, pdf.data().as_ref(), p));
         if truncated_pages
             || dests_truncated
             || ef_truncated

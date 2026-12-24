@@ -334,7 +334,7 @@ impl Document {
         let report = self.security_report();
         if report.encryption.encrypted {
             // Bit 6 allows comments. Revision 2 and later share its meaning.
-            let allowed = report.encryption.permissions.is_none_or(|p| p & 32 != 0);
+            let allowed = report.encryption.binding().is_none_or(|p| p & 32 != 0);
             return if allowed {
                 EditNotice::Protected
             } else {

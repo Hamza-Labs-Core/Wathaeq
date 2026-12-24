@@ -2415,3 +2415,215 @@ fn long_file(pages: usize, layer: bool) {
         );
     }
 }
+
+/// A few kilobytes that become two megabytes.
+fn heavy(dict: &str) -> String {
+    let small = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b' '; 2 << 20], 9);
+    let hex: String = small.iter().map(|b| format!("{b:02x}")).collect();
+    stream(
+        &format!("{dict} /Filter [/ASCIIHexDecode /FlateDecode]"),
+        &format!("{hex}>"),
+    )
+}
+
+/// One page with a secret, and others with these entries. Their objects begin with number 6, and
+/// `more` follow them.
+fn beside(others: &[String], more: &[String]) -> Vec<u8> {
+    let kids: String = (0..others.len())
+        .map(|i| format!("{} 0 R ", i + 6))
+        .collect();
+    let mut objects = vec![
+        CATALOG.to_string(),
+        format!(
+            "<< /Type /Pages /Kids [3 0 R {kids}] /Count {} >>",
+            others.len() + 1
+        ),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .into(),
+        stream("", "BT /F1 10 Tf 40 200 Td (SECRET) Tj ET"),
+        FONT.into(),
+    ];
+    objects.extend(
+        others.iter().map(|other| {
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] {other} >>")
+        }),
+    );
+    objects.extend_from_slice(more);
+    pdf(&objects)
+}
+
+/// What is too large to be read is not taken for empty, on whatever page it is and whatever it
+/// says that it is.
+#[test]
+fn a_file_with_something_too_large_is_refused() {
+    const PICTURE: &str = "/Type /XObject /Subtype /Image /Width 1 /Height 1";
+    const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 9 9]";
+    let page = |entries: &str| entries.to_string();
+    let elsewhere = heavy(&format!("{FORM} /F (other.pdf)"));
+    let cases = [
+        ("contents", page("/Contents 7 0 R"), heavy("")),
+        (
+            "a drawing",
+            page("/Resources << /XObject << /Big 7 0 R >> >>"),
+            heavy(FORM),
+        ),
+        (
+            "a drawing named like an attached file",
+            page("/Resources << /XObject << /EF 7 0 R >> >>"),
+            heavy(FORM),
+        ),
+        (
+            "a drawing that says it is in another file",
+            page("/Resources << /XObject << /Big 7 0 R >> >>"),
+            elsewhere,
+        ),
+        (
+            "the look of a comment",
+            page(
+                "/Annots [<< /Type /Annot /Subtype /Stamp /Rect [9 9 50 50] \
+                 /AP << /N << /On 7 0 R >> >> >>]",
+            ),
+            heavy(PICTURE),
+        ),
+        (
+            "a font that calls itself a picture",
+            page(
+                "/Resources << /Font << /XObject << /Type /Font /Subtype /TrueType \
+                 /BaseFont /Big /FontDescriptor << /Type /FontDescriptor /FontName /Big \
+                 /Flags 4 /FontFile2 7 0 R >> >> >> >>",
+            ),
+            heavy(PICTURE),
+        ),
+        (
+            "the table of a font",
+            page(
+                "/Resources << /Font << /F2 << /Type /Font /Subtype /Type1 /BaseFont /Courier \
+                 /ToUnicode 7 0 R >> >> >>",
+            ),
+            heavy(PICTURE),
+        ),
+    ];
+    for (what, other, large) in cases {
+        let base = beside(&[other], &[large]);
+        let came = try_redact(&base, &[letters(0, 6, 91.0)]);
+        assert_eq!(came.unwrap_err(), RedactError::TooLarge, "{what}");
+        // The person cannot get past it by making the page a picture either.
+        let options = RedactOptions {
+            pictures: [0, 1].into(),
+            ..RedactOptions::default()
+        };
+        let came = with(&base, &[letters(0, 6, 91.0)], &options);
+        assert_eq!(came.unwrap_err(), RedactError::TooLarge, "{what}");
+    }
+}
+
+/// Black-out does not read them, or has other rules for them.
+#[test]
+fn attached_files_and_pictures_may_unpack_to_much() {
+    let attached = "/Annots [<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 30 30] \
+                    /FS << /Type /Filespec /F (name.txt) /EF << /F 7 0 R >> >> >>]";
+    let white = "/Type /XObject /Subtype /Image /Width 2048 /Height 1024 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray";
+    for (other, large) in [
+        (attached, heavy("/Type /EmbeddedFile")),
+        (
+            "/Contents 8 0 R /Resources << /XObject << /White 7 0 R >> >>",
+            heavy(white),
+        ),
+    ] {
+        let paint = stream("", "q 90 0 0 90 9 9 cm /White Do Q");
+        let base = beside(&[other.into()], &[large, paint]);
+        let new = redact(&base, &[letters(0, 6, 91.0)]);
+        assert_eq!(new.counts.letters, 6);
+        assert!(!has(&new.bytes, "SECRET"));
+    }
+}
+
+fn tight(bytes: &[u8], areas: &[RedactArea], limits: Limits) -> Result<Redacted, RedactError> {
+    let edit = EditSession::open(bytes.to_vec(), limits).unwrap();
+    edit.redact(areas, &RedactOptions::default(), None)
+}
+
+#[test]
+fn pages_that_share_a_large_part_have_a_limit_together() {
+    let limits = Limits {
+        max_stream_bytes: 600_000,
+        max_total_decompressed_bytes: 1_200_000,
+        ..Limits::standalone()
+    };
+    // It is not packed, so nothing is wrong with the part itself.
+    let part: String = (0..60).map(|i| format!("{i:>990} 0 m n\n")).collect();
+    let run = |pages: usize, times: usize| {
+        let at = 6 + pages;
+        let contents = format!("/Contents [{}]", format!("{at} 0 R ").repeat(times));
+        let base = beside(&vec![contents; pages], &[stream("", &part)]);
+        tight(&base, &[letters(0, 6, 91.0)], limits)
+    };
+    let new = run(3, 5).unwrap();
+    assert!(!has(&new.bytes, "SECRET"));
+    assert_eq!(run(40, 5).unwrap_err(), RedactError::TooLarge, "together");
+    assert_eq!(run(1, 20).unwrap_err(), RedactError::TooLarge, "one page");
+}
+
+/// Two bytes in the file take many more when they are read as a value.
+#[test]
+fn a_page_with_too_many_values_or_letters_is_refused() {
+    let limits = Limits {
+        max_ops_per_page: 1_000,
+        ..Limits::standalone()
+    };
+    let run = |values: usize, letters_on_it: usize| {
+        let content = format!(
+            "BT /F1 1 Tf [{}] TJ ({}) Tj ET",
+            "0 ".repeat(values),
+            "a".repeat(letters_on_it)
+        );
+        let other = "/Contents 7 0 R /Resources << /Font << /F1 5 0 R >> >>";
+        let base = beside(&[other.into()], &[stream("", &content)]);
+        tight(&base, &[letters(0, 6, 91.0)], limits)
+    };
+    assert!(run(3_000, 500).is_ok());
+    assert_eq!(run(9_000, 1).unwrap_err(), RedactError::TooLarge);
+    assert_eq!(run(1, 2_000).unwrap_err(), RedactError::TooLarge);
+}
+
+/// A drawing that something is taken out of is written anew for each page.
+#[test]
+fn copies_of_a_drawing_have_a_limit_together() {
+    let limits = Limits {
+        max_total_decompressed_bytes: 1_200_000,
+        ..Limits::standalone()
+    };
+    let shapes: String = (0..3_000)
+        .map(|i| format!("{} 10 1 1 re f\n", i % 300))
+        .collect();
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 400 300] \
+         /Resources << /Font << /F1 5 0 R >> >>",
+        &format!("{shapes}BT /F1 10 Tf 40 200 Td (HEADER) Tj ET"),
+    );
+    let run = |pages: usize| {
+        let at = 6 + pages;
+        let other = format!(
+            "/Contents {} 0 R /Resources << /XObject << /Top {at} 0 R >> >>",
+            at + 1
+        );
+        let more = [form.clone(), stream("", "/Top Do")];
+        let base = beside(&vec![other; pages], &more);
+        let areas: Vec<RedactArea> = (0..=pages)
+            .map(|page| RedactArea {
+                page,
+                ..letters(0, 6, 91.0)
+            })
+            .collect();
+        tight(&base, &areas, limits)
+    };
+    let new = run(3).unwrap();
+    assert_eq!(new.counts.letters, 24);
+    assert!(!has(&new.bytes, "HEADER"));
+    match run(40).unwrap_err() {
+        RedactError::Unreadable(pages) => assert!(pages.len() > 1 && !pages.contains(&1)),
+        other => panic!("{other}"),
+    }
+}

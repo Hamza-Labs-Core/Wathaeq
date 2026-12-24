@@ -132,11 +132,20 @@ export component ViewerWindow inherits Window {
     callback update-lang-changed(bool);
     // An update waits until the print window closes.
     in property <bool> update-waits-for-print: false;
+    // The window was asked to close while a job is held back, and says once that this drops it.
+    in-out property <bool> close-waits-for-print: false;
+    // Why a job is held back. Another reason, or none, and closing is asked about anew.
+    property <string> held-back: PrintState.open ? PrintState.why-not-printed + PrintState.why-not-saved : "";
+    changed held-back => { root.close-waits-for-print = false; }
     // Why there is nothing to print, for a message of the print window; empty when it says all.
     pure callback why-no-pages(message: string, arabic: bool) -> string;
     // Shown above the print window.
     out property <string> print-notice:
-        root.update-waits-for-print
+        root.close-waits-for-print
+            ? (PrintState.why-not-printed != ""
+                ? (Tokens.rtl ? "لم يُطبع شيء بعد. أغلق مرة أخرى للخروج دون طباعة." : "Nothing was printed yet. Close again to leave without printing.")
+                : (Tokens.rtl ? "لم يُحفظ ملف PDF بعد. أغلق مرة أخرى للخروج دون حفظه." : "The PDF is not saved yet. Close again to leave without saving it."))
+        : root.update-waits-for-print
             ? (Tokens.rtl ? "هناك تحديث ينتظر هذه النافذة. اطبع، أو أغلقها ليتابع." : "An update is waiting for this window. Print, or close it, and the update goes on.")
         : root.why-no-pages(PrintState.message, Tokens.rtl);
     private property <length> print-bar-height: root.print-notice != "" ? 36px : 0px;
