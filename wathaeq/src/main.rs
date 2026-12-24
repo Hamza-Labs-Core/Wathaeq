@@ -2023,6 +2023,7 @@ fn run() -> ExitCode {
             Ok((win, tabs)) => {
                 signing::wire(&win);
                 open_files::wire(&win, &tabs);
+                wathaeq_slint::recent::install(&win, &tabs, wathaeq_slint::data_folder());
                 tabs.set_parts_writer(Arc::new(parts::BesideSource));
                 let shown = Rc::downgrade(&tabs);
                 ask_before_replacing_images(&win, move || shown.upgrade()?.path());

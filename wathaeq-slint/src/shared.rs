@@ -75,6 +75,18 @@ pub(crate) fn install(win: &ViewerWindow) {
             ui.set_rtl(look.rtl);
         },
     }
+    #[cfg(feature = "winit")]
+    {
+        use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+        let weak = win.as_weak();
+        // Known before the fields lose the keys to the help window.
+        win.window().on_winit_window_event(move |_, event| {
+            if let (WindowEvent::Focused(active), Some(win)) = (event, weak.upgrade()) {
+                win.global::<crate::Typing>().set_active(*active);
+            }
+            EventResult::Propagate
+        });
+    }
     let weak = win.as_weak();
     maktab_kit::install_help! {
         ui: *win, app: APP, types: crate, guide: &GUIDE,

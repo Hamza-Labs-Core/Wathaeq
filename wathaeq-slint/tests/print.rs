@@ -17,7 +17,8 @@ use wathaeq_core::{merge_sources, Document, Limits, MergeInput};
 use wathaeq_render::{render_checked, RenderOptions};
 use wathaeq_slint::print::{open, Desktop, Paper};
 use wathaeq_slint::{
-    command_name, palette_items, window_editable, CloseQuestion, PrintState, Session, ViewerWindow,
+    command_name, palette_items, window_editable, CloseQuestion, PrintState, Redacting,
+    Session, ViewerWindow,
 };
 
 fn sample(lang: &str) -> Vec<u8> {
@@ -360,6 +361,20 @@ fn ctrl_p_prints_and_saves() {
 
     ctrl_p(&ui);
     wait(&ui, |s| s.get_can_save());
+    press(&ui, Key::Escape);
+    assert!(!state.get_open());
+
+    // What is marked to be blacked out is still there: it is not printed as if
+    // it were gone.
+    let marks = ui.global::<Redacting>();
+    marks.set_open(true);
+    marks.set_count(1);
+    ctrl_p(&ui);
+    assert!(!state.get_open());
+    assert!(ui.get_status().contains("not blacked out yet"));
+    marks.set_open(false);
+    ctrl_p(&ui);
+    assert!(state.get_open());
     press(&ui, Key::Escape);
     assert!(!state.get_open());
 

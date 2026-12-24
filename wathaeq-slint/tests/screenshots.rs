@@ -70,6 +70,8 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
             .transform([180., 0., 0., 120., 60., 260.])
             .x_object(Name(b"Room"))
             .restore_state();
+    } else if kind == "figures" {
+        figures(&mut c);
     } else if kind == "chart" {
         c.set_fill_rgb(0.10, 0.23, 0.36)
             .begin_text()
@@ -93,6 +95,15 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
         }
     } else {
         let designed = kind == "designed";
+        if kind == "cream" {
+            c.set_fill_rgb(0.98, 0.95, 0.88)
+                .rect(0., 0., 612., 792.)
+                .fill_nonzero();
+        } else if kind == "band" {
+            c.set_fill_rgb(0.55, 0.78, 0.86)
+                .rect(0., 712., 612., 80.)
+                .fill_nonzero();
+        }
         if kind == "mixed" {
             for (x, h) in [(386., 38.), (424., 52.), (462., 69.)] {
                 c.set_fill_rgb(0.03, 0.54, 0.49)
@@ -161,7 +172,7 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
             "Oasis Library     /     Quarterly bulletin                                         01",
         ),
     ] {
-        if designed {c.set_fill_rgb(0.92,0.96,0.99);} else if y==112. {c.set_fill_rgb(0.02,0.24,0.74);} else if size > 15. {
+        if designed {c.set_fill_rgb(0.92,0.96,0.99);} else if kind == "band" && y == 730. {c.set_fill_rgb(1.,1.,1.);} else if y==112. {c.set_fill_rgb(0.02,0.24,0.74);} else if size > 15. {
             c.set_fill_rgb(0.06, 0.30, 0.34);
         } else {
             c.set_fill_rgb(0.12, 0.17, 0.22);
@@ -178,6 +189,103 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
     }
     pdf.stream(stream, &c.finish());
     pdf.finish()
+}
+
+/// A QR code with `https://example.org/library`, 29 modules a side, a bit for each.
+const CODE: [u32; 29] = [
+    0x1fc1977f, 0x10447641, 0x1759ac5d, 0x1744f65d, 0x1757445d, 0x105a8741, 0x1fd5557f, 0x000b0800,
+    0x095dc4b4, 0x04bc4c7f, 0x11f64c85, 0x1a00aebb, 0x14c6ca29, 0x07bf6857, 0x0f7db5d1, 0x0c1451a8,
+    0x184e3283, 0x132a04f5, 0x00f3692d, 0x0307b810, 0x1cdd4bf9, 0x001b6715, 0x1fcdab51, 0x10416f1a,
+    0x175d87f3, 0x174f1822, 0x174c9f8f, 0x105c49eb, 0x1fcb295a,
+];
+
+/// A chart with a legend, a table with a dark header, rounded buttons and a QR code.
+fn figures(c: &mut Content) {
+    type Colour = [f32; 3];
+    const NAVY: Colour = [0.08, 0.2, 0.42];
+    const TEAL: Colour = [0.05, 0.36, 0.4];
+    const ORANGE: Colour = [0.9, 0.5, 0.12];
+    const INK: Colour = [0.12, 0.17, 0.22];
+    const WHITE: Colour = [1.; 3];
+    let fill = |c: &mut Content, [r, g, b]: Colour, [x, y, w, h]: [f32; 4]| {
+        c.set_fill_rgb(r, g, b).rect(x, y, w, h).fill_nonzero();
+    };
+    let word = |c: &mut Content, [r, g, b]: Colour, x: f32, y: f32, size: f32, text: &str| {
+        c.set_fill_rgb(r, g, b)
+            .begin_text()
+            .set_font(Name(b"F1"), size)
+            .next_line(x, y)
+            .show(Str(text.as_bytes()))
+            .end_text();
+    };
+    word(c, NAVY, 60., 700., 27., "Library figures");
+    for (i, (month, loans, visits)) in [
+        ("January", 96., 132.),
+        ("February", 118., 140.),
+        ("March", 150., 171.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 60. + 110. * i as f32;
+        fill(c, NAVY, [x, 470., 38., loans]);
+        fill(c, ORANGE, [x + 42., 470., 38., visits]);
+        // Only one of the two colours has numbers on it.
+        word(c, WHITE, x + 9., 478., 12., &format!("{loans}"));
+        word(c, INK, x, 452., 12., month);
+    }
+    for (y, colour, text) in [(610., NAVY, "Loans"), (588., ORANGE, "Visits")] {
+        fill(c, colour, [430., y, 12., 12.]);
+        word(c, INK, 450., y + 1., 13., text);
+    }
+    // The first cell of the header has no text.
+    for (x, w, text) in [
+        (60., 150., ""),
+        (210., 170., "Opening hours"),
+        (380., 170., "Phone"),
+    ] {
+        fill(c, TEAL, [x, 392., w, 28.]);
+        word(c, WHITE, x + 10., 401., 13., text);
+    }
+    for (y, shade, row) in [
+        (364., [1.; 3], ["Main branch", "9 to 21", "555 0100"]),
+        (336., [0.93, 0.95, 0.96], ["Harbour", "10 to 18", "555 0101"]),
+        (308., [1.; 3], ["Old town", "12 to 20", "555 0102"]),
+    ] {
+        fill(c, shade, [60., y, 490., 28.]);
+        for (x, text) in [70., 220., 390.].into_iter().zip(row) {
+            word(c, INK, x, y + 9., 13., text);
+        }
+    }
+    for (x, [r, g, b], text) in [
+        (60., TEAL, "Renew"),
+        (180., [0.2, 0.45, 0.85], "Reserve"),
+        (300., [0.85, 0.2, 0.2], "Return"),
+    ] {
+        let (y, w, h, round) = (232., 104., 34., 12.);
+        let near = round * 0.45;
+        c.set_fill_rgb(r, g, b)
+            .move_to(x + round, y)
+            .line_to(x + w - round, y)
+            .cubic_to(x + w - near, y, x + w, y + near, x + w, y + round)
+            .line_to(x + w, y + h - round)
+            .cubic_to(x + w, y + h - near, x + w - near, y + h, x + w - round, y + h)
+            .line_to(x + round, y + h)
+            .cubic_to(x + near, y + h, x, y + h - near, x, y + h - round)
+            .line_to(x, y + round)
+            .cubic_to(x, y + near, x + near, y, x + round, y)
+            .close_path()
+            .fill_nonzero();
+        word(c, WHITE, x + 24., y + 12., 14., text);
+    }
+    let size = 4.;
+    for (row, bits) in CODE.iter().enumerate() {
+        for column in (0..29).filter(|i| bits >> (28 - i) & 1 == 1) {
+            let (x, y) = (60. + size * column as f32, 186. - size * row as f32);
+            fill(c, [0.; 3], [x, y, size, size]);
+        }
+    }
+    word(c, INK, 210., 130., 13., "Scan this code for the catalogue.");
 }
 
 #[test]
@@ -440,6 +548,92 @@ fn screenshots() {
             ui.set_versions(Rc::new(VecModel::from(vec![i as i32 + 4; 2])).into());
             shot(lang, kind);
         }
+        // What stays and what turns, in each dark colour.
+        for (i, (kind, turns)) in [
+            ("cream", true),
+            ("scan", false),
+            ("designed", false),
+            ("band", true),
+            ("figures", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (id, name) in [
+                (-1, "white"),
+                (1, "graphite"),
+                (2, "slate"),
+                (3, "warm-charcoal"),
+            ] {
+                let mut doc = Session::open(sample(kind, &scan)).unwrap();
+                let raster =
+                    |d: &mut Session| d.raster_sync(0, 1., false).unwrap().to_rgba8().unwrap();
+                let source = raster(&mut doc);
+                view.set_choice(id);
+                doc.set_reading_paper(id.max(0));
+                let same = source.as_bytes() == raster(&mut doc).as_bytes();
+                assert_eq!(same, id < 0 || !turns, "{kind} {name}");
+                *state.borrow_mut() = doc;
+                let version = 40 + 5 * i as i32 + id;
+                ui.set_versions(Rc::new(VecModel::from(vec![version; 2])).into());
+                shot(lang, &format!("{kind}-page-{name}"));
+            }
+        }
+    }
+}
+
+/// Many small shapes within one frame that has very many corners.
+#[cfg(feature = "test-probe")]
+fn crowded(shapes: usize, corners: usize) -> Vec<u8> {
+    let mut c = Content::new();
+    c.save_state();
+    for i in 0..corners {
+        let angle = i as f32 / corners as f32 * std::f32::consts::TAU;
+        let far = 295. + (i % 2) as f32;
+        let (x, y) = (306. + far * angle.cos(), 396. + far * angle.sin());
+        if i == 0 {
+            c.move_to(x, y);
+        } else {
+            c.line_to(x, y);
+        }
+    }
+    c.close_path().clip_nonzero().end_path();
+    for i in 0..shapes {
+        let (x, y) = (110. + (i * 7 % 380) as f32, 210. + (i * 13 % 370) as f32);
+        c.set_fill_rgb(0.05, 0.36, 0.4)
+            .move_to(x, y)
+            .line_to(x + 14., y)
+            .line_to(x + 7., y + 12.)
+            .close_path()
+            .fill_nonzero();
+    }
+    c.restore_state();
+    let mut pdf = Pdf::new();
+    let [root, pages, page, stream] = [1, 2, 3, 4].map(Ref::new);
+    pdf.catalog(root).pages(pages);
+    pdf.pages(pages).kids([page]).count(1);
+    pdf.page(page)
+        .parent(pages)
+        .media_box(Rect::new(0., 0., 612., 792.))
+        .contents(stream);
+    pdf.stream(stream, &c.finish());
+    pdf.finish()
+}
+
+/// The colours of such a page come within a moment, or it stays white.
+#[cfg(feature = "test-probe")]
+#[test]
+#[ignore = "release benchmark run separately from the website snapshots"]
+fn cold_raster_timing_of_a_crowded_page() {
+    for (shapes, corners, dark) in [(1500, 1000, true), (6000, 20_000, false)] {
+        let mut doc = Session::open(crowded(shapes, corners)).unwrap();
+        doc.set_reading_paper(1);
+        let page = doc.raster_sync(0, 1., false).unwrap();
+        let [render, _, map] = wathaeq_slint::last_raster_stages();
+        println!("{shapes} shapes in a frame of {corners} corners: render {render:?}, map {map:?}");
+        let corner = page.to_rgba8().unwrap().as_bytes()[..3].to_vec();
+        assert_eq!(corner != [255; 3], dark, "{shapes}: {corner:?}");
+        assert!(map < Duration::from_millis(1500), "{shapes}: {map:?}");
     }
 }
 

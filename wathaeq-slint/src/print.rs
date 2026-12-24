@@ -228,6 +228,17 @@ pub fn open(win: &ViewerWindow, session: &Session, desktop: Desktop) {
         win.set_status(words.into());
         return;
     }
+    // The boxes on screen would look like a promise that paper does not keep.
+    let marks = win.global::<crate::Redacting>();
+    if marks.get_open() && marks.get_count() > 0 {
+        let words = if arabic {
+            "ما حددته لم يُحجب بعد. احجب واحفظ نسخة ثم اطبعها، أو أغلق شريط الحجب لطباعة الصفحات كما هي."
+        } else {
+            "What you marked is not blacked out yet. Black out and save a copy, then print that. To print the pages as they are, close the black-out bar."
+        };
+        win.set_status(words.into());
+        return;
+    }
     let suggested = paper.suggested(arabic);
     let hooks = crate::print_window::Hooks {
         suggest: Box::new(move |_| suggested.clone()),

@@ -1845,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "guide-build"
-version = "0.1.38"
+version = "0.1.42"
 dependencies = [
  "maktab-kit",
 ]
@@ -5751,7 +5751,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.38"
+version = "0.1.42"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -5765,12 +5765,13 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.38"
+version = "0.1.42"
 dependencies = [
  "aes",
  "cbc",
  "getrandom 0.3.4",
  "harfrust",
+ "hayro-font",
  "hayro-interpret",
  "hayro-syntax",
  "miniz_oxide 0.8.9",
@@ -5788,7 +5789,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.38"
+version = "0.1.42"
 dependencies = [
  "hayro",
  "image",
@@ -5799,7 +5800,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.38"
+version = "0.1.42"
 dependencies = [
  "arboard",
  "chrono",

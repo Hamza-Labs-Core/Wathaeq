@@ -42,6 +42,12 @@ impl PartsWriter for BesideSource {
         })
     }
 
+    fn redacted(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        first_free(source, "redacted.pdf", |path| {
+            edited_copy::create_new(path, bytes)
+        })
+    }
+
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf> {
         first_free(source, "parts", |path| std::fs::create_dir(path))
     }
@@ -76,6 +82,14 @@ mod tests {
         {
             let bytes = [n as u8];
             assert_eq!(writer.extracted(&source, &bytes).unwrap(), dir.join(name));
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes);
+        }
+        for (n, name) in ["عقد 2-redacted.pdf", "عقد 2-redacted-2.pdf"]
+            .iter()
+            .enumerate()
+        {
+            let bytes = [n as u8];
+            assert_eq!(writer.redacted(&source, &bytes).unwrap(), dir.join(name));
             assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes);
         }
 

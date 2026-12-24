@@ -158,6 +158,14 @@ class Windows:
         window.SetFocus()
         time.sleep(0.5)
 
+    def in_front(self, app):
+        """Wait until the window has the keyboard."""
+        for _ in range(20):
+            if self.user.GetForegroundWindow() == self.window(app).CurrentNativeWindowHandle:
+                return True
+            time.sleep(0.25)
+        return False
+
     def keys(self, *codes):
         """Press the keys together. All of those used here are on the extended part."""
         for code in codes:
@@ -376,6 +384,21 @@ def spoken(log):
     return out
 
 
+def said_since(log, before, seconds=5):
+    """What NVDA says after its first `before` sentences, once it says something."""
+    end = time.time() + seconds
+    while time.time() < end and len(spoken(log)) <= before:
+        time.sleep(0.2)
+    time.sleep(0.5)
+    return spoken(log)[before:]
+
+
+def on_page(said, lines):
+    """Whether NVDA is on the page itself or on one of its lines."""
+    text = plain(" ".join(said))
+    return bool(PAGE.search(text)) or any(plain(e["name"]) in text for e in lines)
+
+
 def nvda(view, app, folder, out, name, lang, lines):
     """Step through the lines with NVDA's own keys and compare what it says."""
     log = out / f"nvda-{name}.log"
@@ -383,15 +406,28 @@ def nvda(view, app, folder, out, name, lang, lines):
     process = subprocess.Popen([str(exe), "--log-level=12", f"--log-file={log}"])
     try:
         time.sleep(12)
-        view.focus(app)
-        # Where the first line is now.
-        place = pages(view.walk(view.window(app)))[1][2][0]["place"]
-        view.user.SetCursorPos(int(place[0] + place[2] / 2), int(place[1] + place[3] / 2))
-        time.sleep(1)
-        before = len(spoken(log))
         insert, shift, left, right = 0x2D, 0x10, 0x25, 0x27
-        view.keys(insert, shift, ord("N"))
-        time.sleep(1)
+        # NVDA sometimes finds only the window under the pointer. From there its keys go
+        # through the taskbar and never reach the page, so that says nothing about the page.
+        # Only this start is tried again, once. What is read after it counts the first time.
+        for again in (False, True):
+            view.focus(app)
+            if not view.in_front(app):
+                print(f"note: {name}: the window is not in front", flush=True)
+            # Where the first line is now.
+            place = pages(view.walk(view.window(app)))[1][2][0]["place"]
+            view.user.SetCursorPos(int(place[0] + place[2] / 2), int(place[1] + place[3] / 2))
+            time.sleep(1)
+            before = len(spoken(log))
+            view.keys(insert, shift, ord("N"))
+            found = said_since(log, before + 1)
+            if on_page(found, lines):
+                break
+            print(f"note: {name}: NVDA did not start on the page, but on {found}", flush=True)
+            if not again:
+                print(f"::warning::{name}: NVDA did not start on the page. Trying once more.", flush=True)
+        else:
+            check(f"{name}: NVDA starts on the page", False, str(found))
         # Under the pointer NVDA can pick a line nearby, so go back to before the page first.
         back = len(lines) + 1
         for key in [left] * back + [right] * (back + len(lines)):

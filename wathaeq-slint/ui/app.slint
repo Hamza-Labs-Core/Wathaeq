@@ -11,30 +11,35 @@ import {
     WathaeqViewer,
 } from "viewer.slint";
 import { Bookmarks, BookmarkStep, OutlineEntry } from "bookmarks.slint";
+import { Place, Places } from "places.slint";
 import { TitleBar } from "titlebar.slint";
 import { CloseBar, CloseQuestion, CloseAnswer } from "close.slint";
 import { Markup, MarkBox, MarkCard } from "markup.slint";
 import { Forms, FormBox, FormOption, FormMonth } from "forms.slint";
 import { Signing } from "sign.slint";
 import { Protecting } from "protect.slint";
+import { RedactBox, Redacting } from "redact.slint";
+import { Typing } from "typing.slint";
 import { PageLayout } from "layout.slint";
 import { ReadAloud, ReadLine, ReadLink } from "read.slint";
 import { Tabs, TabItem, TabStrip } from "tabs.slint";
 import { Numbering, Splitting } from "parts.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import { RecoverBar, Recover, RecoverAnswer } from "recover.slint";
+import { RecentGone, GoneQuestion } from "recent.slint";
 import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
     PrintState, PrintRow, PrintRowKind, PrintPanel,
-    MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit,
+    CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit,
+    RecentFile, RecentFiles,
 } from "@maktab-kit/kit.slint";
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Protecting, Bookmarks, BookmarkStep, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, PrintState, PrintRow, PrintRowKind }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, PrintState, PrintRow, PrintRowKind }
 // The Settings and help windows of the Kit, and what fills them.
-export { MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
+export { CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -294,6 +299,9 @@ export component ViewerWindow inherits Window {
         return view.incomplete-text(page);
     }
 
+    public function travel(page: int, y: float, search: bool) {
+        view.travel(page, y, search);
+    }
     public function jump(page: int, y: float) {
         view.jump(page, y);
     }
@@ -571,6 +579,13 @@ export component ViewerWindow inherits Window {
         y: root.custom-chrome ? Tokens.titlebar-height : 0px;
         width: parent.width;
         height: parent.height - self.y;
+    }
+
+    // A recent file that is not where it was.
+    if RecentFiles.missing != "": GoneQuestion {
+        width: 100%;
+        height: 100%;
+        answered => { root.focus-viewer(); }
     }
     // Last, so the edges lie above the content.
     if root.custom-chrome && !root.maximized: Rectangle {

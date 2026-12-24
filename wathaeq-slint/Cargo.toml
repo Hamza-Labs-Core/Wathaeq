@@ -12,8 +12,10 @@ default = ["desktop-clipboard"]
 desktop-clipboard = ["dep:arboard"]
 # Bring a desktop window to the front when an update asks about its changes.
 winit = ["slint/unstable-winit-030", "maktab-kit/winit"]
+# The files opened last, on the start page and in the command field.
+recent-files = ["maktab-kit/files"]
 # Exposes worker/testing hooks for workspace tests. Not for external hosts.
-test-probe = []
+test-probe = ["recent-files"]
 
 [dependencies]
 wathaeq-core = { workspace = true, default-features = true }
@@ -25,6 +27,8 @@ arboard = { workspace = true, optional = true }
 maktab-kit = { workspace = true, features = ["slint", "update", "settings", "help", "print"] }
 tracing.workspace = true
 chrono.workspace = true
+# What has the keyboard. Slint has no public way to ask.
+i-slint-core = { version = "=1.19.1", default-features = false }
 
 [build-dependencies]
 slint-build.workspace = true
@@ -34,5 +38,4 @@ guide-build.workspace = true
 [dev-dependencies]
 harfrust.workspace = true
 pdf-writer.workspace = true
-i-slint-core = { version = "=1.19.1", default-features = false }
 i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }

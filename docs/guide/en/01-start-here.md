@@ -4,7 +4,7 @@ Wathaeq is the PDF app of the Maktab suite. You read PDF files, copy their text,
 
 ## Start the app
 
-- Start Wathaeq from its shortcut. A box says **No PDF document open**. Type the path of a PDF and click **Open**, or open a PDF with Wathaeq from its folder.
+- Start Wathaeq from its shortcut. A box says **No PDF document open**. Type the path of a PDF and click **Open**, or choose one of your [recent files](02-open-a-pdf.md#open-a-recent-file).
 - Double-click a PDF file linked to Wathaeq.
 - From a terminal: `wathaeq report.pdf`. Add `--lang=ar` or `--lang=en` to choose the language for this time only. Otherwise Wathaeq opens in the language from [Settings](12-settings-and-themes.md#language).
 
@@ -50,8 +50,9 @@ Click **Help** in the title bar, or press <kbd>F1</kbd>. This guide opens in its
 - [Page numbers and headers](17-page-numbers-and-headers.md)
 - [Extract and split](18-extract-and-split.md)
 - [File password](19-file-password.md)
+- [Black out for good](20-black-out.md)
 - [Save](10-save.md)
 - [Export pages as images](11-export-pages-as-images.md)
 - [Settings and themes](12-settings-and-themes.md)
-- [Keyboard shortcuts](20-keyboard-shortcuts.md)
-- [Fix problems](22-fix-problems.md)
+- [Keyboard shortcuts](21-keyboard-shortcuts.md)
+- [Fix problems](23-fix-problems.md)
