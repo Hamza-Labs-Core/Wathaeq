@@ -130,9 +130,13 @@ fn marked_words_are_gone_from_the_copy_and_the_file_stays() {
             assert_eq!(tabs.path(), Some(folder.0.join("new.pdf")));
             let report = red.get_report();
             assert!(report.contains("new.pdf"), "{report}");
-            let letters = if rtl { "الحروف: " } else { "letters: " };
+            // The spaces beside a word can touch its area. No other letter does.
+            let seen = |text: &str| text.chars().filter(|c| !c.is_whitespace()).count();
             let count = word.chars().count();
-            assert!(report.contains(&format!("{letters}{count}")), "{report}");
+            assert_eq!(seen(&before) - seen(&after), count, "{after}");
+            let letters = if rtl { "الحروف: " } else { "letters: " };
+            let said = |n| report.contains(&format!("{letters}{n}"));
+            assert!((count..=count + 2).any(said), "{report}");
             assert!(!red.get_open());
             assert_eq!(red.get_count(), 0);
             // The file that was open is as it was, without a change waiting to be saved.
