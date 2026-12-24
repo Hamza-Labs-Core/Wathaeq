@@ -2,7 +2,7 @@
 //! Going to a page by its label or number, and back to where the reader was.
 
 use super::{Place, Places, Session, ViewerWindow};
-use i_slint_core::{items::TextInput, window::WindowInner};
+use i_slint_core::{items::AccessibleRole, window::WindowInner};
 use slint::ComponentHandle;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -133,9 +133,9 @@ fn unheld(win: &ViewerWindow) -> bool {
         return false;
     }
     let holder = window.focus_item.borrow().upgrade();
+    // Not by the type of the item: that compares addresses, which differ on macOS.
     holder.is_none_or(|item| {
-        item.downcast::<TextInput>()
-            .is_some_and(|field| !field.as_pin_ref().has_focus())
+        item.accessible_role() == AccessibleRole::TextInput && !window.text_input_focused()
     })
 }
 
