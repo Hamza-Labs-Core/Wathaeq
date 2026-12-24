@@ -103,10 +103,11 @@ pub struct PageText {
     pub unknown_letters: bool,
     /// True if some of these letters are in the text as a guess, so they can be wrong.
     pub guessed_letters: bool,
-    /// Letters of different strings lie over each other, so `text` can mix them.
+    /// Someone has to look at the page to be sure that no word on it is missed: text lies over
+    /// other text, is mixed with it, or does not run straight across the page.
     pub over: bool,
-    /// When a line of `text` mixes what was drawn apart: the same page, string by string in the
-    /// order of the file. Without its paints.
+    /// When a line of `text` mixes what was drawn apart, and for turned text: the same page, string
+    /// by string in the order of the file. Without its paints.
     pub apart: Option<Box<PageText>>,
 }
 
@@ -566,7 +567,11 @@ pub(crate) fn extract_page_text(
         device.flush_actual_text(frame);
     }
 
-    let over = over::find_pieces(&mut device.clusters);
+    let over = over::find_pieces(&mut device.clusters, (base_w, base_h));
+    let turned = over::has_turned(&device.clusters).then(|| {
+        let place = (base_w, base_h, page.rotation());
+        Box::new(over::read_apart(device.clusters.iter(), place, limits, cancel))
+    });
     let mut result = assemble_logical_page_text(
         device.clusters,
         base_w,
@@ -592,7 +597,8 @@ pub(crate) fn extract_page_text(
     result.complex_paint = device.complex_paint;
     result.unknown_letters = device.unknown_letters;
     result.guessed_letters = device.guessed_letters;
-    result.over = over;
+    result.over |= over;
+    result.apart = turned.or(result.apart);
     result
 }
 
@@ -3052,7 +3058,7 @@ fn assemble_logical_page_text(
         });
     }
 
-    let apart = torn.found.then(|| {
+    let apart = torn.found().then(|| {
         let items = lines.iter().flat_map(|line| &line.items);
         Box::new(over::read_apart(items, (base_w, base_h, page_rot), limits, cancel))
     });
@@ -3672,6 +3678,7 @@ fn assemble_logical_page_text(
 
     out.rotation = rotation_degrees(page_rot);
     out.truncated = collection_truncated || assembly_truncated;
+    out.over = torn.unsure;
     out.apart = apart;
     out
 }

@@ -26,9 +26,11 @@ export global Redacting {
     // How many marks were removed because their pages, or what was added to them, changed, until a
     // new file is made. The same places can be marked again by now.
     in property <int> lost: 0;
-    // On how many pages text lies over other text, once search results were marked, and which.
+    // On how many pages a search can miss a word, once search results were marked, and which.
     in property <int> over: 0;
     in property <string> over-pages;
+    // The pages were read again after a change.
+    callback read-again();
     // The bar asks to check that everything is marked before the new file is made.
     in property <bool> asks-lost: false;
     in property <bool> signed: false;
@@ -181,11 +183,11 @@ export component RedactBar inherits Rectangle {
             font-weight: 600;
             text: Redacting.over == 1
                 ? (Tokens.rtl
-                    ? "في صفحة " + Redacting.over-pages + " نص فوق نص آخر. راجعها قبل إنشاء الملف."
-                    : "On page " + Redacting.over-pages + " text lies over other text. Look at it before you make the file.")
+                    ? "في صفحة " + Redacting.over-pages + " نص فوق نص آخر أو نص ليس في أسطر عادية. قد يفوت اسم هناك، فراجعها قبل إنشاء الملف."
+                    : "On page " + Redacting.over-pages + " text lies over other text or isn't in plain lines. A name can be missed there. Look at it before you make the file.")
                 : Tokens.rtl
-                ? "صفحات فيها نص فوق نص آخر: " + Redacting.over + " (" + Redacting.over-pages + "). راجعها قبل إنشاء الملف."
-                : "On " + Redacting.over + " pages (" + Redacting.over-pages + ") text lies over other text. Look at them before you make the file.";
+                ? "صفحات فيها نص فوق نص آخر أو نص ليس في أسطر عادية: " + Redacting.over + " (" + Redacting.over-pages + "). قد يفوت اسم هناك، فراجعها قبل إنشاء الملف."
+                : "On " + Redacting.over + " pages (" + Redacting.over-pages + ") text lies over other text or isn't in plain lines. A name can be missed there. Look at them before you make the file.";
         }
         if Redacting.asks-lost && !Redacting.busy: Across {
             alignment: start;

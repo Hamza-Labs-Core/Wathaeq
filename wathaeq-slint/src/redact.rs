@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use wathaeq_core::redact::{extras, redact, text_marks, text_strips, Counts, Extras, PagePicture};
 use wathaeq_core::{
@@ -27,8 +27,6 @@ use wathaeq_render::{render_checked, RenderOptions};
 const TOOL: i32 = 5;
 /// Smallest free area worth marking, in points.
 const MIN_AREA: f32 = 3.0;
-/// So many page numbers are shown.
-const MOST_NUMBERS: usize = 12;
 /// Marking every search result takes no longer than this, or a bit more.
 const LONGEST: Duration = Duration::from_secs(2);
 
@@ -53,8 +51,61 @@ pub(crate) struct Marked {
     asked: BTreeSet<usize>,
     /// Pages that may become pictures.
     pictures: BTreeSet<usize>,
-    /// Pages with text over other text, by their numbers, since search results were marked.
+    /// Search results were marked, so the pages where a search can miss a word are named.
+    looked: bool,
+    /// Those pages, by their numbers.
     over: HashSet<u64>,
+    /// The pages are being read again after a change.
+    reading: Option<Reading>,
+}
+
+/// Reads every page of a document on a thread of its own, for as long as anyone wants it.
+struct Reading {
+    doc: Weak<Document>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Reading {
+    /// The bar hears when it is done.
+    fn start(doc: &Arc<Document>, win: &ViewerWindow) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (all, stopped, weak) = (Arc::clone(doc), Arc::clone(&stop), win.as_weak());
+        let read = move || {
+            for page in 0..all.page_count() {
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = all.page_text_cancellable(page, &stopped);
+            }
+            let _ = weak.upgrade_in_event_loop(|w| w.global::<Redacting>().invoke_read_again());
+        };
+        let thread = std::thread::Builder::new().name("wathaeq-read-again".into());
+        // Without a thread the pages are named as they were before.
+        let _ = thread.spawn(read);
+        Self {
+            doc: Arc::downgrade(doc),
+            stop,
+        }
+    }
+
+    fn is_of(&self, doc: &Arc<Document>) -> bool {
+        self.doc.as_ptr() == Arc::as_ptr(doc)
+    }
+}
+
+/// Page numbers as people write them: "1–3; 7".
+fn ranges(pages: &[usize]) -> String {
+    let runs = pages.chunk_by(|a, b| a + 1 == *b).map(|run| match run {
+        [first, .., last] => format!("{first}–{last}"),
+        _ => run[0].to_string(),
+    });
+    runs.collect::<Vec<_>>().join("; ")
 }
 
 impl Marked {
@@ -118,7 +169,7 @@ impl Marked {
         here.filter_map(|place| self.lost.get(&place.id())).sum()
     }
 
-    /// The numbers to show for the pages with text over other text.
+    /// The numbers to show for the pages where a search can miss a word.
     fn over(&self) -> Vec<usize> {
         let places = self.places.iter().enumerate();
         places
@@ -139,6 +190,8 @@ impl Marked {
         self.areas.clear();
         self.steps.clear();
         self.over.clear();
+        self.looked = false;
+        self.reading = None;
         self.forget_answer();
     }
 
@@ -298,6 +351,53 @@ impl Session {
         areas
     }
 
+    /// Work out again on which pages a search can miss a word. Pages that are not read yet stay as
+    /// they were until they are.
+    fn look_again(&mut self, win: &ViewerWindow) {
+        if !self.marked.looked {
+            return;
+        }
+        let known = AtomicBool::new(true);
+        let mut all_read = true;
+        for (page, place) in self.marked.places.iter().enumerate() {
+            match self.doc.page_text_cancellable(page, &known) {
+                Ok(text) if text.over => {
+                    self.marked.over.insert(place.id());
+                }
+                Ok(_) => {
+                    self.marked.over.remove(&place.id());
+                }
+                Err(_) => all_read = false,
+            }
+        }
+        let reading = self.marked.reading.as_ref();
+        if !all_read && !reading.is_some_and(|r| r.is_of(&self.doc)) {
+            self.marked.reading = Some(Reading::start(&self.doc, win));
+        }
+    }
+
+    /// What a search that found nothing has to add, or nothing.
+    pub(crate) fn may_be_missed(&self, rtl: bool) -> Option<String> {
+        // Only pages that were searched are asked, so nothing is read here.
+        let known = AtomicBool::new(true);
+        let over = |page: &usize| {
+            let text = self.doc.page_text_cancellable(*page, &known);
+            text.is_ok_and(|t| t.over)
+        };
+        let pages: Vec<usize> = (0..self.doc.page_count())
+            .filter(over)
+            .map(|p| p + 1)
+            .collect();
+        let numbers = ranges(&pages);
+        Some(match (pages.len(), rtl) {
+            (0, _) => return None,
+            (1, false) => format!("a word can be missed on page {numbers}"),
+            (1, true) => format!("قد تفوت كلمة في صفحة {numbers}"),
+            (_, false) => format!("a word can be missed on pages {numbers}"),
+            (_, true) => format!("قد تفوت كلمة في الصفحات {numbers}"),
+        })
+    }
+
     fn areas_of(
         &self,
         page: usize,
@@ -349,17 +449,13 @@ impl Session {
 
 /// Show the marks of the session. Called after every edit as well.
 pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
+    session.look_again(win);
     let ui = win.global::<Redacting>();
     ui.set_count(session.marked.areas.len() as i32);
     ui.set_lost(session.marked.lost() as i32);
     let over = session.marked.over();
     ui.set_over(over.len() as i32);
-    let shown = over.iter().take(MOST_NUMBERS).map(usize::to_string);
-    let mut numbers = shown.collect::<Vec<_>>().join("; ");
-    if over.len() > MOST_NUMBERS {
-        numbers.push_str("; …");
-    }
-    ui.set_over_pages(numbers.into());
+    ui.set_over_pages(ranges(&over).into());
     ui.set_asks_lost(session.marked.asks_lost);
     ui.set_version(ui.get_version().wrapping_add(1));
     // A title can be added while the bar is open.
@@ -554,21 +650,21 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
             }
             return;
         }
-        let mut nothing = false;
+        let (mut nothing, mut found_none) = (false, false);
         p.change(|s| {
             let areas = s.found_areas();
             nothing = areas.is_empty();
-            let known = AtomicBool::new(true);
-            let places = s.marked.places.iter().enumerate();
-            let over = places.filter(|(page, _)| {
-                let text = s.doc.page_text_cancellable(*page, &known);
-                text.is_ok_and(|t| t.over)
-            });
-            s.marked.over = over.map(|(_, place)| place.id()).collect();
+            found_none = s.matches.is_empty();
+            s.marked.looked = true;
             s.marked.add(areas)
         });
-        if let Some(win) = p.window().filter(|_| nothing) {
-            let status = p.state.borrow().format_search_status(win.get_rtl());
+        if let Some(win) = p.window().filter(|_| nothing || found_none) {
+            // The search found nothing, but there are marks now: it must not say so any longer.
+            let status = if nothing {
+                p.state.borrow().format_search_status(win.get_rtl())
+            } else {
+                String::new()
+            };
             win.set_status(status.into());
         }
         let capped = p.state.borrow().matches_capped;
@@ -580,6 +676,12 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
                     "نتائج البحث أكثر مما يمكن عرضه، وقد حُدد المعروض منها فقط. ابحث مرة أخرى في الملف الجديد.",
                 ),
             );
+        }
+    });
+    let p = Rc::clone(&pen);
+    ui.on_read_again(move || {
+        if let Some(win) = p.weak.upgrade() {
+            sync(&win, &mut p.state.borrow_mut());
         }
     });
     let p = Rc::clone(&pen);

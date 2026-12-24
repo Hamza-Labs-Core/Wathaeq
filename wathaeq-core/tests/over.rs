@@ -4,12 +4,12 @@
 use wathaeq_core::{find_matches, Document, Limits, PageText, Rect};
 
 /// One page of 400 by 300 points with this content. Letters of `/F1` and `/F2` are 0.6 of the size
-/// wide, and `/F2` writes the Arabic letters of [`ARABIC`] with the codes from `a` on.
+/// wide, and `/F2` writes the Arabic letters of [`ARABIC`] with the codes from `0` on.
 fn page(content: &str) -> PageText {
     let letters: String = ARABIC
         .chars()
         .enumerate()
-        .map(|(i, c)| format!("<{:02X}> <{:04X}>\n", 0x61 + i, c as u32))
+        .map(|(i, c)| format!("<{:02X}> <{:04X}>\n", 0x30 + i, c as u32))
         .collect();
     let map = format!(
         "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
@@ -61,7 +61,7 @@ fn put(font: &str, size: f32, x: f32, y: f32, codes: &str) -> String {
 /// The codes that draw `words` from the left edge, as most programs do.
 fn drawn(words: &str) -> String {
     let code = |c: char| match ARABIC.chars().position(|a| a == c) {
-        Some(at) => char::from(b'a' + at as u8),
+        Some(at) => char::from(b'0' + at as u8),
         None => c,
     };
     words.chars().rev().map(code).collect()
@@ -204,39 +204,125 @@ fn a_large_first_letter_hides_no_name() {
         put("F1", 10.0, 66.0, 212.0, "Jane Smith and signed"),
         put("F1", 10.0, 66.0, 200.0, "by both sides in May"),
     ));
-    assert!(!text.over, "{}", text.text);
+    // The letter can belong to the first line or to the last.
+    assert!(text.over);
     assert_eq!(places(&text, "Jane Smith").len(), 1, "{}", text.text);
+
+    // The rest of the name is drawn last.
+    let text = page(&format!(
+        "{}{}{}{}{}",
+        put("F1", 40.0, 40.0, 200.0, "T"),
+        put("F1", 10.0, 66.0, 224.0, "his was agreed with"),
+        put("F1", 10.0, 66.0, 212.0, "Jane       and signed"),
+        put("F1", 10.0, 66.0, 200.0, "by both sides in May"),
+        put("F1", 10.0, 96.0, 212.0, "Smith"),
+    ));
+    assert!(text.over);
+    assert_eq!(places(&text, "Jane Smith").len(), 1, "{}", text.text);
+
+    // Two lines that are not mixed: the name is still in two parts.
+    let text = page(&format!(
+        "{}{}{}",
+        put("F1", 24.0, 40.0, 200.0, "S"),
+        put("F1", 10.0, 55.0, 214.0, "mith was there"),
+        put("F1", 10.0, 55.0, 200.0, "with the others"),
+    ));
+    assert!(text.over);
+    // On one line it is one word.
+    let text = page(&format!(
+        "{}{}",
+        put("F1", 24.0, 40.0, 200.0, "S"),
+        put("F1", 10.0, 55.0, 200.0, "mith was there"),
+    ));
+    assert_eq!(places(&text, "Smith").len(), 1, "{}", text.text);
+}
+
+#[test]
+fn a_name_put_into_the_spaces_of_another_string_is_found() {
+    let text = page(&format!(
+        "{}{}",
+        put("F1", 10.0, 40.0, 200.0, "Signed by             today"),
+        put("F1", 10.0, 101.0, 200.0, "Jane Smith"),
+    ));
+    let found = places(&text, "Jane Smith");
+    assert_eq!(found.len(), 1, "{}", text.text);
+    assert!(is_at(&found[0], 101.0, 60.0), "{found:?}");
+}
+
+#[test]
+fn turned_text_hides_no_name() {
+    let turned = |turn: &str, font: &str, x: f32, y: f32, codes: &str| {
+        format!("BT /{font} 10 Tf {turn} {x} {y} Tm ({codes}) Tj ET\n")
+    };
+    let text = page(&turned("-1 0 0 -1", "F1", 300.0, 200.0, "Jane Smith"));
+    assert!(text.over);
+    let found = places(&text, "Smith");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(is_at(&found[0], 240.0, 30.0), "{found:?}");
+
+    // Hardly to be seen, but the line leaves its height before it ends.
+    let words = "Smith".repeat(20);
+    let slant = "BT /F1 6 Tf 0.99939 0.0349 -0.0349 0.99939 20 100 Tm";
+    let text = page(&format!("{slant} ({words}) Tj ET\n"));
+    assert!(text.over);
+    assert_eq!(places(&text, "Smith").len(), 20);
+
+    // Up the page.
+    let up = |font: &str, y: f32, codes: &str| turned("0 1 -1 0", font, 100.0, y, codes);
+    let text = page(&format!(
+        "{}{}",
+        up("F2", 130.0, &drawn("العميل")),
+        up("F2", 100.0, &drawn("سمير"))
+    ));
+    assert!(text.over);
+    let found = places(&text, "العميل سمير");
+    assert!(!found.is_empty());
+    let found = places(&text, "سمير");
+    assert!(!found.is_empty());
+    // At y 100 to 124 from below, and the letters stand to the left of their line.
+    assert!(
+        found
+            .iter()
+            .all(|r| r.y > 175.0 && r.y + r.h < 201.0 && r.x > 92.0 && r.x + r.w < 101.0),
+        "{found:?}"
+    );
+    let mixed = format!("Smith {}", drawn("العميل"));
+    let text = page(&up("F2", 100.0, &mixed));
+    assert!(!places(&text, "Smith").is_empty());
+    assert!(!places(&text, "العميل").is_empty());
+    let text = page(&up("F1", 100.0, "Jane Smith"));
+    assert!(!places(&text, "Jane Smith").is_empty());
 }
 
 #[test]
 fn pages_without_text_over_text_are_left_alone() {
-    // Close lines, raised and lowered numbers, columns, and a bold word that is drawn last.
+    // Close lines, a raised number, columns, and a bold word that is drawn last.
     let text = page(&format!(
-        "{}{}{}{}{}{}{}",
-        put("F1", 10.0, 40.0, 200.0, "The client     agreed to 10 m"),
-        put("F1", 10.0, 40.0, 191.0, "every page of this document"),
+        "{}{}{}{}{}{}{}{}",
+        put("F1", 10.0, 40.0, 200.0, "The client"),
+        put("F1", 10.0, 130.0, 200.0, "agreed to 10 m"),
         put("F1", 6.0, 214.0, 204.0, "2"),
-        put("F1", 6.0, 214.0, 198.0, "1"),
-        put("F1", 10.0, 240.0, 200.0, "Second column"),
+        put("F1", 10.0, 220.0, 200.0, "each"),
+        put("F1", 10.0, 40.0, 191.0, "every page of this document"),
+        put("F1", 10.0, 290.0, 200.0, "Second column"),
         put("F1", 10.0, 40.0, 182.0, "_____ - ....."),
         put("F1", 10.0, 103.0, 200.0, "Jane"),
     ));
-    assert!(!text.over, "{}", text.text);
+    assert!(!text.over && text.apart.is_none(), "{}", text.text);
     assert_eq!(places(&text, "Jane").len(), 1);
-    // Letters drawn one by one up the page.
-    let up: String = (0..9)
-        .map(|i| format!("BT /F1 10 Tf 0 1 -1 0 40 {} Tm (I) Tj ET\n", 50 + 6 * i))
-        .collect();
-    assert!(!page(&up).over);
-    for lang in ["en", "ar"] {
-        let path = format!(
-            "{}/../docs/samples/agreement-{lang}.pdf",
-            env!("CARGO_MANIFEST_DIR")
-        );
+    for name in [
+        "agreement-en",
+        "agreement-ar",
+        "contract-en-old",
+        "contract-en-new",
+        "contract-ar-old",
+        "contract-ar-new",
+    ] {
+        let path = format!("{}/../docs/samples/{name}.pdf", env!("CARGO_MANIFEST_DIR"));
         let doc = Document::open(std::fs::read(path).unwrap(), Limits::standalone()).unwrap();
         for page in 0..doc.page_count() {
             let text = doc.page_text(page).unwrap();
-            assert!(!text.over, "{lang} {page}: {}", text.text);
+            assert!(!text.over, "{name} {page}: {}", text.text);
         }
     }
 }
