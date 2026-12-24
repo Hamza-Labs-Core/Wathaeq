@@ -433,6 +433,8 @@ pub struct Session {
     collapsed_outline: HashSet<usize>,
     markup: markup::MarkState,
     forms: forms::FormState,
+    /// Locks copies of unsaved changes as the file is locked.
+    lock: Option<wathaeq_core::Protection>,
 }
 
 impl Session {
@@ -464,7 +466,27 @@ impl Session {
         filename: String,
     ) -> Result<Self> {
         let doc = Arc::new(Document::open_with(bytes.clone(), password, limits)?);
-        Ok(Self::from_document(doc, bytes, filename))
+        let lock = EditSession::lock_of(&doc, password.unwrap_or_default());
+        let mut session = Self::from_document(doc, bytes, filename);
+        session.lock = lock;
+        Ok(session)
+    }
+
+    /// Open a copy of unsaved changes, which is not a PDF.
+    fn from_copy(
+        copy: &[u8],
+        password: Option<&str>,
+        limits: Limits,
+        filename: String,
+    ) -> Result<Self> {
+        let edit = EditSession::from_recovery(copy, password, limits)?;
+        let base = Arc::clone(edit.base_document());
+        let lock = EditSession::lock_of(&base, password.unwrap_or_default());
+        let mut session = Self::from_document(base, Vec::new(), filename);
+        session.edit = edit;
+        session.lock = lock;
+        session.sync_live_document()?;
+        Ok(session)
     }
 
     fn from_document(doc: Arc<Document>, bytes: Vec<u8>, filename: String) -> Self {
@@ -502,6 +524,7 @@ impl Session {
             collapsed_outline: HashSet::new(),
             markup: markup::MarkState::default(),
             forms: forms::FormState::default(),
+            lock: None,
         };
         session.note_opened();
         session

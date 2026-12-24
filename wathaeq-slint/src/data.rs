@@ -5,7 +5,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// The folder for the files of this app. "Delete my data" in the Windows uninstaller deletes it
-/// all, so keep nothing outside it, and no document in it.
+/// all, so keep nothing outside it, and no document
+/// in it but the copies of unsaved changes.
 pub fn data_folder() -> Option<PathBuf> {
     data_folder_in(|name| std::env::var_os(name))
 }

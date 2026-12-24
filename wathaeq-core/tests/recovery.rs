@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Copies of unsaved changes: everything is in them, and what was locked stays locked.
+use std::sync::Arc;
+use wathaeq_core::{
+    encode_png, Allowed, BatesConfig, CropSpec, Document, EditSession, Error, HeaderFooterConfig,
+    Limits, MarkKind, NewMark, OverlayLayer, PageLabelRange, PageLabelStyle, PageSize, Protection,
+    Rect, SaveMode, SaveOptions, SignPicture, WatermarkConfig, WatermarkContent,
+};
+
+fn sample() -> Vec<u8> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/samples/agreement-ar.pdf"
+    );
+    std::fs::read(path).unwrap()
+}
+
+/// Something to type, different for each `n`.
+fn word(n: u32) -> String {
+    (0..8)
+        .map(|i| char::from_u32(0x0628 + (n + i) % 16).unwrap())
+        .collect()
+}
+
+/// No password.
+fn none() -> String {
+    String::new()
+}
+
+fn session(bytes: Vec<u8>, word: Option<&str>) -> EditSession {
+    let doc = Document::open_with(bytes.clone(), word, Limits::attachment()).unwrap();
+    EditSession::try_from_document(doc.into(), bytes).unwrap()
+}
+
+fn mark(edit: &mut EditSession) {
+    let rect = Rect {
+        x: 50.0,
+        y: 50.0,
+        w: 150.0,
+        h: 20.0,
+    };
+    let mark = NewMark {
+        kind: MarkKind::Highlight,
+        quads: vec![edit.base_document().display_quad(0, rect).unwrap()],
+        color: [255, 220, 0],
+        text: String::new(),
+        author: String::new(),
+        date: String::new(),
+    };
+    edit.add_mark(0, mark).unwrap();
+}
+
+/// The sample with this password for opening and these limits.
+fn locked(open: &str, owner: &str, allowed: Allowed) -> Vec<u8> {
+    let mut edit = session(sample(), None);
+    edit.protect(Some(Protection::new(open, owner, allowed).unwrap()))
+        .unwrap();
+    edit.save_bytes(SaveMode::Compact).unwrap()
+}
+
+fn back(copy: &[u8], word: Option<&str>) -> Result<EditSession, Error> {
+    EditSession::from_recovery(copy, word, Limits::attachment())
+}
+
+fn watermark(content: WatermarkContent) -> OverlayLayer {
+    OverlayLayer::Watermark(WatermarkConfig {
+        content,
+        pages: Some(vec![0]),
+        ..WatermarkConfig::default()
+    })
+}
+
+#[test]
+fn a_copy_holds_every_kind_of_change_and_comes_back_unsaved() {
+    let mut edit = session(sample(), None);
+    let before = edit.marks().0.len();
+    mark(&mut edit);
+    let quad = [50.0, 100.0, 150.0, 100.0, 50.0, 60.0, 150.0, 60.0];
+    let drawn = SignPicture::Drawn {
+        strokes: vec![vec![(0.0, 0.1), (30.0, 20.0), (60.5, 3.0)]],
+        width: 2.5,
+        ink: [0, 0, 90],
+    };
+    edit.add_signature(0, quad, Arc::new(drawn), "", "")
+        .unwrap();
+    let old = edit.marks().0[0].id;
+    edit.delete_mark(old).unwrap();
+    let png = encode_png(2, 1, &[255, 0, 0, 255, 0, 0, 0, 0]).unwrap();
+    // An image and a file that are taken out again.
+    edit.insert_image_page(0, &png, PageSize::A4, 10.0).unwrap();
+    let other = Document::open(sample(), Limits::attachment()).unwrap();
+    edit.insert_from_document(0, Arc::new(other), None).unwrap();
+    edit.delete_pages(&[0, 1]).unwrap();
+    // And those that stay.
+    edit.insert_blank_pages(1, 1, PageSize::Custom(300.5, 200.25))
+        .unwrap();
+    edit.insert_image_page(2, &png, PageSize::A4, 10.0).unwrap();
+    let other = Document::open(sample(), Limits::attachment()).unwrap();
+    edit.insert_from_document(3, Arc::new(other), None).unwrap();
+    edit.rotate_pages(&[0, 3], 90).unwrap();
+    let margins = CropSpec::Margins {
+        left: 10.1,
+        top: 20.0,
+        right: 0.0,
+        bottom: 5.0,
+    };
+    edit.crop_pages(&[0], margins).unwrap();
+    edit.set_page_labels(vec![PageLabelRange::new(
+        1,
+        PageLabelStyle::ArabicIndic,
+        "ملحق-",
+        3,
+    )])
+    .unwrap();
+    edit.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
+        header_center: "Draft".into(),
+        date_ymd: Some((2026, 12, 23)),
+        ..HeaderFooterConfig::default()
+    }))
+    .unwrap();
+    edit.add_overlay(OverlayLayer::Bates(BatesConfig::default()))
+        .unwrap();
+    edit.add_overlay(watermark(WatermarkContent::Image { bytes: png }))
+        .unwrap();
+
+    let snapshot = edit.snapshot();
+    let saved = edit.save_bytes(SaveMode::Compact).unwrap();
+    // What happens after it does not reach it.
+    edit.undo();
+    let copy = std::thread::spawn(move || snapshot.recovery_bytes(None).unwrap());
+    let copy = copy.join().unwrap();
+
+    let mut new = back(&copy, None).unwrap();
+    assert!(new.is_dirty() && !new.can_undo());
+    assert_eq!(new.page_count(), edit.page_count());
+    assert!(new.marks().0.len() > before);
+    assert_eq!(new.overlays().len(), 3);
+    assert!(new.save_bytes(SaveMode::Compact).unwrap() == saved);
+    // Work goes on from there.
+    mark(&mut new);
+    assert!(new.undo() && new.is_dirty());
+    assert!(new.save_bytes(SaveMode::Compact).unwrap() == saved);
+    new.mark_saved();
+    assert!(!new.is_dirty());
+}
+
+#[test]
+fn there_is_a_copy_also_when_saving_is_refused() {
+    let mut edit = session(sample(), None);
+    mark(&mut edit);
+    let marks = edit.marks().0.len();
+    let broken = WatermarkContent::PdfPage {
+        bytes: b"not a PDF".to_vec(),
+        page_index: 0,
+    };
+    edit.add_overlay(watermark(broken)).unwrap();
+    assert!(edit.save_bytes(SaveMode::Incremental).is_err());
+    assert!(edit.save_bytes(SaveMode::Compact).is_err());
+
+    let mut new = back(&edit.recovery_bytes(None).unwrap(), None).unwrap();
+    assert_eq!(new.overlays(), edit.overlays());
+    assert_eq!(new.marks().0.len(), marks);
+    // Without what stands in the way, it can be saved.
+    new.remove_overlays(false).unwrap();
+    assert!(new.save_bytes(SaveMode::Incremental).is_ok());
+}
+
+#[test]
+fn a_damaged_copy_is_refused() {
+    let mut edit = session(sample(), None);
+    mark(&mut edit);
+    let copy = edit.recovery_bytes(None).unwrap();
+    for at in [0, 17, 30, 60, copy.len() / 2, copy.len() - 1] {
+        let mut wrong = copy.clone();
+        wrong[at] ^= 1;
+        assert!(
+            matches!(back(&wrong, None), Err(Error::InvalidPdf(_))),
+            "{at}"
+        );
+        assert!(back(&copy[..at], None).is_err(), "{at}");
+    }
+    assert!(back(&sample(), None).is_err());
+}
+
+#[test]
+fn a_copy_of_a_locked_file_opens_with_the_same_password_only() {
+    let bytes = locked(&word(1), &word(5), Allowed::default());
+    let mut edit = session(bytes.clone(), Some(&word(1)));
+    edit.rotate_pages(&[0], 90).unwrap();
+    assert!(edit.recovery_bytes(None).is_err());
+    let lock = EditSession::lock_of(edit.base_document(), &word(1)).unwrap();
+    let copy = edit.snapshot().recovery_bytes(Some(&lock)).unwrap();
+    for wrong in [None, Some(word(5))] {
+        let opened = back(&copy, wrong.as_deref());
+        assert!(matches!(opened, Err(Error::PasswordRequired)));
+    }
+    // Nothing of what is inside can be read, not even the file it is about.
+    assert!(!copy.windows(32).any(|w| w == &bytes[..32]));
+    let new = back(&copy, Some(&word(1))).unwrap();
+    assert_eq!(new.page_summaries()[0].rotation, 90);
+
+    // Another password was chosen for the saved file. The file still has the old one.
+    edit.protect(Some(
+        Protection::new(&word(7), &none(), Allowed::default()).unwrap(),
+    ))
+    .unwrap();
+    let copy = edit.snapshot().recovery_bytes(Some(&lock)).unwrap();
+    assert!(back(&copy, Some(&word(7))).is_err());
+    let new = back(&copy, Some(&word(1))).unwrap();
+    assert!(new.protection() == edit.protection());
+}
+
+#[test]
+fn passwords_chosen_for_the_saved_file_are_not_forgotten() {
+    let mut edit = session(sample(), None);
+    let chosen = Protection::new(&word(3), &none(), Allowed::default()).unwrap();
+    edit.protect(Some(chosen)).unwrap();
+    let copy = edit.recovery_bytes(None).unwrap();
+    assert!(matches!(back(&copy, None), Err(Error::PasswordRequired)));
+    let new = back(&copy, Some(&word(3))).unwrap();
+    let saved = new.save_bytes(SaveMode::Compact).unwrap();
+    let opened = Document::open(saved.clone(), Limits::attachment());
+    assert!(matches!(opened, Err(Error::PasswordRequired)));
+    assert!(Document::open_with(saved, Some(&word(3)), Limits::attachment()).is_ok());
+}
+
+#[test]
+fn a_copy_never_allows_more_than_the_file() {
+    let allowed = Allowed {
+        print: false,
+        copy: false,
+        ..Allowed::default()
+    };
+    let mut edit = session(locked(&none(), &word(5), allowed), None);
+    edit.rotate_pages(&[0], 90).unwrap();
+    let lock = EditSession::lock_of(edit.base_document(), &none()).unwrap();
+    assert!(!lock.asks_to_open());
+    assert_eq!(lock.allowed(), allowed);
+    let new = back(&edit.recovery_bytes(Some(&lock)).unwrap(), None).unwrap();
+    assert!(!new.can_protect() && new.requires_decrypt_consent());
+    assert!(EditSession::lock_of(session(sample(), None).base_document(), &none()).is_none());
+}
+
+#[test]
+fn pages_of_another_locked_file_stay_locked() {
+    let limits = Limits::attachment();
+    let asks = locked(&word(2), &none(), Allowed::default());
+    let asks = Arc::new(Document::open_with(asks, Some(&word(2)), limits).unwrap());
+    let mut edit = session(sample(), None);
+    edit.insert_from_document(1, asks, None).unwrap();
+    // Its password is not known, so nothing is kept.
+    assert!(edit.recovery_bytes(None).is_err());
+    edit.undo();
+    assert!(edit.recovery_bytes(None).is_ok());
+
+    // This one opens for everyone, with limits. They stay.
+    let limited = Allowed {
+        copy: false,
+        ..Allowed::default()
+    };
+    let limited = Document::open(locked(&none(), &word(5), limited), limits).unwrap();
+    edit.insert_from_document(1, Arc::new(limited), None)
+        .unwrap();
+    let new = back(&edit.recovery_bytes(None).unwrap(), None).unwrap();
+    assert_eq!(new.page_count(), edit.page_count());
+    assert!(!new.can_protect() && new.save_bytes(SaveMode::Compact).is_err());
+    let anyway = SaveOptions {
+        mode: SaveMode::Compact,
+        allow_decrypt: true,
+    };
+    assert!(new.save_bytes_with_options(anyway).is_ok());
+}
