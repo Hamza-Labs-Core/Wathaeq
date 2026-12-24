@@ -261,6 +261,69 @@ fn a_changed_tab_asks_before_it_closes() {
     });
 }
 
+/// Asked while closing, a save that could not read all of the file keeps the window or the tab
+/// open once, with the line that says so.
+#[test]
+fn what_a_save_could_not_read_is_said_before_the_file_closes() {
+    // The text in the content of each page never ends.
+    let bytes = || common::cropped(&["line a", "line b", "line c"], "", "(never closed");
+    let change = |ui: &ViewerWindow| {
+        ui.invoke_organize_delete_page(1);
+        settle(ui.window());
+        assert!(ui.get_dirty());
+    };
+    let save = |ui: &ViewerWindow| {
+        ui.set_save_compact(true);
+        answer(ui, CloseAnswer::Save);
+        // A window that closes does so a moment later.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        settle(ui.window());
+        assert!(ui.window().is_visible() && !ui.get_dirty());
+        assert!(!ui.global::<CloseQuestion>().get_open());
+        assert_eq!(ui.get_error_text(), "");
+        let said = ui.get_status();
+        assert!(said.contains("Part of it couldn't be read"), "{said}");
+    };
+    let close = |ui: &ViewerWindow| {
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+    };
+    on_ui_thread(move || {
+        let (ui, saved) = common::window(bytes(), "a.pdf", false);
+        change(&ui);
+        close(&ui);
+        save(&ui);
+        assert_eq!(saved.borrow().len(), 1);
+        close(&ui);
+        assert!(!ui.window().is_visible());
+
+        let folder = Folder::new("unread");
+        let (ui, tabs, saved, _) = common::tabbed(false);
+        for name in ["a.pdf", "b.pdf", "c.pdf"] {
+            tabs.open(folder.file(name, &bytes()));
+            settle(ui.window());
+            change(&ui);
+        }
+        // One tab of several.
+        tabs.close(2);
+        settle(ui.window());
+        save(&ui);
+        assert_eq!(titles(&ui), ["a.pdf", "b.pdf", "c.pdf"]);
+        tabs.close(2);
+        settle(ui.window());
+        assert!(!ui.global::<CloseQuestion>().get_open());
+        assert_eq!(titles(&ui), ["a.pdf", "b.pdf"]);
+        // The whole window says it about each file.
+        for _ in 0..2 {
+            close(&ui);
+            save(&ui);
+        }
+        assert_eq!(saved.borrow().len(), 3);
+        close(&ui);
+        assert!(!ui.window().is_visible());
+    });
+}
+
 #[test]
 fn a_tab_on_a_missing_drive_waits_for_it() {
     on_ui_thread(|| {

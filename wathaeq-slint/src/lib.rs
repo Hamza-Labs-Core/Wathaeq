@@ -4386,6 +4386,7 @@ fn bind_session(
                 SaveMode::Incremental
             };
             let mut done = false;
+            w.global::<CloseQuestion>().set_unread(false);
             if let Some(sink) = &save_sink {
                 update::take_saved_as();
                 let mut s = state.borrow_mut();
@@ -4418,6 +4419,7 @@ fn bind_session(
                         }
                         sync_organizer_ui(w, &s);
                         w.set_error_text("".into());
+                        w.global::<CloseQuestion>().set_unread(unclear);
                         let more = unclear.then(|| parts::UNCLEAR[usize::from(w.get_rtl())]);
                         w.set_status(match more {
                             Some(more) => format!("{msg} {more}").into(),

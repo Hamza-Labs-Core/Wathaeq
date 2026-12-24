@@ -1120,7 +1120,14 @@ impl UpdateRuntime {
                     ui.invoke_give_keys_back();
                 } else {
                     ui.global::<Typing>().set_place(0);
-                    self.consider();
+                    if ui.global::<CloseQuestion>().get_unread() {
+                        // There is something to read about the new file. The changes are saved,
+                        // so the next update is not held up by them.
+                        self.refuse_update();
+                        ui.invoke_give_keys_back();
+                    } else {
+                        self.consider();
+                    }
                 }
             }
         }
