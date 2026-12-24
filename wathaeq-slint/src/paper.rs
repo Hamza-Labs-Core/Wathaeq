@@ -533,7 +533,7 @@ fn apply(
     // allocated raster is rounded up and may contain an extra blank row.
     // Clamped renders were excluded by the partial-page check above.
     let scale = key.scale();
-    let codes = codes::find(&text);
+    let codes = codes::find(text);
     let mut layers = Vec::new();
     let mut images = Vec::new();
     let paints = text.paints.iter().map(|&(r, paint)| (r, paint, false));
@@ -582,7 +582,7 @@ fn apply(
         }
         layers.push(layer);
     }
-    if layers.len() >= usize::from(u16::MAX) || !colours(p, &text, &mut layers) {
+    if layers.len() >= usize::from(u16::MAX) || !colours(p, text, &mut layers) {
         return;
     }
     // An explicitly requested full-page scan has no vector runs. Only
