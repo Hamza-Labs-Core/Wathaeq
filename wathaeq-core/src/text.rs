@@ -365,23 +365,26 @@ struct ActualTextFrame {
 /// Transform a rectangle from unrotated top-left page coordinates into rendered page coordinates
 /// matching `page.rotation()`.
 fn apply_page_rotation(base_w: f32, base_h: f32, rot: Rotation, r: Rect) -> Rect {
+    // What lies wholly beside a cropped page must not end up on its edge.
+    let beside = r.x >= base_w || r.y >= base_h || r.x + r.w <= 0.0 || r.y + r.h <= 0.0;
+    let least = if beside { f32::NEG_INFINITY } else { 0.0 };
     match rot {
         Rotation::None => r,
         Rotation::Horizontal => Rect {
-            x: (base_h - (r.y + r.h)).max(0.0),
-            y: r.x.max(0.0),
+            x: (base_h - (r.y + r.h)).max(least),
+            y: r.x.max(least),
             w: r.h,
             h: r.w,
         },
         Rotation::Flipped => Rect {
-            x: (base_w - (r.x + r.w)).max(0.0),
-            y: (base_h - (r.y + r.h)).max(0.0),
+            x: (base_w - (r.x + r.w)).max(least),
+            y: (base_h - (r.y + r.h)).max(least),
             w: r.w,
             h: r.h,
         },
         Rotation::FlippedHorizontal => Rect {
-            x: r.y.max(0.0),
-            y: (base_w - (r.x + r.w)).max(0.0),
+            x: r.y.max(least),
+            y: (base_w - (r.x + r.w)).max(least),
             w: r.h,
             h: r.w,
         },
@@ -1827,6 +1830,10 @@ fn append_cluster(out: &mut PageText, item: &RawCluster, w: f32, h: f32, rot: Ro
     out.text.push_str(&item.text);
     let mut rect = item.rect;
     rect.w = rect.w.max(1.0);
+    // Letters above the page were put on its edge when they were read.
+    if rect.y <= 0.0 && item.baseline_y + item.font_size * 0.3 <= 0.0 {
+        rect.y = item.baseline_y - item.font_size * 0.85;
+    }
     out.glyphs.push(GlyphBox {
         byte_start,
         byte_end: out.text.len(),

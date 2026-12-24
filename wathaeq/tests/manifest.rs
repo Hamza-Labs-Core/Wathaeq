@@ -42,3 +42,27 @@ fn memory_safety_and_license_guardrails_hold() {
         "deny.toml must never allow GPL/AGPL-only crates"
     );
 }
+
+#[test]
+fn the_licenses_of_bundled_parts_are_shipped() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(root.join(name)).unwrap();
+        text.replace("\r\n", "\n")
+    };
+    let notices = read("THIRD-PARTY-NOTICES.txt");
+    for part in [
+        "Copyright (c) 2020-2026 Pawe\u{142} Kuna",
+        "The above copyright notice and this permission notice shall be included",
+        "The Alexandria Project Authors",
+        "Aref Ruqaa",
+        "SIL OPEN FONT LICENSE",
+        "PDFium Authors",
+    ] {
+        assert!(notices.contains(part), "{part}");
+    }
+    let release = read(".github/workflows/release.yml");
+    let files = release.split("extra-files: |\n").nth(1).unwrap();
+    let files: Vec<&str> = files.lines().take(2).map(str::trim).collect();
+    assert_eq!(files, ["LICENSE", "THIRD-PARTY-NOTICES.txt"]);
+}

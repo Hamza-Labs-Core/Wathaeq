@@ -160,6 +160,15 @@ fn letters_that_a_cropped_page_hides_are_left_out() {
         marks.invoke_press(1);
         let card = marks.get_cards().row_data(0).unwrap();
         assert_eq!(card.excerpt, "two");
+
+        // The same on pages that are turned, whichever edge they end up at.
+        for turn in [90, 180, 270] {
+            let extra = format!("/CropBox [0 0 400 280] /Rotate {turn}");
+            let (ui, copied) = window_of(cropped(&lines, &extra, more));
+            ui.invoke_select_document();
+            ui.invoke_copy();
+            assert_eq!(*copied.borrow(), "one\ntwo\nthree", "{turn}");
+        }
     });
 }
 

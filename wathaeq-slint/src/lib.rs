@@ -1566,7 +1566,7 @@ impl Session {
             }
         }
 
-        let selected = self.selection.map(|s| s.shown(&self.doc, page, &pt));
+        let selected = self.selection.map(|s| s.shown(&self.doc, page, pt));
         for range in selected.into_iter().flatten() {
             for r in pt.selection_rects(range) {
                 let vr = page_rect_to_view(info, self.options.rotation, r);

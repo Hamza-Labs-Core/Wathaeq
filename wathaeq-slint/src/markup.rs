@@ -323,7 +323,7 @@ impl Session {
         let mut excerpts = Vec::new();
         for page in span.pages() {
             let text = self.doc.page_text(page)?;
-            let parts = span.shown(&self.doc, page, &text);
+            let parts = span.shown(&self.doc, page, text);
             let quads = parts
                 .iter()
                 .flat_map(|part| text.selection_rects(part.clone()))
