@@ -23,6 +23,7 @@ mod parts;
 mod protect;
 mod redact;
 mod save_as;
+mod selection;
 mod shared;
 mod sign;
 mod tabs;
@@ -419,7 +420,7 @@ pub struct Session {
     paper: i32,
     page_cache: LruCache,
     thumb_cache: LruCache,
-    selection: Option<(usize, usize, usize)>,
+    selection: Option<selection::Span>,
     selection_anchor: Option<(usize, usize)>,
     matches: Vec<SearchMatch>,
     matches_capped: bool,
@@ -1247,7 +1248,7 @@ impl Session {
 
     /// Currently selected page index, if any.
     pub fn selection_page(&self) -> Option<usize> {
-        self.selection.map(|(p, _, _)| p)
+        self.selection.map(|s| s.from.0)
     }
 
     /// Update view-only rotation (`0`, `90`, `180`, `270`), clearing cached bitmaps and partial flags.
@@ -1386,30 +1387,35 @@ impl Session {
         let Ok(pt) = self.doc.page_text(page) else {
             return;
         };
-        let Some(caret) = pt.hit(x, y) else {
-            return;
+        let byte = match pt.hit(x, y) {
+            Some(caret) => caret.byte,
+            // A page without text can still lie between the two ends.
+            None if extend => 0,
+            None => return,
         };
-        if !extend {
-            self.selection_anchor = Some((page, caret.byte));
-            self.selection = None;
-        } else if let Some((anchor_page, anchor_byte)) = self.selection_anchor {
-            if anchor_page == page {
-                let (a, b) = if anchor_byte <= caret.byte {
-                    (anchor_byte, caret.byte)
-                } else {
-                    (caret.byte, anchor_byte)
-                };
-                if a < b {
-                    self.selection = Some((page, a, b));
-                } else {
-                    self.selection = None;
-                }
+        let here = (page, byte);
+        match self.selection_anchor.filter(|_| extend) {
+            Some(anchor) => {
+                self.selection = (anchor != here).then(|| selection::Span {
+                    from: anchor.min(here),
+                    to: anchor.max(here),
+                });
+            }
+            None => {
+                self.selection_anchor = Some(here);
+                self.selection = None;
             }
         }
     }
 
-    /// Select all text on `page` (for `Ctrl+A`).
+    /// Select all text on `page` (for `Ctrl+A`), or of the document when that page is selected
+    /// already or has no text.
     pub fn select_all(&mut self, page: usize) {
+        let more = self.doc.page_count() > 1;
+        if more && (self.is_whole_page(page) || !self.has_text(page)) {
+            self.select_document();
+            return;
+        }
         let Ok(pt) = self.doc.page_text(page) else {
             self.selection = None;
             self.selection_anchor = None;
@@ -1417,22 +1423,13 @@ impl Session {
         };
         if !pt.text.is_empty() {
             self.selection_anchor = Some((page, 0));
-            self.selection = Some((page, 0, pt.text.len()));
+            self.selection = Some(selection::Span {
+                from: (page, 0),
+                to: (page, pt.text.len()),
+            });
         } else {
             self.selection = None;
             self.selection_anchor = None;
-        }
-    }
-
-    /// Return the currently selected logical UTF-8 text, if any.
-    pub fn selected_text(&self) -> Option<String> {
-        let (page, start, end) = self.selection?;
-        let pt = self.doc.page_text(page).ok()?;
-        let s = pt.slice(start..end);
-        if s.is_empty() {
-            None
-        } else {
-            Some(s.to_string())
         }
     }
 
@@ -1545,7 +1542,7 @@ impl Session {
     /// Returns immediately without extracting text when neither search nor selection targets `page`.
     pub fn highlights_for_page(&self, page: usize) -> Vec<HighlightBox> {
         let has_match = self.matches.iter().any(|m| m.page == page);
-        let has_selection = self.selection.is_some_and(|(p, _, _)| p == page);
+        let has_selection = self.selection.is_some_and(|s| s.pages().contains(&page));
         if !has_match && !has_selection {
             return Vec::new();
         }
@@ -1573,18 +1570,17 @@ impl Session {
             }
         }
 
-        if let Some((sel_page, start, end)) = self.selection {
-            if sel_page == page {
-                for r in pt.selection_rects(start..end) {
-                    let vr = page_rect_to_view(info, self.options.rotation, r);
-                    out.push(HighlightBox {
-                        x: vr.x,
-                        y: vr.y,
-                        w: vr.w,
-                        h: vr.h,
-                        active: false,
-                    });
-                }
+        let selected = self.selection.map(|s| s.shown(&self.doc, page, &pt));
+        for range in selected.into_iter().flatten() {
+            for r in pt.selection_rects(range) {
+                let vr = page_rect_to_view(info, self.options.rotation, r);
+                out.push(HighlightBox {
+                    x: vr.x,
+                    y: vr.y,
+                    w: vr.w,
+                    h: vr.h,
+                    active: false,
+                });
             }
         }
 
@@ -1903,6 +1899,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     ("select-all", "Select all", "تحديد الكل", "Ctrl+A", false),
+    (
+        "select-document",
+        "Select the text of all pages",
+        "تحديد نص كل الصفحات",
+        "",
+        false,
+    ),
     ("next-page", "Next page", "الصفحة التالية", "PgDn", false),
     (
         "previous-page",
@@ -3340,52 +3343,18 @@ fn bind_session(
         });
     }
 
-    // Wire `select` and `select-all` (also invalidates previous page's stale selection highlights)
-    {
-        let state = Rc::clone(&state);
-        let marks = Rc::clone(&marks);
-        win.on_select(move |page, x, y, extend| {
-            let p = page.max(0) as usize;
-            let prev = state.borrow().selection_page();
-            state.borrow_mut().select(p, x, y, extend);
-            if let Some(old_p) = prev {
-                if old_p != p {
-                    if let Some(v) = marks.row_data(old_p) {
-                        marks.set_row_data(old_p, v.wrapping_add(1));
-                    }
-                }
-            }
-            if let Some(v) = marks.row_data(p) {
-                marks.set_row_data(p, v.wrapping_add(1));
-            }
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        let marks = Rc::clone(&marks);
-        win.on_select_all(move |page| {
-            let p = page.max(0) as usize;
-            let prev = state.borrow().selection_page();
-            state.borrow_mut().select_all(p);
-            if let Some(old_p) = prev {
-                if old_p != p {
-                    if let Some(v) = marks.row_data(old_p) {
-                        marks.set_row_data(old_p, v.wrapping_add(1));
-                    }
-                }
-            }
-            if let Some(v) = marks.row_data(p) {
-                marks.set_row_data(p, v.wrapping_add(1));
-            }
-        });
-    }
+    selection::bind(win, &state, &updater_binding.copying);
 
     // What an update brings back of the selection.
     {
         let state = Rc::clone(&state);
         win.on_selected_range(move || match state.borrow().selection {
-            Some((page, from, to)) => format!("{page} {from} {to}").into(),
-            None => "".into(),
+            // More than one page is not brought back.
+            Some(selection::Span {
+                from: (page, from),
+                to: (last, to),
+            }) if page == last => format!("{page} {from} {to}").into(),
+            _ => "".into(),
         });
     }
     {
@@ -3405,25 +3374,14 @@ fn bind_session(
                     .page_text(page)
                     .is_ok_and(|text| text.text.get(from..to).is_some());
             if fits {
-                s.selection = Some((page, from, to));
+                s.selection = Some(selection::Span {
+                    from: (page, from),
+                    to: (page, to),
+                });
                 s.selection_anchor = Some((page, from));
                 drop(s);
                 if let Some(v) = marks.row_data(page) {
                     marks.set_row_data(page, v.wrapping_add(1));
-                }
-            }
-        });
-    }
-
-    // Wire `copy` (single long-lived clipboard behind `desktop-clipboard` + `copy-text` callback)
-    {
-        let state = Rc::clone(&state);
-        let weak = win.as_weak();
-        let clipboard = TextClipboard::default();
-        win.on_copy(move || {
-            if let Some(text) = state.borrow().selected_text() {
-                if let Some(w) = weak.upgrade() {
-                    clipboard.put(&w, text);
                 }
             }
         });

@@ -1689,6 +1689,7 @@ pub(crate) struct WindowUpdaterBinding {
     pub(crate) export_drains: Rc<RefCell<Vec<Drain>>>,
     /// Set by a window that holds several files.
     pub(crate) tabs: SharedTabs,
+    pub(crate) copying: Rc<crate::selection::Copying>,
     state: Option<Arc<Mutex<UpdateState>>>,
 }
 
@@ -2100,6 +2101,7 @@ pub(crate) fn bind_window_updater_with_spawner(
                         active_exports,
                         export_drains: Rc::default(),
                         tabs: Rc::default(),
+                        copying: Rc::default(),
                         state: None,
                     };
                 }
@@ -2232,6 +2234,7 @@ pub(crate) fn bind_window_updater_with_spawner(
         active_exports,
         export_drains: Rc::default(),
         tabs,
+        copying: Rc::default(),
         state: Some(state),
     }
 }

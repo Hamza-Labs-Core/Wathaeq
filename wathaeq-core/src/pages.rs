@@ -1821,6 +1821,14 @@ impl EditSession {
         self.next_revision = self.next_revision.saturating_add(1);
     }
 
+    /// Make the last two edits one step for undo.
+    pub(crate) fn join_last_edits(&mut self) {
+        if self.undo_stack.len() > 1 {
+            self.undo_stack.pop();
+            self.undo_revs.pop();
+        }
+    }
+
     /// Return current page summaries (for Organizer Grid UI & tests).
     pub fn page_summaries(&self) -> Vec<EditablePageSummary> {
         let labels = self.current.page_labels.as_slice();

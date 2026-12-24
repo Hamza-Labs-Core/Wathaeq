@@ -3,6 +3,7 @@
 //! The open file is never written to.
 
 use super::parts::{failed, name_of, not_written, say, PartsWriter, Said};
+use super::selection::{redraw, MOST_PAGES};
 use super::{
     page_rect_to_view, tabs::TabSet, ExportFlightGuard, Markup, RedactBox, Redacting, Session,
     ViewerWindow,
@@ -173,21 +174,43 @@ impl Pen {
 
     /// Mark the selected text, or nothing if there is none.
     fn add_selection(&self) -> bool {
-        let page = self.state.borrow().selection_page();
+        let Some(span) = self.state.borrow().selection else {
+            return false;
+        };
+        // Every page has to be read, or some of it would stay without a word.
+        let mut areas = Vec::new();
+        let read = span.pages().count() <= MOST_PAGES && {
+            let s = self.state.borrow();
+            span.pages().all(|page| {
+                let Ok(text) = s.doc.page_text(page) else {
+                    return false;
+                };
+                if let Some(range) = span.on(page, text.text.len()) {
+                    areas.extend(s.text_areas(page, range.start, range.end));
+                }
+                true
+            })
+        };
+        if !read {
+            if let Some(win) = self.window() {
+                say(
+                    &win,
+                    failed(
+                        &format!("The selected text can't be marked at once. Select {MOST_PAGES} pages at most, or mark the pages one by one."),
+                        &format!("يتعذر تحديد النص المختار دفعة واحدة. اختر {MOST_PAGES} صفحة على الأكثر، أو حدد الصفحات واحدة واحدة."),
+                    ),
+                );
+            }
+            return false;
+        }
         let added = self.change(|s| {
-            let Some((page, start, end)) = s.selection.take() else {
-                return false;
-            };
+            s.selection = None;
             s.selection_anchor = None;
-            let areas = s.text_areas(page, start, end);
             s.marked.add(areas)
         });
         // The marks take the place of the selection.
-        if let (Some(win), Some(page)) = (self.weak.upgrade(), page) {
-            let shown = win.get_marks();
-            if let Some(v) = shown.row_data(page) {
-                shown.set_row_data(page, v.wrapping_add(1));
-            }
+        if let Some(win) = self.weak.upgrade() {
+            redraw(&win, Some(span), self.state.borrow().selection);
         }
         added
     }
