@@ -539,7 +539,12 @@ fn what_is_ready_waits_for_the_question_about_closing() {
         let window = own.ui.window();
         let question = own.ui.global::<CloseQuestion>();
         own.ui.invoke_organize_insert_blank();
-        for (index, title) in [(0, ""), (1, "\u{2068}setup.exe\u{2069}")] {
+        // The harmless file goes on to the window of the system, the other one is asked about.
+        let rounds: [(i32, &str, &[&str]); 2] = [
+            (0, "", &["list.csv"]),
+            (1, "\u{2068}setup.exe\u{2069}", &[]),
+        ];
+        for (index, title, asked) in rounds {
             close(&own);
             assert!(question.get_open());
             own.ui.global::<Attached>().invoke_save(index);
@@ -550,6 +555,8 @@ fn what_is_ready_waits_for_the_question_about_closing() {
             own.finish();
             assert!(!question.get_open());
             assert_eq!(own.title(), title);
+            // Reading the list empties it for the next round.
+            assert_eq!(own.shelf.asked(), asked);
         }
         assert_eq!(own.shelf.names(), ["chosen"]);
         // The question about closing comes over the one about the file, which then has the
