@@ -565,3 +565,25 @@ fn page_down_during_a_drag_selects_on_to_the_pointer() {
         let_go(&ui, at);
     });
 }
+
+/// Far out the pages move 2.5 pixels in a millisecond, and never for more than 50 of them.
+#[test]
+fn the_edge_scrolls_by_the_time_that_went_by() {
+    on_ui_thread(|| {
+        let (ui, _) = twelve();
+        let (x, y) = line_at(&ui, LINES[0]);
+        let sleep = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        hold(&ui, (x - 60., y));
+        move_to(&ui, (x, 5000.));
+        wait_until("scrolling", || ui.get_scroll_y() < -1.);
+        // One step comes after each wait. A second one could begin while it is drawn.
+        for (wait, least) in [(30, 74.), (300, 124.), (30, 74.), (300, 124.)] {
+            let before = ui.get_scroll_y();
+            sleep(wait);
+            common::pump();
+            let step = before - ui.get_scroll_y();
+            assert!((least..=170.).contains(&step), "{step} after {wait} ms");
+        }
+        let_go(&ui, (x, 5000.));
+    });
+}

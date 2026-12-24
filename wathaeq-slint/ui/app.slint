@@ -159,8 +159,9 @@ export component ViewerWindow inherits Window {
         view.come-back(page, offset, sideways, invert);
     }
     public function forget-place() { view.forget-place(); }
-    // End a drag on the pages without marking anything. `stop` lets go of its selection too.
-    public function drag-cancel() { view.drag-cancel(); }
+    // End a drag on the pages without marking anything. `stop` lets go of a selection that was
+    // about to be marked, and `cancel` says whether there is one.
+    public function drag-cancel() -> bool { return view.drag-cancel(); }
     public function drag-stop() { view.drag-stop(); }
 
     // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
