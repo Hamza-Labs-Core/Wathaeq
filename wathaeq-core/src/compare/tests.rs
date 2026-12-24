@@ -123,11 +123,9 @@ fn a_page_more_changes_nothing_after_it() {
     for (i, n) in [0, 1, 2, 77, 3, 4, 5, 6, 7, 8].into_iter().enumerate() {
         more.push(format!("Contract\n{}Page {} of 10", body(n), i + 1));
     }
-    let strs = |v: &[String]| v.iter().map(|s| s.clone()).collect::<Vec<_>>();
-    let (a, b) = (strs(&pages), strs(&more));
     let (a, b): (Vec<&str>, Vec<&str>) = (
-        a.iter().map(|s| s.as_str()).collect(),
-        b.iter().map(|s| s.as_str()).collect(),
+        pages.iter().map(|s| s.as_str()).collect(),
+        more.iter().map(|s| s.as_str()).collect(),
     );
     let found = compare(&a, &b);
     assert_eq!(found.changes.len(), 1);
@@ -219,7 +217,7 @@ fn pages_without_words_are_left_for_their_pictures() {
 
     let look = |a: usize, _: usize| if a == 3 { 0.9 } else { 0.2 };
     assert_eq!(
-        pair_by_look(&found.wordless[1], look),
+        by_look(&found.wordless[1], look),
         [(Some(2), None), (Some(3), Some(1))]
     );
 
@@ -251,10 +249,112 @@ fn pictures_that_were_all_changed_stay_beside_each_other() {
         new: vec![0, 1, 2],
     };
     assert_eq!(
-        pair_by_look(&pages, |a, b| if a == b && a != 1 { 1.0 } else { 0.0 }),
+        by_look(&pages, |a, b| if a == b && a != 1 { 1.0 } else { 0.0 }),
         [(Some(0), Some(0)), (Some(1), Some(1)), (Some(2), Some(2))]
     );
-    assert_eq!(pair_by_look(&Wordless::default(), |_, _| 1.0), []);
+    assert_eq!(by_look(&Wordless::default(), |_, _| 1.0), []);
+    let stop = AtomicBool::new(true);
+    assert_eq!(pair_by_look(&pages, &stop, |_, _| 1.0), None);
+}
+
+fn by_look(
+    pages: &Wordless,
+    alike: impl FnMut(usize, usize) -> f32,
+) -> Vec<(Option<usize>, Option<usize>)> {
+    pair_by_look(pages, &AtomicBool::new(false), alike).unwrap()
+}
+
+#[test]
+fn many_pictures_are_paired_with_those_near_them() {
+    // Three new pages before old page 700, and one gone further on.
+    let old = 4000;
+    let place = |a: usize| match a {
+        0..700 => Some(a),
+        700..2000 => Some(a + 3),
+        2000 => None,
+        _ => Some(a + 2),
+    };
+    let pages = Wordless {
+        old: (0..old).collect(),
+        new: (0..old + 2).collect(),
+    };
+    let mut looked = 0;
+    let found = by_look(&pages, |a, b| {
+        looked += 1;
+        if place(a) == Some(b) {
+            0.9
+        } else {
+            0.1
+        }
+    });
+    assert!(looked < old * 110, "{looked}");
+    for (a, b) in &found {
+        if let Some(a) = a {
+            assert_eq!(*b, place(*a), "{a}");
+        }
+    }
+    let alone = found.iter().filter(|p| p.0.is_none());
+    assert_eq!(
+        alone.map(|p| p.1.unwrap()).collect::<Vec<_>>(),
+        [700, 701, 702]
+    );
+
+    // Far more pages in one file than in the other.
+    let pages = Wordless {
+        old: (0..10).collect(),
+        new: (0..3000).collect(),
+    };
+    let mut looked = 0;
+    let found = by_look(&pages, |a, b| {
+        looked += 1;
+        if a * 300 == b {
+            1.0
+        } else {
+            0.0
+        }
+    });
+    assert!(looked < 10 * 510);
+    assert_eq!(found.len(), 3000);
+    assert_eq!(found.iter().filter(|p| p.0.is_some()).count(), 10);
+}
+
+#[test]
+fn a_scan_with_a_typed_page_number_is_compared_as_a_picture() {
+    let numbers = ["Page 1", "Page 2", "Page 3"];
+    let mut found = compare(&numbers, &numbers[..2]);
+    let all = Wordless {
+        old: vec![0, 1, 2],
+        new: vec![0, 1],
+    };
+    assert_eq!(found.wordless, [all]);
+    found.pair_wordless(&[(0, 0), (1, 1)]);
+    assert_eq!(found.changes, []);
+    assert_eq!(found.running(0, 1).first(), Some(&(0..6)));
+    assert_eq!(found.running(1, 7), []);
+
+    // What the header says still counts, once for all pages.
+    let old = ["Draft\n1", "Draft\n2", "Draft\n3"];
+    let new = ["Final\n1", "Final\n2", "Final\n3"];
+    let mut found = compare(&old, &new);
+    assert_eq!(found.wordless.len(), 1);
+    assert_eq!(found.changes, []);
+    for _ in 0..2 {
+        found.pair_wordless(&[]);
+    }
+    found.pair_wordless(&[(0, 0), (1, 1), (2, 2)]);
+    assert_eq!(found.changes.len(), 1);
+    assert_eq!(found.changes[0].old.text, "Draft");
+    assert_eq!(found.changes[0].new.spots.len(), 3);
+}
+
+#[test]
+fn raised_and_circled_numbers_are_not_plain_ones() {
+    for (a, b) in [("10²", "102"), ("H₂O", "H2O"), ("①", "1"), ("1½", "11⁄2")] {
+        assert_eq!(changes(&[a], &[b]).len(), 1, "{a} {b}");
+        assert_eq!(changes(&[a], &[a]), []);
+    }
+    // Joined letters are.
+    assert_eq!(changes(&["ﬁne"], &["fine"]), []);
 }
 
 #[test]

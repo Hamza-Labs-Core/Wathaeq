@@ -257,7 +257,10 @@ impl TabSet {
             _ => None,
         });
         let state = state.borrow();
-        let new = (state.title().to_string(), Arc::clone(state.document()));
+        // Both by the name of the file: two versions often have the same title.
+        let title = self.current.get().map(|i| self.tabs.borrow()[i].name());
+        let title = title.unwrap_or_else(|| state.title().to_string());
+        let new = (title, Arc::clone(state.document()));
         self.comparing.start(&win, new, name(&path), path, live);
     }
 

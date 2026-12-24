@@ -60,9 +60,13 @@ export global Comparing {
     in-out property <int> jumps;
     // Goes up when pages are drawn.
     in property <int> version;
-    // Pages without words, compared as pictures.
+    // Pages with scans or pictures that were compared by their look.
     in property <int> pictures;
-    // Some text can't be read, or there is too much of it.
+    // Pages whose pictures and drawings were not compared.
+    in property <int> uncompared;
+    // The place and look of the words was not compared everywhere.
+    in property <bool> moved: false;
+    // Something can't be read or drawn, or there is too much of it.
     in property <bool> incomplete: false;
 
     // Choose the other file.
@@ -260,18 +264,35 @@ export component CompareView inherits Rectangle {
         : Comparing.busy ? (Tokens.rtl
             ? "تجري المقارنة… \{round(Comparing.progress * 100)}%"
             : "Comparing… \{round(Comparing.progress * 100)}%")
-        : root.count == 0 ? (Tokens.rtl ? "لا اختلاف بين الملفين." : "No differences found.")
-        : Comparing.current < 0 ? (Tokens.rtl ? "عدد التغييرات: \{root.count}" : "Changes: \{root.count}")
-        : (Tokens.rtl
-            ? "التغيير \{Comparing.current + 1} من \{root.count}"
-            : "Change \{Comparing.current + 1} of \{root.count}");
+        : root.count == 0 ? root.nothing
+        : (Comparing.current < 0 ? (Tokens.rtl ? "عدد التغييرات: \{root.count}" : "Changes: \{root.count}")
+            : Tokens.rtl
+                ? "التغيير \{Comparing.current + 1} من \{root.count}"
+                : "Change \{Comparing.current + 1} of \{root.count}")
+            + (Comparing.incomplete ? ". " + root.partly : "");
+    private property <string> partly: Tokens.rtl
+        ? "تعذّرت مقارنة كل شيء." : "Not everything could be compared.";
+    // Only what is certain is said here.
+    private property <string> nothing: Comparing.incomplete ? root.partly
+        : Comparing.uncompared > 0 || Comparing.moved
+            ? (Tokens.rtl ? "الكلمات نفسها في الملفين." : "The words are the same.")
+        : Comparing.pictures > 0
+            ? (Tokens.rtl ? "لا فرق ظاهرًا بين الملفين." : "No visible differences found.")
+        : (Tokens.rtl ? "لا اختلاف بين الملفين." : "No differences found.");
+    // Each of these begins with a space, because a screen reader hears them after the status.
     private property <string> limits: Comparing.busy || Comparing.locked || Comparing.problem != "" ? ""
         : (Comparing.incomplete ? (Tokens.rtl
-            ? "تعذرت قراءة بعض النص، فقد لا تظهر كل التغييرات. "
-            : "Some of the text can't be read, so changes may be missing. ") : "")
+            ? " بعض النص أو الصور لا يمكن قراءته، فقد لا تظهر كل التغييرات."
+            : " Some text or pictures can't be read, so changes may be missing.") : "")
+        + (Comparing.uncompared == 0 ? "" : Tokens.rtl
+            ? " عدد الصفحات التي لم تُقارن صورها ورسومها: \{Comparing.uncompared}."
+            : " Pages whose pictures and drawings were not compared: \{Comparing.uncompared}.")
+        + (!Comparing.moved || root.count > 0 ? "" : Tokens.rtl
+            ? " لم يُقارن موضع الكلمات وشكلها في بعض الصفحات."
+            : " On some pages, the place and look of the words were not compared.")
         + (Comparing.pictures == 0 ? "" : Tokens.rtl
-            ? "الصفحات التي لا نص فيها قورنت كصور."
-            : "Pages without text were compared as pictures.");
+            ? " قد لا تظهر الفروق الصغيرة في الصفحات الممسوحة."
+            : " Small changes on scans can be missed.");
 
     background: Tokens.canvas;
     accessible-role: groupbox;
@@ -283,7 +304,7 @@ export component CompareView inherits Rectangle {
     keys := FocusScope {
         accessible-role: text;
         accessible-label: root.status + (Comparing.current >= 0 && Comparing.current < root.count
-            ? " " + Comparing.said(Comparing.rows[Comparing.current]) : "") + " " + root.limits;
+            ? " " + Comparing.said(Comparing.rows[Comparing.current]) : "") + root.limits;
         key-pressed(e) => {
             if e.text == Key.Escape {
                 Comparing.close();

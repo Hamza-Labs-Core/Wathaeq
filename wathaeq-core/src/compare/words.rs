@@ -29,7 +29,7 @@ pub(super) struct PageWords {
 }
 
 /// A header or footer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Line {
     /// The same number means the same line, whatever the page number in it is.
     pub(super) key: u32,
@@ -77,7 +77,7 @@ impl Words {
                 continue;
             }
             let end = at + length(&text[at..]);
-            let name: String = text[at..end].nfkc().filter(|c| !unseen(*c)).collect();
+            let name = name(&text[at..end]);
             if !name.is_empty() {
                 let breaks = matches!(name.as_str(), "-" | "\u{2010}")
                     && !spaced
@@ -99,6 +99,33 @@ impl Words {
         }
         page
     }
+}
+
+/// A word without what makes no difference: the same letters in another form, or joined.
+fn name(word: &str) -> String {
+    let mut name = String::with_capacity(word.len());
+    let mut rest = word;
+    while let Some((at, c)) = rest.char_indices().find(|(_, c)| is_its_own(*c)) {
+        name.extend(rest[..at].nfkc());
+        name.push(c);
+        rest = &rest[at + c.len_utf8()..];
+    }
+    name.extend(rest.nfkc());
+    name.retain(|c| !unseen(c));
+    name
+}
+
+/// Raised, lowered and circled letters and numbers, and fractions, mean something else than the
+/// plain ones: 10² is not 102.
+fn is_its_own(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AA}' | '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{00BA}' | '\u{00BC}'..='\u{00BE}'
+            | '\u{02B0}'..='\u{02B8}' | '\u{02E0}'..='\u{02E4}' | '\u{1D2C}'..='\u{1D6A}'
+            | '\u{1D78}' | '\u{1D9B}'..='\u{1DBF}' | '\u{2070}'..='\u{209F}' | '\u{2120}'
+            | '\u{2122}' | '\u{2150}'..='\u{215F}' | '\u{2189}' | '\u{2460}'..='\u{24FF}'
+            | '\u{2C7C}' | '\u{2C7D}'
+    )
 }
 
 /// Signs without a shape of their own, and the stroke that only makes an Arabic word longer.
