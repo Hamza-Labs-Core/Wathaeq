@@ -21,9 +21,11 @@ export global Bookmarks {
     in property <bool> available;
     // The title that the tools work on, by its place in the whole outline, or -1.
     in-out property <int> chosen: -1;
-    // The title whose name is being written, or -1.
+    // The title whose name is being written, or -1. It has to be in view to be written.
     in-out property <int> editing: -1;
     in-out property <string> draft;
+    // Changes when the list takes the keyboard back.
+    in-out property <int> back;
 
     // Add a title for the selected text, or for a place this far down a page.
     callback add(page: int, offset: float);
@@ -32,7 +34,7 @@ export global Bookmarks {
     callback settle(keep: bool);
     callback move(BookmarkStep);
     callback delete();
-    // Choose the next or previous title that is showing. Gives its row, or -1.
+    // The row of the next or previous title that is showing, of the chosen one for 0, or -1.
     callback step(by: int) -> int;
     // How far down its page a title leads, in page points as shown.
     pure callback offset(int) -> float;
@@ -51,6 +53,12 @@ export component OutlinePane inherits Rectangle {
     callback done();
 
     private property <length> row: 30px;
+    private property <int> chosen: Bookmarks.chosen;
+    private property <int> naming: Bookmarks.editing;
+    private property <int> back: Bookmarks.back;
+    changed back => { keys.focus(); }
+    changed chosen => { root.show-row(Bookmarks.step(0)); }
+    changed naming => { if root.naming >= 0 { root.show-row(Bookmarks.step(0)); } }
     private property <bool> can: root.enabled && Bookmarks.chosen >= 0;
     private property <length> tool: root.narrow ? 24px : 28px;
     private property <IconShape> inward: {
@@ -72,6 +80,12 @@ export component OutlinePane inherits Rectangle {
         let at = Bookmarks.step(by);
         if at >= 0 && at < root.entries.length {
             root.go(root.entries[at]);
+            root.show-row(at);
+        }
+    }
+    // Scroll the title in this row into view.
+    function show-row(at: int) {
+        if at >= 0 {
             let top = at * root.row;
             if top + list.content-y < 0px {
                 list.content-y = -top;

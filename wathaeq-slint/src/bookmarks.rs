@@ -158,7 +158,12 @@ fn after_move(i: usize, block: &Range<usize>, new: usize) -> usize {
 
 /// Take the name that is being written, as before a save or when the window closes.
 pub(crate) fn settle(win: &ViewerWindow) {
-    win.global::<Bookmarks>().invoke_settle(true);
+    let ui = win.global::<Bookmarks>();
+    if ui.get_editing() >= 0 {
+        ui.invoke_settle(true);
+        // The field that had the keyboard is gone.
+        ui.set_back(ui.get_back().wrapping_add(1));
+    }
 }
 
 pub(crate) fn bind(
@@ -181,7 +186,7 @@ pub(crate) fn bind(
     let (weak, p) = (win.as_weak(), Rc::clone(&pane));
     ui.on_add(move |page, offset| {
         let Some(win) = weak.upgrade() else { return };
-        settle(&win);
+        win.global::<Bookmarks>().invoke_settle(true);
         let (name, page, at) = {
             let s = p.state.borrow();
             s.from_selection().unwrap_or_else(|| {
@@ -208,7 +213,7 @@ pub(crate) fn bind(
     let (weak, p) = (win.as_weak(), Rc::clone(&pane));
     ui.on_edit(move || {
         let Some(win) = weak.upgrade() else { return };
-        settle(&win);
+        win.global::<Bookmarks>().invoke_settle(true);
         let ui = win.global::<Bookmarks>();
         let s = p.state.borrow();
         let item = chosen(&win).and_then(|i| s.doc.outline().get(i));
@@ -246,7 +251,7 @@ pub(crate) fn bind(
     let (weak, p) = (win.as_weak(), Rc::clone(&pane));
     ui.on_move(move |step| {
         let Some(win) = weak.upgrade() else { return };
-        settle(&win);
+        win.global::<Bookmarks>().invoke_settle(true);
         let Some(index) = chosen(&win) else { return };
         let Some(block) = p.state.borrow().branch(index) else {
             return;
@@ -295,7 +300,9 @@ pub(crate) fn bind(
         let last = rows.len() - 1;
         let next = match now {
             Some(i) if by < 0 => i.saturating_sub(1),
-            Some(i) => (i + 1).min(last),
+            Some(i) if by > 0 => (i + 1).min(last),
+            Some(i) => i,
+            None if by == 0 => return -1,
             None => 0,
         };
         next as i32

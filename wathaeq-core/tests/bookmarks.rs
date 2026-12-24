@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Changing the outline: titles, order and depth, and what must not change with them.
-use wathaeq_core::{BookmarkMove, Document, EditSession, Limits, SaveMode};
+use wathaeq_core::{
+    Allowed, BookmarkMove, Document, EditSession, Error, Limits, Protection, SaveMode,
+};
 
 /// Four pages. "One" with "One a" and "Web" under it, "Two" with a colour, a named place, and a
 /// title for a page that the file does not have.
@@ -266,4 +268,30 @@ fn changed_titles_follow_their_pages() {
     assert_eq!(after.len(), before.len());
     assert_eq!(after[..after.len() - 1], before[..before.len() - 1]);
     assert!(after[after.len() - 1].starts_with("Last"));
+}
+
+#[test]
+fn a_file_that_allows_no_changes_keeps_its_titles() {
+    let word: String = (0..8u32).map(|i| char::from(b'a' + i as u8)).collect();
+    for (change, comment) in [(false, true), (true, false)] {
+        let mut edit = session();
+        let allowed = Allowed {
+            change,
+            comment,
+            ..Allowed::default()
+        };
+        let owner = word.to_uppercase();
+        edit.protect(Some(Protection::new(&word, &owner, allowed).unwrap()))
+            .unwrap();
+        let bytes = edit.save_bytes(SaveMode::Compact).unwrap();
+        let doc = Document::open_with(bytes.clone(), Some(&word), Limits::attachment()).unwrap();
+        let mut edit = EditSession::try_from_document(doc.into(), bytes).unwrap();
+        let changed = edit.rename_bookmark(0, "Other");
+        if change {
+            changed.unwrap();
+        } else {
+            assert!(matches!(changed, Err(Error::EncryptionUnsupported(_))));
+            assert!(!edit.is_dirty());
+        }
+    }
 }
