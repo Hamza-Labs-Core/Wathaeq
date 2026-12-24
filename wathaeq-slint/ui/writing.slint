@@ -119,7 +119,7 @@ export component TypeField inherits Rectangle {
                 if !Writing.open && Places.unheld() { root.done(); }
             }
         }
-        key-pressed(e) => {
+        pressed(e) => {
             if e.text == Key.Escape && Writing.unwritten && Writing.refused == Writing.draft {
                 if !e.repeat {
                     // They may fit now, in another size for example.
