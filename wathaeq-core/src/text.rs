@@ -26,6 +26,10 @@ use std::sync::Arc;
 use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 use unicode_normalization::UnicodeNormalization;
 
+mod over;
+
+pub use over::covers;
+
 /// A single extracted glyph (or ligature cluster) with its UTF-8 byte range in `PageText::text`
 /// and its bounding rectangle in top-left rendered page points.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,8 +93,11 @@ pub struct PageText {
     pub complex_paint: bool,
     /// Logical UTF-8 text of the page.
     pub text: String,
-    /// Per-glyph boxes aligned monotonically to byte ranges in `text`.
+    /// Per-glyph boxes aligned monotonically to byte ranges in `text`: one for each range.
     pub glyphs: Vec<GlyphBox>,
+    /// Where a letter or a replaced text of `glyphs` really is, when one box around all of it would
+    /// cover more than that. Several boxes have the same range here.
+    pub parts: Vec<GlyphBox>,
     /// Inherent PDF `/Rotate` value in degrees (`0`, `90`, `180`, `270`) used for rotation-aware
     /// caret hit testing and selection rectangle merging.
     pub rotation: u16,
@@ -101,6 +108,18 @@ pub struct PageText {
     pub unknown_letters: bool,
     /// True if some of these letters are in the text as a guess, so they can be wrong.
     pub guessed_letters: bool,
+    /// Someone has to look at the page to be sure that no word on it is missed: text lies over
+    /// other text, is mixed with it, or does not run straight across the page.
+    pub over: bool,
+    /// Letters that nobody can read stand together or are part of a word.
+    pub unread: bool,
+    /// The page is a picture, with hardly a letter on it.
+    pub picture: bool,
+    /// The page read in another way, without its paints: string by string in the order of the file
+    /// when a line of `text` mixes what was drawn apart, laid level when it is turned, and with the
+    /// letters that are drawn where the file says that they read otherwise. That one can have
+    /// another in turn.
+    pub apart: Option<Box<PageText>>,
 }
 
 impl fmt::Debug for PageText {
@@ -285,7 +304,10 @@ impl PageText {
                         break;
                     }
                     if g.byte_end > seg_start {
-                        raw.push(g.rect);
+                        match self.parts_of(g) {
+                            [] => raw.push(g.rect),
+                            parts => raw.extend(parts.iter().map(|part| part.rect)),
+                        }
                     }
                 }
                 if !raw.is_empty() {
@@ -334,6 +356,21 @@ impl PageText {
         merged
     }
 
+    /// The boxes of a letter that has several.
+    fn parts_of(&self, glyph: &GlyphBox) -> &[GlyphBox] {
+        if self.parts.is_empty() {
+            return &[];
+        }
+        let first = self.parts.partition_point(|p| p.byte_start < glyph.byte_start);
+        let rest = &self.parts[first..];
+        &rest[..rest.partition_point(|p| p.byte_start == glyph.byte_start)]
+    }
+
+    /// This reading of the page and the others.
+    pub(crate) fn readings(&self) -> impl Iterator<Item = &PageText> {
+        std::iter::successors(Some(self), |text| text.apart.as_deref())
+    }
+
     /// Slice the selected logical text safely on UTF-8 boundaries.
     pub fn slice(&self, range: Range<usize>) -> &str {
         let start = range.start.min(self.text.len());
@@ -359,6 +396,12 @@ struct RawCluster {
     in_reversed_chars: bool,
     /// Font and colour, to compare with other glyphs.
     style: u64,
+    /// The way the line runs, in unrotated page space.
+    turn: [f32; 2],
+    /// Strings that go on where the one before ended have the same number.
+    piece: usize,
+    /// Where it is on the page, if its own box does not say so.
+    place: Option<over::Place>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -387,6 +430,10 @@ struct ActualTextFrame {
     replacement: Option<String>,
     replacement_hash: u64,
     bounds: Option<(Rect, f32, f32)>,
+    drawn: Option<over::Drawn>,
+    /// The letters that are drawn, and how many more nobody knows.
+    letters: Vec<RawCluster>,
+    unknown: usize,
     /// Only vowel marks were drawn so far.
     only_marks: bool,
     is_reversed_chars: bool,
@@ -527,8 +574,14 @@ pub(crate) fn extract_page_text(
         run_seq: 0,
         last_fill_sig: None,
         style: 0,
+        turn: [1.0, 0.0],
         unknown_letters: false,
         guessed_letters: false,
+        unread: false,
+        last: None,
+        instead: Vec::new(),
+        kept: 0,
+        hides: false,
         paper: (base_w, base_h),
         without: Vec::new(),
     };
@@ -554,15 +607,18 @@ pub(crate) fn extract_page_text(
         device.flush_actual_text(frame);
     }
 
-    let mut result = assemble_logical_page_text(
-        device.clusters,
-        base_w,
-        base_h,
-        page.rotation(),
-        limits,
-        device.truncated,
-        cancel,
-    );
+    let sheet = (base_w, base_h, page.rotation());
+    let drawn = (!device.instead.is_empty())
+        .then(|| over::as_drawn(&device.clusters, device.instead));
+    let mut result = read_page(device.clusters, sheet, limits, device.truncated, cancel);
+    if let Some(drawn) = drawn {
+        let other = read_page(drawn, sheet, limits, false, cancel);
+        // Letters that the first reading knows nothing of can lie over others as well.
+        result.over |= device.hides && other.over;
+        over::add_reading(&mut result.apart, Box::new(other));
+    }
+    result.unread = device.unread;
+    result.picture = over::is_picture(&result, &device.paints, (base_w, base_h));
     result.paints = device.paints;
     for (r, _) in &mut result.paints {
         *r = apply_page_rotation(base_w, base_h, page.rotation(), *r);
@@ -579,6 +635,40 @@ pub(crate) fn extract_page_text(
     result.complex_paint = device.complex_paint;
     result.unknown_letters = device.unknown_letters;
     result.guessed_letters = device.guessed_letters;
+    result
+}
+
+/// Put the letters of a page in order, and read it in other ways too where one is not enough.
+fn read_page(
+    mut clusters: Vec<RawCluster>,
+    (w, h, rot): (f32, f32, Rotation),
+    limits: Limits,
+    truncated: bool,
+    cancel: Option<&AtomicBool>,
+) -> PageText {
+    let common = over::common_turn(&clusters);
+    let mut unsure = over::find_pieces(&mut clusters, (w, h), common.is_some());
+    let turned = if let Some(turn) = common {
+        // Such a page is read like any other once it is laid level.
+        let level = over::laid_level(&clusters, turn, (w, h));
+        let mut all = assemble_logical_page_text(level, w, h, rot, limits, false, cancel);
+        unsure |= all.over;
+        // The way its lines run on the page as it is shown.
+        all.rotation = (rotation_degrees(rot) + over::degrees(turn)) % 360;
+        if let Some(strings) = &mut all.apart {
+            strings.rotation = all.rotation;
+        }
+        Some(Box::new(all))
+    } else {
+        over::has_turned(&clusters)
+            .then(|| Box::new(over::read_apart(clusters.iter(), (w, h, rot), limits, cancel)))
+    };
+    let mut result = assemble_logical_page_text(clusters, w, h, rot, limits, truncated, cancel);
+    // The lines of a turned page say nothing when they are read as if it were level.
+    result.over = unsure || result.over && common.is_none();
+    if turned.is_some() {
+        result.apart = turned;
+    }
     result
 }
 
@@ -604,10 +694,23 @@ struct TextExtractorDevice<'c> {
     last_fill_sig: Option<RunSig>,
     /// The style of the string being drawn.
     style: u64,
+    /// The way the string being drawn runs.
+    turn: [f32; 2],
     /// A letter was left out or guessed.
     unknown_letters: bool,
     /// A letter was guessed.
     guessed_letters: bool,
+    /// Such letters stand together, or beside a letter that is known.
+    unread: bool,
+    /// The letter that was drawn last.
+    last: Option<over::Drawing>,
+    /// Which clusters are a replaced text that reads otherwise than the letters drawn there, and
+    /// those letters.
+    instead: Vec<(Range<usize>, Vec<RawCluster>)>,
+    /// How many letters of replaced texts were kept.
+    kept: usize,
+    /// Drawn letters are replaced by nothing.
+    hides: bool,
     /// Width and height of the page that is shown, before its own turn.
     paper: (f32, f32),
     /// Areas whose text is left out from now on.
@@ -669,6 +772,9 @@ impl TextExtractorDevice<'_> {
             is_actual_text,
             in_reversed_chars: self.reversed_chars_depth > 0,
             style: self.style,
+            turn: self.turn,
+            piece: 0,
+            place: None,
         });
     }
 
@@ -679,9 +785,20 @@ impl TextExtractorDevice<'_> {
         if let (Some(replacement), Some((rect, baseline_y, font_size))) =
             (frame.replacement, frame.bounds)
         {
+            let is_blank = replacement.trim().is_empty();
+            self.unread |= is_blank && frame.unknown > 1;
             self.run_seq = self.run_seq.saturating_add(1);
             let run_id = self.run_seq;
+            let before = self.clusters.len();
             self.push_cluster(&replacement, rect, baseline_y, font_size, 0.0, run_id, true);
+            let place = frame.drawn.and_then(|drawn| drawn.place());
+            if let (Some(new), Some((turn, place))) = (self.clusters.get_mut(before), place) {
+                (new.turn, new.place) = (turn, Some(place));
+            }
+            if over::reads_otherwise(&replacement, &frame.letters, frame.unknown > 0) {
+                self.hides |= is_blank;
+                self.instead.push((before..self.clusters.len(), frame.letters));
+            }
         }
     }
 }
@@ -1914,6 +2031,20 @@ fn plain_run_direction(items: &[RawCluster]) -> Option<bool> {
 fn append_cluster(out: &mut PageText, item: &RawCluster, w: f32, h: f32, rot: Rotation) {
     let byte_start = out.text.len();
     out.text.push_str(&item.text);
+    let byte_end = out.text.len();
+    let boxes = over::boxes(item).unwrap_or_default();
+    if boxes.len() > 1 {
+        out.parts.extend(boxes.iter().map(|r| GlyphBox {
+            byte_start,
+            byte_end,
+            rect: apply_page_rotation(w, h, rot, *r),
+        }));
+    }
+    if let Some(rect) = over::around(&boxes) {
+        let rect = apply_page_rotation(w, h, rot, rect);
+        out.glyphs.push(GlyphBox { byte_start, byte_end, rect });
+        return;
+    }
     let mut rect = item.rect;
     rect.w = rect.w.max(1.0);
     // Letters above the page were put on its edge when they were read.
@@ -1922,7 +2053,7 @@ fn append_cluster(out: &mut PageText, item: &RawCluster, w: f32, h: f32, rot: Ro
     }
     out.glyphs.push(GlyphBox {
         byte_start,
-        byte_end: out.text.len(),
+        byte_end,
         rect: apply_page_rotation(w, h, rot, rect),
     });
 }
@@ -2956,6 +3087,7 @@ fn assemble_logical_page_text(
     // Precompute per-line bounds & pure/stream directions so mixed-script lines can use
     // neighboring-line & page-edge alignment before falling back to majority script.
     let mut dir_inputs: Vec<LineDirectionInput> = Vec::with_capacity(lines.len());
+    let mut torn = over::Torn::default();
     for (line_idx, line) in lines.iter_mut().enumerate() {
         if line_idx.is_multiple_of(64) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return PageText {
@@ -2970,6 +3102,7 @@ fn assemble_logical_page_text(
                 .total_cmp(&b.rect.x)
                 .then_with(|| a.stream_idx.cmp(&b.stream_idx))
         });
+        torn.look(&line.items);
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut rtl_strong = 0usize;
@@ -3031,6 +3164,11 @@ fn assemble_logical_page_text(
             latin_label: known_rtl.is_none() && starts_with_latin_label(&line.items),
         });
     }
+
+    let apart = torn.found().then(|| {
+        let items = lines.iter().flat_map(|line| &line.items);
+        Box::new(over::read_apart(items, (base_w, base_h, page_rot), limits, cancel))
+    });
 
     let (line_dirs, _dir_steps, dir_cancelled) =
         resolve_line_directions(&dir_inputs, base_w, cancel);
@@ -3647,6 +3785,8 @@ fn assemble_logical_page_text(
 
     out.rotation = rotation_degrees(page_rot);
     out.truncated = collection_truncated || assembly_truncated;
+    out.over = torn.unsure;
+    out.apart = apart;
     out
 }
 
@@ -3985,6 +4125,9 @@ impl Device<'_> for TextExtractorDevice<'_> {
             mc_id: self.mc_context_seq,
             replacement,
             bounds: None,
+            drawn: None,
+            letters: Vec::new(),
+            unknown: 0,
             only_marks: false,
             is_reversed_chars,
         });
@@ -4024,6 +4167,13 @@ impl Device<'_> for TextExtractorDevice<'_> {
         }
         let colour = self.solid(&props);
         self.style = run_style(&glyphs[0], colour);
+        let [a, b, ..] = (props.transform * glyphs[0].transform()).as_coeffs();
+        let length = a.hypot(b);
+        self.turn = if length.is_normal() {
+            [(a / length) as f32, (b / length) as f32]
+        } else {
+            [1.0, 0.0]
+        };
         if !matches!(mode, DrawMode::Invisible) {
             if let Some(rgb) = colour {
                 let (mut bounds, _, em) = run_bounds(props.transform, glyphs);
@@ -4081,6 +4231,68 @@ impl Device<'_> for TextExtractorDevice<'_> {
                 return;
             }
             let previous = frame.bounds.filter(|_| marks || !frame.only_marks);
+            if previous.is_none() {
+                frame.drawn = None;
+            }
+            let letters = glyphs.iter().map(|g| {
+                let place = props.transform * g.transform();
+                let [_, _, c, d, _, _] = place.as_coeffs();
+                let size = ((c.hypot(d) * 1000.0) as f32).clamp(4.0, 240.0);
+                let at = place * Point::ZERO;
+                let width = glyph_advance_pt(g, place).unwrap_or(size * 0.55);
+                ([at.x as f32, at.y as f32], width, size)
+            });
+            over::Drawn::add(&mut frame.drawn, self.turn, letters);
+            // What is drawn is kept as well: the file can say that it reads otherwise.
+            self.run_seq = self.run_seq.saturating_add(1);
+            let hides = frame.replacement.as_deref().is_some_and(|said| said.trim().is_empty());
+            let mut two_byte = None;
+            for g in glyphs {
+                let text = match g.as_unicode() {
+                    said if over::is_unknown(said.as_ref()) => {
+                        let is_letter = !hides
+                            || !is_blank(g, *two_byte.get_or_insert_with(|| has_two_byte_font(g)));
+                        frame.unknown += usize::from(is_letter);
+                        continue;
+                    }
+                    Some(BfString::Char(ch)) => normalize_extracted_piece(ch.encode_utf8(&mut [0; 4])),
+                    Some(BfString::String(s)) => normalize_extracted_piece(&s),
+                    None => continue,
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                if self.kept >= self.limits.max_page_glyphs {
+                    self.unread = true;
+                    break;
+                }
+                self.kept += 1;
+                let place = props.transform * g.transform();
+                let [_, _, c, d, _, _] = place.as_coeffs();
+                let size = ((c.hypot(d) * 1000.0) as f32).clamp(4.0, 240.0);
+                let at = place * Point::ZERO;
+                frame.letters.push(RawCluster {
+                    rect: Rect {
+                        x: at.x as f32,
+                        y: (at.y as f32 - size * 0.85).max(0.0),
+                        w: glyph_advance_pt(g, place).unwrap_or(size * 0.55).max(0.0),
+                        h: size * 1.15,
+                    },
+                    baseline_y: at.y as f32,
+                    font_size: size,
+                    char_space: 0.0,
+                    stream_idx: 0,
+                    run_id: self.run_seq,
+                    is_mark: is_pure_combining_mark(&text),
+                    text,
+                    is_actual_text: false,
+                    in_reversed_chars: self.reversed_chars_depth > 0,
+                    style: self.style,
+                    turn: self.turn,
+                    piece: 0,
+                    place: None,
+                });
+            }
             frame.only_marks = marks;
             frame.bounds = Some(match previous {
                 None => (rect, baseline_y, font_size),
@@ -4156,7 +4368,25 @@ impl Device<'_> for TextExtractorDevice<'_> {
             let known = glyph.as_unicode();
             if matches!(known, None | Some(BfString::Char('\0' | '\u{FFFD}'))) {
                 let two_byte = *two_byte.get_or_insert_with(|| has_two_byte_font(glyph));
-                self.unknown_letters |= seen && !is_blank(glyph, two_byte);
+                let unknown = seen && !is_blank(glyph, two_byte);
+                self.unknown_letters |= unknown;
+                if unknown {
+                    let new = over::Drawing::new([x, baseline_y], self.turn, est_w, None);
+                    self.unread |= new.is_part_of_a_word(self.last.as_ref(), font_size);
+                    self.last = Some(new);
+                }
+            } else {
+                // `None` for a sign that only this font knows.
+                let is_own = over::is_unknown(known.as_ref())
+                    && !is_blank(glyph, *two_byte.get_or_insert_with(|| has_two_byte_font(glyph)));
+                let is_letter = (!is_own).then(|| match &known {
+                    Some(BfString::Char(ch)) => ch.is_alphanumeric(),
+                    Some(BfString::String(s)) => s.chars().any(char::is_alphanumeric),
+                    None => false,
+                });
+                let new = over::Drawing::new([x, baseline_y], self.turn, est_w, is_letter);
+                self.unread |= seen && new.is_part_of_a_word(self.last.as_ref(), font_size);
+                self.last = Some(new);
             }
             match known {
                 Some(BfString::Char(ch)) => {
@@ -4913,6 +5143,7 @@ mod tests {
                 rect: Rect { x: i as f32 * 6., y: 0., w: 6., h: 12. },
                 baseline_y: 10., font_size: 12., char_space: 0., stream_idx: i,
                 run_id: 1, is_mark: false, is_actual_text: false, in_reversed_chars: false, style: 0,
+                turn: [1., 0.], piece: 0, place: None,
             }).collect();
             assert_eq!(plain_run_direction(&items), rtl);
         }

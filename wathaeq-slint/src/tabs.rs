@@ -1308,6 +1308,13 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     redacting.set_report("".into());
     redacting.set_count(0);
     redacting.set_lost(0);
+    redacting.set_over(Default::default());
+    redacting.set_unread(Default::default());
+    redacting.set_pictures(Default::default());
+    redacting.set_divided(Default::default());
+    redacting.set_unchecked(Default::default());
+    redacting.set_mostly_pictures(Default::default());
+    redacting.set_checking(false);
     redacting.set_asks_lost(false);
     // Page numbers written for the last file.
     let splitting = win.global::<Splitting>();
