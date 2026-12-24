@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{Document, EditSession, Limits, SaveMode};
-use wathaeq_slint::{Markup, ViewerWindow};
+use wathaeq_slint::{Markup, ReadAloud, ViewerWindow};
 
 /// Pages of 400 by 300 points with one line each, 40 points from the top. An empty string gives
 /// a page without text.
@@ -173,6 +173,38 @@ fn letters_that_a_cropped_page_hides_are_left_out() {
 }
 
 #[test]
+fn what_a_cropped_page_hides_is_not_read_aloud() {
+    on_ui_thread(|| {
+        // On the line that is seen, but beside the page. The unknown letters are there too.
+        let more = "BT /F1 20 Tf 250 250 Td (HIDDEN) Tj 0 -40 Td <010203> Tj ET";
+        let (ui, _) = window_of(cropped(&["one"], "/CropBox [0 0 200 300]", more));
+        let read = ui.global::<ReadAloud>();
+        read.invoke_name(0, false, false, 0);
+        wait_until("lines", || read.invoke_lines(0, false, 0).row_count() > 0);
+        let lines = read.invoke_lines(0, false, 0);
+        assert_eq!(lines.row_count(), 1);
+        let line = lines.row_data(0).unwrap();
+        assert_eq!(line.text, "one");
+        assert!(line.x + line.w < 200.);
+        assert_eq!(read.invoke_name(0, false, false, 0), "Page 1");
+    });
+}
+
+#[test]
+fn a_link_over_the_edge_of_a_cropped_page_is_named_after_what_is_seen() {
+    on_ui_thread(|| {
+        let extra = "/CropBox [0 0 200 300] /Annots [<< /Type /Annot /Subtype /Link \
+                     /Rect [30 240 390 280] /A << /S /URI /URI (https://example.com/) >> >>]";
+        let more = "BT /F1 20 Tf 250 250 Td (HIDDEN) Tj ET";
+        let (ui, _) = window_of(cropped(&["one"], extra, more));
+        let read = ui.global::<ReadAloud>();
+        let name = || read.invoke_link_name(0, 0, false, 0);
+        wait_until("words of the link", || name() != "Link: example.com");
+        assert_eq!(name(), "Link: one, example.com");
+    });
+}
+
+#[test]
 fn a_short_copy_clears_the_message_of_a_long_one() {
     on_ui_thread(|| {
         let (ui, copied) = window(&["one", "two", "three", "four", "five", "six"]);
@@ -184,6 +216,31 @@ fn a_short_copy_clears_the_message_of_a_long_one() {
         ui.invoke_copy();
         assert_eq!(*copied.borrow(), "three");
         assert!(!ui.get_status().contains("Copying"), "{}", ui.get_status());
+    });
+}
+
+#[test]
+fn a_copy_says_when_some_letters_are_not_known() {
+    on_ui_thread(|| {
+        let more = "BT /F1 8 Tf 40 200 Td <010203> Tj ET";
+        let (ui, copied) = window_of(cropped(&["one", "two"], "", more));
+        ui.invoke_select_all(0);
+        ui.invoke_copy();
+        assert_eq!(*copied.borrow(), "one");
+        assert_eq!(ui.get_status(), "Some text on this page could not be read.");
+        ui.invoke_select_document();
+        ui.invoke_copy();
+        assert_eq!(*copied.borrow(), "one\ntwo");
+        assert_eq!(
+            ui.get_status(),
+            "Copied the text of 2 pages. Some of their text could not be read."
+        );
+        // Nothing to say about a page that was read whole.
+        let (ui, _) = window(&["one"]);
+        ui.set_status("Some text on this page could not be read.".into());
+        ui.invoke_select_all(0);
+        ui.invoke_copy();
+        assert_eq!(ui.get_status(), "");
     });
 }
 
