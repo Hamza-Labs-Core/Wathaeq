@@ -15,7 +15,6 @@ use hayro_font::{CMapResolverFn, CharCode, Font, FontCache, FontGlyph, FontResol
 use hayro_interpret::InterpreterSettings;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::Resources;
-use hayro_syntax::xref::XRef;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -122,7 +121,6 @@ type Codes = HashMap<CharCode, Vec<u8>>;
 
 /// Reads all text of a file, and writes it again if there are new codes.
 struct Walk<'a, 'n> {
-    xref: &'a XRef,
     limits: Limits,
     loader: Loader<'a>,
     fonts: BTreeMap<Key, Use<'a>>,
@@ -144,7 +142,6 @@ struct Walk<'a, 'n> {
 impl<'a, 'n> Walk<'a, 'n> {
     fn of(doc: &'a Document, new: Option<&'n BTreeMap<u32, Codes>>) -> Self {
         let mut walk = Self {
-            xref: doc.raw_pdf().xref(),
             limits: doc.limits(),
             loader: Loader::new(),
             fonts: BTreeMap::new(),

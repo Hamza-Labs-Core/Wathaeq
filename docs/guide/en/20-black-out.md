@@ -23,23 +23,33 @@ For `report.pdf` the new file is `report-redacted.pdf`, in the same folder. If t
 
 - Letters that are in a mark or reach into it, also invisible ones, such as the text behind a scan.
 - The marked part of a picture. A picture that Wathaeq cannot change in part is removed whole, and the line at the top says so.
-- Lines and shapes. A shape that ends in a mark is removed whole, and the line at the top says so.
-- What a cropped page hides beyond its edges, on the pages with a mark.
+- Lines and shapes. A shape that ends or bends in a mark is removed whole, and the line at the top says so.
+- What a cropped page hides beyond its edges, on the pages with a mark. That includes the hidden part of a picture.
 - Comments, links and form fields that a mark touches, with the replies and the values. If a field is also shown in another place, it is empty there afterwards.
+- The outline and the attached files of the whole file, unless you keep them.
+- Letters in the fonts inside the file that are no longer used anywhere.
+- Private data that other apps stored in the file.
 - Earlier versions of the file that were still inside it.
 - The title, author and other document information of the whole file, its scripts, and the names of places that links go to. The links still work.
 - The reading structure of the whole file, which can repeat removed words. Screen readers can then find it harder to read the new file in order.
 
-Wathaeq reads the marked pages again before it saves. If it cannot be sure that everything under the marks is gone, it tells you and makes no file.
+Wathaeq reads the marked pages again before it saves. If it cannot be sure that everything under the marks is gone, it makes no file, and tells you or asks about those pages.
+
+## Outline and attached files
+
+Wathaeq does not search them for what you marked, so it leaves them out. If your file has them, the bar shows **Keep the outline** and **Keep the attached files** once something is marked. Turn one on only if you know that it does not repeat what you black out.
+
+## When a page cannot be read well enough
+
+The bar names the page and offers **Save This Page as a Picture**. The page then becomes one picture with the black boxes in it, and nothing else of the old page stays. It looks the same, but its text can no longer be selected or searched, and its links and form fields are gone. Click **Cancel** to go back to your marks. No file is made then.
 
 ## What to check yourself
 
-- The outline of the file and its attached files are not searched. A name can still be there.
 - A page that has no mark stays as it is, also when the same words are on it.
 - The length of a black box shows about how long the word was. The words after it stay in place, or move by half a point at most.
+- In a line that is spread to both edges, the spaces between the other words can also show about how long the removed words were.
 - A plain surface or a line that runs through a mark and goes on beyond it stays, with the black box on top. An example is the background of a page.
-- The font inside the file can still have the shapes of removed letters, but not their order.
-- When a page is cropped through the middle of a picture, the hidden part of that picture stays, unless you mark it.
+- The names of layers, and names used as page numbers, are not searched.
 
 ## Good to know
 

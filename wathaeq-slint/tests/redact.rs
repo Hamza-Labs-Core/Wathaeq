@@ -229,7 +229,7 @@ fn a_locked_file_needs_a_choice_first() {
     on_ui_thread(|| {
         let word: String = (0..9u8).map(|i| char::from(b'c' + i)).collect();
         let mut edit = EditSession::open(sample(false), Limits::standalone()).unwrap();
-        let lock = Protection::new(&word, "", Allowed::default()).unwrap();
+        let lock = Protection::new(&word, &String::new(), Allowed::default()).unwrap();
         edit.protect(Some(lock)).unwrap();
         let bytes = edit.save_bytes(SaveMode::Compact).unwrap();
         let (ui, _tabs, folder) = window("locked", false, &bytes);

@@ -1071,10 +1071,12 @@ impl<'a> Eraser<'a, '_> {
         Ok(Picture::Replace(id))
     }
 
+    /// Whether a drawing can have something in an area, or beyond the page.
     fn reaches(&self, form: &Stream<'_>, ctm: Affine) -> bool {
         form.dict().get::<[f64; 4]>(b"BBox").is_none_or(|b| {
             let shown = ctm.transform_rect_bbox(Rect::from_points((b[0], b[1]), (b[2], b[3])));
-            self.areas.iter().any(|a| overlap(&shown, a))
+            exceeds(&shown, &self.visible.inflate(1.0, 1.0))
+                || self.areas.iter().any(|a| overlap(&shown, a))
         })
     }
 
