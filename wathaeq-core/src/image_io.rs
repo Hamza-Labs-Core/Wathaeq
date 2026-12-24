@@ -16,6 +16,9 @@ use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::png_rows::Layout;
 
+mod gray;
+pub(crate) use gray::encode_gray_jpeg;
+
 /// Supported raster image formats for export and import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageFormat {

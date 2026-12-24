@@ -25,6 +25,8 @@ pub trait PartsWriter: Send + Sync {
     fn extracted(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf>;
     /// Write `source` without what was blacked out as one new file, and tell which.
     fn redacted(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf>;
+    /// Write a copy of `source` that takes less room as one new file, and tell which.
+    fn smaller(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf>;
     /// Make a new empty folder for the parts of `source`.
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf>;
     /// Write one part in that folder.
@@ -99,7 +101,7 @@ pub(crate) struct Said {
     ar: String,
 }
 
-fn done(en: String, ar: String) -> Said {
+pub(crate) fn done(en: String, ar: String) -> Said {
     Said {
         failed: false,
         en,
@@ -443,6 +445,7 @@ impl TabSet {
     pub fn set_parts_writer(self: &Rc<Self>, writer: Arc<dyn PartsWriter>) {
         let Some(win) = self.window() else { return };
         super::redact::set_writer(self, &win, Arc::clone(&writer));
+        super::smaller::set_writer(self, &win, Arc::clone(&writer));
         let cutter = Rc::new(Cutter {
             tabs: Rc::downgrade(self),
             weak: win.as_weak(),

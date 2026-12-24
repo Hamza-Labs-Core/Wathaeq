@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Asks before a window with unsaved changes closes, by hand or for an update.
 
-use crate::{CloseAnswer, CloseQuestion, Markup, Tabs, ViewerWindow};
+use crate::{save_as, CloseAnswer, CloseQuestion, Markup, Tabs, ViewerWindow};
 use maktab_kit::window::{close_popups, request_close};
 use slint::{CloseRequestResponse, ComponentHandle, Weak};
 use std::cell::Cell;
@@ -13,8 +13,10 @@ fn has_changes(ui: &ViewerWindow) -> bool {
     ui.get_dirty() || ui.global::<Tabs>().invoke_others_unsaved()
 }
 
-/// The question must not end up under a menu or in a minimized window.
+/// The question must not end up under a menu or in a minimized window. A drag on the pages ends
+/// here: its button is let go over the question.
 fn show(ui: &ViewerWindow) {
+    ui.invoke_drag_stop();
     close_popups(ui.window());
     if ui.window().is_minimized() {
         ui.window().set_minimized(false);
@@ -71,6 +73,11 @@ impl CloseGuard {
         };
         if self.discard.take() {
             return CloseRequestResponse::HideWindow;
+        }
+        if ui.global::<Tabs>().get_saves_waiting() > 0 {
+            show(&ui);
+            save_as::stay_open(&ui);
+            return CloseRequestResponse::KeepWindowShown;
         }
         let stuck = ui.invoke_finish_typing();
         if !ui.global::<Markup>().get_question().is_empty() {

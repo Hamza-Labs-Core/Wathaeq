@@ -16,8 +16,11 @@ For `report.pdf` the new file is `report-redacted.pdf`, in the same folder. If t
 
 - Select words first and then run the command. They are marked at once. This works for the search result that is showing too, so you need no mouse.
 - To mark a name everywhere, search for it and click **Mark every search result**. The search does not find words inside pictures and scans, or a name that is written in another way.
+- A mark over words is as high as their letters and ends before the lines above and below. A letter is removed whole, even when only a part of it is in a mark.
 - Click a mark to take it away. **Remove the last mark** or <kbd>Ctrl+Z</kbd> takes back the last step.
-- Closing the bar keeps the marks while the file is open. When you add, remove or move pages, the marks go away.
+- Closing the bar keeps the marks while the file is open. They also stay on their pages when you add page numbers, a watermark or comments, fill in a form, or add and move pages.
+- When you rotate, crop or replace a page, its marks go away. So do marks on a header, footer, page number, Bates number or watermark that you change or remove. The bar then says how many marks were removed. Mark those places again. Before it makes the new file, Wathaeq asks you once more to check that everything is marked: click **Cancel** to go back to your marks, or **Save the Copy**.
+- The marks of a deleted page go with it. If you undo that, the page comes back without them, and the bar counts them.
 
 ## What is removed
 

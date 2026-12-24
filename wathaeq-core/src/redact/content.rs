@@ -1770,7 +1770,7 @@ pub(super) fn width_of(glyph: &Glyph<'_>) -> f32 {
 
 /// Where something draws, without looking at what hides it.
 #[derive(Default)]
-struct Ink(Option<Rect>);
+pub(super) struct Ink(pub(super) Option<Rect>);
 
 impl Ink {
     fn add(&mut self, r: Rect) {
@@ -1835,10 +1835,10 @@ impl<'a> Device<'a> for Ink {
 }
 
 /// Where a letter is on the page.
-struct Place {
-    ink: Option<Rect>,
+pub(super) struct Place {
+    pub(super) ink: Option<Rect>,
     /// For a letter without ink.
-    cell: Rect,
+    pub(super) cell: Rect,
 }
 
 impl Place {
@@ -1851,13 +1851,13 @@ impl Place {
     }
 
     /// Some of its ink, or of its place, is in an area.
-    fn is_hit(&self, areas: &[Rect]) -> bool {
+    pub(super) fn is_hit(&self, areas: &[Rect]) -> bool {
         let within = |r: &Rect| areas.iter().any(|a| overlap(r, a));
         self.ink.as_ref().is_some_and(within) || within(&self.cell)
     }
 }
 
-fn place_of<'a>(glyph: &PositionedGlyph<'a>, page: Affine, paint: &Paint<'a>) -> Place {
+pub(super) fn place_of<'a>(glyph: &PositionedGlyph<'a>, page: Affine, paint: &Paint<'a>) -> Place {
     let mut ink = Ink::default();
     ink.letter(glyph, page, paint);
     let width = f64::from(width_of(glyph));

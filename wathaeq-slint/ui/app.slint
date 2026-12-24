@@ -3,7 +3,6 @@
 // `WathaeqViewer`. Hosts that embed the viewer (Bareed) import `viewer.slint` directly.
 import { AboutSlint, Button, Palette } from "std-widgets.slint";
 import {
-    AttachmentEntry,
     HighlightBox,
     OrganizerCard,
     PageMetrics,
@@ -21,14 +20,17 @@ import { Writing, WritingRoom } from "writing.slint";
 import { Protecting } from "protect.slint";
 import { RedactBox, Redacting } from "redact.slint";
 import { Typing } from "typing.slint";
+import { Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace } from "compare.slint";
 import { PageLayout } from "layout.slint";
 import { ReadAloud, ReadLine, ReadLink } from "read.slint";
 import { Tabs, TabItem, TabStrip } from "tabs.slint";
 import { Numbering, Splitting } from "parts.slint";
+import { Shrinking } from "smaller.slint";
 import { Dropping } from "drop.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import { RecoverBar, Recover, RecoverAnswer } from "recover.slint";
 import { RecentGone, GoneQuestion } from "recent.slint";
+import { AttachmentEntry, Attached, AttachedAnswer, AttachedQuestion } from "attached.slint";
 import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
@@ -39,7 +41,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace }
 // The Settings and help windows of the Kit, and what fills them.
 export { CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
@@ -591,6 +593,13 @@ export component ViewerWindow inherits Window {
 
     // A recent file that is not where it was.
     if RecentFiles.missing != "": GoneQuestion {
+        width: 100%;
+        height: 100%;
+        answered => { root.focus-viewer(); }
+    }
+
+    // An attached file that can run something, before it is saved.
+    if Attached.title != "": AttachedQuestion {
         width: 100%;
         height: 100%;
         answered => { root.focus-viewer(); }

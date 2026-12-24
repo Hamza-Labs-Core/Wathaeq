@@ -217,6 +217,22 @@ pub fn find(window: &slint::Window, label: &str) -> Option<(f32, f32)> {
     })
 }
 
+/// A text on the window that begins like this.
+pub fn text_starting(window: &slint::Window, start: &str) -> Option<String> {
+    let root = ItemRc::new_root(WindowInner::from_pub(window).component());
+    let mut fullest: Option<String> = None;
+    root.visit_descendants(|item| {
+        let label = item.accessible_string_property(AccessibleStringProperty::Label);
+        if let Some(label) = label.filter(|l| l.starts_with(start) && item.is_visible()) {
+            if fullest.as_ref().is_none_or(|f| f.len() < label.len()) {
+                fullest = Some(label.to_string());
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    fullest
+}
+
 pub fn tap(window: &slint::Window, (x, y): (f32, f32)) {
     let position = LogicalPosition::new(x, y);
     window.dispatch_event(WindowEvent::PointerMoved { position });
@@ -249,8 +265,12 @@ pub fn type_text(window: &slint::Window, text: &str) {
 
 /// Save the window as it looks at 2x, once its pages are drawn.
 pub fn picture(ui: &ViewerWindow, file: &Path) {
-    let size = LogicalSize::new(1440., 900.);
-    let scale_factor = 2.;
+    picture_at(ui, file, LogicalSize::new(1440., 900.), 2.);
+}
+
+/// The same for a window of another size.
+#[allow(dead_code)]
+pub fn picture_at(ui: &ViewerWindow, file: &Path, size: LogicalSize, scale_factor: f32) {
     ui.window()
         .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
     ui.window().set_size(size.to_physical(scale_factor));

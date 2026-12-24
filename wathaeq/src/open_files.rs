@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wathaeq_core::write_atomic;
 use wathaeq_slint::update::{default_managed_install_dir, safe_default_output_dir};
-use wathaeq_slint::{TabSet, Tabs, ViewerWindow};
+use wathaeq_slint::{drives, Comparing, TabSet, Tabs, ViewerWindow};
 
 /// More than this would not fit a row of tabs anyway.
 const MOST: usize = 50;
@@ -58,14 +58,38 @@ fn pick_pages(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>, range: SharedString,
     });
 }
 
+/// Ask which file to compare the one that is showing with.
+fn pick_to_compare(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
+    let Some(win) = weak.upgrade() else { return };
+    let title = if win.get_rtl() {
+        "اختيار الملف القديم"
+    } else {
+        "Choose the old file"
+    };
+    let dialog = rfd::AsyncFileDialog::new()
+        .set_parent(&win.window().window_handle())
+        .set_title(title)
+        .add_filter("PDF", &["pdf"])
+        .pick_file();
+    let tabs = Rc::clone(tabs);
+    let _ = slint::spawn_local(async move {
+        if let Some(file) = dialog.await {
+            tabs.compare(file.path().to_path_buf());
+        }
+    });
+}
+
 /// Ask where to save the file that is showing, and save it there. The dialog of the system asks
 /// before it lets a file be replaced.
 fn save_as(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
     let (Some(win), Some((from, name))) = (weak.upgrade(), tabs.name_to_save()) else {
         return;
     };
-    let folder = safe_default_output_dir(&name, default_managed_install_dir().as_deref());
-    let folder = std::path::absolute(&folder).unwrap_or(folder);
+    // When the drive of the file is gone, the system offers a folder it knows.
+    let folder = drives::answers(&name, drives::SOON).then(|| {
+        let folder = safe_default_output_dir(&name, default_managed_install_dir().as_deref());
+        std::path::absolute(&folder).unwrap_or(folder)
+    });
     let title = if win.get_rtl() {
         "حفظ باسم"
     } else {
@@ -75,9 +99,12 @@ fn save_as(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
         .set_parent(&win.window().window_handle())
         .set_title(title)
         .add_filter("PDF", &["pdf"])
-        .set_directory(folder)
-        .set_file_name(name.file_name().unwrap_or_default().to_string_lossy())
-        .save_file();
+        .set_file_name(name.file_name().unwrap_or_default().to_string_lossy());
+    let dialog = match folder {
+        Some(folder) => dialog.set_directory(folder),
+        None => dialog,
+    };
+    let dialog = dialog.save_file();
     let (weak, tabs) = (weak.clone(), Rc::clone(tabs));
     let _ = slint::spawn_local(async move {
         let Some(file) = dialog.await else { return };
@@ -106,7 +133,8 @@ fn as_pdf(chosen: &Path) -> Result<PathBuf, String> {
     let mut name = chosen.file_name().unwrap_or_default().to_os_string();
     name.push(".pdf");
     let path = chosen.with_file_name(&name);
-    if path_occupied(&path) {
+    // The save says so when the drive is gone.
+    if path_occupied(&path).unwrap_or(false) {
         return Err(name.to_string_lossy().into_owned());
     }
     Ok(path)
@@ -120,6 +148,10 @@ pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
     ui.set_can_save_as(true);
     let (w, t) = (weak.clone(), Rc::clone(tabs));
     ui.on_save_as(move || save_as(&w, &t));
+    let ui_compare = win.global::<Comparing>();
+    ui_compare.set_available(true);
+    let (w, t) = (weak.clone(), Rc::clone(tabs));
+    ui_compare.on_pick(move || pick_to_compare(&w, &t));
     let (w, t) = (weak.clone(), Rc::clone(tabs));
     ui.on_pick_pages(move |range, at| pick_pages(&w, &t, range, at));
     tabs.take_drops();

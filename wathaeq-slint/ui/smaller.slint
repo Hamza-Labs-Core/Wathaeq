@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MPL-2.0
+// Making a copy of the file that takes less room.
+import { Tokens, IconButton, IconLabelButton, Icon, AppIcons } from "@maktab-kit/kit.slint";
+import { Across } from "across.slint";
+
+export global Shrinking {
+    // New files can be written from here.
+    in property <bool> available: false;
+    // The open file has a digital signature.
+    in property <bool> signed: false;
+    in property <bool> busy: false;
+    // From 0 to 1.
+    in property <float> done;
+    callback start();
+    callback cancel();
+    // Goes up to show and focus the button.
+    in-out property <int> wanted;
+}
+
+component Words inherits Text {
+    font-size: 12px;
+    color: Tokens.ink-body;
+    wrap: word-wrap;
+    horizontal-alignment: Tokens.rtl ? right : left;
+}
+
+export component ShrinkingPanel inherits VerticalLayout {
+    in property <bool> enabled: true;
+    // Scroll so that this is in view.
+    callback reveal();
+
+    private property <int> wanted: Shrinking.wanted;
+    function take() {
+        if self.wanted != 0 {
+            Shrinking.wanted = 0;
+            self.reveal();
+            make.focus-button();
+        }
+    }
+    changed wanted => { self.take(); }
+    init => { self.take(); }
+
+    spacing: 12px;
+    Text {
+        text: Tokens.rtl ? "نسخة أصغر" : "Smaller Copy";
+        font-size: 11px;
+        font-weight: 600;
+        color: Tokens.ink-body;
+        horizontal-alignment: Tokens.rtl ? right : left;
+    }
+    Words {
+        text: Tokens.rtl
+            ? "تُحفظ في ملف جديد. تقل دقة الصور فيها إلى ما يناسب الشاشة والطباعة العادية. يبقى النص كما هو، إلا في الصفحات الممسوحة ضوئيًا، فالنص فيها جزء من الصورة."
+            : "Saved as a new file. Photos get less detail, enough for the screen and everyday printing. Text stays as it is, except on scanned pages, where it is part of the picture.";
+    }
+    if Shrinking.signed: Across {
+        spacing: 6px;
+        VerticalLayout {
+            padding-top: 1px;
+            alignment: start;
+            Icon {
+                width: 14px;
+                height: 14px;
+                icon: AppIcons.warning;
+                color: Tokens.ink-body;
+            }
+        }
+        Words {
+            horizontal-stretch: 1;
+            text: Tokens.rtl
+                ? "هذا الملف موقّع، ولن تكون النسخة موقّعة."
+                : "This file is signed. The copy won't be.";
+        }
+    }
+    Across {
+        alignment: start;
+        make := IconLabelButton {
+            icon: { path: "M3.5 3.5 L8 8 M8 4.25 V8 H4.25 M16.5 16.5 L12 12 M12 15.75 V12 H15.75" };
+            enabled: root.enabled && !Shrinking.busy;
+            label: Tokens.rtl ? "إنشاء نسخة أصغر" : "Make a Smaller Copy";
+            clicked => { Shrinking.start(); }
+        }
+    }
+    if Shrinking.busy: Across {
+        spacing: 6px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Tokens.control;
+                accessible-role: progress-indicator;
+                accessible-label: Tokens.rtl ? "إنشاء النسخة الأصغر" : "Making the smaller copy";
+                accessible-value: Math.round(Shrinking.done * 100) + "%";
+                accessible-value-minimum: 0;
+                accessible-value-maximum: 100;
+                Rectangle {
+                    x: Tokens.rtl ? parent.width - self.width : 0px;
+                    width: parent.width * clamp(Shrinking.done, 0, 1);
+                    border-radius: 3px;
+                    background: Tokens.accent;
+                }
+            }
+        }
+        IconButton {
+            icon: AppIcons.close;
+            text: Tokens.rtl ? "إيقاف" : "Stop";
+            clicked => { Shrinking.cancel(); }
+        }
+    }
+    Rectangle { height: 1px; background: Tokens.border-card; }
+}

@@ -1827,7 +1827,7 @@ dependencies = [
 
 [[package]]
 name = "guide-build"
-version = "0.1.51"
+version = "0.1.52"
 dependencies = [
  "maktab-kit",
 ]
@@ -5642,7 +5642,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.51"
+version = "0.1.52"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -5652,11 +5652,12 @@ dependencies = [
  "wathaeq-core",
  "wathaeq-render",
  "wathaeq-slint",
+ "xattr",
 ]
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.51"
+version = "0.1.52"
 dependencies = [
  "aes",
  "cbc",
@@ -5680,7 +5681,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.51"
+version = "0.1.52"
 dependencies = [
  "hayro",
  "image",
@@ -5691,7 +5692,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.51"
+version = "0.1.52"
 dependencies = [
  "arboard",
  "chrono",
@@ -5700,12 +5701,14 @@ dependencies = [
  "i-slint-backend-testing",
  "i-slint-core",
  "maktab-kit",
+ "miniz_oxide 0.8.9",
  "pdf-writer",
  "slint",
  "slint-build",
  "tracing",
  "wathaeq-core",
  "wathaeq-render",
+ "winapi-util",
 ]
 
 [[package]]
@@ -6038,6 +6041,15 @@ dependencies = [
  "naga-types",
  "raw-window-handle",
  "static_assertions",
+]
+
+[[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
