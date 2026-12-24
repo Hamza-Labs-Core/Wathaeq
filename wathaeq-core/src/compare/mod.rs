@@ -81,8 +81,13 @@ pub struct Comparison {
     pub changes: Vec<Change>,
     /// The page of the new file that has most words of a page of the old one. Both rise.
     pub pairs: Vec<(usize, usize)>,
-    /// Pages to compare as pictures, see [`pair_by_look`].
+    /// Pages to compare as pictures, see [`pair_by_look`]. They have no words, or only a header or
+    /// footer.
     pub wordless: Vec<Wordless>,
+    /// The headers and footers of the pages of both files.
+    running: [Vec<Vec<Line>>; 2],
+    /// Those of `changes` that are in them.
+    in_running: Vec<Change>,
 }
 
 /// Takes the pages of both files and finds what changed.
@@ -136,10 +141,10 @@ impl Comparer {
             wordless: wordless(&old, &new, &pairs),
             changes,
             pairs,
+            running: [old_lines, new_lines],
+            in_running: Vec::new(),
         };
-        for change in running_changes(&self.words, &old_lines, &new_lines, &found.pairs) {
-            found.insert(change);
-        }
+        found.compare_running();
         Some(found)
     }
 
@@ -211,6 +216,30 @@ impl Comparer {
 }
 
 impl Comparison {
+    /// Pages of [`Comparison::wordless`] that belong together: their headers and footers are
+    /// compared too.
+    pub fn pair_wordless(&mut self, pairs: &[(usize, usize)]) {
+        self.pairs.extend(pairs);
+        self.pairs.sort_unstable();
+        self.compare_running();
+    }
+
+    /// Where the headers and footers of a page are in its text. File 0 is the old one.
+    pub fn running(&self, file: usize, page: usize) -> Vec<Range<usize>> {
+        let lines = self.running.get(file).and_then(|pages| pages.get(page));
+        let lines = lines.into_iter().flatten();
+        lines.map(|l| l.range.clone()).collect()
+    }
+
+    fn compare_running(&mut self) {
+        let before = std::mem::take(&mut self.in_running);
+        self.changes.retain(|c| !before.contains(c));
+        self.in_running = running_changes(&self.running[0], &self.running[1], &self.pairs);
+        for change in self.in_running.clone() {
+            self.insert(change);
+        }
+    }
+
     /// Add what comparing the pictures of two pages gave. A page that is only in one of the files
     /// has no partner. Nothing is added when the pages look the same.
     pub fn add_picture(
@@ -257,37 +286,86 @@ impl Comparison {
     }
 }
 
+/// Two groups of pages that differ by more than this are paired by where they are in the file.
+const MOST_MORE: usize = 500;
+/// So many pages around the expected one are looked at.
+const NEARBY: usize = 50;
+
+/// The scores of one old page and the new pages near it.
+struct Row {
+    from: usize,
+    looks: Vec<f32>,
+    /// The best sum from here on.
+    best: Vec<f32>,
+}
+
+/// Which new pages are looked at for the old page `i`.
+fn nearby(i: usize, old: usize, new: usize) -> Range<usize> {
+    let (from, to) = if old.abs_diff(new) <= MOST_MORE {
+        let other = (i + new).saturating_sub(old);
+        (
+            i.min(other).saturating_sub(NEARBY),
+            i.max(other) + NEARBY + 1,
+        )
+    } else {
+        let at = i * new / old.max(1);
+        (at.saturating_sub(MOST_MORE / 2), at + MOST_MORE / 2 + 1)
+    };
+    from.min(new)..to.min(new)
+}
+
 /// Which pages of `old` and `new` belong together, in order. `alike` says how much two pages look
-/// the same, from 0 to 1. A page without a partner is there alone.
+/// the same, from 0 to 1. Only pages at about the same place are compared. A page without a
+/// partner is there alone. `None` when cancelled.
+#[allow(clippy::type_complexity)]
 pub fn pair_by_look(
     pages: &Wordless,
+    cancel: &AtomicBool,
     mut alike: impl FnMut(usize, usize) -> f32,
-) -> Vec<(Option<usize>, Option<usize>)> {
+) -> Option<Vec<(Option<usize>, Option<usize>)>> {
     let (old, new) = (&pages.old, &pages.new);
-    let wide = new.len() + 1;
-    let mut looks = vec![0f32; old.len() * new.len()];
-    for (i, &a) in old.iter().enumerate() {
-        for (j, &b) in new.iter().enumerate() {
-            looks[i * new.len() + j] = alike(a, b);
-        }
-    }
-    // Pages that share hardly anything belong together only when nothing else is left.
-    let score = |i: usize, j: usize| {
-        let look = looks[i * new.len() + j];
-        if look >= 0.5 {
-            look
-        } else {
-            0.0
-        }
+    let mut rows: Vec<Row> = Vec::with_capacity(old.len());
+    // The best sum from the pages `i` and `j` on.
+    let best = |rows: &[Row], i: usize, j: usize| {
+        let Some(row) = rows.get(i) else { return 0.0 };
+        let at = j.saturating_sub(row.from);
+        row.best.get(at).copied().unwrap_or(0.0)
     };
-    let mut best = vec![0f32; (old.len() + 1) * wide];
+    // The last page first: here it is the first row.
     for i in (0..old.len()).rev() {
-        for j in (0..new.len()).rev() {
-            best[i * wide + j] = (score(i, j) + best[(i + 1) * wide + j + 1])
-                .max(best[(i + 1) * wide + j])
-                .max(best[i * wide + j + 1]);
+        if cancel.load(Ordering::Relaxed) {
+            return None;
         }
+        let near = nearby(i, old.len(), new.len());
+        // Pages that share hardly anything belong together only when nothing else is left.
+        let looks: Vec<f32> = near
+            .clone()
+            .map(|j| {
+                Some(alike(old[i], new[j]))
+                    .filter(|l| *l >= 0.5)
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let below = rows.last();
+        let after = |j: usize| below.map_or(0.0, |row| best(std::slice::from_ref(row), 0, j));
+        let mut sums = vec![0f32; near.len()];
+        for (at, j) in near.clone().enumerate().rev() {
+            let right = sums.get(at + 1).copied().unwrap_or(0.0);
+            sums[at] = (looks[at] + after(j + 1)).max(after(j)).max(right);
+        }
+        rows.push(Row {
+            from: near.start,
+            looks,
+            best: sums,
+        });
     }
+    rows.reverse();
+    let best = |i: usize, j: usize| best(&rows, i, j);
+    let score = |i: usize, j: usize| {
+        let row = &rows[i];
+        let at = j.checked_sub(row.from);
+        at.and_then(|at| row.looks.get(at)).copied().unwrap_or(0.0)
+    };
     let mut found = Vec::new();
     let (mut lone_old, mut lone_new) = (Vec::new(), Vec::new());
     let mut close = |lone_old: &mut Vec<usize>, lone_new: &mut Vec<usize>| {
@@ -309,14 +387,14 @@ pub fn pair_by_look(
     let (mut i, mut j) = (0, 0);
     while i < old.len() || j < new.len() {
         if i < old.len() && j < new.len() {
-            let here = best[i * wide + j];
-            if score(i, j) > 0.0 && score(i, j) + best[(i + 1) * wide + j + 1] >= here {
+            let here = best(i, j);
+            if score(i, j) > 0.0 && score(i, j) + best(i + 1, j + 1) >= here {
                 let at = close(&mut lone_old, &mut lone_new);
                 partners.push((at + partners.len(), (Some(old[i]), Some(new[j]))));
                 (i, j) = (i + 1, j + 1);
                 continue;
             }
-            if best[(i + 1) * wide + j] >= here {
+            if best(i + 1, j) >= here {
                 lone_old.push(old[i]);
                 i += 1;
             } else {
@@ -335,7 +413,7 @@ pub fn pair_by_look(
     for (at, pair) in partners {
         found.insert(at, pair);
     }
-    found
+    Some(found)
 }
 
 struct Placed<'a> {
@@ -346,7 +424,7 @@ struct Placed<'a> {
 /// The words of a file one after the other, without its headers and footers.
 struct Stream<'a> {
     words: Vec<Placed<'a>>,
-    /// Pages without a word.
+    /// Pages without a word besides those.
     empty: Vec<usize>,
 }
 
@@ -355,9 +433,7 @@ impl<'a> Stream<'a> {
         let mut words = Vec::new();
         let mut empty = Vec::new();
         for (page, (all, lines)) in pages.iter().zip(running).enumerate() {
-            if all.words.is_empty() {
-                empty.push(page);
-            }
+            let before = words.len();
             let left_out = |i: usize| lines.iter().any(|l| l.words.contains(&i));
             words.extend(
                 all.words
@@ -366,6 +442,9 @@ impl<'a> Stream<'a> {
                     .filter(|(i, _)| !left_out(*i))
                     .map(|(_, word)| Placed { page, word }),
             );
+            if words.len() == before {
+                empty.push(page);
+            }
         }
         Self { words, empty }
     }
@@ -470,13 +549,8 @@ fn wordless(old: &Stream, new: &Stream, pairs: &[(usize, usize)]) -> Vec<Wordles
 
 /// Headers and footers that a page has in one file and its partner doesn't. The same change on many
 /// pages is one change.
-fn running_changes(
-    words: &Words,
-    old: &[Vec<Line>],
-    new: &[Vec<Line>],
-    pairs: &[(usize, usize)],
-) -> Vec<Change> {
-    let mut found: BTreeMap<(Vec<&str>, Vec<&str>), Change> = BTreeMap::new();
+fn running_changes(old: &[Vec<Line>], new: &[Vec<Line>], pairs: &[(usize, usize)]) -> Vec<Change> {
+    let mut found: BTreeMap<(Vec<u32>, Vec<u32>), Change> = BTreeMap::new();
     for &(a, b) in pairs {
         let keys = |lines: &'_ [Line]| -> HashSet<u32> { lines.iter().map(|l| l.key).collect() };
         let (in_old, in_new) = (keys(&old[a]), keys(&new[b]));
@@ -485,7 +559,7 @@ fn running_changes(
         if gone.is_empty() && come.is_empty() {
             continue;
         }
-        let names = |lines: &[&Line]| lines.iter().map(|l| words.name(l.key)).collect::<Vec<_>>();
+        let keys = |lines: &[&Line]| lines.iter().map(|l| l.key).collect::<Vec<_>>();
         let part = |lines: &[&Line], page: usize| Part {
             page,
             byte: lines.first().map_or(0, |l| l.range.start),
@@ -497,7 +571,7 @@ fn running_changes(
             ..Part::default()
         };
         let change = found
-            .entry((names(&gone), names(&come)))
+            .entry((keys(&gone), keys(&come)))
             .or_insert_with(|| Change {
                 old: part(&gone, a),
                 new: part(&come, b),

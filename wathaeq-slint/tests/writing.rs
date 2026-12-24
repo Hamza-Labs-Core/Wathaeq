@@ -106,7 +106,7 @@ fn text_is_typed_where_the_page_is_clicked_and_changed_with_keys() {
         key(ui.window(), Key::Return);
         settle(ui.window());
         assert!(typing.get_open() && typing.get_draft() == "Paid now");
-        key(ui.window(), Key::End);
+        // The words go on at their end.
         type_text(ui.window(), "!");
         let control = slint::SharedString::from(Key::Control);
         ui.window().dispatch_event(WindowEvent::KeyPressed {
@@ -157,6 +157,250 @@ fn a_save_takes_what_is_being_typed_and_waits_for_a_letter_the_font_lacks() {
         ui.invoke_organize_save(false, false);
         assert!(!typing.get_open() && ui.get_error_text().is_empty());
         assert_eq!(typed(&saved.borrow()[0])[0].text, "ok");
+    });
+}
+
+#[test]
+fn words_that_cannot_go_onto_the_page_stay_in_the_field() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(0, 100., 100.);
+        // The file refuses it: letters without a size.
+        typing.set_draft("Kept words".into());
+        typing.set_size(f32::NAN);
+        ui.invoke_organize_save(false, false);
+        assert!(typing.get_open() && typing.get_draft() == "Kept words");
+        assert!(saved.borrow().is_empty() && !ui.get_dirty());
+        let said = ui.get_error_text();
+        assert!(
+            said.starts_with("The text couldn't be put on the page"),
+            "{said}"
+        );
+        assert!(ui.invoke_finish_typing(), "the file cannot be left either");
+        typing.set_size(f32::NAN);
+        assert!(!typing.get_unwritten());
+        typing.invoke_finish(true);
+        assert!(typing.get_open() && typing.get_unwritten());
+        let said = ui.get_error_text();
+        assert!(
+            said.starts_with("The text couldn't be put on the page")
+                && said.ends_with(" Press Esc again to leave without it."),
+            "{said}"
+        );
+        typing.set_size(14.);
+
+        // More lines than the page has room for.
+        let lines = "line\n".repeat(60);
+        typing.set_draft(lines.as_str().into());
+        ui.invoke_organize_save(false, false);
+        assert!(typing.get_open() && saved.borrow().is_empty());
+        assert_eq!(typing.get_draft(), lines.as_str());
+        assert_eq!(
+            ui.get_error_text(),
+            "The text is taller than the page. Make it smaller or shorten it."
+        );
+        // More letters than one text can have.
+        typing.set_draft("a ".repeat(16_001).into());
+        ui.invoke_organize_save(false, false);
+        assert!(typing.get_open() && saved.borrow().is_empty());
+        assert_eq!(typing.get_draft().len(), 32_002);
+        assert!(ui.get_error_text().contains("32002"));
+
+        typing.set_draft("Kept words".into());
+        ui.invoke_organize_save(false, false);
+        assert!(!typing.get_open() && ui.get_error_text().is_empty());
+        assert_eq!(typed(&saved.borrow()[0])[0].text, "Kept words");
+
+        // The same when text on the page is changed.
+        assert!(ui.global::<Signing>().get_placed());
+        typing.invoke_edit();
+        typing.set_draft(lines.as_str().into());
+        typing.invoke_finish(true);
+        assert!(typing.get_open());
+        typing.set_draft("Short".into());
+        typing.invoke_finish(true);
+        assert!(!typing.get_open());
+    });
+}
+
+#[test]
+fn turning_the_view_puts_the_words_on_the_page_or_keeps_the_field_in_its_place() {
+    on_ui_thread(|| {
+        let (ui, _) = open(false);
+        let (typing, frame) = (ui.global::<Writing>(), ui.global::<Signing>());
+        // The same words, put on the page before and by turning.
+        let mut boxes = Vec::new();
+        for by_turning in [false, true] {
+            typing.invoke_begin(0, 100., 200.);
+            typing.set_draft("Turned".into());
+            if !by_turning {
+                typing.invoke_finish(true);
+            }
+            ui.set_rotation(90);
+            ui.invoke_rotate_changed(90);
+            settle(ui.window());
+            assert!(!typing.get_open() && frame.get_placed());
+            boxes.push(frame.get_box());
+            ui.set_rotation(0);
+            ui.invoke_rotate_changed(0);
+            settle(ui.window());
+        }
+        assert!((boxes[0].x - boxes[1].x).abs() < 0.5 && (boxes[0].y - boxes[1].y).abs() < 0.5);
+
+        // A letter that the font lacks: the field goes along with its place on the paper.
+        typing.invoke_begin(0, 100., 200.);
+        let (left, top) = (typing.get_left(), typing.get_top());
+        typing.set_draft("Turned 漢".into());
+        for turn in [90, 180, 270, 0] {
+            ui.set_rotation(turn);
+            ui.invoke_rotate_changed(turn);
+            settle(ui.window());
+            assert!(typing.get_open() && typing.get_draft() == "Turned 漢");
+            if turn == 180 {
+                assert!(typing.get_left() > 300. && typing.get_top() > 400.);
+            }
+        }
+        assert!((typing.get_left() - left).abs() < 0.5 && (typing.get_top() - top).abs() < 0.5);
+    });
+}
+
+#[test]
+fn a_page_with_words_that_cannot_be_typed_yet_is_not_taken_away() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        ui.invoke_organize_insert_blank();
+        settle(ui.window());
+        let pages = ui.get_pages();
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(pages - 1, 100., 100.);
+        typing.set_draft("Kept 漢".into());
+        ui.invoke_organize_delete_page(pages - 1);
+        settle(ui.window());
+        assert_eq!(ui.get_pages(), pages);
+        assert!(typing.get_open() && typing.get_page() < ui.get_pages());
+        ui.invoke_organize_delete_page(0);
+        assert_eq!(ui.get_pages(), pages);
+        typing.set_draft("Kept".into());
+        ui.invoke_organize_save(false, false);
+        assert!(!typing.get_open() && saved.borrow().len() == 1);
+    });
+}
+
+#[test]
+fn no_command_changes_the_pages_under_words_that_cannot_be_typed_yet() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        let before = ui.get_pages();
+        ui.invoke_organize_insert_blank();
+        settle(ui.window());
+        let pages = ui.get_pages();
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(0, 100., 100.);
+        typing.set_draft("Kept 漢".into());
+        type Command = (&'static str, fn(&ViewerWindow));
+        let commands: [Command; 15] = [
+            ("rotate", |ui| ui.invoke_organize_rotate(90)),
+            ("rotate one", |ui| ui.invoke_organize_rotate_page(0, 90)),
+            ("move", |ui| ui.invoke_organize_move(1)),
+            ("move back", |ui| ui.invoke_organize_move(-1)),
+            ("drag", |ui| ui.invoke_organize_drag_move(0, 1)),
+            ("delete", |ui| ui.invoke_organize_delete()),
+            ("delete one", |ui| ui.invoke_organize_delete_page(0)),
+            ("insert", |ui| ui.invoke_organize_insert_blank()),
+            ("insert a file", |ui| {
+                let sample = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../docs/samples/agreement-en.pdf"
+                );
+                ui.invoke_organize_insert_from_file(sample.into(), "".into(), 0);
+            }),
+            ("merge", |ui| ui.invoke_organize_merge_apply()),
+            ("crop", |ui| ui.invoke_organize_crop_margins(10.)),
+            ("crop to a box", |ui| {
+                ui.invoke_organize_crop_rect(10., 10., 10., 10.)
+            }),
+            ("undo", |ui| ui.invoke_organize_undo()),
+            ("redo", |ui| ui.invoke_organize_redo()),
+            ("organize", |ui| ui.invoke_run_command("organize".into())),
+        ];
+        for (name, command) in commands {
+            ui.set_error_text("".into());
+            command(&ui);
+            settle(ui.window());
+            assert!(ui.get_error_text().contains("漢"), "{name}");
+            assert_eq!(ui.get_pages(), pages, "{name}");
+            assert!(typing.get_open() && typing.get_page() == 0, "{name}");
+            assert_eq!(typing.get_draft(), "Kept 漢", "{name}");
+            assert!(find(ui.window(), FIELD).is_some(), "{name}");
+        }
+
+        // The first Escape says why, the second one leaves the words out.
+        ui.set_error_text("".into());
+        key(ui.window(), Key::Escape);
+        assert!(typing.get_open());
+        assert!(ui
+            .get_error_text()
+            .ends_with("Press Esc again to leave without it."));
+        // Other words are tried again.
+        type_text(ui.window(), "漢");
+        key(ui.window(), Key::Escape);
+        assert!(typing.get_open());
+        key(ui.window(), Key::Escape);
+        settle(ui.window());
+        assert!(!typing.get_open() && ui.get_error_text().is_empty());
+
+        // None of the commands did anything: the blank page is the only change.
+        ui.invoke_organize_undo();
+        settle(ui.window());
+        assert_eq!(ui.get_pages(), before);
+        assert!(!ui.get_dirty() && saved.borrow().is_empty());
+    });
+}
+
+#[test]
+fn escape_after_making_the_text_smaller_puts_it_on_the_page() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(0, 100., 100.);
+        settle(ui.window());
+        typing.set_size(40.);
+        typing.set_draft("line\n".repeat(30).into());
+        key(ui.window(), Key::Escape);
+        assert!(typing.get_open());
+        typing.set_size(8.);
+        key(ui.window(), Key::Escape);
+        settle(ui.window());
+        assert!(!typing.get_open());
+        ui.invoke_organize_save(false, false);
+        assert_eq!(typed(&saved.borrow()[0]).len(), 1);
+    });
+}
+
+#[test]
+fn the_bar_shows_the_text_on_the_page_again_after_its_change_is_given_up() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(0, 100., 100.);
+        typing.set_draft("Paid".into());
+        typing.invoke_finish(true);
+        settle(ui.window());
+        assert!(!typing.get_open() && ui.global::<Signing>().get_placed());
+        typing.invoke_edit();
+        settle(ui.window());
+        typing.set_draft("Paid 漢".into());
+        typing.set_size(30.);
+        typing.set_ink(2);
+        key(ui.window(), Key::Escape);
+        assert!(typing.get_open());
+        key(ui.window(), Key::Escape);
+        settle(ui.window());
+        assert!(!typing.get_open());
+        assert_eq!((typing.get_size(), typing.get_ink()), (14., 0));
+        ui.invoke_organize_save(false, false);
+        assert_eq!(typed(&saved.borrow()[0])[0].text, "Paid");
     });
 }
 
@@ -273,12 +517,12 @@ fn screenshots() {
             let typing = ui.global::<Writing>();
             typing.set_size(20.);
             typing.set_ink(1);
-            typing.invoke_begin(0, if rtl { 470. } else { 120. }, 420.);
+            typing.invoke_begin(0, if rtl { 710. } else { 50. }, 565.);
             typing.set_draft(
                 if rtl {
-                    "دُفع المبلغ كاملًا\nفي 24 ديسمبر"
+                    "دُفع كاملًا في 24 ديسمبر"
                 } else {
-                    "Paid in full\non 24 December"
+                    "Paid in full, 24 December"
                 }
                 .into(),
             );

@@ -50,8 +50,17 @@ Changes that you have not saved count too. To see them, compare the file with it
 
 Wathaeq compares the words, not the page they are on. A new page or a longer paragraph does not turn everything after it into a change. Page numbers at the top or bottom of the pages do not count.
 
-- Pages without text, such as scans, are compared as pictures. So are pictures on pages where every word is the same.
-- Another font, size or color of the same words is not shown as a change. A sentence that moved is shown as removed in one place and added in the other.
+- Pages without text, such as scans, are compared as pictures. A page number or a header typed on them is compared as text. Very small changes on a scan can be missed.
+- When every word of a page is the same, its pictures and drawings are compared too. When some words changed, they are not. A line at the top then says on how many pages that is so.
+- Another color or font of the same words is shown as a change when the words stay in the same places. When the lines are broken elsewhere, only the words are compared, unless the page has pictures or drawings.
+- A sentence that moved is shown as removed in one place and added in the other.
+
+What it says when there is nothing in the list:
+
+- **No differences found.** The words, their places, and everything drawn on the pages are the same.
+- **No visible differences found.** The same, but there are scans or pictures among them.
+- **The words are the same.** The words were compared, but not the look of every page.
+- **Not everything could be compared.** Some text or pictures can't be read, so look at those pages yourself.
 
 ## Save beside another file
 

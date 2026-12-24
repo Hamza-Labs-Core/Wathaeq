@@ -816,8 +816,11 @@ impl Desk {
     /// not fit its field.
     pub(crate) fn request(&self, action: Action) -> bool {
         // Showing the change would empty the editor.
-        if !matches!(action, Action::Text(..) | Action::Reply(..)) {
-            self.commit();
+        if !matches!(action, Action::Text(..) | Action::Reply(..))
+            && !self.keep()
+            && matches!(action, Action::Save(..))
+        {
+            return false;
         }
         self.request_now(action)
     }
@@ -942,6 +945,12 @@ impl Desk {
             return true;
         }
         let mut s = self.parts.state.borrow_mut();
+        if let Action::Text(id, text) = &action {
+            if let Some(problem) = s.unfit_words(*id, text, rtl) {
+                win.set_error_text(problem.into());
+                return false;
+            }
+        }
         let before = s.edit.was_repaired();
         let mut placed = false;
         let mut replies = 0;
@@ -1022,9 +1031,15 @@ impl Desk {
                 drop(s);
                 let text = match action {
                     Action::Sign(..) | Action::Move(..) => super::sign::failure(&err, rtl),
+                    Action::Type(..) | Action::Retype(..)
+                        if !matches!(err, Error::EncryptionUnsupported(_)) =>
+                    {
+                        super::writing::failure(&err, rtl)
+                    }
                     _ => failure(&err, rtl),
                 };
                 win.set_error_text(text.into());
+                return false;
             }
         }
         true
@@ -1032,9 +1047,15 @@ impl Desk {
 
     /// Keep what is in the comment editor and in the field on the page.
     fn commit(&self) {
-        super::writing::finish(self, false);
+        self.keep();
+    }
+
+    /// The same. False when typed text could not take the words: they are only in the field or
+    /// the editor then.
+    fn keep(&self) -> bool {
+        let typed = super::writing::finish(self, false);
         let Some(win) = self.weak.upgrade() else {
-            return;
+            return typed;
         };
         let draft = win.global::<Markup>().get_draft().to_string();
         let replying = self.parts.state.borrow().markup.replying;
@@ -1042,20 +1063,23 @@ impl Desk {
             if !draft.trim().is_empty() {
                 self.request_now(Action::Reply(to, draft));
             }
-            return;
+            return typed;
         }
         let changed = {
             let s = self.parts.state.borrow();
-            s.markup.selected.filter(|id| {
+            s.markup.selected.and_then(|id| {
                 s.markup
                     .list
                     .iter()
-                    .any(|m| m.id == *id && m.can_edit_text && m.text != draft)
+                    .find(|m| m.id == id && m.can_edit_text && m.text != draft)
+                    .map(|m| (id, m.size.is_some()))
             })
         };
-        if let Some(id) = changed {
-            self.request_now(Action::Text(id, draft));
-        }
+        let Some((id, on_page)) = changed else {
+            return typed;
+        };
+        let done = self.request_now(Action::Text(id, draft));
+        typed && (done || !on_page)
     }
 
     fn id_at(&self, row: i32) -> Option<MarkId> {
@@ -1067,7 +1091,9 @@ impl Desk {
     }
 
     pub(crate) fn select(&self, id: Option<MarkId>) {
-        self.commit();
+        if !self.keep() {
+            return;
+        }
         let Some(win) = self.weak.upgrade() else {
             return;
         };
@@ -1333,8 +1359,8 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
             super::bookmarks::settle(&win);
         }
         let typed = super::writing::settle(&d);
-        d.commit();
-        !f.commit() || !typed
+        let kept = d.keep();
+        !f.commit() || !typed || !kept
     });
     let d = Rc::clone(&desk);
     win.on_save_warning(move || {
@@ -1359,7 +1385,9 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         if !super::writing::settle(&d) {
             return false;
         }
-        d.commit();
+        if !d.keep() {
+            return false;
+        }
         // A change that waits for an answer is not in the file yet.
         if !filler.settle() || !d.pending.borrow().is_empty() {
             return false;
