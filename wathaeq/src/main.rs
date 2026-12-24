@@ -2004,7 +2004,7 @@ fn run() -> ExitCode {
                 signing::wire(&win);
                 open_files::wire(&win, &tabs);
                 wathaeq_slint::recent::install(&win, &tabs, wathaeq_slint::data_folder());
-                tabs.set_parts_writer(Arc::new(parts::BesideSource));
+                tabs.set_parts_writer(Arc::new(parts::BesideSource::default()));
                 tabs.set_attached_store(Arc::new(attached::ChosenPlace));
                 let shown = Rc::downgrade(&tabs);
                 ask_before_replacing_images(&win, move || shown.upgrade()?.path());

@@ -72,7 +72,7 @@ Saving leaves out files that still wait in the merge queue, and text that you ty
 
 The bar also asks when you marked places to black out and did not make the new file: **What you marked to black out is not blacked out yet. Close anyway?** The marks go when you close the file. See [Black out for good](20-black-out.md).
 
-While Wathaeq still writes files, such as a smaller copy or all attached files, the window stays open and a line says so. Wait until it is done, or close again to stop it. Files that are finished stay, and no half-written file is left behind.
+While Wathaeq still writes files, such as a smaller copy or all attached files, the window stays open and a line says so. Wait until it is done, or close again to stop it. Files that are finished stay, and no half-written file is left behind. The parts of a split that is not finished are removed.
 
 On a Mac, <kbd>Cmd+Q</kbd> asks the same question. Quitting from the Dock, or shutting down the Mac, does not ask: save first.
 

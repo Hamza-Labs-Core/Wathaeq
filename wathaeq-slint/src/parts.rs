@@ -31,7 +31,8 @@ pub trait PartsWriter: Send + Sync {
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf>;
     /// Write one part in that folder.
     fn part(&self, folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()>;
-    /// Take away the folder and the parts written in it, because the rest will not follow.
+    /// Take away the parts written in that folder, because the rest will not follow. A part that
+    /// was changed since stays, and so does a folder that is not empty then.
     fn abandon(&self, folder: &Path, names: &[String]);
 }
 

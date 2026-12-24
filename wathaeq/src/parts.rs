@@ -2,11 +2,29 @@
 //! Writes extracted pages and the parts of a split file next to the file they came from.
 
 use crate::{default_managed_install_dir, edited_copy, path_occupied, resolve_output_dir};
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 use wathaeq_slint::PartsWriter;
 
-pub(crate) struct BesideSource;
+#[derive(Default)]
+pub(crate) struct BesideSource {
+    /// How each part looked when it was written.
+    written: Mutex<HashMap<PathBuf, Mark>>,
+}
+
+/// Size and time of the last change. A file that has another mark now is no longer ours.
+type Mark = (u64, SystemTime);
+
+fn mark(path: &Path) -> Option<Mark> {
+    let found = std::fs::symlink_metadata(path).ok()?;
+    if !found.is_file() {
+        return None;
+    }
+    Some((found.len(), found.modified().ok()?))
+}
 
 /// Make something under the first free name: `report-pages`, then `report-pages-2`.
 fn first_free(
@@ -59,14 +77,26 @@ impl PartsWriter for BesideSource {
     }
 
     fn part(&self, folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-        edited_copy::create_new(&folder.join(name), bytes)
+        let path = folder.join(name);
+        edited_copy::create_new(&path, bytes)?;
+        if let Some(mark) = mark(&path) {
+            let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+            written.insert(path, mark);
+        }
+        Ok(())
     }
 
     fn abandon(&self, folder: &Path, names: &[String]) {
         for name in names {
-            let _ = std::fs::remove_file(folder.join(name));
+            let path = folder.join(name);
+            let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+            let ours = written.remove(&path);
+            drop(written);
+            if ours.is_some() && ours == mark(&path) {
+                let _ = std::fs::remove_file(path);
+            }
         }
-        // Stays when something else was put in it meanwhile.
+        // Stays when a changed part or something else is in it.
         let _ = std::fs::remove_dir(folder);
     }
 }
@@ -81,7 +111,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("عقد 2.pdf");
-        let writer = BesideSource;
+        let writer = BesideSource::default();
         for (n, name) in ["عقد 2-pages.pdf", "عقد 2-pages-2.pdf", "عقد 2-pages-3.pdf"]
             .iter()
             .enumerate()
@@ -122,6 +152,35 @@ mod tests {
         assert!(second.join("mine.txt").exists() && !second.join("01.pdf").exists());
         writer.abandon(&first, &["01.pdf".into()]);
         assert!(!first.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_part_that_was_changed_stays() {
+        let dir = std::env::temp_dir().join(format!("wathaeq-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let writer = BesideSource::default();
+        let folder = writer.folder(&dir.join("book.pdf")).unwrap();
+        let names = ["01.pdf", "02.pdf", "03.pdf"].map(String::from);
+        for name in &names {
+            writer.part(&folder, name, b"part").unwrap();
+        }
+        std::fs::write(folder.join("01.pdf"), b"part with a note").unwrap();
+        // As long as before, but changed later.
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        let same = std::fs::File::options()
+            .write(true)
+            .open(folder.join("02.pdf"))
+            .unwrap();
+        same.set_modified(later).unwrap();
+        drop(same);
+        writer.abandon(&folder, &names);
+        assert_eq!(
+            std::fs::read(folder.join("01.pdf")).unwrap(),
+            b"part with a note"
+        );
+        assert!(folder.join("02.pdf").exists() && !folder.join("03.pdf").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
