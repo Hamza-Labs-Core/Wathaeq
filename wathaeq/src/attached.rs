@@ -80,7 +80,7 @@ impl AttachedStore for ChosenPlace {
         outside_app(folder)?;
         for n in 1..=10_000 {
             let path = folder.join(numbered(name, n));
-            if path_occupied(&path) {
+            if path_occupied(&path)? {
                 continue;
             }
             match edited_copy::create_new(&path, bytes) {
