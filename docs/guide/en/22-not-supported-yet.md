@@ -8,7 +8,6 @@ These things do not work in this version of Wathaeq.
 - **Replace.** The search finds text. There is no Replace.
 - **Totals in a form.** You can [fill in a form](14-fill-in-a-form.md), but Wathaeq does not work out its totals.
 - **Drawings.** You cannot draw on a page. You can add [highlights and notes](13-highlights-and-notes.md).
-- **Remove private information for good.** Cropping only hides it. See [Crop pages](07-crop-pages.md).
 - **Search in scanned pages.** A scan is a picture. Its words cannot be found or copied.
 
 ## Signatures and attached files

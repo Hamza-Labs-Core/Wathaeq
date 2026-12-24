@@ -6,10 +6,12 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 
 | Keys | Action |
 | --- | --- |
-| <kbd>Page Down</kbd>, <kbd>Ctrl+G</kbd> | Next page |
+| <kbd>Page Down</kbd> | Next page |
 | <kbd>Page Up</kbd> | Previous page |
 | <kbd>Home</kbd> | First page |
 | <kbd>End</kbd> | Last page |
+| <kbd>Ctrl+G</kbd> | Go to a page by its number or label |
+| <kbd>Alt+←</kbd>, <kbd>Alt+→</kbd> | Back to where you were, or forward again |
 | <kbd>Ctrl+=</kbd>, <kbd>Ctrl++</kbd> | Zoom in |
 | <kbd>Ctrl+-</kbd> | Zoom out |
 | <kbd>Ctrl+0</kbd> | Fit width |

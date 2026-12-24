@@ -5,11 +5,17 @@
 use super::{page_rect_to_view, RenderKey};
 use maktab_kit::paper::{contrast, theme, Paper, Rgb};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::atomic::{AtomicBool, Ordering},
 };
-use wathaeq_core::{text::SourcePaint, Document};
+use wathaeq_core::{
+    text::{PageText, SourcePaint},
+    Document, Rect,
+};
 use wathaeq_render::{render_screen_with_cache, RenderCache, RenderOptions};
+
+mod codes;
+mod scan;
 
 #[derive(Clone, Copy)]
 struct Layer {
@@ -17,8 +23,28 @@ struct Layer {
     right: usize,
     top: usize,
     bottom: usize,
+    /// In points on the page.
+    rect: Rect,
+    /// Left, top, right and bottom in pixels.
+    edges: [f32; 4],
     paint: SourcePaint,
     mapped: Rgb,
+    /// A light fill that is the paper of the page, or a band across it.
+    paper: bool,
+    /// Its edge gets a line of its own.
+    outlined: bool,
+}
+
+fn rgb_of(paint: SourcePaint) -> Rgb {
+    match paint {
+        SourcePaint::Text(c)
+        | SourcePaint::Type3(c)
+        | SourcePaint::Fill(c)
+        | SourcePaint::Shape(c, _)
+        | SourcePaint::Thin(c)
+        | SourcePaint::Rule(c) => c,
+        SourcePaint::Image => WHITE,
+    }
 }
 
 type Pixel = [u8; 4];
@@ -104,11 +130,33 @@ fn limit_contrast(bg: Rgb, ink: Rgb, max: f32) -> Rgb {
     mix(bg, ink, lo)
 }
 
+const WHITE: Rgb = [255; 3];
+
+/// Light text can be read on it, so it is no glare on a dark page.
+fn is_dark(fill: Rgb) -> bool {
+    contrast(WHITE, fill) >= 4.5
+}
+
+/// For text whose own colour cannot be read on this fill: lighter, but only as much as it takes,
+/// so that a link still looks like one.
+fn ink_on(p: Paper, rgb: Rgb, fill: Rgb) -> Rgb {
+    if is_dark(fill) {
+        let ink = p.ink(rgb);
+        (0..=255)
+            .step_by(5)
+            .map(|white| mix(ink, WHITE, white))
+            .find(|&ink| contrast(ink, fill) >= 4.5)
+            .unwrap_or(WHITE)
+    } else {
+        p.marked_ink(rgb)
+    }
+}
+
 fn unknown_ink(p: Paper, rgb: Rgb, bg: Rgb, mapped_bg: Rgb) -> Pixel {
     let distance = (0..3).map(|i| rgb[i].abs_diff(bg[i])).max().unwrap();
     let ink = p.ink(rgb);
     let ink = if relative(ink, mapped_bg) < 3. {
-        p.marked_ink(rgb)
+        ink_on(p, rgb, mapped_bg)
     } else {
         ink
     };
@@ -127,20 +175,50 @@ fn unknown_ink(p: Paper, rgb: Rgb, bg: Rgb, mapped_bg: Rgb) -> Pixel {
     opaque(result)
 }
 
+/// How large a part of the page a fill has to be to stand for the paper.
+const PAGE: f32 = 0.78;
+
+/// A fill across the page that is higher than this, in points, is a band and no highlight.
+const BAND: f32 = 40.;
+
+/// A page that has a light colour of its own turns dark like white paper, with a hint of it.
+fn page_fill(p: Paper, rgb: Rgb) -> Rgb {
+    limit_contrast(p.page, p.shading(rgb), relative(WHITE, rgb))
+}
+
+/// The colour of a fill on the dark page. `behind_text` is true for a colour that has text on it
+/// anywhere on the page, so that the same colour looks the same everywhere.
 fn mapped_fill(p: Paper, rgb: Rgb, behind_text: bool) -> Rgb {
     let lo = *rgb.iter().min().unwrap();
     let hi = *rgb.iter().max().unwrap();
-    if lo >= 173 || hi - lo < 28 {
-        limit_contrast(p.page, p.shading(rgb), relative([255; 3], rgb))
-    } else if behind_text {
-        p.marker(rgb)
-    } else {
-        // Preserve chart colours, lifting only bars below control contrast.
+    let grey = hi - lo < 28;
+    // 1 for white, 21 for black.
+    let depth = relative(WHITE, rgb);
+    let lift = |least: f32| {
         let mut bar = rgb;
-        while contrast(bar, p.page) < 3. {
+        while contrast(bar, p.page) < least {
             bar = bar.map(|c| c.saturating_add(4));
         }
-        limit_contrast(p.page, bar, relative([255; 3], rgb))
+        bar
+    };
+    if lo >= 173 || grey && depth < 1.6 {
+        limit_contrast(p.page, p.shading(rgb), depth)
+    } else if grey && depth < 2.3 {
+        limit_contrast(p.page, p.text, depth)
+    } else if behind_text && depth >= 2.3 {
+        // Dark enough for white text, in its own hue.
+        (0..=255)
+            .rev()
+            .map(|share| mix([0; 3], rgb, share))
+            .find(|&fill| is_dark(fill))
+            .unwrap_or(rgb)
+    } else if behind_text {
+        p.marker(rgb)
+    } else if grey && is_dark(rgb) {
+        lift(4.5)
+    } else {
+        // Preserve chart colours, lifting only bars below control contrast.
+        limit_contrast(p.page, lift(3.), depth)
     }
 }
 
@@ -274,6 +352,134 @@ fn image_edges(src: &[Pixel], dst: &mut [Pixel], w: usize, image: Layer) {
     }
 }
 
+/// What a pixel lies on and what is drawn over it: numbers of layers, one more than their
+/// place in the list, with 0 for the page.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Cell {
+    bg: u16,
+    /// What was there before `bg` was painted.
+    under: u16,
+    ink: u16,
+    rule: u16,
+    rule_bg: u16,
+    image: bool,
+}
+
+/// Neighbouring pixels that are alike.
+struct Span {
+    from: usize,
+    to: usize,
+    blend: Blend,
+    painted: bool,
+    type3: bool,
+    /// From what lies beneath to the fill.
+    fill: Option<Blend>,
+    rule: Option<Blend>,
+}
+
+/// The fill in `behind` that shows at this place.
+fn topmost(
+    text: &PageText,
+    layers: &[Layer],
+    behind: &[usize],
+    (x, y): (f32, f32),
+    work: &mut usize,
+) -> Option<usize> {
+    behind.iter().rev().copied().find(|&j| {
+        let l = &layers[j];
+        if !l.rect.contains(x, y) {
+            return false;
+        }
+        let SourcePaint::Shape(_, shape) = l.paint else {
+            return true;
+        };
+        let shape = &text.shapes[shape as usize];
+        *work += shape.contours.iter().map(Vec::len).sum::<usize>();
+        shape.contains(x, y)
+    })
+}
+
+/// Gives each layer the colour it has on the dark page. `false` when that takes too long.
+fn colours(p: Paper, text: &PageText, layers: &mut [Layer]) -> bool {
+    let middle = |r: Rect| (r.x + r.w / 2., r.y + r.h / 2.);
+    let mut behind = Vec::new();
+    let mut under = vec![None; layers.len()];
+    let mut holds_text = vec![false; layers.len()];
+    // One colour of the document stays one colour, so that a legend fits its chart.
+    let mut texted = HashSet::new();
+    let mut work = 0;
+    for i in 0..layers.len() {
+        let l = layers[i];
+        if matches!(l.paint, SourcePaint::Rule(_) | SourcePaint::Thin(_)) {
+            continue;
+        }
+        under[i] = topmost(text, layers, &behind, middle(l.rect), &mut work);
+        if work > 50_000_000 {
+            return false;
+        }
+        match l.paint {
+            SourcePaint::Fill(_) | SourcePaint::Shape(..) => behind.push(i),
+            SourcePaint::Text(_) | SourcePaint::Type3(_) => {
+                if let Some(j) = under[i] {
+                    holds_text[j] = true;
+                    if !layers[j].paper {
+                        texted.insert(rgb_of(layers[j].paint));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..layers.len() {
+        let l = layers[i];
+        let rgb = rgb_of(l.paint);
+        let (below, ground) = under[i].map_or((WHITE, p.page), |j| {
+            (rgb_of(layers[j].paint), layers[j].mapped)
+        });
+        let shape = match l.paint {
+            SourcePaint::Text(_)
+            | SourcePaint::Type3(_)
+            | SourcePaint::Rule(_)
+            | SourcePaint::Thin(_) => {
+                layers[i].mapped = p.ink(rgb);
+                continue;
+            }
+            SourcePaint::Image => continue,
+            SourcePaint::Fill(_) => None,
+            SourcePaint::Shape(_, n) => Some(&text.shapes[n as usize]),
+        };
+        let Rect { w, h, .. } = l.rect;
+        // Letters drawn as shapes, arrows and little drawings.
+        let mark = !holds_text[i]
+            && shape.is_some_and(|s| !s.boxes && (s.grain() < 5. || !s.plain && w.min(h) <= 40.));
+        let light = contrast(WHITE, rgb) < 1.6;
+        layers[i].mapped = if l.paper {
+            page_fill(p, rgb)
+        } else if light && !holds_text[i] && w * h <= 2500. && is_dark(below) && is_dark(ground) {
+            // A sign on a button.
+            rgb
+        } else if mark && relative(rgb, below) < 1.1 {
+            ground
+        } else if mark {
+            let ink = p.ink(rgb);
+            if contrast(ink, ground) >= 3. {
+                ink
+            } else {
+                ink_on(p, rgb, ground)
+            }
+        } else {
+            mapped_fill(p, rgb, texted.contains(&rgb))
+        };
+        // Without a line, a dark box that keeps its colour can hardly be seen on a dark page.
+        layers[i].outlined = !l.paper
+            && !mark
+            && relative(rgb, below) >= 2.3
+            && contrast(WHITE, rgb) >= 2.3
+            && contrast(layers[i].mapped, ground) < 2.9;
+    }
+    true
+}
+
 fn apply(
     doc: &Document,
     key: RenderKey,
@@ -304,7 +510,13 @@ fn apply(
         match paint {
             SourcePaint::Image => image_area += r.w * r.h,
             SourcePaint::Fill(rgb) => {
-                designed |= r.w * r.h >= area * 0.78 && *rgb != [255; 3];
+                // A page that is dark already stays as it is.
+                designed |= r.w * r.h >= area * PAGE && is_dark(*rgb);
+                has_vectors = true;
+            }
+            SourcePaint::Shape(rgb, n) => {
+                let whole = text.shapes[*n as usize].plain && r.w * r.h >= area * PAGE;
+                designed |= whole && is_dark(*rgb);
                 has_vectors = true;
             }
             _ => has_vectors = true,
@@ -320,68 +532,58 @@ fn apply(
     // Hayro uses the requested scale for the drawing transform. The
     // allocated raster is rounded up and may contain an extra blank row.
     // Clamped renders were excluded by the partial-page check above.
-    let (sx, sy) = (key.scale(), key.scale());
+    let scale = key.scale();
+    let codes = codes::find(text);
     let mut layers = Vec::new();
     let mut images = Vec::new();
-    let mut budget = 0usize;
-    let mut fills = 0usize;
-    for &(r, paint) in &text.paints {
-        let r = page_rect_to_view(info, key.rotation, r);
-        let margin = if matches!(paint, SourcePaint::Rule(_)) {
-            (sx * 2.).ceil()
+    let paints = text.paints.iter().map(|&(r, paint)| (r, paint, false));
+    let surrounds = codes.iter().map(|&r| (r, SourcePaint::Image, true));
+    for (rect, paint, code) in paints.chain(surrounds) {
+        // A code is shown as it is.
+        let (x, y) = (rect.x + rect.w / 2., rect.y + rect.h / 2.);
+        let whole = |zone: &Rect| rect.w <= zone.w && rect.h <= zone.h && zone.contains(x, y);
+        if !code && codes.iter().any(whole) {
+            continue;
+        }
+        let rgb = rgb_of(paint);
+        let paper = match paint {
+            SourcePaint::Fill(_) => true,
+            SourcePaint::Shape(_, n) => {
+                let shape = &text.shapes[n as usize];
+                shape.plain || shape.boxes
+            }
+            _ => false,
+        } && contrast(WHITE, rgb) < 2.3
+            && (rect.w * rect.h >= area * PAGE || rect.w >= info.width * PAGE && rect.h >= BAND);
+        let r = page_rect_to_view(info, key.rotation, rect);
+        let margin = if matches!(paint, SourcePaint::Rule(_) | SourcePaint::Thin(_)) {
+            (scale * 2.).ceil()
         } else {
             0.
         };
-        let mut layer = Layer {
-            left: ((r.x * sx - margin).floor() as usize).min(w),
-            right: (((r.x + r.w) * sx + margin).ceil() as usize).min(w),
-            top: ((r.y * sy - margin).floor() as usize).min(h),
-            bottom: (((r.y + r.h) * sy + margin).ceil() as usize).min(h),
+        let edges = [r.x, r.y, r.x + r.w, r.y + r.h].map(|v| v * scale);
+        let layer = Layer {
+            left: ((edges[0] - margin).floor() as usize).min(w),
+            right: ((edges[2] + margin).ceil() as usize).min(w),
+            top: ((edges[1] - margin).floor() as usize).min(h),
+            bottom: ((edges[3] + margin).ceil() as usize).min(h),
+            rect,
+            edges,
             paint,
             mapped: p.page,
+            paper,
+            outlined: false,
         };
         if layer.left >= layer.right || layer.top >= layer.bottom {
             continue;
         }
-        budget += layer.bottom - layer.top;
-        if budget > 500_000 {
-            return;
-        }
-        layer.mapped = match paint {
-            SourcePaint::Text(c) | SourcePaint::Type3(c) | SourcePaint::Rule(c) => p.ink(c),
-            SourcePaint::Fill(c) => {
-                fills += 1;
-                mapped_fill(p, c, false)
-            }
-            SourcePaint::Image => p.page,
-        };
-        if matches!(paint, SourcePaint::Image) {
+        if matches!(paint, SourcePaint::Image) && !code {
             images.push(layer);
         }
         layers.push(layer);
     }
-    // Keep complex art on its original background and bound overlap work.
-    if fills * layers.len() > 2_000_000 {
+    if layers.len() >= usize::from(u16::MAX) || !colours(p, text, &mut layers) {
         return;
-    }
-    let mut backgrounds = Vec::new();
-    for i in 0..layers.len() {
-        let l = layers[i];
-        if matches!(l.paint, SourcePaint::Fill(_)) {
-            backgrounds.push(i);
-        }
-        if matches!(l.paint, SourcePaint::Text(_) | SourcePaint::Type3(_)) {
-            let (x, y) = ((l.left + l.right) / 2, (l.top + l.bottom) / 2);
-            for &j in backgrounds.iter().rev() {
-                let bg = &mut layers[j];
-                if (bg.left..bg.right).contains(&x) && (bg.top..bg.bottom).contains(&y) {
-                    if let SourcePaint::Fill(c) = bg.paint {
-                        bg.mapped = mapped_fill(p, c, true);
-                    }
-                    break;
-                }
-            }
-        }
     }
     // An explicitly requested full-page scan has no vector runs. Only
     // neutral ink and paper are eligible. Never invert colour photographs.
@@ -400,30 +602,34 @@ fn apply(
         events.push((l.bottom, false, i));
     }
     events.sort_unstable();
-    // Reject excessive overlap before touching any pixels. Bound both the
-    // sweep cost and the number of 1 KiB colour ramps on a complex page.
-    let mut count = 0usize;
-    let mut work = 0usize;
-    for &(_, add, _) in &events {
-        if add {
-            count += 1;
-        } else {
-            count -= 1;
-        }
-        work += count * count;
-        if work > 8_000_000 {
-            return;
-        }
-    }
     let mut events = events.into_iter().peekable();
     let mut active = std::collections::BTreeSet::<usize>::new();
-    let mut edges = Vec::new();
+    // The rows of the shapes that are active.
+    let mut shapes = HashMap::<usize, Vec<scan::Row>>::new();
+    let place = |[x, y]: [f32; 2]| {
+        let (x, y) = match key.rotation % 360 {
+            90 => (info.height - y, x),
+            180 => (info.width - x, info.height - y),
+            270 => (y, info.width - x),
+            _ => (x, y),
+        };
+        [x * scale, y * scale]
+    };
+    // Bound the work on a page with very many things over each other.
+    let most = (60 * w * h).max(20_000_000);
+    let mut work = 0usize;
+    let mut shape_work = 0usize;
     let neutral: [_; 256] = std::array::from_fn(|i| opaque(p.coverage(i as u8)));
     let mut ramps = HashMap::new();
     let mut strokes = HashMap::new();
     let mut fills = HashMap::new();
     let mut dirty = true;
-    let mut spans = Vec::new();
+    let mut spans: Vec<Span> = Vec::new();
+    let mut cells = vec![Cell::default(); w];
+    // The fill that each pixel belongs to, for the outlines.
+    let outlined = layers.iter().any(|l| l.outlined);
+    let mut owners = vec![0u16; if outlined { w * h } else { 0 }];
+    let mut owner = vec![0u16; if outlined { w } else { 0 }];
     // A few marks can lie outside the text device's bounds. More than
     // 2% unexplained coverage suggests artwork or an unsupported composite.
     let limit = w * h / 50;
@@ -443,118 +649,210 @@ fn apply(
         while let Some((_, add, i)) = events.next_if(|e| e.0 == y) {
             if add {
                 active.insert(i);
+                if let SourcePaint::Shape(_, n) = layers[i].paint {
+                    let l = &layers[i];
+                    let size = (w, l.top, l.bottom);
+                    let shape = &text.shapes[n as usize];
+                    let Some(rows) = scan::rows(shape, &place, size, &mut shape_work) else {
+                        output.copy_from_slice(original);
+                        return;
+                    };
+                    shapes.insert(i, rows);
+                }
             } else {
                 active.remove(&i);
+                shapes.remove(&i);
             }
             dirty = true;
         }
-        if dirty {
+        if dirty || !shapes.is_empty() {
             dirty = false;
-            edges.clear();
-            spans.clear();
-            edges.extend([0, w]);
+            cells.fill(Cell::default());
+            owner.fill(0);
+            work += w;
             for &i in &active {
-                edges.extend([layers[i].left, layers[i].right]);
-            }
-            edges.sort_unstable();
-            edges.dedup();
-            for pair in edges.windows(2) {
-                let (a, b) = (pair[0], pair[1]);
-                let mut blend = Blend {
-                    bg: [255; 3],
-                    paper: p.page,
-                    ink: [0; 3],
-                    text: p.text,
-                };
-                let mut image = false;
-                let mut painted = false;
-                let mut type3 = false;
-                let mut rule = None;
-                for &i in &active {
-                    let l = layers[i];
-                    if l.left > a || l.right < b {
-                        continue;
-                    }
-                    match l.paint {
-                        SourcePaint::Image => image = true,
-                        SourcePaint::Fill(rgb) => {
-                            blend.bg = rgb;
-                            blend.paper = l.mapped;
-                            painted = false;
+                let l = &layers[i];
+                let n = i as u16 + 1;
+                work += l.right - l.left;
+                match l.paint {
+                    SourcePaint::Image => {
+                        for cell in &mut cells[l.left..l.right] {
+                            cell.image = true;
                         }
-                        SourcePaint::Text(rgb)
-                        | SourcePaint::Type3(rgb)
-                        | SourcePaint::Rule(rgb) => {
-                            if matches!(l.paint, SourcePaint::Rule(_)) {
-                                rule = Some(Blend {
-                                    ink: rgb,
-                                    text: l.mapped,
-                                    ..blend
-                                });
+                    }
+                    SourcePaint::Text(_) | SourcePaint::Type3(_) => {
+                        for cell in &mut cells[l.left..l.right] {
+                            cell.ink = n;
+                        }
+                    }
+                    SourcePaint::Rule(_) | SourcePaint::Thin(_) => {
+                        for cell in &mut cells[l.left..l.right] {
+                            cell.rule = n;
+                            cell.rule_bg = cell.bg;
+                        }
+                    }
+                    SourcePaint::Fill(_) => {
+                        for cell in &mut cells[l.left..l.right] {
+                            cell.under = cell.bg;
+                            cell.bg = n;
+                            cell.ink = 0;
+                        }
+                        let [left, top, right, bottom] = l.edges;
+                        let middle = y as f32 + 0.5;
+                        if outlined && top <= middle && middle < bottom {
+                            let from = ((left - 0.5).ceil() as usize).clamp(l.left, l.right);
+                            let to = ((right - 0.5).ceil() as usize).clamp(from, l.right);
+                            owner[from..to].fill(n);
+                        }
+                    }
+                    SourcePaint::Shape(..) => {
+                        let line = &shapes[&i][y - l.top];
+                        let within = |&(a, b): &(usize, usize)| {
+                            let a = a.max(l.left);
+                            a..b.min(l.right).max(a)
+                        };
+                        for run in line.edge.iter().map(within) {
+                            work += run.len();
+                            for cell in &mut cells[run] {
+                                if cell.rule != n {
+                                    cell.rule = n;
+                                    cell.rule_bg = cell.bg;
+                                }
                             }
-                            type3 = matches!(l.paint, SourcePaint::Type3(_));
-                            blend.ink = rgb;
-                            blend.text = if blend.paper == p.page
-                                || contrast(l.mapped, blend.paper) >= 4.5
-                            {
-                                l.mapped
-                            } else {
-                                p.marked_ink(rgb)
-                            };
-                            painted = true;
+                        }
+                        for run in line.core.iter().map(within) {
+                            for cell in &mut cells[run.clone()] {
+                                cell.under = cell.bg;
+                                cell.bg = n;
+                                cell.ink = 0;
+                            }
+                            if outlined {
+                                owner[run].fill(n);
+                            }
                         }
                     }
                 }
-                if !image {
-                    spans.push((a, b, blend, painted, type3, rule));
+            }
+            if work > most {
+                output.copy_from_slice(original);
+                return;
+            }
+            // The page and white cards on it, each with its own colour.
+            let ground = |n: u16| match n {
+                0 => (WHITE, p.page),
+                _ => {
+                    let l = &layers[usize::from(n) - 1];
+                    (rgb_of(l.paint), l.mapped)
                 }
+            };
+            let ink = |n: u16, (bg, paper): (Rgb, Rgb)| {
+                let l = &layers[usize::from(n) - 1];
+                let ink = rgb_of(l.paint);
+                let own = matches!(l.paint, SourcePaint::Shape(..))
+                    || paper == p.page
+                    || contrast(l.mapped, paper) >= 4.5;
+                Blend {
+                    bg,
+                    paper,
+                    ink,
+                    text: if own { l.mapped } else { ink_on(p, ink, paper) },
+                }
+            };
+            spans.clear();
+            let mut from = 0;
+            for run in cells.chunk_by(|a, b| a == b) {
+                let cell = run[0];
+                let to = from + run.len();
+                if !cell.image {
+                    let base = ground(cell.bg);
+                    let painted = cell.ink != 0;
+                    let kind = |n: u16| layers[usize::from(n) - 1].paint;
+                    spans.push(Span {
+                        from,
+                        to,
+                        blend: if painted {
+                            ink(cell.ink, base)
+                        } else {
+                            Blend {
+                                bg: base.0,
+                                paper: base.1,
+                                ink: [0; 3],
+                                text: p.text,
+                            }
+                        },
+                        painted,
+                        type3: painted && matches!(kind(cell.ink), SourcePaint::Type3(_)),
+                        fill: (cell.bg != 0).then(|| {
+                            let (bg, paper) = ground(cell.under);
+                            Blend {
+                                bg,
+                                paper,
+                                ink: base.0,
+                                text: base.1,
+                            }
+                        }),
+                        rule: (cell.rule != 0).then(|| ink(cell.rule, ground(cell.rule_bg))),
+                    });
+                }
+                from = to;
             }
         }
-        for &(a, b, blend, painted, type3, rule) in &spans {
-            if ramps.len() >= 1024 {
-                ramps.clear();
+        if outlined {
+            owners[y * w..(y + 1) * w].copy_from_slice(&owner);
+        }
+        for span in &spans {
+            for ramps in [&mut ramps, &mut fills, &mut strokes] {
+                if ramps.len() >= 1024 {
+                    ramps.clear();
+                }
             }
-            if fills.len() >= 1024 {
-                fills.clear();
-            }
+            let &Span {
+                blend,
+                painted,
+                type3,
+                ..
+            } = span;
             let white = [255; 4];
             let paper = opaque(p.page);
             let bg = opaque(blend.bg);
             let mapped_bg = opaque(blend.paper);
-            let span = &mut row[a..b];
-            if span == &whites[..b - a] {
-                span.copy_from_slice(&backing[..b - a]);
+            let letters =
+                painted && blend.ink == WHITE || span.rule.is_some_and(|r| r.ink == WHITE);
+            let pixels = &mut row[span.from..span.to];
+            let plain = blend.bg != WHITE && !letters || mapped_bg == paper && blend.bg == WHITE;
+            if plain && pixels == &whites[..pixels.len()] {
+                pixels.copy_from_slice(&backing[..pixels.len()]);
                 continue;
             }
-            let fill = (bg != white).then(|| {
-                let f = Blend {
-                    bg: [255; 3],
-                    ink: blend.bg,
-                    paper: p.page,
-                    text: blend.paper,
-                };
-                &*fills.entry(f).or_insert_with(|| Ramp::fill(f))
-            });
+            // The colours of a band multiplied over a fill may be one step off.
+            let near =
+                |px: Pixel| blend.bg != WHITE && (0..3).all(|i| px[i].abs_diff(blend.bg[i]) <= 1);
+            let fill = span
+                .fill
+                .filter(|f| f.bg != f.ink)
+                .map(|f| &*fills.entry(f).or_insert_with(|| Ramp::fill(f)));
             let ink = painted.then(|| &*ramps.entry(blend).or_insert_with(|| Ramp::new(blend)));
             // Text bounds can reach a shaded cell border. Keep the stroke's
-            // own coverage ramp even when a later glyph overlaps its box.
-            if strokes.len() >= 1024 {
-                strokes.clear();
-            }
-            let stroke = rule
-                .filter(|r| *r != blend)
+            // own coverage ramp even when a glyph overlaps its box.
+            let stroke = span
+                .rule
+                .filter(|r| r.bg != r.ink)
                 .map(|r| &*strokes.entry(r).or_insert_with(|| Ramp::new(r)));
-            for px in span {
-                if *px == white {
-                    *px = paper;
-                    continue;
-                }
-                if *px == bg {
+            for px in pixels {
+                if *px == bg || near(*px) {
                     *px = mapped_bg;
                     continue;
                 }
                 if painted && *px == opaque(blend.ink) {
                     *px = opaque(blend.text);
+                    continue;
+                }
+                if let Some(rule) = span.rule.filter(|r| *px == opaque(r.ink)) {
+                    *px = opaque(rule.text);
+                    continue;
+                }
+                if *px == white {
+                    *px = paper;
                     continue;
                 }
                 let candidate = if type3 && px[0] == px[1] && px[1] == px[2] {
@@ -581,8 +879,9 @@ fn apply(
                 let rgb = [px[0], px[1], px[2]];
                 // At the boundary of a coloured rectangle an almost white
                 // pixel is a mark on the page, not ink on a solid fill.
-                let (base, mapped) = if relative(rgb, [255; 3]) < relative(rgb, blend.bg) {
-                    ([255; 3], p.page)
+                let (below, ground) = span.fill.map_or((WHITE, p.page), |f| (f.bg, f.paper));
+                let (base, mapped) = if relative(rgb, below) < relative(rgb, blend.bg) {
+                    (below, ground)
                 } else {
                     (blend.bg, blend.paper)
                 };
@@ -592,6 +891,9 @@ fn apply(
             }
         }
     }
+    if outlined {
+        outlines(&layers, &owners, output, (w, scale), opaque(p.edge));
+    }
     for image in images {
         image_edges(
             original.as_chunks::<4>().0,
@@ -599,6 +901,40 @@ fn apply(
             w,
             image,
         );
+    }
+}
+
+/// Draws a line inside the edge of the fills that need one, but not between two of the same
+/// colour and not around what lies on them.
+fn outlines(
+    layers: &[Layer],
+    owners: &[u16],
+    output: &mut [u8],
+    (w, scale): (usize, f32),
+    edge: Pixel,
+) {
+    let wide = if scale >= 1.5 { 2 } else { 1 };
+    let output = output.as_chunks_mut::<4>().0;
+    let h = owners.len() / w;
+    for (at, &n) in owners.iter().enumerate() {
+        if n == 0 || !layers[usize::from(n) - 1].outlined {
+            continue;
+        }
+        let rgb = rgb_of(layers[usize::from(n) - 1].paint);
+        let (x, y) = (at % w, at / w);
+        let outside = |other: usize| {
+            let m = owners[other];
+            m < n && (m == 0 || rgb_of(layers[usize::from(m) - 1].paint) != rgb)
+        };
+        let beside = (1..=wide).any(|d| {
+            x >= d && outside(at - d)
+                || x + d < w && outside(at + d)
+                || y >= d && outside(at - d * w)
+                || y + d < h && outside(at + d * w)
+        });
+        if beside {
+            output[at] = edge;
+        }
     }
 }
 
@@ -654,6 +990,331 @@ mod tests {
                 *px = opaque(mark);
             }
             assert!(pixels(&raster).as_bytes() == raster);
+        }
+    }
+
+    #[test]
+    fn a_page_with_a_light_colour_of_its_own_turns_dark() {
+        use pdf_writer::{Name, Pdf, Rect, Ref};
+        use wathaeq_core::Limits;
+        let cream = [250, 243, 224];
+        let number = |c: [u8; 3]| c.map(|v| format!("{:.4}", f32::from(v) / 255.)).join(" ");
+        for (fill, high) in [
+            (cream, 200),
+            ([255, 240, 120], 200),
+            ([140, 200, 230], 200),
+            // A band across the page.
+            ([140, 200, 230], 90),
+        ] {
+            // Also text that can hardly be read on it, white text on cream for example.
+            for ink in [
+                [0; 3],
+                [140, 26, 26],
+                [13, 60, 120],
+                // A link.
+                [26, 77, 217],
+                [255; 3],
+                [235, 225, 205],
+            ] {
+                let mut pdf = Pdf::new();
+                let [root, pages, page, stream, font] = [1, 2, 3, 4, 5].map(Ref::new);
+                pdf.catalog(root).pages(pages);
+                pdf.pages(pages).kids([page]).count(1);
+                pdf.page(page)
+                    .parent(pages)
+                    .media_box(Rect::new(0., 0., 200., 200.))
+                    .contents(stream)
+                    .resources()
+                    .fonts()
+                    .pair(Name(b"F1"), font);
+                pdf.type1_font(font).base_font(Name(b"Helvetica-Bold"));
+                let content = format!(
+                    "{} rg 0 {} 200 {high} re f {} rg BT /F1 40 Tf 20 135 Td (HILL) Tj ET",
+                    number(fill),
+                    200 - high,
+                    number(ink)
+                );
+                pdf.stream(stream, content.as_bytes());
+                let doc = Document::open(pdf.finish(), Limits::standalone()).unwrap();
+                let stop = AtomicBool::new(false);
+                let cache = RenderCache::new();
+                let white = render_screen_with_cache(&doc, 0, 1., 0, &stop, &cache).unwrap();
+                let source = white.rgba().as_chunks::<4>().0;
+                for mode in 1..=3 {
+                    let mut key = RenderKey::new(0, 1., false, Default::default());
+                    key.paper = mode;
+                    let mut mapped = super::super::Pixels::clone_from_slice(white.rgba(), 200, 200);
+                    apply(&doc, key, white.rgba(), &mut mapped, &stop);
+                    let output = mapped.as_bytes().as_chunks::<4>().0;
+                    let page = theme(mode).unwrap().page;
+                    let [r, g, b, _] = output[5 * 200 + 100];
+                    let ground = [r, g, b];
+                    assert!(contrast(ground, page) < 1.5, "{fill:?}: {ground:?}");
+                    let mut letters = 0;
+                    for (_, to) in source[..80 * 200]
+                        .iter()
+                        .zip(output)
+                        .filter(|(s, _)| **s == opaque(ink))
+                    {
+                        letters += 1;
+                        let to = [to[0], to[1], to[2]];
+                        assert!(contrast(to, ground) >= 4.5, "{ink:?} on {fill:?}: {to:?}");
+                        let blue = ink[2] > ink[0] && to[2] < to[0] + 20;
+                        assert!(!blue, "{ink:?} on {fill:?}: {to:?}");
+                    }
+                    assert!(letters > 100, "{ink:?} on {fill:?}: {letters}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dark_header_keeps_its_colour_and_its_light_text() {
+        use pdf_writer::{Name, Pdf, Rect, Ref};
+        use wathaeq_core::Limits;
+        let teal = [13, 92, 102];
+        // The colour of the fill and of the text on it, and whether the fill stays.
+        let cases = [
+            (teal, [255; 3], true),
+            (teal, [204, 230, 230], true),
+            (teal, [0; 3], true),
+            ([153, 26, 26], [255; 3], true),
+            ([255, 230, 51], [13, 26, 77], false),
+            ([102, 217, 153], [255; 3], false),
+        ];
+        let number = |c: [u8; 3]| c.map(|v| format!("{:.4}", f32::from(v) / 255.)).join(" ");
+        for (fill, ink, stays) in cases {
+            let mut pdf = Pdf::new();
+            let [root, pages, page, stream, font] = [1, 2, 3, 4, 5].map(Ref::new);
+            pdf.catalog(root).pages(pages);
+            pdf.pages(pages).kids([page]).count(1);
+            pdf.page(page)
+                .parent(pages)
+                .media_box(Rect::new(0., 0., 200., 200.))
+                .contents(stream)
+                .resources()
+                .fonts()
+                .pair(Name(b"F1"), font);
+            pdf.type1_font(font).base_font(Name(b"Helvetica-Bold"));
+            let content = format!(
+                "{} rg 0 120 200 60 re f {} rg BT /F1 40 Tf 20 135 Td (HILL) Tj ET",
+                number(fill),
+                number(ink)
+            );
+            pdf.stream(stream, content.as_bytes());
+            let doc = Document::open(pdf.finish(), Limits::standalone()).unwrap();
+            let stop = AtomicBool::new(false);
+            let cache = RenderCache::new();
+            let white = render_screen_with_cache(&doc, 0, 1., 0, &stop, &cache).unwrap();
+            let source = white.rgba().as_chunks::<4>().0;
+            for mode in 1..=3 {
+                let mut key = RenderKey::new(0, 1., false, Default::default());
+                key.paper = mode;
+                let mut mapped = super::super::Pixels::clone_from_slice(white.rgba(), 200, 200);
+                apply(&doc, key, white.rgba(), &mut mapped, &stop);
+                let output = mapped.as_bytes().as_chunks::<4>().0;
+                let page = theme(mode).unwrap().page;
+                assert_eq!(output[190 * 200 + 100], opaque(page));
+                let ground = output[30 * 200 + 5];
+                assert_eq!(ground == opaque(fill), stays, "{fill:?}");
+                let ground = [ground[0], ground[1], ground[2]];
+                let mut letters = 0;
+                for (from, to) in source.iter().zip(output) {
+                    if *from == opaque(ink) && from != &[255; 4]
+                        || ink == [255; 3] && *from == [255; 4] && *to != opaque(page)
+                    {
+                        letters += 1;
+                        let to = [to[0], to[1], to[2]];
+                        assert!(contrast(to, ground) >= 4.5, "{ink:?} on {fill:?}: {to:?}");
+                    }
+                }
+                assert!(letters > 100, "{ink:?} on {fill:?}: {letters}");
+            }
+        }
+    }
+
+    /// A page of 200 x 200 points: as it is, and in each dark colour.
+    fn shown(content: &str) -> (Vec<Pixel>, Vec<(Paper, Vec<Pixel>)>) {
+        use pdf_writer::{types::BlendMode, Name, Pdf, Rect, Ref};
+        use wathaeq_core::Limits;
+        let mut pdf = Pdf::new();
+        let [root, pages, page, stream, font, over] = [1, 2, 3, 4, 5, 6].map(Ref::new);
+        pdf.catalog(root).pages(pages);
+        pdf.pages(pages).kids([page]).count(1);
+        {
+            let mut page = pdf.page(page);
+            page.parent(pages)
+                .media_box(Rect::new(0., 0., 200., 200.))
+                .contents(stream);
+            let mut resources = page.resources();
+            resources.fonts().pair(Name(b"F1"), font);
+            resources.ext_g_states().pair(Name(b"Over"), over);
+        }
+        pdf.type1_font(font).base_font(Name(b"Helvetica-Bold"));
+        pdf.ext_graphics(over).blend_mode(BlendMode::Multiply);
+        pdf.stream(stream, content.as_bytes());
+        let doc = Document::open(pdf.finish(), Limits::standalone()).unwrap();
+        let stop = AtomicBool::new(false);
+        let white = render_screen_with_cache(&doc, 0, 1., 0, &stop, &RenderCache::new()).unwrap();
+        let dark = (1..=3).map(|mode| {
+            let mut key = RenderKey::new(0, 1., false, Default::default());
+            key.paper = mode;
+            let mut mapped = super::super::Pixels::clone_from_slice(white.rgba(), 200, 200);
+            apply(&doc, key, white.rgba(), &mut mapped, &stop);
+            let pixels = mapped.as_bytes().as_chunks::<4>().0.to_vec();
+            (theme(mode).unwrap(), pixels)
+        });
+        let dark = dark.collect();
+        (white.rgba().as_chunks::<4>().0.to_vec(), dark)
+    }
+
+    /// The pixel at this row and column.
+    fn at(pixels: &[Pixel], row: usize, column: usize) -> Rgb {
+        let [r, g, b, _] = pixels[row * 200 + column];
+        [r, g, b]
+    }
+
+    const TEAL: &str = "0.0510 0.3608 0.4000 rg";
+    const ROUNDED: &str = "30 125 m 170 125 l 185 125 185 140 185 150 c 185 165 180 175 170 175 c \
+                           30 175 l 15 175 15 160 15 150 c 15 140 15 125 30 125 c f";
+    const HILL: &str = "BT /F1 40 Tf 20 135 Td (HILL) Tj ET";
+
+    #[test]
+    fn rounded_shapes_keep_their_text_and_light_ones_turn_dark() {
+        let card = "0.9 0.92 0.94 rg 5 100 190 95 re f";
+        let cream = "0.98 0.95 0.88 rg 0 0 200 200 re f";
+        for (page, shape, ink) in [
+            (card, TEAL, "1 1 1 rg"),
+            (cream, TEAL, "1 1 1 rg"),
+            (cream, "1 1 1 rg", "0 0 0 rg"),
+        ] {
+            let (source, dark) = shown(&format!("{page} {shape} {ROUNDED} {ink} {HILL}"));
+            let full = if ink == "1 1 1 rg" { [255; 3] } else { [0; 3] };
+            for (p, output) in dark {
+                let ground = at(&output, 50, 160);
+                if shape != TEAL {
+                    assert!(contrast(ground, p.page) < 1.5, "{ground:?}");
+                }
+                let mut letters = 0;
+                for row in 40..62 {
+                    for column in 22..108 {
+                        if at(&source, row, column) == full {
+                            letters += 1;
+                            let to = at(&output, row, column);
+                            assert!(contrast(to, ground) >= 4.5, "{page} {shape}: {to:?}");
+                        }
+                    }
+                }
+                assert!(letters > 100, "{letters}");
+                // Beside the shape, at its corner.
+                let corner = at(&output, 26, 17);
+                assert!(contrast(corner, p.page) < 1.5, "{corner:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn black_fills_can_be_seen_and_black_bands_stay() {
+        for (p, output) in shown("0 0 0 rg 20 20 60 60 re f").1 {
+            assert!(contrast(at(&output, 150, 50), p.page) >= 3.);
+        }
+        let band = format!("0 0 0 rg 0 120 200 60 re f 1 1 1 rg {HILL}");
+        for (p, output) in shown(&band).1 {
+            assert_eq!(at(&output, 30, 5), [0; 3]);
+            assert_eq!(at(&output, 190, 100), p.page);
+        }
+        // Only what the frame leaves of it is black.
+        for (p, output) in shown("q 50 50 40 40 re W n 0 0 0 rg 0 0 200 200 re f Q").1 {
+            assert!(contrast(at(&output, 130, 70), p.page) >= 3.);
+            assert_eq!(at(&output, 10, 10), p.page);
+        }
+    }
+
+    #[test]
+    fn one_colour_stays_one_colour() {
+        // A bar with a label on it, and the same colour in the legend.
+        for (fill, blue) in [
+            ("0.08 0.2 0.5 rg", true),
+            ("0.3 0.55 0.95 rg", true),
+            ("0.95 0.35 0.3 rg", false),
+        ] {
+            let page = format!("{fill} 20 100 160 90 re f 20 20 30 30 re f 1 1 1 rg {HILL}");
+            let (source, dark) = shown(&page);
+            let own = at(&source, 165, 35);
+            for (p, output) in dark {
+                let [bar, swatch] = [(15, 100), (165, 35)].map(|(r, c)| at(&output, r, c));
+                assert_eq!(bar, swatch, "{fill}");
+                assert!(contrast(WHITE, bar) >= 4.5, "{bar:?}");
+                assert!((0..3).all(|i| bar[i] <= own[i]), "{own:?} {bar:?}");
+                if blue {
+                    assert!(bar[2] > bar[1] && bar[1] > bar[0], "{bar:?}");
+                } else {
+                    assert!(bar[0] > 2 * bar[1], "{bar:?}");
+                }
+                // The edge can be seen even where the fill cannot.
+                assert!(contrast(at(&output, 165, 20), p.page) >= 2.9, "{fill}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_highlight_on_a_cream_page_keeps_it_dark() {
+        let page = format!(
+            "0.98 0.95 0.88 rg 0 0 200 200 re f 0 0 0 rg {HILL} \
+             /Over gs 1 0.89 0.4 rg 15 130 100 40 re f"
+        );
+        for (p, output) in shown(&page).1 {
+            assert!(contrast(at(&output, 190, 100), p.page) < 1.5);
+            let band = at(&output, 32, 110);
+            assert!(contrast(band, p.page) >= 3., "{band:?}");
+        }
+    }
+
+    #[test]
+    fn codes_keep_their_real_colours_and_surround() {
+        // The marks of a QR code of 21 modules, and something between them.
+        let dark = |x: i32, y: i32| {
+            let mark = |left: i32, top: i32| {
+                let (x, y) = (x - left, y - top);
+                ((-1..8).contains(&x) && (-1..8).contains(&y)).then(|| {
+                    let ring = (0..7).contains(&x) && (0..7).contains(&y);
+                    let edge = x == 0 || x == 6 || y == 0 || y == 6;
+                    ring && (edge || (2..5).contains(&x) && (2..5).contains(&y))
+                })
+            };
+            let marks = mark(0, 0).or(mark(14, 0)).or(mark(0, 14));
+            marks.unwrap_or((x * 7 + y * 5 + x * y) % 3 == 0)
+        };
+        let cream = "0.98 0.95 0.88 rg 0 0 200 200 re f 0 0 0 rg";
+        let mut boxes = String::new();
+        for y in 0..21 {
+            for x in 0..21 {
+                if dark(x, y) {
+                    boxes += &format!("{} {} 3 3 re ", 60 + 3 * x, 137 - 3 * y);
+                }
+            }
+        }
+        let each = boxes.replace("re ", "re f ");
+        let bars: String = (0..16)
+            .map(|i| format!("{} 80 {} 50 re f ", 40 + 6 * i, 1 + i % 3))
+            .collect();
+        for (code, inside) in [
+            (each, [(62, 62), (70, 90), (110, 100), (55, 80), (130, 110)]),
+            (
+                format!("{boxes} f"),
+                [(62, 62), (70, 90), (110, 100), (55, 80), (130, 110)],
+            ),
+            (bars, [(75, 40), (100, 47), (110, 70), (90, 32), (119, 100)]),
+        ] {
+            let (source, dark) = shown(&format!("{cream} {code}"));
+            for (p, output) in dark {
+                for (row, column) in inside {
+                    let real = at(&source, row, column);
+                    assert_eq!(at(&output, row, column), real, "{row} {column}");
+                }
+                assert!(contrast(at(&output, 5, 5), p.page) < 1.5);
+                assert!(contrast(at(&output, 190, 150), p.page) < 1.5);
+            }
         }
     }
 

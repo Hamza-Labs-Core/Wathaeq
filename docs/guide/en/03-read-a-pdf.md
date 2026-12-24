@@ -12,6 +12,31 @@ Read in **Reader mode**.
 
 Click **Sidebar** to show or hide the side pane.
 
+### Go to a page
+
+1. Click the page number in the toolbar, or press <kbd>Ctrl+G</kbd>.
+2. Type the number and press <kbd>Enter</kbd>. <kbd>Esc</kbd> leaves you where you are.
+
+If the pages have labels, such as iv or A-2, the toolbar shows the label with the number after it. Type either one. When a label and a number are the same, the label counts.
+
+### Back to where you were
+
+After a link, a search, a title or a page number, press <kbd>Alt+←</kbd> to go back to the place you came from, and <kbd>Alt+→</kbd> to go forward again. The command field has them as **Back to where you were** and **Forward again**. All the results of one search count as one step. When pages are moved, it still goes back to the same page. Each open file has its own way back.
+
+## Change the outline
+
+The outline is the list of titles beside the pages. Other readers show it as bookmarks. The tools above the list change it:
+
+- **Add a title** adds one for the place you are reading, and you type its name. If you selected text, that text is the name. The command field has **Add a title** too.
+- **Rename the title**, or double-click the title, or press <kbd>F2</kbd>. <kbd>Enter</kbd> keeps the new name and <kbd>Esc</kbd> the old one.
+- **Move the title up** and **Move the title down** change the order.
+- **Put it under the title above** and **Take it out one level** change the level.
+- **Delete the title**, or press <kbd>Delete</kbd>. The titles under it are deleted with it.
+
+The tools work on the title you clicked. A title moves together with those under it. <kbd>↑</kbd> and <kbd>↓</kbd> go through the titles. Press <kbd>Ctrl+Z</kbd> to undo. The change is in the file when you save.
+
+When you delete a page, the titles that lead to it go too. If the author of a file with a password does not allow changes, its titles stay as they are.
+
 ## Zoom
 
 - Click **Zoom in** or **Zoom out**. Each step makes the page 20% larger, or takes one such step back. The zoom goes from 25% to 800%.

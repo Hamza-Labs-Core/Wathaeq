@@ -123,6 +123,9 @@ fn a_copy_holds_every_kind_of_change_and_comes_back_unsaved() {
     edit.add_overlay(watermark(WatermarkContent::Image { bytes: png }))
         .unwrap();
 
+    edit.add_bookmark(None, "ملحق", 1, Some((20.0, 90.5)))
+        .unwrap();
+
     let snapshot = edit.snapshot();
     let saved = edit.save_bytes(SaveMode::Compact).unwrap();
     // What happens after it does not reach it.
@@ -163,6 +166,52 @@ fn there_is_a_copy_also_when_saving_is_refused() {
     // Without what stands in the way, it can be saved.
     new.remove_overlays(false).unwrap();
     assert!(new.save_bytes(SaveMode::Incremental).is_ok());
+}
+
+/// What 0.1.36 kept of a file with two pages: another file was merged in, a page was turned,
+/// numbers and labels were added, and a line was highlighted.
+const FROM_0_1_36: &[u8] = include_bytes!("data/recovery-1.unsaved");
+
+/// An update must not cost anyone the changes that an older version kept.
+#[test]
+fn copies_of_older_versions_come_back() {
+    let mut new = back(FROM_0_1_36, None).unwrap();
+    assert!(new.is_dirty() && !new.can_undo());
+    assert_eq!((new.page_count(), new.overlays().len()), (3, 1));
+    assert_eq!(new.marks().0.len(), 1);
+    let labels = new.page_labels();
+    assert_eq!((labels.len(), labels[0].prefix.as_str()), (1, "p-"));
+    let outline = |bytes: Vec<u8>| -> Vec<String> {
+        let doc = Document::open(bytes, Limits::attachment()).unwrap();
+        let titles = doc.outline().iter();
+        titles.map(|o| o.title.clone()).collect()
+    };
+    let saved = new.save_bytes(SaveMode::Compact).unwrap();
+    assert_eq!(outline(saved), ["Second", "ملحق"]);
+    // The titles can be changed from here on, and the new copy holds that too.
+    new.rename_bookmark(0, "Two").unwrap();
+    let copy = new.recovery_bytes(None).unwrap();
+    let saved = back(&copy, None).unwrap().save_bytes(SaveMode::Compact);
+    assert_eq!(outline(saved.unwrap()), ["Two", "ملحق"]);
+}
+
+#[test]
+fn a_copy_of_a_newer_version_is_known_by_its_beginning() {
+    let mut edit = session(sample(), None);
+    mark(&mut edit);
+    let mut copy = edit.recovery_bytes(None).unwrap();
+    assert!(!EditSession::is_newer_recovery(&copy));
+    assert!(!EditSession::is_newer_recovery(FROM_0_1_36));
+    copy[16..20].copy_from_slice(&50u32.to_le_bytes());
+    assert!(EditSession::is_newer_recovery(&copy[..64]));
+    assert!(!EditSession::is_newer_recovery(&copy[..18]));
+    assert!(matches!(back(&copy, None), Err(Error::NewerVersion)));
+    // No version can have these: they are damaged.
+    for version in [0, 1000, u32::MAX] {
+        copy[16..20].copy_from_slice(&version.to_le_bytes());
+        assert!(!EditSession::is_newer_recovery(&copy), "{version}");
+        assert!(matches!(back(&copy, None), Err(Error::InvalidPdf(_))));
+    }
 }
 
 #[test]

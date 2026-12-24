@@ -6,10 +6,12 @@
 
 | المفاتيح | الإجراء |
 | --- | --- |
-| <kbd>Page Down</kbd>، <kbd>Ctrl+G</kbd> | الصفحة التالية |
+| <kbd>Page Down</kbd> | الصفحة التالية |
 | <kbd>Page Up</kbd> | الصفحة السابقة |
 | <kbd>Home</kbd> | الصفحة الأولى |
 | <kbd>End</kbd> | الصفحة الأخيرة |
+| <kbd>Ctrl+G</kbd> | الانتقال إلى صفحة برقمها أو تسميتها |
+| <kbd>Alt+←</kbd>، <kbd>Alt+→</kbd> | الرجوع إلى حيث كنت، أو التقدم مرة أخرى |
 | <kbd>Ctrl+=</kbd>، <kbd>Ctrl++</kbd> | تكبير |
 | <kbd>Ctrl+-</kbd> | تصغير |
 | <kbd>Ctrl+0</kbd> | ملاءمة العرض |

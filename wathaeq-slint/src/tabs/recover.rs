@@ -10,7 +10,7 @@ use crate::{Recover, RecoverAnswer, Session, ViewerWindow};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
@@ -361,12 +361,20 @@ fn time_of(copy: &Path) -> String {
     made.format(form).to_string()
 }
 
-/// What windows left that are not there any more.
-fn lost_in(all: &Path) -> Vec<Lost> {
+/// Whether a newer version made this copy.
+fn is_newer(copy: &Path) -> bool {
+    let mut start = Vec::new();
+    let read = File::open(copy).and_then(|file| file.take(64).read_to_end(&mut start));
+    read.is_ok() && EditSession::is_newer_recovery(&start)
+}
+
+/// What windows left that are not there any more, and the files whose copies only a newer version
+/// can read. Those stay as they are.
+fn lost_in(all: &Path) -> (Vec<Lost>, Vec<String>) {
+    let (mut lost, mut newer) = (Vec::new(), Vec::new());
     let Ok(entries) = fs::read_dir(all) else {
-        return Vec::new();
+        return (lost, newer);
     };
-    let mut lost = Vec::new();
     for folder in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
         let Ok(lock) = hold(&folder) else { continue };
         let mut files: Vec<LostFile> = Vec::new();
@@ -380,6 +388,11 @@ fn lost_in(all: &Path) -> Vec<Lost> {
                     true => PathBuf::from("Document.pdf"),
                     false => PathBuf::from(source),
                 };
+                if is_newer(&copy) {
+                    unread = true;
+                    newer.push(super::name(&source));
+                    continue;
+                }
                 files.push(LostFile {
                     source,
                     when: time_of(&copy),
@@ -401,7 +414,7 @@ fn lost_in(all: &Path) -> Vec<Lost> {
         }
     }
     lost.sort_by(|a, b| a.folder.cmp(&b.folder));
-    lost
+    (lost, newer)
 }
 
 impl Lost {
@@ -434,7 +447,7 @@ impl TabSet {
         let Some(win) = self.weak.upgrade() else {
             return;
         };
-        let lost = lost_in(folder);
+        let (lost, newer) = lost_in(folder);
         match Store::new(folder) {
             Ok(store) => *self.recovery.store.borrow_mut() = Some(store),
             Err(err) => {
@@ -456,6 +469,9 @@ impl TabSet {
         });
         *self.recovery.lost.borrow_mut() = lost;
         self.ask_lost(&win);
+        if !newer.is_empty() {
+            win.set_error_text(for_newer(&newer, win.get_rtl()).into());
+        }
     }
 
     fn ask_lost(&self, win: &ViewerWindow) {
@@ -571,6 +587,8 @@ impl TabSet {
                 (self.held(source, session), state)
             }
             Err(Error::PasswordRequired) => (Held::Locked(bytes), (0, None)),
+            // It belongs to a newer version, and stays for it.
+            Err(err @ Error::NewerVersion) => return Err(err.to_string()),
             Err(err) => {
                 let _ = fs::rename(copy, copy.with_extension(UNREAD));
                 return Err(err.to_string());
@@ -866,6 +884,22 @@ fn not_back(names: &[String], again: bool, rtl: bool) -> String {
     }
 }
 
+/// Copies are there that only a newer version can read.
+fn for_newer(names: &[String], rtl: bool) -> String {
+    let names = names.join(if rtl { "، " } else { ", " });
+    if rtl {
+        format!(
+            "توجد تغييرات غير محفوظة في \u{2068}{names}\u{2069} من إصدار أحدث من وثائق. حدّث \
+             وثائق لاستعادتها."
+        )
+    } else {
+        format!(
+            "There are unsaved changes to \u{2068}{names}\u{2069} from a newer version of \
+             Wathaeq. Update Wathaeq to get them back."
+        )
+    }
+}
+
 /// Why the changes to this file would be lost if the app stopped now.
 fn not_kept(name: &str, locked: bool, rtl: bool) -> String {
     match (locked, rtl) {
@@ -902,7 +936,7 @@ mod tests {
     #[test]
     fn only_what_a_stopped_window_left_is_found() {
         let all = folder("found");
-        assert!(lost_in(&all).is_empty());
+        assert!(lost_in(&all).0.is_empty());
         let store = Store::new(&all).unwrap();
         let copy = copy_of(&store.folder, 1);
         write_whole(&copy, |out| out.write_all(b"x")).unwrap();
@@ -910,13 +944,13 @@ mod tests {
             out.write_all("/a/عقد.pdf".as_bytes())
         })
         .unwrap();
-        assert!(lost_in(&all).is_empty(), "it is still running");
+        assert!(lost_in(&all).0.is_empty(), "it is still running");
         // It stops without closing: the lock goes, the files stay.
         let Store {
             folder: at, lock, ..
         } = store;
         drop(lock);
-        let lost = lost_in(&all);
+        let lost = lost_in(&all).0;
         assert_eq!(lost.len(), 1);
         let file = &lost[0].files[0];
         assert_eq!(
@@ -924,7 +958,7 @@ mod tests {
             (&copy, Path::new("/a/عقد.pdf"))
         );
         assert!(!file.late && file.when.contains(':'));
-        assert!(lost_in(&all).is_empty(), "nobody else is asked meanwhile");
+        assert!(lost_in(&all).0.is_empty(), "nobody else is asked meanwhile");
         lost.into_iter().for_each(Lost::remove);
         assert!(!at.exists() && fs::read_dir(&all).unwrap().next().is_none());
         fs::remove_dir_all(all).unwrap();
