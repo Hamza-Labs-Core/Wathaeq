@@ -178,6 +178,16 @@ fn words_that_cannot_go_onto_the_page_stay_in_the_field() {
             "{said}"
         );
         assert!(ui.invoke_finish_typing(), "the file cannot be left either");
+        typing.set_size(f32::NAN);
+        assert!(!typing.get_unwritten());
+        typing.invoke_finish(true);
+        assert!(typing.get_open() && typing.get_unwritten());
+        let said = ui.get_error_text();
+        assert!(
+            said.starts_with("The text couldn't be put on the page")
+                && said.ends_with(" Press Esc again to leave without it."),
+            "{said}"
+        );
         typing.set_size(14.);
 
         // More lines than the page has room for.
@@ -345,6 +355,52 @@ fn no_command_changes_the_pages_under_words_that_cannot_be_typed_yet() {
         settle(ui.window());
         assert_eq!(ui.get_pages(), before);
         assert!(!ui.get_dirty() && saved.borrow().is_empty());
+    });
+}
+
+#[test]
+fn escape_after_making_the_text_smaller_puts_it_on_the_page() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(0, 100., 100.);
+        settle(ui.window());
+        typing.set_size(40.);
+        typing.set_draft("line\n".repeat(30).into());
+        key(ui.window(), Key::Escape);
+        assert!(typing.get_open());
+        typing.set_size(8.);
+        key(ui.window(), Key::Escape);
+        settle(ui.window());
+        assert!(!typing.get_open());
+        ui.invoke_organize_save(false, false);
+        assert_eq!(typed(&saved.borrow()[0]).len(), 1);
+    });
+}
+
+#[test]
+fn the_bar_shows_the_text_on_the_page_again_after_its_change_is_given_up() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(0, 100., 100.);
+        typing.set_draft("Paid".into());
+        typing.invoke_finish(true);
+        settle(ui.window());
+        assert!(!typing.get_open() && ui.global::<Signing>().get_placed());
+        typing.invoke_edit();
+        settle(ui.window());
+        typing.set_draft("Paid 漢".into());
+        typing.set_size(30.);
+        typing.set_ink(2);
+        key(ui.window(), Key::Escape);
+        assert!(typing.get_open());
+        key(ui.window(), Key::Escape);
+        settle(ui.window());
+        assert!(!typing.get_open());
+        assert_eq!((typing.get_size(), typing.get_ink()), (14., 0));
+        ui.invoke_organize_save(false, false);
+        assert_eq!(typed(&saved.borrow()[0])[0].text, "Paid");
     });
 }
 

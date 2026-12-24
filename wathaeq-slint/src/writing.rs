@@ -8,7 +8,7 @@ use super::{
     view_to_page, Session, Signing, ViewerWindow, Writing, WritingRoom,
 };
 use slint::{Color, ComponentHandle, Model};
-use std::rc::Rc;
+use std::{rc::Rc, sync::atomic::Ordering};
 use wathaeq_core::{
     measure_text, typed_text, untypable_letters, Error, Mark, MarkId, Quad, Rect, Result,
     MAX_MARK_TEXT, TEXT_SIZES,
@@ -485,7 +485,7 @@ fn open(desk: &Desk, win: &ViewerWindow, place: Place, text: &str) {
     stand(desk, win, place);
     let ui = win.global::<Writing>();
     ui.set_draft(text.into());
-    ui.set_refused("".into());
+    ui.set_unwritten(false);
     ui.set_open(true);
 }
 
@@ -565,6 +565,7 @@ pub(crate) fn finish(desk: &Desk, keyboard: bool) -> bool {
     if !ui.get_open() {
         return true;
     }
+    ui.set_unwritten(false);
     let rtl = win.get_rtl();
     let mut place = desk.typing.get();
     let pages = desk.parts.state.try_borrow().map(|s| s.doc.page_count());
@@ -581,6 +582,7 @@ pub(crate) fn finish(desk: &Desk, keyboard: bool) -> bool {
                 " Press Esc again to leave without it."
             });
             ui.set_refused(ui.get_draft());
+            ui.set_unwritten(true);
         }
         win.set_error_text(problem.into());
         false
@@ -632,7 +634,11 @@ pub(crate) fn finish(desk: &Desk, keyboard: bool) -> bool {
     if !done {
         // The words are still in the field, and nowhere else.
         ui.set_open(true);
-        return false;
+        // Nothing was tried while another file is being opened.
+        if desk.parts.installing.load(Ordering::SeqCst) {
+            return false;
+        }
+        return refuse(win.get_error_text().into());
     }
     ui.set_draft("".into());
     if keyboard && win.global::<Signing>().get_placed() {
@@ -711,13 +717,15 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>) {
     });
     let d = Rc::clone(desk);
     ui.on_restyle(move || restyle(&d));
-    let weak = win.as_weak();
+    let d = Rc::clone(desk);
     ui.on_leave(move || {
-        if let Some(win) = weak.upgrade() {
+        if let Some(win) = d.weak.upgrade() {
             let ui = win.global::<Writing>();
             ui.set_open(false);
             ui.set_draft("".into());
             win.set_error_text("".into());
+            // The bar shows the size and colour the text on the page still has.
+            sync(&win, &d.parts.state.borrow());
         }
     });
     let d = Rc::clone(desk);
