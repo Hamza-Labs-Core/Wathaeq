@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Printing and "Save as PDF" from the viewer. The printers only take notes.
+use i_slint_backend_testing::ElementHandle;
 use maktab_kit::files::{self, Answer};
 use maktab_kit::print::{
     session::Printers,
@@ -7,7 +8,7 @@ use maktab_kit::print::{
     system::{JobOptions, Printer, Sides},
     Cancel, Error, Printout, Result, Setup, Source, Tell,
 };
-use slint::platform::{Key, WindowEvent};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -484,6 +485,20 @@ fn print_window_captures() {
             assert_eq!(ui.get_print_notice().is_empty(), kind != "update");
             let shot = ui.window().take_snapshot().unwrap();
             assert_eq!((shot.width(), shot.height()), (2720, 1680));
+            assert!(tools(&ui).iter().all(Option::is_none));
+            if kind == "update" {
+                // Nothing shows through the half of the bar that has no words.
+                let top = if ui.get_custom_chrome() { 80 } else { 0 };
+                let from = if arabic { 20 } else { 1400 };
+                let rows = shot
+                    .as_slice()
+                    .chunks_exact(shot.width() as usize)
+                    .skip(top + 2)
+                    .take(68);
+                let mut bar = rows.flat_map(|row| &row[from..from + 1300]);
+                let first = bar.next().unwrap();
+                assert!(bar.all(|pixel| pixel == first), "{lang} {look}");
+            }
             let file = folder.join(format!("{kind}-{lang}-{look}@2x.png"));
             let png = wathaeq_core::encode_png(shot.width(), shot.height(), shot.as_bytes());
             std::fs::write(file, png.unwrap()).unwrap();
@@ -610,8 +625,8 @@ fn comments_stay_where_they_are_on_an_unfinished_page() {
         assert!(!job.partial, "{:?}", job.notes);
         let (pw, ph, after) = pixels(&Document::open(job.pdf, limits).unwrap(), 0);
         assert_eq!((w, h), (pw, ph));
-        let is_red = |p: &&[u8]| p[0] > 200 && p[1] < 60;
-        let red = |all: &[u8]| all.chunks_exact(4).filter(is_red).count();
+        let is_red = |p: &&[u8; 4]| p[0] > 200 && p[1] < 60;
+        let red = |all: &[u8]| all.as_chunks::<4>().0.iter().filter(is_red).count();
         assert!(red(&before) > 5000, "{content}");
         let far = |(a, b): &(&u8, &u8)| a.abs_diff(**b) > 60;
         let far = before.iter().zip(&after).filter(far).count();
@@ -911,6 +926,66 @@ fn print_and_be_held(ui: &ViewerWindow, session: &Session, printers: Arc<dyn Pri
     assert!(state.get_printing() && state.get_why_not_printed().is_empty());
     asked.store(true, Ordering::SeqCst);
     wait(ui, |state| !state.get_why_not_printed().is_empty());
+}
+
+/// Some of the toolbar over the document, by what a screen reader calls it.
+/// What cannot be seen is not found.
+fn tools(ui: &ViewerWindow) -> [Option<ElementHandle>; 3] {
+    let labels = if ui.get_rtl() {
+        ["تكبير العرض", "تدوير العرض", "بحث في المستند"]
+    } else {
+        ["Zoom in", "Rotate view", "Find in document"]
+    };
+    labels.map(|label| ElementHandle::find_by_accessible_label(ui, label).next())
+}
+
+/// The print window covers the toolbar, and so does the line above it.
+#[test]
+fn the_toolbar_is_not_there_while_the_print_window_is_open() {
+    i_slint_backend_testing::init_no_event_loop();
+    for arabic in [false, true] {
+        let broken = || plan(pictures(&[false, true]));
+        let nothing = |_: Vec<u8>, _: bool, _: &[PathBuf]| Ok(String::new());
+        let ui = window_editable(broken(), arabic, nothing, |_, _| Ok(String::new())).unwrap();
+        ui.window().set_size(LogicalSize::new(1360., 840.));
+        ui.show().unwrap();
+        let turn = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+        turn();
+        let before = tools(&ui);
+        assert!(before.iter().all(Option::is_some), "arabic: {arabic}");
+        let zoom_in = before[0].as_ref().unwrap();
+        let (at, size) = (zoom_in.absolute_position(), zoom_in.size());
+        let position = LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.);
+        let click = || {
+            let button = PointerEventButton::Left;
+            let window = ui.window();
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+            turn();
+        };
+        let zoom = ui.get_zoom();
+        print_and_be_held(&ui, &broken(), Arc::new(Notes));
+        for waits in [false, true] {
+            ui.set_update_waits_for_print(waits);
+            turn();
+            let notice = ui.get_print_notice();
+            assert_eq!(notice.is_empty(), !waits);
+            let line = ElementHandle::find_by_accessible_label(&ui, &notice).next();
+            assert!(!waits || line.is_some());
+            assert!(tools(&ui).iter().all(Option::is_none), "arabic: {arabic}");
+            click();
+            assert_eq!(ui.get_zoom(), zoom);
+        }
+        ui.global::<PrintState>().invoke_close();
+        ui.set_update_waits_for_print(false);
+        turn();
+        assert!(tools(&ui).iter().all(Option::is_some), "arabic: {arabic}");
+        // The same click reaches the button now.
+        click();
+        assert_ne!(ui.get_zoom(), zoom);
+        ui.hide().unwrap();
+    }
 }
 
 /// Nothing goes to the printer before the user could read that a picture is

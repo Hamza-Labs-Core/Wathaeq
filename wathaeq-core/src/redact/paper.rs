@@ -385,19 +385,27 @@ mod tests {
     const LAYER: &str = "<< /Type /OCG /Name (Off) >>";
 
     /// Pages with these contents, on paper. Objects 4 and 5 have a small drawing and one of
-    /// 60 kilobytes, of which `limits` takes ten on one page and twenty in all.
+    /// 60 kilobytes, of which `limits` takes nine on one page and twenty in all. It packs so little
+    /// that the limit for how far contents may grow is not the one that is reached.
     fn with_contents(pages: &[String]) -> OnPaper {
         let limits = Limits {
             max_stream_bytes: 600_000,
             max_total_decompressed_bytes: 1_200_000,
             ..Limits::standalone()
         };
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b' '; 60_000], 9);
+        let mut part = String::new();
+        for i in 0..60 {
+            let line = format!("0 {} m n", i * 7919);
+            part += &format!("{line:>999}\n");
+        }
+        assert_eq!(part.len(), 60_000);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(part.as_bytes(), 9);
         let hex: String = packed
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
             + ">";
+        assert!(part.len() < hex.len() * limits.max_stream_expansion_ratio / 2);
         let kids: String = (0..pages.len())
             .map(|i| format!("{} 0 R ", i + 6))
             .collect();
@@ -429,7 +437,7 @@ mod tests {
     #[test]
     fn a_part_that_is_repeated_too_often_is_not_joined() {
         let times = |n: usize| format!("[4 0 R {}]", "5 0 R ".repeat(n));
-        let paper = with_contents(&["4 0 R".into(), times(1000), times(3), "4 0 R".into()]);
+        let paper = with_contents(&["4 0 R".into(), times(1000), times(9), "4 0 R".into()]);
         let clear = [0, 1, 2, 3].map(|page| paper.is_clear(page));
         assert_eq!(clear, [true, false, true, true]);
         assert!(total(&paper) < 600_000, "{}", total(&paper));
@@ -442,6 +450,12 @@ mod tests {
         let paper = same(shared, 40);
         let clear: Vec<bool> = (0..40).map(|page| paper.is_clear(page)).collect();
         let kept = clear.iter().filter(|is_clear| **is_clear).count();
+        // Nothing is wrong with any of them alone.
+        for (index, page) in paper.source.raw_pdf().pages().iter().enumerate() {
+            assert!(needed::is_whole(&paper.source, index));
+            let report = preflight_paper(page, paper.source.limits()).unwrap();
+            assert!(!report.has_render_violation(), "{report:?}");
+        }
         // Those at the front are printed, and the rest is named, not printed empty.
         assert!((4..20).contains(&kept), "{kept}");
         assert!(clear[..kept].iter().all(|is_clear| *is_clear));

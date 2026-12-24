@@ -496,7 +496,10 @@ export component ViewerWindow inherits Window {
                 }
             }
         }
+        // What the print window covers is not there while it is open: no click, no Tab and no screen
+        // reader gets to it, and nothing shows through.
         tab-strip := TabStrip {
+            visible: !PrintState.open;
             x: 0px;
             y: root.custom-chrome ? Tokens.titlebar-height : 0px;
             width: root.width;
@@ -504,6 +507,7 @@ export component ViewerWindow inherits Window {
             done => { root.focus-viewer(); }
         }
         banner-scope := FocusScope {
+            visible: !PrintState.open;
             x: 0px;
             y: tab-strip.y + tab-strip.height;
             width: root.width;
@@ -581,18 +585,21 @@ export component ViewerWindow inherits Window {
             }
         }
         close-bar := CloseBar {
+            visible: !PrintState.open;
             x: 0px;
             y: banner-scope.y + banner-scope.height;
             width: root.width;
             typing: root.inline-editor-focused;
         }
         export-bar := ExportBar {
+            visible: !PrintState.open;
             x: 0px;
             y: close-bar.y + close-bar.height;
             width: root.width;
             typing: root.inline-editor-focused;
         }
         recover-bar := RecoverBar {
+            visible: !PrintState.open;
             x: 0px;
             y: export-bar.y + export-bar.height;
             width: root.width;
@@ -600,6 +607,7 @@ export component ViewerWindow inherits Window {
             enabled: !root.update-installing;
         }
         view-scope := FocusScope {
+            visible: !PrintState.open;
             x: 0px;
             y: recover-bar.y + recover-bar.height;
             width: root.width;
@@ -655,7 +663,9 @@ export component ViewerWindow inherits Window {
         y: root.custom-chrome ? Tokens.titlebar-height : 0px;
         width: parent.width;
         height: root.print-bar-height;
-        background: Tokens.warn-bg;
+        background: Tokens.canvas;
+        // This colour alone is see-through.
+        Rectangle { background: Tokens.warn-bg; }
         // The document under it does not get the pointer.
         TouchArea { scroll-event(e) => { accept } }
         FlexboxLayout {
