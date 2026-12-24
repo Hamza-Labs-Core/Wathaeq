@@ -25,3 +25,4 @@ These things do not work in this version of Wathaeq.
 ## Export
 
 - **Export to text and print layouts.** These are not in the window. They are commands for the terminal: `wathaeq export-text`, `wathaeq impose`, and others. Type `wathaeq --help` to list them.
+- **Accessibility tags in a PDF.** A PDF made from the print window has none.

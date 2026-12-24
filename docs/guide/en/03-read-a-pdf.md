@@ -105,4 +105,9 @@ Wathaeq never runs the scripts of a PDF.
 
 A PDF saved from the print window has the pages only, without links, bookmarks or form fields. To keep those, use [Save](10-save.md).
 
+Limits of printing:
+
+- On Windows, each page goes to the printer as a picture of up to 600 dots per inch.
+- A PDF saved from the print window has no accessibility tags. A screen reader can read its words, but does not learn what is a heading, a list or a table.
+
 A document that does not allow printing is not printed.
