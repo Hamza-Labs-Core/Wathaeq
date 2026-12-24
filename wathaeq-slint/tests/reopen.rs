@@ -5,6 +5,11 @@
 mod common;
 
 use common::{sample_book, sample_form};
+use maktab_kit::print::{
+    session::{Config, Printers},
+    system::{JobOptions, Printer},
+    Cancel, Printout, Result as PrintResult, Setup, Source, Tell,
+};
 use maktab_kit::settings;
 use maktab_kit::shared::{Choices, Language, Store, Theme};
 use maktab_kit::update::{
@@ -17,19 +22,22 @@ use slint::{ComponentHandle, LogicalSize, Model};
 use std::{
     path::{Path, PathBuf},
     process::{Child, Stdio},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use wathaeq_core::Limits;
 use wathaeq_render::ExportedPageImage;
 use wathaeq_slint::{
     drives::silence,
-    new_window_with_update_backend,
+    new_window_with_update_backend, print_window,
     update::{parse_release_public_key, saved_as, UpdateBackend, RELEASE_PUB_HEX},
     window_after_update, window_editable_with_update_backend,
     window_locked_editable_with_update_backend, window_with_tabs_and_update_backend, CloseAnswer,
-    CloseQuestion, ExportTarget, Forms, Markup, PageLayout, PageView, Protecting, Session, Tabs,
-    ViewerWindow, Waiting,
+    CloseQuestion, ExportTarget, Forms, Markup, PageLayout, PageView, PrintState, Protecting,
+    Session, Tabs, ViewerWindow, Waiting,
 };
 
 /// What a window process should do: its part, its name, the test folder and the file it opens,
@@ -187,7 +195,7 @@ fn state(ui: &ViewerWindow) -> String {
         "{:?} [{}] file=[{}] pages={} page={} into={:.0} zoom={} turned={} single={} dark={} \
          rtl={} paper={} all={} selected=[{}] locked={} dirty={} asked={} waits={} frozen={} \
          two={}/{}/{} tabs=[{}] tab={} question=[{}] typed=[{}] error=[{}] \
-         files=[{}] status=[{}]",
+         files=[{}] status=[{}] printing={} held=[{}]",
         ui.get_update_phase(),
         ui.get_update_message(),
         ui.get_doc_title(),
@@ -217,7 +225,78 @@ fn state(ui: &ViewerWindow) -> String {
         ui.get_error_text(),
         ui.global::<Waiting>().get_text(),
         ui.get_status(),
+        ui.global::<PrintState>().get_open(),
+        ui.global::<PrintState>().get_why_not_printed(),
     )
+}
+
+/// A page of which something is found out only after its job was asked for.
+struct Page {
+    pdf: Vec<u8>,
+    asked: Arc<AtomicBool>,
+}
+impl Source for Page {
+    fn build(&self, _: &Setup, _: &Cancel) -> PrintResult<Printout> {
+        Ok(Printout {
+            pdf: self.pdf.clone(),
+            sheets: vec![(595., 842.)],
+            partial: false,
+            notes: vec![],
+            paper_only: None,
+            sides: None,
+        })
+    }
+    fn look(&self, _: &Setup, _: usize, cancel: &Cancel, tell: &Tell<'_>) -> PrintResult<()> {
+        while !self.asked.load(Ordering::SeqCst) {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tell(vec![("Something is missing.".into(), "ينقص شيء.".into())]);
+        Ok(())
+    }
+}
+
+struct Office;
+impl Printers for Office {
+    fn list(&self) -> PrintResult<Vec<Printer>> {
+        Ok(vec![Printer {
+            name: "Office".into(),
+            title: "Office".into(),
+            default: true,
+            duplex: true,
+            color: true,
+        }])
+    }
+    fn print(&self, _: &Printout, _: &JobOptions, _: &Cancel) -> PrintResult<()> {
+        panic!("nobody asked again")
+    }
+}
+
+/// Opens the print window, and with `held` asks for a job that is held back.
+fn print(ui: &ViewerWindow, held: bool) {
+    let part = std::env::var(PART).unwrap();
+    let root = Path::new(part.split('\n').nth(2).unwrap());
+    let asked = Arc::new(AtomicBool::new(false));
+    let page = Page {
+        pdf: std::fs::read(root.join("a.pdf")).unwrap(),
+        asked: Arc::clone(&asked),
+    };
+    let hooks = print_window::Hooks {
+        printers: Arc::new(Office),
+        ..Default::default()
+    };
+    print_window::open(ui, Config::new(false, "a"), Arc::new(page), hooks);
+    let state = ui.global::<PrintState>();
+    let end = Instant::now() + Duration::from_secs(30);
+    while held && !state.get_can_print() {
+        assert!(Instant::now() < end, "no printer");
+        std::thread::sleep(Duration::from_millis(5));
+        state.invoke_refresh();
+    }
+    if held {
+        state.invoke_print();
+        asked.store(true, Ordering::SeqCst);
+    }
 }
 
 fn obey(ui: &ViewerWindow, order: &str) {
@@ -307,6 +386,9 @@ fn obey(ui: &ViewerWindow, order: &str) {
             forms.invoke_focus(place);
             forms.set_draft("soon".into());
         }
+        "print" => print(ui, false),
+        "print-held" => print(ui, true),
+        "print-close" => ui.global::<PrintState>().invoke_close(),
         "check" => ui.invoke_check_updates(),
         "update" => ui.invoke_install_update(),
         "retry" => ui.invoke_retry_update(),
@@ -853,6 +935,54 @@ fn an_update_goes_on_when_the_files_it_waits_for_are_cancelled() {
     app.until("a", &["Available", "is ready. It is added"]);
     app.tell("a", "update");
     app.until("a", &["status=[The update waits for files", "asked=false"]);
+    app.tell("a", "no-files");
+    app.all_closed();
+}
+
+/// A window with files that wait for the pen to be put down, and an update that is ready.
+fn with_waiting_files(name: &str) -> Option<App> {
+    let mut app = app(name)?;
+    std::fs::create_dir(app.root.join("far")).unwrap();
+    std::fs::copy(app.root.join("a.pdf"), app.root.join("far").join("more.pdf")).unwrap();
+    app.open("a", "a.pdf");
+    app.until("a", &[ENGLISH, "dirty=false"]);
+    app.tell("a", "pen");
+    app.tell("a", "add-late");
+    app.until("a", &["Available", "is ready. It is added"]);
+    Some(app)
+}
+
+/// Who asked for a job and did not see that it was held back would believe that it was printed.
+#[test]
+fn an_update_waits_while_a_print_job_is_held_back() {
+    let Some(mut app) = with_waiting_files("held") else {
+        return;
+    };
+    app.tell("a", "print-held");
+    let held = ["printing=true", "held=[Nothing was printed yet"];
+    app.until("a", &held);
+    app.tell("a", "update");
+    // It asks this window ten times a second.
+    std::thread::sleep(Duration::from_secs(1));
+    app.all_open();
+    has(&[app.state("a")], &held);
+    // Then come the files.
+    app.tell("a", "print-close");
+    app.until("a", &["printing=false", "status=[The update waits for files"]);
+    app.tell("a", "no-files");
+    app.all_closed();
+}
+
+/// The way to cancel the files is behind the print window.
+#[test]
+fn an_update_closes_a_print_window_that_hides_waiting_files() {
+    let Some(mut app) = with_waiting_files("hidden") else {
+        return;
+    };
+    app.tell("a", "print");
+    app.until("a", &["printing=true", "held=[]"]);
+    app.tell("a", "update");
+    app.until("a", &["printing=false", "status=[The update waits for files"]);
     app.tell("a", "no-files");
     app.all_closed();
 }

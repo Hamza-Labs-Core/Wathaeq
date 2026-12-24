@@ -8,7 +8,9 @@ use crate::error::{Error, Result};
 use crate::image_io::{encode_png, ImageFormat};
 use crate::limits::Limits;
 use crate::pages::PageSize;
-use crate::preflight::{decode_stream_bounded, preflight_page, StreamDecodeErr};
+use crate::preflight::{
+    decode_stream_bounded, drawing_data, preflight_page, preflight_paper, StreamDecodeErr,
+};
 use crate::redact::needed::{self, Names};
 use crate::writer::{find_inherited_entry, PdfBuilder, PdfCopier, PdfVal, Written};
 use hayro_syntax::object::stream::ImageDecodeParams;
@@ -1663,7 +1665,10 @@ pub(crate) fn page_to_form_xobject_opts(
     let ch = cb.height().max(1.0);
 
     // Enforce preflight budget and propagate violations explicitly (never emit a silent blank page!).
-    let pf = preflight_page(raw_page, limits, None)?;
+    let pf = match paper {
+        Some(_) => preflight_paper(raw_page, limits)?,
+        None => preflight_page(raw_page, limits, None)?,
+    };
     if pf.has_render_violation() {
         return Err(Error::BudgetExceeded(format!(
             "page {} exceeded preflight safety budget during imposition",
@@ -1672,8 +1677,13 @@ pub(crate) fn page_to_form_xobject_opts(
     }
 
     let has_contents_entry = raw_page.raw().contains_key(b"Contents");
-    let raw_stream_bytes = match raw_page.page_stream() {
-        Some(s) => s.to_vec(),
+    // The page would keep its content in memory, and a print job can have very many pages.
+    let content = match paper {
+        Some(_) => needed::page_content(raw_page, limits),
+        None => raw_page.page_stream().map(<[u8]>::to_vec),
+    };
+    let raw_stream_bytes = match content {
+        Some(content) => content,
         None if has_contents_entry => {
             return Err(Error::InvalidPdf(format!(
                 "page {} content stream could not be decoded for imposition",
@@ -1759,25 +1769,12 @@ pub(crate) fn page_to_form_xobject_opts(
                 if rw < 0.01 || rh < 0.01 {
                     continue;
                 }
-                let Some(ap_dict) = adict.get::<HDict<'_>>(b"AP") else {
-                    continue;
-                };
-                let normal_stream: Option<HStream<'_>> =
-                    if let Some(s) = ap_dict.get::<HStream<'_>>(b"N") {
-                        Some(s)
-                    } else if let Some(sub) = ap_dict.get::<HDict<'_>>(b"N") {
-                        adict
-                            .get::<HName<'_>>(b"AS")
-                            .and_then(|as_name| sub.get::<HStream<'_>>(as_name.as_ref()))
-                    } else {
-                        None
-                    };
-                let Some(ap_stream) = normal_stream else {
+                let Some(ap_stream) = crate::paper::look_of(&adict) else {
                     continue;
                 };
                 if paper.is_some() {
                     // It is not on the screen either, and is counted as not printed.
-                    if ap_stream.decoded_data().is_err() {
+                    if drawing_data(&ap_stream, limits).is_none() {
                         continue;
                     }
                     shared.add(&ap_stream, raw_page.resources(), limits)?;

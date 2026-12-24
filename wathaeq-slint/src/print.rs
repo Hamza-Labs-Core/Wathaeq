@@ -12,7 +12,7 @@ use slint::ComponentHandle;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use wathaeq_core::print::{
     arrange, reads_rtl, write_sheets, Arrangement, Faces, NotPrinted, PaperDocument, Sheet,
     SheetOptions,
@@ -71,8 +71,9 @@ pub struct Paper {
     open_copy: bool,
     /// The pages with places that are marked and not blacked out yet.
     marked: BTreeSet<usize>,
-    /// The pages have other names than their numbers.
-    named: bool,
+    /// The pages have other names than their numbers. Found out off the thread
+    /// of the window, since there can be very many.
+    named: OnceLock<bool>,
     /// The document without what is hidden on paper, once it is needed.
     on_paper: Mutex<Option<Arc<PaperDocument>>>,
     /// The pages that turned out to be damaged.
@@ -101,17 +102,16 @@ impl Paper {
                 what.push(What::Chosen);
             }
         }
-        let labels = read_page_labels(&doc);
-        let is_other = |page| format_page_label(&labels, page) != (page + 1).to_string();
         // What was changed is not locked any more in memory: the files it
         // comes from are asked.
         let edit = session.edit_session();
+        let rights = edit.rights();
         Self {
-            may_print: edit.may_print(),
-            may_copy: edit.may_copy(),
+            may_print: rights.print,
+            may_copy: rights.copy,
             locked: edit.requires_decrypt_consent() || edit.protection().is_some(),
             open_copy: false,
-            named: !labels.is_empty() && (0..count).any(is_other),
+            named: OnceLock::new(),
             on_paper: Mutex::default(),
             damaged: Mutex::default(),
             undrawn: Mutex::default(),
@@ -132,6 +132,14 @@ impl Paper {
             open_copy: agreed,
             ..self
         }
+    }
+
+    fn is_named(&self) -> bool {
+        *self.named.get_or_init(|| {
+            let labels = read_page_labels(&self.doc);
+            let is_other = |page| format_page_label(&labels, page) != (page + 1).to_string();
+            !labels.is_empty() && (0..self.doc.page_count()).any(is_other)
+        })
     }
 
     /// Whether the author of the document lets it be printed.
@@ -255,6 +263,17 @@ impl Plan {
     }
 }
 
+/// The edge that the paper turns on for a booklet: the one beside its fold,
+/// which goes from top to bottom.
+fn fold_side(sheets: &[Sheet]) -> Sides {
+    let is_tall = |sheet: &Sheet| sheet.size.1 > sheet.size.0;
+    if sheets.first().is_some_and(is_tall) {
+        Sides::LongEdge
+    } else {
+        Sides::ShortEdge
+    }
+}
+
 fn failed(error: wathaeq_core::Error) -> Error {
     match error {
         wathaeq_core::Error::Cancelled => Error::Cancelled,
@@ -307,7 +326,14 @@ impl Source for Paper {
         missing.retain(|page| damaged.contains(page));
         let left = paper.not_printed(&printed);
         let marked = printed.iter().any(|page| self.marked.contains(page));
-        let mut notes = notes(&missing, left, self.named);
+        let mut notes = notes(&missing, left, self.is_named());
+        let current = self.what.get(setup.option("what")) == Some(&What::Current);
+        if current && !setup.pages.trim().is_empty() {
+            notes.push((
+                "Only the current page is printed. What is typed in Pages does not count.".into(),
+                "تُطبع الصفحة الحالية فقط، ولا يُؤخذ بما هو مكتوب في «الصفحات».".into(),
+            ));
+        }
         // Otherwise it is the reason not to save them.
         if marked && !self.may_copy {
             notes.insert(0, (MARKED.0.into(), MARKED.1.into()));
@@ -319,7 +345,7 @@ impl Source for Paper {
             partial: self.doc.has_unexposed_pages() || !missing.is_empty(),
             notes,
             paper_only: self.paper_only(setup, left, marked),
-            sides: (arrangement == Arrangement::Booklet(Faces::Both)).then_some(Sides::ShortEdge),
+            sides: (arrangement == Arrangement::Booklet(Faces::Both)).then(|| fold_side(&sheets)),
         })
     }
 
@@ -423,7 +449,7 @@ impl Paper {
                 let Some(&page) = new.get(next.fetch_add(1, Ordering::Relaxed)) else {
                     break;
                 };
-                let lacks = lacks_something(paper.document(), page, cancel);
+                let lacks = lacks_something(paper, page, cancel);
                 // One that was cut short says nothing about its page.
                 if cancel.is_cancelled() {
                     break;
@@ -445,7 +471,16 @@ impl Paper {
     }
 }
 
-fn lacks_something(doc: &Document, page: usize, cancel: &Cancel) -> bool {
+fn lacks_something(paper: &PaperDocument, page: usize, cancel: &Cancel) -> bool {
+    is_partial(paper.document(), page, cancel)
+        || match paper.with_paper_comments(page) {
+            Ok(None) => false,
+            Ok(Some(printed)) => is_partial(&printed, 0, cancel),
+            Err(_) => true,
+        }
+}
+
+fn is_partial(doc: &Document, page: usize, cancel: &Cancel) -> bool {
     let small = render_checked(doc, page, 0.1, RenderOptions::default(), cancel.flag());
     small.map_or(true, |small| {
         // Comments without a look are counted already.
@@ -617,6 +652,15 @@ pub fn open(win: &ViewerWindow, session: &Session, desktop: Desktop) {
     win.invoke_drag_stop();
     win.global::<crate::Waiting>().set_held(false);
     crate::print_window::open(win, paper.config(arabic), Arc::new(paper), hooks);
+}
+
+/// A job was held back for the user to read something, and waits for another
+/// click. Someone who does not see that believes it was done.
+pub(crate) fn is_held(win: &ViewerWindow) -> bool {
+    let state = win.global::<crate::PrintState>();
+    // Pages that must not be saved have their reason there too.
+    let saving = state.get_can_save() && !state.get_why_not_saved().is_empty();
+    state.get_open() && (saving || !state.get_why_not_printed().is_empty())
 }
 
 /// What to tell when the print window closed.

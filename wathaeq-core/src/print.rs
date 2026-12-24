@@ -5,7 +5,7 @@ use crate::export::{
     append_placed_form_ops, compute_booklet_spreads, finish_imposed_sheet,
     page_to_form_xobject_opts, PrintScale,
 };
-pub use crate::paper::{may_print, NotPrinted, PaperDocument};
+pub use crate::paper::{may_print, NotPrinted, PaperDocument, Rights};
 use crate::writer::{PdfBuilder, PdfCopier, PdfVal};
 use crate::{Document, Error, Result};
 use std::collections::HashMap;
@@ -143,7 +143,7 @@ pub fn arrange(sizes: &[(f32, f32)], chosen: &[usize], options: &SheetOptions) -
                 .collect()
         }
         Arrangement::Booklet(faces) => {
-            // The fold is in the middle of the long edge.
+            // The fold goes from top to bottom through the middle, whichever way the paper lies.
             let sheet = turned(
                 options.paper.unwrap_or(page),
                 options.landscape.unwrap_or(true),

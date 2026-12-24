@@ -167,9 +167,35 @@ fn several_pages_and_booklets_share_sheets() {
     setup.options.insert("layout", 7);
     let fronts = build(&paper, &setup);
     assert_eq!((fronts.sheets.len(), fronts.sides), (2, None));
+    // On upright paper the fold is beside the long edge.
+    for (way, sides) in [
+        (Orientation::Portrait, Sides::LongEdge),
+        (Orientation::Landscape, Sides::ShortEdge),
+    ] {
+        let setup = Setup {
+            paper: Sized::A4,
+            orientation: way,
+            ..with("layout", 6)
+        };
+        let job = build(&paper, &setup);
+        let is_tall = job.sheets[0].1 > job.sheets[0].0;
+        assert_eq!(is_tall, way == Orientation::Portrait);
+        assert_eq!(job.sides, Some(sides));
+    }
 
     // The current page, and pages by number.
-    assert_eq!(build(&paper, &with("what", 1)).sheets.len(), 1);
+    let current = build(&paper, &with("what", 1));
+    let is_told = |job: &Printout| {
+        let mut notes = job.notes.iter();
+        notes.any(|note| note.0.starts_with("Only the current page"))
+    };
+    assert!(current.sheets.len() == 1 && !is_told(&current));
+    let both = Setup {
+        pages: "1-2".into(),
+        ..with("what", 1)
+    };
+    let current = build(&paper, &both);
+    assert!(current.sheets.len() == 1 && is_told(&current));
     let some = Setup {
         pages: "4-, 1".into(),
         ..Setup::default()
@@ -345,6 +371,8 @@ fn ctrl_p_prints_and_saves() {
     drop(jobs);
     assert!(ui.get_viewer_has_focus());
 
+    // As between two clicks: the panel of the closed window goes away.
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
     // From the command field, whose own focus must not come back.
     let print = palette_items()
         .into_iter()
@@ -599,12 +627,7 @@ fn pictures(broken: &[bool]) -> Vec<u8> {
         format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", broken.len()),
         stream("", "0 0 50 50 re f"),
         stream("", "0 0 50 50 re f q 200 0 0 200 100 50 cm /Im Do Q"),
-        stream(
-            "/Type /XObject /Subtype /Image /Width 40 /Height 40 /BitsPerComponent 8 \
-             /ColorSpace /DeviceGray /Filter [/ASCIIHexDecode /DCTDecode]",
-            // It says how large it is, but the tables to read it are not there.
-            "FFD8 FFC0000B080028002801011100 FFDA0008010100003F00 0000 FFD9>",
-        ),
+        broken_picture(),
     ];
     objects.extend(broken.iter().map(|&broken| {
         format!(
@@ -614,6 +637,15 @@ fn pictures(broken: &[bool]) -> Vec<u8> {
         )
     }));
     file(&objects)
+}
+
+fn broken_picture() -> String {
+    stream(
+        "/Type /XObject /Subtype /Image /Width 40 /Height 40 /BitsPerComponent 8 \
+         /ColorSpace /DeviceGray /Filter [/ASCIIHexDecode /DCTDecode]",
+        // It says how large it is, but the tables to read it are not there.
+        "FFD8 FFC0000B080028002801011100 FFDA0008010100003F00 0000 FFD9>",
+    )
 }
 
 fn plan(bytes: Vec<u8>) -> Session {
@@ -653,6 +685,33 @@ fn a_page_with_a_broken_picture_is_named() {
         ..Setup::default()
     };
     assert!(look(&paper, &first, 0).is_empty());
+}
+
+/// The screen does not show a comment that is only for paper, so what it lacks
+/// has to be told all the more.
+#[test]
+fn a_broken_picture_in_a_comment_only_for_paper_is_named() {
+    for (flags, times) in [(36, 1), (32, 0)] {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Annots [\
+                 << /Type /Annot /Subtype /Stamp /F {flags} /Rect [50 50 250 250] \
+                 /AP << /N 5 0 R >> >>] >>"
+            ),
+            stream("", "0 0 50 50 re f"),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 200] \
+                 /Resources << /XObject << /Im 6 0 R >> >>",
+                "q 200 0 0 200 0 0 cm /Im Do Q",
+            ),
+        ];
+        objects.push(broken_picture());
+        let session = plan(file(&objects));
+        let told = look(&Paper::new(&session, 0), &Setup::default(), 0);
+        assert_eq!(told.len(), times, "{told:?}");
+    }
 }
 
 /// The pages on screen are looked at first. Each time all that is known is

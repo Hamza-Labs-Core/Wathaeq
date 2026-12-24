@@ -6,10 +6,11 @@ use super::content::{balanced, parse, reach, tables, Kind, Used};
 use super::drawn;
 use crate::document::Document;
 use crate::limits::Limits;
+use crate::preflight::drawing_data;
 use crate::writer::{PdfBuilder, PdfCopier, PdfVal};
 use crate::{Error, Result};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Stream};
-use hayro_syntax::page::Resources;
+use hayro_syntax::page::{Page, Resources};
 
 /// The names that drawings use, by the list they are in.
 #[derive(Default)]
@@ -31,7 +32,7 @@ impl Names {
         limits: Limits,
     ) -> Result<()> {
         if !drawing.dict().contains_key(b"Resources") {
-            let names = Self::read(&decoded(drawing)?, around, limits)?;
+            let names = Self::read(&decoded(drawing, limits)?, around, limits)?;
             self.0.extend(names.0);
         }
         Ok(())
@@ -64,10 +65,9 @@ impl Names {
     }
 }
 
-fn decoded(drawing: &Stream<'_>) -> Result<Vec<u8>> {
-    let data = drawing.decoded_data();
-    let data = data.map_err(|_| Error::InvalidPdf("a drawing cannot be read".into()))?;
-    Ok(data.into_owned())
+fn decoded(drawing: &Stream<'_>, limits: Limits) -> Result<Vec<u8>> {
+    let data = drawing_data(drawing, limits);
+    data.ok_or_else(|| Error::InvalidPdf("a drawing cannot be read".into()))
 }
 
 /// Whether every `q` has its `Q`, and none is without.
@@ -116,7 +116,7 @@ pub(crate) fn of_stream(
         return Ok(None);
     }
     let own = Resources::new(own);
-    let names = Names::read(&decoded(stream)?, &own, limits)?;
+    let names = Names::read(&decoded(stream, limits)?, &own, limits)?;
     names.copy(&own, copier, dst, depth).map(Some)
 }
 
@@ -142,26 +142,35 @@ pub(crate) fn of_font(
     names.copy(&own, copier, dst, depth).map(Some)
 }
 
-/// Whether all parts of the content of a page are there. What draws the page passes over a part
-/// that is missing.
-pub(crate) fn is_whole(doc: &Document, page: usize) -> bool {
-    let pdf = doc.raw_pdf();
-    let Some(page) = pdf.pages().get(page) else {
-        return false;
+/// The content of a page, or `None` when a part of it is missing, cannot be read or is too much for
+/// `limits`. What draws the page passes over a part that is missing.
+pub(crate) fn page_content(page: &Page<'_>, limits: Limits) -> Option<Vec<u8>> {
+    let raw = page.raw();
+    if let Some(all) = raw.get::<Stream<'_>>(b"Contents") {
+        return drawing_data(&all, limits);
+    }
+    let Some(parts) = raw.get::<Array<'_>>(b"Contents") else {
+        return (!raw.contains_key(b"Contents")).then(Vec::new);
     };
-    let Some(parts) = page.raw().get::<Array<'_>>(b"Contents") else {
-        return true;
-    };
+    let mut out = Vec::new();
     for part in parts.raw_iter() {
         let part = match part {
-            MaybeRef::Ref(id) => pdf.xref().get::<Stream<'_>>(id.into()),
+            MaybeRef::Ref(id) => page.xref().get::<Stream<'_>>(id.into()),
             MaybeRef::NotRef(Object::Stream(part)) => Some(part),
             MaybeRef::NotRef(_) => None,
         };
-        let is_readable = part.is_some_and(|part| part.decoded_data().is_ok());
-        if !is_readable {
-            return false;
+        out.extend(drawing_data(&part?, limits)?);
+        // A word does not go on in the next part.
+        out.push(b' ');
+        if out.len() > limits.max_stream_bytes {
+            return None;
         }
     }
-    true
+    Some(out)
+}
+
+/// Whether all parts of the content of a page are there.
+pub(crate) fn is_whole(doc: &Document, page: usize) -> bool {
+    let page = doc.raw_pdf().pages().get(page);
+    page.is_some_and(|page| page_content(page, doc.limits()).is_some())
 }

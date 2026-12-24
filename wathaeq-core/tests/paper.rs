@@ -349,3 +349,117 @@ fn a_watermark_from_a_locked_file_keeps_its_limits() {
     edit.add_overlay(OverlayLayer::Watermark(mark)).unwrap();
     assert!(!edit.may_print() && !edit.may_copy());
 }
+
+/// A page with these comments, and more objects from number 5 on.
+fn commented(annots: &str, more: &[String]) -> Arc<Document> {
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+             /Resources 5 0 R /Annots [{annots}] >>"
+        ),
+        stream("", "/P /Marked BDC EMC /F1 9 Tf BT (A) Tj ET /Im Do"),
+    ];
+    objects.extend_from_slice(more);
+    open(pdf(&objects))
+}
+
+const LOOK: &str = "/Type /XObject /Subtype /Form /BBox [0 0 10 10]";
+
+/// A few kilobytes that become two megabytes.
+fn bomb(dict: &str) -> String {
+    let small = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b' '; 2 << 20], 9);
+    let hex: String = small.iter().map(|b| format!("{b:02x}")).collect::<String>() + ">";
+    stream(
+        &format!("{dict} /Filter [/ASCIIHexDecode /FlateDecode]"),
+        &hex,
+    )
+}
+
+/// The check before drawing knows the comments that are only for paper, and what a letter draws that
+/// the page does not use.
+#[test]
+fn what_grows_too_large_is_not_printed() {
+    let paper_only =
+        "<< /Type /Annot /Subtype /Stamp /F 36 /Rect [10 10 40 40] /AP << /N 6 0 R >> >>";
+    let damaged = |doc: &Arc<Document>| {
+        let paper = PaperDocument::new(doc).unwrap();
+        paper.damaged(&[0], &|| false).unwrap()
+    };
+    let none = "<< >>".to_string();
+    let fine = commented(paper_only, &[none.clone(), stream(LOOK, "0 0 5 5 re f")]);
+    assert!(damaged(&fine).is_empty());
+    let heavy = commented(paper_only, &[none, bomb(LOOK)]);
+    assert_eq!(damaged(&heavy), [0]);
+
+    let font = "<< /Font << /F1 6 0 R >> >>".to_string();
+    let letters =
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 9 9] /FontMatrix [0.1 0 0 0.1 0 0] \
+                   /FirstChar 65 /LastChar 66 /Widths [9 9] /Resources << >> \
+                   /Encoding << /Differences [65 /a /b] >> /CharProcs << /a 7 0 R /b 8 0 R >> >>";
+    let letter = stream("", "9 0 d0 0 0 5 5 re f");
+    let fine = [font.clone(), letters.into(), letter.clone(), letter.clone()];
+    assert!(damaged(&commented("", &fine)).is_empty());
+    let heavy = [font, letters.into(), letter, bomb("")];
+    assert_eq!(damaged(&commented("", &heavy)), [0]);
+}
+
+/// An attached file can hang on a picture, a drawing or a mark. It is on no page.
+#[test]
+fn attached_files_are_not_in_the_printed_file() {
+    let picture = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 \
+                   /ColorSpace /DeviceGray";
+    let doc = commented(
+        "<< /Type /Annot /Subtype /Stamp /F 4 /Rect [10 10 40 40] /AP << /N 7 0 R >> >>",
+        &[
+            "<< /XObject << /Im 6 0 R >> /Font << /F1 << /Type /Font /Subtype /Type1 \
+             /BaseFont /Courier /AF [8 0 R] >> >> /Properties << /Marked << /AF 8 0 R \
+             /Other 8 0 R >> >> >>"
+                .into(),
+            stream(
+                &format!("{picture} /AF [8 0 R] /Alternates [<< /Image 10 0 R >>]"),
+                "x",
+            ),
+            stream(
+                &format!("{LOOK} /AF [8 0 R] /OPI << /2.0 << /F 8 0 R >> >> /Ref << /F 8 0 R >>"),
+                "0 0 5 5 re f",
+            ),
+            "<< /Type /Filespec /F (secret.txt) /EF << /F 9 0 R >> >>".into(),
+            stream("/Type /EmbeddedFile", "ATTACHED"),
+            stream(picture, "ANOTHER"),
+        ],
+    );
+    let all = inside(&printed(&doc));
+    assert!(find(&all, "Courier") && find(&all, "0 0 5 5 re"));
+    for word in ["ATTACHED", "ANOTHER", "secret.txt"] {
+        assert!(!find(&all, word), "{word}");
+    }
+}
+
+/// A field with several looks shows that for its state, or else that for "Off".
+#[test]
+fn a_field_without_a_look_for_its_state_is_counted() {
+    let look = |word: &str| stream(LOOK, &format!("0 0 5 5 re f %{word}"));
+    let printed_as = |field: &str| {
+        let field =
+            format!("<< /Type /Annot /Subtype /Widget /FT /Btn /F 4 /Rect [9 9 40 40] {field} >>");
+        let doc = commented(&field, &["<< >>".into(), look("YES"), look("NO")]);
+        let left = PaperDocument::new(&doc).unwrap().not_printed(&[0]);
+        let all = inside(&printed(&doc));
+        (left.fields, find(&all, "%YES"), find(&all, "%NO"))
+    };
+    let both = "/AP << /N << /Yes 6 0 R /Off 7 0 R >> >>";
+    let one = "/AP << /N << /Yes 6 0 R >> >>";
+    for (field, expected) in [
+        (format!("/V /Yes /AS /Yes {both}"), (0, true, false)),
+        (format!("/V /Yes /AS /Else {both}"), (0, false, true)),
+        (format!("/V /Yes {both}"), (0, false, true)),
+        (format!("/V /Yes {one}"), (1, false, false)),
+        (format!("/V /Yes /AS /Else {one}"), (1, false, false)),
+        // An open box, also one whose group has a value.
+        (format!("/V /Yes /AS /Off {one}"), (0, false, false)),
+    ] {
+        assert_eq!(printed_as(&field), expected, "{field}");
+    }
+}

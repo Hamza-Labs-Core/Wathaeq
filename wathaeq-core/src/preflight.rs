@@ -333,6 +333,20 @@ pub fn preflight_page(
     limits: Limits,
     cancel: Option<&AtomicBool>,
 ) -> Result<PreflightReport> {
+    inspect_page(page, limits, cancel, false)
+}
+
+/// The same with the comments that are only for paper.
+pub(crate) fn preflight_paper(page: &Page<'_>, limits: Limits) -> Result<PreflightReport> {
+    inspect_page(page, limits, None, true)
+}
+
+fn inspect_page(
+    page: &Page<'_>,
+    limits: Limits,
+    cancel: Option<&AtomicBool>,
+    for_paper: bool,
+) -> Result<PreflightReport> {
     let limits = limits.clamped();
     let mut ctx = PreflightCtx {
         limits,
@@ -370,7 +384,7 @@ pub fn preflight_page(
     // 3. Inspect visible annotation appearance streams (`/Annots` -> `/AP` -> `/N`).
     //    Per `hayro-interpret/src/interpret/mod.rs:187-190,671-673`, `interpret()` restores the
     //    page's graphics/text state before annotations execute, so annotations start clean.
-    inspect_page_annotations(page, resources, &mut ctx)?;
+    inspect_page_annotations(page, resources, for_paper, &mut ctx)?;
 
     Ok(ctx.report)
 }
@@ -466,9 +480,11 @@ fn decode_page_contents(page: &Page<'_>, ctx: &mut PreflightCtx<'_>) -> Result<V
 fn inspect_page_annotations<'a>(
     page: &Page<'a>,
     resources: &Resources<'a>,
+    for_paper: bool,
     ctx: &mut PreflightCtx<'_>,
 ) -> Result<()> {
     const ANNOTATION_HIDDEN: u32 = 1 << 1;
+    const ANNOTATION_PRINT: u32 = 1 << 2;
     const ANNOTATION_NO_VIEW: u32 = 1 << 5;
 
     let Some(annots) = page.raw().get::<Array<'_>>(b"Annots") else {
@@ -484,21 +500,11 @@ fn inspect_page_annotations<'a>(
             return Ok(());
         }
         let flags = annot.get::<u32>(b"F").unwrap_or(0);
-        if flags & (ANNOTATION_HIDDEN | ANNOTATION_NO_VIEW) != 0 {
+        let printed = for_paper && flags & ANNOTATION_PRINT != 0;
+        if flags & ANNOTATION_HIDDEN != 0 || flags & ANNOTATION_NO_VIEW != 0 && !printed {
             continue;
         }
-        let ap_stream =
-            annot
-                .get::<Dict<'_>>(b"AP")
-                .and_then(|ap| match ap.get::<Object<'_>>(b"N")? {
-                    Object::Stream(s) => Some(s),
-                    Object::Dict(states) => annot
-                        .get::<Name<'_>>(b"AS")
-                        .and_then(|st| states.get::<Stream<'_>>(st))
-                        .or_else(|| states.get::<Stream<'_>>(b"Off")),
-                    _ => None,
-                });
-        if let Some(stream) = ap_stream {
+        if let Some(stream) = crate::paper::look_of(&annot) {
             let _ = inspect_form_stream(
                 &stream,
                 resources,
@@ -1942,6 +1948,13 @@ pub(crate) fn decode_stream_bounded(
         keep_output,
         image_dims,
     )
+}
+
+/// What a drawing consists of, or `None` when it cannot be read or is too much for `limits`.
+pub(crate) fn drawing_data(stream: &Stream<'_>, limits: Limits) -> Option<Vec<u8>> {
+    let most = limits.max_total_decompressed_bytes;
+    let read = decode_stream_bounded(stream, limits, most, None, true, None);
+    read.ok()?.0
 }
 
 /// Strictly bounded streaming decoder with exact `hayro-syntax 0.10.0` filter parity.

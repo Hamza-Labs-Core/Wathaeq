@@ -929,7 +929,7 @@ struct UpdateRuntime {
     /// Typed words that don't fit their field when the question opened. Closing drops them.
     stuck: Cell<bool>,
     asked: RefCell<Option<Asked>>,
-    /// The person was shown that the update waits for the files of this window.
+    /// The person was shown that the update waits for the files or the print job of this window.
     shown: Cell<bool>,
     asked_timer: slint::Timer,
     startup_timer: RefCell<Option<slint::Timer>>,
@@ -1031,6 +1031,13 @@ impl UpdateRuntime {
             || ui.global::<Tabs>().get_saves_waiting() > 0
             || crate::print_window::busy(&ui)
         {
+            return;
+        }
+        if crate::print::is_held(&ui) {
+            // The window says that nothing was printed yet, and why.
+            if !self.shown.replace(true) {
+                crate::close::raise(&ui);
+            }
             return;
         }
         if crate::waiting::holds_update(&ui) {

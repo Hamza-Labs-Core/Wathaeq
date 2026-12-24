@@ -1,13 +1,29 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What a document lets be printed, and what of it does not get on the paper.
-use crate::export::page_to_form_xobject_opts;
+use crate::export::{page_to_form_xobject_opts, PrintScale};
 use crate::overlay::WatermarkContent;
 use crate::pages::{EditSession, OverlayLayer};
+use crate::preflight::drawing_data;
+use crate::print::{write_sheets, Sheet};
 use crate::redact::paper::{on_paper, OnPaper};
 use crate::writer::{PdfBuilder, PdfCopier};
 use crate::{Document, EncryptionInfo, Error, Result};
-use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
+use hayro_syntax::object::{Array, Dict, Name, Object, Stream, String as PdfString};
 use std::sync::Arc;
+
+/// What a comment or a field looks like now. One with several looks and none for its state shows
+/// that for "Off", on the screen and on paper.
+pub(crate) fn look_of<'a>(annot: &Dict<'a>) -> Option<Stream<'a>> {
+    match annot.get::<Dict<'_>>(b"AP")?.get::<Object<'_>>(b"N")? {
+        Object::Stream(look) => Some(look),
+        Object::Dict(looks) => {
+            let now = annot.get::<Name<'_>>(b"AS");
+            now.and_then(|now| looks.get::<Stream<'_>>(now))
+                .or_else(|| looks.get::<Stream<'_>>(b"Off"))
+        }
+        _ => None,
+    }
+}
 
 /// A document as it goes on paper: without what is on layers that are off for
 /// printing. Making it can take a while.
@@ -65,6 +81,32 @@ impl PaperDocument {
         Ok(bad)
     }
 
+    /// The page as it is printed, if some of its comments are only for paper. Drawing
+    /// [`Self::document`] does not show those.
+    pub fn with_paper_comments(&self, page: usize) -> Result<Option<Document>> {
+        let doc = &*self.0.doc;
+        let (Some(raw), Some(info)) = (doc.raw_pdf().pages().get(page), doc.pages().get(page))
+        else {
+            return Ok(None);
+        };
+        // To be printed, and not to be seen.
+        let is_one = |annot: Dict<'_>| {
+            let flags = annot.get::<i32>(b"F").unwrap_or(0);
+            flags & (2 | 4 | 32) == (4 | 32) && !self.0.hides(&annot)
+        };
+        let annots = raw.raw().get::<Array<'_>>(b"Annots");
+        if !annots.is_some_and(|all| all.iter::<Dict<'_>>().any(is_one)) {
+            return Ok(None);
+        }
+        let size = (info.width, info.height);
+        let sheet = Sheet {
+            size,
+            pages: vec![(page, [0., 0., size.0, size.1])],
+        };
+        let pdf = write_sheets(self, &[sheet], PrintScale::Fit, "", false, &|| false)?;
+        Document::open(pdf, doc.limits()).map(Some)
+    }
+
     /// What of `pages` does not get on the paper.
     pub fn not_printed(&self, pages: &[usize]) -> NotPrinted {
         let mut found = NotPrinted::default();
@@ -95,12 +137,14 @@ impl PaperDocument {
             found.marked += 1;
             return;
         }
-        let looks = annot.get::<Dict<'_>>(b"AP");
-        let has_look = match looks.and_then(|l| l.get::<Object<'_>>(b"N")) {
-            Some(Object::Stream(look)) => look.decoded_data().is_ok(),
-            // One of several looks can be empty on purpose, as an open box is.
-            Some(Object::Dict(_)) => true,
-            _ => false,
+        // One of several looks can be missing on purpose, as an open box is.
+        let is_off = annot.get::<Name<'_>>(b"AS").as_deref() == Some(b"Off".as_slice())
+            && annot
+                .get::<Dict<'_>>(b"AP")
+                .is_some_and(|looks| looks.get::<Dict<'_>>(b"N").is_some());
+        let has_look = match look_of(annot) {
+            Some(look) => drawing_data(&look, self.0.doc.limits()).is_some(),
+            None => is_off,
         };
         if flags & 4 != 0 && has_look {
             return;
@@ -150,37 +194,59 @@ pub fn may_print(doc: &Document) -> bool {
 
 /// `bit` is that of the permission in the file.
 fn allows(encryption: &EncryptionInfo, bit: i32) -> bool {
-    !encryption.encrypted || encryption.permissions.is_none_or(|p| p & bit != 0)
+    permissions(encryption) & bit != 0
+}
+
+/// All of them for a file that has none.
+fn permissions(encryption: &EncryptionInfo) -> i32 {
+    let some = encryption.permissions.filter(|_| encryption.encrypted);
+    some.unwrap_or(-1)
+}
+
+/// What the authors of a document allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rights {
+    /// Printing it.
+    pub print: bool,
+    /// Taking contents out of it, as an open PDF does.
+    pub copy: bool,
 }
 
 impl EditSession {
-    /// Whether the authors of the file and of all pages put into it let them be
-    /// printed. A document that was changed is not locked any more in memory,
-    /// so the files it comes from are asked, and those used as a watermark.
-    pub fn may_print(&self) -> bool {
-        self.sources_allow(4)
-    }
-
-    /// The same for taking contents out of the file, as an open PDF does.
-    pub fn may_copy(&self) -> bool {
-        self.sources_allow(16)
-    }
-
-    fn sources_allow(&self, bit: i32) -> bool {
+    /// What the authors of the file and of all pages put into it allow. A
+    /// document that was changed is not locked any more in memory, so the files
+    /// it comes from are asked, and those used as a watermark.
+    pub fn rights(&self) -> Rights {
+        let of = |doc: &Document| permissions(&doc.security_report().encryption);
         let sources = self.active_source_indices().into_iter();
-        let mut sources = sources.filter_map(|index| self.sources.get(index));
-        sources.all(|doc| allows(&doc.security_report().encryption, bit))
-            && self.overlays().iter().all(|layer| {
-                let OverlayLayer::Watermark(mark) = layer else {
-                    return true;
-                };
-                let WatermarkContent::PdfPage { bytes, .. } = &mark.content else {
-                    return true;
-                };
-                // One that cannot be opened is not drawn.
-                let stamp = Document::open(bytes.clone(), self.limits()).ok();
-                stamp.is_none_or(|doc| allows(&doc.security_report().encryption, bit))
-            })
+        let sources = sources.filter_map(|index| self.sources.get(index));
+        let mut all = sources.fold(-1, |all, doc| all & of(doc));
+        for layer in self.overlays() {
+            let OverlayLayer::Watermark(mark) = layer else {
+                continue;
+            };
+            let WatermarkContent::PdfPage { bytes, .. } = &mark.content else {
+                continue;
+            };
+            // One that cannot be opened is not drawn.
+            if let Ok(doc) = Document::open(bytes.clone(), self.limits()) {
+                all &= of(&doc);
+            }
+        }
+        Rights {
+            print: all & 4 != 0,
+            copy: all & 16 != 0,
+        }
+    }
+
+    /// Whether all of them let it be printed.
+    pub fn may_print(&self) -> bool {
+        self.rights().print
+    }
+
+    /// Whether all of them let contents be taken out.
+    pub fn may_copy(&self) -> bool {
+        self.rights().copy
     }
 }
 

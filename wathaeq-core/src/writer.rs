@@ -1353,6 +1353,10 @@ impl<'a> PdfCopier<'a> {
         if self.no_layers && crate::redact::layers::is_layer(dict) {
             return Ok(PdfVal::Dict(Vec::new()));
         }
+        // An attached file is on no page, whatever leads to it.
+        if self.for_paper && dict.get::<HDict<'_>>(b"EF").is_some() {
+            return Ok(PdfVal::Dict(Vec::new()));
+        }
         let mut entries = Vec::new();
         let mut lists = None;
         if self.for_paper && dict.contains_key(b"CharProcs") {
@@ -1361,7 +1365,9 @@ impl<'a> PdfCopier<'a> {
         }
         for (key, val) in dict.entries() {
             let k = key.as_ref();
-            if skip_keys.contains(&k) || lists.is_some() && k == b"Resources" {
+            // A letter or a colour can have this name too.
+            let files = self.for_paper && k == b"AF" && is_list_of_files(dict);
+            if files || skip_keys.contains(&k) || lists.is_some() && k == b"Resources" {
                 continue;
             }
             let list = match k {
@@ -1430,7 +1436,16 @@ impl<'a> PdfCopier<'a> {
             None => None,
         };
         let skip: &[&[u8]] = match list {
-            _ if self.for_paper => &[b"Length", b"Resources", b"PieceInfo", b"Metadata"],
+            _ if self.for_paper => &[
+                b"Length",
+                b"Resources",
+                b"PieceInfo",
+                b"Metadata",
+                b"AF",
+                b"Alternates",
+                b"OPI",
+                b"Ref",
+            ],
             Some(_) => &[b"Length", b"Resources"],
             None => &[b"Length"],
         };
@@ -1677,6 +1692,17 @@ fn convert_dict_preserving_refs_inner(
         entries.push((key, converted));
     }
     Ok(PdfVal::Dict(entries))
+}
+
+/// Whether `/AF` leads to files, as it does in anything that can have attached files.
+fn is_list_of_files(dict: &HDict<'_>) -> bool {
+    match dict.get::<HObject<'_>>(b"AF") {
+        Some(HObject::Dict(_)) => true,
+        Some(HObject::Array(files)) => files
+            .iter::<HObject<'_>>()
+            .all(|file| matches!(file, HObject::Dict(_))),
+        _ => false,
+    }
 }
 
 /// Fallibly convert a PDF object generation number (`i32`) into a valid `u16` (`0..=65535`),
