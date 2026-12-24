@@ -2,7 +2,7 @@
 //! Blacking out: the places marked on the pages, and the copy that no longer has what is there.
 //! The open file is never written to.
 
-use super::parts::{failed, name_of, not_written, say, PartsWriter, Said};
+use super::parts::{done, failed, name_of, not_written, say, PartsWriter, Said};
 use super::selection::{redraw, MOST_PAGES};
 use super::{
     page_rect_to_view, tabs::TabSet, ExportFlightGuard, Markup, RedactBox, Redacting, Session,
@@ -823,7 +823,8 @@ impl Maker {
             had,
         }));
         // An update waits until the file is written.
-        let flight = ExportFlightGuard::enter(tabs.exports());
+        let stop = Arc::<AtomicBool>::default();
+        let flight = ExportFlightGuard::enter(tabs.exports(), &stop);
         let writer = Arc::clone(&self.writer);
         let made = Arc::clone(&self.made);
         let weak = self.weak.clone();
@@ -838,6 +839,12 @@ impl Maker {
                             e => Failed::Say(refused(&e)),
                         },
                     )?;
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(Failed::Say(done(
+                            "Stopped. No file was made.".into(),
+                            "أُوقف العمل، ولم يُنشأ أي ملف.".into(),
+                        )));
+                    }
                     match writer.redacted(&source, &new.bytes) {
                         Ok(path) => Ok((path, new)),
                         Err(err) => Err(Failed::Say(not_written(&err))),
@@ -870,7 +877,7 @@ impl Maker {
         // The question about closing is about the file that shows. The window calls again when it
         // is over.
         if crate::close::holds(&win) {
-            return;
+            return self.used(&win, &tabs);
         }
         let made = self.made.lock().ok().and_then(|mut slot| slot.take());
         let Some(made) = made else { return };
@@ -902,6 +909,25 @@ impl Maker {
         let name = name_of(&path);
         let said = report(&name, &new, &running.options, running.had, win.get_rtl());
         ui.set_report(said.into());
+    }
+
+    /// The new file is there, so its marks are no reason to stay any more, while the rest waits.
+    fn used(&self, win: &ViewerWindow, tabs: &Rc<TabSet>) {
+        let is_made = |made: &Option<Made>| matches!(made, Some(Ok(_)));
+        if !self.made.lock().is_ok_and(|made| is_made(&made)) {
+            return;
+        }
+        if let Some(running) = self.running.borrow().as_ref() {
+            let mut s = running.state.borrow_mut();
+            if s.marked.areas != running.areas {
+                return;
+            }
+            s.marked.done();
+            if tabs.path().as_ref() == Some(&running.source) {
+                sync(win, &mut s);
+            }
+        }
+        crate::close::left_out_changed(win);
     }
 
     /// The marks stay, and their bar asks about the pages when they are shown again.
