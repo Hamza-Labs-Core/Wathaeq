@@ -577,6 +577,7 @@ export component WathaeqViewer inherits Rectangle {
             root.seen-top(page) + offset * root.scale * 1px,
             end - book.height
         ));
+        root.drag-follow();
     }
     // Back to the place before this one, or forward again.
     function step-place(ahead: bool) {
@@ -601,11 +602,15 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
     changed current-page => {
+        root.drag-check();
         if root.single-page-mode {
             root.report();
         }
     }
-    changed single-page-mode => { root.report(); }
+    changed single-page-mode => {
+        root.drag-check();
+        root.report();
+    }
     // The comment editor and the name of a title close, and their words are kept.
     changed organize-mode => {
         Markup.commit();
@@ -619,6 +624,7 @@ export component WathaeqViewer inherits Rectangle {
         root.rtl-changed(root.rtl);
     }
     changed rotation => {
+        root.drag-check();
         let typing = Writing.open;
         root.rotate-changed(root.rotation);
         // The field with the keyboard is gone.
@@ -818,6 +824,7 @@ export component WathaeqViewer inherits Rectangle {
                     max(0px, root.book-end() - book.height)
                 );
             }
+            root.drag-follow();
         }
     }
 
@@ -850,6 +857,10 @@ export component WathaeqViewer inherits Rectangle {
     private property <bool> boxing: false;
     // Shift and a click select up to there.
     private property <bool> extending: false;
+    // The press is on its way from the page to `follow`.
+    private property <bool> handing: false;
+    // How the pages were turned when it began.
+    private property <int> drag-rotation;
     // The page the drag began on, where on it in points, and where its row begins in the view.
     private property <int> drag-page: 0;
     private property <float> from-x;
@@ -863,6 +874,35 @@ export component WathaeqViewer inherits Rectangle {
     // The edge itself counts, because the window can end there.
     private property <length> drag-past: root.drag-y < 4px ? root.drag-y - 4px
         : root.drag-y > book.visible-height - 4px ? root.drag-y - book.visible-height + 4px : 0px;
+
+    // When the edge scrolled last, or 0.
+    private property <duration> edge-time: 0ms;
+    // The pages were moved to another place, and the rows there are not laid out yet.
+    private property <bool> drag-unsure: false;
+    // Counts up to ask the rows where they are.
+    private property <int> drag-asks: 0;
+
+    // Whether the page the drag began on is still there as it was.
+    pure function drag-holds() -> bool {
+        return root.drag-page < root.pages && root.rotation == root.drag-rotation && !root.organize-mode
+            && (!root.single-page-mode
+                || PageLayout.row-of(root.current-page - 1) == PageLayout.row-of(root.drag-page));
+    }
+
+    // How far the row can go up and down in the view. A free area stays on its page, and one
+    // page at a time shows no other.
+    pure function drag-low() -> length {
+        let page = root.drag-page;
+        let row = PageLayout.first-of(PageLayout.row-of(page));
+        let below = root.single-page-mode || root.boxing
+            ? root.row-height(row) * root.scale * 1px + root.gap
+            : root.book-end() - root.page-top(page);
+        return min(root.drag-top, book.visible-height - below);
+    }
+    pure function drag-high() -> length {
+        return max(root.drag-top,
+            root.single-page-mode || root.boxing ? 0px : root.page-top(root.drag-page));
+    }
 
     // The pointer on the page the drag began on, in points.
     pure function to-x() -> float {
@@ -879,6 +919,9 @@ export component WathaeqViewer inherits Rectangle {
         root.dragging = true;
         root.drag-moved = false;
         root.drag-page = page;
+        root.drag-rotation = root.rotation;
+        root.drag-unsure = false;
+        root.edge-time = 0ms;
         root.drag-top = top;
         root.drag-x = root.sheet-left(page) + x;
         root.drag-y = top + root.gap / 2 + y;
@@ -900,11 +943,13 @@ export component WathaeqViewer inherits Rectangle {
         root.drag-x = x;
         root.drag-y = y;
         if !root.near-start() { root.drag-moved = true; }
+        if root.drag-past == 0px { root.edge-time = 0ms; }
         root.drag-select();
     }
 
     // Select up to the pointer.
     function drag-select() {
+        root.drag-check();
         if !root.dragging || root.boxing || (root.marking && (Markup.tool == 4 || Markup.tool == 6)) {
             return;
         }
@@ -920,22 +965,13 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
-    // Move the pages under a held button, and take what comes under the pointer. A free area
-    // stays on its page, and one page at a time shows no other.
+    // Move the pages under a held button, and take what comes under the pointer.
     function drag-scroll(by: length) {
+        root.drag-check();
         if !root.held || (root.marking && (Markup.tool == 4 || Markup.tool == 6)) { return; }
-        let page = root.drag-page;
-        let row = PageLayout.first-of(PageLayout.row-of(page));
-        let tall = root.row-height(row) * root.scale * 1px + root.gap;
-        let alone = root.single-page-mode || root.boxing;
-        let above = alone ? 0px : root.page-top(page);
-        let below = alone ? tall : root.book-end() - root.page-top(page);
-        let top = clamp(
-            // The list keeps its place exactly while it moves by less than a view at a time.
-            root.drag-top + clamp(by, -book.visible-height, book.visible-height),
-            min(root.drag-top, book.visible-height - below),
-            max(root.drag-top, above)
-        );
+        // The list keeps its place exactly while it moves by less than a view at a time.
+        let step = clamp(by, -book.visible-height, book.visible-height);
+        let top = clamp(root.drag-top + step, root.drag-low(), root.drag-high());
         if top != root.drag-top {
             book.content-y += top - root.drag-top;
             root.drag-top = top;
@@ -943,13 +979,48 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
-    function drag-cancel() {
+    // The pages went to another place during a drag, with the keyboard.
+    function drag-follow() {
+        if !root.dragging { return; }
+        if root.boxing || !root.held {
+            root.drag-stop();
+            return;
+        }
+        root.drag-top = root.seen-top(root.drag-page) + book.content-y;
+        root.drag-unsure = true;
+        root.drag-select();
+    }
+
+    // A row says where the page of the drag is.
+    function drag-place(top: length) {
+        if root.dragging && root.drag-holds() && abs((top - root.drag-top) / 1px) > 0.01 {
+            root.drag-top = top;
+            if root.held { root.drag-select(); }
+        }
+    }
+
+    // End the drag without selecting or marking anything.
+    public function drag-cancel() {
         root.dragging = false;
         root.held = false;
+        root.handing = false;
         root.boxing = false;
     }
 
+    // The same, and what looks ready to be marked is let go too.
+    public function drag-stop() {
+        if !root.dragging { return; }
+        let clear = root.marking && !root.boxing && Markup.tool != 4 && Markup.tool != 6;
+        root.drag-cancel();
+        if clear { root.select(root.drag-page, root.from-x, root.from-y, false); }
+    }
+
+    function drag-check() {
+        if root.dragging && !root.drag-holds() { root.drag-stop(); }
+    }
+
     function drag-end() {
+        root.drag-check();
         if !root.dragging { return; }
         let page = root.drag-page;
         let x = root.to-x();
@@ -957,7 +1028,6 @@ export component WathaeqViewer inherits Rectangle {
         let boxed = root.boxing;
         let click = !root.extending && root.near-start();
         root.drag-cancel();
-        if page >= root.pages { return; }
         if root.marking {
             if Markup.tool == 4 {
                 Markup.place-note(page, max(0, x), max(0, y));
@@ -981,13 +1051,27 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
-    // Beyond the upper or lower edge the pages go on by themselves, faster further out.
+    // Beyond the upper or lower edge the pages go on by themselves, faster further out: by so
+    // much in each millisecond, and never far at once when the computer is busy.
     Timer {
         interval: 16ms;
-        running: root.held && root.drag-moved && root.drag-past != 0px;
+        running: root.held && root.drag-moved
+            && ((root.drag-past < 0px && root.drag-high() - root.drag-top > 0.1px)
+                || (root.drag-past > 0px && root.drag-top - root.drag-low() > 0.1px));
         triggered => {
-            let step = clamp(abs(root.drag-past / 1px) * 0.15, 1, 40) * 1px;
+            let now = animation-tick();
+            let gone = root.edge-time == 0ms ? 16ms : clamp(now - root.edge-time, 0ms, 50ms);
+            root.edge-time = now;
+            let step = clamp(abs(root.drag-past / 1px) * 0.01, 0.06, 2.5) * (gone / 1ms) * 1px;
             root.drag-scroll(root.drag-past < 0px ? step : -step);
+        }
+    }
+    Timer {
+        interval: 30ms;
+        running: root.dragging && root.drag-unsure;
+        triggered => {
+            root.drag-unsure = false;
+            root.drag-asks += 1;
         }
     }
 
@@ -1094,6 +1178,9 @@ export component WathaeqViewer inherits Rectangle {
     keys := FocusScope {
         width: 100%;
         height: 100%;
+        // A press on a page takes the keyboard. It goes when something else opens or the window
+        // is left, and the button may be let go there.
+        focus-lost => { root.drag-stop(); }
         changed has-focus => {
             if self.has-focus && root.pending-link-url == "" { Typing.place = 0; }
         }
@@ -2014,12 +2101,17 @@ export component WathaeqViewer inherits Rectangle {
                 enabled: root.held && !root.organize-mode;
                 mouse-cursor: root.marking ? crosshair : default;
                 pointer-event(e) => {
-                    if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        // A second press means that the release of the first one never came.
+                        if !root.handing { root.drag-stop(); }
+                        root.handing = false;
+                    } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
                         root.drag-x = self.mouse-x;
                         root.drag-y = self.mouse-y;
                         root.drag-end();
                     } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
-                        root.drag-cancel();
+                        // Slint lets go of the mouse with any button, so the drag can't go on.
+                        root.drag-stop();
                     }
                 }
                 moved => { root.drag-to(self.mouse-x, self.mouse-y); }
@@ -2047,12 +2139,13 @@ export component WathaeqViewer inherits Rectangle {
                     // Where the row begins in the view. The list can place it anew, so a drag
                     // takes its place from here.
                     private property <length> top: self.absolute-position.y - book.absolute-position.y;
-                    changed top => {
-                        if root.dragging {
-                            root.drag-top = root.single-page-mode ? self.top
-                                : self.top + root.page-top(root.drag-page) - root.page-top(self.first);
-                        }
+                    private property <int> asks: root.drag-asks;
+                    function tell() {
+                        root.drag-place(root.single-page-mode ? self.top
+                            : self.top + root.page-top(root.drag-page) - root.page-top(self.first));
                     }
+                    changed top => { self.tell(); }
+                    changed asks => { self.tell(); }
 
                     // Elevated PDF sheet container
                     for side in PageLayout.count-of(row-idx, root.pages): sheet-frame := Rectangle {
@@ -2146,17 +2239,27 @@ export component WathaeqViewer inherits Rectangle {
                                 root.drag-x = root.sheet-left(page-idx) + self.mouse-x;
                                 root.drag-y = strip.top + root.gap / 2 + self.mouse-y;
                             }
+                            // A button is down here already. It holds the mouse, so another press
+                            // could not be passed on.
+                            private property <bool> down: false;
                             pointer-event(e) => {
+                                if e.kind == PointerEventKind.down {
+                                    if self.down { return; }
+                                    self.down = true;
+                                } else if e.kind != PointerEventKind.move {
+                                    self.down = false;
+                                }
                                 if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
                                     root.drag-start(page-idx, self.mouse-x, self.mouse-y, strip.top, e.modifiers.shift);
-                                    root.held = e.touch-finger-id == 0;
+                                    root.handing = e.touch-finger-id == 0;
+                                    root.held = root.handing;
                                 } else if root.held || !root.dragging {
                                     return;
                                 } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
                                     self.go-on();
                                     root.drag-end();
                                 } else if e.kind == PointerEventKind.cancel {
-                                    root.drag-cancel();
+                                    root.drag-stop();
                                 }
                             }
                             moved => {

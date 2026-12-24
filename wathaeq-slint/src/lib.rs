@@ -3697,6 +3697,8 @@ fn bind_session(
         Rc::new(move |w: &ViewerWindow, s: &mut Session| {
             match s.sync_live_document() {
                 Ok(true) => {
+                    // The page under a held button may be another one now.
+                    w.invoke_drag_cancel();
                     if let Some(prev) = search_cancel.borrow_mut().take() {
                         prev.store(true, Ordering::Relaxed);
                         // The search that stops here has nothing more to say.

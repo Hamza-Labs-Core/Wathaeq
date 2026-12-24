@@ -2,10 +2,13 @@
 //! Blacking out through the real window: marking, the new file, and what stays as it was.
 mod common;
 
-use common::{key, on_ui_thread, picture, settle, wait_until};
+use common::{
+    cropped, hold, key, let_go, line_at, move_to, on_ui_thread, pages, picture, settle, tap,
+    wait_until, wheel,
+};
 use slint::{
-    platform::{Key, WindowEvent},
-    ComponentHandle, Model,
+    platform::{Key, PointerEventButton, WindowEvent},
+    ComponentHandle, LogicalPosition, Model,
 };
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -454,5 +457,160 @@ fn a_page_that_cannot_be_shown_whole_does_not_become_a_picture() {
         assert!(said.contains("can't be shown"), "{said}");
         assert!(!folder.0.join("new.pdf").exists());
         assert_eq!(red.get_count(), 1, "the marks stay");
+    });
+}
+
+const LINES: [&str; 6] = ["line a", "line b", "line c", "line d", "line e", "line f"];
+
+/// Six pages at their own size, with the tool for black marks in hand. Where the first line is.
+fn dragging(name: &str, bytes: &[u8]) -> (ViewerWindow, Rc<TabSet>, Folder, (f32, f32)) {
+    let (ui, tabs, folder) = window(name, false, bytes);
+    ui.set_zoom(1.);
+    ui.invoke_run_command("redact".into());
+    settle(ui.window());
+    assert_eq!(ui.global::<Markup>().get_tool(), 5);
+    let at = line_at(&ui, LINES[0]);
+    (ui, tabs, folder, at)
+}
+
+fn right(ui: &ViewerWindow, (x, y): (f32, f32), down: bool) {
+    let (position, button) = (LogicalPosition::new(x, y), PointerEventButton::Right);
+    ui.window().dispatch_event(if down {
+        WindowEvent::PointerPressed { position, button }
+    } else {
+        WindowEvent::PointerReleased { position, button }
+    });
+}
+
+/// How many places each page shows as selected.
+fn chosen(ui: &ViewerWindow) -> Vec<usize> {
+    (0..ui.get_pages())
+        .map(|p| ui.invoke_highlights(p, 0).row_count())
+        .collect()
+}
+
+#[test]
+fn a_left_press_while_the_right_button_is_down_starts_nothing() {
+    on_ui_thread(|| {
+        let extra = "/Annots [<< /Type /Annot /Subtype /Link /Rect [20 60 390 200] \
+                     /A << /S /URI /URI (https://example.com/) >> >>]";
+        let bytes = cropped(&LINES, extra, "");
+        let (ui, _tabs, _folder, (x, y)) = dragging("buttons", &bytes);
+        let black = ui.global::<Redacting>();
+        let marks = ui.global::<Markup>();
+        for tool in [5, 0] {
+            marks.set_tool(tool);
+            settle(ui.window());
+            // On an empty place of the page.
+            let at = (x + 100., y + 40.);
+            move_to(&ui, at);
+            right(&ui, at, true);
+            hold(&ui, at);
+            move_to(&ui, (x + 200., 1100.));
+            let_go(&ui, (x + 200., 1100.));
+            right(&ui, (x + 200., 1100.), false);
+            settle(ui.window());
+            assert_eq!(black.get_count(), 0);
+        }
+        assert_eq!(ui.get_pending_link_url(), "");
+        tap(ui.window(), (x + 50., y + 137.));
+        assert_eq!(ui.get_pending_link_url(), "https://example.com/");
+    });
+}
+
+#[test]
+fn a_right_click_during_a_drag_lets_go_of_the_mark_and_the_selection() {
+    on_ui_thread(|| {
+        let (ui, _tabs, _folder, (x, y)) = dragging("right", &pages(&LINES));
+        let black = ui.global::<Redacting>();
+        hold(&ui, (x - 10., y));
+        let end = (x + 100., y + 318.);
+        move_to(&ui, end);
+        assert_eq!(chosen(&ui)[..3], [1, 1, 0]);
+        right(&ui, end, true);
+        right(&ui, end, false);
+        let_go(&ui, end);
+        assert_eq!((chosen(&ui), black.get_count()), (vec![0; 6], 0));
+
+        // The next drag marks as always.
+        hold(&ui, (x - 10., y));
+        move_to(&ui, end);
+        let_go(&ui, end);
+        assert!(black.get_count() > 0);
+    });
+}
+
+#[test]
+fn an_area_is_dropped_when_its_page_goes_away_under_the_button() {
+    for what in ["tab", "turn", "page", "window"] {
+        on_ui_thread(move || {
+            let bytes = pages(&LINES);
+            let (ui, tabs, folder, _) = dragging(&format!("away-{what}"), &bytes);
+            let black = ui.global::<Redacting>();
+            if what == "tab" {
+                let other = folder.0.join("other.pdf");
+                std::fs::write(&other, &bytes).unwrap();
+                tabs.open(other);
+                settle(ui.window());
+                tabs.select(0);
+                settle(ui.window());
+                ui.set_zoom(1.);
+                ui.invoke_run_command("redact".into());
+            }
+            ui.set_single_page_mode(what == "page");
+            settle(ui.window());
+            assert_eq!(ui.global::<Markup>().get_tool(), 5, "{what}");
+            let (x, y) = line_at(&ui, LINES[0]);
+            let (from, to) = ((x + 50., y + 60.), (x + 150., y + 160.));
+            ui.window()
+                .dispatch_event(WindowEvent::WindowActiveChanged(true));
+            hold(&ui, from);
+            move_to(&ui, to);
+            match what {
+                "tab" => tabs.select(1),
+                "turn" => ui.set_rotation(90),
+                "page" => key(ui.window(), Key::PageDown),
+                _ => ui
+                    .window()
+                    .dispatch_event(WindowEvent::WindowActiveChanged(false)),
+            }
+            let_go(&ui, to);
+            settle(ui.window());
+            assert_eq!(black.get_count(), 0, "{what}");
+            if what == "tab" {
+                tabs.select(0);
+                settle(ui.window());
+                assert_eq!(black.get_count(), 0, "in the first file");
+            }
+            let _ = ui.hide();
+        });
+    }
+}
+
+#[test]
+fn a_scrolled_drag_blacks_out_the_lines_it_shows() {
+    on_ui_thread(|| {
+        let (ui, _tabs, _folder, (x, y)) = dragging("scrolled", &pages(&LINES));
+        let black = ui.global::<Redacting>();
+        let at = (x + 100., y + 10.);
+        hold(&ui, (x - 10., y));
+        move_to(&ui, at);
+        wheel(&ui, at, -212., 3);
+        assert_eq!(chosen(&ui), [1, 1, 1, 0, 0, 0]);
+        let shown: Vec<_> = (0..6).map(|p| ui.invoke_highlights(p, 0)).collect();
+        let_go(&ui, at);
+        settle(ui.window());
+        for (page, shown) in shown.iter().enumerate() {
+            let boxes = black.invoke_boxes(page as i32, 0);
+            assert_eq!(boxes.row_count(), shown.row_count(), "page {page}");
+            for (a, b) in boxes.iter().zip(shown.iter()) {
+                let middle = (a.y + a.h / 2., b.y + b.h / 2.);
+                assert!((middle.0 - middle.1).abs() < 6., "page {page}: {middle:?}");
+                assert!(
+                    (a.x - b.x).abs() < 6. && (a.w - b.w).abs() < 12.,
+                    "page {page}"
+                );
+            }
+        }
     });
 }

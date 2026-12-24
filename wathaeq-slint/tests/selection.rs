@@ -2,9 +2,11 @@
 //! Text selected over several pages: dragging on, the whole document, copying and marking it.
 mod common;
 
-use common::{on_ui_thread, settle, wait_until};
+use common::{
+    cropped, hold, let_go, line_at, move_to, on_ui_thread, pages, settle, wait_until, wheel,
+};
 use slint::{
-    platform::{Key, PointerEventButton, WindowEvent},
+    platform::{Key, WindowEvent},
     ComponentHandle, LogicalPosition, Model,
 };
 use std::cell::RefCell;
@@ -12,52 +14,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{Document, EditSession, Limits, SaveMode};
 use wathaeq_slint::{Markup, PageLayout, ReadAloud, ViewerWindow};
-
-/// Pages of 400 by 300 points with one line each, 40 points from the top. An empty string gives
-/// a page without text.
-fn pages(lines: &[&str]) -> Vec<u8> {
-    cropped(lines, "", "")
-}
-
-/// The same with `extra` for every page and `more` drawn on it.
-fn cropped(lines: &[&str], extra: &str, more: &str) -> Vec<u8> {
-    let kids: String = (0..lines.len())
-        .map(|i| format!("{} 0 R ", 4 + 2 * i))
-        .collect();
-    let mut bodies = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", lines.len()),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
-    ];
-    for (i, line) in lines.iter().enumerate() {
-        bodies.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] {extra} /Contents {} 0 R \
-             /Resources << /Font << /F1 3 0 R >> >> >>",
-            5 + 2 * i
-        ));
-        let data = if line.is_empty() {
-            more.to_string()
-        } else {
-            format!("BT /F1 20 Tf 40 250 Td ({line}) Tj ET {more}")
-        };
-        bodies.push(format!(
-            "<< /Length {} >>\nstream\n{data}\nendstream",
-            data.len()
-        ));
-    }
-    let mut out = String::from("%PDF-1.7\n");
-    let mut table = String::from("0000000000 65535 f \n");
-    for (i, body) in bodies.iter().enumerate() {
-        table += &format!("{:010} 00000 n \n", out.len());
-        out += &format!("{} 0 obj\n{body}\nendobj\n", i + 1);
-    }
-    let start = out.len();
-    let size = bodies.len() + 1;
-    out += &format!(
-        "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
-    );
-    out.into_bytes()
-}
 
 fn window(lines: &[&str]) -> (ViewerWindow, Rc<RefCell<String>>) {
     window_of(pages(lines))
@@ -349,50 +305,6 @@ fn a_highlight_over_two_pages_is_one_step_to_undo() {
     });
 }
 
-/// Where the middle of a line of text is in the window.
-fn line_at(ui: &ViewerWindow, line: &str) -> (f32, f32) {
-    let mut at = None;
-    wait_until(line, || {
-        settle(ui.window());
-        at = common::find(ui.window(), line);
-        at.is_some()
-    });
-    at.unwrap()
-}
-
-fn move_to(ui: &ViewerWindow, (x, y): (f32, f32)) {
-    let position = LogicalPosition::new(x, y);
-    ui.window()
-        .dispatch_event(WindowEvent::PointerMoved { position });
-}
-
-fn hold(ui: &ViewerWindow, (x, y): (f32, f32)) {
-    move_to(ui, (x, y));
-    ui.window().dispatch_event(WindowEvent::PointerPressed {
-        position: LogicalPosition::new(x, y),
-        button: PointerEventButton::Left,
-    });
-}
-
-fn let_go(ui: &ViewerWindow, (x, y): (f32, f32)) {
-    ui.window().dispatch_event(WindowEvent::PointerReleased {
-        position: LogicalPosition::new(x, y),
-        button: PointerEventButton::Left,
-    });
-}
-
-/// Turn the wheel this many times. Below zero goes down the pages.
-fn wheel(ui: &ViewerWindow, (x, y): (f32, f32), delta_y: f32, times: usize) {
-    for _ in 0..times {
-        ui.window().dispatch_event(WindowEvent::PointerScrolled {
-            position: LogicalPosition::new(x, y),
-            delta_x: 0.,
-            delta_y,
-        });
-        settle(ui.window());
-    }
-}
-
 const LINES: [&str; 12] = [
     "line a", "line b", "line c", "line d", "line e", "line f", "line g", "line h", "line i",
     "line j", "line k", "line l",
@@ -530,6 +442,7 @@ fn a_drag_with_a_highlight_tool_scrolls_and_an_area_stays_on_its_page() {
 
         // On an empty part of the page.
         ui.set_zoom(4.);
+        settle(ui.window());
         ui.invoke_jump(0, 0.);
         let (x, y) = line_at(&ui, LINES[0]);
         assert_eq!(marks.get_tool(), 1);
@@ -630,5 +543,25 @@ fn a_scrolled_drag_ends_where_a_click_with_shift_would() {
             assert_eq!(copied.take(), dragged, "{what}");
             let _ = ui.hide();
         }
+    });
+}
+
+#[test]
+fn page_down_during_a_drag_selects_on_to_the_pointer() {
+    on_ui_thread(|| {
+        let (ui, _) = twelve();
+        let (x, y) = line_at(&ui, LINES[0]);
+        let at = (x + 100., y + 10.);
+        hold(&ui, (x - 60., y));
+        move_to(&ui, at);
+        for page in 1..=6 {
+            common::key(ui.window(), Key::PageDown);
+            assert_eq!(shown(&ui)[page - 1..page + 2], [1, 1, 0], "page {page}");
+            settle(ui.window());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        settle(ui.window());
+        assert_eq!(shown(&ui)[5..8], [1, 1, 0]);
+        let_go(&ui, at);
     });
 }
