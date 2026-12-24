@@ -87,10 +87,10 @@ export component OutlinePane inherits Rectangle {
     function show-row(at: int) {
         if at >= 0 {
             let top = at * root.line;
-            if top + list.content-y < 0px {
-                list.content-y = -top;
-            } else if top + root.line + list.content-y > list.height {
-                list.content-y = list.height - top - root.line;
+            if top + rows.content-y < 0px {
+                rows.content-y = -top;
+            } else if top + root.line + rows.content-y > rows.height {
+                rows.content-y = rows.height - top - root.line;
             }
         }
     }
@@ -181,7 +181,7 @@ export component OutlinePane inherits Rectangle {
                 if e.text == Key.Delete { Bookmarks.delete(); return accept; }
                 return reject;
             }
-            list := ListView {
+            rows := ListView {
                 width: 100%;
                 height: 100%;
                 for entry in root.entries: Rectangle {
