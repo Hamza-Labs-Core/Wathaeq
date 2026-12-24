@@ -205,7 +205,7 @@ impl Plane {
         let mut values = Vec::with_capacity(rows * wide);
         for y in top..top + rows as isize {
             let at = (y - *first as isize).clamp(0, last) as usize * line;
-            let pixels = drawn.rgba[at..at + wide * 4].chunks_exact(4);
+            let pixels = drawn.rgba[at..at + wide * 4].as_chunks::<4>().0.iter();
             if channel < 3 {
                 values.extend(pixels.map(|p| f32::from(p[channel])));
             } else {
@@ -442,8 +442,8 @@ fn ink(strip: &(usize, Rendered)) -> u64 {
 
 /// Nothing on the strip has a colour.
 fn is_grey(strip: &(usize, Rendered)) -> bool {
-    let mut pixels = strip.1.rgba.chunks_exact(4);
-    pixels.all(|p| p[0] == p[1] && p[1] == p[2])
+    let pixels = strip.1.rgba.as_chunks::<4>().0;
+    pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2])
 }
 
 /// The pixels of some rows, as far as both pages have them.
