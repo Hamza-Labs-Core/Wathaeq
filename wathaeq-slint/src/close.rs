@@ -12,8 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The second click of a double-click on the close button is no answer.
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// A request to close that follows the last one this fast is a double-click or a key held down,
+/// and no answer. Systems wait up to a second before a held key repeats.
+const HELD_KEY: Duration = Duration::from_millis(1200);
 /// Closing again after this long says once more that files are being written.
 const FORGOTTEN: Duration = Duration::from_secs(30);
 
@@ -187,7 +188,7 @@ impl CloseGuard {
                 return false;
             }
             let since = at.elapsed();
-            if since < DOUBLE_CLICK {
+            if since < HELD_KEY {
                 // Held down, the keys ask again and again. Only a new press counts.
                 self.told.set(Some((newest, Instant::now())));
                 return true;

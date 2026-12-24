@@ -11,7 +11,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use wathaeq_core::{
-    extract_pages, parse_page_list_ordered, plan_parts, split_document, Document, Error, SplitBy,
+    extract_pages_checked, parse_page_list_ordered, plan_parts, split_document, Document, Error,
+    SplitBy,
 };
 
 /// Bytes in a megabyte, as mail services count their limits.
@@ -31,7 +32,8 @@ pub trait PartsWriter: Send + Sync {
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf>;
     /// Write one part in that folder.
     fn part(&self, folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()>;
-    /// Take away the folder and the parts written in it, because the rest will not follow.
+    /// Take away the parts written in that folder, because the rest will not follow. A part that
+    /// was changed since stays, and so does a folder that is not empty then.
     fn abandon(&self, folder: &Path, names: &[String]);
 }
 
@@ -117,6 +119,23 @@ pub(crate) fn failed(en: &str, ar: &str) -> Said {
     }
 }
 
+/// Said about a new file when something in it could not be read to its end.
+pub(crate) const UNCLEAR: [&str; 2] = [
+    "Part of it couldn't be read, so it may also contain content from other pages or from deleted ones.",
+    "تعذّرت قراءة جزء منه، لذلك قد يبقى فيه محتوى من صفحات أخرى أو من صفحات محذوفة.",
+];
+
+/// Adds [`UNCLEAR`] when that is so.
+pub(crate) fn unclear(mut said: Said, unclear: bool) -> Said {
+    if unclear {
+        for (text, more) in [&mut said.en, &mut said.ar].into_iter().zip(UNCLEAR) {
+            text.push(' ');
+            text.push_str(more);
+        }
+    }
+    said
+}
+
 pub(crate) fn not_written(err: &std::io::Error) -> Said {
     let kind = err.kind();
     failed(
@@ -166,20 +185,21 @@ struct Job {
 
 impl Job {
     fn extract(&self, pages: &[usize]) -> Said {
-        let bytes = match extract_pages(&self.doc, pages) {
-            Ok(bytes) => bytes,
+        let new = match extract_pages_checked(&self.doc, pages) {
+            Ok(new) => new,
             Err(err) => return not_made(&err),
         };
         if self.stop.load(Ordering::Relaxed) {
             return stopped();
         }
-        match self.writer.extracted(&self.source, &bytes) {
+        match self.writer.extracted(&self.source, &new.bytes) {
             Ok(path) => {
                 let name = name_of(&path);
-                done(
+                let said = done(
                     format!("Saved the pages as {name}."),
                     format!("حُفظت الصفحات في {name}."),
-                )
+                );
+                unclear(said, new.unclear)
             }
             Err(err) => not_written(&err),
         }
@@ -199,6 +219,7 @@ impl Job {
         let width = parts.map_or(3, |n| n.to_string().len().max(2));
         let mut names: Vec<String> = Vec::new();
         let mut trouble = None;
+        let mut some_unclear = false;
         let result = split_document(&self.doc, by, |part, bytes, so_far| {
             if self.stop.load(Ordering::Relaxed) {
                 return ControlFlow::Break(());
@@ -216,20 +237,29 @@ impl Job {
                 return ControlFlow::Break(());
             }
             names.push(name);
+            some_unclear |= part.unclear;
             show(so_far);
             ControlFlow::Continue(())
         });
         match (result, trouble) {
             (Ok(count), _) => {
                 let folder = name_of(&folder);
-                done(
+                let said = done(
                     if count == 1 {
                         format!("Saved 1 file in the folder {folder}.")
                     } else {
                         format!("Saved {count} files in the folder {folder}.")
                     },
                     format!("حُفظت الملفات الجديدة في المجلد {folder}. عددها: {count}."),
-                )
+                );
+                if some_unclear {
+                    let [en, ar] = [
+                        "Part of the file couldn't be read, so some of the new files may also contain content from other pages.",
+                        "تعذّرت قراءة جزء من الملف، لذلك قد يبقى في بعض الملفات الجديدة محتوى من صفحات أخرى.",
+                    ];
+                    return done(format!("{} {en}", said.en), format!("{} {ar}", said.ar));
+                }
+                said
             }
             (Err(err), trouble) => {
                 self.writer.abandon(&folder, &names);

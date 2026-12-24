@@ -33,3 +33,4 @@ Dragging files does not work on Linux with Wayland. Use **Choose Files to Insert
 - The new pages are in the document, but not in a file yet. Save with <kbd>Ctrl+S</kbd>. See [Save](10-save.md).
 - Wathaeq never writes over a file that you inserted or merged. See [Save](10-save.md#where-the-file-goes).
 - You can undo an insert or a merge with **Undo**.
+- If you take only some pages of a PDF, what is only on its other pages stays out. If Wathaeq can't read part of a page, it leaves nothing out there, and when you save, the line at the bottom says that content from other pages may be in the file.
