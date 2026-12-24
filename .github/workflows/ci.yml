@@ -176,7 +176,7 @@ jobs:
       # The same check as in the release, with the Kit of release.yml.
       - name: Every library in the app has its license text
         if: ${{ !cancelled() }}
-        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.26
+        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.30
         with:
           package: wathaeq
           title: Wathaeq

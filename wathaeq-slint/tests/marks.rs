@@ -769,3 +769,21 @@ fn a_save_waits_for_the_question_and_cancel_drops_everything() {
         let _ = ui.hide();
     });
 }
+
+/// The rules are the kit's, and tested there.
+#[test]
+fn the_arrows_and_home_follow_arabic_text_in_a_note() {
+    on_ui_thread(|| {
+        let (ui, _) = window(agreement("ar"), "Agreement.pdf", true);
+        ui.invoke_run_command("note".into());
+        pump();
+        type_words(&ui, "بحر");
+        key(&ui, Key::Home);
+        type_words(&ui, "م");
+        // Over one letter, to the left.
+        key(&ui, Key::LeftArrow);
+        type_words(&ui, "و");
+        assert_eq!(ui.global::<Markup>().get_draft(), "مبوحر");
+        let _ = ui.hide();
+    });
+}
