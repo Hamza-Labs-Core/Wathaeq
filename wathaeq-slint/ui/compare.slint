@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: MPL-2.0
+// Two files side by side, and what changed between them. It lies over the open file.
+import { ListView } from "std-widgets.slint";
+import {
+    Tokens, IconShape, IconButton, IconLabelButton, AppIcons, NavIcons,
+} from "@maktab-kit/kit.slint";
+import { Across } from "across.slint";
+import { Secret } from "secret.slint";
+
+export struct CompareSheet { w: float, h: float }
+
+export struct CompareFile {
+    name: string,
+    // The widest page.
+    widest: float,
+    sheets: [CompareSheet],
+}
+
+export struct CompareRow {
+    // 0: only in the new file. 1: only in the old one. 2: different.
+    kind: int,
+    // Found by comparing pictures.
+    picture: bool,
+    old: string,
+    new: string,
+    // Where it is, counted from 1.
+    old-page: int,
+    new-page: int,
+    // On so many pages.
+    pages: int,
+}
+
+export struct CompareBox {
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    // The change it belongs to.
+    row: int,
+}
+
+export struct ComparePlace { page: int, y: float }
+
+export global Comparing {
+    // There is a dialog to choose the other file.
+    in property <bool> available: false;
+    in property <bool> open: false;
+    in property <bool> busy: false;
+    // From 0 to 1.
+    in property <float> progress;
+    in property <string> problem;
+    // The other file needs a password. True for a wrong one.
+    in property <bool> locked: false;
+    in property <bool> wrong: false;
+    in property <CompareFile> old;
+    in property <CompareFile> new;
+    in property <[CompareRow]> rows;
+    in-out property <int> current: -1;
+    // Goes up when both sides have to show the current change.
+    in-out property <int> jumps;
+    // Goes up when pages are drawn.
+    in property <int> version;
+    // Pages without words, compared as pictures.
+    in property <int> pictures;
+    // Some text can't be read, or there is too much of it.
+    in property <bool> incomplete: false;
+
+    // Choose the other file.
+    callback pick();
+    callback unlock(string);
+    callback swap();
+    callback close();
+    // Something is ready.
+    callback drain();
+    // Side 0 is the old file, 1 the new one.
+    pure callback raster(int, int, float, bool, int, int) -> image;
+    pure callback boxes(int, int, [CompareRow]) -> [CompareBox];
+    // The place of a change.
+    pure callback place(int, int) -> ComparePlace;
+    // All pages before this one together, in points.
+    pure callback above(int, int) -> float;
+
+    public function show(row: int) {
+        if row >= 0 && row < self.rows.length {
+            self.current = row;
+            self.jumps += 1;
+        }
+    }
+    // The next or the previous change, around the ends.
+    public function step(by: int) {
+        let count = self.rows.length;
+        if count > 0 {
+            self.show(self.current < 0 ? (by > 0 ? 0 : count - 1) : mod(self.current + by + count, count));
+        }
+    }
+
+    public pure function kind-name(row: CompareRow) -> string {
+        return row.picture && row.kind == 0 ? (Tokens.rtl ? "صفحة جديدة" : "New page")
+            : row.picture && row.kind == 1 ? (Tokens.rtl ? "صفحة محذوفة" : "Removed page")
+            : row.picture ? (Tokens.rtl ? "شكل مختلف" : "Looks different")
+            : row.kind == 0 ? (Tokens.rtl ? "أُضيف" : "Added")
+            : row.kind == 1 ? (Tokens.rtl ? "حُذف" : "Removed")
+            : (Tokens.rtl ? "تغيّر" : "Changed");
+    }
+    public pure function page-name(row: CompareRow) -> string {
+        let page = row.kind == 1 ? row.old-page : row.new-page;
+        return row.pages > 1
+            ? (Tokens.rtl ? "\{row.pages} من الصفحات، أولها \{page}" : "\{row.pages} pages, from page \{page}")
+            : (Tokens.rtl ? "صفحة \{page}" : "Page \{page}");
+    }
+    // The words, each kept in its own direction.
+    public pure function words(row: CompareRow) -> string {
+        return row.kind == 0 ? row.new : row.kind == 1 ? row.old
+            : Tokens.rtl ? "\u{200F}\u{2068}\{row.old}\u{2069} ← \u{2068}\{row.new}\u{2069}"
+            : "\u{200E}\u{2068}\{row.old}\u{2069} → \u{2068}\{row.new}\u{2069}";
+    }
+    public pure function said(row: CompareRow) -> string {
+        return self.kind-name(row) + ", " + self.page-name(row)
+            + (row.picture ? "" : row.kind == 2
+                ? (Tokens.rtl ? ": كان «\u{2068}\{row.old}\u{2069}» وصار «\u{2068}\{row.new}\u{2069}»"
+                    : ": “\u{2068}\{row.old}\u{2069}” became “\u{2068}\{row.new}\u{2069}”")
+                : ": \u{2068}" + self.words(row) + "\u{2069}");
+    }
+    public pure function color-of(kind: int) -> color {
+        return kind == 0 ? #12a150 : kind == 1 ? #e5484d : #d98a00;
+    }
+}
+
+export global CompareIcons {
+    out property <IconShape> compare: { path: "M3 4.5 H8.5 V15.5 H3 Z M11.5 4.5 H17 V15.5 H11.5 Z M5 7.5 H6.5 M5 10 H6.5 M13.5 7.5 H15 M13.5 12.5 H15" };
+    out property <IconShape> swap: { path: "M4 7 H15.5 M12.5 4 L15.5 7 L12.5 10 M16 13 H4.5 M7.5 10 L4.5 13 L7.5 16" };
+}
+
+component Line inherits Text {
+    color: Tokens.ink;
+    font-size: 12px;
+    vertical-alignment: center;
+    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    overflow: elide;
+}
+
+// One of the two files.
+component Column inherits Rectangle {
+    in property <int> side;
+    in property <CompareFile> file;
+    in property <bool> invert;
+    in property <int> paper;
+    in property <float> dpr: 1;
+
+    private property <bool> night: root.invert || root.paper != 0;
+    private property <length> gap: 16px;
+    private property <float> scale: max(0.05, min(3, (root.width - 40px) / 1px / max(1, root.file.widest)));
+    private property <string> which: root.side == 0
+        ? (Tokens.rtl ? "القديم" : "Old") : (Tokens.rtl ? "الجديد" : "New");
+
+    clip: true;
+    background: Tokens.canvas;
+
+    pure function top(page: int) -> length {
+        return Comparing.above(root.side, page) * root.scale * 1px + page * root.gap;
+    }
+    function go() {
+        if Comparing.current < 0 || root.file.sheets.length == 0 { return; }
+        let place = Comparing.place(root.side, Comparing.current);
+        pages.content-y = -max(0px, min(
+            root.top(place.page) + place.y * root.scale * 1px - pages.height / 3,
+            root.top(root.file.sheets.length) - pages.height
+        ));
+    }
+    public function turn(by: int) {
+        pages.content-y = -max(0px, min(
+            -pages.content-y + by * pages.height * 0.9,
+            root.top(root.file.sheets.length) - pages.height
+        ));
+    }
+
+    private property <int> jumps: Comparing.jumps;
+    changed jumps => { root.go(); }
+    // Another width makes the pages larger or smaller.
+    changed scale => { root.go(); }
+
+    VerticalLayout {
+        Rectangle {
+            height: 32px;
+            background: Tokens.base;
+            Across {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                Line {
+                    text: root.which;
+                    font-weight: 700;
+                    color: Tokens.ink-body;
+                }
+                Line {
+                    text: root.file.name;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                }
+            }
+        }
+        pages := ListView {
+            vertical-stretch: 1;
+            for sheet[i] in root.file.sheets: Rectangle {
+                height: sheet.h * root.scale * 1px + root.gap;
+                width: pages.width;
+                paper := Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: root.gap / 2;
+                    width: sheet.w * root.scale * 1px;
+                    height: sheet.h * root.scale * 1px;
+                    background: root.night ? #1c1e1d : #ffffff;
+                    border-radius: 3px;
+                    clip: true;
+                    accessible-role: groupbox;
+                    accessible-label: Tokens.rtl
+                        ? "\{root.which}، صفحة \{i + 1}" : "\{root.which}, page \{i + 1}";
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        image-fit: fill;
+                        source: Comparing.raster(root.side, i, root.scale * root.dpr, root.invert, root.paper, Comparing.version);
+                        accessible-role: none;
+                    }
+                    for box in Comparing.boxes(root.side, i, Comparing.rows): Rectangle {
+                        private property <bool> chosen: box.row == Comparing.current;
+                        private property <color> ink: Comparing.color-of(
+                            box.row < Comparing.rows.length ? Comparing.rows[box.row].kind : 2
+                        );
+                        x: box.x * root.scale * 1px - 1px;
+                        y: box.y * root.scale * 1px - 1px;
+                        width: box.w * root.scale * 1px + 2px;
+                        height: box.h * root.scale * 1px + 2px;
+                        border-radius: 2px;
+                        background: self.ink.with-alpha(root.night ? 0.34 : 0.22);
+                        border-width: self.chosen ? 2px : 0px;
+                        border-color: self.ink;
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { Comparing.show(box.row); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component CompareView inherits Rectangle {
+    in property <bool> invert;
+    in property <int> paper;
+    in property <float> dpr: 1;
+    callback done();
+
+    private property <bool> listed: root.width >= 900px && Comparing.rows.length > 0;
+    private property <length> row-tall: 48px;
+    private property <int> count: Comparing.rows.length;
+    private property <string> status: Comparing.problem != "" ? Comparing.problem
+        : Comparing.locked ? (Tokens.rtl ? "الملف الآخر محمي بكلمة مرور." : "The other file needs its password.")
+        : Comparing.busy ? (Tokens.rtl
+            ? "تجري المقارنة… \{round(Comparing.progress * 100)}%"
+            : "Comparing… \{round(Comparing.progress * 100)}%")
+        : root.count == 0 ? (Tokens.rtl ? "لا اختلاف بين الملفين." : "No differences found.")
+        : Comparing.current < 0 ? (Tokens.rtl ? "عدد التغييرات: \{root.count}" : "Changes: \{root.count}")
+        : (Tokens.rtl
+            ? "التغيير \{Comparing.current + 1} من \{root.count}"
+            : "Change \{Comparing.current + 1} of \{root.count}");
+    private property <string> limits: Comparing.busy || Comparing.locked || Comparing.problem != "" ? ""
+        : (Comparing.incomplete ? (Tokens.rtl
+            ? "تعذرت قراءة بعض النص، فقد لا تظهر كل التغييرات. "
+            : "Some of the text can't be read, so changes may be missing. ") : "")
+        + (Comparing.pictures == 0 ? "" : Tokens.rtl
+            ? "الصفحات التي لا نص فيها قورنت كصور."
+            : "Pages without text were compared as pictures.");
+
+    background: Tokens.canvas;
+    accessible-role: groupbox;
+    accessible-label: Tokens.rtl ? "مقارنة ملفين" : "Compare two files";
+
+    // Nothing below gets a click or the wheel.
+    TouchArea { scroll-event(e) => { return accept; } }
+
+    keys := FocusScope {
+        accessible-role: text;
+        accessible-label: root.status + (Comparing.current >= 0 && Comparing.current < root.count
+            ? " " + Comparing.said(Comparing.rows[Comparing.current]) : "") + " " + root.limits;
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                Comparing.close();
+                root.done();
+                return accept;
+            }
+            if e.modifiers.control || e.modifiers.alt || e.modifiers.meta { return reject; }
+            if e.text == Key.DownArrow || (e.text == Key.F3 && !e.modifiers.shift) {
+                Comparing.step(1);
+                return accept;
+            }
+            if e.text == Key.UpArrow || e.text == Key.F3 {
+                Comparing.step(-1);
+                return accept;
+            }
+            if e.text == Key.PageDown || e.text == Key.PageUp {
+                left.turn(e.text == Key.PageDown ? 1 : -1);
+                right.turn(e.text == Key.PageDown ? 1 : -1);
+                return accept;
+            }
+            return reject;
+        }
+    }
+    init => { keys.focus(); }
+    private property <bool> locked: Comparing.locked;
+    changed locked => { if !self.locked { keys.focus(); } }
+
+    VerticalLayout {
+        Rectangle {
+            height: 48px;
+            background: Tokens.base;
+            Across {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: NavIcons.previous;
+                        directional: true;
+                        text: Tokens.rtl ? "التغيير السابق" : "Previous change";
+                        enabled: root.count > 0;
+                        clicked => { Comparing.step(-1); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: NavIcons.next;
+                        directional: true;
+                        text: Tokens.rtl ? "التغيير التالي" : "Next change";
+                        enabled: root.count > 0;
+                        clicked => { Comparing.step(1); }
+                    }
+                }
+                Line {
+                    text: root.status;
+                    font-weight: 600;
+                    accessible-role: none;
+                }
+                Line {
+                    text: root.limits;
+                    color: Tokens.ink-body;
+                    font-size: 11px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    accessible-role: none;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: CompareIcons.swap;
+                        text: Tokens.rtl ? "تبديل القديم والجديد" : "Swap old and new";
+                        enabled: !Comparing.busy && !Comparing.locked && Comparing.problem == "";
+                        clicked => { Comparing.swap(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: AppIcons.import;
+                        text: Tokens.rtl ? "اختيار ملف آخر" : "Choose another file";
+                        clicked => { Comparing.pick(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: AppIcons.close;
+                        text: Tokens.rtl ? "إغلاق المقارنة" : "Close the comparison";
+                        clicked => {
+                            Comparing.close();
+                            root.done();
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Tokens.border-card; }
+        if Comparing.locked: ask := Rectangle {
+            height: 46px;
+            background: Tokens.surface;
+            function open() {
+                if secret.text != "" { Comparing.unlock(secret.text); }
+            }
+            Across {
+                padding: 8px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: start;
+                secret := Secret {
+                    place: 15;
+                    width: 240px;
+                    label: Tokens.rtl ? "كلمة مرور الملف الآخر" : "Password of the other file";
+                    accepted => { ask.open(); }
+                }
+                IconLabelButton {
+                    icon: AppIcons.check;
+                    label: Tokens.rtl ? "فتح" : "Open";
+                    primary: true;
+                    enabled: secret.text != "";
+                    clicked => { ask.open(); }
+                }
+                if Comparing.wrong: Line {
+                    text: Tokens.rtl ? "كلمة المرور غير صحيحة." : "That password is wrong.";
+                    color: Tokens.err-ink;
+                    accessible-role: text;
+                }
+            }
+            init => { secret.focus(); }
+        }
+        Across {
+            vertical-stretch: 1;
+            left := Column {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                side: 0;
+                file: Comparing.old;
+                invert: root.invert;
+                paper: root.paper;
+                dpr: root.dpr;
+            }
+            Rectangle { width: 1px; background: Tokens.border-card; }
+            right := Column {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                min-width: 0px;
+                side: 1;
+                file: Comparing.new;
+                invert: root.invert;
+                paper: root.paper;
+                dpr: root.dpr;
+            }
+            if root.listed: Rectangle {
+                width: 1px;
+                background: Tokens.border-card;
+            }
+            if root.listed: Rectangle {
+                width: 280px;
+                background: Tokens.panel;
+                private property <int> jumps: Comparing.jumps;
+                changed jumps => {
+                    let top = Comparing.current * root.row-tall;
+                    if -list.content-y > top || -list.content-y + list.height < top + root.row-tall {
+                        list.content-y = -max(0px, min(top - list.height / 3, root.count * root.row-tall - list.height));
+                    }
+                }
+                list := ListView {
+                    width: 100%;
+                    height: 100%;
+                    for change[i] in Comparing.rows: Rectangle {
+                        private property <bool> chosen: i == Comparing.current;
+                        height: root.row-tall;
+                        width: list.width;
+                        background: self.chosen ? Tokens.accent-soft : touch.has-hover ? Tokens.surface : transparent;
+                        accessible-role: button;
+                        accessible-label: Comparing.said(change);
+                        accessible-action-default => { Comparing.show(i); }
+                        Rectangle {
+                            x: Tokens.rtl ? parent.width - self.width : 0px;
+                            width: 3px;
+                            background: Comparing.color-of(change.kind);
+                        }
+                        VerticalLayout {
+                            padding: 6px;
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            alignment: center;
+                            spacing: 2px;
+                            Line {
+                                text: Comparing.kind-name(change) + " · " + Comparing.page-name(change);
+                                font-size: 11px;
+                                color: Tokens.ink-body;
+                                accessible-role: none;
+                            }
+                            if !change.picture: Line {
+                                text: Comparing.words(change);
+                                accessible-role: none;
+                            }
+                        }
+                        touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                Comparing.show(i);
+                                keys.focus();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

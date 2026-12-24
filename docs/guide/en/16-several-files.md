@@ -30,6 +30,28 @@ With one file open there is no such button. Press <kbd>Ctrl+K</kbd> and run **Op
 
 A window that opened for a PDF you double-clicked leaves the list alone, unless you turn this on there.
 
+## Compare two files
+
+See what changed between two versions of a file.
+
+1. Open the new version.
+2. Click **Compare with another file** in the toolbar, or press <kbd>Ctrl+K</kbd> and run it. In a narrow window only the command is there.
+3. Choose the old version. If it has a password, type it in the bar.
+
+The old file is on one side and the new one on the other. What was added is green, what was removed is red, and what is different is orange. A list beside them names each change with its page. The list is hidden when the window is narrow.
+
+- Press <kbd>↓</kbd> and <kbd>↑</kbd>, or click **Next change** and **Previous change**, to go from one to the next. Both files move there.
+- <kbd>PgDn</kbd> and <kbd>PgUp</kbd> move both files.
+- **Swap old and new** turns it round.
+- <kbd>Esc</kbd> closes the comparison. It does not change either file.
+
+Changes that you have not saved count too. To see them, compare the file with itself: the old side is what is saved.
+
+Wathaeq compares the words, not the page they are on. A new page or a longer paragraph does not turn everything after it into a change. Page numbers at the top or bottom of the pages do not count.
+
+- Pages without text, such as scans, are compared as pictures. So are pictures on pages where every word is the same.
+- Another font, size or color of the same words is not shown as a change. A sentence that moved is shown as removed in one place and added in the other.
+
 ## Save beside another file
 
 A file that is open in another tab is never written over. If you opened the edited copy of a file beside it, the next save makes another copy.
