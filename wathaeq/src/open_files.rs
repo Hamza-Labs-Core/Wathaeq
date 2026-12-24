@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wathaeq_core::write_atomic;
 use wathaeq_slint::update::{default_managed_install_dir, safe_default_output_dir};
-use wathaeq_slint::{TabSet, Tabs, ViewerWindow};
+use wathaeq_slint::{Comparing, TabSet, Tabs, ViewerWindow};
 
 /// More than this would not fit a row of tabs anyway.
 const MOST: usize = 50;
@@ -54,6 +54,27 @@ fn pick_pages(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>, range: SharedString,
         if tabs.path().is_some_and(|now| now == document) {
             let files = files.iter().map(|file| file.path().to_path_buf());
             tabs.add_files(files.collect(), &range, usize::try_from(at).ok());
+        }
+    });
+}
+
+/// Ask which file to compare the one that is showing with.
+fn pick_to_compare(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
+    let Some(win) = weak.upgrade() else { return };
+    let title = if win.get_rtl() {
+        "اختيار الملف القديم"
+    } else {
+        "Choose the old file"
+    };
+    let dialog = rfd::AsyncFileDialog::new()
+        .set_parent(&win.window().window_handle())
+        .set_title(title)
+        .add_filter("PDF", &["pdf"])
+        .pick_file();
+    let tabs = Rc::clone(tabs);
+    let _ = slint::spawn_local(async move {
+        if let Some(file) = dialog.await {
+            tabs.compare(file.path().to_path_buf());
         }
     });
 }
@@ -120,6 +141,10 @@ pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
     ui.set_can_save_as(true);
     let (w, t) = (weak.clone(), Rc::clone(tabs));
     ui.on_save_as(move || save_as(&w, &t));
+    let ui_compare = win.global::<Comparing>();
+    ui_compare.set_available(true);
+    let (w, t) = (weak.clone(), Rc::clone(tabs));
+    ui_compare.on_pick(move || pick_to_compare(&w, &t));
     let (w, t) = (weak.clone(), Rc::clone(tabs));
     ui.on_pick_pages(move |range, at| pick_pages(&w, &t, range, at));
     tabs.take_drops();
