@@ -6,8 +6,12 @@
 A small window of another program offers the files through the drag and drop of the system: OLE on
 Windows, AppKit on macOS, XDND on Linux with X11. The pointer of the system presses there, moves
 over Wathaeq and lets go. Two files dropped in the reader must open; two files dropped between the
-first and the second page card must go in there. What came of it is read from the file that Ctrl+S
-writes, and the pictures of the screen show whether the line was where the pointer was.
+first and the second page card must go in there, as one change that one Undo takes back. What came
+of it is read from the file that Ctrl+S writes, and the pictures of the screen show whether the line
+was where the pointer was.
+
+Before that, what is typed in a field must go on in it after the help window was open: the filter
+for the events of the window serves both.
 """
 import subprocess
 import sys
@@ -83,8 +87,10 @@ class Windows:
             self.key(ord(c.upper()))
             time.sleep(0.03)
 
-    def enter(self):
-        self.key(0x0D)
+    KEYS = {"Return": 0x0D, "F1": 0x70, "Escape": 0x1B}
+
+    def named(self, name):
+        self.key(self.KEYS[name])
 
     def shot(self, file):
         from PIL import ImageGrab
@@ -146,8 +152,10 @@ class Mac:
             self.key(self.CODES[c])
             time.sleep(0.03)
 
-    def enter(self):
-        self.key(36)
+    KEYS = {"Return": 36, "F1": 122, "Escape": 53}
+
+    def named(self, name):
+        self.key(self.KEYS[name])
 
     def shot(self, file):
         subprocess.run(["screencapture", "-x", str(file)], check=True)
@@ -179,8 +187,8 @@ class Linux:
     def write(self, text):
         self.run("type", "--delay", 30, text)
 
-    def enter(self):
-        self.run("key", "Return")
+    def named(self, name):
+        self.run("key", name)
 
     def shot(self, file):
         subprocess.run(["import", "-window", "root", str(file)], check=True)
@@ -272,6 +280,51 @@ def line(before, after):
     return None
 
 
+def different(one, two):
+    """How many dots differ."""
+    return ImageChops.difference(one, two).convert("L").point(lambda v: 255 * (v > 24)).histogram()[255]
+
+
+def field(view, click, shot):
+    """Letters typed after the help window was open go on in the field."""
+    def bar(name):
+        picture = shot(name)
+        scale = picture.width / SCREEN
+        return picture.crop([int(v * scale) for v in (LEFT, TOP, LEFT + WIDE, TOP + 160)])
+
+    click()
+    view.press("f")
+    time.sleep(0.5)
+    empty = bar("f1-empty")
+    view.write("ab")
+    time.sleep(0.5)
+    short = bar("f2-short")
+    view.write("c")
+    time.sleep(0.5)
+    wanted = bar("f3-wanted")
+    check("the field shows what is typed", different(empty, short) > 20 and different(short, wanted) > 5)
+    view.press("a")
+    view.write("ab")
+    time.sleep(0.5)
+    before = shot("f4-before-help")
+    view.named("F1")
+    time.sleep(3)
+    check("the help window opens", different(before, shot("f5-help")) > 20000)
+    view.named("Escape")
+    time.sleep(2)
+    check("the help window closes", different(before, shot("f6-after-help")) < 5000)
+    view.write("c")
+    time.sleep(0.3)
+    least = None
+    for _ in range(12):  # The line in the field blinks.
+        now = different(wanted, bar("f7-after"))
+        least = now if least is None else min(least, now)
+        if not least:
+            break
+        time.sleep(0.17)
+    check("the next letter is in the field", least == 0, f"{least} dots differ")
+
+
 def main():
     global SCREEN
     app, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
@@ -308,12 +361,6 @@ def main():
             SCREEN = view.q.CGDisplayBounds(view.q.CGMainDisplayID()).size.width
         print(f"note: the screen is {SCREEN} wide, the picture {first.width}")
 
-        # In the reader both files open, and the last one is showing.
-        drag = Drag(view, readers)
-        drag.to(400, 400)
-        shot("2-over-the-reader")
-        drag.drop()
-
         def click():
             """Give the window the keyboard, at a place where nothing happens."""
             view.move(250, 620)
@@ -321,13 +368,21 @@ def main():
             view.button(False)
             time.sleep(0.5)
 
+        field(view, click, shot)
+
+        # In the reader both files open, and the last one is showing.
+        drag = Drag(view, readers)
+        drag.to(400, 400)
+        shot("2-over-the-reader")
+        drag.drop()
+
         click()
         view.press("k")
         time.sleep(1)
         view.write("organize mode")
         time.sleep(1)
         shot("3-command")
-        view.enter()
+        view.named("Return")
         time.sleep(2)
         before = shot("4-page-grid")
 
@@ -353,6 +408,15 @@ def main():
             check("the next line is one page on", now is not None and abs(now - start - STEP) <= 4, f"{start} -> {now}")
         drag.drop()
         shot("8-dropped")
+        # One Undo takes both files out again, so that only the next ones are in the saved file.
+        click()
+        view.press("z")
+        time.sleep(1.5)
+        shot("8-undone")
+        drag = Drag(view, added)
+        drag.to(start + STEP, y)
+        drag.drop()
+        shot("8-dropped-again")
         click()
         view.press("s")
         time.sleep(4)

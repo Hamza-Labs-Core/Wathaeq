@@ -36,6 +36,9 @@ pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub use parts::PartsWriter;
 pub use save_as::{save_target, SaveTarget};
+#[cfg(feature = "winit")]
+#[doc(hidden)]
+pub use shared::window_event;
 pub use shared::{in_arabic, start_settings};
 pub use tabs::TabSet;
 pub mod update;

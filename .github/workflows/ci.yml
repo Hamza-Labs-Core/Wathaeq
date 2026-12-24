@@ -32,16 +32,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -j 4
-      # The app as it is now: the tests build it again with other features.
-      - name: Keep the app for the drag below
-        shell: bash
-        run: |
-          mkdir "$RUNNER_TEMP/app"
-          cp target/release/wathaeq "$RUNNER_TEMP/app/" || cp target/release/wathaeq.exe "$RUNNER_TEMP/app/"
-      - run: cargo test --release --locked -j 4 --no-fail-fast
       # Another program offers real files, and the pointer of the system drags them over the window.
       - name: Drag files from another program onto the window
-        if: ${{ !cancelled() }}
         timeout-minutes: 10
         shell: bash
         env:
@@ -50,17 +42,17 @@ jobs:
           case "$RUNNER_OS" in
             Windows)
               python -m pip install -q pillow==13.0.0
-              python .github/drag/drag.py "$RUNNER_TEMP/app/wathaeq.exe" "$RUNNER_TEMP/drag" ;;
+              python .github/drag/drag.py "target/release/wathaeq.exe" "$RUNNER_TEMP/drag" ;;
             macOS)
               python3 -m venv "$RUNNER_TEMP/drag-python"
               "$RUNNER_TEMP/drag-python/bin/pip" install -q pillow==13.0.0 pyobjc-framework-Cocoa==13.1 \
                 pyobjc-framework-Quartz==13.1 pyobjc-framework-ApplicationServices==13.1
-              "$RUNNER_TEMP/drag-python/bin/python" .github/drag/drag.py "$RUNNER_TEMP/app/wathaeq" "$RUNNER_TEMP/drag" ;;
+              "$RUNNER_TEMP/drag-python/bin/python" .github/drag/drag.py "target/release/wathaeq" "$RUNNER_TEMP/drag" ;;
             Linux)
               sudo apt-get install -y xvfb openbox xdotool imagemagick dbus python3-pil python3-gi gir1.2-gtk-3.0
               env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" bash -c '
                 openbox & sleep 2
-                /usr/bin/python3 .github/drag/drag.py "$RUNNER_TEMP/app/wathaeq" "$RUNNER_TEMP/drag"' ;;
+                /usr/bin/python3 .github/drag/drag.py "target/release/wathaeq" "$RUNNER_TEMP/drag"' ;;
           esac
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
@@ -68,6 +60,8 @@ jobs:
           name: drag-${{ runner.os }}
           path: ${{ runner.temp }}/drag
           if-no-files-found: warn
+      - run: cargo test --release --locked -j 4 --no-fail-fast
+        if: ${{ !cancelled() }}
       - name: Compare cold white and Graphite renders
         if: ${{ !cancelled() }}
         env:

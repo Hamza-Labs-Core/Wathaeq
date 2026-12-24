@@ -122,8 +122,7 @@ pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
     ui.on_save_as(move || save_as(&w, &t));
     let (w, t) = (weak.clone(), Rc::clone(tabs));
     ui.on_pick_pages(move |range, at| pick_pages(&w, &t, range, at));
-    let t = Rc::clone(tabs);
-    maktab_kit::drops::install(win, move |_, drag| t.drag(drag));
+    tabs.take_drops();
     let tabs = Rc::clone(tabs);
     ui.on_pick(move || pick(&weak, &tabs));
 }

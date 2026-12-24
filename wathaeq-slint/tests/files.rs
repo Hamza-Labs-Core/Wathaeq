@@ -7,7 +7,9 @@ use maktab_kit::drops::Drag;
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
-use wathaeq_slint::{Dropping, TabSet, Tabs, ViewerWindow};
+use wathaeq_slint::{CloseQuestion, Dropping, TabSet, Tabs, ViewerWindow};
+#[cfg(feature = "winit")]
+use wathaeq_slint::Typing;
 
 struct Folder(PathBuf);
 impl Drop for Folder {
@@ -210,6 +212,55 @@ fn files_dropped_in_the_reader_open_as_tabs() {
         assert_eq!(words(&ui), ["two"]);
         let said = ui.get_error_text();
         assert!(said.contains("Broken.pdf") && !said.contains("One.pdf"), "{said}");
+    });
+}
+
+#[test]
+fn files_dropped_behind_a_question_are_left_alone() {
+    on_ui_thread(|| {
+        let folder = Folder::new("question");
+        let (ui, tabs) = grid(&folder, false, &["one", "two"]);
+        let new = folder.pdf("new.pdf", &["new"]);
+        let there = Some(before(&ui, 2));
+        let link = |text: &str| ui.set_pending_link_url(text.into());
+        let close = |open| ui.global::<CloseQuestion>().set_open(open);
+        link("https://example.com/");
+        tabs.drag(Drag::Over(there));
+        assert!(!ui.global::<Dropping>().get_over());
+        tabs.drag(Drag::Dropped(vec![new.clone()], there));
+        link("");
+        close(true);
+        tabs.drag(Drag::Dropped(vec![new.clone()], there));
+        close(false);
+        assert_eq!(words(&ui), ["one", "two"]);
+        assert_eq!(titles(&ui), ["Book.pdf"]);
+        tabs.drag(Drag::Dropped(vec![new], there));
+        assert_eq!(words(&ui), ["one", "new", "two"]);
+    });
+}
+
+/// The window has one filter for its events, for the fields and for dropped files.
+#[cfg(feature = "winit")]
+#[test]
+fn an_event_of_the_window_reaches_the_fields_and_the_drops() {
+    use maktab_kit::drops::Listener;
+    use slint::winit_030::winit::event::WindowEvent;
+    on_ui_thread(|| {
+        let (ui, _tabs, _, _) = common::tabbed(false);
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&told);
+        let drops = Listener::new(&ui, move |_, drag| sink.borrow_mut().push(drag));
+        let hear = |event| wathaeq_slint::window_event(&ui, &drops, &event);
+        let active = || ui.global::<Typing>().get_active();
+        assert!(active());
+        hear(WindowEvent::Focused(false));
+        assert!(!active());
+        hear(WindowEvent::DroppedFile("one.pdf".into()));
+        assert!(!active());
+        hear(WindowEvent::Focused(true));
+        assert!(active());
+        common::wait_until("drop", || !told.borrow().is_empty());
+        assert_eq!(*told.borrow(), [Drag::Dropped(vec!["one.pdf".into()], None)]);
     });
 }
 

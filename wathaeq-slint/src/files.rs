@@ -3,8 +3,8 @@
 //! between the pages, or put on the merge list.
 
 use super::{
-    parse_page_list_ordered, read_bounded_local_file, Dropping, MergeQueueItem, Session, TabSet,
-    ViewerWindow,
+    parse_page_list_ordered, read_bounded_local_file, CloseQuestion, Dropping, ExportQuestion,
+    MergeQueueItem, Redacting, Session, TabSet, ViewerWindow,
 };
 use maktab_kit::drops::Drag;
 use slint::{ComponentHandle, LogicalPosition};
@@ -164,18 +164,28 @@ impl TabSet {
         win.invoke_organize_add_files(range.into(), at.map_or(-1, |at| at as i32));
     }
 
+    /// Let people drop files on the window.
+    #[cfg(feature = "winit")]
+    pub fn take_drops(self: &Rc<Self>) {
+        if let Some(win) = self.window() {
+            let tabs = Rc::clone(self);
+            crate::shared::listen(&win, move |_, drag| tabs.drag(drag));
+        }
+    }
+
     /// Files are dragged over the window or let go on it.
     pub fn drag(self: &Rc<Self>, drag: Drag) {
         let Some(win) = self.window() else { return };
+        // Nothing changes while an update is being installed, or behind a question.
+        let closed = self.installing() || asking(&win);
         let ui = win.global::<Dropping>();
         match drag {
-            // Nothing can change while an update is being installed.
-            Drag::Over(at) if !self.installing() => over(&win, at),
+            Drag::Over(at) if !closed => over(&win, at),
             Drag::Over(_) | Drag::Left => ui.set_over(false),
             Drag::Dropped(paths, at) => {
                 over(&win, at);
                 ui.set_over(false);
-                if self.installing() {
+                if closed {
                     return;
                 }
                 match usize::try_from(ui.get_page()) {
@@ -185,6 +195,14 @@ impl TabSet {
             }
         }
     }
+}
+
+/// A question or a report waits for an answer.
+fn asking(win: &ViewerWindow) -> bool {
+    win.global::<CloseQuestion>().get_open()
+        || win.global::<ExportQuestion>().get_open()
+        || !win.global::<Redacting>().get_report().is_empty()
+        || !win.get_pending_link_url().is_empty()
 }
 
 fn over(win: &ViewerWindow, at: Option<LogicalPosition>) {
