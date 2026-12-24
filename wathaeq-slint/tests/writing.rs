@@ -7,9 +7,9 @@ use slint::{
     platform::{Key, WindowEvent},
     ComponentHandle,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use wathaeq_core::{EditSession, Limits, Mark};
-use wathaeq_slint::{Markup, Redacting, Signing, ViewerWindow, Writing};
+use wathaeq_slint::{Markup, PartsWriter, Redacting, Signing, ViewerWindow, Writing};
 
 fn agreement(rtl: bool) -> Vec<u8> {
     let lang = if rtl { "ar" } else { "en" };
@@ -36,6 +36,24 @@ fn typed(bytes: &[u8]) -> Vec<Mark> {
     marks
 }
 
+/// Blacking out is offered where a new file can be written. None is written here.
+struct Nowhere;
+impl PartsWriter for Nowhere {
+    fn extracted(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn redacted(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn folder(&self, _: &Path) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn part(&self, _: &Path, _: &str, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn abandon(&self, _: &Path, _: &[String]) {}
+}
+
 const FIELD: &str = "Text on the page";
 const FRAME: &str =
     "Text on the page. Enter edits it, arrow keys move it, plus and minus resize it, Delete removes it.";
@@ -47,7 +65,10 @@ fn text_is_typed_where_the_page_is_clicked_and_changed_with_keys() {
         let (typing, frame) = (ui.global::<Writing>(), ui.global::<Signing>());
         click(ui.window(), "Type text");
         assert_eq!(ui.global::<Markup>().get_tool(), 6);
-        let (x, y) = find(ui.window(), "Page 1").unwrap();
+        // Screen readers hear more of the page once its text was read.
+        let (x, y) = find(ui.window(), "Page 1")
+            .or_else(|| find(ui.window(), "Page 1, its text is still being read"))
+            .unwrap();
         tap(ui.window(), (x - 80., y));
         settle(ui.window());
         assert!(typing.get_open() && ui.global::<Markup>().get_tool() == 0);
@@ -142,7 +163,16 @@ fn a_save_takes_what_is_being_typed_and_waits_for_a_letter_the_font_lacks() {
 #[test]
 fn blacking_out_begins_after_the_typed_words_are_on_the_page() {
     on_ui_thread(|| {
-        let (ui, _) = open(false);
+        let folder = std::env::temp_dir().join(format!("wathaeq-type-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("agreement.pdf");
+        std::fs::write(&file, agreement(false)).unwrap();
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.set_parts_writer(std::sync::Arc::new(Nowhere));
+        tabs.open(file);
+        ui.global::<Markup>().set_open(true);
+        settle(ui.window());
+        let _ = std::fs::remove_dir_all(&folder);
         let (typing, black_out) = (ui.global::<Writing>(), ui.global::<Redacting>());
         typing.invoke_begin(0, 100., 100.);
         settle(ui.window());
