@@ -171,11 +171,20 @@ fn there_is_a_copy_also_when_saving_is_refused() {
 /// What 0.1.36 kept of a file with two pages: another file was merged in, a page was turned,
 /// numbers and labels were added, and a line was highlighted.
 const FROM_0_1_36: &[u8] = include_bytes!("data/recovery-1.unsaved");
+/// The same changes as 0.1.38 keeps them. It was made out of the older copy by hand, with the
+/// place for changed titles, which is empty.
+const FROM_0_1_38: &[u8] = include_bytes!("data/recovery-2.unsaved");
 
 /// An update must not cost anyone the changes that an older version kept.
 #[test]
 fn copies_of_older_versions_come_back() {
-    let mut new = back(FROM_0_1_36, None).unwrap();
+    for copy in [FROM_0_1_36, FROM_0_1_38] {
+        comes_back(copy);
+    }
+}
+
+fn comes_back(copy: &[u8]) {
+    let mut new = back(copy, None).unwrap();
     assert!(new.is_dirty() && !new.can_undo());
     assert_eq!((new.page_count(), new.overlays().len()), (3, 1));
     assert_eq!(new.marks().0.len(), 1);
@@ -202,6 +211,7 @@ fn a_copy_of_a_newer_version_is_known_by_its_beginning() {
     let mut copy = edit.recovery_bytes(None).unwrap();
     assert!(!EditSession::is_newer_recovery(&copy));
     assert!(!EditSession::is_newer_recovery(FROM_0_1_36));
+    assert!(!EditSession::is_newer_recovery(FROM_0_1_38));
     copy[16..20].copy_from_slice(&50u32.to_le_bytes());
     assert!(EditSession::is_newer_recovery(&copy[..64]));
     assert!(!EditSession::is_newer_recovery(&copy[..18]));

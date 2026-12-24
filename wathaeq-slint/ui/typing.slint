@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit } from "text-box.slint";
 
 // Where someone is typing. A question about a web address takes the keys and gives them back here.
 export global Typing {
@@ -28,7 +28,7 @@ export global Typing {
 }
 
 // A field that gets the keys back. Each has a number of its own: 1 to 19 are in viewer.slint,
-// forms.slint, markup.slint and sign.slint, 20 to 39 in parts.slint, 40 on in protect.slint.
+// forms.slint, markup.slint, sign.slint and writing.slint, 20 to 39 in parts.slint, 40 on in protect.slint.
 export component KeptEdit inherits LineEdit {
     in property <int> place;
     private property <int> again: Typing.again;

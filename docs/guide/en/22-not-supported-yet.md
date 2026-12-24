@@ -4,7 +4,7 @@ These things do not work in this version of Wathaeq.
 
 ## The text of a page
 
-- **Change, add or remove the text of a page.** Wathaeq reads text and copies it. It has no tool to write on a page.
+- **Change or remove the text that is in a page.** You can [type new text on a page](13-highlights-and-notes.md#type-text-on-a-page), but the text that was there stays as it is.
 - **Replace.** The search finds text. There is no Replace.
 - **Totals in a form.** You can [fill in a form](14-fill-in-a-form.md), but Wathaeq does not work out its totals.
 - **Drawings.** You cannot draw on a page. You can add [highlights and notes](13-highlights-and-notes.md).

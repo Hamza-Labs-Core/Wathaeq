@@ -3,6 +3,7 @@
 // Built from the Wathaeq warm paper-and-ink design system (light & dark, EN LTR & AR RTL).
 
 import { ListView, Palette, ScrollView } from "std-widgets.slint";
+import { Secret } from "secret.slint";
 import { Slide } from "slide.slint";
 import { KeptEdit, Typing } from "typing.slint";
 import { Across } from "across.slint";
@@ -21,8 +22,10 @@ import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
 import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
+import { TypeField, Writing } from "writing.slint";
 import { RecentList } from "recent.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
+import { Dropping, DropNote } from "drop.slint";
 import { RedactBar, RedactMark, RedactReport, Redacting } from "redact.slint";
 import { Bookmarks, OutlineEntry, OutlinePane } from "bookmarks.slint";
 import { Places, PageBox } from "places.slint";
@@ -278,6 +281,8 @@ export component WathaeqViewer inherits Rectangle {
     private property <string> applied-bates-prefix: "DOC-";
     private property <string> applied-label-prefix: "";
     private property <string> applied-insert-source-path: "";
+    // The files to insert come from the dialog of the system.
+    private property <bool> chooses: root.can-open && root.insert-source-path == "";
     private property <string> applied-insert-page-range: "";
     private property <string> applied-select-range-text: "";
     out property <bool> range-edit-dirty:
@@ -302,6 +307,9 @@ export component WathaeqViewer inherits Rectangle {
     // Password unlock & safe link confirmation states
     in-out property <bool> password-required: false;
     in property <string> password-error: "";
+    private property <bool> password-typed;
+    // Someone is typing the password of the file.
+    out property <bool> password-started: root.password-required && root.password-typed;
     in-out property <string> pending-link-url <=> Typing.address;
     in property <string> pending-link-host: "";
     in property <bool> pending-link-warning: false;
@@ -382,6 +390,8 @@ export component WathaeqViewer inherits Rectangle {
     // The host lets people choose files to open.
     in property <bool> can-open: false;
     callback open-file();
+    // Choose files to insert in front of a page, or for the merge list (-1), with a page range.
+    callback choose-files(string, int);
     // The host can ask for a name and a folder to save to.
     in property <bool> can-save-as: false;
     callback save-as();
@@ -398,6 +408,8 @@ export component WathaeqViewer inherits Rectangle {
     callback organize-insert-blank();
     callback organize-insert-from-file(string, string, int);
     callback organize-merge-add(string, string);
+    // The same for the files that were chosen or dropped.
+    callback organize-add-files(string, int);
     callback organize-merge-move(int, int);
     callback organize-merge-remove(int);
     callback organize-merge-apply();
@@ -449,6 +461,9 @@ export component WathaeqViewer inherits Rectangle {
     private property <int> grid-cols: root.compact ? 2 : 4;
     private property <length> card-w: 176px;
     private property <length> card-h: 248px;
+    // Where the page grid is scrolled to, and where dragged files scroll it.
+    private property <length> grid-y;
+    private property <length> grid-to;
     private property <float> dpr: 1px / 1phx;
     private property <bool> shift-held: false;
     private property <bool> ctrl-held: false;
@@ -594,7 +609,10 @@ export component WathaeqViewer inherits Rectangle {
         root.rtl-changed(root.rtl);
     }
     changed rotation => {
+        let typing = Writing.open;
         root.rotate-changed(root.rotation);
+        // The field with the keyboard is gone.
+        if typing && !Writing.open { keys.focus(); }
     }
     changed invert-paper => {
         root.invert-changed(root.invert-paper);
@@ -616,6 +634,9 @@ export component WathaeqViewer inherits Rectangle {
 
     // The pages can change from here on, so a name being written goes to its title first.
     function organize() {
+        // Words that can't go onto their page yet keep the page where it is.
+        Writing.finish(false);
+        if Writing.open { return; }
         Bookmarks.settle(true);
         root.organize-mode = true;
     }
@@ -741,6 +762,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "underline" { root.mark(2); }
         else if id == "strike" { root.mark(3); }
         else if id == "note" { root.mark(4); }
+        else if id == "text" { root.type-here(); }
         else if id == "sign" { root.sign(); }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
         else if id == "password" { root.security-popover-open = false; Protecting.start(); }
@@ -752,9 +774,9 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "save" { root.organize-save(root.save-compact, root.allow-decrypt-save); }
         else if id == "undo" { root.organize-undo(); }
         else if id == "redo" { root.organize-redo(); }
-        else if id == "inspector" { root.organize(); root.inspector-open = !root.inspector-open; }
-        else if id == "page-numbers" { root.organize(); root.inspector-open = true; Numbering.wanted = 1; }
-        else if id == "split" { root.organize(); root.inspector-open = true; Splitting.wanted = 1; }
+        else if id == "inspector" { root.organize(); if root.organize-mode { root.inspector-open = !root.inspector-open; } }
+        else if id == "page-numbers" { root.organize(); if root.organize-mode { root.inspector-open = true; Numbering.wanted = 1; } }
+        else if id == "split" { root.organize(); if root.organize-mode { root.inspector-open = true; Splitting.wanted = 1; } }
         else if id == "save-mode" { root.save-compact = !root.save-compact; }
         else if id == "insert-blank" { root.organize-insert-blank(); }
         else if id == "delete-pages" { root.organize-delete(); }
@@ -816,6 +838,32 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    // Files are dragged over this place in the window. In the page grid they go between two pages,
+    // and near its upper and lower edge it scrolls.
+    public function drag-over(x: length, y: length) {
+        let across = x - area.absolute-position.x - (root.rtl ? root.inspector-w : 0px);
+        let down = y - area.absolute-position.y;
+        let wide = area.width - root.inspector-w;
+        let count = root.organizer-cards.length;
+        Dropping.page = -1;
+        if root.organize-mode && count > 0 && across >= 0 && across <= wide && down >= 0 && down <= area.height {
+            let start = root.rtl ? wide - across : across;
+            let row = clamp(floor((down - root.grid-y - 48px) / (root.card-h + 24px)), 0,
+                ceil(count / root.grid-cols) - 1);
+            let col = clamp(round((start - 14px) / (root.card-w + 20px)), 0,
+                min(root.grid-cols, count - row * root.grid-cols));
+            Dropping.row = row;
+            Dropping.col = col;
+            Dropping.page = row * root.grid-cols + col;
+            Dropping.at-end = Dropping.page >= count;
+            if down < 48px {
+                root.grid-to = root.grid-y + 14px;
+            } else if down > area.height - 48px {
+                root.grid-to = root.grid-y - 14px;
+            }
+        }
+    }
+
     function toggle-comments() {
         if Markup.open { Markup.commit(); }
         Markup.tool = 0;
@@ -832,9 +880,21 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    // Type on this page, in the middle of what is shown of it.
+    function type-here() {
+        if !Markup.available || root.pages == 0 || root.update-installing || root.organize-mode { return; }
+        Markup.open = true;
+        Markup.tool = 0;
+        let page = max(0, min(root.pages - 1, root.current-page - 1));
+        Writing.begin(page, -1, root.middle-of(page));
+    }
+
     // Choose what to black out in a copy.
     function redact() {
         if root.pages == 0 || root.update-installing { return; }
+        // Typed words go onto the page first, so that a mark can cover them.
+        Writing.finish(false);
+        if Writing.open { return; }
         root.organize-mode = false;
         Signing.open = false;
         Redacting.start();
@@ -852,14 +912,19 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
-    // Put the signature in the middle of what is seen of the current page.
-    function add-signature() {
-        let page = max(0, min(root.pages - 1, root.current-page - 1));
+    // The middle of what is seen of a page, from its top.
+    function middle-of(page: int) -> float {
         let top = root.single-page-mode ? 0px : root.page-top(page);
         let tall = root.page-height(page) * root.scale * 1px;
         let from = max(0px, -book.content-y - top);
         let to = min(tall, -book.content-y - top + book.height);
-        Signing.add(page, (from + max(from, to)) / 2 / 1px / root.scale);
+        return (from + max(from, to)) / 2 / 1px / root.scale;
+    }
+
+    // Put the signature in the middle of what is seen of the current page.
+    function add-signature() {
+        let page = max(0, min(root.pages - 1, root.current-page - 1));
+        Signing.add(page, root.middle-of(page));
     }
 
     function step-rotation(ccw: bool) {
@@ -1655,6 +1720,7 @@ export component WathaeqViewer inherits Rectangle {
             undo => { root.organize-undo(); }
             redo => { root.organize-redo(); }
             signing: Signing.open;
+            text-selected: Signing.placed && Signing.text;
             sign => { root.sign(); }
             redact => { root.redact(); }
         }
@@ -1922,7 +1988,7 @@ export component WathaeqViewer inherits Rectangle {
                                     self.down-y = self.mouse-y;
                                     self.extending = e.modifiers.shift && !self.marking;
                                     root.current-page = page-idx + 1;
-                                    self.boxing = self.marking && Markup.tool != 4
+                                    self.boxing = self.marking && Markup.tool != 4 && Markup.tool != 6
                                         && !Markup.on-text(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
                                     root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, self.extending);
                                 } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging {
@@ -1930,6 +1996,9 @@ export component WathaeqViewer inherits Rectangle {
                                     if self.marking {
                                         if Markup.tool == 4 {
                                             Markup.place-note(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
+                                        } else if Markup.tool == 6 {
+                                            Markup.tool = 0;
+                                            Writing.begin(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
                                         } else if self.boxing {
                                             self.boxing = false;
                                             if Markup.tool == 5 {
@@ -1959,7 +2028,7 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
                             moved => {
-                                if self.dragging && !self.boxing && !(self.marking && Markup.tool == 4) {
+                                if self.dragging && !self.boxing && !(self.marking && (Markup.tool == 4 || Markup.tool == 6)) {
                                     if self.mouse-y >= 0 && self.mouse-y <= self.height
                                         && (!PageLayout.two || (self.mouse-x >= 0 && self.mouse-x <= self.width))
                                     {
@@ -2021,7 +2090,16 @@ export component WathaeqViewer inherits Rectangle {
                             }
                         }
 
-                        if Signing.placed && Signing.page == page-idx: SignFrame {
+                        if Writing.open && Writing.page == page-idx: TypeField {
+                            rtl: root.rtl;
+                            enabled: !root.update-installing;
+                            night: root.invert-paper || PageView.active > 0;
+                            scale: root.scale;
+                            tall: parent.height;
+                            done => { keys.focus(); }
+                        }
+
+                        if Signing.placed && !Writing.open && Signing.page == page-idx: SignFrame {
                             width: 100%;
                             height: 100%;
                             rtl: root.rtl;
@@ -2422,6 +2500,24 @@ export component WathaeqViewer inherits Rectangle {
                         ? 0
                         : ceil(root.organizer-cards.length / root.grid-cols)) * (root.card-h + 24px)
                 );
+                private property <length> to: root.grid-to;
+                init => { root.grid-y = self.content-y; }
+                changed content-y => { root.grid-y = self.content-y; }
+                changed to => {
+                    self.content-y = clamp(self.to, min(0px, self.height - self.content-height), 0px);
+                }
+
+                // Where dropped files go.
+                if Dropping.over && Dropping.page >= 0: Rectangle {
+                    x: (root.rtl
+                        ? parent.width - 14px - Dropping.col * (root.card-w + 20px)
+                        : 14px + Dropping.col * (root.card-w + 20px)) - 2px;
+                    y: 48px + Dropping.row * (root.card-h + 24px);
+                    width: 4px;
+                    height: 214px;
+                    border-radius: 2px;
+                    background: root.accent-blue;
+                }
 
                 // Selection summary pill at top of grid
                 Rectangle {
@@ -2632,6 +2728,13 @@ export component WathaeqViewer inherits Rectangle {
                         }
                     }
                 }
+            }
+
+            if Dropping.over: DropNote {
+                x: root.rtl ? root.inspector-w : 0px;
+                y: 0px;
+                width: parent.width - root.inspector-w;
+                height: parent.height;
             }
 
             // Phase 2 Collapsible Right Inspector Drawer (Watermark, Bates & Export — mirrors to left in RTL)
@@ -3131,7 +3234,9 @@ export component WathaeqViewer inherits Rectangle {
                             height: 30px;
                             enabled: !root.update-installing;
                             text <=> root.insert-source-path;
-                            placeholder-text: root.rtl ? "مسار PDF أو صورة (PNG/JPEG/WebP/TIFF)" : "PDF or image file path…";
+                            placeholder-text: root.can-open
+                                ? (root.rtl ? "أو اكتب مسار ملف PDF أو صورة" : "Or type the path of a PDF or picture")
+                                : root.rtl ? "مسار PDF أو صورة (PNG/JPEG/WebP/TIFF)" : "PDF or image file path…";
                             accessible-label: root.rtl ? "مسار ملف الإدراج أو الدمج" : "Insert or merge file path";
                         }
                         insert-range-input := KeptEdit {
@@ -3149,9 +3254,14 @@ export component WathaeqViewer inherits Rectangle {
                             IconLabelButton {
                                 icon: AppIcons.import;
                                 enabled: !root.update-installing;
-                                label: root.rtl ? "إدراج هنا" : "Insert Here";
+                                // Without a path, the dialog of the system asks for the files.
+                                label: root.chooses
+                                    ? (root.rtl ? "اختيار ملفات للإدراج" : "Choose Files to Insert")
+                                    : (root.rtl ? "إدراج هنا" : "Insert Here");
                                 clicked => {
-                                    if !root.update-installing {
+                                    if root.chooses && !root.update-installing {
+                                        root.choose-files(root.insert-page-range, root.preview-page-index);
+                                    } else if !root.update-installing {
                                         root.organize-insert-from-file(
                                             root.insert-source-path,
                                             root.insert-page-range,
@@ -3165,7 +3275,9 @@ export component WathaeqViewer inherits Rectangle {
                                 enabled: !root.update-installing;
                                 text: root.rtl ? "إضافة إلى قائمة الدمج" : "Add to the merge queue";
                                 clicked => {
-                                    if !root.update-installing {
+                                    if root.chooses && !root.update-installing {
+                                        root.choose-files(root.insert-page-range, -1);
+                                    } else if !root.update-installing {
                                         root.organize-merge-add(root.insert-source-path, root.insert-page-range);
                                     }
                                 }
@@ -3456,11 +3568,12 @@ export component WathaeqViewer inherits Rectangle {
                             font-weight: 700;
                             color: root.ink-primary;
                         }
-                        pw-input := KeptEdit {
+                        pw-input := Secret {
                             place: 11;
-                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                            input-type: InputType.password;
+                            label: root.rtl ? "كلمة المرور" : "Password";
                             enabled: !root.update-installing;
+                            init => { root.password-typed = false; }
+                            changed text => { root.password-typed = self.text != ""; }
                             placeholder-text: root.rtl ? "أدخل كلمة المرور" : "Enter document password";
                             accepted => {
                                 if !root.update-installing {

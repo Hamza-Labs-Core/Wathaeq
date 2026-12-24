@@ -15,6 +15,7 @@
 mod bookmarks;
 mod close;
 mod data;
+mod files;
 mod forms;
 mod layout;
 mod markup;
@@ -32,6 +33,7 @@ mod selection;
 mod shared;
 mod sign;
 mod tabs;
+mod writing;
 pub use data::data_folder;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
@@ -39,6 +41,9 @@ pub mod plural;
 pub mod print;
 pub use parts::PartsWriter;
 pub use save_as::{save_target, SaveTarget};
+#[cfg(feature = "winit")]
+#[doc(hidden)]
+pub use shared::window_event;
 pub use shared::{in_arabic, start_settings};
 pub use tabs::TabSet;
 pub mod update;
@@ -423,6 +428,8 @@ pub struct Session {
     selected_pages: BTreeSet<usize>,
     organizer_anchor: Option<usize>,
     merge_queue: Vec<MergeQueueItem>,
+    /// Files that were chosen or dropped, on their way into the pages or the merge list.
+    chosen: Vec<PathBuf>,
     contributing_paths: Vec<PathBuf>,
     title: String,
     options: RenderOptions,
@@ -519,6 +526,7 @@ impl Session {
             selected_pages: BTreeSet::new(),
             organizer_anchor: None,
             merge_queue: Vec::new(),
+            chosen: Vec::new(),
             contributing_paths: Vec::new(),
             title,
             options: RenderOptions::default(),
@@ -2051,6 +2059,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "Add a note to this page",
         "إضافة ملاحظة إلى هذه الصفحة",
         "Ctrl+Shift+M",
+        false,
+    ),
+    (
+        "text",
+        "Type text on this page",
+        "كتابة نص على هذه الصفحة",
+        "",
         false,
     ),
     (
@@ -3624,6 +3639,11 @@ fn bind_session(
         let marks = Rc::clone(&marks);
         let weak = win.as_weak();
         win.on_rotate_changed(move |rot| {
+            // Typed words go onto the page as it was turned until now.
+            let from = i32::from(state.borrow().options.rotation);
+            if let Some(w) = weak.upgrade() {
+                w.global::<Writing>().invoke_finish(false);
+            }
             if let Ok(mut q) = queue.lock() {
                 q.reqs.clear_all();
             }
@@ -3635,6 +3655,8 @@ fn bind_session(
                 w.set_partial_notice(false);
                 forms::sync(&w, &mut s);
                 sign::sync(&w, &s);
+                drop(s);
+                w.global::<Writing>().invoke_turned(from);
             }
             for i in 0..versions.row_count() {
                 if let Some(v) = versions.row_data(i) {
@@ -3783,8 +3805,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_rotate(deg);
@@ -3808,8 +3830,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.edit.rotate_pages(&[idx.max(0) as usize], deg);
@@ -3833,8 +3855,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_move(delta);
@@ -3858,8 +3880,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_drag_move(from.max(0) as usize, to.max(0) as usize);
@@ -3883,8 +3905,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_delete();
@@ -3908,8 +3930,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let p = idx.max(0) as usize;
@@ -3934,8 +3956,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_insert_blank();
@@ -3950,110 +3972,73 @@ fn bind_session(
             }
         });
     }
-    {
+    // Insert the chosen files in front of a page, or put them on the merge list (-1).
+    let add_files = {
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         let installing = Arc::clone(&installing_flag);
-        win.on_organize_insert_from_file(move |path_str, range_str, at_idx| {
-            if installing.load(Ordering::SeqCst) {
+        Rc::new(move |range: &slint::SharedString, at: i32| {
+            let paths = std::mem::take(&mut state.borrow_mut().chosen);
+            let Some(w) = weak.upgrade() else { return };
+            if installing.load(Ordering::SeqCst) || paths.is_empty() {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
-            }
-            let trimmed = path_str.as_str().trim();
-            if trimmed.is_empty() {
+            if at >= 0 && !writing::make_way(&w) {
                 return;
             }
             let mut s = state.borrow_mut();
-            let limits = s.edit.limits();
-            let res = read_bounded_local_file(std::path::Path::new(trimmed), limits).and_then(
-                |bytes| {
-                    let insert_at = (at_idx.max(0) as usize).min(s.edit.page_count());
-                    if bytes.starts_with(b"%PDF-") {
-                        let range_t = range_str.as_str().trim();
-                        if range_t.is_empty() {
-                            s.organize_insert_pdf_bytes(bytes, None, None, insert_at)
-                        } else {
-                            let tmp = Document::open(bytes.clone(), limits)?;
-                            let parsed = parse_page_list_ordered(range_t, tmp.page_count())?;
-                            s.organize_insert_pdf_bytes(bytes, None, Some(&parsed), insert_at)
-                        }
-                    } else {
-                        s.organize_insert_image_bytes(&bytes, insert_at).map(|()| 1)
+            let rtl_now = w.get_rtl();
+            let res = match usize::try_from(at) {
+                Ok(at) => s.insert_files(&paths, range, at, rtl_now).map(Some),
+                Err(_) => s.queue_files(&paths, range, rtl_now).map(|()| None),
+            };
+            match res {
+                Ok(inserted) => {
+                    // Dropped files have nothing to do with what is typed in the fields.
+                    let (typed, pages) = (w.get_insert_source_path(), w.get_insert_page_range());
+                    let name = typed.trim();
+                    if *range == pages && (name.is_empty() || paths == [PathBuf::from(name)]) {
+                        w.invoke_mark_insert_inline_applied(typed, pages);
                     }
-                },
-            );
-            if let Some(w) = weak.upgrade() {
-                match res {
-                    Ok(n) => {
-                        s.record_contributing_path(PathBuf::from(trimmed));
-                        w.invoke_mark_insert_inline_applied(path_str.clone(), range_str.clone());
-                        w.set_error_text("".into());
+                    w.set_error_text("".into());
+                    if let Some(n) = inserted {
                         refresh(&w, &mut s);
-                        let rtl_now = w.get_rtl();
                         w.set_status(crate::plural::format_inserted_pages(n, rtl_now).into());
-                    }
-                    Err(err) => {
+                    } else {
                         sync_organizer_ui(&w, &s);
-                        w.set_error_text(format!("{err}").into());
                     }
                 }
+                Err(err) => {
+                    sync_organizer_ui(&w, &s);
+                    w.set_error_text(err.into());
+                }
+            }
+        })
+    };
+    {
+        let state = Rc::clone(&state);
+        let add_files = Rc::clone(&add_files);
+        win.on_organize_insert_from_file(move |path_str, range_str, at_idx| {
+            let trimmed = path_str.as_str().trim();
+            if !trimmed.is_empty() {
+                state.borrow_mut().chosen = vec![PathBuf::from(trimmed)];
+                add_files(&range_str, at_idx.max(0));
             }
         });
     }
     {
         let state = Rc::clone(&state);
-        let weak = win.as_weak();
-        let installing = Arc::clone(&installing_flag);
+        let add_files = Rc::clone(&add_files);
         win.on_organize_merge_add(move |path_str, range_str| {
-            if installing.load(Ordering::SeqCst) {
-                return;
-            }
             let trimmed = path_str.as_str().trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            let mut s = state.borrow_mut();
-            let path = std::path::Path::new(trimmed);
-            let label = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Document".to_string());
-            let limits = s.edit.limits();
-            let range_t = range_str.as_str().trim();
-            let res: Result<()> = read_bounded_local_file(path, limits).and_then(|bytes| {
-                let parsed_pages = if range_t.is_empty() {
-                    None
-                } else if bytes.starts_with(b"%PDF-") {
-                    let tmp = Document::open(bytes.clone(), limits)?;
-                    Some(parse_page_list_ordered(range_t, tmp.page_count())?)
-                } else {
-                    return Err(Error::InvalidPdf(
-                        "page range selection is only supported for PDF files".to_string(),
-                    ));
-                };
-                s.merge_queue_add(MergeQueueItem {
-                    label,
-                    bytes: Arc::from(bytes),
-                    password: String::new(),
-                    pages: parsed_pages,
-                    source_path: Some(PathBuf::from(trimmed)),
-                })
-            });
-            if let Some(w) = weak.upgrade() {
-                match res {
-                    Ok(()) => {
-                        w.invoke_mark_insert_inline_applied(path_str.clone(), range_str.clone());
-                        w.set_error_text("".into());
-                        sync_organizer_ui(&w, &s);
-                    }
-                    Err(err) => w.set_error_text(format!("{err}").into()),
-                }
+            if !trimmed.is_empty() {
+                state.borrow_mut().chosen = vec![PathBuf::from(trimmed)];
+                add_files(&range_str, -1);
             }
         });
     }
+    win.on_organize_add_files(move |range_str, at_idx| add_files(&range_str, at_idx));
     {
         let state = Rc::clone(&state);
         let weak = win.as_weak();
@@ -4095,8 +4080,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let at = s.edit.page_count();
@@ -4126,8 +4111,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_crop_margins(margin_pt);
@@ -4151,8 +4136,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_crop_rect(left, top, right, bottom);
@@ -4176,8 +4161,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_set_labels(style_idx, prefix.to_string());
@@ -4204,6 +4189,9 @@ fn bind_session(
             }
             // Words still in the comment editor are the newest change.
             if let Some(w) = weak.upgrade() {
+                if writing::is_stuck(&w) {
+                    return;
+                }
                 w.invoke_finish_typing();
             }
             let mut s = state.borrow_mut();
@@ -4225,6 +4213,9 @@ fn bind_session(
             }
             // Words still in the comment editor are the newest change.
             if let Some(w) = weak.upgrade() {
+                if writing::is_stuck(&w) {
+                    return;
+                }
                 w.invoke_finish_typing();
             }
             let mut s = state.borrow_mut();
@@ -4244,8 +4235,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_apply_watermark(text.to_string(), opacity, angle, behind, tile);
@@ -4282,8 +4273,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_apply_bates(prefix.to_string(), start.max(1) as u64);
@@ -4320,8 +4311,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_strip_overlays();
@@ -4445,6 +4436,10 @@ fn bind_session(
                 return;
             }
             if let Some(w) = weak.upgrade() {
+                // The pictures would lack these words.
+                if writing::is_stuck(&w) {
+                    return;
+                }
                 w.invoke_finish_typing();
             }
             let format = match fmt {

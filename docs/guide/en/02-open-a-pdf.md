@@ -4,9 +4,11 @@
 
 - Double-click a PDF file linked to Wathaeq.
 - Start Wathaeq with the file: `wathaeq report.pdf`.
+- Click **Open a file** in the toolbar, or press <kbd>Ctrl+O</kbd>, and choose one or more files. Each file opens in a tab of its own. See [Several files](16-several-files.md).
+- Drag one or more files onto the window. This does not work on Linux with Wayland. Use **Open a file** there.
 - If Wathaeq is open with no file, type the path of the PDF under **No PDF document open** and press <kbd>Enter</kbd>, or click **Open**.
 
-A path in quotes works too. The largest file is 512 MB. You can open [several files](16-several-files.md) in one window.
+A path in quotes works too. The largest file is 512 MB.
 
 ## Open a recent file
 
@@ -31,7 +33,7 @@ The list stays on this computer. It holds the names and folders of the files, no
 
 A box says **Password-Protected Document**.
 
-1. Type the password under **Enter document password**.
+1. Type the password under **Enter document password**. The eye at the end of the field shows what you typed.
 2. Press <kbd>Enter</kbd> or click **Unlock**.
 
 If the password is wrong, the box says **Incorrect password. Please try again.**

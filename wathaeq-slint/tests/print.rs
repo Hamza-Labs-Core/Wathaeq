@@ -400,7 +400,6 @@ fn print_window_captures() {
     .unwrap();
     let desktop = || Desktop {
         printers: || Arc::new(Notes),
-        ..Default::default()
     };
     for arabic in [false, true] {
         let nothing = |_: Vec<u8>, _: bool, _: &[PathBuf]| Ok(String::new());
