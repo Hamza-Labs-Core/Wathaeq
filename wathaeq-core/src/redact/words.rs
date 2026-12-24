@@ -102,8 +102,15 @@ pub(super) fn silence(op: &mut Op, lists: &[&Resources<'_>], gone: &mut Words) {
 fn said(ops: &[Op], lists: &[&Resources<'_>]) -> (Words, Words) {
     let (mut all, mut used) = (Words::new(), Words::new());
     let mut open: Vec<(Words, bool)> = Vec::new();
+    // Text that is only there to be searched is not shown.
+    let mut unseen = false;
+    let mut saved = Vec::new();
     for op in ops {
         match op.name.as_slice() {
+            b"q" => saved.push(unseen),
+            b"Q" => unseen = saved.pop().unwrap_or(unseen),
+            b"Tr" => unseen = matches!(op.number(0) as i32, 3 | 7),
+            _ if op.shows_text() && (unseen || op.has_no_letters()) => {}
             b"BMC" | b"BDC" | b"DP" => {
                 let words = of_mark(op, lists);
                 all.extend(words.iter().cloned());

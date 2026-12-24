@@ -41,9 +41,9 @@ Wathaeq reads the marked pages again before it saves. If it cannot be sure that 
 
 Wathaeq does not search these parts for what you marked, so it leaves them out. If your file has them, the bar shows a choice for each once something is marked: **Keep the outline**, **Keep the attached files** and **Keep hidden layers, form fields and comments**. Turn one on only if you know that it does not repeat what you black out.
 
-A form field is hidden when it has a value but no box on any page, or when its box is hidden, not shown on the screen, or outside the page. A field without a box is removed. One with a hidden box stays, but it is empty.
+A form field is hidden when it has a value but no box on any page, or when its box is hidden, not shown on the screen, or outside the page. A field without a box is removed. One with a hidden box stays, but it is empty. A comment is hidden when it is set to hidden, has no size, or lies outside the page.
 
-A layer is hidden when the file turns it off. A layer that is shown only in print, only at some zoom levels or only to some readers counts as hidden too. Everything on it is removed, on pages without a mark as well, and the line at the top says from how many layers. If something on a page cannot be taken off its hidden layer safely, the bar names that page.
+A layer is hidden when the file turns it off, so that Wathaeq does not show it. Wathaeq does not follow rules that show a layer only in print, at some zoom levels or to some readers. If you see something on the page, it is not hidden, and you have to mark it. Everything on a hidden layer is removed, on pages without a mark as well, and the line at the top says from how many layers. If something on a page cannot be taken off its hidden layer safely, the bar names that page.
 
 ## When a page cannot be read well enough
 
@@ -53,7 +53,7 @@ A page with a part that Wathaeq cannot show does not become a picture, because t
 
 ## What to check yourself
 
-- A page that has no mark stays as it is, also when the same words are on it.
+- On a page that has no mark, everything you can see stays, also when the same words are on it. Hidden layers, form fields and comments go there too, unless you keep them.
 - The length of a black box shows about how long the word was. The words after it stay in place, or move by half a point at most.
 - In a line that is spread to both edges, the spaces between the other words can also show about how long the removed words were.
 - A plain surface or a line that runs through a mark and goes on beyond it stays, with the black box on top. An example is the background of a page.

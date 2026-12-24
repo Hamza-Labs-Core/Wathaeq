@@ -1609,10 +1609,17 @@ fn words_in_a_list_above_the_pages_go_too() {
     let new = redact(&base(said), &marked);
     assert!(has(&new.bytes, "SECRET"));
     // But not when nobody can see what they belong to.
-    assert_eq!(
-        try_redact(&base("/Span /MC0 BDC EMC"), &marked).unwrap_err(),
-        RedactError::Unreadable(vec![1])
-    );
+    for inside in [
+        "",
+        "BT /F1 10 Tf () Tj [() 5] TJ ET",
+        "BT /F1 10 Tf 3 Tr (second) Tj ET",
+    ] {
+        assert_eq!(
+            try_redact(&base(&format!("/Span /MC0 BDC {inside} EMC")), &marked).unwrap_err(),
+            RedactError::Unreadable(vec![1]),
+            "{inside}"
+        );
+    }
 }
 
 /// Two layers, 6 and 7, and one page. Things from 8 on are `more`.
@@ -1650,24 +1657,23 @@ fn a_hidden_layer_beside_the_mark_does_not_repeat_it() {
         (one_off.to_string(), "7 0 R", true),
         ("/BaseState /OFF /ON [7 0 R]".into(), "6 0 R", false),
         ("/BaseState /OFF /ON [7 0 R]".into(), "7 0 R", true),
-        // Off for the screen, and only on paper.
-        (rule("/Event /View /Category [/View]"), "7 0 R", false),
+        // Rules about what a layer is for do nothing on the screen.
+        (rule("/Event /View /Category [/View]"), "7 0 R", true),
         (rule("/Event /Print /Category [/Print]"), "7 0 R", true),
-        // Nobody knows how large it is shown.
-        (rule("/Event /View /Category [/Zoom]"), "7 0 R", false),
+        (rule("/Event /View /Category [/Zoom]"), "7 0 R", true),
         // Several layers decide.
         (one_off.into(), &format!("<< {any} >>"), true),
         (one_off.into(), &format!("<< {any} /P /AllOn >>"), false),
         (one_off.into(), &format!("<< {any} /P /AnyOff >>"), true),
         (one_off.into(), &format!("<< {any} /P /AllOff >>"), false),
-        (one_off.into(), &format!("<< {any} /P /Else >>"), false),
-        (one_off.into(), "<< /Type /OCMD /VE [/Not 7 0 R] >>", false),
+        (one_off.into(), &format!("<< {any} /P /Else >>"), true),
+        (one_off.into(), "<< /Type /OCMD /VE [/Not 7 0 R] >>", true),
         (
             one_off.into(),
             "<< /Type /OCMD /VE [/And 7 0 R [/Not 6 0 R]] >>",
             true,
         ),
-        (one_off.into(), "<< /Type /OCMD /VE [/Else 7 0 R] >>", false),
+        (one_off.into(), "<< /Type /OCMD /VE [/Else 7 0 R] >>", true),
     ] {
         let list = "/Properties << /L1 8 0 R >>";
         let (list, more) = if layer.ends_with('R') {
@@ -1687,6 +1693,151 @@ fn a_hidden_layer_beside_the_mark_does_not_repeat_it() {
         };
         let new = with(&base, &[letters(0, 6, 91.0)], &keep).unwrap();
         assert!(has(&new.bytes, "SECRET"), "{set} {layer}");
+    }
+}
+
+#[test]
+fn what_the_window_shows_is_not_removed_as_hidden() {
+    let content = "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET \
+                   /OC /L1 BDC BT /F1 10 Tf 40 50 Td (VISIBLE) Tj ET EMC";
+    let rule = |c: &str| format!("/AS [<< /Event /View /Category [/{c}] /OCGs [7 0 R] >>]");
+    for (set, layer) in [
+        (rule("Zoom"), "7 0 R"),
+        (rule("View"), "7 0 R"),
+        (String::new(), "<< /Type /OCMD /VE [/Not 7 0 R] >>"),
+        (
+            "/OFF [6 0 R]".into(),
+            "<< /Type /OCMD /OCGs [6 0 R 7 0 R] /P /Else >>",
+        ),
+    ] {
+        let (list, more) = if layer.ends_with('R') {
+            (format!("/Properties << /L1 {layer} >>"), vec![])
+        } else {
+            (
+                "/Properties << /L1 8 0 R >>".to_string(),
+                vec![layer.to_string()],
+            )
+        };
+        let base = layered(&set, content, &list, "", &more);
+        assert!(text(&base, 0).contains("VISIBLE"), "{set} {layer}");
+        let new = redact(&base, &[letters(0, 6, 91.0)]);
+        assert!(text(&new.bytes, 0).contains("VISIBLE"), "{set} {layer}");
+        assert_eq!(new.counts.layers, 0);
+        // It can be marked like everything else.
+        let new = redact(&base, &[letters(0, 7, 241.0)]);
+        assert!(!has(&new.bytes, "VISIBLE"), "{set} {layer}");
+    }
+}
+
+/// Two pages that call the first and the second layer by the same name. The second draws
+/// something that has no lists of its own.
+#[test]
+fn a_drawing_that_is_hidden_on_one_page_and_shown_on_another_is_refused() {
+    let base = |second: &str| {
+        let page = |contents: usize, layer: &str| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} 0 R \
+                 /Resources << /Font << /F1 5 0 R >> /Properties << /L1 {layer} >> \
+                 /XObject << /Fm1 10 0 R >> >> >>"
+            )
+        };
+        pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R 7 0 R] \
+             /D << /OFF [6 0 R] >> >> >>"
+                .to_string(),
+            "<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 2 >>".into(),
+            page(4, "6 0 R"),
+            stream("", "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET"),
+            FONT.into(),
+            "<< /Type /OCG /Name (One) >>".into(),
+            "<< /Type /OCG /Name (Two) >>".into(),
+            page(9, second),
+            stream("", "/Fm1 Do"),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 400 300]",
+                "/OC /L1 BDC BT /F1 10 Tf 40 200 Td (INNER) Tj ET EMC",
+            ),
+        ])
+    };
+    let marked = [letters(0, 6, 91.0)];
+    let shown = base("7 0 R");
+    assert!(text(&shown, 1).contains("INNER"));
+    assert_eq!(
+        try_redact(&shown, &marked).unwrap_err(),
+        RedactError::Unreadable(vec![1])
+    );
+    // Hidden wherever it is drawn.
+    let new = redact(&base("6 0 R"), &marked);
+    assert!(!has(&new.bytes, "INNER"));
+}
+
+#[test]
+fn only_the_look_that_is_shown_hides_a_comment() {
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Resources << >>";
+    let base = |now: &str| {
+        layered(
+            "/OFF [6 0 R]",
+            "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET",
+            "",
+            "/Annots [8 0 R]",
+            &[
+                format!(
+                    "<< /Type /Annot /Subtype /Square /F 4 /Rect [70 130 90 150] \
+                     /Contents (REMARK) /AS /{now} /AP << /N << /A 9 0 R /B 10 0 R >> >> >>"
+                ),
+                stream(form, "0 0 5 5 re f % SHOWN"),
+                stream(&format!("{form} /OC 6 0 R"), "0 0 6 6 re f % UNSEEN"),
+            ],
+        )
+    };
+    let marked = [letters(0, 6, 91.0)];
+    let new = redact(&base("A"), &marked);
+    assert!(has(&new.bytes, "REMARK") && has(&new.bytes, "SHOWN"));
+    assert!(!has(&new.bytes, "UNSEEN"), "but the other look goes");
+    assert!(!extras(&open(&new.bytes)).hidden, "nothing is left to say");
+    let new = redact(&base("B"), &marked);
+    assert!(!has(&new.bytes, "REMARK") && !has(&new.bytes, "UNSEEN"));
+}
+
+#[test]
+fn comments_without_a_size_or_beyond_the_page_go_from_every_page() {
+    let note = |more: &str| format!("<< /Type /Annot /Subtype /Text /F 4 {more} >>");
+    let base = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> /Annots [12 0 R] >>"
+            .into(),
+        stream("", "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET"),
+        FONT.into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 7 0 R \
+         /Annots [8 0 R 9 0 R 10 0 R 11 0 R] >>"
+            .into(),
+        stream("", "0 0 10 10 re f"),
+        note("/Rect [50 50 50 50] /Contents (NOSIZE)"),
+        note("/Rect [900 50 920 70] /Contents (BEYOND)"),
+        note("/Rect [50 50 70 70] /Contents (remark)"),
+        // Some apps give answers no size.
+        note("/Rect [0 0 0 0] /IRT 10 0 R /Contents (answer)"),
+        note("/Rect [60 60 60 60] /Contents (SAMEPAGE)"),
+    ]);
+    assert!(extras(&open(&base)).hidden);
+    let gone = ["NOSIZE", "BEYOND", "SAMEPAGE"];
+    let marked = [letters(0, 6, 91.0)];
+    let new = redact(&base, &marked);
+    for word in gone {
+        assert!(!has(&new.bytes, word), "{word}");
+    }
+    assert!(has(&new.bytes, "remark") && has(&new.bytes, "answer"));
+    assert_eq!(new.counts.hidden, 3);
+    assert!(!extras(&open(&new.bytes)).hidden, "nothing is left to say");
+    let keep = RedactOptions {
+        keep_hidden: true,
+        ..RedactOptions::default()
+    };
+    let new = with(&base, &marked, &keep).unwrap();
+    for word in gone {
+        assert!(has(&new.bytes, word), "{word}");
     }
 }
 

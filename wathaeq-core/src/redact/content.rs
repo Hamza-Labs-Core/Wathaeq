@@ -71,6 +71,16 @@ impl Op {
         matches!(self.name.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"")
     }
 
+    /// It shows text, but there is none.
+    pub(super) fn has_no_letters(&self) -> bool {
+        let empty = |v: &PdfVal| !matches!(v, PdfVal::Str(s) if !s.is_empty());
+        match self.args.last() {
+            Some(PdfVal::Array(items)) => items.iter().all(empty),
+            Some(val) => empty(val),
+            None => true,
+        }
+    }
+
     /// The begin of a layer, which can be shown and hidden.
     pub(super) fn is_layer(&self) -> bool {
         matches!(self.args.first(), Some(PdfVal::Name(n)) if n == b"OC")

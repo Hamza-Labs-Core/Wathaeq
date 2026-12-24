@@ -342,12 +342,17 @@ impl EditSession {
         if new.page_count() != doc.page_count() {
             return Err(RedactError::Unsure(0));
         }
-        for &page in cleaned.pages.union(&touched) {
+        let mut pages: BTreeSet<usize> = cleaned.pages.union(&touched).copied().collect();
+        if cleared.is_some() {
+            // Nothing that was shown may go with what was hidden.
+            pages.extend(0..whole.page_count());
+        }
+        for page in pages {
             if flat.contains(&page) {
                 if !flat::is_flat(&new, page) {
                     return Err(RedactError::Unsure(page));
                 }
-            } else if !check_page(doc, &new, page, marked.get(&page).map(Vec::as_slice)) {
+            } else if !check_page(&whole, &new, page, marked.get(&page).map(Vec::as_slice)) {
                 bad.insert(page);
             }
         }
@@ -500,7 +505,7 @@ struct Change<'a> {
     words: BTreeSet<String>,
     /// What nobody can see goes as well.
     hidden: bool,
-    layers: Option<layers::Layers<'a>>,
+    layers: Option<layers::Layers>,
     counts: Counts,
     names: usize,
 }
@@ -653,7 +658,9 @@ impl<'a> Change<'a> {
             let popup = kind.as_deref() == Some(b"Popup");
             // The boxes of the form with a number are looked at with their fields.
             let looks = !popup && !(widget && matches!(item, MaybeRef::Ref(_)));
-            let unseen = |a| self.is_unseen(a);
+            // Beyond the edge of a marked page everything goes, whatever the person keeps.
+            let edge = (which == Which::Hidden).then_some(&visible);
+            let unseen = |a: &Dict<'a>| self.is_unseen(a) || !widget && hidden::is_nowhere(a, edge);
             if self.hidden && looks && annot.as_ref().is_some_and(unseen) {
                 hit.insert(index);
                 hidden.insert(index);

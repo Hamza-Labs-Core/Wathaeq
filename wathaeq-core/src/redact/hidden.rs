@@ -26,9 +26,23 @@ fn has_flag(annot: &Dict<'_>) -> bool {
     annot.get::<i32>(b"F").unwrap_or(0) & (2 | 32) != 0
 }
 
-/// The same for a comment. Answers always have the flag in some apps, and are shown with the
-/// comment they belong to.
+/// The same for a comment.
 fn is_hidden(annot: &Dict<'_>) -> bool {
+    has_flag(&first_of(annot))
+}
+
+/// Whether a comment has no size, or lies beyond `edge`.
+pub(super) fn is_nowhere(annot: &Dict<'_>, edge: Option<&Area>) -> bool {
+    let place = first_of(annot).get::<[f64; 4]>(b"Rect");
+    place.is_none_or(|r| {
+        let r = Area::from_points((r[0], r[1]), (r[2], r[3]));
+        r.area() <= 0.0 || edge.is_some_and(|edge| !overlap(&r, edge))
+    })
+}
+
+/// The comment that an answer belongs to. Answers have the flag or no size in some apps, and are
+/// shown with it.
+fn first_of<'a>(annot: &Dict<'a>) -> Dict<'a> {
     let mut annot = annot.clone();
     for _ in 0..64 {
         match annot.get::<Dict<'_>>(b"IRT") {
@@ -36,7 +50,7 @@ fn is_hidden(annot: &Dict<'_>) -> bool {
             None => break,
         }
     }
-    has_flag(&annot)
+    annot
 }
 
 /// The boxes of the form on the pages.

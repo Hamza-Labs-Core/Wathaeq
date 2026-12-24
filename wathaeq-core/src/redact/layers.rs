@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Layers that are off. Nobody sees what is on them, and nobody can mark it, but another app can
 //! turn them on. So it goes from the whole file before anything else is looked at, unless the
-//! person keeps hidden things. What cannot be decided counts as off.
+//! person keeps hidden things.
+//!
+//! Off is what this app does not show, by the rules of the part that draws the pages: the state
+//! that the file gives each layer, and for several together how many are on. Rules about paper,
+//! size, language or readers do nothing there. What is on the screen can be marked.
 
 use super::content::{lists_of, packed, parse, Op};
 use super::{checked_pdf_gen, drawn, read_letters, same_letter, words, Change, Outcome};
@@ -9,15 +13,13 @@ use crate::document::Document;
 use crate::writer::{convert_dict_preserving_refs, PdfVal};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::Resources;
-use hayro_syntax::xref::XRef;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 type Id = ObjectIdentifier;
 type Lists<'l, 'a> = &'l [&'l Resources<'a>];
 
 /// The layers of a file that are off.
-pub(super) struct Layers<'a> {
-    xref: &'a XRef,
+pub(super) struct Layers {
     off: HashSet<Id>,
 }
 
@@ -45,183 +47,122 @@ fn numbers(dict: &Dict<'_>, key: &[u8]) -> Vec<Id> {
         .collect()
 }
 
-/// Whether what a layer says about its use can turn it off.
-fn turns_off(usage: &Dict<'_>, kind: &[u8]) -> bool {
-    let Some(about) = usage.get::<Dict<'_>>(kind) else {
-        return false;
-    };
-    let state = match kind {
-        b"View" => b"ViewState".as_slice(),
-        b"Print" => b"PrintState",
-        b"Export" => b"ExportState",
-        // Nobody knows how large, in which language and for whom it is shown.
-        b"Zoom" | b"Language" | b"User" => return true,
-        _ => return false,
-    };
-    about
-        .get::<Name<'_>>(state)
-        .is_some_and(|s| *s != *b"ON".as_slice())
-}
-
-impl<'a> Layers<'a> {
+impl Layers {
     /// `None` when the file has no layers.
-    pub(super) fn read(doc: &'a Document) -> Option<Self> {
+    pub(super) fn read(doc: &Document) -> Option<Self> {
         let xref = doc.raw_pdf().xref();
-        let catalog = xref.get::<Dict<'a>>(xref.root_id())?;
-        let all = catalog.get::<Dict<'a>>(b"OCProperties");
+        let catalog = xref.get::<Dict<'_>>(xref.root_id())?;
+        let all = catalog.get::<Dict<'_>>(b"OCProperties");
         let mut off = HashSet::new();
         let Some(all) = all else {
-            let decides = |o: &Object<'_>| matches!(o, Object::Dict(d) if is_membership(d));
+            // Several together can be off even so.
+            let decides = |o: &Object<'_>| match o {
+                Object::Dict(d) => is_membership(d),
+                Object::Stream(s) => s.dict().contains_key(b"OC"),
+                _ => false,
+            };
             let any = doc.raw_pdf().objects().into_iter().any(|o| decides(&o));
-            return any.then_some(Self { xref, off });
+            return any.then_some(Self { off });
         };
-        if let Some(set) = all.get::<Dict<'a>>(b"D") {
-            if set.get::<Name<'a>>(b"BaseState").as_deref() == Some(b"OFF".as_slice()) {
+        if let Some(set) = all.get::<Dict<'_>>(b"D") {
+            if set.get::<Name<'_>>(b"BaseState").as_deref() == Some(b"OFF".as_slice()) {
                 off.extend(numbers(&all, b"OCGs"));
             }
             for id in numbers(&set, b"ON") {
                 off.remove(&id);
             }
             off.extend(numbers(&set, b"OFF"));
-            // Some apps also turn layers off by what they are for.
-            let rules = set.get::<Array<'a>>(b"AS");
-            for rule in rules.iter().flat_map(|r| r.iter::<Dict<'a>>()) {
-                let event = rule.get::<Name<'a>>(b"Event");
-                if event.is_some_and(|e| *e != *b"View".as_slice()) {
-                    continue;
-                }
-                let kinds = rule.get::<Array<'a>>(b"Category");
-                let kinds: Vec<_> = kinds.iter().flat_map(|k| k.iter::<Name<'a>>()).collect();
-                for id in numbers(&rule, b"OCGs") {
-                    let layer = xref.get::<Dict<'a>>(id);
-                    let usage = layer.and_then(|l| l.get::<Dict<'a>>(b"Usage"));
-                    if usage.is_some_and(|u| kinds.iter().any(|k| turns_off(&u, k))) {
-                        off.insert(id);
-                    }
-                }
-            }
         }
-        Some(Self { xref, off })
+        Some(Self { off })
     }
 
-    fn hides(&self, what: &Dict<'a>, id: Option<Id>) -> bool {
-        if is_membership(what) {
-            return !self.shows(what);
+    /// What draws the pages knows a layer by its number.
+    fn hides(&self, what: Option<&Dict<'_>>, id: Id) -> bool {
+        match what {
+            Some(what) if what.get::<Name<'_>>(b"Type").as_deref() == Some(b"OCMD") => {
+                !self.shows(what)
+            }
+            _ => self.off.contains(&id),
         }
-        id.is_some_and(|id| self.off.contains(&id))
     }
 
     /// Several layers together decide it.
-    fn shows(&self, what: &Dict<'a>) -> bool {
-        if what.contains_key(b"VE") {
-            let rule = what.get::<Array<'a>>(b"VE");
-            if rule.and_then(|r| self.rule(&r, 0)) != Some(true) {
-                return false;
-            }
-        }
-        let mut layers = numbers(what, b"OCGs");
+    fn shows(&self, what: &Dict<'_>) -> bool {
+        let layers = if what.get::<Array<'_>>(b"OCGs").is_some() {
+            numbers(what, b"OCGs")
+        } else {
+            what.get_ref(b"OCGs").map(Id::from).into_iter().collect()
+        };
         if layers.is_empty() {
-            layers.extend(
-                what.get_ref(b"OCGs")
-                    .map(Id::from)
-                    .filter(|id| self.xref.get::<Array<'a>>(*id).is_none()),
-            );
+            return true;
         }
         let on = |id: &Id| !self.off.contains(id);
-        let policy = what.get::<Name<'a>>(b"P");
-        let shows = |layers: &[Id]| match policy.as_deref() {
-            None | Some(b"AnyOn") => layers.iter().any(on),
+        match what.get::<Name<'_>>(b"P").as_deref() {
             Some(b"AllOn") => layers.iter().all(on),
             Some(b"AnyOff") => !layers.iter().all(on),
             Some(b"AllOff") => !layers.iter().any(on),
-            Some(_) => false,
-        };
-        // Some apps count layers that do not exist, and some do not.
-        let there = |id: &Id| self.xref.get::<Dict<'a>>(*id).is_some();
-        let known: Vec<Id> = layers.iter().copied().filter(there).collect();
-        [layers, known].iter().all(|l| l.is_empty() || shows(l))
-    }
-
-    /// `None` when it cannot be understood.
-    fn rule(&self, rule: &Array<'a>, depth: usize) -> Option<bool> {
-        if depth > 32 {
-            return None;
-        }
-        let mut items = rule.raw_iter();
-        let Some(MaybeRef::NotRef(Object::Name(kind))) = items.next() else {
-            return None;
-        };
-        let mut values = Vec::new();
-        for item in items {
-            values.push(match item {
-                MaybeRef::NotRef(Object::Array(inner)) => self.rule(&inner, depth + 1)?,
-                MaybeRef::NotRef(_) => return None,
-                MaybeRef::Ref(r) => match self.xref.get::<Object<'a>>(r.into())? {
-                    Object::Array(inner) => self.rule(&inner, depth + 1)?,
-                    Object::Dict(_) => !self.off.contains(&r.into()),
-                    _ => return None,
-                },
-            });
-        }
-        match (&*kind, values.as_slice()) {
-            (b"Not", [one]) => Some(!one),
-            (b"And", [_, ..]) => Some(values.iter().all(|v| *v)),
-            (b"Or", [_, ..]) => Some(values.iter().any(|v| *v)),
-            _ => None,
+            _ => layers.iter().any(on),
         }
     }
 
     /// The number of the layer that hides a picture, a drawing or a comment.
-    fn over(&self, dict: &Dict<'a>) -> Option<u32> {
-        let layer = dict.get::<Dict<'a>>(b"OC")?;
-        let id = dict.get_ref(b"OC").map(Id::from);
-        let hidden = self.hides(&layer, id);
-        hidden.then(|| id.map_or(0, |id| id.obj_number))
+    fn over(&self, dict: &Dict<'_>) -> Option<u32> {
+        let layer = dict.get::<Dict<'_>>(b"OC")?;
+        match dict.get_ref(b"OC").map(Id::from) {
+            Some(id) => self.hides(Some(&layer), id).then_some(id.obj_number),
+            None => (!self.shows(&layer)).then_some(0),
+        }
     }
 
     /// A comment or a field, or what it looks like, is on a layer that is off.
-    pub(super) fn hides_annotation(&self, annot: &Dict<'a>) -> bool {
+    pub(super) fn hides_annotation(&self, annot: &Dict<'_>) -> bool {
         if self.over(annot).is_some() {
             return true;
         }
-        let looks = annot.get::<Dict<'a>>(b"AP");
-        match looks.and_then(|l| l.get::<Object<'a>>(b"N")) {
+        let looks = annot.get::<Dict<'_>>(b"AP");
+        match looks.and_then(|l| l.get::<Object<'_>>(b"N")) {
             Some(Object::Stream(s)) => self.over(s.dict()).is_some(),
-            Some(Object::Dict(states)) => states.keys().any(|k| {
-                let state = states.get::<Stream<'a>>(&k);
-                state.is_some_and(|s| self.over(s.dict()).is_some())
-            }),
+            // Only one of them is shown.
+            Some(Object::Dict(states)) => {
+                let now = annot.get::<Name<'_>>(b"AS");
+                let now = now.and_then(|n| states.get::<Stream<'_>>(&n));
+                let now = now.or_else(|| states.get::<Stream<'_>>(b"Off"));
+                now.is_some_and(|s| self.over(s.dict()).is_some())
+            }
             _ => false,
         }
     }
 
     /// The layer that hides what follows a mark in a stream.
-    fn from(&self, mark: &Op, lists: Lists<'_, 'a>) -> Option<u32> {
-        let name = mark.called().filter(|_| mark.args.len() > 1)?;
-        lists.iter().find_map(|res| {
-            let layer = res.properties.get::<Dict<'a>>(name)?;
-            let id = res.properties.get_ref(name).map(Id::from);
-            let hidden = self.hides(&layer, id);
-            hidden.then(|| id.map_or(0, |id| id.obj_number))
-        })
+    fn from(&self, mark: &Op, lists: Lists<'_, '_>) -> Clear<Option<u32>> {
+        let Some(name) = mark.called().filter(|_| mark.args.len() > 1) else {
+            return Ok(None);
+        };
+        same(lists.iter().filter_map(|res| {
+            let layer = res.properties.get::<Dict<'_>>(name);
+            match res.properties.get_ref(name).map(Id::from) {
+                Some(id) => Some(self.hides(layer.as_ref(), id).then_some(id.obj_number)),
+                None => layer.map(|_| None),
+            }
+        }))
     }
 
-    fn over_drawing(&self, name: &[u8], lists: Lists<'_, 'a>) -> Option<u32> {
-        lists.iter().find_map(|res| {
-            let object = res.x_objects.get::<Stream<'a>>(name)?;
-            self.over(object.dict())
-        })
+    fn over_drawing(&self, name: &[u8], lists: Lists<'_, '_>) -> Clear<Option<u32>> {
+        same(lists.iter().filter_map(|res| {
+            let object = res.x_objects.get::<Stream<'_>>(name)?;
+            Some(self.over(object.dict()))
+        }))
     }
 
     /// Whether anything in the lists can be hidden.
-    fn matters(&self, lists: Lists<'_, 'a>) -> bool {
+    fn matters(&self, lists: Lists<'_, '_>) -> bool {
         lists.iter().any(|res| {
             res.properties.keys().any(|name| {
+                let layer = res.properties.get::<Dict<'_>>(&name);
                 let id = res.properties.get_ref(&name).map(Id::from);
-                let layer = res.properties.get::<Dict<'a>>(&name);
-                layer.is_some_and(|layer| self.hides(&layer, id))
+                id.is_some_and(|id| self.hides(layer.as_ref(), id))
             }) || res.x_objects.keys().any(|name| {
-                let object = res.x_objects.get::<Stream<'a>>(&name);
+                let object = res.x_objects.get::<Stream<'_>>(&name);
                 object.is_some_and(|o| self.over(o.dict()).is_some())
             })
         })
@@ -302,6 +243,18 @@ struct Mark {
 /// It cannot be said what would be left.
 struct Unclear;
 
+type Clear<T> = std::result::Result<T, Unclear>;
+
+/// What all lists that know a name say about it. A drawing without lists of its own can be on
+/// several pages, and be hidden on one and shown on another.
+fn same(mut layers: impl Iterator<Item = Option<u32>>) -> Clear<Option<u32>> {
+    let first = layers.next().flatten();
+    if layers.any(|l| l.is_some() != first.is_some()) {
+        return Err(Unclear);
+    }
+    Ok(first)
+}
+
 fn is_path(op: &Op) -> bool {
     matches!(
         op.name.as_slice(),
@@ -323,10 +276,10 @@ fn places_text(op: &Op) -> bool {
 /// The stream without what is hidden, or `None` when nothing is.
 fn without(
     ops: Vec<Op>,
-    layers: &Layers<'_>,
+    layers: &Layers,
     lists: Lists<'_, '_>,
     found: &mut Found,
-) -> std::result::Result<Option<Vec<Op>>, Unclear> {
+) -> Clear<Option<Vec<Op>>> {
     // Letters that limit what is shown after them.
     let clips = ops.iter().any(|o| o.name == b"Tr" && o.number(0) >= 4.0);
     let mut out: Vec<Op> = Vec::with_capacity(ops.len());
@@ -344,7 +297,7 @@ fn without(
                 let layer = if hidden {
                     None
                 } else {
-                    layers.from(&op, lists)
+                    layers.from(&op, lists)?
                 };
                 let hidden = hidden || layer.is_some();
                 marks.push(Mark {
@@ -381,7 +334,10 @@ fn without(
                 inside.push(op);
             }
             b"Do" => {
-                let layer = op.called().and_then(|n| layers.over_drawing(n, lists));
+                let layer = match op.called() {
+                    Some(name) => layers.over_drawing(name, lists)?,
+                    None => None,
+                };
                 if let Some(layer) = layer {
                     found.note(&op, lists);
                     found.layers.insert(layer);
@@ -426,7 +382,7 @@ fn without(
 /// Also says whether the next letters begin where a hidden one ended, if it has any text.
 type Left = (Vec<Op>, Option<bool>);
 
-fn left_over(inside: Vec<Op>, path: &mut bool, clips: bool) -> std::result::Result<Left, Unclear> {
+fn left_over(inside: Vec<Op>, path: &mut bool, clips: bool) -> Clear<Left> {
     // What is between a `q` and its `Q` does nothing to the rest.
     let mut ops: Vec<Op> = Vec::new();
     let mut open = Vec::new();
@@ -552,11 +508,7 @@ pub(super) fn has_any(doc: &Document) -> Outcome<bool> {
 }
 
 /// Takes what is on layers that are off out of everything that draws.
-fn take_out<'a>(
-    change: &mut Change<'a>,
-    layers: &Layers<'a>,
-    flat: &BTreeSet<usize>,
-) -> Outcome<Found> {
+fn take_out(change: &mut Change<'_>, layers: &Layers, flat: &BTreeSet<usize>) -> Outcome<Found> {
     let doc = change.doc;
     let limits = doc.limits();
     let mut found = Found::default();
@@ -609,9 +561,25 @@ fn take_out<'a>(
         let (dict, id) = (s.dict(), s.obj_id());
         let form = dict.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form".as_slice())
             || dict.contains_key(b"BBox");
-        if layers.over(dict).is_some() {
+        if let Some(layer) = layers.over(dict) {
             if form {
+                if s.decoded_data().is_ok_and(|data| data.is_empty()) {
+                    continue;
+                }
                 found.looks.insert(id.obj_number);
+                found.layers.insert(layer);
+                // It can be one of several looks of a comment that is shown.
+                let rest: &[&[u8]] = &[
+                    b"Length",
+                    b"Filter",
+                    b"DecodeParms",
+                    b"DL",
+                    b"Resources",
+                    b"PieceInfo",
+                ];
+                let dict = convert_dict_preserving_refs(dict, limits.max_depth, rest)?;
+                let gen = checked_pdf_gen(id.gen_number)?;
+                change.put(id.obj_number, gen, packed(dict, Vec::new(), limits));
             } else {
                 found.removed.insert(id.obj_number);
             }
@@ -689,7 +657,7 @@ pub(super) fn clear(
         change.write()?
     };
     let new = Document::open(bytes.clone(), doc.limits())?;
-    // Only letters may be missing, and the others are where they were.
+    // Every letter that was shown still is, where it was, and no other.
     for page in 0..doc.page_count() {
         if (found.drawings || found.pages.contains(&page)) && !flat.contains(&page) {
             let (Some(before), Some(after)) = (
@@ -699,8 +667,8 @@ pub(super) fn clear(
                 found.bad.insert(page);
                 continue;
             };
-            let mut before = before.iter();
-            if !after.iter().all(|b| before.any(|a| same_letter(a, b))) {
+            let same = before.iter().zip(&after).all(|(a, b)| same_letter(a, b));
+            if before.len() != after.len() || !same {
                 found.bad.insert(page);
             }
         }
