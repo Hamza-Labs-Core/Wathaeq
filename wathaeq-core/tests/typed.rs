@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 use wathaeq_core::{
-    measure_text, untypable_letter, Document, EditSession, Limits, Mark, MarkKind, Quad, Rect,
-    SaveMode, TEXT_SIZES,
+    measure_text, untypable_letters, Document, EditSession, Limits, Mark, MarkKind, Quad, Rect,
+    SaveMode, MAX_MARK_TEXT, TEXT_SIZES,
 };
 
 const RED: [u8; 3] = [179, 38, 30];
@@ -163,8 +163,11 @@ fn text_on_a_page_that_is_turned_later_keeps_its_place_on_the_paper() {
 
 #[test]
 fn what_cannot_be_typed_is_refused_before_anything_changes() {
-    assert_eq!(untypable_letter("Plain, وعربي 123").unwrap(), None);
-    assert_eq!(untypable_letter("a 漢 b").unwrap(), Some('漢'));
+    assert!(untypable_letters("Plain, وعربي 123").unwrap().is_empty());
+    assert_eq!(
+        untypable_letters("a 漢 b 漢 \u{FDFA}").unwrap(),
+        ['漢', '\u{FDFA}']
+    );
     let mut edit = open(&sample());
     let quad = place(edit.base_document(), 0, 60.0, 90.0, "a", 14.0);
     for text in ["", "  \n ", "a 漢 b"] {
@@ -181,6 +184,37 @@ fn what_cannot_be_typed_is_refused_before_anything_changes() {
     // A size out of range is brought into it.
     edit.add_text(0, quad, "a", 9000.0, RED, "", DATE).unwrap();
     assert_eq!(typed(&edit)[0].size, Some(TEXT_SIZES.1));
+}
+
+#[test]
+fn typed_words_are_found_after_the_file_was_opened_again() {
+    let mut edit = open(&sample());
+    let text = "Zebra crossing\nاستُلمت الزرافة أمس";
+    let quad = place(edit.base_document(), 0, 60.0, 90.0, text, 14.0);
+    edit.add_text(0, quad, text, 14.0, RED, "", DATE).unwrap();
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let doc = Document::open(saved, Limits::standalone()).unwrap();
+    for word in ["Zebra crossing", "zebra", "الزرافة", "استلمت الزرافة"] {
+        let found = doc.search(word);
+        assert_eq!(found.len(), 1, "{word}");
+        assert_eq!(found[0].page, 0);
+    }
+}
+
+#[test]
+fn long_text_is_refused_and_never_cut() {
+    let mut edit = open(&sample());
+    let quad = place(edit.base_document(), 0, 60.0, 90.0, "a", 14.0);
+    let id = edit.add_text(0, quad, "a", 14.0, RED, "", DATE).unwrap();
+    let long = "ab ".repeat(MAX_MARK_TEXT / 3 + 1);
+    assert!(edit.add_text(0, quad, &long, 4.0, RED, "", DATE).is_err());
+    assert!(edit.edit_mark(id, None, Some(&long), DATE).is_err());
+    assert_eq!(typed(&edit).len(), 1);
+    assert_eq!(typed(&edit)[0].text, "a");
+    // Every kind of line break that a paste can bring.
+    edit.edit_mark(id, None, Some("1\r\n2\u{2028}3\u{2029}4"), DATE)
+        .unwrap();
+    assert_eq!(typed(&edit)[0].text, "1\n2\n3\n4");
 }
 
 #[test]

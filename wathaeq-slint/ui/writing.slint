@@ -35,6 +35,14 @@ export global Writing {
     callback edit();
     // Put the words on the page. True when that was asked for with the keyboard.
     callback finish(bool);
+    // The words could not go onto the page when they were finished with the keyboard, and which
+    // words that were.
+    in property <bool> unwritten;
+    in property <string> refused;
+    // Close the field without them. What was on the page stays as it was.
+    callback leave();
+    // The view was turned from this rotation.
+    callback turned(int);
     // The size or colour was chosen, also for the selected text.
     callback restyle();
 
@@ -95,7 +103,11 @@ export component TypeField inherits Rectangle {
         enabled: root.enabled;
         accessible-role: text-input;
         accessible-label: root.rtl ? "نص على الصفحة" : "Text on the page";
-        init => { self.focus(); }
+        init => {
+            self.focus();
+            // Words that are changed go on at their end. This is past any text.
+            self.set-selection-offsets(1000000, 1000000);
+        }
         // It is still open after a question about a web address when a letter can't be written.
         private property <int> again: Typing.again;
         changed again => { if Typing.wanted == 14 { self.focus(); } }
@@ -108,6 +120,15 @@ export component TypeField inherits Rectangle {
             }
         }
         key-pressed(e) => {
+            if e.text == Key.Escape && Writing.unwritten && Writing.refused == Writing.draft {
+                if !e.repeat {
+                    // They may fit now, in another size for example.
+                    Writing.finish(true);
+                    if Writing.open && Writing.unwritten { Writing.leave(); }
+                    if !Writing.open { root.done(); }
+                }
+                return accept;
+            }
             if e.text == Key.Escape || (e.text == Key.Return && e.modifiers.control) {
                 Writing.finish(true);
                 if !Writing.open { root.done(); }

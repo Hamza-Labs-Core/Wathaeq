@@ -162,8 +162,7 @@ pub(crate) fn bind(
         let installing = Arc::clone(installing);
         move || {
             let Some(win) = weak.upgrade() else { return };
-            if !installing.load(Ordering::SeqCst) {
-                super::bookmarks::settle(&win);
+            if !installing.load(Ordering::SeqCst) && super::writing::make_way(&win) {
                 apply(&win, &mut state.borrow_mut(), &refresh, remove);
             }
         }

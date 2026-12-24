@@ -287,7 +287,29 @@ fn screenshots() {
                 select(&ui, &bytes, word, 0);
                 red.invoke_mark();
             }
-            red.invoke_add_area(0, 180., 280., 420., 330.);
+            // The prices of two rows, as somebody would drag over the cells.
+            let cells = if rtl {
+                ["3,200", "19,200", "4,600", "9,200"]
+            } else {
+                ["740", "2,960", "1,250", "2,500"]
+            };
+            let doc = open(bytes.clone());
+            let page = doc.page_text(0).unwrap();
+            let places = cells.iter().flat_map(|cell| {
+                let start = page.text.find(cell).unwrap();
+                page.selection_rects(start..start + cell.len())
+            });
+            let far = (f32::MAX, f32::MAX, 0f32, 0f32);
+            let (x0, y0, x1, y1) = places.fold(far, |a, r| {
+                (
+                    a.0.min(r.x),
+                    a.1.min(r.y),
+                    a.2.max(r.x + r.w),
+                    a.3.max(r.y + r.h),
+                )
+            });
+            assert!(x1 - x0 < 500. && y1 - y0 < 90.);
+            red.invoke_add_area(0, x0 - 5., y0 - 3., x1 + 5., y1 + 3.);
             assert_eq!(red.get_count(), 3);
             for step in ["black-out", "blacked-out"] {
                 for (theme, dark) in [("dark", true), ("light", false)] {
