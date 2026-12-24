@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The question asked once before exported page images could replace files of the same names.
 
-import { Tokens, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
+import { Tokens, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
 
 export enum ExportAnswer { keep-both, replace, cancel }
 
@@ -77,9 +77,9 @@ export component ExportBar inherits Rectangle {
                 label: Tokens.rtl ? "استبدال" : "Replace";
                 clicked => { ExportQuestion.answer(ExportAnswer.replace); }
             }
-            IconButton {
+            IconLabelButton {
                 icon: AppIcons.close;
-                text: Tokens.rtl ? "إلغاء" : "Cancel";
+                label: Tokens.rtl ? "إلغاء" : "Cancel";
                 clicked => { ExportQuestion.answer(ExportAnswer.cancel); }
             }
         }
