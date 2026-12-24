@@ -594,7 +594,8 @@ fn overlap(at: usize, from: f64, to: f64) -> f32 {
 
 /// How many of `pixels` in a row are enough for this length in points.
 fn enough(pixels: usize, points: f64) -> usize {
-    let need = (points / 72.0 * DPI).ceil().max(1.0);
+    // Lengths come from rounded numbers: a hair more is no extra pixel.
+    let need = (points / 72.0 * DPI - 0.01).ceil().max(1.0);
     if pixels as f64 > need * ENOUGH {
         need as usize
     } else {
