@@ -8,7 +8,7 @@ use crate::security::{decode_pdf_string_bounded, BlockedActionKind, LinkTarget};
 use hayro_interpret::kurbo::Point;
 use hayro_interpret::util::TransformExt;
 use hayro_syntax::object::{
-    Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Rect as PdfRect, Stream,
+    Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Rect as PdfRect,
     String as PdfString,
 };
 use hayro_syntax::page::Page;

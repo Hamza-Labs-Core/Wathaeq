@@ -104,7 +104,7 @@ Wathaeq never runs the scripts of a PDF.
 
 ## Attached files and signatures
 
-- **Attached files** lists the files inside the PDF. A warning marks one that may be unsafe. You can [save them](#save-an-attached-file).
+- **Attached files** lists the files inside the PDF. A warning marks one that may be unsafe. You can save them, as described below.
 - **Signatures** lists the signatures of the file and whether each one was verified.
 
 ## Save an attached file
