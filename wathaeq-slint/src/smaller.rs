@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A copy of the open file that takes less room, as a new file. The open file is never written to.
 
-use super::parts::{done, failed, name_of, not_written, say, PartsWriter, Said};
+use super::parts::{done, failed, name_of, not_written, say, unclear, PartsWriter, Said};
 use super::{tabs::TabSet, ExportFlightGuard, Markup, Session, Shrinking, ViewerWindow};
 use slint::{ComponentHandle, Weak};
 use std::cell::RefCell;
@@ -45,7 +45,7 @@ fn made(path: &Path, new: &Smaller, signed: bool) -> Said {
         en += " It is not signed.";
         ar += " وهي غير موقّعة.";
     }
-    done(en, ar)
+    unclear(done(en, ar), new.unclear)
 }
 
 fn not_made(err: &Error) -> Said {
@@ -137,7 +137,7 @@ impl Shrinker {
         win.set_error_text("".into());
         win.set_status("".into());
         // An update waits until the file is written.
-        let flight = ExportFlightGuard::enter(tabs.exports());
+        let flight = ExportFlightGuard::enter(tabs.exports(), &job.stop);
         let weak = self.weak.clone();
         let spawned = std::thread::Builder::new()
             .name("wathaeq-smaller".into())

@@ -1823,7 +1823,7 @@ fn what_the_window_shows_is_not_removed_as_hidden() {
 /// something that has no lists of its own.
 #[test]
 fn a_drawing_that_is_hidden_on_one_page_and_shown_on_another_is_refused() {
-    let base = |second: &str| {
+    let base = |second: &str, drawn: &str| {
         let page = |contents: usize, layer: &str| {
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} 0 R \
@@ -1837,7 +1837,10 @@ fn a_drawing_that_is_hidden_on_one_page_and_shown_on_another_is_refused() {
                 .to_string(),
             "<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 2 >>".into(),
             page(4, "6 0 R"),
-            stream("", "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET"),
+            stream(
+                "",
+                &format!("BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET {drawn}"),
+            ),
             FONT.into(),
             "<< /Type /OCG /Name (One) >>".into(),
             "<< /Type /OCG /Name (Two) >>".into(),
@@ -1850,15 +1853,20 @@ fn a_drawing_that_is_hidden_on_one_page_and_shown_on_another_is_refused() {
         ])
     };
     let marked = [letters(0, 6, 91.0)];
-    let shown = base("7 0 R");
+    let drawn = "q 1 0 0 1 0 -100 cm /Fm1 Do Q";
+    let shown = base("7 0 R", drawn);
     assert!(text(&shown, 1).contains("INNER"));
     assert_eq!(
         try_redact(&shown, &marked).unwrap_err(),
-        RedactError::Unreadable(vec![1])
+        RedactError::Unreadable(vec![0, 1])
     );
     // Hidden wherever it is drawn.
-    let new = redact(&base("6 0 R"), &marked);
+    let new = redact(&base("6 0 R", drawn), &marked);
     assert!(!has(&new.bytes, "INNER"));
+    // The first page has it in its list and does not draw it.
+    let new = redact(&base("7 0 R", ""), &marked);
+    assert!(text(&new.bytes, 1).contains("INNER"));
+    assert!(!text(&new.bytes, 0).contains("xxxxxx"));
 }
 
 #[test]

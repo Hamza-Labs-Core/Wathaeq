@@ -10,7 +10,7 @@
 //! - Install-directory guards that keep saves and exports out of the managed installation folder
 
 use crate::{
-    tabs::NextTab, CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, TabSet, Tabs,
+    exports::Exports, tabs::NextTab, CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, TabSet, Tabs,
     Typing, UpdatePhase, ViewerWindow,
 };
 use maktab_kit::update::{
@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -877,7 +877,7 @@ struct UpdateState {
     cancel_install: Arc<AtomicBool>,
     /// This window agreed to close: no edits until the update lets it go.
     installing_flag: Arc<AtomicBool>,
-    active_exports: Arc<AtomicUsize>,
+    active_exports: Arc<Exports>,
     /// The file that comes back after an update.
     document: Option<PathBuf>,
     backend: Arc<dyn UpdateBackend>,
@@ -929,6 +929,8 @@ struct UpdateRuntime {
     /// Typed words that don't fit their field when the question opened. Closing drops them.
     stuck: Cell<bool>,
     asked: RefCell<Option<Asked>>,
+    /// The person was shown that the update waits for the files of this window.
+    shown: Cell<bool>,
     asked_timer: slint::Timer,
     startup_timer: RefCell<Option<slint::Timer>>,
     recheck_timer: RefCell<Option<slint::Timer>>,
@@ -982,6 +984,7 @@ impl UpdateRuntime {
         match request {
             Request::Prepare(answer) => {
                 *self.asked.borrow_mut() = Some(Asked(answer));
+                self.shown.set(false);
                 self.consider();
                 if self.asked.borrow().is_some() {
                     let weak = Rc::downgrade(self);
@@ -1021,9 +1024,16 @@ impl UpdateRuntime {
         let exporting = self
             .state
             .lock()
-            .is_ok_and(|state| state.active_exports.load(Ordering::Acquire) != 0);
+            .is_ok_and(|state| state.active_exports.busy());
         // So is a save that waits for its drive.
         if exporting || ui.global::<Tabs>().get_saves_waiting() > 0 {
+            return;
+        }
+        if crate::waiting::holds_update(&ui) {
+            // The update can have been started in another window.
+            if !self.shown.replace(true) {
+                crate::close::raise(&ui);
+            }
             return;
         }
         let tabs = self.tabs();
@@ -1110,7 +1120,14 @@ impl UpdateRuntime {
                     ui.invoke_give_keys_back();
                 } else {
                     ui.global::<Typing>().set_place(0);
-                    self.consider();
+                    if ui.global::<CloseQuestion>().get_unread() {
+                        // There is something to read about the new file. The changes are saved,
+                        // so the next update is not held up by them.
+                        self.refuse_update();
+                        ui.invoke_give_keys_back();
+                    } else {
+                        self.consider();
+                    }
                 }
             }
         }
@@ -1696,7 +1713,7 @@ pub(crate) type Drain = Rc<dyn Fn()>;
 /// window constructor.
 pub(crate) struct WindowUpdaterBinding {
     pub(crate) installing_flag: Arc<AtomicBool>,
-    pub(crate) active_exports: Arc<AtomicUsize>,
+    pub(crate) active_exports: Arc<Exports>,
     /// Tell the window how exports ended, also those of files that are not showing now.
     pub(crate) export_drains: Rc<RefCell<Vec<Drain>>>,
     /// Set by a window that holds several files.
@@ -2094,7 +2111,7 @@ pub(crate) fn bind_window_updater_with_spawner(
     spawner: WorkerSpawner,
 ) -> WindowUpdaterBinding {
     let installing_flag = Arc::new(AtomicBool::new(false));
-    let active_exports = Arc::new(AtomicUsize::new(0));
+    let active_exports = Arc::<Exports>::default();
     let close_guard = crate::close::CloseGuard::bind(ui, Arc::clone(&active_exports));
 
     let (config, installed, active_doc_path, backend): (
@@ -2162,6 +2179,7 @@ pub(crate) fn bind_window_updater_with_spawner(
         kept: RefCell::new(None),
         stuck: Cell::new(false),
         asked: RefCell::new(None),
+        shown: Cell::new(false),
         asked_timer: slint::Timer::default(),
         startup_timer: RefCell::new(None),
         recheck_timer: RefCell::new(None),

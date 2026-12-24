@@ -18,7 +18,7 @@ import { Forms, FormBox, FormOption, FormMonth } from "forms.slint";
 import { Signing } from "sign.slint";
 import { Writing, WritingRoom } from "writing.slint";
 import { Protecting } from "protect.slint";
-import { RedactBox, Redacting } from "redact.slint";
+import { PagesToCheck, RedactBox, Redacting } from "redact.slint";
 import { Typing } from "typing.slint";
 import { Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace } from "compare.slint";
 import { PageLayout } from "layout.slint";
@@ -27,6 +27,7 @@ import { Tabs, TabItem, TabStrip } from "tabs.slint";
 import { Numbering, Splitting } from "parts.slint";
 import { Shrinking } from "smaller.slint";
 import { Dropping } from "drop.slint";
+import { Waiting } from "waiting.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import { RecoverBar, Recover, RecoverAnswer } from "recover.slint";
 import { RecentGone, GoneQuestion } from "recent.slint";
@@ -41,7 +42,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, PagesToCheck, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Waiting, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace }
 // The Settings and help windows of the Kit, and what fills them.
 export { FileNames, CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
@@ -198,12 +199,21 @@ export component ViewerWindow inherits Window {
         view.come-back(page, offset, sideways, invert);
     }
     public function forget-place() { view.forget-place(); }
+    // End a drag on the pages without marking anything. `stop` lets go of a selection that was
+    // about to be marked, and `cancel` says whether there is one.
+    public function drag-cancel() -> bool { return view.drag-cancel(); }
+    public function drag-stop() { view.drag-stop(); }
 
-    // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
+    // Whether this place of the window is in the page grid, in logical pixels.
+    public pure function in-grid(x: float, y: float) -> bool {
+        return view.in-grid(x * 1px, y * 1px);
+    }
     // Files are dragged over this place in the window, in logical pixels.
     public function drag-over(x: float, y: float) {
         view.drag-over(x * 1px, y * 1px);
     }
+
+    // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
     public function mark-insert-inline-applied(path: string, range: string) {
         view.mark-insert-inline-applied(path, range);
     }

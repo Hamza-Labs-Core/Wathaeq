@@ -2,18 +2,19 @@
 //! Asks before a window with unsaved changes closes, by hand or for an update.
 
 use crate::{
-    save_as, Attached, CloseAnswer, CloseQuestion, Markup, Redacting, Tabs, Typing, ViewerWindow,
+    exports::Exports, save_as, Attached, CloseAnswer, CloseQuestion, Markup, Redacting, Tabs,
+    Typing, ViewerWindow,
 };
 use maktab_kit::window::{close_popups, request_close};
 use slint::{CloseRequestResponse, ComponentHandle, Model, SharedString, Timer, Weak};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The second click of a double-click on the close button is no answer.
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// A request to close that follows the last one this fast is a double-click or a key held down,
+/// and no answer. Systems wait up to a second before a held key repeats.
+const HELD_KEY: Duration = Duration::from_millis(1200);
 /// Closing again after this long says once more that files are being written.
 const FORGOTTEN: Duration = Duration::from_secs(30);
 
@@ -37,7 +38,29 @@ fn has_marks(ui: &ViewerWindow) -> bool {
 pub(crate) fn name_left_out(ui: &ViewerWindow) {
     let question = ui.global::<CloseQuestion>();
     question.set_marks(has_marks(ui));
-    question.set_others(ui.get_inline_edit_dirty() || has_queue(ui));
+    let others = ui.get_inline_edit_dirty() || has_queue(ui);
+    // The bar has no place for the warning about them.
+    question.set_others(others || loses_coming(ui));
+}
+
+/// Files are still to come, and the question is about the whole window.
+fn loses_coming(ui: &ViewerWindow) -> bool {
+    !ui.global::<Tabs>().get_closing_tab() && crate::waiting::has_files(ui)
+}
+
+/// Something that saving leaves out is in the document or in a file by now, so the open question
+/// says less. With nothing left, there is no question: the window stays and shows what came.
+pub(crate) fn left_out_changed(ui: &ViewerWindow) {
+    let question = ui.global::<CloseQuestion>();
+    if !question.get_open() {
+        return;
+    }
+    name_left_out(ui);
+    // An update asks again by itself.
+    if question.get_unapplied() && !question.get_updating() && !ui.get_dirty() && !has_left_out(ui)
+    {
+        question.invoke_answer(CloseAnswer::Cancel);
+    }
 }
 
 /// Nothing else may come up now: the window asks whether to close, or is closed.
@@ -45,8 +68,13 @@ pub(crate) fn holds(ui: &ViewerWindow) -> bool {
     ui.global::<CloseQuestion>().get_open() || !ui.window().is_visible()
 }
 
-fn writing_line(ui: &ViewerWindow) -> SharedString {
-    if ui.get_rtl() {
+/// The same, or the question was just answered. The next one, or the end of the window, comes at once.
+pub(crate) fn settles(ui: &ViewerWindow) -> bool {
+    holds(ui) || ui.global::<CloseQuestion>().get_settling()
+}
+
+fn writing_line(rtl: bool) -> SharedString {
+    if rtl {
         "ما زال وثائق يكتب ملفات. انتظر حتى ينتهي، أو أغلق مرة أخرى لإيقاف ذلك."
     } else {
         "Wathaeq is still writing files. Wait until it is done, or close again to stop it."
@@ -54,17 +82,21 @@ fn writing_line(ui: &ViewerWindow) -> SharedString {
     .into()
 }
 
-/// Take the line away once it is no longer true.
-fn clear_writing_line(ui: Weak<ViewerWindow>, exports: Arc<AtomicUsize>) {
+/// Take the line away once it is no longer true, and keep it in the language of the window.
+fn clear_writing_line(ui: Weak<ViewerWindow>, exports: Arc<Exports>) {
     Timer::single_shot(Duration::from_millis(100), move || {
         let Some(win) = ui.upgrade() else { return };
-        if win.get_error_text() != writing_line(&win) {
+        let (shown, line) = (win.get_error_text(), writing_line(win.get_rtl()));
+        if shown != line && shown != writing_line(!win.get_rtl()) {
             return;
         }
-        if exports.load(Ordering::Acquire) == 0 {
-            win.set_error_text("".into());
-        } else {
+        if exports.busy() {
+            if shown != line {
+                win.set_error_text(line);
+            }
             clear_writing_line(ui, exports);
+        } else {
+            win.set_error_text("".into());
         }
     });
 }
@@ -73,8 +105,10 @@ fn has_queue(ui: &ViewerWindow) -> bool {
     ui.get_merge_sources().row_count() > 0
 }
 
-/// The question must not end up under a menu or in a minimized window.
+/// The question must not end up under a menu or in a minimized window. A drag on the pages ends
+/// here: its button is let go over the question.
 fn show(ui: &ViewerWindow) {
+    ui.invoke_drag_stop();
     close_popups(ui.window());
     if ui.window().is_minimized() {
         ui.window().set_minimized(false);
@@ -99,10 +133,10 @@ pub(crate) struct CloseGuard {
     window: Weak<ViewerWindow>,
     /// The person chose to drop the changes, so the next close request goes through.
     discard: Cell<bool>,
-    /// Counts the files being written.
-    exports: Arc<AtomicUsize>,
-    /// When the window said that files are being written.
-    told: Cell<Option<Instant>>,
+    /// The files being written.
+    exports: Arc<Exports>,
+    /// Up to which job the window said that files are being written, and when it was asked last.
+    told: Cell<Option<(u64, Instant)>>,
     /// The question was answered, so the window closes without saying it again.
     agreed: Cell<bool>,
 }
@@ -110,7 +144,7 @@ pub(crate) struct CloseGuard {
 impl CloseGuard {
     /// Wire the question of `ui`. The window asks on its own from here; a caller with more
     /// reasons to stay open replaces the close handler and calls [`CloseGuard::response`].
-    pub(crate) fn bind(ui: &ViewerWindow, exports: Arc<AtomicUsize>) -> Rc<Self> {
+    pub(crate) fn bind(ui: &ViewerWindow, exports: Arc<Exports>) -> Rc<Self> {
         let guard = Rc::new(Self {
             window: ui.as_weak(),
             discard: Cell::new(false),
@@ -128,8 +162,13 @@ impl CloseGuard {
         ui.global::<CloseQuestion>().on_ended(move || {
             // The next question, or the end of the window, comes at once.
             let weak = weak.clone();
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<CloseQuestion>().set_settling(true);
+            }
             Timer::single_shot(Duration::from_millis(200), move || {
                 if let Some(ui) = weak.upgrade().filter(|ui| !holds(ui)) {
+                    // Files whose drive was slow look at this again and again.
+                    ui.global::<CloseQuestion>().set_settling(false);
                     ui.global::<Attached>().invoke_ready();
                     ui.global::<Redacting>().invoke_finished();
                 }
@@ -146,33 +185,57 @@ impl CloseGuard {
         guard
     }
 
-    /// Files are being written, and the person did not choose to stop that yet.
-    fn writes_on(&self, ui: &ViewerWindow) -> bool {
-        let agreed = self.agreed.take();
-        if self.exports.load(Ordering::Acquire) == 0 {
+    /// When the window said so about every file that is being written now. What it said about
+    /// earlier ones is no warning about these.
+    fn told(&self) -> Option<Instant> {
+        let newest = self.exports.newest()?;
+        let (job, at) = self.told.get()?;
+        (newest <= job).then_some(at)
+    }
+
+    /// Files are being written, and the person did not choose to stop that yet. `agreed` when
+    /// the question was answered since the window said it.
+    fn writes_on(&self, ui: &ViewerWindow, agreed: bool) -> bool {
+        let Some(newest) = self.exports.newest() else {
             self.told.set(None);
             return false;
-        }
-        if agreed {
-            return false;
-        }
-        if let Some(told) = self.told.get().map(|at| at.elapsed()) {
-            if told < FORGOTTEN {
-                return told < DOUBLE_CLICK;
+        };
+        if let Some(at) = self.told() {
+            if agreed {
+                return false;
+            }
+            let since = at.elapsed();
+            if since < HELD_KEY {
+                // Held down, the keys ask again and again. Only a new press counts.
+                self.told.set(Some((newest, Instant::now())));
+                return true;
+            }
+            if since < FORGOTTEN {
+                return false;
             }
         }
-        self.told.set(Some(Instant::now()));
+        self.told.set(Some((newest, Instant::now())));
         show(ui);
-        ui.set_error_text(writing_line(ui));
+        ui.set_error_text(writing_line(ui.get_rtl()));
         clear_writing_line(ui.as_weak(), Arc::clone(&self.exports));
         true
     }
 
     pub(crate) fn response(&self) -> CloseRequestResponse {
+        let response = self.decide();
+        if response == CloseRequestResponse::HideWindow {
+            self.exports.stop();
+        }
+        response
+    }
+
+    fn decide(&self) -> CloseRequestResponse {
+        // An answer counts for the request that follows it, whatever comes of that.
+        let agreed = self.agreed.take();
         let Some(ui) = self.window.upgrade() else {
             return CloseRequestResponse::HideWindow;
         };
-        if self.discard.take() {
+        if self.discard.take() && (agreed || !self.exports.busy()) {
             return CloseRequestResponse::HideWindow;
         }
         if ui.global::<Tabs>().get_saves_waiting() > 0 {
@@ -180,7 +243,7 @@ impl CloseGuard {
             save_as::stay_open(&ui);
             return CloseRequestResponse::KeepWindowShown;
         }
-        if self.writes_on(&ui) {
+        if self.writes_on(&ui, agreed) {
             return CloseRequestResponse::KeepWindowShown;
         }
         let stuck = ui.invoke_finish_typing();
@@ -216,8 +279,19 @@ impl CloseGuard {
         };
         show(&ui);
         let question = ui.global::<CloseQuestion>();
-        question.set_warning(ui.invoke_save_warning());
         name_left_out(&ui);
+        let mut warning = ui.invoke_save_warning();
+        if loses_coming(&ui) {
+            if !warning.is_empty() {
+                warning.push_str(" ");
+            }
+            warning.push_str(if ui.get_rtl() {
+                "ولن تُضاف الملفات التي ما زالت قيد الانتظار."
+            } else {
+                "Files that are still to come will not be added."
+            });
+        }
+        question.set_warning(warning);
         let tabs = ui.global::<Tabs>();
         if tabs.get_closing_tab() || !tabs.get_available() {
             question.set_total(0);
@@ -235,14 +309,16 @@ impl CloseGuard {
         if !question.get_open() {
             return;
         }
+        question.set_settling(true);
         question.set_open(false);
         let left_out = question.get_unapplied();
         question.set_unapplied(false);
         let tabs = ui.global::<Tabs>();
         let one_tab = tabs.get_closing_tab();
         tabs.set_closing_tab(false);
-        self.agreed
-            .set(!one_tab && !matches!(answer, CloseAnswer::Cancel));
+        // Only if the window said that files are being written.
+        let goes_on = !one_tab && !matches!(answer, CloseAnswer::Cancel);
+        self.agreed.set(goes_on && self.told().is_some());
         match answer {
             CloseAnswer::Cancel => {
                 self.told.set(None);
@@ -288,8 +364,13 @@ impl CloseGuard {
                     ui.invoke_save_answered(ui.get_save_compact(), ui.get_allow_decrypt_save());
                 // Saving clears the changes only once the file is on disk. Until then the
                 // window stays, with the reason shown.
-                if saved && !ui.get_dirty() {
+                let saved = saved && !ui.get_dirty();
+                if saved {
                     ui.global::<Typing>().set_place(0);
+                }
+                // It also stays once when there is something to read about the new file. The
+                // changes are saved, so the next request asks nothing about them.
+                if saved && !question.get_unread() {
                     if one_tab {
                         // Asks about what saving left out, if there is anything.
                         tabs.invoke_close(tabs.get_current());

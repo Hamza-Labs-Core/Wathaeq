@@ -190,7 +190,7 @@ fn a_window_that_makes_a_copy_does_not_just_close() {
             assert!(ui.get_error_text().contains("still writing files"));
             if changed {
                 // Asked for again, the changes have their question first.
-                std::thread::sleep(Duration::from_millis(600));
+                std::thread::sleep(Duration::from_millis(1300));
                 close();
                 assert!(ui.window().is_visible() && question.get_open());
                 question.invoke_answer(CloseAnswer::Discard);

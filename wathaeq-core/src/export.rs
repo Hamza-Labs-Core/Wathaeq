@@ -9,7 +9,7 @@ use crate::image_io::{encode_png, ImageFormat};
 use crate::limits::Limits;
 use crate::pages::PageSize;
 use crate::preflight::{decode_stream_bounded, preflight_page, StreamDecodeErr};
-use crate::writer::{find_inherited_entry, PdfBuilder, PdfCopier, PdfVal};
+use crate::writer::{find_inherited_entry, PdfBuilder, PdfCopier, PdfVal, Written};
 use hayro_syntax::object::stream::ImageDecodeParams;
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
@@ -1388,6 +1388,16 @@ pub fn impose_for_print(
     pages: Option<&[usize]>,
     opts: PrintOptions,
 ) -> Result<Vec<u8>> {
+    impose_for_print_checked(doc, pages, opts).map(|new| new.bytes)
+}
+
+/// [`impose_for_print`], and whether something on the pages could not be read to its end, so that
+/// the new file may hold content of other pages.
+pub fn impose_for_print_checked(
+    doc: &Document,
+    pages: Option<&[usize]>,
+    opts: PrintOptions,
+) -> Result<Written> {
     let limits = doc.limits();
     let total = doc.page_count();
     let selected: Vec<usize> = match pages {
@@ -1534,15 +1544,17 @@ pub fn impose_for_print(
             (b"Count".to_vec(), PdfVal::Int(sheet_page_ids.len() as i64)),
         ]),
     );
-    builder.set_object(
-        catalog_id,
-        PdfVal::Dict(vec![
-            (b"Type".to_vec(), PdfVal::name(b"Catalog")),
-            (b"Pages".to_vec(), PdfVal::obj_ref(pages_id)),
-        ]),
-    );
+    let mut catalog = PdfVal::Dict(vec![
+        (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+        (b"Pages".to_vec(), PdfVal::obj_ref(pages_id)),
+    ]);
+    crate::layers::keep(&mut builder, &mut catalog, None, limits.max_depth)?;
+    builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
-    builder.finish_compact(limits)
+    Ok(Written {
+        bytes: builder.finish_compact(limits)?,
+        unclear: builder.is_unclear(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1662,16 +1674,8 @@ fn page_to_form_xobject_opts(
         raw_stream_bytes
     };
 
-    // Copy page `/Resources` (including inherited resources from ancestor `/Pages` nodes).
-    let mut res_val = if let Some(raw_res) = raw_page.raw().get_raw::<HObject<'_>>(b"Resources") {
-        copier.convert_maybe_ref(raw_res, builder, 1)?
-    } else if let Some(inh) =
-        find_inherited_entry(doc.raw_pdf().xref(), raw_page.raw(), b"Resources", limits.max_depth)
-    {
-        copier.convert_maybe_ref(inh, builder, 1)?
-    } else {
-        PdfVal::Dict(Vec::new())
-    };
+    // What the page uses from `/Resources` (its own or inherited from ancestor `/Pages` nodes).
+    let mut res_val = copier.page_list(raw_page.raw(), include_annotations, builder)?;
     // If `/Resources` was an indirect reference, resolve a direct mutable dict so annotation
     // appearance XObjects can be registered without mutating a shared dict.
     if let PdfVal::Ref(res_id, _) = res_val {
