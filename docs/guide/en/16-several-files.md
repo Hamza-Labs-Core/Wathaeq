@@ -52,7 +52,7 @@ Wathaeq compares the words, not the page they are on. A new page or a longer par
 - A page that is a scan or a picture is only called the same when both files have exactly the same picture. Otherwise the line at the top counts it as not compared, so look at it yourself. Two scans of one sheet are never exactly the same. A page number or a header typed on such a page is compared as text.
 - Pages with drawings and no text are compared by their look.
 - When every word of a page is the same, its pictures and drawings are compared too. When some words changed, they are not. A line at the top then says on how many pages that is so. Very small changes in a picture can be missed.
-- When a page does not look exactly the same but no place is certain, nothing on it is marked. This can happen with a small change of the font, or with a thin line. A line at the top then says on how many pages that is so.
+- A very small difference is not marked, such as another font with nearly the same letters, or a thin pale line. A line at the top then says on how many pages that is so.
 - Another color or font of the same words is a change when the words stay in the same places. When the lines are broken elsewhere, only the words, their colors and the pictures are compared.
 - A page number that changed because a page was added is not listed. Numbers of bills and the like at the top or bottom are.
 - Not compared: comments, the text of notes, the addresses that links go to, and what is in form fields but not shown.
@@ -64,7 +64,7 @@ What it says when there is nothing in the list:
 - **No visible differences found.** The same, but there are pages among them that are compared by their look.
 - **Only page numbers are different.** Everything else is the same.
 - **The words are the same.** The words were compared, but not the look of every page.
-- **Not everything could be compared.** Some pages are scans or do not look exactly the same, or some text or pictures can't be read. Look at those pages yourself.
+- **Not everything could be compared.** Some pages are scans or have small differences that are not marked, or some text or pictures can't be read. Look at those pages yourself.
 
 ## Save beside another file
 

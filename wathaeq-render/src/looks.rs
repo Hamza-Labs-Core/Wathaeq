@@ -30,6 +30,11 @@ const SHARE: f32 = 10.0;
 const NOISE: f32 = 8.0;
 /// Edges differ a little when a line is not quite at the same place: by this part of the step.
 const EDGE: f32 = 0.25;
+/// A dot that is further apart than this is not the same, whatever it is. Another program can round
+/// the place of a letter to another hundredth of a point, and then no dot is further apart.
+const HAIR: u8 = 14;
+/// So much comes from rounding the colour of a dot.
+const ROUNDED: u8 = 2;
 /// Rows drawn around a strip, which its first and last rows are compared with.
 const MARGIN: usize = 8;
 /// Rows that are compared at once.
@@ -306,8 +311,8 @@ impl Cells {
                 let (near_a, near_b) = (a.around(y), b.around(y));
                 let (a, b) = (a.row(y), b.row(y));
                 for (x, worst) in worst[at * w..(at + 1) * w].iter_mut().enumerate() {
-                    // Letters are drawn at whole pixels, so one that moved by a hair can be a
-                    // pixel further. What is right beside it on the other page is the same.
+                    // What is right beside it on the other page is the same, so that a line that
+                    // moved by a hair is no change.
                     let beyond = |v: f32, (low, high): (f32, f32)| (low - v).max(v - high);
                     let off = beyond(a[x], near_b[x]).max(beyond(b[x], near_a[x]));
                     let step = (near_a[x].1 - near_a[x].0).max(near_b[x].1 - near_b[x].0);
@@ -367,23 +372,50 @@ fn middle(at: usize, size: usize, all: usize) -> f32 {
     (at as f32 + 0.5) * size as f32 / all as f32
 }
 
-/// Whether a dot of the rows that were drawn last is further apart than `most`, where it counts.
+/// Whether a dot of the rows that were drawn last is not the same, where it counts.
 fn has_other_dot(
     old: &Sheet<'_>,
     new: &Sheet<'_>,
     (top, end): (usize, usize),
-    most: u8,
     counts: impl Fn(f32, f32) -> bool,
 ) -> Option<bool> {
     let (w, h) = (old.width.min(new.width), old.height.min(new.height));
     let rows = |strip| rows_of(strip, top, end, w);
     let (a, b) = (rows(old.strip.as_ref()?), rows(new.strip.as_ref()?));
-    let is_other = |a: &[u8], b: &[u8]| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > most);
     Some(a.into_iter().zip(b).enumerate().any(|(y, (a, b))| {
         let y = middle(top + y, 1, h);
         let mut dots = a.chunks(4).zip(b.chunks(4)).enumerate();
-        a != b && dots.any(|(x, (a, b))| is_other(a, b) && counts(middle(x, 1, w), y))
+        a != b && dots.any(|(x, (a, b))| a != b && counts(middle(x, 1, w), y))
     }))
+}
+
+/// Mark the squares that have a dot further apart than a hair where it counts, and tell whether
+/// there is any other dot at all, of the rows that were drawn last.
+fn note(
+    old: &Sheet<'_>,
+    new: &Sheet<'_>,
+    (top, end): (usize, usize),
+    counts: impl Fn(f32, f32) -> bool,
+    noted: &mut [bool],
+) -> Option<bool> {
+    let (w, h) = (old.width.min(new.width), old.height.min(new.height));
+    let rows = |strip| rows_of(strip, top, end, w);
+    let (a, b) = (rows(old.strip.as_ref()?), rows(new.strip.as_ref()?));
+    let mut other = false;
+    for (y, (a, b)) in (top..).zip(a.into_iter().zip(b)) {
+        if a == b {
+            continue;
+        }
+        for (x, (a, b)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+            let apart = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+            let apart = apart.unwrap_or(0);
+            if apart > ROUNDED && counts(middle(x, 1, w), middle(y, 1, h)) {
+                other = true;
+                noted[y / CELL * w.div_ceil(CELL) + x / CELL] |= apart > HAIR;
+            }
+        }
+    }
+    Some(other)
 }
 
 /// Whether two pages are the same in every dot, but for the places that don't count. `None` when a
@@ -402,7 +434,7 @@ pub fn same(
             return None;
         }
         draw(old, new, strip)?;
-        if has_other_dot(old, new, strip, 0, &counts)? {
+        if has_other_dot(old, new, strip, &counts)? {
             return Some(false);
         }
     }
@@ -414,8 +446,10 @@ pub fn same(
 pub struct Difference {
     /// What is certain. Nothing is here because of a line that is a pixel further.
     pub places: Vec<Place>,
-    /// Some dot is not the same, whether or not it is in `places`.
-    pub any: bool,
+    /// Something is not the same besides, away from `places`.
+    pub more: bool,
+    /// Some dot is not the same, in `places` or not, and be it by a hair.
+    pub dots: bool,
 }
 
 /// Where two pages look different. Only places that count, by the first function, are listed. A
@@ -433,7 +467,8 @@ pub fn differences(
     if w < 8 || h < 8 || far(old.width, new.width) || far(old.height, new.height) {
         return Some(Difference {
             places: vec![WHOLE],
-            any: true,
+            more: false,
+            dots: true,
         });
     }
     let (wide, high) = (w.div_ceil(CELL), h.div_ceil(CELL));
@@ -442,10 +477,11 @@ pub fn differences(
         high,
         sums: vec![0.0; wide * high],
     };
-    let mut any = false;
+    let mut noted_at = vec![false; wide * high];
+    let mut dots = false;
     for strip in strips(old, new, h) {
         draw(old, new, strip)?;
-        any = any || has_other_dot(old, new, strip, NOISE as u8, &noted)?;
+        dots |= note(old, new, strip, &noted, &mut noted_at)?;
         let (a, b) = (old.strip.as_ref()?, new.strip.as_ref()?);
         let channels = if is_grey(a) && is_grey(b) { 1 } else { 3 };
         for top in (strip.0..strip.1).step_by(ROWS) {
@@ -462,8 +498,20 @@ pub fn differences(
         }
     }
     let places = places(cells.changed(), (wide, high), (w, h));
-    let any = any || !places.is_empty();
-    Some(Difference { places, any })
+    // A dot this close to a place belongs to it.
+    let (near_x, near_y) = ((4 * CELL) as f32 / w as f32, (4 * CELL) as f32 / h as f32);
+    let is_listed = |at: usize| {
+        let (x, y) = (middle(at % wide, CELL, w), middle(at / wide, CELL, h));
+        places.iter().any(|p| {
+            let (across, down) = (
+                p.x - near_x..=p.x + p.w + near_x,
+                p.y - near_y..=p.y + p.h + near_y,
+            );
+            across.contains(&x) && down.contains(&y)
+        })
+    };
+    let more = (0..noted_at.len()).any(|at| noted_at[at] && !is_listed(at));
+    Some(Difference { places, more, dots })
 }
 
 /// Squares that lie close to each other, as parts of the page.
@@ -614,8 +662,8 @@ mod tests {
         assert_eq!(differences(&a, &b), []);
         assert_eq!(differences(&b, &a), []);
         // But nobody says that the pages are the same.
-        assert!(noted(&a, &b, MOST_PIXELS).any && noted(&b, &a, 401 * 300).any);
-        assert!(!noted(&a, &a, MOST_PIXELS).any);
+        assert!(noted(&a, &b, MOST_PIXELS).more && noted(&b, &a, 401 * 300).more);
+        assert_eq!(noted(&a, &a, MOST_PIXELS), Difference::default());
     }
 
     #[test]
@@ -626,8 +674,19 @@ mod tests {
             b.rgba[(570 * 400 + x) * 4..][..3].fill(240);
         }
         for most in [MOST_PIXELS, 401 * 300] {
-            assert!(noted(&a, &b, most).any && noted(&b, &a, most).any);
+            assert!(noted(&a, &b, most).more && noted(&b, &a, most).more);
         }
+        // Beside a change that is listed too, but not for the change alone.
+        let mut boxes = written(400, 600);
+        boxes.push((100, 566, 60, 12));
+        let mut both = page(400, 600, &boxes);
+        let alone = noted(&a, &both, MOST_PIXELS);
+        assert!(alone.places.len() == 1 && !alone.more && alone.dots);
+        for x in 250..350 {
+            both.rgba[(590 * 400 + x) * 4..][..3].fill(240);
+        }
+        let found = noted(&a, &both, MOST_PIXELS);
+        assert!(found.places.len() == 1 && found.more);
     }
 
     #[test]
