@@ -64,7 +64,7 @@ use wathaeq_slint::update::{
     validate_output_path_outside_install_dir,
 };
 use wathaeq_slint::{
-    after_update, save_target, window_with_tabs, ExportQuestion, ExportTarget, Session, ViewerWindow,
+    after_update, save_target, window_with_tabs, ExportQuestion, ExportTarget, Session, TabSet, ViewerWindow,
 };
 
 /// The name of the app, for the title of a message box.
@@ -2053,7 +2053,7 @@ fn run() -> ExitCode {
         } else if let Some((paths, current)) = last_time {
             tabs.restore(paths, current);
         }
-        return show(&win);
+        return show(&win, &tabs);
     };
 
     let bytes = match read_bounded(&file_path, limits.max_input_bytes) {
@@ -2167,14 +2167,19 @@ fn run() -> ExitCode {
             tabs.open(file_path);
         }
     }
-    show(&win)
+    show(&win, &tabs)
 }
 
 /// Run the window until it closes.
-fn show(win: &ViewerWindow) -> ExitCode {
+fn show(win: &ViewerWindow, tabs: &Rc<TabSet>) -> ExitCode {
     // The window outlives the terminal the app was started from.
     maktab_kit::console::detach();
-    if let Err(err) = win.run() {
+    if let Some(folder) = signing::own_file("unsaved") {
+        tabs.keep_unsaved(&folder);
+    }
+    let ran = win.run();
+    tabs.finish();
+    if let Err(err) = ran {
         tracing::error!(%err, "viewer exited with error");
         maktab_kit::console::fail(APP, &format!("Viewer exited with error: {err}"));
         return ExitCode::from(1);

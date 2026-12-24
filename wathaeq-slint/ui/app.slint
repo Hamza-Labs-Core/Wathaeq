@@ -21,6 +21,7 @@ import { PageLayout } from "layout.slint";
 import { Tabs, TabItem, TabStrip } from "tabs.slint";
 import { Numbering, Splitting } from "parts.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
+import { RecoverBar, Recover, RecoverAnswer } from "recover.slint";
 import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
@@ -29,7 +30,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Protecting, PageLayout, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Protecting, PageLayout, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer }
 // The Settings and help windows of the Kit, and what fills them.
 export { MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
@@ -505,9 +506,16 @@ export component ViewerWindow inherits Window {
             width: root.width;
             typing: root.inline-editor-focused;
         }
-        view-scope := FocusScope {
+        recover-bar := RecoverBar {
             x: 0px;
             y: export-bar.y + export-bar.height;
+            width: root.width;
+            typing: root.inline-editor-focused;
+            enabled: !root.update-installing;
+        }
+        view-scope := FocusScope {
+            x: 0px;
+            y: recover-bar.y + recover-bar.height;
             width: root.width;
             height: max(0px, root.height - self.y);
             forward-focus: view;
