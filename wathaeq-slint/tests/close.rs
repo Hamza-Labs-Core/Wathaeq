@@ -269,6 +269,46 @@ fn quitting_asks_like_the_close_button() {
     });
 }
 
+/// Saving leaves out a watermark that is typed and not applied, so a bar asks.
+#[test]
+fn text_that_is_not_applied_is_asked_about() {
+    on_ui_thread(|| {
+        for (rtl, back, on) in [
+            (false, "Go back", "Close anyway"),
+            (true, "العودة إلى المستند", "الإغلاق على أي حال"),
+        ] {
+            let (ui, disk) = window(rtl);
+            ui.set_watermark_text("Draft 7".into());
+            let question = ui.global::<CloseQuestion>();
+            for answer in [back, on] {
+                close(&ui);
+                assert!(question.get_open() && question.get_unapplied());
+                assert!(!question.get_updating() && !ui.get_unsaved_open());
+                assert!(ui.window().is_visible());
+                pump();
+                click(ui.window(), answer);
+                pump();
+                assert!(!question.get_open());
+                assert_eq!(ui.get_watermark_text(), "Draft 7");
+            }
+            gone(&ui);
+
+            // Changed behind the bar: the changes have the question that offers to save.
+            let (ui, _) = window(rtl);
+            ui.set_watermark_text("Draft 7".into());
+            close(&ui);
+            ui.invoke_organize_insert_blank();
+            pump();
+            click(ui.window(), on);
+            wait_until("question", || ui.get_unsaved_open());
+            assert!(ui.window().is_visible());
+            key(ui.window(), Key::Escape);
+            let _ = ui.hide();
+            assert!(disk.files.borrow().is_empty());
+        }
+    });
+}
+
 #[test]
 fn save_writes_the_changes_then_closes() {
     on_ui_thread(|| {

@@ -692,6 +692,15 @@ export component WathaeqViewer inherits Rectangle {
     public function mark-label-inline-applied(prefix: string) {
         root.applied-label-prefix = prefix;
     }
+    // The window closes without what is typed in these fields.
+    public function let-typed-go() {
+        root.applied-watermark-text = root.watermark-text;
+        root.applied-bates-prefix = root.bates-prefix;
+        root.applied-label-prefix = root.label-prefix;
+        root.applied-insert-source-path = root.insert-source-path;
+        root.applied-insert-page-range = root.insert-page-range;
+        root.applied-select-range-text = root.select-range-text;
+    }
     public function mark-range-inline-applied(spec: string) {
         if root.select-range-text == spec {
             root.applied-select-range-text = spec;

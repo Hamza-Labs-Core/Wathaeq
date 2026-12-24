@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The question asked before a window or a tab with unsaved changes closes, by hand or for an
-// update. The window shows it with the dialog of the kit. Before an update, what saving would
-// leave out has a question of its own in a bar.
+// update. The window shows it with the dialog of the kit. What saving would leave out has a
+// question of its own in a bar.
 
 import { Tokens, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
 import { Tabs } from "tabs.slint";
@@ -33,9 +33,13 @@ export global CloseQuestion {
     // The name of the file that is showing, which the question is about.
     out property <string> file: Tabs.available && Tabs.current >= 0 ? Tabs.items[Tabs.current].title : "";
     // The question about what is not in the document yet.
-    out property <string> text: Tokens.rtl
-        ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد. هل تريد التحديث على أي حال؟"
-        : "Some files or text are not in the document yet. Update anyway?";
+    out property <string> text: root.updating
+        ? (Tokens.rtl
+            ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد. هل تريد التحديث على أي حال؟"
+            : "Some files or text are not in the document yet. Update anyway?")
+        : Tokens.rtl
+            ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد. هل تريد الإغلاق على أي حال؟"
+            : "Some files or text are not in the document yet. Close anyway?";
     // The next question is about the current file, and `left` files are to be asked about.
     public function count(left: int) {
         root.left = left;
@@ -107,8 +111,10 @@ export component CloseBar inherits Rectangle {
                 clicked => { CloseQuestion.answer(CloseAnswer.cancel); }
             }
             IconLabelButton {
-                icon: AppIcons.import;
-                label: Tokens.rtl ? "التحديث على أي حال" : "Update anyway";
+                icon: CloseQuestion.updating ? AppIcons.import : AppIcons.check;
+                label: CloseQuestion.updating
+                    ? (Tokens.rtl ? "التحديث على أي حال" : "Update anyway")
+                    : Tokens.rtl ? "الإغلاق على أي حال" : "Close anyway";
                 clicked => { CloseQuestion.answer(CloseAnswer.discard); }
             }
         }

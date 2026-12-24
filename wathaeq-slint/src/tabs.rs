@@ -94,9 +94,17 @@ impl Tab {
 
     /// Whether an update would lose something here.
     fn asks_before_update(&self) -> bool {
-        let queued =
-            matches!(&self.held, Held::Open(o) if !o.state.borrow().merge_queue().is_empty());
-        !self.let_go && (queued || self.unsaved())
+        !self.let_go && self.asks()
+    }
+
+    /// Whether closing would lose something here.
+    fn asks(&self) -> bool {
+        self.queued() || self.unsaved()
+    }
+
+    /// Files wait in the merge queue. Saving leaves them out.
+    fn queued(&self) -> bool {
+        matches!(&self.held, Held::Open(o) if !o.state.borrow().merge_queue().is_empty())
     }
 
     fn name(&self) -> String {
@@ -505,6 +513,7 @@ impl TabSet {
             return;
         };
         win.global::<CloseQuestion>().set_open(false);
+        win.global::<CloseQuestion>().set_unapplied(false);
         win.global::<CloseQuestion>().set_total(0);
         win.global::<Tabs>().set_closing_tab(false);
         self.asked_from.set(None);
@@ -535,7 +544,7 @@ impl TabSet {
             let asks = if updating {
                 tab.asks_before_update()
             } else {
-                tab.unsaved()
+                tab.asks()
             };
             Some(*i) != current && asks
         });
@@ -548,7 +557,7 @@ impl TabSet {
             .borrow()
             .iter()
             .enumerate()
-            .position(|(i, t)| Some(i) != current && t.unsaved())
+            .position(|(i, t)| Some(i) != current && t.asks())
     }
 
     fn load(&self, path: &Path) -> Result<Held, String> {
@@ -856,7 +865,7 @@ impl TabSet {
             return;
         }
         if self.current.get() != Some(i) {
-            if !self.tabs.borrow()[i].unsaved() {
+            if !self.tabs.borrow()[i].asks() {
                 return self.remove(i);
             }
             self.select(i);
@@ -871,8 +880,11 @@ impl TabSet {
         }
         // The answer is about this tab alone, also when the window asked before.
         self.drop_question();
-        if stuck || self.tabs.borrow()[i].unsaved() {
+        let changes = stuck || self.tabs.borrow()[i].unsaved();
+        let asks = changes || self.tabs.borrow()[i].queued();
+        if asks {
             win.global::<Tabs>().set_closing_tab(true);
+            win.global::<CloseQuestion>().set_unapplied(!changes);
             win.global::<CloseQuestion>().invoke_ask();
         } else {
             self.remove(i);

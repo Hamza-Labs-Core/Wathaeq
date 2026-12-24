@@ -561,6 +561,48 @@ fn a_file_closed_without_saving_still_comes_back() {
     });
 }
 
+/// Files in the merge queue are not in the document yet, and saving leaves them out.
+#[test]
+fn a_merge_queue_is_asked_about_before_it_goes() {
+    on_ui_thread(|| {
+        let folder = Folder::new("queue");
+        let (ui, tabs, saved, _) = common::tabbed(false);
+        let more = folder.book("more.pdf");
+        tabs.open(folder.book("a.pdf"));
+        settle(ui.window());
+        tabs.add_files(vec![more], "", None);
+        assert_eq!(ui.get_merge_sources().row_count(), 1);
+        tabs.open(folder.book("b.pdf"));
+        settle(ui.window());
+        let question = ui.global::<CloseQuestion>();
+
+        // The tab alone, and then the window.
+        for tab in [true, false] {
+            if tab {
+                tabs.close(0);
+            } else {
+                tabs.select(1);
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+            }
+            settle(ui.window());
+            assert_eq!(ui.get_doc_title(), "a.pdf");
+            assert!(question.get_open() && question.get_unapplied());
+            assert_eq!(
+                ui.get_close_question(),
+                "Some files or text are not in the document yet. Close anyway?"
+            );
+            answer(&ui, CloseAnswer::Cancel);
+            assert_eq!(titles(&ui), ["a.pdf", "b.pdf"]);
+            assert_eq!(ui.get_merge_sources().row_count(), 1);
+        }
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        answer(&ui, CloseAnswer::Discard);
+        wait_until("closed window", || !ui.window().is_visible());
+        assert!(saved.borrow().is_empty());
+    });
+}
+
 /// `open_session` is how a window starts with a file that was double-clicked in its folder.
 #[test]
 fn a_window_for_one_file_leaves_the_remembered_files_alone() {

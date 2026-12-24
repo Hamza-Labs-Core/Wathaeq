@@ -21,7 +21,7 @@ use maktab_kit::update::{
     TransferError, UpdateConfig, UpdateError, Updater, RECHECK_TICK,
 };
 pub use maktab_kit::update::{path_is_inside_dir, scan_install_dir_safety, InstallDirSafety};
-use slint::{CloseRequestResponse, ComponentHandle, Model};
+use slint::{CloseRequestResponse, ComponentHandle};
 use std::{
     cell::{Cell, RefCell},
     fs::{self, OpenOptions},
@@ -897,8 +897,7 @@ impl UpdateState {
 
 /// Queued files or typed text that saving the document would leave out.
 fn has_unapplied(ui: &ViewerWindow) -> bool {
-    ui.get_inline_edit_dirty()
-        || ui.get_merge_sources().row_count() > 0
+    crate::close::has_left_out(ui)
         // Letters still being composed are in no property yet.
         || ui.get_organize_mode() && ui.get_inline_editor_focused()
 }
