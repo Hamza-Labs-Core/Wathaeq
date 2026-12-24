@@ -9,7 +9,7 @@ use crate::document::{Document, Rect};
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::marks::{EditNotice, Quad};
-use crate::overlay::form_text::{wrap_words, TextFont};
+use crate::overlay::form_text::{wrap_words, Ruler, TextFont};
 use crate::pages::EditSession;
 use crate::preflight::decode_stream_bounded;
 use crate::security::decode_pdf_string_bounded;
@@ -2382,17 +2382,7 @@ pub(crate) fn missing_letter(font: &[u8], text: &str) -> Result<Option<char>> {
     if text.chars().all(|c| c == '\n' || matches!(c, ' '..='~')) {
         return Ok(None);
     }
-    let mut scratch = PdfBuilder::new();
-    let font = TextFont::new(&mut scratch, font)?;
-    if text
-        .split('\n')
-        .all(|line| line.is_empty() || font.width(line).is_ok())
-    {
-        return Ok(None);
-    }
-    Ok(text
-        .chars()
-        .find(|c| *c != '\n' && font.width(&c.to_string()).is_err()))
+    Ok(Ruler::new(font)?.lacking(text).first().copied())
 }
 
 #[cfg(test)]
