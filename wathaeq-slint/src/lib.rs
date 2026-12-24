@@ -3622,6 +3622,11 @@ fn bind_session(
         let marks = Rc::clone(&marks);
         let weak = win.as_weak();
         win.on_rotate_changed(move |rot| {
+            // Typed words go onto the page as it was turned until now.
+            let from = i32::from(state.borrow().options.rotation);
+            if let Some(w) = weak.upgrade() {
+                w.global::<Writing>().invoke_finish(false);
+            }
             if let Ok(mut q) = queue.lock() {
                 q.reqs.clear_all();
             }
@@ -3633,6 +3638,8 @@ fn bind_session(
                 w.set_partial_notice(false);
                 forms::sync(&w, &mut s);
                 sign::sync(&w, &s);
+                drop(s);
+                w.global::<Writing>().invoke_turned(from);
             }
             for i in 0..versions.row_count() {
                 if let Some(v) = versions.row_data(i) {
@@ -4202,6 +4209,9 @@ fn bind_session(
             }
             // Words still in the comment editor are the newest change.
             if let Some(w) = weak.upgrade() {
+                if writing::is_stuck(&w) {
+                    return;
+                }
                 w.invoke_finish_typing();
             }
             let mut s = state.borrow_mut();
@@ -4223,6 +4233,9 @@ fn bind_session(
             }
             // Words still in the comment editor are the newest change.
             if let Some(w) = weak.upgrade() {
+                if writing::is_stuck(&w) {
+                    return;
+                }
                 w.invoke_finish_typing();
             }
             let mut s = state.borrow_mut();
@@ -4443,6 +4456,10 @@ fn bind_session(
                 return;
             }
             if let Some(w) = weak.upgrade() {
+                // The pictures would lack these words.
+                if writing::is_stuck(&w) {
+                    return;
+                }
                 w.invoke_finish_typing();
             }
             let format = match fmt {

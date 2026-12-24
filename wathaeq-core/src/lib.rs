@@ -65,7 +65,7 @@ pub use image_io::{
 };
 pub use limits::Limits;
 pub use marks::{
-    measure_text, untypable_letter, EditNotice, Mark, MarkId, MarkKind, NewMark, Quad, ReviewState,
+    fonts_read, measure_text, typed_text, untypable_letters, EditNotice, Mark, MarkId, MarkKind, NewMark, Quad, ReviewState,
     MAX_MARK_TEXT, NOTE_SIZE, TEXT_SIZES,
 };
 pub use sign_picture::{stroke_commands, SignPicture};

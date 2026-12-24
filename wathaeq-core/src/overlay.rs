@@ -1868,6 +1868,7 @@ fn embed_font(
     builder: &mut PdfBuilder,
     font_slot_seq: &mut usize,
 ) -> Result<EmbeddedFont> {
+    form_text::count_reading();
     let parsed = ParsedTtf::parse(ttf_bytes)?;
     let font_file_compressed = miniz_oxide::deflate::compress_to_vec_zlib(ttf_bytes, 6);
     let font_file_id = builder.try_add_object(PdfVal::Stream {

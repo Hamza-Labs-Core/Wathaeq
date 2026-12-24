@@ -35,6 +35,8 @@ export global Writing {
     callback edit();
     // Put the words on the page. True when that was asked for with the keyboard.
     callback finish(bool);
+    // The view was turned from this rotation.
+    callback turned(int);
     // The size or colour was chosen, also for the selected text.
     callback restyle();
 
@@ -95,7 +97,11 @@ export component TypeField inherits Rectangle {
         enabled: root.enabled;
         accessible-role: text-input;
         accessible-label: root.rtl ? "نص على الصفحة" : "Text on the page";
-        init => { self.focus(); }
+        init => {
+            self.focus();
+            // Words that are changed go on at their end. This is past any text.
+            self.set-selection-offsets(1000000, 1000000);
+        }
         // It is still open after a question about a web address when a letter can't be written.
         private property <int> again: Typing.again;
         changed again => { if Typing.wanted == 14 { self.focus(); } }

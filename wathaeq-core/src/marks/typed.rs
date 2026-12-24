@@ -4,16 +4,18 @@
 //! are known by their name and can be changed later; those of other apps stay as they are.
 
 use super::{
-    along, clean_text, direction, quads_bounds, read_text, EditSession, Mark, MarkId,
-    MarkKind, MarkRef, NewMark, Quad,
+    along, direction, quads_bounds, read_text, EditSession, Mark, MarkId, MarkKind, MarkRef,
+    NewMark, Quad, MAX_MARK_TEXT,
 };
 use crate::error::{Error, Result};
-use crate::forms::{missing_letter, reads_right_to_left};
+use crate::forms::reads_right_to_left;
 use crate::limits::Limits;
-use crate::overlay::form_text::{wrap_words, TextFont};
+use crate::overlay::form_text::{self, wrap_words, Ruler, TextFont};
 use crate::shaping::ARABIC_FONT;
 use crate::writer::{PdfBuilder, PdfVal};
 use hayro_syntax::object::Dict as HDict;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 
 /// How this app names the text it types, to know it again.
 pub(super) const NAME: &str = "wathaeq-text-";
@@ -26,29 +28,74 @@ const STEP: f64 = 1.45;
 /// From the top of a line to the foot of its letters.
 const FOOT: f64 = 1.05;
 
-/// The first letter that cannot be typed onto a page, because the font of this app lacks it.
-pub fn untypable_letter(text: &str) -> Result<Option<char>> {
-    missing_letter(ARABIC_FONT, &spaced(text))
+/// Measure with the font of typed text. It is read once on each thread, because this is asked
+/// after every key.
+fn with_ruler<T>(ask: impl FnOnce(&Ruler<'static>) -> Result<T>) -> Result<T> {
+    thread_local! {
+        static RULER: OnceCell<Option<Ruler<'static>>> = const { OnceCell::new() };
+    }
+    RULER.with(|ruler| {
+        let ruler = ruler.get_or_init(|| Ruler::new(ARABIC_FONT).ok());
+        let broken = || Error::InvalidPdf("the font for typed text is damaged".into());
+        ask(ruler.as_ref().ok_or_else(broken)?)
+    })
+}
+
+/// How often this thread has read a whole font. For tests.
+#[doc(hidden)]
+pub fn fonts_read() -> usize {
+    form_text::fonts_read()
+}
+
+/// The letters that cannot be typed onto a page, because the font of this app lacks them. Each
+/// comes once, in the order of the text.
+pub fn untypable_letters(text: &str) -> Result<Vec<char>> {
+    with_ruler(|ruler| Ok(ruler.lacking(&spaced(text))))
+}
+
+/// `text` as it is typed onto a page: every kind of line break is a new line, and there are no
+/// control characters.
+pub fn typed_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace(
+            ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'],
+            "\n",
+        )
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect()
 }
 
 /// The width and height that `text` takes, in points. Lines are broken where they would get
 /// wider than `limit`.
 pub fn measure_text(text: &str, size: f32, limit: Option<f32>) -> Result<(f32, f32)> {
-    let mut scratch = PdfBuilder::new();
-    let font = TextFont::new(&mut scratch, ARABIC_FONT)?;
     let size = clean_size(size)?;
     let limit = limit.map_or(f64::INFINITY, f64::from);
-    let lines = lines(&font, text, size, limit)?;
-    let space = font.width(" ")?;
+    with_ruler(|ruler| measured(ruler, text, size, limit))
+}
+
+fn measured(ruler: &Ruler<'_>, text: &str, size: f64, limit: f64) -> Result<(f32, f32)> {
+    // Most words of a long text come more than once.
+    let known: RefCell<HashMap<String, f64>> = RefCell::default();
+    let width = |piece: &str| -> Result<f64> {
+        if let Some(wide) = known.borrow().get(piece) {
+            return Ok(*wide);
+        }
+        let wide = ruler.width(piece)?;
+        known.borrow_mut().insert(piece.to_string(), wide);
+        Ok(wide)
+    };
+    let lines = lines(&width, text, size, limit)?;
+    let space = width(" ")?;
     let mut widest = 0.0f64;
     for line in &lines {
         // As the lines are broken: word by word.
         let mut wide = 0.0;
         for (i, word) in line.split(' ').enumerate() {
             wide += if i > 0 { space } else { 0.0 };
-            wide += if word.is_empty() { 0.0 } else { font.width(word)? };
+            wide += if word.is_empty() { 0.0 } else { width(word)? };
         }
-        let whole = if line.is_empty() { 0.0 } else { font.width(line)? };
+        let whole = if line.is_empty() { 0.0 } else { width(line)? };
         widest = widest.max(wide.max(whole) * size);
     }
     // Rounded up, so that the same text fits again into the box of this size.
@@ -73,14 +120,19 @@ fn clean_size(size: f32) -> Result<f64> {
 }
 
 /// The lines of `text` in a box of this width.
-fn lines(font: &TextFont, text: &str, size: f64, width: f64) -> Result<Vec<String>> {
+fn lines(
+    width: &dyn Fn(&str) -> Result<f64>,
+    text: &str,
+    size: f64,
+    wide: f64,
+) -> Result<Vec<String>> {
     // A hair more, for boxes that went through a file with rounded numbers.
-    let limit = ((width - 2.0 * PAD) / size).max(0.5) + 0.01;
+    let limit = ((wide - 2.0 * PAD) / size).max(0.5) + 0.01;
     wrap_words(&spaced(text), limit, |piece| {
         if piece.is_empty() {
             Ok(0.0)
         } else {
-            font.width(piece)
+            width(piece)
         }
     })
 }
@@ -92,9 +144,9 @@ fn width_of(quad: &Quad) -> f64 {
 
 /// The same box as high as its text, with the upper side where it was.
 fn fitted(quad: Quad, text: &str, size: f64) -> Result<Quad> {
-    let mut scratch = PdfBuilder::new();
-    let font = TextFont::new(&mut scratch, ARABIC_FONT)?;
-    let high = height(lines(&font, text, size, width_of(&quad))?.len(), size);
+    let wide = width_of(&quad);
+    let lines = with_ruler(|ruler| lines(&|piece: &str| ruler.width(piece), text, size, wide))?;
+    let high = height(lines.len(), size);
     let (cos, sin) = direction(&quad);
     let [ax, ay, bx, by, ..] = quad;
     let (dx, dy) = (sin * high, -cos * high);
@@ -164,7 +216,8 @@ impl Writer {
         let [r, g, b] = mark.color.map(|c| f64::from(c) / 255.0);
         let color = format!("{r:.4} {g:.4} {b:.4} rg");
         let mut content = format!("q {color}\n");
-        for (i, line) in lines(font, &mark.text, size, wide)?.iter().enumerate() {
+        let lines = lines(&|piece: &str| font.width(piece), &mark.text, size, wide)?;
+        for (i, line) in lines.iter().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
@@ -347,11 +400,14 @@ fn same(old: &Mark, text: &str, quad: &Quad) -> bool {
 
 /// The text as it is kept, and the box as high as it needs to be.
 fn checked(text: &str, quad: Quad, size: f32) -> Result<(String, Quad)> {
-    let text = clean_text(text);
+    let text = typed_text(text);
     if text.trim().is_empty() || quad.iter().any(|v| !v.is_finite()) {
         return Err(Error::InvalidPdf("no text to type".into()));
     }
-    if let Some(letter) = untypable_letter(&text)? {
+    if text.chars().count() > MAX_MARK_TEXT {
+        return Err(Error::InvalidPdf("the text is too long".into()));
+    }
+    if let Some(letter) = untypable_letters(&text)?.first() {
         return Err(Error::InvalidPdf(format!("the font has no {letter:?}")));
     }
     let quad = fitted(quad, &text, clean_size(size)?)?;

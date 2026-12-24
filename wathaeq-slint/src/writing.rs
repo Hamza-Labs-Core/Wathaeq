@@ -3,12 +3,16 @@
 
 use super::{
     markup::{pdf_date, Action, Desk},
+    page_rect_to_view,
     sign::upright,
-    view_to_page, Session, Signing, Writing, WritingRoom, ViewerWindow,
+    view_to_page, Session, Signing, ViewerWindow, Writing, WritingRoom,
 };
 use slint::{Color, ComponentHandle, Model};
 use std::rc::Rc;
-use wathaeq_core::{measure_text, untypable_letter, Mark, MarkId, Quad, Rect, Result, TEXT_SIZES};
+use wathaeq_core::{
+    measure_text, typed_text, untypable_letters, Error, Mark, MarkId, Quad, Rect, Result,
+    MAX_MARK_TEXT, TEXT_SIZES,
+};
 
 /// Narrower than this, a line would hold hardly more than a letter.
 const NARROWEST: f32 = 40.0;
@@ -39,15 +43,15 @@ fn right_to_left(text: &str, rtl: bool) -> bool {
 /// The room that words need. Letters that the font lacks count like others until they are typed
 /// onto the page.
 fn measured(text: &str, size: f32, limit: f32) -> (f32, f32) {
+    // More than this is refused, and would only take time here.
+    let text: String = typed_text(text).chars().take(MAX_MARK_TEXT).collect();
     let measure = |text: &str| measure_text(text, size, Some(limit));
-    measure(text)
+    measure(&text)
         .or_else(|_| {
+            let lacking = untypable_letters(&text)?;
             let plain: String = text
                 .chars()
-                .map(|c| match untypable_letter(&c.to_string()) {
-                    Ok(None) => c,
-                    _ => 'n',
-                })
+                .map(|c| if lacking.contains(&c) { 'n' } else { c })
                 .collect();
             measure(&plain)
         })
@@ -102,9 +106,17 @@ impl Session {
         let Some((old, was)) = self.typed(id) else {
             return Ok(false);
         };
+        let (quad, _) = self.refit(&old, was, text, size);
+        self.edit
+            .change_text(id, quad, text, size, color, &pdf_date())
+    }
+
+    /// The box of typed text with other words or another size, and whether that is too high for
+    /// the page.
+    fn refit(&self, old: &Mark, was: f32, text: &str, size: f32) -> (Quad, bool) {
         let quad = old.quads[0];
         let wide = width_of(&quad);
-        let limit = if is_broken(&old, was, wide) {
+        let limit = if is_broken(old, was, wide) {
             wide * (size / was)
         } else {
             f32::INFINITY
@@ -116,9 +128,10 @@ impl Session {
         let (w, h) = measured(text, size, limit.min(room));
         let mut quad = resized(quad, w, right);
         // Up a little when more lines would leave the page.
-        let over = (h - self.room_towards(old.page, a, below)).min(
-            self.room_towards(old.page, below, a) - (a.0 - below.0).hypot(a.1 - below.1) as f32,
-        );
+        let tall = (a.0 - below.0).hypot(a.1 - below.1) as f32;
+        let under = self.room_towards(old.page, a, below);
+        let above = self.room_towards(old.page, below, a) - tall;
+        let over = (h - under).min(above);
         if over > 0.0 {
             let high = (below.0 - a.0).hypot(below.1 - a.1).max(0.01);
             let part = f64::from(over) / high;
@@ -127,8 +140,24 @@ impl Session {
                 point[1] -= (below.1 - a.1) * part;
             }
         }
-        self.edit
-            .change_text(id, quad, text, size, color, &pdf_date())
+        // Text that is too high already can still be made shorter.
+        (quad, h > (under + above).max(tall) + 0.5)
+    }
+
+    /// Why typed text can't get these words, as it is said to the person.
+    pub(crate) fn unfit(&mut self, id: MarkId, text: &str, size: f32, rtl: bool) -> Option<String> {
+        let (old, was) = self.typed(id)?;
+        let text = typed_text(text);
+        problem(&text, rtl).or_else(|| {
+            let (_, too_high) = self.refit(&old, was, &text, size);
+            too_high.then(|| higher_than_page(rtl))
+        })
+    }
+
+    /// The same for the words of typed text that are changed in the list at the side.
+    pub(crate) fn unfit_words(&mut self, id: MarkId, text: &str, rtl: bool) -> Option<String> {
+        let (_, size) = self.typed(id)?;
+        self.unfit(id, text, size, rtl)
     }
 
     /// Move typed text to a box of the turned view. Its letters grow with the box.
@@ -252,16 +281,91 @@ fn upright_like(old: &Quad, new: Quad) -> Quad {
     }
 }
 
-/// Said when the font of typed text lacks a letter. `None` when all can be typed.
-pub(crate) fn missing(text: &str, rtl: bool) -> Option<String> {
-    let letter = untypable_letter(text).ok().flatten()?;
-    Some(if rtl {
+/// A sign that shows nothing by itself, so that it has to be named by its number.
+fn is_unseen(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c as u32,
+            0xAD | 0x34F
+                | 0x61C
+                | 0x115F
+                | 0x1160
+                | 0x17B4
+                | 0x17B5
+                | 0x180B..=0x180F
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0x3164
+                | 0xE000..=0xF8FF
+                | 0xFE00..=0xFE0F
+                | 0xFEFF
+                | 0xFFA0
+                | 0xFFF0..=0xFFFF
+                | 0xE0000..=0x10FFFF
+        )
+}
+
+/// Said when words can't be typed onto any page: there are too many, or the font lacks a letter.
+fn problem(text: &str, rtl: bool) -> Option<String> {
+    let count = text.chars().count();
+    if count > MAX_MARK_TEXT {
+        return Some(if rtl {
+            format!(
+                "النص طويل جدًا: عدد أحرفه {count}، والحد الأقصى {MAX_MARK_TEXT}. اختصره أو قسّمه."
+            )
+        } else {
+            format!(
+                "The text is too long: it has {count} characters, and {MAX_MARK_TEXT} is the most. Shorten it or split it."
+            )
+        });
+    }
+    let letter = *untypable_letters(text).ok()?.first()?;
+    let code = u32::from(letter);
+    Some(if is_unseen(letter) {
+        if rtl {
+            format!("في النص رمز لا يمكن عرضه (U+{code:04X}) ولا يتضمنه خط هذه الأداة. احذفه أو أعد كتابة النص حوله.")
+        } else {
+            format!(
+                "The text has a character that can't be shown (U+{code:04X}), and the font for typed text doesn't have it. Take it out or type the words around it again."
+            )
+        }
+    } else if rtl {
         format!("لا يتضمن خط هذه الأداة الحرف «{letter}». احذفه أو اكتب غيره.")
     } else {
         format!(
             "The font for typed text doesn't have “{letter}”. Take it out or write something else."
         )
     })
+}
+
+fn higher_than_page(rtl: bool) -> String {
+    if rtl {
+        "النص أطول من الصفحة. صغّر حجمه أو اختصره."
+    } else {
+        "The text is taller than the page. Make it smaller or shorten it."
+    }
+    .into()
+}
+
+/// Said when the file does not take the words.
+pub(crate) fn failure(err: &Error, rtl: bool) -> String {
+    if rtl {
+        "تعذّر وضع النص على الصفحة.".into()
+    } else {
+        format!("The text couldn't be put on the page ({err}).")
+    }
+}
+
+/// Put the words of the open field on the page. True when that is not possible yet, and the
+/// field is still open.
+pub(crate) fn is_stuck(win: &ViewerWindow) -> bool {
+    let ui = win.global::<Writing>();
+    ui.get_open() && {
+        win.invoke_finish_typing();
+        ui.get_open()
+    }
 }
 
 /// Show the size and colour of the selected text in the bar.
@@ -301,13 +405,21 @@ pub(crate) fn begin(desk: &Desk, win: &ViewerWindow, page: usize, x: f32, y: f32
     if ui.get_ink() < 0 {
         ui.set_ink(0);
     }
+    open(
+        desk,
+        win,
+        place_at(page, (wide, high), x, y, ui.get_size()),
+        "",
+    );
+}
+
+fn place_at(page: usize, (wide, high): (f32, f32), x: f32, y: f32, size: f32) -> Place {
     let (left, right) = if x < 0.0 {
         (wide * 0.12, wide * 0.88)
     } else {
         (x.min(wide - NARROWEST).max(0.0), x.max(NARROWEST).min(wide))
     };
-    let size = ui.get_size();
-    let place = Place {
+    Place {
         page,
         id: None,
         left,
@@ -315,8 +427,25 @@ pub(crate) fn begin(desk: &Desk, win: &ViewerWindow, page: usize, x: f32, y: f32
         // The letters stand where the click was, not below it.
         top: (y - size * 0.75).clamp(0.0, (high - size * 1.5).max(0.0)),
         width: None,
-    };
-    open(desk, win, place, "");
+    }
+}
+
+impl Session {
+    /// Where the field stands that changes this text, and its words.
+    fn place_of(&mut self, id: MarkId) -> Option<(Place, String)> {
+        let (mark, size) = self.typed(id)?;
+        let r = *self.view_rects(&mark).first()?;
+        let wide = width_of(&mark.quads[0]);
+        let place = Place {
+            page: mark.page,
+            id: Some(mark.id),
+            left: r.x,
+            right: r.x + r.w,
+            top: r.y,
+            width: is_broken(&mark, size, wide).then_some(wide),
+        };
+        mark.can_edit_text.then_some((place, mark.text))
+    }
 }
 
 /// Open the field in the place of the selected text.
@@ -324,36 +453,63 @@ pub(crate) fn edit(desk: &Desk, win: &ViewerWindow, id: MarkId) {
     if win.global::<Writing>().get_open() {
         return;
     }
-    let found = {
-        let mut s = desk.parts.state.borrow_mut();
-        s.typed(id).and_then(|(mark, size)| {
-            let r = *s.view_rects(&mark).first()?;
-            let wide = width_of(&mark.quads[0]);
-            let place = Place {
-                page: mark.page,
-                id: Some(mark.id),
-                left: r.x,
-                right: r.x + r.w,
-                top: r.y,
-                width: is_broken(&mark, size, wide).then_some(wide),
-            };
-            mark.can_edit_text.then_some((place, mark.text))
-        })
-    };
+    let found = desk.parts.state.borrow_mut().place_of(id);
     if let Some((place, text)) = found {
         open(desk, win, place, &text);
     }
 }
 
 fn open(desk: &Desk, win: &ViewerWindow, place: Place, text: &str) {
+    stand(desk, win, place);
+    let ui = win.global::<Writing>();
+    ui.set_draft(text.into());
+    ui.set_open(true);
+}
+
+fn stand(desk: &Desk, win: &ViewerWindow, place: Place) {
     let ui = win.global::<Writing>();
     desk.typing.set(place);
     ui.set_page(place.page as i32);
     ui.set_left(place.left);
     ui.set_right(place.right);
     ui.set_top(place.top);
-    ui.set_draft(text.into());
-    ui.set_open(true);
+}
+
+/// The view was turned while the words could not go onto the page: the field stays where it was
+/// on the paper. `from` is the rotation before.
+fn turned(desk: &Desk, from: u16) {
+    let Some(win) = desk.weak.upgrade() else {
+        return;
+    };
+    let ui = win.global::<Writing>();
+    if !ui.get_open() {
+        return;
+    }
+    let old = desk.typing.get();
+    let place = {
+        let mut s = desk.parts.state.borrow_mut();
+        let now = s.options.rotation;
+        let same = old.id.and_then(|id| s.place_of(id));
+        match (same, s.doc.page_info(old.page), s.seen_size(old.page)) {
+            (Some((place, _)), ..) => place,
+            (None, Ok(info), Ok(seen)) if now != from => {
+                let size = ui.get_size();
+                let right = right_to_left(&ui.get_draft(), win.get_rtl());
+                let x = if right { old.right } else { old.left };
+                let (x, y) = view_to_page(info, from, x, old.top + size * 0.75);
+                let point = Rect {
+                    x,
+                    y,
+                    w: 0.0,
+                    h: 0.0,
+                };
+                let r = page_rect_to_view(info, now, point);
+                place_at(old.page, seen, r.x, r.y, size)
+            }
+            _ => return,
+        }
+    };
+    stand(desk, &win, place);
 }
 
 fn room(desk: &Desk, text: &str, size: f32) -> WritingRoom {
@@ -386,10 +542,14 @@ pub(crate) fn finish(desk: &Desk, keyboard: bool) -> bool {
     if !ui.get_open() {
         return true;
     }
-    let text = ui.get_draft().to_string();
-    if let Some(problem) = missing(&text, win.get_rtl()) {
+    let rtl = win.get_rtl();
+    let text = typed_text(&ui.get_draft());
+    let refuse = |problem: String| {
         win.set_error_text(problem.into());
-        return false;
+        false
+    };
+    if let Some(problem) = problem(&text, rtl) {
+        return refuse(problem);
     }
     let place = desk.typing.get();
     let old = place
@@ -399,13 +559,22 @@ pub(crate) fn finish(desk: &Desk, keyboard: bool) -> bool {
     let empty = text.trim().is_empty();
     let action = match (place.id, old) {
         (Some(id), Some(_)) if empty => Some(Action::Remove(id)),
-        (Some(id), Some(_)) => Some(Action::Retype(id, text, size, color)),
+        (Some(id), Some(_)) => {
+            let unfit = desk.parts.state.borrow_mut().unfit(id, &text, size, rtl);
+            if let Some(problem) = unfit {
+                return refuse(problem);
+            }
+            Some(Action::Retype(id, text, size, color))
+        }
         _ if empty => None,
         _ => {
-            let right = right_to_left(&text, win.get_rtl());
+            let right = right_to_left(&text, rtl);
             let seen = desk.parts.state.borrow().seen_size(place.page);
             let (wide, high) = seen.unwrap_or((NARROWEST, f32::MAX));
             let (w, h) = measured(&text, size, limit(place, wide, right));
+            if h > high + 0.5 {
+                return refuse(higher_than_page(rtl));
+            }
             let to = Rect {
                 x: if right { place.right - w } else { place.left },
                 // Up a little when the lines would leave the page.
@@ -418,12 +587,17 @@ pub(crate) fn finish(desk: &Desk, keyboard: bool) -> bool {
     };
     // First, so that nothing here is done twice.
     ui.set_open(false);
-    ui.set_draft("".into());
     let done = action.is_none_or(|action| desk.request_now(action));
+    if !done {
+        // The words are still in the field, and nowhere else.
+        ui.set_open(true);
+        return false;
+    }
+    ui.set_draft("".into());
     if keyboard && win.global::<Signing>().get_placed() {
         win.global::<Signing>().set_grab(true);
     }
-    done
+    true
 }
 
 /// [`finish`] before the file is saved or left. Shows the field when it has to stay open.
@@ -451,6 +625,14 @@ fn restyle(desk: &Desk) {
     };
     if let Some((mark, _)) = old {
         let (size, color) = style(&win, mark.color);
+        let mut s = desk.parts.state.borrow_mut();
+        if let Some(problem) = s.unfit(mark.id, &mark.text, size, win.get_rtl()) {
+            win.set_error_text(problem.into());
+            // The bar shows the size it has.
+            sync(&win, &s);
+            return;
+        }
+        drop(s);
         desk.request(Action::Retype(mark.id, mark.text, size, color));
     }
 }
@@ -488,4 +670,48 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>) {
     });
     let d = Rc::clone(desk);
     ui.on_restyle(move || restyle(&d));
+    let d = Rc::clone(desk);
+    ui.on_turned(move |from| turned(&d, from.max(0) as u16));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use wathaeq_core::fonts_read;
+
+    #[test]
+    fn a_letter_the_font_lacks_does_not_slow_typing_down() {
+        let text = "كلمة عربية ".repeat(300) + "\u{FDFA}";
+        let none = fonts_read();
+        assert_eq!(untypable_letters("a\u{FDFA}b\u{FDFA}漢").unwrap().len(), 2);
+        let before = fonts_read();
+        assert!(before - none <= 1);
+        let start = Instant::now();
+        let (w, h) = measured(&text, 14.0, 400.0);
+        assert!(w > 300.0 && w <= 400.2 && h > 500.0, "{w} {h}");
+        // The next key.
+        measured(&(text + "ا"), 14.0, 400.0);
+        assert_eq!(fonts_read(), before, "the font was read again");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn what_cannot_be_typed_is_named() {
+        assert_eq!(problem("plain, وعربي", false), None);
+        assert!(problem("a 漢", false).unwrap().contains("“漢”"));
+        for (hidden, code) in [('\u{FFFA}', "U+FFFA"), ('\u{E123}', "U+E123")] {
+            for rtl in [true, false] {
+                let said = problem(&format!("a{hidden}"), rtl).unwrap();
+                assert!(said.contains(code), "{said}");
+            }
+        }
+        // A paste brings these for a new line.
+        let pasted = typed_text("one\u{2028}two\u{2029}three\r\nfour");
+        assert_eq!(pasted, "one\ntwo\nthree\nfour");
+        assert_eq!(problem(&pasted, false), None);
+        let long = "ab ".repeat(MAX_MARK_TEXT / 3 + 1);
+        assert!(problem(&long, false).unwrap().contains("32000"));
+        assert_eq!(problem(&long[..MAX_MARK_TEXT], false), None);
+    }
 }

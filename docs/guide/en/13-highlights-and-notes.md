@@ -35,7 +35,7 @@ Click the text to select it. Then you can:
 - double-click it, or press <kbd>Return</kbd>, to change the words.
 - press <kbd>Delete</kbd> to remove it.
 
-You can still change the text after you save the file and open it again. Arabic is written from the right. The text always uses the font of Wathaeq. If that font lacks a letter, a message names it, and your text stays open until you change it.
+You can still change the text after you save the file and open it again. Arabic is written from the right. The text always uses the font of Wathaeq. If that font lacks a letter, a message names it, and your text stays open until you change it. The same happens when the text is taller than the page or longer than 32,000 characters.
 
 This text lies on top of the page. The text that was already in the file does not change.
 

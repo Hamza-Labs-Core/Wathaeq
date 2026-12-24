@@ -593,7 +593,10 @@ export component WathaeqViewer inherits Rectangle {
         root.rtl-changed(root.rtl);
     }
     changed rotation => {
+        let typing = Writing.open;
         root.rotate-changed(root.rotation);
+        // The field with the keyboard is gone.
+        if typing && !Writing.open { keys.focus(); }
     }
     changed invert-paper => {
         root.invert-changed(root.invert-paper);
