@@ -279,7 +279,7 @@ fn used_by(file: &File<'_>, page: usize) -> HashSet<u32> {
     }
     let numbers = file.numbers.iter();
     numbers
-        .filter(|(_, id)| used.contains(id))
+        .filter(|(_, id)| used.contains(*id))
         .map(|(new, _)| *new)
         .collect()
 }

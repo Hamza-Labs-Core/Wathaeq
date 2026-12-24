@@ -53,7 +53,10 @@ fn photos_with_less_detail_look_the_same() {
         let doc = Document::open(bytes, Limits::standalone()).unwrap();
         render_checked(&doc, 0, 1.0, RenderOptions::default(), &go).unwrap()
     };
-    for (gray, colours) in [(true, b"/DeviceGray".as_slice()), (false, b"/DeviceRGB")] {
+    for (gray, colours) in [
+        (true, b"/DeviceGray".as_slice()),
+        (false, b"/DeviceRGB".as_slice()),
+    ] {
         let before = page_with_photo(gray);
         let edit = EditSession::open(before.clone(), Limits::standalone()).unwrap();
         let new = edit.smaller(false, &go, &mut |_| {}).unwrap();
