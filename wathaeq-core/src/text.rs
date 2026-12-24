@@ -5,7 +5,7 @@
 
 use crate::document::Rect;
 use crate::limits::Limits;
-use crate::paint_shape::PaintShape;
+use crate::paint_shape::{move_all, PaintShape};
 use crate::security::decode_pdf_string_bounded;
 use hayro_interpret::font::{
     FontData, Glyph, GlyphId, GlyphRun, PositionedGlyph, StandardFont,
@@ -69,6 +69,9 @@ pub enum SourcePaint {
 
 /// More points than this on one page are not kept. The shapes after that count as lines.
 const MOST_POINTS: usize = 100_000;
+
+/// Looking at more points than this for the highlights of one page takes too long.
+const MOST_LOOKED: usize = 50_000_000;
 
 /// What limits the drawing: its bounds, and its outline when that is no upright rectangle.
 struct Frame {
@@ -508,6 +511,7 @@ pub(crate) fn extract_page_text(
         paints: Vec::new(),
         shapes: Vec::new(),
         points: 0,
+        looked: 0,
         frames: Vec::new(),
         complex_paint: false,
         clusters: Vec::new(),
@@ -570,9 +574,7 @@ pub(crate) fn extract_page_text(
             let r = apply_page_rotation(base_w, base_h, page.rotation(), Rect { x, y, w, h });
             [r.x, r.y]
         };
-        for shape in &mut result.shapes {
-            *shape = shape.map(&place).into();
-        }
+        move_all(&mut result.shapes, &place);
     }
     result.complex_paint = device.complex_paint;
     result.unknown_letters = device.unknown_letters;
@@ -584,6 +586,8 @@ struct TextExtractorDevice<'c> {
     paints: Vec<(Rect, SourcePaint)>,
     shapes: Vec<Arc<PaintShape>>,
     points: usize,
+    /// Points looked at to find what lies beneath highlights.
+    looked: usize,
     frames: Vec<Frame>,
     complex_paint: bool,
     clusters: Vec<RawCluster>,
@@ -3787,7 +3791,12 @@ impl TextExtractorDevice<'_> {
         // Over another fill the colours mix, so each of them gets a part of the band. Over a
         // picture nobody can say what comes out. Leave such pages as they are.
         let mut parts = Vec::new();
+        let mut looked = self.looked + self.paints.len();
         for (i, (t, paint)) in self.paints.iter().enumerate() {
+            if looked > MOST_LOOKED {
+                self.looked = looked;
+                return false;
+            }
             let (x, y) = (t.x.max(area.x), t.y.max(area.y));
             let (w, h) = (
                 (t.x + t.w).min(area.x + area.w) - x,
@@ -3803,7 +3812,8 @@ impl TextExtractorDevice<'_> {
                     let xs = [area.x + 0.1, area.x + area.w - 0.1];
                     let ys = [area.y + 0.1, area.y + area.h - 0.1];
                     let shape = &self.shapes[n as usize];
-                    if !xs.iter().all(|x| ys.iter().all(|y| shape.contains(*x, *y))) {
+                    let mut has = |x, y| shape.contains_counted(x, y, &mut looked);
+                    if !xs.iter().all(|x| ys.iter().all(|y| has(*x, *y))) {
                         continue;
                     }
                     c
@@ -3814,6 +3824,7 @@ impl TextExtractorDevice<'_> {
             let c = [mix(c[0], r), mix(c[1], g), mix(c[2], b)];
             parts.push((i, (Rect { x, y, w, h }, SourcePaint::Fill(c))));
         }
+        self.looked = looked;
         if self.paints.len() + parts.len() >= 8192 {
             return false;
         }
