@@ -7,7 +7,16 @@ export enum RecoverAnswer { get-back, drop, later }
 
 export global Recover {
     in-out property <bool> open;
-    in property <string> text;
+    // The only file, or the first of several.
+    in property <string> name;
+    in property <int> count;
+    out property <string> text: self.count == 1
+        ? (Tokens.rtl
+            ? "لم تُحفظ آخر التغييرات في «\u{2068}\{self.name}\u{2069}». هل تريد استعادتها؟"
+            : "The last changes to “\u{2068}\{self.name}\u{2069}” were not saved. Get them back?")
+        : (Tokens.rtl
+            ? "لم تُحفظ آخر التغييرات في عدة ملفات (\{self.count}). هل تريد استعادتها؟"
+            : "The last changes to \{self.count} files were not saved. Get them back?");
     callback answer(RecoverAnswer);
     // The file that is showing was changed, saved or undone.
     callback edited();

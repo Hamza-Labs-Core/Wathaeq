@@ -25,11 +25,17 @@ const SOON: Duration = Duration::from_secs(5);
 const SHARE: u32 = 20;
 
 /// The copy that belongs to a tab.
-#[derive(Clone, Copy)]
 pub(super) struct Kept {
     number: u64,
     /// What the document was when it was made.
-    revision: u64,
+    state: State,
+}
+
+/// The edits, and the passwords for the saved file.
+type State = (u64, Option<Protection>);
+
+fn state(session: &Session) -> State {
+    (session.edit.revision(), session.edit.protection().cloned())
 }
 
 enum Job {
@@ -252,25 +258,6 @@ impl Lost {
     }
 }
 
-fn question(names: &[String], rtl: bool) -> String {
-    match (names, rtl) {
-        ([name], false) => {
-            format!("The last changes to \u{2068}{name}\u{2069} were not saved. Get them back?")
-        }
-        ([name], true) => {
-            format!("لم تُحفظ آخر التغييرات في \u{2068}{name}\u{2069}. هل تريد استعادتها؟")
-        }
-        (names, false) => format!(
-            "The last changes to {} files were not saved. Get them back?",
-            names.len()
-        ),
-        (names, true) => format!(
-            "لم تُحفظ آخر التغييرات في ملفات عددها {}. هل تريد استعادتها؟",
-            names.len()
-        ),
-    }
-}
-
 impl TabSet {
     /// Keep copies of unsaved changes in `folder`, and offer those that are still there from a
     /// window that stopped.
@@ -311,7 +298,8 @@ impl TabSet {
             .flat_map(|l| l.files.iter().map(|(_, source)| super::name(source)))
             .collect();
         let ui = win.global::<Recover>();
-        ui.set_text(question(&names, win.get_rtl()).into());
+        ui.set_name(names.first().map(String::as_str).unwrap_or_default().into());
+        ui.set_count(i32::try_from(names.len()).unwrap_or(i32::MAX));
         ui.set_open(!names.is_empty());
     }
 
@@ -359,6 +347,8 @@ impl TabSet {
         if let Some(i) = first {
             self.show(i);
             self.edited();
+        }
+        if first.is_some_and(|i| !self.tabs.borrow()[i].back_unsaved) {
             win.set_status(
                 if win.get_rtl() {
                     "عادت التغييرات. احفظ الملف لتبقى."
@@ -386,24 +376,26 @@ impl TabSet {
     fn open_copy(self: &Rc<Self>, copy: &Path, source: &Path) -> Result<usize, String> {
         let bytes = read_bounded_local_file(copy, self.limits).map_err(|e| e.to_string())?;
         let opened = Session::open_with_limits(bytes.clone(), self.limits, super::name(source));
-        let (held, revision) = match opened {
+        let (held, state) = match opened {
             Ok(mut session) => {
                 session.edit.mark_unsaved();
-                let revision = session.edit.revision();
-                (self.held(source, session), revision)
+                let state = state(&session);
+                (self.held(source, session), state)
             }
-            Err(Error::PasswordRequired) => (Held::Locked(bytes), 0),
+            Err(Error::PasswordRequired) => (Held::Locked(bytes), (0, None)),
             Err(err) => return Err(err.to_string()),
         };
         let mut tab = Tab::new(source.to_path_buf(), held);
         tab.back_unsaved = matches!(tab.held, Held::Locked(_));
         // From here on it is a copy of this window.
-        if let Some(store) = self.recovery.store.borrow().as_ref() {
+        {
+            let store = self.recovery.store.borrow();
+            let store = store.as_ref().ok_or("no place to keep it")?;
             let number = store.number();
             let new = copy_of(&store.folder, number);
             let _ = fs::rename(source_of(copy), source_of(&new));
             fs::rename(copy, &new).map_err(|e| e.to_string())?;
-            tab.kept = Some(Kept { number, revision });
+            tab.kept = Some(Kept { number, state });
         }
         let clean = self
             .find(source)
@@ -431,11 +423,21 @@ impl TabSet {
             return;
         };
         let Some(tab) = tabs.get(i) else { return };
+        let clean = matches!(&tab.held, Held::Open(open)
+            if open.state.try_borrow().is_ok_and(|s| !s.edit.is_dirty()));
+        if clean {
+            // Saved, or undone: at once, so that nobody is asked about it later.
+            self.forget_copy(tab);
+            drop(tabs);
+            if let Ok(mut tabs) = self.tabs.try_borrow_mut() {
+                tabs[i].kept = None;
+            }
+            return;
+        }
         let needs = match &tab.held {
             // The session is in use right now, so look at it when the time comes.
             Held::Open(open) => open.state.try_borrow().map_or(true, |s| {
-                s.edit.is_dirty() != tab.kept.is_some()
-                    || tab.kept.is_some_and(|k| k.revision != s.edit.revision())
+                tab.kept.as_ref().is_none_or(|k| k.state != state(&s))
             }),
             _ => false,
         };
@@ -465,12 +467,12 @@ impl TabSet {
                 }
                 continue;
             }
-            let revision = session.edit.revision();
-            if tab.kept.is_some_and(|k| k.revision == revision) {
+            let state = state(&session);
+            if tab.kept.as_ref().is_some_and(|k| k.state == state) {
                 continue;
             }
-            let number = tab.kept.map_or_else(|| store.number(), |k| k.number);
-            tab.kept = Some(Kept { number, revision });
+            let number = tab.kept.as_ref().map_or_else(|| store.number(), |k| k.number);
+            tab.kept = Some(Kept { number, state });
             store.send(Job::Keep {
                 number,
                 session: Box::new(session.edit.snapshot()),
@@ -480,9 +482,21 @@ impl TabSet {
         }
     }
 
-    /// The changes of a tab are not wanted.
+    /// A copy got its password, so its tab is one with unsaved changes from here on.
+    pub(super) fn came_back(&self, i: usize, session: &mut Session) {
+        session.edit.mark_unsaved();
+        if let Some(kept) = &mut self.tabs.borrow_mut()[i].kept {
+            kept.state = state(session);
+        }
+    }
+
+    /// The changes of a tab are saved or not wanted. A copy that never got its password was not
+    /// seen, so it stays for the next time.
     pub(super) fn forget_copy(&self, tab: &Tab) {
-        if let (Some(store), Some(kept)) = (self.recovery.store.borrow().as_ref(), tab.kept) {
+        if tab.back_unsaved {
+            return;
+        }
+        if let (Some(store), Some(kept)) = (self.recovery.store.borrow().as_ref(), &tab.kept) {
             store.send(Job::Forget(kept.number));
         }
     }
@@ -496,12 +510,23 @@ impl TabSet {
         };
         store.timer.stop();
         for tab in self.tabs.borrow().iter().filter(|tab| tab.let_go) {
-            if let Some(kept) = tab.kept {
+            if let Some(kept) = &tab.kept {
                 store.send(Job::Forget(kept.number));
             }
         }
         store.close();
         self.recovery.lost.take();
+    }
+
+    /// Stop as when the app is ended from outside, once the last copy is written.
+    #[cfg(feature = "test-probe")]
+    pub fn stop_at_once(&self) {
+        if let Some(mut store) = self.recovery.store.take() {
+            store.jobs = None;
+            if let Some(writer) = store.writer.take() {
+                let _ = writer.join();
+            }
+        }
     }
 }
 

@@ -26,13 +26,20 @@ fn session(bytes: Vec<u8>, word: Option<&str>) -> EditSession {
 
 fn mark(edit: &mut EditSession) {
     let rect = Rect {
-        x0: 50.0,
-        y0: 50.0,
-        x1: 200.0,
-        y1: 70.0,
+        x: 50.0,
+        y: 50.0,
+        w: 150.0,
+        h: 20.0,
     };
-    edit.add_mark(NewMark::new(0, MarkKind::Highlight, vec![rect]))
-        .unwrap();
+    let mark = NewMark {
+        kind: MarkKind::Highlight,
+        quads: vec![edit.base_document().display_quad(0, rect).unwrap()],
+        color: [255, 220, 0],
+        text: String::new(),
+        author: String::new(),
+        date: String::new(),
+    };
+    edit.add_mark(0, mark).unwrap();
 }
 
 /// The sample with this password for opening and these limits.
@@ -61,7 +68,7 @@ fn a_copy_holds_the_changes_and_comes_back_unsaved() {
     assert!(!back.is_dirty() && !back.can_undo());
     back.mark_unsaved();
     assert!(back.is_dirty());
-    assert_eq!(back.marks().len(), 1);
+    assert_eq!(back.marks().0.len(), 1);
     assert_eq!(back.page_summaries()[0].rotation, 90);
     assert_eq!(back.save_bytes(SaveMode::Incremental).unwrap(), copy);
     back.mark_saved();
@@ -80,7 +87,7 @@ fn a_copy_of_a_locked_file_opens_with_the_same_password_only() {
         let opened = Document::open_with(copy.clone(), wrong.as_deref(), Limits::attachment());
         assert!(matches!(opened, Err(Error::PasswordRequired)));
     }
-    assert_eq!(session(copy, Some(&word(1))).marks().len(), 1);
+    assert_eq!(session(copy, Some(&word(1))).marks().0.len(), 1);
 
     // Another password was chosen for the saved file: that one then.
     edit.protect(Some(
@@ -114,14 +121,14 @@ fn pages_of_another_locked_file_are_not_kept_openly() {
     let other = Document::open_with(other, Some(&word(2)), Limits::attachment()).unwrap();
     let other = std::sync::Arc::new(other);
     let mut open = session(sample(), None);
-    open.insert_document(1, other.clone(), None, "").unwrap();
+    open.insert_from_document(1, other.clone(), None).unwrap();
     assert!(open.recovery_bytes(None).is_err());
 
     let mut edit = session(
         locked(&word(1), "", Allowed::default()),
         Some(&word(1)),
     );
-    edit.insert_document(1, other, None, "").unwrap();
+    edit.insert_from_document(1, other, None).unwrap();
     let lock = EditSession::lock_of(edit.base_document(), &word(1)).unwrap();
     assert!(edit.recovery_bytes(Some(&lock)).is_err());
     // Taken out again, nothing speaks against it.
