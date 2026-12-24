@@ -55,12 +55,15 @@ export component ShrinkingPanel inherits VerticalLayout {
     }
     if Shrinking.signed: Across {
         spacing: 6px;
-        Icon {
-            y: 1px;
-            width: 14px;
-            height: 14px;
-            icon: AppIcons.warning;
-            color: Tokens.ink-body;
+        VerticalLayout {
+            padding-top: 1px;
+            alignment: start;
+            Icon {
+                width: 14px;
+                height: 14px;
+                icon: AppIcons.warning;
+                color: Tokens.ink-body;
+            }
         }
         Words {
             horizontal-stretch: 1;
