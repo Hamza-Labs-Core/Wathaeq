@@ -235,7 +235,7 @@ fn publish_safe_edited_pdf_in_dir(
             match edited_copy::create_new(&first, pdf_bytes) {
                 Ok(()) => return Ok((first, redirected)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(edited_copy::failure(&first, &e, rtl)),
+                Err(e) => return Err(edited_copy::failure(&first, &e, edited_copy::Chosen::ByItself, rtl)),
             }
         }
     }
@@ -252,7 +252,7 @@ fn publish_safe_edited_pdf_in_dir(
         match edited_copy::create_new(&candidate, pdf_bytes) {
             Ok(()) => return Ok((candidate, redirected)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(edited_copy::failure(&candidate, &e, rtl)),
+            Err(e) => return Err(edited_copy::failure(&candidate, &e, edited_copy::Chosen::ByItself, rtl)),
         }
     }
     Err("Refusing to overwrite any existing or contributing file".to_string())

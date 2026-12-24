@@ -1204,6 +1204,28 @@ impl EditSession {
         self.add_any(index, mark, None)
     }
 
+    /// Add marks to several pages as one undoable edit. When one of them is refused, none is added.
+    pub fn add_marks(&mut self, marks: Vec<(usize, NewMark)>) -> Result<Vec<MarkId>> {
+        let mut ids = Vec::with_capacity(marks.len());
+        for (index, mark) in marks {
+            match self.add_mark(index, mark) {
+                Ok(id) => {
+                    if !ids.is_empty() {
+                        self.join_last_edits();
+                    }
+                    ids.push(id);
+                }
+                Err(err) => {
+                    if !ids.is_empty() {
+                        self.undo();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     /// Put a picture of a signature on the page at `index` as an undoable edit. `quad` is
     /// its box as the page is shown, so that it stands upright.
     pub fn add_signature(

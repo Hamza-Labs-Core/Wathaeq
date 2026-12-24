@@ -360,6 +360,9 @@ export component WathaeqViewer inherits Rectangle {
     callback scrolled(float, float, float, float);
     callback select(int, float, float, bool);
     callback select-all(int);
+    callback select-document();
+    // Extend the selection to a point off the page: pixels from its corner, the scale, the gap.
+    callback select-far(int, float, float, float, float);
     callback copy();
     callback find(string, bool) -> int;
     callback activate(int, float, float);
@@ -656,6 +659,7 @@ export component WathaeqViewer inherits Rectangle {
                 root.select-all(max(0, root.current-page - 1));
             }
         }
+        else if id == "select-document" { root.organize-mode = false; root.select-document(); }
         else if id == "next-page" { root.turn(1); }
         else if id == "previous-page" { root.turn(-1); }
         else if id == "first-page" { root.jump(0, 0); }
@@ -1764,6 +1768,8 @@ export component WathaeqViewer inherits Rectangle {
                             property <bool> boxing: false;
                             mouse-cursor: self.marking ? crosshair : default;
                             private property <bool> dragging: false;
+                            // Shift and a click select up to there.
+                            private property <bool> extending: false;
                             property <length> down-x: 0px;
                             property <length> down-y: 0px;
                             pointer-event(e) => {
@@ -1773,10 +1779,11 @@ export component WathaeqViewer inherits Rectangle {
                                     self.dragging = true;
                                     self.down-x = self.mouse-x;
                                     self.down-y = self.mouse-y;
+                                    self.extending = e.modifiers.shift && !self.marking;
                                     root.current-page = page-idx + 1;
                                     self.boxing = self.marking && Markup.tool != 4
                                         && !Markup.on-text(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
-                                    root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, false);
+                                    root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, self.extending);
                                 } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging {
                                     self.dragging = false;
                                     if self.marking {
@@ -1792,7 +1799,7 @@ export component WathaeqViewer inherits Rectangle {
                                         } else {
                                             Markup.mark-dragged(Markup.tool);
                                         }
-                                    } else if abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px {
+                                    } else if !self.extending && abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px {
                                         if !Markup.available || !Markup.pick(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale) {
                                             root.link-from-keys = false;
                                             root.activate(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
@@ -1802,7 +1809,13 @@ export component WathaeqViewer inherits Rectangle {
                             }
                             moved => {
                                 if self.dragging && !self.boxing && !(self.marking && Markup.tool == 4) {
-                                    root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, true);
+                                    if self.mouse-y >= 0 && self.mouse-y <= self.height
+                                        && (!PageLayout.two || (self.mouse-x >= 0 && self.mouse-x <= self.width))
+                                    {
+                                        root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, true);
+                                    } else {
+                                        root.select-far(page-idx, self.mouse-x / 1px, self.mouse-y / 1px, root.scale, root.gap / 1px);
+                                    }
                                 }
                             }
                         }
