@@ -76,7 +76,8 @@ fn book(inherited: bool) -> Vec<u8> {
         ),
         stream(&format!("{picture} /ColorSpace /Own"), "\x01\x50\x7f\x20"),
         stream(form, "/Inner Do q 20 0 0 20 0 30 cm /Dot Do Q"),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        // Not Helvetica: that is what text gets when its font is not in the list.
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".into(),
         stream(form, "/Own cs 1 sc 0 0 20 20 re f"),
         stream(&format!("{picture} /ColorSpace /DeviceGray"), "abcd"),
         stream(
@@ -167,6 +168,13 @@ fn pages_look_the_same_with_only_what_they_use() {
             }
         }
         // Every kind of thing in the list really is drawn.
+        let words = String::from_utf8(old.clone()).unwrap();
+        for text in ["(Shared)", "(Set)"] {
+            assert_eq!(words.matches(text).count(), 1);
+            let empty = format!("({})", " ".repeat(text.len() - 2));
+            let empty = words.replace(text, &empty);
+            assert!(drawn(empty.as_bytes(), 0) != first, "{text}");
+        }
         for name in [
             "/Own",
             "/Soft",
@@ -220,7 +228,13 @@ fn layered(settings: &str) -> Vec<u8> {
 /// Whether anything red and anything blue is drawn.
 fn colours(bytes: &[u8], page: usize) -> (bool, bool) {
     let drawn = drawn(bytes, page);
-    let has = |colour: [u8; 3]| drawn.chunks_exact(4).any(|pixel| pixel[..3] == colour);
+    let has = |colour: [u8; 3]| {
+        drawn
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[..3] == colour)
+    };
     (has([255, 0, 0]), has([0, 0, 255]))
 }
 
