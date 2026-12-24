@@ -19,7 +19,8 @@ For `report.pdf` the new file is `report-redacted.pdf`, in the same folder. If t
 - A mark over words is as high as their letters and ends before the lines above and below. A letter is removed whole, even when only a part of it is in a mark.
 - Click a mark to take it away. **Remove the last mark** or <kbd>Ctrl+Z</kbd> takes back the last step.
 - Closing the bar keeps the marks while the file is open. They also stay on their pages when you add page numbers, a watermark or comments, fill in a form, or add and move pages.
-- When you delete, rotate, crop or replace a page, its marks go away. The bar then says how many marks were removed. Mark those places again. Until you do, what was under them stays in the new file, so Wathaeq asks once more: click **Cancel** to go back to your marks, or **Save a Copy Without Them**.
+- When you rotate, crop or replace a page, its marks go away. So do marks on a header, footer, page number, Bates number or watermark that you change or remove. The bar then says how many marks were removed. Mark those places again. Before it makes the new file, Wathaeq asks you once more to check that everything is marked: click **Cancel** to go back to your marks, or **Save the Copy**.
+- The marks of a deleted page go with it. If you undo that, the page comes back without them, and the bar counts them.
 
 ## What is removed
 

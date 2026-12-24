@@ -23,9 +23,10 @@ export global Redacting {
     in property <bool> busy: false;
     // How many places are marked.
     in property <int> count: 0;
-    // How many marks were removed because their pages changed, until a new file is made.
+    // How many marks were removed because their pages, or what was added to them, changed, until a
+    // new file is made. The same places can be marked again by now.
     in property <int> lost: 0;
-    // The bar asks whether to make the new file without them.
+    // The bar asks to check that everything is marked before the new file is made.
     in property <bool> asks-lost: false;
     in property <bool> signed: false;
     in property <int> version;
@@ -169,13 +170,13 @@ export component RedactBar inherits Rectangle {
         if Redacting.lost > 0 && !Redacting.busy: Words {
             font-weight: 600;
             text: Tokens.rtl
-                ? "أُزيلت تحديدات لأن صفحاتها تغيّرت. عددها: " + Redacting.lost + ". ما كان تحتها يبقى في الملف الجديد ما لم تحدده من جديد."
-                : "Marks removed because their pages changed: " + Redacting.lost + ". What was under them stays in the new file unless you mark it again.";
+                ? "تحديدات أُزيلت بعد تغيير في الصفحات: " + Redacting.lost + ". تأكد من تحديد كل ما تريد حجبه."
+                : "Marks removed after a change to the pages: " + Redacting.lost + ". Check that everything you want to black out is marked.";
         }
         if Redacting.asks-lost && !Redacting.busy: Across {
             alignment: start;
             Answers {
-                label: Tokens.rtl ? "حفظ نسخة بدونها" : "Save a Copy Without Them";
+                label: Tokens.rtl ? "حفظ النسخة" : "Save the Copy";
                 careful: true;
                 yes => { Redacting.answer-lost(true); }
                 no => { Redacting.answer-lost(false); }
