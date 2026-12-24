@@ -148,6 +148,16 @@ impl Session {
         &self.markup.list
     }
 
+    /// Where the text comments of a page are, in the page's own space.
+    pub(crate) fn text_comment_quads(&self, page: usize) -> Vec<Quad> {
+        self.markup
+            .list
+            .iter()
+            .filter(|m| m.page == page && m.kind == MarkKind::TextBox && !m.text.trim().is_empty())
+            .flat_map(|m| m.quads.iter().copied())
+            .collect()
+    }
+
     /// The selected comment.
     pub fn selected_comment(&self) -> Option<MarkId> {
         self.markup.selected

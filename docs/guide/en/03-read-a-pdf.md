@@ -47,6 +47,8 @@ Press <kbd>Ctrl+A</kbd> to select all the text of the page.
 2. A bar shows the address: **Open external link: …**. Some links are marked **Unsafe link**. Check the address before you open the link.
 3. Click **Open** to open it in your browser or mail program. Click **Cancel** or press <kbd>Esc</kbd> to stay in Wathaeq.
 
+With the keyboard, press <kbd>Tab</kbd> until the link on the page has a frame, then press <kbd>Enter</kbd>.
+
 A link to another page of the PDF jumps to that page. Other links, such as ones that start a program, do nothing.
 
 ## What the shield tells you

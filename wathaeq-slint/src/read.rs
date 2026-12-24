@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use wathaeq_core::{classify_link, Document, LinkClass, MarkKind, PageText, Rect};
+use wathaeq_core::{classify_link, Document, LinkClass, PageText, Rect};
 
 /// Elements for one page. A page with more lines gets several lines in each element.
 const MOST_ELEMENTS: usize = 400;
@@ -147,21 +147,12 @@ impl Session {
     /// A page to read. The `fields` that can be filled in and the text comments are elements of
     /// their own, so what they write on the page is not read as a line as well.
     fn to_read(&self, page: usize, fields: bool) -> Wanted {
-        let mut elsewhere = Vec::new();
+        let mut quads = self.text_comment_quads(page);
         if fields {
-            for (field, widget) in &self.forms.form.order {
-                let widget = self.forms.form.fields.get(*field).and_then(|f| f.widgets.get(*widget));
-                if let Some(widget) = widget.filter(|w| w.page == Some(page)) {
-                    elsewhere.extend(self.doc.quad_display(page, &widget.quad));
-                }
-            }
+            quads.extend(self.field_quads(page));
         }
-        for mark in &self.markup.list {
-            if mark.page == page && mark.kind == MarkKind::TextBox && !mark.text.trim().is_empty() {
-                let areas = mark.quads.iter();
-                elsewhere.extend(areas.filter_map(|quad| self.doc.quad_display(page, quad).ok()));
-            }
-        }
+        let areas = quads.iter().map(|quad| self.doc.quad_display(page, quad));
+        let elsewhere = areas.filter_map(Result::ok).collect();
         Wanted {
             doc: Arc::clone(&self.doc),
             page,
