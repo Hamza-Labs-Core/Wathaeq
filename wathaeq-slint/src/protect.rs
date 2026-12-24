@@ -97,7 +97,11 @@ fn read(
         }
     }
     // Typed before the limits were taken away again.
-    let owner = if limits { ui.get_owner() } else { "".into() };
+    let owner = if limits {
+        ui.get_owner()
+    } else {
+        slint::SharedString::default()
+    };
     let allowed = Allowed {
         print: ui.get_print(),
         copy: ui.get_copy(),
