@@ -409,7 +409,7 @@ def nvda(view, app, folder, out, name, lang, lines):
     for s in said:
         print("   ", s)
     # Forward from the page itself. Its last mention is where the way back turned.
-    page = next((n for n in reversed(range(len(said))) if PAGE.match(said[n])), None)
+    page = next((n for n in reversed(range(len(said))) if PAGE.search(said[n])), None)
     check(f"{name}: NVDA says the page", page is not None)
     said = said[page or 0:]
     lost = missing_in_order([plain(e["name"]) for e in lines], plain(" ".join(said)))

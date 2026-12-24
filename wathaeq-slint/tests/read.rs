@@ -394,8 +394,9 @@ fn a_file_that_forbids_copying_is_still_read_aloud() {
             copy: false,
             ..Allowed::default()
         };
-        let lifts: String = ('a'..='j').collect();
-        edit.protect(Some(Protection::new("", &lifts, allowed).unwrap()))
+        // Nothing to open it, something to lift the limits.
+        let [opens, lifts] = [0, 8].map(|n| (0..n).filter_map(|i| char::from_digit(i, 10)).collect::<String>());
+        edit.protect(Some(Protection::new(&opens, &lifts, allowed).unwrap()))
             .unwrap();
         let (ui, _) = common::window(
             edit.save_bytes(SaveMode::Compact).unwrap(),

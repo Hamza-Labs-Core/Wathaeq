@@ -124,13 +124,16 @@ fn on_paper(text: &PageText, info: PageInfo, range: Range<usize>) -> Vec<Range<u
     out
 }
 
+/// The number of a copy, its text, and whether some text of its pages could not be read.
+type Read = (u64, (String, bool));
+
 /// Copying in one window. A long text is read beside it, and arrives also when another file of
 /// the window is showing by then.
 #[derive(Default)]
 pub(crate) struct Copying {
     clipboard: TextClipboard,
     /// What was read, and for which copy.
-    read: Arc<Mutex<Option<(u64, (String, bool))>>>,
+    read: Arc<Mutex<Option<Read>>>,
     /// The copy that was asked for last. Only that one is still wanted.
     latest: Arc<AtomicU64>,
     /// How many pages are being read now, or 0.

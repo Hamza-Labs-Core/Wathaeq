@@ -6,7 +6,9 @@
 use crate::document::Rect;
 use crate::limits::Limits;
 use crate::security::decode_pdf_string_bounded;
-use hayro_interpret::font::{Glyph, GlyphId, GlyphRun, PositionedGlyph};
+use hayro_interpret::font::{
+    FontData, Glyph, GlyphId, GlyphRun, PositionedGlyph, StandardFont,
+};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
 use hayro_interpret::hayro_syntax::page::{Page, Rotation};
@@ -4116,12 +4118,38 @@ fn is_blank(glyph: &Glyph<'_>, two_byte: bool) -> bool {
     };
     let space = !two_byte && matches!(glyph.char_code(), 0x09 | 0x0A | 0x0D | 0x20);
     // A letter that is missing from the font shows nothing either, but it was meant to be read. So
-    // was one in a two-byte font that is not in the file: the stand-in font, the only kind without
-    // data here, has other letters in other places.
-    if two_byte && outline.font_data().is_none() {
+    // was one in a two-byte font that is not in the file: the font that stands in for it has other
+    // letters in other places.
+    if two_byte && outline.font_data().is_none_or(|font| is_stand_in(&font.data)) {
         return false;
     }
     (space || outline.glyph_id() != GlyphId::NOTDEF) && outline.outline().elements().is_empty()
+}
+
+/// Whether this is one of the fonts that are used in place of a font that is not in the file.
+fn is_stand_in(font: &FontData) -> bool {
+    use StandardFont::*;
+    let fonts = [
+        Helvetica,
+        HelveticaBold,
+        HelveticaOblique,
+        HelveticaBoldOblique,
+        Courier,
+        CourierBold,
+        CourierOblique,
+        CourierBoldOblique,
+        TimesRoman,
+        TimesBold,
+        TimesItalic,
+        TimesBoldItalic,
+        ZapfDingBats,
+        Symbol,
+    ];
+    let font: &[u8] = (**font).as_ref();
+    fonts.iter().any(|stand_in| {
+        let (data, _) = stand_in.get_font_data();
+        (*data).as_ref() == font
+    })
 }
 
 fn is_mark_glyph(glyph: &Glyph<'_>) -> bool {
