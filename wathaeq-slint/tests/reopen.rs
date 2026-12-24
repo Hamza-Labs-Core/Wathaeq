@@ -270,6 +270,16 @@ fn obey(ui: &ViewerWindow, order: &str) {
             ui.invoke_check_updates();
             slint::Timer::single_shot(Duration::from_secs(1), move || drop(gone));
         }
+        // Files whose drive says nothing for a while go between the pages.
+        "add-late" => {
+            let part = std::env::var(PART).unwrap();
+            let far = Path::new(part.split('\n').nth(2).unwrap()).join("far");
+            let gone = silence(&far);
+            let file = far.join("more.pdf");
+            ui.invoke_organize_insert_from_file(file.to_str().unwrap().into(), "".into(), 0);
+            ui.invoke_check_updates();
+            slint::Timer::single_shot(Duration::from_millis(1500), move || drop(gone));
+        }
         "note" => {
             let marks = ui.global::<Markup>();
             marks.invoke_place_note(0, 520., 300.);
@@ -807,6 +817,22 @@ fn a_save_that_waits_for_its_drive_is_done_before_the_update() {
     app.tell("tabs", "update");
     app.all_closed();
     assert!(app.root.join("a-edited.pdf").exists());
+}
+
+#[test]
+fn files_that_are_still_to_come_are_not_lost_in_an_update() {
+    let Some(mut app) = app("late-pages") else { return };
+    std::fs::create_dir(app.root.join("far")).unwrap();
+    std::fs::copy(app.root.join("a.pdf"), app.root.join("far").join("more.pdf")).unwrap();
+    app.open("a", "a.pdf");
+    app.until("a", &[ENGLISH, "dirty=false"]);
+    app.tell("a", "add-late");
+    app.until("a", &["Available"]);
+    app.tell("a", "update");
+    // The pages come first, and then they are a change to be asked about.
+    app.until("a", &["dirty=true", "asked=true"]);
+    app.tell("a", "discard");
+    app.all_closed();
 }
 
 #[test]

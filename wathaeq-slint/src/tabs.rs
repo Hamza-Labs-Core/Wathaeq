@@ -10,7 +10,8 @@ use super::{
         restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
     },
     CloseQuestion, Comparing, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, Recover,
-    Redacting, SaveSink, Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
+    Redacting, SaveSink, Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, Waiting,
+    PAGE_CACHE_BYTES,
 };
 use crate::waiting::{self, Wait};
 use disk::{offline, Answer, Ask};
@@ -349,7 +350,7 @@ impl TabSet {
         if let Some(answer) = disk::wait(&answer, SOON) {
             return then(self, answer, Wanted::Now);
         }
-        let wait = self.wait_for(path, answer, turn, then);
+        let wait = self.wait_for(path, (answer, Arc::default()), turn, then);
         if tab {
             self.choosing.replace(wait);
         }
@@ -359,7 +360,7 @@ impl TabSet {
     fn wait_for(
         self: &Rc<Self>,
         path: &Path,
-        answer: mpsc::Receiver<Answer>,
+        (answer, progress): disk::Asked,
         turn: u64,
         then: impl FnOnce(&Rc<Self>, Answer, Wanted) + 'static,
     ) -> Option<Rc<Wait>> {
@@ -368,7 +369,7 @@ impl TabSet {
         let answer = waiting::Answer {
             from: answer,
             lost: Answer::default(),
-            reading: Arc::default(),
+            progress,
         };
         let paths = vec![path.to_path_buf()];
         Some(waiting::start(&win, paths, answer, || false, move |wait, answer| {
@@ -1344,6 +1345,7 @@ fn missing(files: &[(PathBuf, String)]) -> Vec<bool> {
 /// Take away what belongs to the last file, and go to the place kept for the next one.
 fn clear(win: &ViewerWindow, view: Option<View>) {
     win.invoke_forget_place();
+    win.global::<Waiting>().set_held(false);
     win.global::<Comparing>().invoke_close();
     win.set_error_text("".into());
     win.set_status("".into());
@@ -1360,6 +1362,8 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     redacting.set_open(false);
     redacting.set_report("".into());
     redacting.set_count(0);
+    redacting.set_lost(0);
+    redacting.set_asks_lost(false);
     // Page numbers written for the last file.
     let splitting = win.global::<Splitting>();
     splitting.set_pages("".into());

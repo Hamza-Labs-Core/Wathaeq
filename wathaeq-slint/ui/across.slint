@@ -11,10 +11,14 @@ export component Across inherits FlexboxLayout {
 // The two answers of a bar, the main one nearer to its question. The main one takes the keyboard.
 export component Answers inherits Across {
     in property <string> label;
+    // The key that asked must not give the answer as well.
+    in property <bool> careful: false;
     callback yes();
     callback no();
     spacing: 8px;
-    init => { main.focus-button(); }
+    init => {
+        if root.careful { cancel.focus-button(); } else { main.focus-button(); }
+    }
     VerticalLayout {
         alignment: center;
         main := IconLabelButton {
@@ -26,7 +30,7 @@ export component Answers inherits Across {
     }
     VerticalLayout {
         alignment: center;
-        IconLabelButton {
+        cancel := IconLabelButton {
             icon: AppIcons.close;
             label: Tokens.rtl ? "إلغاء" : "Cancel";
             clicked => { root.no(); }

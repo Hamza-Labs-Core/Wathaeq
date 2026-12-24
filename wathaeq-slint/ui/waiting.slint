@@ -6,6 +6,8 @@ import { Across } from "across.slint";
 export global Waiting {
     // Which files are waited for, or nothing.
     in property <string> text;
+    // The pointer is held down on a page or on its picture in the grid. No pages come in between.
+    in-out property <bool> held: false;
     callback cancel();
 }
 

@@ -9,6 +9,7 @@ import { ColorDot, Markup, MarkBox } from "markup.slint";
 import { Writing } from "writing.slint";
 import "../assets/fonts/ArefRuqaa-Regular.ttf";
 import { Across, TickLine } from "across.slint";
+import { Waiting } from "waiting.slint";
 
 export global Signing {
     in-out property <bool> open: false;
@@ -329,6 +330,11 @@ component Corner inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.across == root.down ? nwse-resize : nesw-resize;
         pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                Waiting.held = true;
+            } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                Waiting.held = false;
+            }
             if e.button == PointerEventButton.left {
                 if e.kind == PointerEventKind.down { root.start(); }
                 else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel { root.drop(); }
@@ -501,6 +507,11 @@ export component SignFrame inherits Rectangle {
                 enabled: root.enabled;
                 mouse-cursor: move;
                 pointer-event(e) => {
+                    if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                        Waiting.held = true;
+                    } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                        Waiting.held = false;
+                    }
                     if e.button == PointerEventButton.left {
                         if e.kind == PointerEventKind.down {
                             keys.focus();

@@ -2,7 +2,7 @@
 //! Asks a drive about a file without holding up the window. A network drive that is gone can take
 //! half a minute to say so, and nothing else happens in the window as long as it is waited for.
 
-use crate::drives;
+use crate::{drives, waiting::Progress};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -56,32 +56,36 @@ pub(super) fn start(ask: &Ask, path: &Path) -> Receiver<Answer> {
 /// So many files of one drive are asked for at the same time.
 const TOGETHER: usize = 4;
 
+/// The answer about one of several files, and what is heard of its drive meanwhile.
+pub(super) type Asked = (Receiver<Answer>, Arc<Progress>);
+
 /// The same for several files. A drive that says nothing holds up none of the others.
-pub(super) fn start_all<'a>(
-    ask: &Ask,
-    paths: impl Iterator<Item = &'a Path>,
-) -> Vec<Receiver<Answer>> {
+pub(super) fn start_all<'a>(ask: &Ask, paths: impl Iterator<Item = &'a Path>) -> Vec<Asked> {
     type Jobs = VecDeque<(PathBuf, Sender<Answer>)>;
     let mut answers = Vec::new();
-    let mut drives: HashMap<Option<String>, Jobs> = HashMap::new();
+    let mut drives: HashMap<Option<String>, (Jobs, Arc<Progress>)> = HashMap::new();
     for path in paths {
         let (tx, rx) = mpsc::channel();
-        let jobs = drives.entry(crate::waiting::drive(path)).or_default();
+        let (jobs, progress) = drives.entry(crate::waiting::drive(path)).or_default();
         jobs.push_back((path.to_path_buf(), tx));
-        answers.push(rx);
+        answers.push((rx, Arc::clone(progress)));
     }
-    for jobs in drives.into_values() {
+    for (jobs, progress) in drives.into_values() {
         let workers = jobs.len().min(TOGETHER);
         let jobs = Arc::new(Mutex::new(jobs));
         for _ in 0..workers {
             let (ask, jobs) = (Arc::clone(ask), Arc::clone(&jobs));
+            let progress = Arc::clone(&progress);
             let _ = std::thread::Builder::new().spawn(move || loop {
                 let next = jobs
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .pop_front();
                 let Some((path, tx)) = next else { return };
-                let _ = tx.send(ask(&path));
+                let answer = ask(&path);
+                // The drive works, so the files whose turn comes later have their full time.
+                progress.step();
+                let _ = tx.send(answer);
             });
         }
     }

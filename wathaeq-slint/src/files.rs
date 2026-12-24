@@ -3,13 +3,15 @@
 //! between the pages, or put on the merge list.
 
 use super::adding::Added;
+use super::waiting::Progress;
 use super::{
-    parse_page_list_ordered, read_bounded_local_file, Attached, CloseQuestion, Comparing,
+    parse_page_list_ordered, read_in_steps, Attached, CloseQuestion, Comparing,
     Dropping, ExportQuestion, Markup, MergeQueueItem, Protecting, RecentFiles, Redacting, Session,
     TabSet, ViewerWindow,
 };
 use maktab_kit::drops::Drag;
 use slint::{ComponentHandle, LogicalPosition};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,9 +19,16 @@ use wathaeq_core::{Document, Error, Limits};
 
 impl MergeQueueItem {
     /// Read a file, with the pages of `range` or all of them.
-    pub(crate) fn read(path: &Path, range: &str, limits: Limits) -> Result<Self, Error> {
+    pub(crate) fn read(
+        path: &Path,
+        range: &str,
+        limits: Limits,
+        progress: &Progress,
+    ) -> Result<Self, Error> {
         let label = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        let bytes = read_bounded_local_file(path, limits)?;
+        let bytes = read_in_steps(path, limits, || progress.step())?;
+        // The rest needs no drive.
+        progress.work(true);
         let range = range.trim();
         let pages = if range.is_empty() {
             None
@@ -100,7 +109,7 @@ impl Session {
     ) -> Result<usize, E> {
         // Otherwise there is another change that does not show yet.
         let known = self.edit.revision() == self.doc_revision;
-        let count = add(self)?;
+        let count = self.keep_selected(add)?;
         self.added = known.then(|| Added {
             revision: self.edit.revision(),
             at,
@@ -108,6 +117,27 @@ impl Session {
             number,
         });
         Ok(count)
+    }
+
+    /// The pages that are selected in the grid stay selected, wherever `change` puts them.
+    pub(crate) fn keep_selected<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+        let edit = &self.edit;
+        let selected: HashSet<u64> = self
+            .selected_pages
+            .iter()
+            .filter_map(|page| edit.page_id(*page))
+            .collect();
+        let anchor = self.organizer_anchor.and_then(|page| edit.page_id(page));
+        let done = change(self);
+        if !selected.is_empty() || anchor.is_some() {
+            let places = self.edit.page_places().into_iter().enumerate();
+            self.selected_pages = places
+                .filter(|(_, place)| selected.contains(&place.id()))
+                .map(|(page, _)| page)
+                .collect();
+            self.organizer_anchor = anchor.and_then(|id| self.edit.page_with_id(id));
+        }
+        done
     }
 
     /// Insert files that were read, in this order in front of page `at`, all of them as one change

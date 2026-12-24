@@ -68,7 +68,7 @@ impl TabSet {
                 }
                 continue;
             };
-            match disk::wait(&answer, end.saturating_duration_since(Instant::now())) {
+            match disk::wait(&answer.0, end.saturating_duration_since(Instant::now())) {
                 Some(answer) => {
                     if let Err(err) = self.open_found(path.clone(), answer) {
                         failed.add(&path, err, win.get_rtl());

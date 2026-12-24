@@ -1980,6 +1980,11 @@ export component WathaeqViewer inherits Rectangle {
                             property <length> down-y: 0px;
                             pointer-event(e) => {
                                 if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                                    Waiting.held = true;
+                                } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                                    Waiting.held = false;
+                                }
+                                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
                                     keys.focus();
                                     Forms.menu = false;
                                     self.dragging = true;
@@ -2576,6 +2581,11 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
                             pointer-event(e) => {
+                                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                                    Waiting.held = true;
+                                } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                                    Waiting.held = false;
+                                }
                                 if root.update-installing { return; }
                                 if e.kind == PointerEventKind.down {
                                     self.dragging = false;

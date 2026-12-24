@@ -2,7 +2,7 @@
 //! Files chosen in the dialog of the system or dropped on the window.
 mod common;
 
-use common::{click, find, key, on_ui_thread, settle, tap, type_text, wait_until};
+use common::{click, find, key, on_ui_thread, sample_form, settle, tap, type_text, wait_until};
 use maktab_kit::drops::Drag;
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 use slint::{
@@ -16,13 +16,11 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use wathaeq_core::{EditSession, Limits};
-use wathaeq_slint::drives::silence;
+use wathaeq_slint::drives::{silence, stick};
 use wathaeq_slint::{
-    Attached, Bookmarks, CloseQuestion, Comparing, DriveAnswer, Dropping, Markup, Protecting,
-    RecentFiles, TabSet, Tabs, ViewerWindow, Waiting, Writing,
+    Attached, Bookmarks, CloseQuestion, Comparing, DriveAnswer, Dropping, Forms, Markup,
+    Protecting, RecentFiles, TabSet, Tabs, Typing, ViewerWindow, Waiting, Writing,
 };
-#[cfg(feature = "winit")]
-use wathaeq_slint::Typing;
 
 struct Folder(PathBuf);
 impl Drop for Folder {
@@ -665,6 +663,156 @@ fn pages_come_after_what_is_being_written() {
         titles.set_draft("Chapter".into());
         titles.invoke_settle(true);
         wait_until("page after the name", || ui.get_pages() == 3);
+    });
+}
+
+#[test]
+fn pages_wait_for_the_text_of_a_comment_and_for_a_form_field() {
+    on_ui_thread(|| {
+        let folder = Folder::new("fields");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = folder.pdf("far/a.pdf", &["slow"]);
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(folder.file("Form.pdf", &sample_form::after(false, 0, 1)));
+        settle(ui.window());
+
+        let gone = silence(&far);
+        tabs.add_files(vec![slow.clone()], "", Some(0));
+        // The text of a comment has the keys.
+        ui.global::<Typing>().set_place(2);
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 2);
+        assert!(waiting(&ui).contains("ready"));
+        ui.global::<Typing>().set_place(0);
+        wait_until("page after the comment", || ui.get_pages() == 3);
+        ui.invoke_organize_undo();
+        settle(ui.window());
+
+        let gone = silence(&far);
+        tabs.add_files(vec![slow], "", Some(0));
+        let forms = ui.global::<Forms>();
+        let label = sample_form::words(false).name;
+        let boxes = forms.invoke_boxes(1, forms.get_version());
+        let place = boxes.iter().find(|b| b.label == label).unwrap().place;
+        forms.invoke_focus(place);
+        forms.set_draft("Sara".into());
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 2);
+        assert_eq!((forms.get_focused(), forms.get_draft()), (place, "Sara".into()));
+        assert!(forms.invoke_commit());
+        forms.invoke_leave(place);
+        wait_until("page after the field", || ui.get_pages() == 3);
+        // The words are in their field, on the page behind it.
+        let boxes = forms.invoke_boxes(2, forms.get_version());
+        assert!(boxes.iter().any(|b| b.label == label && b.text == "Sara"));
+        assert_eq!(ui.get_error_text(), "");
+    });
+}
+
+#[test]
+fn a_selected_page_stays_selected_when_others_come() {
+    on_ui_thread(|| {
+        let folder = Folder::new("selected");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = folder.pdf("far/a.pdf", &["slow"]);
+        let (ui, tabs) = grid(&folder, false, &["one", "two", "three"]);
+        let selected = |ui: &ViewerWindow| -> Vec<i32> {
+            let cards = ui.get_organizer_cards();
+            let cards = cards.iter().filter(|card| card.selected);
+            cards.map(|card| card.page_index).collect()
+        };
+        ui.invoke_toggle_page_select(1, false, false);
+        assert_eq!(selected(&ui), [1]);
+
+        let gone = silence(&far);
+        tabs.add_files(vec![slow.clone()], "", Some(0));
+        drop(gone);
+        wait_until("page", || ui.get_pages() == 4);
+        assert_eq!(selected(&ui), [2]);
+        ui.invoke_organize_undo();
+        settle(ui.window());
+        assert_eq!(selected(&ui), [1]);
+        // Files that come at once do the same.
+        tabs.add_files(vec![slow.clone()], "", Some(0));
+        settle(ui.window());
+        assert_eq!(selected(&ui), [2]);
+        ui.invoke_organize_delete();
+        settle(ui.window());
+        assert_eq!(words(&ui), ["slow", "one", "three"]);
+
+        // While a page is dragged none come in between.
+        let gone = silence(&far);
+        tabs.add_files(vec![slow], "", Some(0));
+        ui.set_organize_mode(true);
+        settle(ui.window());
+        let gap = before(&ui, 2);
+        let position = LogicalPosition::new(gap.x + 94., gap.y + 60.);
+        let button = slint::platform::PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 3);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        wait_until("page after the drag", || ui.get_pages() == 4);
+    });
+}
+
+#[test]
+fn a_drive_that_stops_in_the_middle_of_a_file_is_given_up() {
+    on_ui_thread(|| {
+        let folder = Folder::new("stuck");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = folder.pdf("far/a.pdf", &["slow"]);
+        let (ui, tabs) = grid(&folder, false, &["one", "two"]);
+        let stuck = stick(&far);
+        tabs.add_files(vec![slow.clone()], "", Some(1));
+        assert!(waiting(&ui).contains("a.pdf"));
+        wait_until("end of the wait", || waiting(&ui).is_empty());
+        let said = ui.get_error_text();
+        assert!(said.contains("does not answer"), "{said}");
+
+        // The same file right after Cancel is waited for again.
+        tabs.add_files(vec![slow.clone()], "", Some(1));
+        assert!(waiting(&ui).contains("a.pdf"));
+        ui.global::<Waiting>().invoke_cancel();
+        assert_eq!(waiting(&ui), "");
+        tabs.add_files(vec![slow], "", Some(1));
+        assert!(waiting(&ui).contains("a.pdf"));
+        drop(stuck);
+        wait_until("page", || ui.get_pages() == 3);
+        pass(300);
+        assert_eq!(words(&ui), ["one", "slow", "two"]);
+    });
+}
+
+#[test]
+fn files_whose_turn_comes_late_on_a_slow_drive_open_too() {
+    on_ui_thread(|| {
+        let folder = Folder::new("turns");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        // Four at a time, so the last ones are asked for after more than the two seconds that a
+        // drive has here.
+        tabs.set_drives(|path| {
+            std::thread::sleep(Duration::from_millis(800));
+            DriveAnswer {
+                real: path.canonicalize().ok(),
+                ..DriveAnswer::default()
+            }
+        });
+        let files: Vec<_> = (0..16)
+            .map(|i| folder.pdf(&format!("F{i}.pdf"), &["page"]))
+            .collect();
+        tabs.open_all(files);
+        wait_until("all files", || titles(&ui).len() == 16);
+        assert_eq!(ui.get_error_text(), "");
+        assert_eq!(waiting(&ui), "");
     });
 }
 

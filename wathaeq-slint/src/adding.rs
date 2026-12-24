@@ -6,8 +6,8 @@ use crate::{
     drives,
     files::{about, asking},
     tabs::SOON,
-    waiting::{self, Answer, Wait},
-    Bookmarks, Forms, MergeQueueItem, Session, Typing, ViewerWindow, Writing,
+    waiting::{self, Answer, Progress, Wait},
+    Bookmarks, Forms, Markup, MergeQueueItem, Session, Typing, ViewerWindow, Waiting, Writing,
 };
 use slint::{ComponentHandle, SharedString, Timer};
 use std::cell::{Cell, RefCell};
@@ -40,6 +40,17 @@ pub(crate) struct Adding {
     pub to: Cell<Target>,
     /// Higher for files that were chosen later.
     pub number: u64,
+    /// Set once their drive is waited for.
+    wait: RefCell<Option<Weak<Wait>>>,
+}
+
+impl Adding {
+    /// Cancelled or given up, though a slow drive may still be reading them.
+    fn is_over(&self) -> bool {
+        let wait = self.wait.borrow();
+        let wait = wait.as_ref();
+        wait.is_some_and(|wait| wait.upgrade().is_none_or(|wait| wait.is_over()))
+    }
 }
 
 /// Pages that came into a document.
@@ -68,7 +79,7 @@ impl Coming {
         self.all.retain(|adding| adding.strong_count() > 0);
         if self
             .iter()
-            .any(|a| a.paths == paths && a.range == range && a.to.get() == to)
+            .any(|a| !a.is_over() && a.paths == paths && a.range == range && a.to.get() == to)
         {
             return None;
         }
@@ -78,6 +89,7 @@ impl Coming {
             range,
             to: Cell::new(to),
             number: self.last,
+            wait: RefCell::default(),
         });
         self.all.push(Rc::downgrade(&adding));
         Some(adding)
@@ -110,8 +122,8 @@ pub(crate) type Read = Result<Vec<MergeQueueItem>, String>;
 /// Puts what was read in its place, in the window that shows the document.
 pub(crate) type TakeIn = dyn Fn(&ViewerWindow, &Adding, Read);
 
-/// Read every file, or say which one cannot be read. `reading` is true while a drive answers.
-fn read(paths: &[PathBuf], range: &str, limits: Limits, reading: &AtomicBool) -> Read {
+/// Read every file, or say which one cannot be read.
+fn read(paths: &[PathBuf], range: &str, limits: Limits, progress: &Progress) -> Read {
     let said = |path: &Path, err: Error| match paths {
         [_] => err.to_string(),
         _ => about(path, err),
@@ -121,11 +133,12 @@ fn read(paths: &[PathBuf], range: &str, limits: Limits, reading: &AtomicBool) ->
     let mut total = 0_usize;
     let mut items = Vec::new();
     for path in paths {
-        reading.store(false, Ordering::SeqCst);
+        progress.work(false);
         // Reading the file says what is wrong with it.
         let _ = drives::at(path);
-        reading.store(true, Ordering::SeqCst);
-        let item = MergeQueueItem::read(path, range, limits).map_err(|err| said(path, err))?;
+        progress.step();
+        let item = MergeQueueItem::read(path, range, limits, progress);
+        let item = item.map_err(|err| said(path, err))?;
         total = total.saturating_add(item.bytes.len());
         if total > most {
             let err = Error::BudgetExceeded("the files are too large together".into());
@@ -188,8 +201,8 @@ pub(crate) fn start(
     let Some(adding) = adding else { return };
     let (tx, from) = mpsc::channel();
     let (paths, range) = (adding.paths.clone(), adding.range.to_string());
-    let reading = Arc::<AtomicBool>::default();
-    let sign = Arc::clone(&reading);
+    let progress = Arc::<Progress>::default();
+    let sign = Arc::clone(&progress);
     // Without a thread nothing is sent, and then the files could not be read.
     let _ = std::thread::Builder::new().spawn(move || {
         let _ = tx.send(read(&paths, &range, limits, &sign));
@@ -206,15 +219,17 @@ pub(crate) fn start(
     let answer = Answer {
         from,
         lost,
-        reading,
+        progress,
     };
-    waiting::start(
+    let its = Rc::clone(&adding);
+    let wait = waiting::start(
         win,
         adding.paths.clone(),
         answer,
         move || closed.to.get() == Target::Closed,
         move |wait, read| came(Rc::clone(wait), session, installing, adding, read),
     );
+    its.wait.replace(Some(Rc::downgrade(&wait)));
 }
 
 enum Now {
@@ -225,9 +240,11 @@ enum Now {
     Refuse(&'static str),
 }
 
-/// Someone is writing something that would be cut off when the pages change.
-fn is_writing(win: &ViewerWindow) -> bool {
-    win.global::<Writing>().get_open()
+/// Someone is doing something that would be cut off, or go to another page, when the pages change.
+fn is_busy(win: &ViewerWindow) -> bool {
+    // The next press on a page marks something there.
+    win.global::<Markup>().get_tool() != 0
+        || win.global::<Writing>().get_open()
         || win.global::<Bookmarks>().get_editing() >= 0
         || win.global::<Forms>().get_focused() >= 0
         // The text of a comment.
@@ -264,6 +281,10 @@ fn now(
         Target::Closed => return Now::Drop,
         Target::Page(_) => {}
     }
+    // What the pointer began on a page ends there, and can leave a mark.
+    if win.global::<Waiting>().get_held() {
+        return Now::Wait;
+    }
     if session.has_marks_to_black_out() {
         return Now::Refuse(if rtl {
             "لم يُضف شيء لأن في المستند مواضع محددة للحجب. احجبها أو أزل تحديدها، ثم أضف الملفات من جديد."
@@ -271,7 +292,7 @@ fn now(
             "Nothing was added, because places are marked to black out. Black them out or clear the marks, then add the files again."
         });
     }
-    if asking(win) || is_writing(win) {
+    if asking(win) || is_busy(win) {
         return Now::Wait;
     }
     Now::Add(take_in)
@@ -333,6 +354,10 @@ mod tests {
         second.to.set(Target::Page(2));
         coming.pages_changed(Some(&new));
         assert!(second.to.get() == Target::Page(3));
+        // Files that were cancelled can be chosen again at once.
+        first.wait.replace(Some(Weak::new()));
+        let to = first.to.get();
+        assert!(coming.add(vec!["a.pdf".into()], "".into(), to).is_some());
         coming.pages_changed(None);
         assert!(first.to.get() == Target::Lost && list.to.get() == Target::MergeList);
     }

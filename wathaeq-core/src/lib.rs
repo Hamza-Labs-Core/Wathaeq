@@ -87,7 +87,7 @@ pub use pages::{
     parse_page_list_ordered, parse_page_selection, read_page_labels, select_all, select_even,
     select_odd, split_by_bookmarks, split_by_ranges, split_by_size, split_every_n, to_arabic_indic,
     AtomicInsertSource, BookmarkSpec, CropSpec, EditSession, EditablePageSummary, MergeInput,
-    OverlayLayer, PageBoxes, PageLabelRange, PageLabelStyle, PageSize, PdfBox,
+    OverlayLayer, PageBoxes, PageLabelRange, PageLabelStyle, PagePlace, PageSize, PdfBox,
 };
 pub use parts::{plan_parts, split_document, Part, SplitBy};
 pub use preflight::{preflight_page, PreflightReport, PreflightViolation};

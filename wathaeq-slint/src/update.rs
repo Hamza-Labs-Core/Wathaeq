@@ -1027,6 +1027,9 @@ impl UpdateRuntime {
         if exporting || ui.global::<Tabs>().get_saves_waiting() > 0 {
             return;
         }
+        if crate::waiting::holds_update(&ui) {
+            return;
+        }
         let tabs = self.tabs();
         // The user let the changes of this tab go when the update asked about them.
         let let_go = tabs.as_ref().is_some_and(|tabs| tabs.is_let_go());

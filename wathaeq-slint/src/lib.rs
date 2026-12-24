@@ -524,12 +524,14 @@ impl Session {
         session.edit = edit;
         session.lock = lock;
         session.sync_live_document()?;
+        session.marked = redact::Marked::on(session.edit.page_places());
         Ok(session)
     }
 
     fn from_document(doc: Arc<Document>, bytes: Vec<u8>, filename: String) -> Self {
         let edit = EditSession::from_document(Arc::clone(&doc), bytes);
         let doc_revision = edit.revision();
+        let places = edit.page_places();
         let title = doc
             .metadata()
             .title
@@ -569,7 +571,7 @@ impl Session {
             collapsed_outline: HashSet::new(),
             markup: markup::MarkState::default(),
             forms: forms::FormState::default(),
-            marked: redact::Marked::default(),
+            marked: redact::Marked::on(places),
             lock: None,
             only_titles: false,
         };
@@ -589,7 +591,7 @@ impl Session {
         }
         let new_doc = self.edit.live_document()?;
         let new_count = new_doc.page_count();
-        self.doc = new_doc;
+        let old_doc = std::mem::replace(&mut self.doc, new_doc);
         self.doc_revision = rev;
         let only_comments = self.note_live_change();
         if only_titles {
@@ -602,12 +604,21 @@ impl Session {
             self.selection_anchor = None;
             return Ok(true);
         }
+        let places = self.edit.page_places();
         let added = self.added.take().filter(|added| added.revision == rev);
-        self.coming.pages_changed(added.as_ref());
-        match added {
-            Some(added) => self.marked.pages_added(added.at, added.count),
-            None => self.marked.pages_changed(),
+        // Something printed over the pages moves none of them.
+        if added.is_some() || !self.marked.has_pages(&places) {
+            self.coming.pages_changed(added.as_ref());
         }
+        let new_doc = Arc::clone(&self.doc);
+        self.marked.follow(places, |before, now| {
+            let (Ok(a), Ok(b)) = (old_doc.page_info(before), new_doc.page_info(now)) else {
+                return false;
+            };
+            // Sizes are written with a few decimals.
+            let same = |a: f32, b: f32| (a - b).abs() < 0.01;
+            a.rotation == b.rotation && same(a.width, b.width) && same(a.height, b.height)
+        });
         self.page_cache.clear();
         self.thumb_cache.clear();
         self.partial_pages.clear();
@@ -1166,34 +1177,14 @@ impl Session {
         self.edit.remove_overlays(false)
     }
 
-    /// Undo the last organizer edit, clamping selected page indices safely.
+    /// Undo the last organizer edit. The selected pages stay selected wherever they are then.
     pub fn organize_undo(&mut self) -> bool {
-        let changed = self.edit.undo();
-        if changed {
-            let max = self.edit.page_count();
-            self.selected_pages.retain(|&p| p < max);
-            if let Some(a) = self.organizer_anchor {
-                if a >= max {
-                    self.organizer_anchor = None;
-                }
-            }
-        }
-        changed
+        self.keep_selected(|s| s.edit.undo())
     }
 
-    /// Redo the last undone organizer edit, clamping selected page indices safely.
+    /// Redo the last undone organizer edit. The selected pages stay selected here too.
     pub fn organize_redo(&mut self) -> bool {
-        let changed = self.edit.redo();
-        if changed {
-            let max = self.edit.page_count();
-            self.selected_pages.retain(|&p| p < max);
-            if let Some(a) = self.organizer_anchor {
-                if a >= max {
-                    self.organizer_anchor = None;
-                }
-            }
-        }
-        changed
+        self.keep_selected(|s| s.edit.redo())
     }
 
     /// Materialize current edited document bytes (`SaveMode::Incremental` or `SaveMode::Compact`).
@@ -4026,13 +4017,9 @@ fn bind_session(
                     }
                     w.set_error_text("".into());
                     if let Some(n) = inserted {
-                        let marked = s.has_marks_to_black_out();
                         refresh(w, &mut s);
-                        // Otherwise the window says that the marks are gone.
-                        if marked == s.has_marks_to_black_out() {
-                            let said = crate::plural::format_inserted_pages(n, w.get_rtl());
-                            w.set_status(said.into());
-                        }
+                        let said = crate::plural::format_inserted_pages(n, w.get_rtl());
+                        w.set_status(said.into());
                     } else {
                         sync_organizer_ui(w, &s);
                     }
@@ -4647,7 +4634,17 @@ fn bind_session(
 }
 
 fn read_bounded_local_file(path: &std::path::Path, limits: Limits) -> Result<Vec<u8>> {
+    read_in_steps(path, limits, || {})
+}
+
+/// The same, and call `arrived` whenever the drive has answered.
+fn read_in_steps(
+    path: &std::path::Path,
+    limits: Limits,
+    mut arrived: impl FnMut(),
+) -> Result<Vec<u8>> {
     use std::io::Read;
+    const STEP: u64 = 256 * 1024;
     let file = std::fs::File::open(path)
         .map_err(|e| Error::InvalidPdf(format!("failed to open source file: {e}")))?;
     if let Ok(meta) = file.metadata() {
@@ -4660,9 +4657,18 @@ fn read_bounded_local_file(path: &std::path::Path, limits: Limits) -> Result<Vec
     }
     let mut buf = Vec::new();
     let max_read = (limits.max_input_bytes as u64).saturating_add(1);
-    file.take(max_read)
+    arrived();
+    let mut file = file.take(max_read);
+    while (&mut file)
+        .take(STEP)
         .read_to_end(&mut buf)
-        .map_err(|e| Error::InvalidPdf(format!("failed to read source file: {e}")))?;
+        .map_err(|e| Error::InvalidPdf(format!("failed to read source file: {e}")))?
+        > 0
+    {
+        arrived();
+        #[cfg(feature = "test-probe")]
+        drives::hold(path);
+    }
     if buf.len() > limits.max_input_bytes {
         return Err(Error::InputTooLarge {
             actual: buf.len(),

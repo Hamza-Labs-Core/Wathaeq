@@ -23,6 +23,10 @@ export global Redacting {
     in property <bool> busy: false;
     // How many places are marked.
     in property <int> count: 0;
+    // How many marks were removed because their pages changed, until a new file is made.
+    in property <int> lost: 0;
+    // The bar asks whether to make the new file without them.
+    in property <bool> asks-lost: false;
     in property <bool> signed: false;
     in property <int> version;
     // The file has these, and they are left out of the new file unless kept.
@@ -56,6 +60,8 @@ export global Redacting {
     callback apply();
     // The answer to the question.
     callback answer(bool);
+    // The answer when marks were removed.
+    callback answer-lost(bool);
     // The new file is written, or not.
     callback finished();
 }
@@ -87,7 +93,7 @@ export component RedactBar inherits Rectangle {
 
     private property <bool> ready: root.enabled && !Redacting.busy;
     // Before the new file is made, with something to make it of.
-    private property <bool> choosing: !Redacting.busy && Redacting.count > 0 && Redacting.question == "";
+    private property <bool> choosing: !Redacting.busy && Redacting.count > 0 && Redacting.question == "" && !Redacting.asks-lost;
 
     background: Tokens.base;
     accessible-role: groupbox;
@@ -132,7 +138,7 @@ export component RedactBar inherits Rectangle {
                 icon: AppIcons.save;
                 label: Tokens.rtl ? "حجب وحفظ نسخة" : "Black Out and Save a Copy";
                 primary: true;
-                enabled: root.ready && Redacting.count > 0 && Redacting.question == "";
+                enabled: root.ready && Redacting.count > 0 && Redacting.question == "" && !Redacting.asks-lost;
                 clicked => { Redacting.apply(); }
             }
             IconButton {
@@ -158,6 +164,22 @@ export component RedactBar inherits Rectangle {
                 : "Marks: " + Redacting.count
                     + ". What is under them is removed for good from a new file. This file stays as it is."
                     + (Redacting.signed ? " The new file won't be signed." : "");
+        }
+        // Stays until the new file is made, whatever else the window has to say.
+        if Redacting.lost > 0 && !Redacting.busy: Words {
+            font-weight: 600;
+            text: Tokens.rtl
+                ? "أُزيلت تحديدات لأن صفحاتها تغيّرت. عددها: " + Redacting.lost + ". ما كان تحتها يبقى في الملف الجديد ما لم تحدده من جديد."
+                : "Marks removed because their pages changed: " + Redacting.lost + ". What was under them stays in the new file unless you mark it again.";
+        }
+        if Redacting.asks-lost && !Redacting.busy: Across {
+            alignment: start;
+            Answers {
+                label: Tokens.rtl ? "حفظ نسخة بدونها" : "Save a Copy Without Them";
+                careful: true;
+                yes => { Redacting.answer-lost(true); }
+                no => { Redacting.answer-lost(false); }
+            }
         }
         if Redacting.question != "" && !Redacting.busy: Words {
             text: Redacting.question-many

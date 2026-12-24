@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::rc::Rc;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{Receiver, TryRecvError},
     Arc,
 };
@@ -28,6 +28,8 @@ pub(crate) struct Wait {
     paths: Vec<PathBuf>,
     /// The drive is given up then.
     until: Cell<Instant>,
+    /// How often the drive had been heard of the last time.
+    heard: Cell<u64>,
     state: Cell<State>,
 }
 
@@ -35,13 +37,32 @@ thread_local! {
     static ALL: RefCell<Vec<Rc<Wait>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// What is heard of a drive while its files are waited for.
+#[derive(Default)]
+pub(crate) struct Progress {
+    steps: AtomicU64,
+    working: AtomicBool,
+}
+
+impl Progress {
+    /// The drive answered, or a part of a file arrived.
+    pub(crate) fn step(&self) {
+        self.steps.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Something that needs no drive begins or ends. It can take any time.
+    pub(crate) fn work(&self, on: bool) {
+        self.working.store(on, Ordering::SeqCst);
+    }
+}
+
 /// What a wait needs besides the files.
 pub(crate) struct Answer<T> {
     pub from: Receiver<T>,
     /// Taken when nothing is ever sent.
     pub lost: T,
-    /// True while the drive answers and a file is being read, which can take any time.
-    pub reading: Arc<AtomicBool>,
+    /// Files that wait for the same drive have the same.
+    pub progress: Arc<Progress>,
 }
 
 /// Call `then` once there is an answer. It says itself when the wait is over. Nothing more happens
@@ -57,6 +78,7 @@ pub(crate) fn start<T: 'static>(
         win: win.as_weak(),
         paths,
         until: Cell::new(Instant::now() + drives::PATIENT),
+        heard: Cell::new(0),
         state: Cell::new(State::Waiting),
     });
     ALL.with_borrow_mut(|all| all.push(Rc::clone(&wait)));
@@ -83,7 +105,10 @@ fn poll<T: 'static>(
             Ok(said) => then(&wait, said),
             Err(TryRecvError::Disconnected) => then(&wait, answer.lost),
             Err(TryRecvError::Empty) => {
-                if answer.reading.load(Ordering::SeqCst) {
+                // The time counts from the last sign of life.
+                let steps = answer.progress.steps.load(Ordering::SeqCst);
+                let working = answer.progress.working.load(Ordering::SeqCst);
+                if wait.heard.replace(steps) != steps || working {
                     wait.until.set(Instant::now() + drives::PATIENT);
                 }
                 if wait.until.get() <= Instant::now() {
@@ -133,6 +158,24 @@ fn of(win: &ViewerWindow, state: State) -> Vec<Rc<Wait>> {
         wait.state.get() == state && its.is_some_and(|its| std::ptr::eq(its.window(), win.window()))
     };
     ALL.with_borrow(|all| all.iter().filter(here).cloned().collect())
+}
+
+/// Whether an update has to wait. It would close the window, and the files would be missing.
+pub(crate) fn holds_update(win: &ViewerWindow) -> bool {
+    let waits = [State::Waiting, State::Ready]
+        .iter()
+        .any(|state| !of(win, *state).is_empty());
+    if waits {
+        win.set_status(
+            if win.get_rtl() {
+                "ينتظر التحديث ملفات لم تُضف بعد. ألغِ انتظارها للتحديث الآن."
+            } else {
+                "The update waits for files that are still to come. Cancel them to update now."
+            }
+            .into(),
+        );
+    }
+    waits
 }
 
 /// Let the window cancel what it waits for.

@@ -2,17 +2,19 @@
 //! Blacking out through the real window: marking, the new file, and what stays as it was.
 mod common;
 
-use common::{key, on_ui_thread, picture, settle, wait_until};
+use common::{key, on_ui_thread, picture, sample_form, settle, text_starting, wait_until};
 use slint::{
-    platform::{Key, WindowEvent},
-    ComponentHandle, Model,
+    platform::{Key, PointerEventButton, WindowEvent},
+    ComponentHandle, LogicalPosition, Model,
 };
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{Allowed, Document, EditSession, Limits, Protection, SaveMode};
 use wathaeq_slint::drives::silence;
-use wathaeq_slint::{Bookmarks, Markup, PartsWriter, Redacting, TabSet, ViewerWindow};
+use wathaeq_slint::{
+    Bookmarks, Forms, Markup, Numbering, PartsWriter, Redacting, TabSet, Tabs, ViewerWindow,
+};
 
 /// Writes the copy beside the file, as the app does.
 struct Beside;
@@ -208,7 +210,7 @@ fn search_results_are_marked_together_and_taken_back_together() {
 }
 
 #[test]
-fn marks_leave_when_the_pages_change() {
+fn marks_stay_when_something_is_added_and_leave_with_their_page() {
     on_ui_thread(|| {
         let bytes = sample(false);
         let (ui, _tabs, folder) = window("pages", false, &bytes);
@@ -227,7 +229,10 @@ fn marks_leave_when_the_pages_change() {
         assert_eq!((red.get_count(), red.get_has_outline()), (1, true));
         ui.invoke_organize_insert_blank();
         settle(ui.window());
-        assert_eq!(red.get_count(), 0);
+        assert_eq!((red.get_count(), red.get_lost()), (1, 0));
+        ui.invoke_organize_rotate_page(0, 90);
+        settle(ui.window());
+        assert_eq!((red.get_count(), red.get_lost()), (0, 1));
         red.invoke_apply();
         assert!(!red.get_busy());
         assert!(
@@ -236,6 +241,93 @@ fn marks_leave_when_the_pages_change() {
             ui.get_error_text()
         );
         assert!(!folder.0.join("new.pdf").exists());
+    });
+}
+
+/// Press on the first page, let the drive answer, and let go.
+#[test]
+fn what_the_pointer_began_ends_on_its_own_page() {
+    on_ui_thread(|| {
+        for tool in [5, 1, 4] {
+            let (ui, tabs, folder) = window("held", false, &sample_form::after(false, 0, 1));
+            let marks = ui.global::<Markup>();
+            let red = ui.global::<Redacting>();
+            let far = folder.0.join("far");
+            std::fs::create_dir(&far).unwrap();
+            let other = far.join("other.pdf");
+            std::fs::write(&other, sample(false)).unwrap();
+            let more = open(sample(false)).page_count() as i32;
+            if tool == 5 {
+                ui.invoke_run_command("redact".into());
+            } else {
+                marks.set_open(true);
+                marks.set_tool(tool);
+            }
+            settle(ui.window());
+
+            let gone = silence(&far);
+            tabs.add_files(vec![other], "", Some(0));
+            // The first page is empty and higher than the window.
+            let button = PointerEventButton::Left;
+            let at = |x, y| LogicalPosition::new(x, y);
+            let send = |event| ui.window().dispatch_event(event);
+            let position = at(700., 500.);
+            send(WindowEvent::PointerMoved { position });
+            send(WindowEvent::PointerPressed { position, button });
+            send(WindowEvent::PointerMoved {
+                position: at(760., 540.),
+            });
+            drop(gone);
+            let start = std::time::Instant::now();
+            wait_until("a while", || start.elapsed().as_millis() > 600);
+            assert_eq!(ui.get_pages(), 2, "{tool}");
+            assert_eq!(ui.get_error_text(), "", "{tool}");
+            let position = at(800., 580.);
+            send(WindowEvent::PointerMoved { position });
+            send(WindowEvent::PointerReleased { position, button });
+            if tool == 5 {
+                assert_eq!(red.get_count(), 1);
+                assert_eq!(red.invoke_boxes(0, 0).row_count(), 1);
+                wait_until("line", || {
+                    ui.get_error_text().contains("marked to black out")
+                });
+                assert_eq!((red.get_count(), ui.get_pages()), (1, 2));
+                assert_eq!(red.invoke_boxes(0, 0).row_count(), 1);
+            } else {
+                settle(ui.window());
+                let pages = || -> Vec<i32> { marks.get_cards().iter().map(|c| c.page).collect() };
+                assert_eq!(pages(), [0], "{tool}");
+                assert_eq!(ui.get_pages(), 2, "{tool}");
+                if tool == 1 {
+                    // The pen is put down.
+                    marks.set_tool(0);
+                    wait_until("pages", || ui.get_pages() == 2 + more);
+                    settle(ui.window());
+                    assert_eq!(pages(), [more]);
+                }
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
+fn a_picture_in_front_of_a_mark_pushes_it_on() {
+    on_ui_thread(|| {
+        let (ui, tabs, folder) = marked("picture", false);
+        let red = ui.global::<Redacting>();
+        let picture = folder.0.join("a.jpg");
+        std::fs::write(&picture, include_bytes!("library.jpg")).unwrap();
+        tabs.add_files(vec![picture], "", Some(1));
+        settle(ui.window());
+        assert_eq!((ui.get_pages(), red.get_count(), red.get_lost()), (3, 3, 0));
+        let on = [0, 1, 2].map(|page| red.invoke_boxes(page, 0).row_count());
+        assert_eq!(on, [1, 0, 2]);
+        // Later changes that move nothing leave them there.
+        ui.global::<Markup>().invoke_place_note(0, 120., 100.);
+        settle(ui.window());
+        let on = [0, 1, 2].map(|page| red.invoke_boxes(page, 0).row_count());
+        assert_eq!((on, red.get_lost()), ([1, 0, 2], 0));
     });
 }
 
@@ -261,7 +353,11 @@ fn marks_stay_when_pages_come_from_other_files() {
             assert_eq!(red.get_count(), 1);
             drop(gone);
             wait_until("line", || {
-                let said = if rtl { "محددة للحجب" } else { "marked to black out" };
+                let said = if rtl {
+                    "محددة للحجب"
+                } else {
+                    "marked to black out"
+                };
                 ui.get_error_text().contains(said)
             });
             assert_eq!((red.get_count(), ui.get_pages()), (1, pages));
@@ -280,12 +376,206 @@ fn marks_stay_when_pages_come_from_other_files() {
             settle(ui.window());
             assert_eq!(ui.get_pages(), 4 * pages);
             assert_eq!(red.invoke_boxes(2 * pages, 0).row_count(), 1);
-            // Undo takes pages away, and the window says that the marks went too.
-            ui.invoke_organize_undo();
+            // Undo takes them away, and the mark stays on its page.
+            for left in [3 * pages, pages] {
+                ui.invoke_organize_undo();
+                settle(ui.window());
+                assert_eq!(ui.get_pages(), left);
+                assert_eq!((red.get_count(), red.get_lost()), (1, 0));
+                assert_eq!(red.invoke_boxes(left - pages, 0).row_count(), 1);
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// Where the window is while the pages change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Bar {
+    Open,
+    Closed,
+    OtherTab,
+}
+
+const LOST: [&str; 2] = ["Marks removed because", "أُزيلت تحديدات لأن"];
+
+/// An empty page and a form behind it, with a mark on the first and two on the second.
+fn marked(name: &str, rtl: bool) -> (ViewerWindow, Rc<TabSet>, Folder) {
+    let bytes = sample_form::after(rtl, 0, 1);
+    let (ui, tabs, folder) = window(name, rtl, &bytes);
+    let red = ui.global::<Redacting>();
+    ui.invoke_run_command("redact".into());
+    settle(ui.window());
+    red.invoke_add_area(0, 10., 10., 60., 40.);
+    red.invoke_add_area(1, 10., 10., 60., 40.);
+    red.invoke_add_area(1, 10., 60., 60., 90.);
+    assert_eq!((red.get_count(), red.get_lost()), (3, 0));
+    (ui, tabs, folder)
+}
+
+#[test]
+fn marks_stay_on_the_same_content_and_removed_ones_are_counted() {
+    type Change = fn(&ViewerWindow);
+    let watermark: Change = |ui| {
+        ui.invoke_organize_apply_watermark("Draft".into(), 0.4, 45, false, false);
+    };
+    let bates: Change = |ui| ui.invoke_organize_apply_bates("A".into(), 1);
+    // What is done, how many marks are left on both pages, and how many were removed.
+    let changes: [(&str, Change, [usize; 2], i32); 12] = [
+        (
+            "numbers",
+            |ui| ui.global::<Numbering>().invoke_apply(),
+            [1, 2],
+            0,
+        ),
+        ("watermark", watermark, [1, 2], 0),
+        ("bates", bates, [1, 2], 0),
+        (
+            "strip",
+            |ui| {
+                ui.invoke_organize_apply_bates("A".into(), 1);
+                ui.invoke_organize_strip_overlays();
+            },
+            [1, 2],
+            0,
+        ),
+        (
+            "comment",
+            |ui| ui.global::<Markup>().invoke_place_note(0, 120., 100.),
+            [1, 2],
+            0,
+        ),
+        (
+            "entry",
+            |ui| {
+                let forms = ui.global::<Forms>();
+                let boxes = forms.invoke_boxes(1, forms.get_version());
+                let day = boxes.iter().find(|b| b.label == "Tuesday").unwrap();
+                forms.invoke_toggle(day.place);
+                assert!(ui.get_dirty());
+            },
+            [1, 2],
+            0,
+        ),
+        (
+            "undo",
+            |ui| {
+                ui.invoke_organize_apply_watermark("Draft".into(), 0.4, 45, false, false);
+                ui.invoke_organize_undo();
+            },
+            [1, 2],
+            0,
+        ),
+        // The marks of the page behind it go along.
+        ("delete", |ui| ui.invoke_organize_delete_page(0), [2, 0], 1),
+        (
+            "delete and undo",
+            |ui| {
+                ui.invoke_organize_delete_page(0);
+                ui.invoke_organize_undo();
+            },
+            [0, 2],
+            1,
+        ),
+        ("move", |ui| ui.invoke_organize_drag_move(0, 1), [2, 1], 0),
+        (
+            "rotate",
+            |ui| ui.invoke_organize_rotate_page(1, 90),
+            [1, 0],
+            2,
+        ),
+        // Another message comes after it.
+        (
+            "delete, then numbers",
+            |ui| {
+                ui.invoke_organize_delete_page(0);
+                ui.global::<Numbering>().invoke_apply();
+            },
+            [2, 0],
+            1,
+        ),
+    ];
+    on_ui_thread(move || {
+        for (name, change, left, lost) in changes {
+            for bar in [Bar::Open, Bar::Closed, Bar::OtherTab] {
+                let case = format!("{name}, {bar:?}");
+                let (ui, tabs, folder) = marked("same", false);
+                let red = ui.global::<Redacting>();
+                if bar == Bar::Closed {
+                    red.invoke_close();
+                }
+                change(&ui);
+                settle(ui.window());
+                assert!(ui.get_error_text().is_empty(), "{case}");
+                if bar == Bar::OtherTab {
+                    let other = folder.0.join("other.pdf");
+                    std::fs::write(&other, sample(false)).unwrap();
+                    tabs.open(other);
+                    settle(ui.window());
+                    assert_eq!((red.get_count(), red.get_lost()), (0, 0), "{case}");
+                    ui.global::<Tabs>().invoke_select(0);
+                    settle(ui.window());
+                }
+                if bar != Bar::Open {
+                    assert!(!red.get_open(), "{case}");
+                    ui.invoke_run_command("redact".into());
+                }
+                ui.set_organize_mode(false);
+                settle(ui.window());
+                assert!(red.get_open(), "{case}");
+                let on = [0, 1].map(|page| red.invoke_boxes(page, 0).row_count());
+                assert_eq!(on, left, "{case}");
+                assert_eq!(red.get_count() as usize, left[0] + left[1], "{case}");
+                assert_eq!(red.get_lost(), lost, "{case}");
+                let said = text_starting(ui.window(), LOST[0]);
+                assert_eq!(said.is_some(), lost > 0, "{case}: {said:?}");
+                if let Some(said) = said {
+                    assert!(said.contains(&format!(": {lost}.")), "{case}: {said}");
+                }
+                let _ = ui.hide();
+            }
+        }
+    });
+}
+
+#[test]
+fn a_file_without_the_removed_marks_needs_a_yes() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let say = |en: &'static str, ar: &'static str| if rtl { ar } else { en };
+            let (ui, _tabs, folder) = marked("lost", rtl);
+            let red = ui.global::<Redacting>();
+            let new = folder.0.join("new.pdf");
+            ui.invoke_organize_delete_page(0);
+            ui.set_organize_mode(false);
             settle(ui.window());
-            assert_eq!(red.get_count(), 0);
-            let said = if rtl { "فأُزيلت" } else { "were removed" };
-            assert!(ui.get_status().contains(said), "{}", ui.get_status());
+            // Another mark does not make up for it.
+            red.invoke_add_area(0, 100., 10., 160., 40.);
+            assert_eq!((red.get_count(), red.get_lost()), (3, 1));
+
+            red.invoke_apply();
+            settle(ui.window());
+            assert!(red.get_asks_lost() && !red.get_busy() && !new.exists());
+            // The key that asked is still held down, and that is no yes.
+            key(ui.window(), Key::Return);
+            settle(ui.window());
+            assert!(!red.get_asks_lost() && !red.get_busy() && !new.exists());
+            assert_eq!((red.get_count(), red.get_lost()), (3, 1));
+            let line = text_starting(ui.window(), LOST[usize::from(rtl)]);
+            assert!(line.is_some(), "it stays after a no");
+
+            red.invoke_apply();
+            settle(ui.window());
+            named(&ui, say("Save a Copy Without Them", "حفظ نسخة بدونها"))
+                .unwrap()
+                .invoke_accessible_default_action();
+            finish(&ui);
+            assert!(new.exists(), "{}", ui.get_error_text());
+            // The next file starts afresh.
+            ui.global::<Tabs>().invoke_select(0);
+            settle(ui.window());
+            assert_eq!((red.get_count(), red.get_lost()), (0, 0));
+            let _ = ui.hide();
         }
     });
 }

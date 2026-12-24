@@ -20,9 +20,11 @@ A page range works for one PDF file at a time. If one of several files cannot be
 
 If the drive of the files is slow, a line above the page says **Waiting for…**, and you can go on. **Cancel** stops it. This is also true for files that you choose with a button.
 
-- The pages are added once the drive answers. If you are writing on the page, naming a title, comparing files or have a question to answer, they come after that.
+- The pages are added once the drive answers. If you are writing on the page, filling in a field, naming a title, comparing files or have a question to answer, they come after that. They also wait until you put down the tool for highlights, notes or black-out marks, and until you let go of a page that you drag.
 - If you add other files meanwhile, each file still goes where you put it.
-- If you moved, turned or deleted pages, used **Undo**, went to another file, or marked places to black out, nothing is added, and a line tells you why. The merge queue takes the files even if you changed the document.
+- The pages you selected in the grid stay selected.
+- An update waits until the files are added or you click **Cancel**.
+- If you moved or deleted pages, undid such a change, went to another file, or marked places to black out, nothing is added, and a line tells you why. The merge queue takes the files even if you changed the document.
 - If the drive does not answer for about 10 seconds, a line says so, and nothing is added.
 
 Places that you marked to black out stay on their pages when files are added at once.
