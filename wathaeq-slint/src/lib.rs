@@ -514,12 +514,14 @@ impl Session {
         session.edit = edit;
         session.lock = lock;
         session.sync_live_document()?;
+        session.marked = redact::Marked::on(session.edit.page_places());
         Ok(session)
     }
 
     fn from_document(doc: Arc<Document>, bytes: Vec<u8>, filename: String) -> Self {
         let edit = EditSession::from_document(Arc::clone(&doc), bytes);
         let doc_revision = edit.revision();
+        let places = edit.page_places();
         let title = doc
             .metadata()
             .title
@@ -556,7 +558,7 @@ impl Session {
             collapsed_outline: HashSet::new(),
             markup: markup::MarkState::default(),
             forms: forms::FormState::default(),
-            marked: redact::Marked::default(),
+            marked: redact::Marked::on(places),
             lock: None,
             only_titles: false,
         };
@@ -576,7 +578,7 @@ impl Session {
         }
         let new_doc = self.edit.live_document()?;
         let new_count = new_doc.page_count();
-        self.doc = new_doc;
+        let old_doc = std::mem::replace(&mut self.doc, new_doc);
         self.doc_revision = rev;
         let only_comments = self.note_live_change();
         if only_titles {
@@ -589,7 +591,15 @@ impl Session {
             self.selection_anchor = None;
             return Ok(true);
         }
-        self.marked.pages_changed();
+        let new_doc = Arc::clone(&self.doc);
+        self.marked.follow(self.edit.page_places(), |before, now| {
+            let (Ok(a), Ok(b)) = (old_doc.page_info(before), new_doc.page_info(now)) else {
+                return false;
+            };
+            // Sizes are written with a few decimals.
+            let same = |a: f32, b: f32| (a - b).abs() < 0.01;
+            a.rotation == b.rotation && same(a.width, b.width) && same(a.height, b.height)
+        });
         self.page_cache.clear();
         self.thumb_cache.clear();
         self.partial_pages.clear();

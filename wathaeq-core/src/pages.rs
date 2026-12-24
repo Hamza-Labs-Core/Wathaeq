@@ -1441,7 +1441,7 @@ pub(crate) fn remap_outline(
 // ============================================================================
 
 /// Source specification for a single page inside an `EditSession`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PageOrigin {
     /// Original page from an open `Document` in `EditSession::sources[source_idx]`.
     SourcePage {
@@ -1494,7 +1494,7 @@ pub(crate) fn ensure_not_truncated(doc: &Document, op: &str) -> Result<()> {
 }
 
 /// Logical state of one page in the editable document.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PageSlot {
     /// Stable monotonic slot identity preserved across reorder/insert/delete/replace/undo/redo
     /// so explicitly selected overlays stay bound to their intended pages.
@@ -1506,6 +1506,18 @@ pub(crate) struct PageSlot {
     pub crop_override: Option<PdfBox>,
     /// Stable origin index in the base document (if derived from base page `i`) for bookmark remapping.
     pub base_page_index: Option<usize>,
+}
+
+/// Which page this is and how it lies. Equal places have the same content, the same edges and the
+/// same rotation, whatever was printed over the page or added to it as comments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PagePlace(PageSlot);
+
+impl PagePlace {
+    /// The number of [`EditSession::page_id`].
+    pub fn id(&self) -> u64 {
+        self.0.slot_id
+    }
 }
 
 /// Overlay layer descriptor attached to an `EditSession` (rendered as non-destructive Form XObjects).
@@ -1943,6 +1955,11 @@ impl EditSession {
     /// A number that stays with this page when pages are moved, added or deleted.
     pub fn page_id(&self, page: usize) -> Option<u64> {
         self.current.pages.get(page).map(|slot| slot.slot_id)
+    }
+
+    /// Every page as it lies now, to tell later which of them are still the same.
+    pub fn page_places(&self) -> Vec<PagePlace> {
+        self.current.pages.iter().cloned().map(PagePlace).collect()
     }
 
     /// Where the page with this id is now.
