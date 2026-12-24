@@ -172,6 +172,52 @@ fn arabic_lines_over_each_other_hide_no_name() {
 }
 
 #[test]
+fn a_replaced_text_on_a_turned_line_is_covered_where_it_is_drawn() {
+    // What is drawn is not what the file says it reads, so nobody knows where a word in it is.
+    let line = |turn: &str, x: f32, y: f32| {
+        format!(
+            "/Span << /ActualText (Jane Smith) >> BDC \
+             BT /F1 10 Tf {turn} {x} {y} Tm (abcdefghij) Tj ET EMC\n"
+        )
+    };
+    // Up the page from 50 to 110 from below, with the letters to the left of the line.
+    let text = page(&line("0 1 -1 0", 100.0, 50.0));
+    assert!(text.over);
+    let found = places(&text, "Smith");
+    assert_eq!(found.len(), 1, "{found:?}");
+    let r = found[0];
+    assert!(
+        (r.y - 190.0).abs() < 0.5 && (r.h - 60.0).abs() < 1.0,
+        "{r:?}"
+    );
+    assert!((r.x - 93.0).abs() < 0.5 && (r.w - 7.0).abs() < 1.0, "{r:?}");
+    // Upside down, from 300 to the left.
+    let found = places(&page(&line("-1 0 0 -1", 300.0, 200.0)), "Smith");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(is_at(&found[0], 240.0, 60.0), "{found:?}");
+    // From corner to corner: all of the line, and nothing far from it.
+    let found = places(
+        &page(&line("0.7071 0.7071 -0.7071 0.7071", 100.0, 100.0)),
+        "Smith",
+    );
+    assert!(found.len() > 1, "{found:?}");
+    for i in 0..10 {
+        // The middle of each letter.
+        let (along, up) = (6.0 * i as f32 + 3.0, 3.5);
+        let x = 100.0 + (along - up) * 0.7071;
+        let y = 200.0 - (along + up) * 0.7071;
+        assert!(found.iter().any(|r| r.contains(x, y)), "{i}: {found:?}");
+    }
+    for r in &found {
+        let (x, y) = (r.x + r.w / 2.0 - 100.0, 200.0 - r.y - r.h / 2.0);
+        assert!(
+            (x - y).abs() < 10.0 && r.w < 20.0 && r.h < 20.0,
+            "{found:?}"
+        );
+    }
+}
+
+#[test]
 fn a_watermark_across_the_text_hides_no_name() {
     let lines: String = (0..14)
         .map(|n| {

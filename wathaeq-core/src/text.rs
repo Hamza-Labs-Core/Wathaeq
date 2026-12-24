@@ -371,6 +371,8 @@ struct RawCluster {
     turn: [f32; 2],
     /// Strings that go on where the one before ended have the same number.
     piece: usize,
+    /// Where a turned word stands of which only the text as a whole is known.
+    place: Option<over::Spot>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -399,6 +401,7 @@ struct ActualTextFrame {
     replacement: Option<String>,
     replacement_hash: u64,
     bounds: Option<(Rect, f32, f32)>,
+    drawn: Option<over::Drawn>,
     /// Only vowel marks were drawn so far.
     only_marks: bool,
     is_reversed_chars: bool,
@@ -693,6 +696,7 @@ impl TextExtractorDevice<'_> {
             style: self.style,
             turn: self.turn,
             piece: 0,
+            place: None,
         });
     }
 
@@ -705,7 +709,12 @@ impl TextExtractorDevice<'_> {
         {
             self.run_seq = self.run_seq.saturating_add(1);
             let run_id = self.run_seq;
+            let before = self.clusters.len();
             self.push_cluster(&replacement, rect, baseline_y, font_size, 0.0, run_id, true);
+            let place = frame.drawn.and_then(|drawn| drawn.place());
+            if let (Some(new), Some((turn, spot))) = (self.clusters.get_mut(before), place) {
+                (new.turn, new.place) = (turn, Some(spot));
+            }
         }
     }
 }
@@ -1938,6 +1947,15 @@ fn plain_run_direction(items: &[RawCluster]) -> Option<bool> {
 fn append_cluster(out: &mut PageText, item: &RawCluster, w: f32, h: f32, rot: Rotation) {
     let byte_start = out.text.len();
     out.text.push_str(&item.text);
+    if let Some(boxes) = over::boxes(item) {
+        let byte_end = out.text.len();
+        out.glyphs.extend(boxes.into_iter().map(|r| GlyphBox {
+            byte_start,
+            byte_end,
+            rect: apply_page_rotation(w, h, rot, r),
+        }));
+        return;
+    }
     let mut rect = item.rect;
     rect.w = rect.w.max(1.0);
     // Letters above the page were put on its edge when they were read.
@@ -4018,6 +4036,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
             mc_id: self.mc_context_seq,
             replacement,
             bounds: None,
+            drawn: None,
             only_marks: false,
             is_reversed_chars,
         });
@@ -4121,6 +4140,18 @@ impl Device<'_> for TextExtractorDevice<'_> {
                 return;
             }
             let previous = frame.bounds.filter(|_| marks || !frame.only_marks);
+            if previous.is_none() {
+                frame.drawn = None;
+            }
+            let letters = glyphs.iter().map(|g| {
+                let place = props.transform * g.transform();
+                let [_, _, c, d, _, _] = place.as_coeffs();
+                let size = ((c.hypot(d) * 1000.0) as f32).clamp(4.0, 240.0);
+                let at = place * Point::ZERO;
+                let width = glyph_advance_pt(g, place).unwrap_or(size * 0.55);
+                ([at.x as f32, at.y as f32], width, size)
+            });
+            over::Drawn::add(&mut frame.drawn, self.turn, letters);
             frame.only_marks = marks;
             frame.bounds = Some(match previous {
                 None => (rect, baseline_y, font_size),
@@ -4953,7 +4984,7 @@ mod tests {
                 rect: Rect { x: i as f32 * 6., y: 0., w: 6., h: 12. },
                 baseline_y: 10., font_size: 12., char_space: 0., stream_idx: i,
                 run_id: 1, is_mark: false, is_actual_text: false, in_reversed_chars: false, style: 0,
-                turn: [1., 0.], piece: 0,
+                turn: [1., 0.], piece: 0, place: None,
             }).collect();
             assert_eq!(plain_run_direction(&items), rtl);
         }

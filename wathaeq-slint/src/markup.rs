@@ -495,7 +495,8 @@ impl Session {
                 let mut last = 0;
                 for g in &text.glyphs {
                     let (x, y) = (g.rect.x + g.rect.w / 2.0, g.rect.y + g.rect.h / 2.0);
-                    if !areas.iter().any(|a| a.contains(x, y)) {
+                    // A word on a slant has several boxes.
+                    if g.byte_start < last || !areas.iter().any(|a| a.contains(x, y)) {
                         continue;
                     }
                     if !covered.is_empty() {

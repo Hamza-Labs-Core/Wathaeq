@@ -209,6 +209,10 @@ fn words_in(text: &PageText, info: PageInfo, area: Rect) -> String {
             && area.contains(g.rect.x + g.rect.w / 2.0, g.rect.y + g.rect.h / 2.0)
     });
     for g in inside {
+        // A word on a slant has several boxes.
+        if g.byte_start < end {
+            continue;
+        }
         if g.byte_start != end {
             out.push(' ');
         }
