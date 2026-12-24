@@ -475,7 +475,7 @@ fn the_close_question_never_answers_for_another_tab() {
 }
 
 /// Closes the first tab, whose changes are not saved, and looks at the question.
-fn ask_about(ui: &ViewerWindow, tabs: &TabSet, asked: &str) {
+fn ask_about(ui: &ViewerWindow, tabs: &Rc<TabSet>, asked: &str) {
     tabs.close(0);
     settle(ui.window());
     assert!(ui.get_unsaved_open());
