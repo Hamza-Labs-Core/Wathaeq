@@ -483,6 +483,63 @@ fn another_page_number_leaves_nothing_uncertain() {
         let (found, status, unsure) = told(paged(&old), paged(&new));
         assert_eq!((found.len(), unsure), (0, 0), "{status}");
         assert_eq!(status, "Only page numbers are different.");
+        // Beside a change that is listed, it is said too.
+        let mut new = numbered(|n| format!("Page {n} of 5"));
+        new[0] = new[0].replace("water", "power");
+        new.push(String::new());
+        let (found, status, _) = told(paged(&old), paged(&new));
+        assert!(!found.is_empty());
+        assert!(
+            status.contains("Some page numbers are different."),
+            "{status}"
+        );
+    });
+}
+
+/// Only the letters of a page number are left out, and not the line that it is in.
+#[test]
+fn a_change_beside_a_page_number_is_told() {
+    on_ui_thread(|| {
+        let told = |old: &[String], new: &[String]| {
+            for (a, b) in [(old, new), (new, old)] {
+                let (found, status, unsure) = told(paged(a), paged(b));
+                assert!(!found.is_empty() || unsure > 0, "{status}");
+                assert!(!status.contains("No differences"), "{status}");
+            }
+        };
+        // A header without a number, and one with a number that is written in another way too.
+        let headed = |header: &str| -> Vec<String> {
+            let pages = numbered(|_| "Acme".to_string()).into_iter().enumerate();
+            pages
+                .map(|(i, page)| page + &lines(800, &[&header.replace('#', &(i + 1).to_string())]))
+                .collect()
+        };
+        told(&headed("Lease  contract"), &headed("Lease    contract"));
+        for new in ["#", "0#"] {
+            for (a, b) in [("  ", "    "), ("    ", "  ")] {
+                let old = headed(&format!("Lease{a}contract, page #"));
+                told(&old, &headed(&format!("Lease{b}contract, page {new}")));
+            }
+        }
+
+        // A box between the name and the number, on another place of the same line.
+        let footer = |all: usize, color: &str| -> Vec<String> {
+            let pages = numbered(|_| "Acme".to_string()).into_iter().enumerate();
+            let mut pages: Vec<String> = pages
+                .map(|(i, page)| {
+                    let number = format!("BT /F1 12 Tf 450 60 Td (Page {} of {all}) Tj ET ", i + 1);
+                    format!("{color} rg 250 60 10 10 re f 0 g {page}{number}")
+                })
+                .collect();
+            pages.resize(all, String::new());
+            pages
+        };
+        let old = footer(4, "0.8 0.2 0.2");
+        let new = footer(5, "0.2 0.2 0.8");
+        told(&old, &new);
+        // On each page, and the empty page.
+        let (found, status) = said(paged(&old), paged(&new));
+        assert_eq!(found.iter().filter(|r| r.picture).count(), 5, "{status}");
     });
 }
 
@@ -525,6 +582,10 @@ fn a_page_can_have_a_change_and_something_uncertain() {
         let (found, status, unsure) = told(page(bar(40)), page(bar(90) + pale));
         assert_eq!((found.len(), unsure), (1, 1), "{status}");
         assert!(status.contains("Not everything could be compared."));
+        // A line that can hardly be seen.
+        let paler = pale.replace("0.9 G", "0.97 G");
+        let (found, status, unsure) = told(page(bar(40)), page(bar(90) + &paler));
+        assert_eq!((found.len(), unsure), (1, 1), "{status}");
 
         // Two boxes, one drawn before the other.
         let boxes = ["72 600 40 12 re f ", "72 500 40 12 re f "];

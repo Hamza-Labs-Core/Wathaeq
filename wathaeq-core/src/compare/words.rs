@@ -8,6 +8,8 @@ use unicode_normalization::UnicodeNormalization;
 
 /// So many lines at the top and at the bottom can be a header or footer.
 const EDGE: usize = 2;
+/// Page numbers can begin after so many pages without one.
+const FRONT: i64 = 10;
 
 #[derive(Clone, Debug)]
 pub(super) struct Word {
@@ -30,6 +32,7 @@ pub(super) struct PageWords {
 
 /// Page numbers, and how far each is from the position of its page.
 type Numbers = Vec<(i64, i64)>;
+type Paged = Vec<(Range<usize>, u32)>;
 
 /// A header or footer.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +44,8 @@ pub(super) struct Line {
     pub(super) range: Range<usize>,
     pub(super) text: String,
     pub(super) numbers: Numbers,
+    /// Where the page numbers are on the page, and the number of all pages, each with its word.
+    pub(super) paged: Paged,
 }
 
 /// Every word that was read, with a number.
@@ -198,13 +203,117 @@ fn number(name: &str) -> Option<i64> {
     })
 }
 
+/// What the words before a number say about it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Before {
+    /// "Page 3".
+    Page,
+    /// "Invoice 3" or "No. 3".
+    Other,
+    Unknown,
+}
+
+const PAGE: &[&str] = &[
+    "page",
+    "p",
+    "pg",
+    "pag",
+    "pagina",
+    "página",
+    "seite",
+    "sayfa",
+    "صفحة",
+    "الصفحة",
+    "صفحه",
+    "ص",
+];
+/// These can stand between "Page" and its number.
+const NUMBER: &[&str] = &["no", "nr", "num", "number", "#", "رقم"];
+const COUNTED: &[&str] = &[
+    "invoice",
+    "bill",
+    "receipt",
+    "order",
+    "case",
+    "ticket",
+    "voucher",
+    "ref",
+    "reference",
+    "فاتورة",
+    "الفاتورة",
+    "إيصال",
+    "الإيصال",
+    "سند",
+    "طلب",
+    "الطلب",
+    "قضية",
+    "القضية",
+];
+const OF: &[&str] = &["of", "/", "من", "von", "de", "di", "sur", "van"];
+
+fn before(names: &[&str]) -> Before {
+    let mut found = Before::Unknown;
+    for name in names.iter().rev() {
+        let name = name.to_lowercase();
+        let is = |all: &[&str]| all.contains(&name.as_str());
+        if is(PAGE) {
+            return Before::Page;
+        }
+        if is(NUMBER) {
+            found = Before::Other;
+        } else if is(COUNTED) {
+            return Before::Other;
+        } else if name.contains(char::is_alphanumeric) {
+            break;
+        }
+    }
+    found
+}
+
+/// A number in a line.
+struct Number {
+    value: i64,
+    id: u32,
+    range: Range<usize>,
+    before: Before,
+    /// It stands after the number before it as in "3 of 9".
+    is_total: bool,
+}
+
 /// A line near the edge of a page.
 struct Edge {
     page: usize,
     words: Range<usize>,
     /// Its text with a sign for each number.
     pattern: String,
-    numbers: Vec<(i64, u32)>,
+    numbers: Vec<Number>,
+}
+
+impl Edge {
+    /// How far a number is from the position of the page.
+    fn shift(&self, slot: usize) -> i64 {
+        self.numbers[slot].value - self.page as i64
+    }
+
+    /// The number after `slot` can be that of all pages, in a file with so many.
+    fn has_total(&self, slot: usize, pages: i64) -> bool {
+        let last = pages - 1 + self.shift(slot);
+        let next = self.numbers.get(slot + 1).filter(|n| n.is_total);
+        next.is_some_and(|n| (last..=last + FRONT).contains(&n.value))
+    }
+
+    /// Whether a number that grows with the pages can be a page number at all. The numbers of
+    /// bills grow like that too.
+    fn may_be_page(&self, slot: usize, pages: i64) -> bool {
+        match self.numbers[slot].before {
+            Before::Page => true,
+            Before::Other => false,
+            // The first page is 1 - 0.
+            Before::Unknown => {
+                (1 - FRONT..=2).contains(&self.shift(slot)) || self.has_total(slot, pages)
+            }
+        }
+    }
 }
 
 /// The lines at the top or bottom that a file has on several pages, for each page of both files.
@@ -221,11 +330,11 @@ pub(super) fn running(
     for (side, edges) in edges.iter().enumerate() {
         let mut shifts: HashMap<(&str, usize), HashMap<i64, HashSet<usize>>> = HashMap::new();
         for e in edges {
-            for (slot, (n, _)) in e.numbers.iter().enumerate() {
+            for slot in 0..e.numbers.len() {
                 shifts
                     .entry((&e.pattern, slot))
                     .or_default()
-                    .entry(n - e.page as i64)
+                    .entry(e.shift(slot))
                     .or_default()
                     .insert(e.page);
             }
@@ -238,45 +347,50 @@ pub(super) fn running(
             }
         }
     }
-    let mut keys: [Vec<(String, Numbers)>; 2] = Default::default();
+    let mut keys: [Vec<(String, Numbers, Paged)>; 2] = Default::default();
     let mut on_pages: [HashMap<String, HashSet<usize>>; 2] = Default::default();
     for (side, edges) in edges.iter().enumerate() {
         let pages = [old.len(), new.len()][side] as i64;
         for e in edges {
-            let is_page = |slot: usize, n: i64| {
+            let is_page = |slot: usize| {
                 let place = (e.pattern.as_str(), slot);
-                steady[side]
-                    .get(&place)
-                    .is_some_and(|s| n - e.page as i64 == *s)
-                    || (counted.contains(&place) && n == e.page as i64 + 1)
+                let shift = e.shift(slot);
+                let grows = steady[side].get(&place) == Some(&shift)
+                    || (counted.contains(&place) && shift == 1);
+                grows && e.may_be_page(slot, pages)
             };
-            let numbers = e.numbers.iter().enumerate();
-            let numbers = numbers.filter(|(i, n)| is_page(*i, n.0));
-            let numbers: Numbers = numbers
-                .map(|(_, (n, _))| (*n, n - e.page as i64))
-                .collect();
+            let mut numbers = Numbers::new();
+            let mut paged = Paged::new();
             let mut key = e.pattern.clone();
-            for (slot, (n, id)) in e.numbers.iter().enumerate() {
+            for (slot, n) in e.numbers.iter().enumerate() {
                 key.push('\u{1}');
-                if is_page(slot, *n) {
+                let last = |of: usize| pages - 1 + e.shift(of);
+                let is_total = || {
+                    let of = slot.checked_sub(1).filter(|of| n.is_total && is_page(*of));
+                    of.is_some_and(|of| n.value == pages || n.value == last(of))
+                };
+                if is_page(slot) {
                     key.push('p');
-                } else if !numbers.is_empty() && *n == pages {
+                    numbers.push((n.value, e.shift(slot)));
+                } else if is_total() {
                     key.push('n');
                 } else {
-                    key.push_str(words.name(*id));
+                    key.push_str(words.name(n.id));
+                    continue;
                 }
+                paged.push((n.range.clone(), n.id));
             }
             on_pages[side]
                 .entry(key.clone())
                 .or_default()
                 .insert(e.page);
-            keys[side].push((key, numbers));
+            keys[side].push((key, numbers, paged));
         }
     }
     let mut found = [vec![Vec::new(); old.len()], vec![Vec::new(); new.len()]];
     for (side, edges) in edges.iter().enumerate() {
         let pages = [old, new][side];
-        for (e, (key, numbers)) in edges.iter().zip(&keys[side]) {
+        for (e, (key, numbers, paged)) in edges.iter().zip(&keys[side]) {
             let least = if numbers.is_empty() { 3 } else { 2 };
             if !on_pages
                 .iter()
@@ -298,6 +412,7 @@ pub(super) fn running(
                 range: all[0].range.start..all[all.len() - 1].range.end,
                 text,
                 numbers: numbers.clone(),
+                paged: paged.clone(),
             });
         }
     }
@@ -314,12 +429,23 @@ fn edges(words: &Words, pages: &[PageWords]) -> Vec<Edge> {
             }
             let mut pattern = String::new();
             let mut numbers = Vec::new();
-            for w in &all.words[line.clone()] {
+            let line_words = &all.words[line.clone()];
+            let names: Vec<&str> = line_words.iter().map(|w| words.name(w.id)).collect();
+            for (i, w) in line_words.iter().enumerate() {
                 pattern.push(' ');
                 match number(words.name(w.id)) {
-                    Some(n) => {
+                    Some(value) => {
                         pattern.push('\u{1}');
-                        numbers.push((n, w.id));
+                        let is_total = i >= 2
+                            && number(names[i - 2]).is_some()
+                            && OF.contains(&names[i - 1].to_lowercase().as_str());
+                        numbers.push(Number {
+                            value,
+                            id: w.id,
+                            range: w.range.clone(),
+                            before: before(&names[..i]),
+                            is_total,
+                        });
                     }
                     None => pattern.push_str(words.name(w.id)),
                 }
