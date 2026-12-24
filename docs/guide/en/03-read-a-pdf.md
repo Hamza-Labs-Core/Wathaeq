@@ -34,12 +34,14 @@ Click **Page layout** to choose how pages are shown:
 
 ## Copy text
 
-1. Drag over the text to select it.
+1. Drag over the text to select it. You can drag on into the next pages.
 2. Press <kbd>Ctrl+C</kbd> or click **Copy**. The text goes to the clipboard as plain text.
 
 Check the text after you paste it. Some Arabic words can come out with their letters in the wrong order, an amount such as "250 USD" can come out as "USD 250", and on a page with columns the lines of the columns can be mixed.
 
-Press <kbd>Ctrl+A</kbd> to select all the text of the page.
+For a longer text, click where it begins, scroll to the end and click there while you hold <kbd>Shift</kbd>.
+
+Press <kbd>Ctrl+A</kbd> to select all the text of the page. Press it again to select the text of every page. A long document can take a while to copy, and you can keep reading.
 
 ## Follow a link
 

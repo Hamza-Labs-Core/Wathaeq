@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { CheckBox } from "std-widgets.slint";
-import { Tokens, IconButton, IconLabelButton, AppIcons } from "@maktab-kit/kit.slint";
+import { Tokens, Icon, IconButton, IconLabelButton, AppIcons } from "@maktab-kit/kit.slint";
 
 // Things side by side: from the left in English, from the right in Arabic.
 export component Across inherits FlexboxLayout {
@@ -45,15 +44,63 @@ export component TickLine inherits Across {
     callback reveal();
     forward-focus: box;
     spacing: 10px;
+
+    function flip() {
+        if root.enabled {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+
     VerticalLayout {
         alignment: center;
-        box := CheckBox {
+        box := FocusScope {
             width: 18px;
+            height: 18px;
             enabled: root.enabled;
-            checked <=> root.checked;
+            accessible-role: checkbox;
+            accessible-checkable: true;
+            accessible-checked: root.checked;
+            accessible-enabled: root.enabled;
             accessible-label: root.text;
-            toggled => { root.toggled(); }
+            accessible-action-default => { root.flip(); }
             changed has-focus => { if self.has-focus { root.reveal(); } }
+            key-pressed(e) => {
+                if e.text == Key.Space || e.text == Key.Return {
+                    root.flip();
+                    return accept;
+                }
+                return reject;
+            }
+            Rectangle {
+                border-radius: 4px;
+                border-width: root.checked ? 0px : 1px;
+                border-color: Tokens.ink-muted;
+                background: root.checked ? Tokens.accent : transparent;
+                opacity: root.enabled ? 1 : 0.4;
+                if root.checked: Icon {
+                    width: 14px;
+                    height: 14px;
+                    icon: AppIcons.check;
+                    color: Tokens.on-accent;
+                }
+            }
+            if box.has-focus: Rectangle {
+                x: -2px;
+                y: -2px;
+                width: parent.width + 4px;
+                height: parent.height + 4px;
+                border-radius: 6px;
+                border-width: 2px;
+                border-color: Tokens.focus;
+            }
+            TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    box.focus();
+                    root.flip();
+                }
+            }
         }
     }
     Rectangle {
@@ -73,8 +120,7 @@ export component TickLine inherits Across {
             enabled: root.enabled;
             clicked => {
                 box.focus();
-                root.checked = !root.checked;
-                root.toggled();
+                root.flip();
             }
         }
     }

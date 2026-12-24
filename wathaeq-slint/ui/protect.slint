@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // Passwords for the files saved from this window.
-import { LineEdit, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Tokens, IconButton, IconLabelButton, AppIcons } from "@maktab-kit/kit.slint";
 import { Across, TickLine } from "across.slint";
+import { Secret } from "secret.slint";
 
 export global Protecting {
     // Files can be saved from here.
@@ -49,19 +50,6 @@ component Heading inherits Text {
     color: Tokens.ink-body;
     wrap: word-wrap;
     horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-}
-
-component Secret inherits LineEdit {
-    height: 30px;
-    horizontal-stretch: 1;
-    preferred-width: 0px;
-    min-width: 60px;
-    input-type: InputType.password;
-    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-    // It got the keyboard, so it has to be in view.
-    callback reveal();
-    edited => { Protecting.problem = ""; }
-    changed has-focus => { if self.has-focus { self.reveal(); } }
 }
 
 export component ProtectPanel inherits Rectangle {
@@ -160,24 +148,29 @@ export component ProtectPanel inherits Rectangle {
                         }
                     }
                     Heading { text: root.rtl ? "كلمة المرور لفتح الملف" : "Password to open the file"; }
-                    Across {
-                        spacing: 8px;
-                        Secret {
-                            enabled: root.enabled;
-                            text <=> Protecting.password;
-                            placeholder-text: root.rtl ? "كلمة المرور" : "Password";
-                            accessible-label: root.rtl ? "كلمة المرور لفتح الملف" : "Password to open the file";
-                            init => { self.focus(); }
-                            accepted => { Protecting.apply(); }
-                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
-                        }
-                        Secret {
-                            enabled: root.enabled;
-                            text <=> Protecting.password-again;
-                            placeholder-text: root.rtl ? "مرة أخرى" : "Again";
-                            accessible-label: root.rtl ? "كلمة المرور لفتح الملف مرة أخرى" : "Password to open the file, again";
-                            accepted => { Protecting.apply(); }
-                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                    Rectangle {
+                        height: 30px;
+                        Across {
+                            spacing: 8px;
+                            Secret {
+                                enabled: root.enabled;
+                                text <=> Protecting.password;
+                                placeholder-text: root.rtl ? "كلمة المرور" : "Password";
+                                label: root.rtl ? "كلمة المرور لفتح الملف" : "Password to open the file";
+                                init => { self.focus(); }
+                                accepted => { Protecting.apply(); }
+                                edited => { Protecting.problem = ""; }
+                                reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                            }
+                            Secret {
+                                enabled: root.enabled;
+                                text <=> Protecting.password-again;
+                                placeholder-text: root.rtl ? "مرة أخرى" : "Again";
+                                label: root.rtl ? "كلمة المرور لفتح الملف مرة أخرى" : "Password to open the file, again";
+                                accepted => { Protecting.apply(); }
+                                edited => { Protecting.problem = ""; }
+                                reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                            }
                         }
                     }
                     if Protecting.may-be-refused(Protecting.password): RefusedNote { }
@@ -211,23 +204,28 @@ export component ProtectPanel inherits Rectangle {
                             ? "كلمة مرور أخرى لرفع هذه القيود. قد لا تلتزم بعض التطبيقات بالقيود."
                             : "Another password, to lift these limits. Some apps don't follow the limits.";
                     }
-                    if Protecting.limits: Across {
-                        spacing: 8px;
-                        Secret {
-                            enabled: root.enabled;
-                            text <=> Protecting.owner;
-                            placeholder-text: root.rtl ? "كلمة المرور" : "Password";
-                            accessible-label: root.rtl ? "كلمة المرور لرفع القيود" : "Password to lift the limits";
-                            accepted => { Protecting.apply(); }
-                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
-                        }
-                        Secret {
-                            enabled: root.enabled;
-                            text <=> Protecting.owner-again;
-                            placeholder-text: root.rtl ? "مرة أخرى" : "Again";
-                            accessible-label: root.rtl ? "كلمة المرور لرفع القيود مرة أخرى" : "Password to lift the limits, again";
-                            accepted => { Protecting.apply(); }
-                            reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                    if Protecting.limits: Rectangle {
+                        height: 30px;
+                        Across {
+                            spacing: 8px;
+                            Secret {
+                                enabled: root.enabled;
+                                text <=> Protecting.owner;
+                                placeholder-text: root.rtl ? "كلمة المرور" : "Password";
+                                label: root.rtl ? "كلمة المرور لرفع القيود" : "Password to lift the limits";
+                                accepted => { Protecting.apply(); }
+                                edited => { Protecting.problem = ""; }
+                                reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                            }
+                            Secret {
+                                enabled: root.enabled;
+                                text <=> Protecting.owner-again;
+                                placeholder-text: root.rtl ? "مرة أخرى" : "Again";
+                                label: root.rtl ? "كلمة المرور لرفع القيود مرة أخرى" : "Password to lift the limits, again";
+                                accepted => { Protecting.apply(); }
+                                edited => { Protecting.problem = ""; }
+                                reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
+                            }
                         }
                     }
                     if Protecting.limits && Protecting.may-be-refused(Protecting.owner): RefusedNote { }
