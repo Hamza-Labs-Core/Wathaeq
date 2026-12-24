@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: MPL-2.0
+//! What changed between two files: the words in reading order, whatever page they moved to, and
+//! for pages without words which ones belong together, so that their pictures can be compared.
+
+mod align;
+mod words;
+
+use crate::document::Rect;
+use crate::text::PageText;
+use align::Run;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use words::{Line, Word, Words};
+
+/// More of the changed words than this many letters is not kept in [`Part::text`].
+const MOST_TEXT: usize = 400;
+
+/// A stretch of the text of one page, as a byte range of [`PageText::text`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub page: usize,
+    pub range: Range<usize>,
+}
+
+/// One change as it is in one of the files.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Part {
+    /// Where to look: at the change, or where it would be.
+    pub page: usize,
+    pub byte: usize,
+    /// The words. Empty when there is nothing of it in this file.
+    pub spots: Vec<Spot>,
+    /// Areas of a page that look different, in page points.
+    pub areas: Vec<(usize, Rect)>,
+    /// The words, shortened when there are many.
+    pub text: String,
+}
+
+impl Part {
+    fn is_empty(&self) -> bool {
+        self.spots.is_empty() && self.areas.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub old: Part,
+    pub new: Part,
+    /// Found by comparing pictures of the pages, not their words.
+    pub picture: bool,
+}
+
+impl Change {
+    pub fn kind(&self) -> ChangeKind {
+        match (self.old.is_empty(), self.new.is_empty()) {
+            (true, false) => ChangeKind::Added,
+            (false, true) => ChangeKind::Removed,
+            _ => ChangeKind::Changed,
+        }
+    }
+}
+
+/// Pages without words between two pages that belong together.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wordless {
+    pub old: Vec<usize>,
+    pub new: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Comparison {
+    /// In the order of the new file.
+    pub changes: Vec<Change>,
+    /// The page of the new file that has most words of a page of the old one. Both rise.
+    pub pairs: Vec<(usize, usize)>,
+    /// Pages to compare as pictures, see [`pair_by_look`].
+    pub wordless: Vec<Wordless>,
+}
+
+/// Takes the pages of both files and finds what changed.
+#[derive(Default)]
+pub struct Comparer {
+    words: Words,
+    old: Vec<words::PageWords>,
+    new: Vec<words::PageWords>,
+}
+
+impl Comparer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add the next page of the old file.
+    pub fn add_old(&mut self, text: &PageText) {
+        let page = self.words.read(&text.text);
+        self.old.push(page);
+    }
+
+    /// Add the next page of the new file.
+    pub fn add_new(&mut self, text: &PageText) {
+        let page = self.words.read(&text.text);
+        self.new.push(page);
+    }
+
+    /// `None` when cancelled.
+    pub fn finish(mut self, cancel: &AtomicBool) -> Option<Comparison> {
+        let [old_lines, new_lines] = words::running(&mut self.words, &self.old, &self.new);
+        let old = Stream::new(&self.old, &old_lines);
+        let new = Stream::new(&self.new, &new_lines);
+        let runs = align::runs(&old.ids(), &new.ids(), cancel)?;
+        let pairs = pairs(&old, &new, &runs);
+        let mut changes = Vec::new();
+        for (a, b) in gaps(&old, &new, runs) {
+            if self.same_but_for_a_line_end(&old.words[a.clone()], &new.words[b.clone()]) {
+                continue;
+            }
+            changes.push(Change {
+                old: self.part(&old, a),
+                new: self.part(&new, b),
+                picture: false,
+            });
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut found = Comparison {
+            wordless: wordless(&old, &new, &pairs),
+            changes,
+            pairs,
+        };
+        for change in running_changes(&self.words, &old_lines, &new_lines, &found.pairs) {
+            found.insert(change);
+        }
+        Some(found)
+    }
+
+    /// Is it one word, broken at the end of a line in only one of the files?
+    fn same_but_for_a_line_end(&self, old: &[Placed], new: &[Placed]) -> bool {
+        // Longer ones are more than a broken word.
+        if old.is_empty() || new.is_empty() || old.len() + new.len() > 64 {
+            return false;
+        }
+        let joined = |words: &[Placed], keep: bool| {
+            let mut all = String::new();
+            let mut breaks = false;
+            for (i, w) in words.iter().enumerate() {
+                if w.word.breaks {
+                    breaks = true;
+                    if keep {
+                        all.push('-');
+                    }
+                    continue;
+                }
+                let after_break = i > 0 && words[i - 1].word.breaks;
+                if i > 0 && w.word.spaced && !after_break {
+                    all.push(' ');
+                }
+                all.push_str(self.words.name(w.word.id));
+            }
+            (all, breaks)
+        };
+        let ((a, x), (b, y)) = (joined(old, false), joined(new, false));
+        if !x && !y {
+            return false;
+        }
+        a == b || joined(old, true).0 == joined(new, true).0
+    }
+
+    fn part(&self, stream: &Stream, range: Range<usize>) -> Part {
+        let words = &stream.words[range.clone()];
+        let mut part = Part::default();
+        let mut letters = 0;
+        for (i, w) in words.iter().enumerate() {
+            match part.spots.last_mut() {
+                Some(last) if last.page == w.page => last.range.end = w.word.range.end,
+                _ => part.spots.push(Spot {
+                    page: w.page,
+                    range: w.word.range.clone(),
+                }),
+            }
+            let name = self.words.name(w.word.id);
+            if letters <= MOST_TEXT {
+                if i > 0 && w.word.spaced {
+                    part.text.push(' ');
+                }
+                part.text.push_str(name);
+                letters += name.chars().count() + 1;
+                if letters > MOST_TEXT {
+                    part.text.push('…');
+                }
+            }
+        }
+        if let Some(first) = part.spots.first() {
+            (part.page, part.byte) = (first.page, first.range.start);
+        } else if let Some(before) = range.start.checked_sub(1).and_then(|i| stream.words.get(i)) {
+            (part.page, part.byte) = (before.page, before.word.range.end);
+        } else if let Some(next) = stream.words.get(range.start) {
+            (part.page, part.byte) = (next.page, next.word.range.start);
+        }
+        part
+    }
+}
+
+impl Comparison {
+    /// Add what comparing the pictures of two pages gave. A page that is only in one of the files
+    /// has no partner. Nothing is added when the pages look the same.
+    pub fn add_picture(
+        &mut self,
+        old: Option<(usize, Vec<Rect>)>,
+        new: Option<(usize, Vec<Rect>)>,
+    ) {
+        let place = |pages: &[(usize, usize)], page: usize| {
+            // Beside the last page before it that has a partner.
+            pages
+                .iter()
+                .take_while(|p| p.0 < page)
+                .last()
+                .map_or(0, |p| p.1)
+        };
+        let back: Vec<(usize, usize)> = self.pairs.iter().map(|p| (p.1, p.0)).collect();
+        let part = |found: Option<(usize, Vec<Rect>)>, or: usize| match found {
+            Some((page, areas)) => Part {
+                page,
+                areas: areas.into_iter().map(|r| (page, r)).collect(),
+                ..Part::default()
+            },
+            None => Part {
+                page: or,
+                ..Part::default()
+            },
+        };
+        let old_page = old.as_ref().map(|p| p.0);
+        let new_page = new.as_ref().map(|p| p.0);
+        let change = Change {
+            old: part(old, new_page.map_or(0, |p| place(&back, p))),
+            new: part(new, old_page.map_or(0, |p| place(&self.pairs, p))),
+            picture: true,
+        };
+        if !(change.old.is_empty() && change.new.is_empty()) {
+            self.insert(change);
+        }
+    }
+
+    fn insert(&mut self, change: Change) {
+        let key = |c: &Change| (c.new.page, c.new.byte, c.old.page, c.old.byte);
+        let at = self.changes.partition_point(|c| key(c) <= key(&change));
+        self.changes.insert(at, change);
+    }
+}
+
+/// Which pages of `old` and `new` belong together, in order. `alike` says how much two pages look
+/// the same, from 0 to 1. A page without a partner is there alone.
+pub fn pair_by_look(
+    pages: &Wordless,
+    mut alike: impl FnMut(usize, usize) -> f32,
+) -> Vec<(Option<usize>, Option<usize>)> {
+    let (old, new) = (&pages.old, &pages.new);
+    let wide = new.len() + 1;
+    let mut looks = vec![0f32; old.len() * new.len()];
+    for (i, &a) in old.iter().enumerate() {
+        for (j, &b) in new.iter().enumerate() {
+            looks[i * new.len() + j] = alike(a, b);
+        }
+    }
+    // Pages that share hardly anything belong together only when nothing else is left.
+    let score = |i: usize, j: usize| {
+        let look = looks[i * new.len() + j];
+        if look >= 0.5 {
+            look
+        } else {
+            0.0
+        }
+    };
+    let mut best = vec![0f32; (old.len() + 1) * wide];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            best[i * wide + j] = (score(i, j) + best[(i + 1) * wide + j + 1])
+                .max(best[(i + 1) * wide + j])
+                .max(best[i * wide + j + 1]);
+        }
+    }
+    let mut found = Vec::new();
+    let (mut lone_old, mut lone_new) = (Vec::new(), Vec::new());
+    let mut close = |lone_old: &mut Vec<usize>, lone_new: &mut Vec<usize>| {
+        // As many here as there: each was changed a lot.
+        if lone_old.len() == lone_new.len() {
+            found.extend(
+                lone_old
+                    .drain(..)
+                    .zip(lone_new.drain(..))
+                    .map(|(a, b)| (Some(a), Some(b))),
+            );
+        } else {
+            found.extend(lone_old.drain(..).map(|a| (Some(a), None)));
+            found.extend(lone_new.drain(..).map(|b| (None, Some(b))));
+        }
+        found.len()
+    };
+    let mut partners = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() {
+            let here = best[i * wide + j];
+            if score(i, j) > 0.0 && score(i, j) + best[(i + 1) * wide + j + 1] >= here {
+                let at = close(&mut lone_old, &mut lone_new);
+                partners.push((at + partners.len(), (Some(old[i]), Some(new[j]))));
+                (i, j) = (i + 1, j + 1);
+                continue;
+            }
+            if best[(i + 1) * wide + j] >= here {
+                lone_old.push(old[i]);
+                i += 1;
+            } else {
+                lone_new.push(new[j]);
+                j += 1;
+            }
+        } else if i < old.len() {
+            lone_old.push(old[i]);
+            i += 1;
+        } else {
+            lone_new.push(new[j]);
+            j += 1;
+        }
+    }
+    close(&mut lone_old, &mut lone_new);
+    for (at, pair) in partners {
+        found.insert(at, pair);
+    }
+    found
+}
+
+struct Placed<'a> {
+    page: usize,
+    word: &'a Word,
+}
+
+/// The words of a file one after the other, without its headers and footers.
+struct Stream<'a> {
+    words: Vec<Placed<'a>>,
+    /// Pages without a word.
+    empty: Vec<usize>,
+}
+
+impl<'a> Stream<'a> {
+    fn new(pages: &'a [words::PageWords], running: &[Vec<Line>]) -> Self {
+        let mut words = Vec::new();
+        let mut empty = Vec::new();
+        for (page, (all, lines)) in pages.iter().zip(running).enumerate() {
+            if all.words.is_empty() {
+                empty.push(page);
+            }
+            let left_out = |i: usize| lines.iter().any(|l| l.words.contains(&i));
+            words.extend(
+                all.words
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !left_out(*i))
+                    .map(|(_, word)| Placed { page, word }),
+            );
+        }
+        Self { words, empty }
+    }
+
+    fn ids(&self) -> Vec<u32> {
+        self.words.iter().map(|w| w.word.id).collect()
+    }
+}
+
+/// What lies between the runs. One or two equal words between larger changes belong to the change,
+/// so that a new sentence is one change and not five.
+fn gaps(old: &Stream, new: &Stream, runs: Vec<Run>) -> Vec<(Range<usize>, Range<usize>)> {
+    let mut found: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    let end = Run {
+        old: old.words.len(),
+        new: new.words.len(),
+        len: 0,
+    };
+    for run in runs.into_iter().chain([end]) {
+        if run.old > i || run.new > j {
+            let gap = (i..run.old, j..run.new);
+            match found.last_mut() {
+                Some(last) if belongs(last, &gap) => {
+                    last.0.end = gap.0.end;
+                    last.1.end = gap.1.end;
+                }
+                _ => found.push(gap),
+            }
+        }
+        (i, j) = (run.old + run.len, run.new + run.len);
+    }
+    found
+}
+
+fn belongs(last: &(Range<usize>, Range<usize>), next: &(Range<usize>, Range<usize>)) -> bool {
+    let between = next.0.start - last.0.end;
+    let size = |g: &(Range<usize>, Range<usize>)| g.0.len().max(g.1.len());
+    between <= 2 && size(last) > between && size(next) > between
+}
+
+/// Which pages have most words in common. Each page at most once, and in order.
+fn pairs(old: &Stream, new: &Stream, runs: &[Run]) -> Vec<(usize, usize)> {
+    let mut shared: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for run in runs {
+        for k in 0..run.len {
+            let pages = (old.words[run.old + k].page, new.words[run.new + k].page);
+            *shared.entry(pages).or_default() += 1;
+        }
+    }
+    let best = |side: fn(&(usize, usize)) -> usize| {
+        let mut best: HashMap<usize, (usize, (usize, usize))> = HashMap::new();
+        for (pages, count) in &shared {
+            let entry = best.entry(side(pages)).or_insert((0, *pages));
+            if *count > entry.0 {
+                *entry = (*count, *pages);
+            }
+        }
+        best
+    };
+    let (of_old, of_new) = (best(|p| p.0), best(|p| p.1));
+    let both: Vec<(usize, usize)> = shared
+        .keys()
+        .filter(|p| of_old[&p.0].1 == **p && of_new[&p.1].1 == **p)
+        .copied()
+        .collect();
+    align::in_order(&both)
+}
+
+fn wordless(old: &Stream, new: &Stream, pairs: &[(usize, usize)]) -> Vec<Wordless> {
+    let mut found: BTreeMap<usize, Wordless> = BTreeMap::new();
+    for &page in &old.empty {
+        let gap = pairs.partition_point(|p| p.0 < page);
+        found.entry(gap).or_default().old.push(page);
+    }
+    for &page in &new.empty {
+        let gap = pairs.partition_point(|p| p.1 < page);
+        found.entry(gap).or_default().new.push(page);
+    }
+    found.into_values().collect()
+}
+
+/// Headers and footers that a page has in one file and its partner doesn't. The same change on many
+/// pages is one change.
+fn running_changes(
+    words: &Words,
+    old: &[Vec<Line>],
+    new: &[Vec<Line>],
+    pairs: &[(usize, usize)],
+) -> Vec<Change> {
+    let mut found: BTreeMap<(Vec<&str>, Vec<&str>), Change> = BTreeMap::new();
+    for &(a, b) in pairs {
+        let keys = |lines: &'_ [Line]| -> HashSet<u32> { lines.iter().map(|l| l.key).collect() };
+        let (in_old, in_new) = (keys(&old[a]), keys(&new[b]));
+        let gone: Vec<&Line> = old[a].iter().filter(|l| !in_new.contains(&l.key)).collect();
+        let come: Vec<&Line> = new[b].iter().filter(|l| !in_old.contains(&l.key)).collect();
+        if gone.is_empty() && come.is_empty() {
+            continue;
+        }
+        let names = |lines: &[&Line]| lines.iter().map(|l| words.name(l.key)).collect::<Vec<_>>();
+        let part = |lines: &[&Line], page: usize| Part {
+            page,
+            byte: lines.first().map_or(0, |l| l.range.start),
+            text: lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            ..Part::default()
+        };
+        let change = found
+            .entry((names(&gone), names(&come)))
+            .or_insert_with(|| Change {
+                old: part(&gone, a),
+                new: part(&come, b),
+                picture: false,
+            });
+        let spots = |lines: &[&Line], page: usize| {
+            lines
+                .iter()
+                .map(|l| Spot {
+                    page,
+                    range: l.range.clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+        change.old.spots.extend(spots(&gone, a));
+        change.new.spots.extend(spots(&come, b));
+    }
+    found.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests;

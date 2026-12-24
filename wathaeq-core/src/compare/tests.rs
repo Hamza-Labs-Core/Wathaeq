@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: MPL-2.0
+use super::*;
+
+fn page(text: &str) -> PageText {
+    PageText {
+        text: text.into(),
+        ..PageText::default()
+    }
+}
+
+fn compare(old: &[&str], new: &[&str]) -> Comparison {
+    let mut all = Comparer::new();
+    old.iter().for_each(|t| all.add_old(&page(t)));
+    new.iter().for_each(|t| all.add_new(&page(t)));
+    let found = all.finish(&AtomicBool::new(false)).unwrap();
+    for change in &found.changes {
+        for (part, pages) in [(&change.old, old), (&change.new, new)] {
+            assert!(part.byte <= pages.get(part.page).map_or(0, |t| t.len()));
+            for spot in &part.spots {
+                let words = &pages[spot.page][spot.range.clone()];
+                assert_eq!(words, words.trim(), "whole words");
+                assert!(!words.is_empty());
+            }
+        }
+    }
+    found
+}
+
+/// Kind, old words and new words of each change.
+fn changes(old: &[&str], new: &[&str]) -> Vec<(ChangeKind, String, String)> {
+    compare(old, new)
+        .changes
+        .into_iter()
+        .map(|c| (c.kind(), c.old.text, c.new.text))
+        .collect()
+}
+
+fn changed(old: &str, new: &str) -> (ChangeKind, String, String) {
+    (ChangeKind::Changed, old.into(), new.into())
+}
+
+/// A page of words that are on no other page.
+fn body(n: usize) -> String {
+    (0..60)
+        .map(|i| format!("w{n}x{i}{}", if i % 10 == 9 { "\n" } else { " " }))
+        .collect()
+}
+
+#[test]
+fn words_that_changed() {
+    assert_eq!(
+        changes(
+            &["The rent is 1,250.00 per month, payable in 30 days."],
+            &["The rent is 1,300.00 per month, payable in 45 days."],
+        ),
+        [changed("1,250.00", "1,300.00"), changed("30", "45")]
+    );
+    assert_eq!(changes(&["a b c"], &["a  b\nc"]), []);
+    assert_eq!(
+        changes(&["one two three"], &["one three"]),
+        [(ChangeKind::Removed, "two".into(), String::new())]
+    );
+    assert_eq!(
+        changes(&["one three."], &["one two three"]),
+        [
+            (ChangeKind::Added, String::new(), "two".into()),
+            (ChangeKind::Removed, ".".into(), String::new())
+        ]
+    );
+    assert_eq!(changes(&[], &[]), []);
+    assert_eq!(changes(&["Not"], &["not"]), [changed("Not", "not")]);
+}
+
+#[test]
+fn a_new_sentence_is_one_change() {
+    let found = changes(
+        &["Before that. The tenant pays the gas and all the water himself. After that."],
+        &["Before that. The landlord covers the heating bill plus the cleaning costs. After that."],
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, ChangeKind::Changed);
+}
+
+#[test]
+fn arabic_words() {
+    let old = "يدفع المستأجر الإيجار خلال ٣٠ يومًا من تاريخ العقد.";
+    let new = "يدفع المستأجر الإيجار خلال ٤٥ يومًا من تاريخ العقد.";
+    let found = compare(&[old], &[new]);
+    assert_eq!(found.changes.len(), 1);
+    let change = &found.changes[0];
+    assert_eq!(
+        (change.old.text.as_str(), change.new.text.as_str()),
+        ("٣٠", "٤٥")
+    );
+    assert_eq!(&new[change.new.spots[0].range.clone()], "٤٥");
+    // Longer strokes, joined letter forms and signs without a shape are no change.
+    assert_eq!(
+        changes(&["محمد سلام"], &["محـــمد \u{200F}\u{FEB3}\u{FEFC}\u{FEE1}"]),
+        []
+    );
+    // Vowel marks are.
+    assert_eq!(changes(&["كتب"], &["كُتب"]).len(), 1);
+}
+
+#[test]
+fn a_page_more_changes_nothing_after_it() {
+    let pages: Vec<String> = (0..9)
+        .map(|n| format!("Contract\n{}Page {} of 9", body(n), n + 1))
+        .collect();
+    let mut more: Vec<String> = Vec::new();
+    for (i, n) in [0, 1, 2, 77, 3, 4, 5, 6, 7, 8].into_iter().enumerate() {
+        more.push(format!("Contract\n{}Page {} of 10", body(n), i + 1));
+    }
+    let strs = |v: &[String]| v.iter().map(|s| s.clone()).collect::<Vec<_>>();
+    let (a, b) = (strs(&pages), strs(&more));
+    let (a, b): (Vec<&str>, Vec<&str>) = (
+        a.iter().map(|s| s.as_str()).collect(),
+        b.iter().map(|s| s.as_str()).collect(),
+    );
+    let found = compare(&a, &b);
+    assert_eq!(found.changes.len(), 1);
+    let change = &found.changes[0];
+    assert_eq!(change.kind(), ChangeKind::Added);
+    assert_eq!(change.new.spots.len(), 1);
+    assert_eq!((change.new.page, change.old.page), (3, 2));
+    assert!(change.new.text.ends_with('…'));
+    assert_eq!(found.pairs[2], (2, 2));
+    assert_eq!(found.pairs[3], (3, 4));
+    // The other way round.
+    let found = compare(&b, &a);
+    assert_eq!(found.changes.len(), 1);
+    assert_eq!(found.changes[0].kind(), ChangeKind::Removed);
+}
+
+#[test]
+fn text_that_moved_to_the_next_page_did_not_change() {
+    let (a, b, c) = (body(1), body(2), body(3));
+    let one = format!("{a}{b}\n1");
+    let two = format!("{c}\n2");
+    let first = format!("{a}\n1");
+    let second = format!("{b}{c}\n2");
+    assert_eq!(changes(&[&one, &two], &[&first, &second]), []);
+}
+
+#[test]
+fn a_footer_that_changed_on_every_page_is_one_change() {
+    let old: Vec<String> = (0..5)
+        .map(|n| format!("{}Draft {}", body(n), n + 1))
+        .collect();
+    let new: Vec<String> = (0..5)
+        .map(|n| format!("{}Final {}", body(n), n + 1))
+        .collect();
+    let a: Vec<&str> = old.iter().map(|s| s.as_str()).collect();
+    let mut b: Vec<&str> = new.iter().map(|s| s.as_str()).collect();
+    let found = compare(&a, &b);
+    assert_eq!(found.changes.len(), 1);
+    assert_eq!(found.changes[0].old.text, "Draft 1");
+    assert_eq!(found.changes[0].new.spots.len(), 5);
+    // It is missing on one page only.
+    b.clone_from(&a);
+    let bare = body(3);
+    b[3] = &bare;
+    let found = compare(&a, &b);
+    assert_eq!(found.changes.len(), 1);
+    assert_eq!(found.changes[0].kind(), ChangeKind::Removed);
+    assert_eq!(found.changes[0].old.spots[0].page, 3);
+}
+
+#[test]
+fn a_number_in_a_footer_that_is_no_page_number_counts() {
+    let old: Vec<String> = (0..4).map(|n| format!("{}Total 500", body(n))).collect();
+    let mut new = old.clone();
+    new[2] = format!("{}Total 600", body(2));
+    let a: Vec<&str> = old.iter().map(|s| s.as_str()).collect();
+    let b: Vec<&str> = new.iter().map(|s| s.as_str()).collect();
+    let found = compare(&a, &b);
+    assert!(!found.changes.is_empty());
+    assert!(found.changes.iter().any(|c| c.new.text.contains("600")));
+}
+
+#[test]
+fn a_word_broken_at_the_end_of_a_line_is_the_same() {
+    assert_eq!(
+        changes(&["an impor-\ntant point"], &["an important point"]),
+        []
+    );
+    assert_eq!(
+        changes(&["a well-known point"], &["a well-\nknown point"]),
+        []
+    );
+    assert_eq!(changes(&["it is now here"], &["it is nowhere"]).len(), 1);
+}
+
+#[test]
+fn pages_without_words_are_left_for_their_pictures() {
+    let (a, b) = (body(1), body(2));
+    let mut found = compare(&["", &a, "", "", &b], &[&a, "", &b, ""]);
+    assert_eq!(found.changes, []);
+    let page = |old: &[usize], new: &[usize]| Wordless {
+        old: old.to_vec(),
+        new: new.to_vec(),
+    };
+    assert_eq!(
+        found.wordless,
+        [page(&[0], &[]), page(&[2, 3], &[1]), page(&[], &[3])]
+    );
+
+    let look = |a: usize, _: usize| if a == 3 { 0.9 } else { 0.2 };
+    assert_eq!(
+        pair_by_look(&found.wordless[1], look),
+        [(Some(2), None), (Some(3), Some(1))]
+    );
+
+    let area = Rect {
+        x: 1.,
+        y: 2.,
+        w: 3.,
+        h: 4.,
+    };
+    found.add_picture(Some((2, vec![area])), None);
+    found.add_picture(None, Some((3, vec![area])));
+    found.add_picture(Some((3, vec![])), Some((1, vec![])));
+    assert_eq!(found.changes.len(), 2);
+    assert_eq!(found.changes[0].kind(), ChangeKind::Removed);
+    assert_eq!(
+        (found.changes[0].old.page, found.changes[0].new.page),
+        (2, 0)
+    );
+    assert_eq!(
+        (found.changes[1].old.page, found.changes[1].new.page),
+        (4, 3)
+    );
+}
+
+#[test]
+fn pictures_that_were_all_changed_stay_beside_each_other() {
+    let pages = Wordless {
+        old: vec![0, 1, 2],
+        new: vec![0, 1, 2],
+    };
+    assert_eq!(
+        pair_by_look(&pages, |a, b| if a == b && a != 1 { 1.0 } else { 0.0 }),
+        [(Some(0), Some(0)), (Some(1), Some(1)), (Some(2), Some(2))]
+    );
+    assert_eq!(pair_by_look(&Wordless::default(), |_, _| 1.0), []);
+}
+
+#[test]
+fn cancelled() {
+    let mut all = Comparer::new();
+    all.add_old(&page("a"));
+    all.add_new(&page("b"));
+    assert!(all.finish(&AtomicBool::new(true)).is_none());
+}

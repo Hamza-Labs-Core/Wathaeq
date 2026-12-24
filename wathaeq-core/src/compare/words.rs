@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The words of a page as they are compared, and the headers and footers of a file.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use unicode_normalization::char::is_combining_mark;
+use unicode_normalization::UnicodeNormalization;
+
+/// So many lines at the top and at the bottom can be a header or footer.
+const EDGE: usize = 2;
+
+#[derive(Clone, Debug)]
+pub(super) struct Word {
+    /// The same number means the same word.
+    pub(super) id: u32,
+    /// In the text of the page.
+    pub(super) range: Range<usize>,
+    /// There is a space or the end of a line before it.
+    pub(super) spaced: bool,
+    /// A hyphen at the end of a line.
+    pub(super) breaks: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PageWords {
+    pub(super) words: Vec<Word>,
+    /// The words of each line that has some.
+    pub(super) lines: Vec<Range<usize>>,
+}
+
+/// A header or footer.
+#[derive(Clone, Debug)]
+pub(super) struct Line {
+    /// The same number means the same line, whatever the page number in it is.
+    pub(super) key: u32,
+    /// Its words on the page.
+    pub(super) words: Range<usize>,
+    pub(super) range: Range<usize>,
+    pub(super) text: String,
+}
+
+/// Every word that was read, with a number.
+#[derive(Default)]
+pub(super) struct Words {
+    ids: HashMap<String, u32>,
+    names: Vec<String>,
+}
+
+impl Words {
+    pub(super) fn name(&self, id: u32) -> &str {
+        &self.names[id as usize]
+    }
+
+    fn id(&mut self, name: String) -> u32 {
+        if let Some(&id) = self.ids.get(&name) {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(name.clone());
+        self.ids.insert(name, id);
+        id
+    }
+
+    pub(super) fn read(&mut self, text: &str) -> PageWords {
+        let mut page = PageWords::default();
+        let mut line = 0;
+        let mut spaced = true;
+        let mut at = 0;
+        while let Some(c) = text[at..].chars().next() {
+            if c.is_whitespace() {
+                if c == '\n' && page.words.len() > line {
+                    page.lines.push(line..page.words.len());
+                    line = page.words.len();
+                }
+                spaced = true;
+                at += c.len_utf8();
+                continue;
+            }
+            let end = at + length(&text[at..]);
+            let name: String = text[at..end].nfkc().filter(|c| !unseen(*c)).collect();
+            if !name.is_empty() {
+                let breaks = matches!(name.as_str(), "-" | "\u{2010}")
+                    && !spaced
+                    && text[end..]
+                        .trim_start_matches([' ', '\r'])
+                        .starts_with('\n');
+                page.words.push(Word {
+                    id: self.id(name),
+                    range: at..end,
+                    spaced,
+                    breaks,
+                });
+                spaced = false;
+            }
+            at = end;
+        }
+        if page.words.len() > line {
+            page.lines.push(line..page.words.len());
+        }
+        page
+    }
+}
+
+/// Signs without a shape of their own, and the stroke that only makes an Arabic word longer.
+fn unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{0640}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+    )
+}
+
+/// Letters of a script that writes no spaces between words are words of their own.
+fn alone(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}'
+            | '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{3FFFF}'
+    )
+}
+
+/// How long the word is that `text` begins with, in bytes. A sign is a word of its own.
+fn length(text: &str) -> usize {
+    let mut chars = text.char_indices().peekable();
+    let Some((_, first)) = chars.next() else {
+        return 0;
+    };
+    let mut before = first;
+    let mut end = first.len_utf8();
+    let word = first.is_alphanumeric() || unseen(first) || first == '_';
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map(|n| n.1);
+        let goes_on = is_combining_mark(c)
+            || unseen(c)
+            || (word && !alone(before) && !alone(c) && (c.is_alphanumeric() || c == '_'))
+            || (matches!(c, '.' | ',' | '\u{066B}' | '\u{066C}')
+                && before.is_numeric()
+                && next.is_some_and(char::is_numeric))
+            || (matches!(c, '\'' | '\u{2019}')
+                && before.is_alphabetic()
+                && next.is_some_and(char::is_alphabetic));
+        if !goes_on {
+            break;
+        }
+        end = at + c.len_utf8();
+        if !unseen(c) && !is_combining_mark(c) {
+            before = c;
+        }
+    }
+    end
+}
+
+/// The number that a word is, in any digits.
+fn number(name: &str) -> Option<i64> {
+    if name.is_empty() || name.chars().count() > 9 {
+        return None;
+    }
+    name.chars().try_fold(0i64, |n, c| {
+        let digit = match c {
+            '0'..='9' => c as u32 - '0' as u32,
+            '\u{0660}'..='\u{0669}' => c as u32 - 0x0660,
+            '\u{06F0}'..='\u{06F9}' => c as u32 - 0x06F0,
+            _ => return None,
+        };
+        Some(n * 10 + i64::from(digit))
+    })
+}
+
+/// A line near the edge of a page.
+struct Edge {
+    page: usize,
+    words: Range<usize>,
+    /// Its text with a sign for each number.
+    pattern: String,
+    numbers: Vec<(i64, u32)>,
+}
+
+/// The lines at the top or bottom that a file has on several pages, for each page of both files.
+/// The page numbers in them count as the same.
+pub(super) fn running(
+    words: &mut Words,
+    old: &[PageWords],
+    new: &[PageWords],
+) -> [Vec<Vec<Line>>; 2] {
+    let edges = [edges(words, old), edges(words, new)];
+    // Which numbers of a line are page numbers: they grow with the page.
+    let mut steady: [HashMap<(&str, usize), i64>; 2] = Default::default();
+    let mut counted: HashSet<(&str, usize)> = HashSet::new();
+    for (side, edges) in edges.iter().enumerate() {
+        let mut shifts: HashMap<(&str, usize), HashMap<i64, HashSet<usize>>> = HashMap::new();
+        for e in edges {
+            for (slot, (n, _)) in e.numbers.iter().enumerate() {
+                shifts
+                    .entry((&e.pattern, slot))
+                    .or_default()
+                    .entry(n - e.page as i64)
+                    .or_default()
+                    .insert(e.page);
+            }
+        }
+        for (place, shifts) in shifts {
+            let most = shifts.iter().max_by_key(|(shift, on)| (on.len(), -**shift));
+            if let Some((shift, _)) = most.filter(|(_, on)| on.len() > 1) {
+                steady[side].insert(place, *shift);
+                counted.insert(place);
+            }
+        }
+    }
+    let mut keys: [Vec<(String, bool)>; 2] = Default::default();
+    let mut on_pages: [HashMap<String, HashSet<usize>>; 2] = Default::default();
+    for (side, edges) in edges.iter().enumerate() {
+        let pages = [old.len(), new.len()][side] as i64;
+        for e in edges {
+            let is_page = |slot: usize, n: i64| {
+                let place = (e.pattern.as_str(), slot);
+                steady[side]
+                    .get(&place)
+                    .is_some_and(|s| n - e.page as i64 == *s)
+                    || (counted.contains(&place) && n == e.page as i64 + 1)
+            };
+            let numbered = e.numbers.iter().enumerate().any(|(i, n)| is_page(i, n.0));
+            let mut key = e.pattern.clone();
+            for (slot, (n, id)) in e.numbers.iter().enumerate() {
+                key.push('\u{1}');
+                if is_page(slot, *n) {
+                    key.push('p');
+                } else if numbered && *n == pages {
+                    key.push('n');
+                } else {
+                    key.push_str(words.name(*id));
+                }
+            }
+            on_pages[side]
+                .entry(key.clone())
+                .or_default()
+                .insert(e.page);
+            keys[side].push((key, numbered));
+        }
+    }
+    let mut found = [vec![Vec::new(); old.len()], vec![Vec::new(); new.len()]];
+    for (side, edges) in edges.iter().enumerate() {
+        let pages = [old, new][side];
+        for (e, (key, numbered)) in edges.iter().zip(&keys[side]) {
+            let least = if *numbered { 2 } else { 3 };
+            if !on_pages
+                .iter()
+                .any(|on| on.get(key).is_some_and(|p| p.len() >= least))
+            {
+                continue;
+            }
+            let all = &pages[e.page].words[e.words.clone()];
+            let mut text = String::new();
+            for (i, w) in all.iter().enumerate() {
+                if i > 0 && w.spaced {
+                    text.push(' ');
+                }
+                text.push_str(words.name(w.id));
+            }
+            found[side][e.page].push(Line {
+                key: words.id(key.clone()),
+                words: e.words.clone(),
+                range: all[0].range.start..all[all.len() - 1].range.end,
+                text,
+            });
+        }
+    }
+    found
+}
+
+fn edges(words: &Words, pages: &[PageWords]) -> Vec<Edge> {
+    let mut found = Vec::new();
+    for (page, all) in pages.iter().enumerate() {
+        let count = all.lines.len();
+        for (i, line) in all.lines.iter().enumerate() {
+            if i >= EDGE && i + EDGE < count {
+                continue;
+            }
+            let mut pattern = String::new();
+            let mut numbers = Vec::new();
+            for w in &all.words[line.clone()] {
+                pattern.push(' ');
+                match number(words.name(w.id)) {
+                    Some(n) => {
+                        pattern.push('\u{1}');
+                        numbers.push((n, w.id));
+                    }
+                    None => pattern.push_str(words.name(w.id)),
+                }
+            }
+            found.push(Edge {
+                page,
+                words: line.clone(),
+                pattern,
+                numbers,
+            });
+        }
+    }
+    found
+}

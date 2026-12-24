@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod looks;
+
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{InterpreterSettings, InterpreterWarning};
 use hayro::kurbo::Affine;
