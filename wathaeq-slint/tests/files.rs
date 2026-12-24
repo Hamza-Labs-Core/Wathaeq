@@ -12,7 +12,7 @@ use slint::{
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
-    CloseQuestion, Dropping, Markup, Protecting, RecentFiles, TabSet, Tabs, ViewerWindow, Writing,
+    CloseQuestion, Comparing, Dropping, Markup, Protecting, RecentFiles, TabSet, Tabs, ViewerWindow, Writing,
 };
 #[cfg(feature = "winit")]
 use wathaeq_slint::Typing;
@@ -247,6 +247,9 @@ fn files_dropped_behind_a_question_are_left_alone() {
         ui.global::<RecentFiles>().set_missing("Gone.pdf".into());
         tabs.drag(Drag::Dropped(vec![new.clone()], there));
         ui.global::<RecentFiles>().set_missing("".into());
+        ui.global::<Comparing>().set_open(true);
+        tabs.drag(Drag::Dropped(vec![new.clone()], there));
+        ui.global::<Comparing>().set_open(false);
         assert_eq!(words(&ui), ["one", "two"]);
         assert_eq!(titles(&ui), ["Book.pdf"]);
         // A path that nobody used is still not used after a drop.
