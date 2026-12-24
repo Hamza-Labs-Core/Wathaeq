@@ -423,6 +423,8 @@ pub(crate) struct Filler {
     desk: Rc<Desk>,
     /// Focus is moving, so losing it is not leaving the form.
     moving: Cell<bool>,
+    /// The field that was left last.
+    left: Cell<Option<usize>>,
 }
 
 impl Filler {
@@ -486,6 +488,7 @@ impl Filler {
         }
         let ui = win.global::<Forms>();
         ui.set_menu(false);
+        ui.set_resumed(false);
         self.moving.set(true);
         let jump = {
             let mut s = self.desk.parts.state.borrow_mut();
@@ -688,6 +691,7 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
     let filler = Rc::new(Filler {
         desk: Rc::clone(desk),
         moving: Cell::new(false),
+        left: Cell::new(None),
     });
     if !can_save {
         return filler;
@@ -731,7 +735,18 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
     ui.on_leave(move |place| {
         let still = usize::try_from(place).ok() == f.desk.parts.state.borrow().forms.focused;
         if still && !f.moving.get() {
+            f.left.set(usize::try_from(place).ok());
             f.focus(None);
+        }
+    });
+    let f = Rc::clone(&filler);
+    ui.on_resume(move || {
+        let place = f.left.get();
+        let there = place.is_some_and(|p| f.desk.parts.state.borrow().field_at(p).is_some());
+        if there && f.focus(place) {
+            if let Some(win) = f.window() {
+                win.global::<Forms>().set_resumed(true);
+            }
         }
     });
     let f = Rc::clone(&filler);

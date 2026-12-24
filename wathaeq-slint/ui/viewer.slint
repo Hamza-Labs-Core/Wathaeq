@@ -2,8 +2,9 @@
 // Wathaeq (وثائق) embeddable read-only PDF viewer component.
 // Built from the Wathaeq warm paper-and-ink design system (light & dark, EN LTR & AR RTL).
 
-import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
+import { ListView, Palette, ScrollView } from "std-widgets.slint";
 import { Slide } from "slide.slint";
+import { KeptEdit, Typing } from "typing.slint";
 import { Across } from "across.slint";
 
 // The chrome colours come from the Maktab design tokens in Maktab-Kit, which every suite app
@@ -12,7 +13,7 @@ import { Across } from "across.slint";
 // installed on the user's machine. Rendered PDF page content is unaffected: pages are rasterised
 // by wathaeq-render with the document's own fonts.
 import {
-    Tokens, Accents, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, Tooltip,
+    Tokens, Accents, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, Tooltip, TooltipState,
     PageView, AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
 } from "@maktab-kit/kit.slint";
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
@@ -22,6 +23,7 @@ import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
+import { RedactBar, RedactMark, RedactReport, Redacting } from "redact.slint";
 import { Bookmarks, OutlineEntry, OutlinePane } from "bookmarks.slint";
 import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
 
@@ -301,7 +303,7 @@ export component WathaeqViewer inherits Rectangle {
     // Password unlock & safe link confirmation states
     in-out property <bool> password-required: false;
     in property <string> password-error: "";
-    in-out property <string> pending-link-url: "";
+    in-out property <string> pending-link-url <=> Typing.address;
     in property <string> pending-link-host: "";
     in property <bool> pending-link-warning: false;
     // The link was opened with the keyboard or by a screen reader, so the question takes the keyboard.
@@ -571,6 +573,7 @@ export component WathaeqViewer inherits Rectangle {
     changed organize-mode => {
         Markup.commit();
         Bookmarks.settle(true);
+        if root.organize-mode && Markup.tool == 5 { Markup.tool = 0; }
     }
     changed rtl => {
         // The kit's controls mirror their directional icons from `Tokens.rtl`.
@@ -609,6 +612,23 @@ export component WathaeqViewer inherits Rectangle {
     public function find-text(text: string, back: bool) {
         query.text = text;
         root.search(back);
+    }
+
+    // Answers the question about a web address, and gives the keys back to what was typed in.
+    function close-link(open: bool) {
+        let url = root.pending-link-url;
+        let place = Typing.place;
+        root.pending-link-url = "";
+        root.link-from-keys = false;
+        // For a field that is no longer there.
+        keys.focus();
+        if place == 3 {
+            // It was closed when it lost the keys.
+            Forms.resume();
+        } else if place != 0 {
+            Typing.give-back(place);
+        }
+        if open { root.confirm-link(url); }
     }
 
     // Never forcibly steal focus from an active inline LineEdit (moving focus in Slint clears
@@ -708,6 +728,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "sign" { root.sign(); }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
         else if id == "password" { root.security-popover-open = false; Protecting.start(); }
+        else if id == "redact" { root.redact(); }
         else if id == "night-paper" { root.invert-paper = !root.invert-paper; }
         else if id == "theme" { root.dark = !root.dark; }
         else if id == "language" { root.rtl = !root.rtl; }
@@ -807,6 +828,14 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    // Choose what to black out in a copy.
+    function redact() {
+        if root.pages == 0 || root.update-installing { return; }
+        root.organize-mode = false;
+        Signing.open = false;
+        Redacting.start();
+    }
+
     // Open or close the signature panel.
     function sign() {
         if !Markup.available || root.pages == 0 || root.update-installing || root.organize-mode { return; }
@@ -843,6 +872,9 @@ export component WathaeqViewer inherits Rectangle {
     keys := FocusScope {
         width: 100%;
         height: 100%;
+        changed has-focus => {
+            if self.has-focus && root.pending-link-url == "" { Typing.place = 0; }
+        }
         key-released(e) => {
             root.shift-held = e.modifiers.shift;
             root.ctrl-held = e.modifiers.control || e.modifiers.meta;
@@ -916,6 +948,12 @@ export component WathaeqViewer inherits Rectangle {
                 root.zoom = max(0.25, root.scale / 1.2);
                 return accept;
             }
+            if e.modifiers.control && !e.modifiers.shift && (e.text == "z" || e.text == "Z")
+                && Redacting.open && Redacting.count > 0 && !root.organize-mode
+            {
+                Redacting.undo();
+                return accept;
+            }
             if e.modifiers.control && (e.text == "z" || e.text == "Z") {
                 if !root.update-installing {
                     if e.modifiers.shift {
@@ -984,11 +1022,15 @@ export component WathaeqViewer inherits Rectangle {
                     return accept;
                 }
                 if root.pending-link-url != "" {
-                    root.pending-link-url = "";
+                    root.close-link(false);
                     return accept;
                 }
                 if Markup.question != "" {
                     Markup.answer(0);
+                    return accept;
+                }
+                if Redacting.open && !root.organize-mode {
+                    Redacting.close();
                     return accept;
                 }
                 if Markup.tool != 0 {
@@ -1269,7 +1311,8 @@ export component WathaeqViewer inherits Rectangle {
                         clicked => { root.step-rotation(false); }
                     }
 
-                    query := LineEdit {
+                    query := KeptEdit {
+                        place: 1;
                         horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                         // Flexible so the wider Alexandria UI labels never push the trailing toolbar
                         // buttons off-screen, but never narrower than its whole placeholder.
@@ -1393,7 +1436,8 @@ export component WathaeqViewer inherits Rectangle {
                     spacing: 4px;
                     alignment: start;
 
-                    range-input := LineEdit {
+                    range-input := KeptEdit {
+                        place: 4;
                         horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                         width: root.compact ? 84px : 112px;
                         height: 28px;
@@ -1594,6 +1638,7 @@ export component WathaeqViewer inherits Rectangle {
             redo => { root.organize-redo(); }
             signing: Signing.open;
             sign => { root.sign(); }
+            redact => { root.redact(); }
         }
         if root.comments-open: Rectangle {
             height: 1px;
@@ -1603,6 +1648,15 @@ export component WathaeqViewer inherits Rectangle {
         if Forms.bar && (Forms.available || Forms.note != "") && !root.organize-mode && root.pages > 0: FormBar {
             rtl: root.rtl;
             enabled: !root.update-installing;
+        }
+
+        if Redacting.open && !root.organize-mode && root.pages > 0: RedactBar {
+            marking: Markup.tool == 5;
+            enabled: !root.update-installing;
+            done => { keys.focus(); }
+        }
+        if Redacting.report != "": RedactReport {
+            done => { keys.focus(); }
         }
 
         // What a change does to a signed file, or whether to save before closing.
@@ -1620,14 +1674,15 @@ export component WathaeqViewer inherits Rectangle {
             accessible-role: groupbox;
             accessible-label: (root.pending-link-warning ? (root.rtl ? "رابط غير آمن. " : "Unsafe link. ") : "")
                 + root.link-question;
-            function leave() {
-                root.pending-link-url = "";
+            // The keyboard comes here, because the keys of the page do not reach these buttons. A
+            // link that was opened with it is a decision already, so it comes to Open then.
+            function take() {
                 if root.link-from-keys {
-                    root.link-from-keys = false;
-                    keys.focus();
+                    open-link-button.focus-button();
+                } else {
+                    leave-link-button.focus-button();
                 }
             }
-            function take() { if root.link-from-keys { open-link-button.focus-button(); } }
             init => { link-bar.take(); }
             // Another link was chosen while the question was there.
             private property <int> asks: root.link-asks;
@@ -1637,7 +1692,8 @@ export component WathaeqViewer inherits Rectangle {
                 focus-on-tab-navigation: false;
                 capture-key-pressed(e) => {
                     if e.text == Key.Escape {
-                        link-bar.leave();
+                        TooltipState.hide();
+                        root.close-link(false);
                         return accept;
                     }
                     // The key that opened the question is still down. That is no answer.
@@ -1673,16 +1729,12 @@ export component WathaeqViewer inherits Rectangle {
                             icon: InsertIcons.link;
                             label: root.rtl ? "فتح" : "Open";
                             primary: true;
-                            clicked => {
-                                let u = root.pending-link-url;
-                                link-bar.leave();
-                                root.confirm-link(u);
-                            }
+                            clicked => { root.close-link(true); }
                         }
-                        IconLabelButton {
+                        leave-link-button := IconLabelButton {
                             icon: AppIcons.close;
                             label: root.rtl ? "إلغاء" : "Cancel";
-                            clicked => { link-bar.leave(); }
+                            clicked => { root.close-link(false); }
                         }
                     }
                 }
@@ -1829,7 +1881,7 @@ export component WathaeqViewer inherits Rectangle {
                             height: abs(hit.mouse-y - hit.down-y);
                             border-width: 1px;
                             border-color: Tokens.focus;
-                            background: Markup.colors[Markup.chosen[Markup.tool]].with-alpha(0.4);
+                            background: Markup.tool == 5 ? #00000099 : Markup.colors[Markup.chosen[Markup.tool]].with-alpha(0.4);
                         }
 
                         // Pointer interaction for selection & link clicks
@@ -1862,11 +1914,21 @@ export component WathaeqViewer inherits Rectangle {
                                             Markup.place-note(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
                                         } else if self.boxing {
                                             self.boxing = false;
+                                            if Markup.tool == 5 {
+                                                Redacting.add-area(
+                                                    page-idx,
+                                                    self.down-x / 1px / root.scale, self.down-y / 1px / root.scale,
+                                                    self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale
+                                                );
+                                                return;
+                                            }
                                             Markup.free(
                                                 page-idx, Markup.tool,
                                                 self.down-x / 1px / root.scale, self.down-y / 1px / root.scale,
                                                 self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale
                                             );
+                                        } else if Markup.tool == 5 {
+                                            Redacting.add-dragged();
                                         } else {
                                             Markup.mark-dragged(Markup.tool);
                                         }
@@ -1891,6 +1953,22 @@ export component WathaeqViewer inherits Rectangle {
                             }
                         }
 
+                        // What will be blacked out in the copy
+                        if Redacting.open: Rectangle {
+                            for box in Redacting.boxes(page-idx, Redacting.version + root.rotation): RedactMark {
+                                x: box.x * root.scale * 1px;
+                                y: box.y * root.scale * 1px;
+                                width: box.w * root.scale * 1px;
+                                height: box.h * root.scale * 1px;
+                                page: page-idx;
+                                enabled: !root.update-installing && !Redacting.busy;
+                                remove => {
+                                    Redacting.remove(box.id);
+                                    keys.focus();
+                                }
+                            }
+                        }
+                        // Links, for the keyboard and screen readers
                         for link[n] in ReadAloud.links(page-idx, ReadAloud.version): PageLink {
                             x: link.x * root.scale * 1px;
                             y: link.y * root.scale * 1px;
@@ -2004,7 +2082,8 @@ export component WathaeqViewer inherits Rectangle {
                         }
                         Across {
                             spacing: 6px;
-                            open-path-input := LineEdit {
+                            open-path-input := KeptEdit {
+                                place: 5;
                                 horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                                 horizontal-stretch: 1;
                                 height: 32px;
@@ -2585,7 +2664,8 @@ export component WathaeqViewer inherits Rectangle {
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
-                        wm-input := LineEdit {
+                        wm-input := KeptEdit {
+                            place: 6;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
@@ -2695,7 +2775,8 @@ export component WathaeqViewer inherits Rectangle {
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
-                        bates-input := LineEdit {
+                        bates-input := KeptEdit {
+                            place: 7;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
@@ -3034,7 +3115,8 @@ export component WathaeqViewer inherits Rectangle {
                             font-weight: 600;
                             color: root.ink-secondary;
                         }
-                        insert-path-input := LineEdit {
+                        insert-path-input := KeptEdit {
+                            place: 8;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
@@ -3044,7 +3126,8 @@ export component WathaeqViewer inherits Rectangle {
                                 : root.rtl ? "مسار PDF أو صورة (PNG/JPEG/WebP/TIFF)" : "PDF or image file path…";
                             accessible-label: root.rtl ? "مسار ملف الإدراج أو الدمج" : "Insert or merge file path";
                         }
-                        insert-range-input := LineEdit {
+                        insert-range-input := KeptEdit {
+                            place: 9;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 28px;
                             enabled: !root.update-installing;
@@ -3216,7 +3299,8 @@ export component WathaeqViewer inherits Rectangle {
                                 clicked => { root.label-style = 3; }
                             }
                         }
-                        label-prefix-input := LineEdit {
+                        label-prefix-input := KeptEdit {
+                            place: 10;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             height: 30px;
                             enabled: !root.update-installing;
@@ -3371,7 +3455,8 @@ export component WathaeqViewer inherits Rectangle {
                             font-weight: 700;
                             color: root.ink-primary;
                         }
-                        pw-input := LineEdit {
+                        pw-input := KeptEdit {
+                            place: 11;
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             input-type: InputType.password;
                             enabled: !root.update-installing;

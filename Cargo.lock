@@ -2918,7 +2918,7 @@ dependencies = [
 [[package]]
 name = "maktab-kit"
 version = "0.9.29"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=a1183f83ab317409724bd2b5237fb0ddf6f72675#a1183f83ab317409724bd2b5237fb0ddf6f72675"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=24541ad99fdd6cd1784451b54e82cb9527a06c72#24541ad99fdd6cd1784451b54e82cb9527a06c72"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -2933,6 +2933,8 @@ dependencies = [
  "tar",
  "tempfile",
  "tracing",
+ "unicode-bidi",
+ "unicode-segmentation",
  "ureq",
  "url",
  "windows-sys 0.61.2",
@@ -5659,6 +5661,7 @@ dependencies = [
  "cbc",
  "getrandom 0.3.4",
  "harfrust",
+ "hayro-font",
  "hayro-interpret",
  "hayro-syntax",
  "miniz_oxide 0.8.9",

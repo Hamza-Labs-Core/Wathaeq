@@ -12,6 +12,7 @@ license = "MPL-2.0"
 
 [workspace.dependencies]
 hayro = "0.10.0"
+hayro-font = "0.6.0"
 hayro-interpret = "0.10.0"
 hayro-syntax = "0.10.0"
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
@@ -20,7 +21,7 @@ slint-build = "=1.19.1"
 # When a copy of unsaved changes was made, in the time of this computer.
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 # The shared Maktab chrome. Desktop UI crates only: never in the wasm32 core and render crates.
-maktab-kit = { version = "0.9.29", git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", rev = "a1183f83ab317409724bd2b5237fb0ddf6f72675", default-features = false }
+maktab-kit = { version = "0.9.29", git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", rev = "24541ad99fdd6cd1784451b54e82cb9527a06c72", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"

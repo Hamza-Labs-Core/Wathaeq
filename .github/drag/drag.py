@@ -1,0 +1,379 @@
+# SPDX-License-Identifier: MPL-2.0
+"""Drag real files from another program onto the window of Wathaeq, on a GitHub runner.
+
+  drag.py <app> <out folder>
+
+A small window of another program offers the files through the drag and drop of the system: OLE on
+Windows, AppKit on macOS, XDND on Linux with X11. The pointer of the system presses there, moves
+over Wathaeq and lets go. Two files dropped in the reader must open; two files dropped between the
+first and the second page card must go in there. What came of it is read from the file that Ctrl+S
+writes, and the pictures of the screen show whether the line was where the pointer was.
+"""
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from PIL import Image, ImageChops
+
+HERE = Path(__file__).resolve().parent
+# Wathaeq on the screen, and the window with the files beside it.
+LEFT, TOP, WIDE, HIGH = 0, 40, 800, 700
+SOURCE = (830, 100)
+# One page card and the gap after it.
+STEP = 196
+failures = []
+
+
+def check(what, ok, detail=""):
+    print(("ok    " if ok else "WRONG ") + what + (f": {detail}" if detail and not ok else ""), flush=True)
+    if not ok:
+        failures.append(what)
+
+
+class Windows:
+    COMMAND = 0x11
+
+    def __init__(self):
+        import ctypes
+
+        self.ctypes, self.user = ctypes, ctypes.windll.user32
+        self.user.SetProcessDPIAware()
+
+    def place(self, process):
+        from ctypes import wintypes
+
+        found = []
+
+        @self.ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def look(window, _):
+            pid = wintypes.DWORD()
+            self.user.GetWindowThreadProcessId(window, self.ctypes.byref(pid))
+            if pid.value == process.pid and self.user.IsWindowVisible(window):
+                found.append(window)
+            return True
+
+        self.user.EnumWindows(look, 0)
+        for window in found:
+            self.user.MoveWindow(wintypes.HWND(window), LEFT, TOP, WIDE, HIGH, True)
+        return bool(found)
+
+    def source(self, files):
+        script = str(HERE / "source.ps1")
+        return ["powershell", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", script]
+
+    def move(self, x, y):
+        self.user.SetCursorPos(int(x), int(y))
+
+    def button(self, down):
+        self.user.mouse_event(2 if down else 4, 0, 0, 0, 0)
+
+    def key(self, code, command=False):
+        codes = [self.COMMAND, code] if command else [code]
+        for c in codes:
+            self.user.keybd_event(c, 0, 0, 0)
+        for c in reversed(codes):
+            self.user.keybd_event(c, 0, 2, 0)
+
+    def press(self, letter):
+        self.key(ord(letter.upper()), command=True)
+
+    def write(self, text):
+        for c in text:
+            self.key(ord(c.upper()))
+            time.sleep(0.03)
+
+    def enter(self):
+        self.key(0x0D)
+
+    def shot(self, file):
+        from PIL import ImageGrab
+
+        ImageGrab.grab().save(file)
+
+
+class Mac:
+    CODES = dict(zip("asdfhgzxcvbqweryt", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17]))
+    CODES |= {"o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46, " ": 49}
+
+    def __init__(self):
+        import ApplicationServices as ax
+        import Quartz
+
+        self.ax, self.q, self.down, self.pid = ax, Quartz, False, None
+        check("the runner may move the pointer", ax.AXIsProcessTrusted())
+
+    def place(self, process):
+        self.pid = process.pid
+        app = self.ax.AXUIElementCreateApplication(process.pid)
+        error, windows = self.ax.AXUIElementCopyAttributeValue(app, "AXWindows", None)
+        if error or not windows:
+            return False
+        for name, kind, value in (
+            ("AXPosition", self.ax.kAXValueCGPointType, self.q.CGPointMake(LEFT, TOP)),
+            ("AXSize", self.ax.kAXValueCGSizeType, self.q.CGSizeMake(WIDE, HIGH)),
+        ):
+            self.ax.AXUIElementSetAttributeValue(windows[0], name, self.ax.AXValueCreate(kind, value))
+        return True
+
+    def source(self, files):
+        return [sys.executable, str(HERE / "source_mac.py")]
+
+    def mouse(self, kind):
+        event = self.q.CGEventCreateMouseEvent(None, kind, self.at, 0)
+        self.q.CGEventSetIntegerValueField(event, self.q.kCGMouseEventClickState, 1)
+        self.q.CGEventPost(self.q.kCGHIDEventTap, event)
+
+    def move(self, x, y):
+        self.at = (x, y)
+        self.mouse(self.q.kCGEventLeftMouseDragged if self.down else self.q.kCGEventMouseMoved)
+
+    def button(self, down):
+        self.down = down
+        self.mouse(self.q.kCGEventLeftMouseDown if down else self.q.kCGEventLeftMouseUp)
+
+    def key(self, code, command=False):
+        for down in (True, False):
+            event = self.q.CGEventCreateKeyboardEvent(None, code, down)
+            self.q.CGEventSetFlags(event, self.q.kCGEventFlagMaskCommand if command else 0)
+            self.q.CGEventPostToPid(self.pid, event)
+
+    def press(self, letter):
+        self.key(self.CODES[letter], command=True)
+
+    def write(self, text):
+        for c in text:
+            self.key(self.CODES[c])
+            time.sleep(0.03)
+
+    def enter(self):
+        self.key(36)
+
+    def shot(self, file):
+        subprocess.run(["screencapture", "-x", str(file)], check=True)
+
+
+class Linux:
+    def run(self, *what):
+        return subprocess.run(["xdotool", *map(str, what)], capture_output=True, text=True)
+
+    def place(self, process):
+        found = self.run("search", "--onlyvisible", "--pid", process.pid).stdout.split()
+        for window in found:
+            self.run("windowsize", window, WIDE, HIGH)
+            self.run("windowmove", window, LEFT, TOP)
+        return bool(found)
+
+    def source(self, files):
+        return [sys.executable, str(HERE / "source_gtk.py")]
+
+    def move(self, x, y):
+        self.run("mousemove", int(x), int(y))
+
+    def button(self, down):
+        self.run("mousedown" if down else "mouseup", 1)
+
+    def press(self, letter):
+        self.run("key", f"ctrl+{letter}")
+
+    def write(self, text):
+        self.run("type", "--delay", 30, text)
+
+    def enter(self):
+        self.run("key", "Return")
+
+    def shot(self, file):
+        subprocess.run(["import", "-window", "root", str(file)], check=True)
+
+
+def pdf(file, words):
+    """A PDF with one of these words on each page."""
+    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(len(words)))
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(words)} >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for i, word in enumerate(words):
+        text = f"BT /F1 24 Tf 40 300 Td ({word}) Tj ET"
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents {5 + 2 * i} 0 R "
+            "/Resources << /Font << /F1 3 0 R >> >> >>"
+        )
+        objects.append(f"<< /Length {len(text)} >>\nstream\n{text}\nendstream")
+    out, places = "%PDF-1.7\n", []
+    for n, content in enumerate(objects, 1):
+        places.append(len(out))
+        out += f"{n} 0 obj\n{content}\nendobj\n"
+    table = len(out)
+    out += f"xref\n0 {len(places) + 1}\n0000000000 65535 f \n"
+    out += "".join(f"{p:010} 00000 n \n" for p in places)
+    out += f"trailer\n<< /Size {len(places) + 1} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n"
+    file.write_text(out, "ascii", newline="\n")
+    return file
+
+
+def words(app, file, out):
+    """The word on each page of a file, read by the program itself."""
+    text = out / (file.stem + ".txt")
+    subprocess.run([str(app), "export-text", "-o", str(text), str(file)], check=True, timeout=60)
+    return text.read_text("utf-8-sig").split()
+
+
+class Drag:
+    """The files are held over the window, until `drop`."""
+
+    def __init__(self, view, files):
+        self.view = view
+        self.process = subprocess.Popen(
+            [*view.source(files), *map(str, SOURCE), *map(str, files)], stdout=subprocess.PIPE, text=True
+        )
+        line = self.process.stdout.readline().strip()
+        check("the window with the files is there", line == "ready", line)
+        self.x, self.y = SOURCE[0] + 50, SOURCE[1] + 50
+        view.move(self.x, self.y)
+        time.sleep(0.5)
+        view.button(True)
+        time.sleep(0.3)
+
+    def to(self, x, y):
+        """Like a hand: in small steps."""
+        steps = max(2, int(max(abs(x - self.x), abs(y - self.y)) / 12))
+        for i in range(1, steps + 1):
+            self.view.move(self.x + (x - self.x) * i / steps, self.y + (y - self.y) * i / steps)
+            time.sleep(0.015)
+        self.x, self.y = x, y
+        time.sleep(0.6)
+
+    def drop(self):
+        self.view.button(False)
+        time.sleep(2)
+        self.process.kill()
+        said = self.process.communicate()[0].strip()
+        print(f"note: the other program says {said!r}")
+
+
+def line(before, after):
+    """Where the line of the page grid has come up, from left to right, or None."""
+    scale = after.width / SCREEN
+    box = [int(v * scale) for v in (LEFT, TOP, LEFT + WIDE, TOP + HIGH)]
+    changed = ImageChops.difference(before.crop(box), after.crop(box)).convert("L").point(lambda v: 255 * (v > 24))
+    # The share of every column that has changed.
+    share = changed.resize((changed.width, 1), Image.Resampling.BOX).tobytes()
+    tall = [170 < v / 255 * changed.height / scale < 260 for v in share]
+    x = 0
+    while x < len(tall):
+        end = x
+        while end < len(tall) and tall[end]:
+            end += 1
+        if 3 <= (end - x) / scale <= 6:
+            return LEFT + (x + end) / 2 / scale
+        x = max(end, x) + 1
+    return None
+
+
+def main():
+    global SCREEN
+    app, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    view = {"win32": Windows, "darwin": Mac}.get(sys.platform, Linux)()
+    folder = out / "files"
+    folder.mkdir(exist_ok=True)
+    book = pdf(folder / "Book.pdf", ["book"])
+    readers = [pdf(folder / f"{n}.pdf", [f"{n}{i}" for i in (1, 2, 3)]) for n in ("first", "second")]
+    # Names with a space and in Arabic come through as well.
+    added = [pdf(folder / "New pages.pdf", ["new"]), pdf(folder / "صفحة.pdf", ["arabic"])]
+
+    def shot(name):
+        file = out / f"{name}.png"
+        view.shot(file)
+        return Image.open(file).convert("RGB")
+
+    process = subprocess.Popen([str(app), "--lang=en", str(book)])
+    try:
+        for _ in range(60):
+            if view.place(process):
+                break
+            time.sleep(0.5)
+        else:
+            check("the window of Wathaeq opens", False)
+            return
+        time.sleep(3)
+        view.place(process)
+        time.sleep(1)
+        first = shot("1-reader")
+        # On a Mac with a fine display a picture has more dots than the screen has places.
+        SCREEN = first.width
+        if sys.platform == "darwin":
+            SCREEN = view.q.CGDisplayBounds(view.q.CGMainDisplayID()).size.width
+        print(f"note: the screen is {SCREEN} wide, the picture {first.width}")
+
+        # In the reader both files open, and the last one is showing.
+        drag = Drag(view, readers)
+        drag.to(400, 400)
+        shot("2-over-the-reader")
+        drag.drop()
+
+        def click():
+            """Give the window the keyboard, at a place where nothing happens."""
+            view.move(250, 620)
+            view.button(True)
+            view.button(False)
+            time.sleep(0.5)
+
+        click()
+        view.press("k")
+        time.sleep(1)
+        view.write("organize mode")
+        time.sleep(1)
+        shot("3-command")
+        view.enter()
+        time.sleep(2)
+        before = shot("4-page-grid")
+
+        drag = Drag(view, added)
+        x, y = 300, 390
+        drag.to(x, y)
+        place = line(before, shot("5-over-the-grid"))
+        check("a line shows where the files go", place is not None)
+        check("the line is beside the pointer", place is not None and abs(place - x) <= STEP / 2 + 6, f"{place}, not {x}")
+        # To the line in front of the first page, and then to the next one.
+        start = place or x
+        for _ in range(4):
+            if start - STEP < 10:
+                break
+            drag.to(start - STEP, y)
+            now = line(before, shot("6-first-line"))
+            if now is None or abs(now - start) < 6:
+                break
+            start = now
+        for wide in (30, -30):
+            drag.to(start + STEP + wide, y)
+            now = line(before, shot("7-second-line"))
+            check("the next line is one page on", now is not None and abs(now - start - STEP) <= 4, f"{start} -> {now}")
+        drag.drop()
+        shot("8-dropped")
+        click()
+        view.press("s")
+        time.sleep(4)
+        shot("9-saved")
+    finally:
+        process.kill()
+        process.wait(20)
+
+    saved = sorted(folder.glob("*-edited*.pdf"))
+    names = [f.name for f in saved]
+    check("one file was saved, and it is one of those dropped in the reader",
+          names in (["first-edited.pdf"], ["second-edited.pdf"]), str(names))
+    if len(saved) == 1:
+        name = saved[0].stem.removesuffix("-edited")
+        pages = words(app, saved[0], out)
+        print("note: the pages are", pages)
+        check("the files went in between the first two pages",
+              pages in ([f"{name}1", *new, f"{name}2", f"{name}3"] for new in (["new", "arabic"], ["arabic", "new"])),
+              str(pages))
+
+
+main()
+if failures:
+    sys.exit(f"{len(failures)} of the checks failed: " + "; ".join(failures))
