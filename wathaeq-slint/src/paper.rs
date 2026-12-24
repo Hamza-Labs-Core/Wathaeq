@@ -359,6 +359,8 @@ struct Cell {
     bg: u16,
     /// What was there before `bg` was painted.
     under: u16,
+    /// The edge of `bg` goes through the pixel, so that some of `under` shows.
+    edge: bool,
     ink: u16,
     rule: u16,
     rule_bg: u16,
@@ -372,6 +374,7 @@ struct Span {
     blend: Blend,
     painted: bool,
     type3: bool,
+    edge: bool,
     /// From what lies beneath to the fill.
     fill: Option<Blend>,
     rule: Option<Blend>,
@@ -604,13 +607,15 @@ fn apply(
     events.sort_unstable();
     let mut events = events.into_iter().peekable();
     let outlined = layers.iter().any(|l| l.outlined);
-    // The first rows that belong to a fill, and that no longer do. They can be a row later than
-    // the first one it touches, and a row earlier than the last.
-    let mut turns = vec![false; if outlined { h } else { 0 }];
-    for l in layers.iter().filter(|_| outlined) {
+    // The first rows that belong to a fill, that are all inside it, that its lower edge goes
+    // through, and that no longer belong to it.
+    let mut turns = vec![false; h];
+    for l in &layers {
         if matches!(l.paint, SourcePaint::Fill(_)) {
-            for edge in [l.edges[1], l.edges[3]] {
-                if let Some(turn) = turns.get_mut((edge - 0.5).ceil() as usize) {
+            let (top, bottom) = (l.edges[1], l.edges[3]);
+            let owned = [top, bottom].map(|edge| (edge - 0.5).ceil());
+            for row in owned.into_iter().chain([top.ceil(), bottom.floor()]) {
+                if let Some(turn) = turns.get_mut(row as usize) {
                     *turn = true;
                 }
             }
@@ -677,7 +682,7 @@ fn apply(
             }
             dirty = true;
         }
-        dirty |= outlined && turns[y];
+        dirty |= turns[y];
         if dirty || !shapes.is_empty() {
             dirty = false;
             cells.fill(Cell::default());
@@ -705,12 +710,26 @@ fn apply(
                         }
                     }
                     SourcePaint::Fill(_) => {
-                        for cell in &mut cells[l.left..l.right] {
-                            cell.under = cell.bg;
+                        let [left, top, right, bottom] = l.edges;
+                        let row_edge = (y as f32) < top || bottom < (y + 1) as f32;
+                        for (x, cell) in (l.left..).zip(&mut cells[l.left..l.right]) {
+                            let edge = row_edge
+                                || (x as f32) < left
+                                || right < (x + 1) as f32;
+                            // Two of the same colour that share a pixel, like the cells of a
+                            // table, still show what is beneath both.
+                            let joins = edge
+                                && cell.edge
+                                && cell.bg != 0
+                                && rgb_of(layers[usize::from(cell.bg) - 1].paint)
+                                    == rgb_of(l.paint);
+                            if !joins {
+                                cell.under = cell.bg;
+                            }
+                            cell.edge = edge;
                             cell.bg = n;
                             cell.ink = 0;
                         }
-                        let [left, top, right, bottom] = l.edges;
                         let middle = y as f32 + 0.5;
                         if outlined && top <= middle && middle < bottom {
                             let from = ((left - 0.5).ceil() as usize).clamp(l.left, l.right);
@@ -735,6 +754,7 @@ fn apply(
                         }
                         for run in line.core.iter().map(within) {
                             for cell in &mut cells[run.clone()] {
+                                cell.edge = false;
                                 cell.under = cell.bg;
                                 cell.bg = n;
                                 cell.ink = 0;
@@ -795,6 +815,7 @@ fn apply(
                         },
                         painted,
                         type3: painted && matches!(kind(cell.ink), SourcePaint::Type3(_)),
+                        edge: cell.edge,
                         fill: (cell.bg != 0).then(|| {
                             let (bg, paper) = ground(cell.under);
                             Blend {
@@ -855,6 +876,18 @@ fn apply(
                 if *px == bg || near(*px) {
                     *px = mapped_bg;
                     continue;
+                }
+                // The box of a text can reach over the edge of the fill it is on. What shows
+                // there is the edge, also when the text has the colour that is beneath.
+                if let Some(under) = span.fill.filter(|_| span.edge) {
+                    if *px == opaque(under.bg) {
+                        *px = opaque(under.paper);
+                        continue;
+                    }
+                    if let Some(mapped) = fill.and_then(|r| r.map(*px)) {
+                        *px = mapped;
+                        continue;
+                    }
                 }
                 if painted && *px == opaque(blend.ink) {
                     *px = opaque(blend.text);
@@ -933,11 +966,20 @@ fn outlines(
         if n == 0 || !layers[usize::from(n) - 1].outlined {
             continue;
         }
-        let rgb = rgb_of(layers[usize::from(n) - 1].paint);
+        let own = &layers[usize::from(n) - 1];
+        let rgb = rgb_of(own.paint);
         let (x, y) = (at % w, at / w);
         let outside = |other: usize| {
             let m = owners[other];
-            m < n && (m == 0 || rgb_of(layers[usize::from(m) - 1].paint) != rgb)
+            if m <= n {
+                return m == 0 || rgb_of(layers[usize::from(m) - 1].paint) != rgb;
+            }
+            // Painted later: on this one, or only beside it. Of two with a line, one draws it.
+            let (x, y) = ((other % w) as f32 + 0.5, (other / w) as f32 + 0.5);
+            let [left, top, right, bottom] = own.edges;
+            let beside = x < left || right <= x || y < top || bottom <= y;
+            let next = &layers[usize::from(m) - 1];
+            beside && !next.outlined && rgb_of(next.paint) != rgb
         };
         let beside = (1..=wide).any(|d| {
             x >= d && outside(at - d)
@@ -1250,6 +1292,31 @@ mod tests {
         for (p, output) in shown(&fill).1 {
             let lines = (0..200).filter(|&row| at(&output, row, 185) == p.edge);
             assert_eq!(lines.collect::<Vec<_>>(), [10, 78]);
+        }
+    }
+
+    #[test]
+    fn the_edge_of_a_fill_does_not_turn_light() {
+        // The box of a white text ends on the edge of its fill.
+        let label = format!("{TEAL} 10 120.6 98.4 69.7 re f 1 1 1 rg {HILL}");
+        // Two cells of a table that meet in the middle of a pixel, and a white row below them.
+        let cells = format!(
+            "{TEAL} 10 120.6 80.4 59.7 re f 90.4 120.6 79.6 59.7 re f \
+             1 1 1 rg BT /F1 12 Tf 20 145 Td (HILL) Tj ET 10 60 160 60.6 re f"
+        );
+        for (content, columns) in [(label, 108..114), (cells, 80..100)] {
+            for (p, output) in shown(&content).1 {
+                let light = |rgb: Rgb| contrast(rgb, p.page) > contrast(p.edge, p.page) + 0.05;
+                for row in 0..200 {
+                    for column in columns.clone() {
+                        let rgb = at(&output, row, column);
+                        assert!(!light(rgb), "{row} {column}: {rgb:?}");
+                    }
+                }
+                // The line goes all around, also where another fill comes after.
+                let lines = (0..200).filter(|&row| at(&output, row, columns.start - 2) == p.edge);
+                assert_eq!(lines.count(), 2);
+            }
         }
     }
 
