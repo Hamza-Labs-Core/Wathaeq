@@ -339,16 +339,30 @@ impl TabSet {
             self.said.replace(text);
         }
         let set = Rc::downgrade(self);
-        disk::later(answer, move |answer| {
-            let Some(set) = set.upgrade() else { return };
-            let chosen = set.turn.get() == turn;
-            if chosen {
-                set.stop_waiting();
-            }
-            if set.free_window().is_some() {
-                then(&set, answer, chosen);
-            }
-        });
+        disk::later(answer, move |answer| Self::deliver(set, turn, answer, then));
+    }
+
+    /// The answer of a slow drive. While an update is being installed it waits: the update can
+    /// fail, and then the file still opens.
+    fn deliver(
+        set: std::rc::Weak<Self>,
+        turn: u64,
+        answer: Answer,
+        then: impl FnOnce(&Rc<Self>, Answer, bool) + 'static,
+    ) {
+        let Some(this) = set.upgrade().filter(|set| set.weak.upgrade().is_some()) else {
+            return;
+        };
+        if this.installing() {
+            let again = move || Self::deliver(set, turn, answer, then);
+            slint::Timer::single_shot(Duration::from_millis(200), again);
+            return;
+        }
+        let chosen = this.turn.get() == turn;
+        if chosen {
+            this.stop_waiting();
+        }
+        then(&this, answer, chosen);
     }
 
     /// Whether to open the same files the next time. A window started with one file of its own
@@ -980,7 +994,7 @@ impl TabSet {
             // The window reads this after the save as well.
             saved_as(&file);
             // It was just written, so its drive answers.
-            let real = file.canonicalize().ok();
+            let real = drives::ask_and_wait(&file).map(|said| said.real);
             self.say_opened(&file, real.as_deref());
             if let Some(i) = current {
                 let tab = &mut self.tabs.borrow_mut()[i];

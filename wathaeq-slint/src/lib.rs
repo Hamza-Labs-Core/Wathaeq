@@ -37,6 +37,7 @@ mod smaller;
 mod tabs;
 mod writing;
 pub use data::data_folder;
+pub mod drives;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
@@ -829,6 +830,7 @@ impl Session {
     /// Record an imported source filesystem path for save-target collision protection.
     pub fn record_contributing_path(&mut self, path: PathBuf) {
         if !self.contributing_paths.iter().any(|p| p == &path) {
+            drives::ask(&path);
             self.contributing_paths.push(path);
         }
     }

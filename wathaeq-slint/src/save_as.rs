@@ -2,7 +2,7 @@
 //! Save As: the window asks for a file, and the save that follows goes there. The dialog belongs
 //! to the app. A question about a signed file can still come between the choice and the save.
 
-use crate::{TabSet, ViewerWindow};
+use crate::{drives, TabSet, ViewerWindow};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -60,7 +60,9 @@ impl TabSet {
             win.set_error_text(said.into());
             return;
         }
-        let new = to.symlink_metadata().is_err();
+        // The save says so when the drive does not answer.
+        let there = drives::answers(&to, drives::PATIENT);
+        let new = there && to.symlink_metadata().is_err();
         CHOSEN.set(Some(SaveTarget { path: to, new }));
         save(&win);
         CHOSEN.set(None);
