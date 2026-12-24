@@ -22,7 +22,7 @@ use wathaeq_core::text::SourcePaint;
 use wathaeq_core::{
     Change, Comparer, Comparison, Document, Error, Limits, PageText, PaintShape, Rect,
 };
-use wathaeq_render::looks::{differences, same, Look, Place, Sheet, FINE, QUICK};
+use wathaeq_render::looks::{differences, same, Difference, Look, Place, Sheet, FINE, QUICK};
 use wathaeq_render::{render_checked_with_cache, RenderCache, RenderOptions};
 
 /// The drawn pages of one file.
@@ -66,6 +66,8 @@ struct Found {
     /// Pages that are scans or pictures, and are not the same in every dot. What is different on
     /// them is not known.
     scans: usize,
+    /// Pages that don't look quite the same, with nothing certain enough to be listed.
+    unsure: usize,
     /// Pages whose pictures and drawings were not compared, because their words are different or
     /// they have no page to compare with.
     uncompared: usize,
@@ -433,6 +435,7 @@ impl Desk {
                     Answer::Done(found) => {
                         ui.set_pictures(found.pictures as i32);
                         ui.set_scans(found.scans as i32);
+                        ui.set_unsure(found.unsure as i32);
                         ui.set_uncompared(found.uncompared as i32);
                         ui.set_moved(found.moved);
                         ui.set_renumbered(found.renumbered);
@@ -492,6 +495,7 @@ fn reset(win: &ViewerWindow, open: bool) {
     ui.set_new(CompareFile::default());
     ui.set_pictures(0);
     ui.set_scans(0);
+    ui.set_unsure(0);
     ui.set_uncompared(0);
     ui.set_moved(false);
     ui.set_renumbered(false);
@@ -797,16 +801,27 @@ impl Looking<'_> {
         out
     }
 
-    /// The points of a page that are on its pictures and not at the letters of either page.
-    fn pictures_only(&self, a: usize, b: usize) -> impl Fn(f32, f32) -> bool + '_ {
+    /// Lines, boxes and other drawings are the same on both pages.
+    fn drawn_alike(&self, a: usize, b: usize) -> bool {
+        let texts = self.text(0, a).zip(self.text(1, b));
+        texts.is_some_and(|(old, new)| same_drawings(old, new))
+    }
+
+    /// The points that are on a picture of either page.
+    fn on_pictures(&self, a: usize, b: usize) -> impl Fn(f32, f32) -> bool + '_ {
         let texts = [self.text(0, a), self.text(1, b)];
         move |x: f32, y: f32| {
             let mut texts = texts.iter().flatten();
-            let letter = |t: &&PageText| t.glyphs.iter().any(|g| holds(&g.rect, 4.0, x, y));
-            texts
-                .clone()
-                .any(|t| images(t).any(|r| holds(r, 0.0, x, y)))
-                && !texts.any(letter)
+            texts.any(|t| images(t).any(|r| holds(r, 0.0, x, y)))
+        }
+    }
+
+    /// The points that are close to a letter of either page.
+    fn at_letters(&self, a: usize, b: usize) -> impl Fn(f32, f32) -> bool + '_ {
+        let texts = [self.text(0, a), self.text(1, b)];
+        move |x: f32, y: f32| {
+            let mut texts = texts.iter().flatten();
+            texts.any(|t| t.glyphs.iter().any(|g| holds(&g.rect, 4.0, x, y)))
         }
     }
 
@@ -1072,6 +1087,7 @@ fn compare(
     // What each pair gave, to be added when all are done.
     let mut looks = Vec::new();
     let mut unlike = HashSet::new();
+    let mut unsure = 0;
     let mut caches = [RenderCache::new(), RenderCache::new()];
     let count = plan.pairs.len();
     for (at, &(a, b, how)) in plan.pairs.iter().enumerate() {
@@ -1093,30 +1109,35 @@ fn compare(
             let mut new = Sheet::of(&docs[1], b, scale, cancel, &caches[1]).ok()?;
             let sheets = (&mut old, &mut new);
             let (w, h) = look.size(0, a);
-            let places = match how {
-                How::All(_) => differences(sheets.0, sheets.1, |_, _| true, cancel)?,
+            let counts = |x: f32, y: f32| !but.iter().any(|r| holds(r, 4.0, x * w, y * h));
+            let found = match how {
+                How::All(_) => differences(sheets.0, sheets.1, |_, _| true, counts, cancel)?,
                 How::Pictures => {
-                    let counts = look.pictures_only(a, b);
-                    differences(sheets.0, sheets.1, |x, y| counts(x * w, y * h), cancel)?
+                    let (pictures, letters) = (look.on_pictures(a, b), look.at_letters(a, b));
+                    // A picture is not listed for the letters on it, which moved. But what is
+                    // under them was not compared then.
+                    let noted = |x: f32, y: f32| pictures(x * w, y * h) && counts(x, y);
+                    let listed = |x: f32, y: f32| noted(x, y) && !letters(x * w, y * h);
+                    differences(sheets.0, sheets.1, listed, &noted, cancel)?
                 }
                 How::Scan => {
-                    let counts = |x: f32, y: f32| !but.iter().any(|r| holds(r, 4.0, x * w, y * h));
                     if !same(sheets.0, sheets.1, counts, cancel)? {
                         unlike.insert((a, b));
                     }
-                    Vec::new()
+                    Difference::default()
                 }
             };
-            Some((places, old.is_partial() || new.is_partial()))
+            Some((found, old.is_partial() || new.is_partial()))
         });
         if seen.is_none() {
             caches = [RenderCache::new(), RenderCache::new()];
         }
-        let Some((places, partial)) = seen.flatten() else {
+        let Some((Difference { places, any }, partial)) = seen.flatten() else {
             incomplete = true;
             continue;
         };
         incomplete |= partial;
+        let mut listed = plan.colored.contains_key(&(a, b));
         if !places.is_empty() {
             let colored = plan.colored.remove(&(a, b)).unwrap_or_default();
             let mut areas = [
@@ -1129,8 +1150,13 @@ fn compare(
                 let new: Vec<Rect> = new.collect();
                 areas.extend(new);
             }
+            listed |= areas.iter().any(|a| !a.is_empty());
             let [old, new] = areas;
             looks.push((Some((a, old)), Some((b, new))));
+        }
+        let drawn = matches!(how, How::Scan) || look.drawn_alike(a, b);
+        if !listed && (any || !drawn) {
+            unsure += 1;
         }
     }
     let mut scans = unlike.len();
@@ -1176,6 +1202,7 @@ fn compare(
         // Two pages of each pair, and those without a partner.
         pictures: plan.pictures.saturating_sub(unlike.len() + scans),
         scans,
+        unsure,
         uncompared: plan.uncompared,
         moved: plan.moved,
         renumbered,
@@ -1269,7 +1296,7 @@ mod tests {
             panic!("no answer");
         };
         assert!(found.changes.is_empty() && !found.incomplete);
-        assert!(found.uncompared + found.scans == 0 && !found.moved);
+        assert!(found.uncompared + found.scans + found.unsure == 0 && !found.moved);
         let stop = AtomicBool::new(true);
         assert!(answer(|| Ok(sample()), sample(), &stop, |_| {}).is_none());
     }
