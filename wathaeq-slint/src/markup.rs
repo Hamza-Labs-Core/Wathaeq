@@ -323,18 +323,17 @@ impl Session {
         let mut excerpts = Vec::new();
         for page in span.pages() {
             let text = self.doc.page_text(page)?;
-            let Some(range) = span.on(page, text.text.len()) else {
-                continue;
-            };
-            let quads = text
-                .selection_rects(range.clone())
-                .into_iter()
+            let parts = span.shown(&self.doc, page, &text);
+            let quads = parts
+                .iter()
+                .flat_map(|part| text.selection_rects(part.clone()))
                 .filter(|r| r.w > 0.0 && r.h > 0.0)
                 .map(|r| self.doc.display_quad(page, r))
                 .collect::<Result<Vec<Quad>>>()?;
             if !quads.is_empty() {
                 marks.push((page, new_mark(kind, quads, color, author)));
-                excerpts.push(shorten(text.slice(range)));
+                let words: String = parts.into_iter().map(|part| text.slice(part)).collect();
+                excerpts.push(shorten(&words));
             }
         }
         // One step to undo, also over several pages.

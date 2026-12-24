@@ -1405,9 +1405,10 @@ impl Session {
     }
 
     /// Select all text on `page` (for `Ctrl+A`), or of the document when that page is selected
-    /// already.
+    /// already or has no text.
     pub fn select_all(&mut self, page: usize) {
-        if self.is_whole_page(page) && self.doc.page_count() > 1 {
+        let more = self.doc.page_count() > 1;
+        if more && (self.is_whole_page(page) || !self.has_text(page)) {
             self.select_document();
             return;
         }
@@ -1565,7 +1566,8 @@ impl Session {
             }
         }
 
-        if let Some(range) = self.selection.and_then(|s| s.on(page, pt.text.len())) {
+        let selected = self.selection.map(|s| s.shown(&self.doc, page, &pt));
+        for range in selected.into_iter().flatten() {
             for r in pt.selection_rects(range) {
                 let vr = page_rect_to_view(info, self.options.rotation, r);
                 out.push(HighlightBox {
@@ -3329,7 +3331,7 @@ fn bind_session(
         });
     }
 
-    selection::bind(win, &state);
+    selection::bind(win, &state, &updater_binding.copying);
 
     // What an update brings back of the selection.
     {

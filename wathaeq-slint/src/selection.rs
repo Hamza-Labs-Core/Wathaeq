@@ -8,7 +8,7 @@ use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use wathaeq_core::Document;
+use wathaeq_core::{text::PageText, Document, PageInfo};
 
 /// Most pages whose selected text can be marked at once.
 pub(crate) const MOST_PAGES: usize = 100;
@@ -55,16 +55,81 @@ impl Span {
             let Ok(text) = doc.page_text(page) else {
                 continue;
             };
-            let Some(range) = self.on(page, text.text.len()) else {
-                continue;
-            };
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
+            let mut first = true;
+            for range in self.shown(doc, page, &text) {
+                if std::mem::take(&mut first) && !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(text.slice(range));
             }
-            out.push_str(text.slice(range));
         }
         Some(out)
     }
+
+    /// The selected parts of a page, without letters that lie beside the part that is shown.
+    pub(crate) fn shown(&self, doc: &Document, page: usize, text: &PageText) -> Vec<Range<usize>> {
+        match (self.on(page, text.text.len()), doc.page_info(page)) {
+            (Some(range), Ok(info)) => on_paper(text, info, range),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// `range` without the letters that a cropped page hides, and without the lines they were on.
+fn on_paper(text: &PageText, info: PageInfo, range: Range<usize>) -> Vec<Range<usize>> {
+    let hidden = |r: &wathaeq_core::Rect| {
+        r.x >= info.width || r.y >= info.height || r.x + r.w <= 0.0 || r.y + r.h <= 0.0
+    };
+    let bytes = text.text.as_bytes();
+    let mut out = Vec::new();
+    let mut from = range.start;
+    let mut glyphs = text.glyphs.iter().peekable();
+    while let Some(glyph) = glyphs.next() {
+        if glyph.byte_end <= range.start || !hidden(&glyph.rect) {
+            continue;
+        }
+        if glyph.byte_start >= range.end {
+            break;
+        }
+        let start = glyph.byte_start.max(from);
+        let mut end = glyph.byte_end;
+        while let Some(next) = glyphs.next_if(|g| hidden(&g.rect)) {
+            end = next.byte_end;
+        }
+        // Only the break before a hidden line stays.
+        let begins = start == 0 || bytes.get(start - 1) == Some(&b'\n');
+        let mut start = start;
+        if begins && bytes.get(end) == Some(&b'\n') {
+            end += 1;
+        } else if begins && end >= range.end && start > from {
+            start -= 1;
+        }
+        if from < start {
+            out.push(from..start);
+        }
+        from = end.min(range.end).max(from);
+    }
+    if from < range.end {
+        out.push(from..range.end);
+    }
+    // Breaks and spaces have no place of their own.
+    if out.iter().all(|r| text.slice(r.clone()).trim().is_empty()) {
+        out.clear();
+    }
+    out
+}
+
+/// Copying in one window. A long text is read beside it, and arrives also when another file of
+/// the window is showing by then.
+#[derive(Default)]
+pub(crate) struct Copying {
+    clipboard: TextClipboard,
+    /// What was read, and for which copy.
+    read: Arc<Mutex<Option<(u64, String)>>>,
+    /// The copy that was asked for last. Only that one is still wanted.
+    latest: Arc<AtomicU64>,
+    /// How many pages are being read now, or 0.
+    pages: Cell<usize>,
 }
 
 impl Session {
@@ -76,6 +141,17 @@ impl Session {
                     .page_text(page)
                     .is_ok_and(|text| s.to.1 >= text.text.len())
             })
+    }
+
+    /// Whether a page shows any text.
+    pub(crate) fn has_text(&self, page: usize) -> bool {
+        let all = Span {
+            from: (page, 0),
+            to: (page, usize::MAX),
+        };
+        self.doc
+            .page_text(page)
+            .is_ok_and(|text| !all.shown(&self.doc, page, &text).is_empty())
     }
 
     /// Select the text of every page. No page is read for it.
@@ -200,7 +276,7 @@ fn copied(win: &ViewerWindow, clipboard: &TextClipboard, pages: usize, text: Str
 }
 
 /// Wire selecting and copying text in `win` to its session.
-pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
+pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, copying: &Rc<Copying>) {
     let (weak, s) = (win.as_weak(), Rc::clone(state));
     win.on_select(move |page, x, y, extend| {
         change(&weak, &s, |s| {
@@ -251,23 +327,17 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
     let (weak, s) = (win.as_weak(), Rc::clone(state));
     win.on_select_document(move || change(&weak, &s, Session::select_document));
 
-    let clipboard = Rc::new(TextClipboard::default());
-    // What was read for the copy that was asked for last.
-    let read: Arc<Mutex<Option<(u64, String)>>> = Arc::default();
-    let latest = Arc::new(AtomicU64::new(0));
-    let waiting = Rc::new(Cell::new(0usize));
-    let (weak, put) = (win.as_weak(), Rc::clone(&clipboard));
-    let (slot, newest, pages) = (Arc::clone(&read), Arc::clone(&latest), Rc::clone(&waiting));
+    let (weak, window) = (win.as_weak(), Rc::clone(copying));
     win.on_text_read(move || {
-        let text = slot.lock().ok().and_then(|mut slot| slot.take());
-        if let (Some(win), Some((n, text))) = (weak.upgrade(), text) {
-            if n == newest.load(Ordering::SeqCst) {
+        let read = window.read.lock().ok().and_then(|mut slot| slot.take());
+        if let (Some(win), Some((n, text))) = (weak.upgrade(), read) {
+            if n == window.latest.load(Ordering::SeqCst) {
                 win.set_status("".into());
-                copied(&win, &put, pages.get(), text);
+                copied(&win, &window.clipboard, window.pages.take(), text);
             }
         }
     });
-    let (weak, s) = (win.as_weak(), Rc::clone(state));
+    let (weak, s, copying) = (win.as_weak(), Rc::clone(state), Rc::clone(copying));
     win.on_copy(move || {
         let Some(win) = weak.upgrade() else { return };
         let (doc, span) = {
@@ -276,13 +346,14 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
             (Arc::clone(&s.doc), span)
         };
         // A copy that is still being read is no longer wanted.
-        let n = latest.fetch_add(1, Ordering::SeqCst) + 1;
+        let n = copying.latest.fetch_add(1, Ordering::SeqCst) + 1;
+        if copying.pages.take() > 0 {
+            win.set_status("".into());
+        }
         let pages = span.pages().count();
         if pages > AT_ONCE {
-            say(&win, "Copying the text…", "جارٍ نسخ النص…");
-            waiting.set(pages);
-            let (slot, newest, weak) = (Arc::clone(&read), Arc::clone(&latest), win.as_weak());
-            let doc = Arc::clone(&doc);
+            let (slot, newest) = (Arc::clone(&copying.read), Arc::clone(&copying.latest));
+            let (weak, doc) = (win.as_weak(), Arc::clone(&doc));
             let spawned = std::thread::Builder::new()
                 .name("wathaeq-copy".into())
                 .spawn(move || {
@@ -291,16 +362,21 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
                         return;
                     };
                     if let Ok(mut slot) = slot.lock() {
-                        *slot = Some((n, text));
+                        // A later copy can have been read already.
+                        if slot.as_ref().is_none_or(|(other, _)| *other < n) {
+                            *slot = Some((n, text));
+                        }
                     }
                     let _ = weak.upgrade_in_event_loop(|win| win.invoke_text_read());
                 });
             if spawned.is_ok() {
+                copying.pages.set(pages);
+                say(&win, "Copying the text…", "جارٍ نسخ النص…");
                 return;
             }
         }
         if let Some(text) = span.text(&doc, || true) {
-            copied(&win, &clipboard, pages, text);
+            copied(&win, &copying.clipboard, pages, text);
         }
     });
 }
