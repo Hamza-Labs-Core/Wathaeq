@@ -1508,15 +1508,22 @@ pub(crate) struct PageSlot {
     pub base_page_index: Option<usize>,
 }
 
-/// Which page this is and how it lies. Equal places have the same content, the same edges and the
-/// same rotation, whatever was printed over the page or added to it as comments.
+/// Which page this is and how it lies. Equal places have the same content in the same spots, the
+/// same edges and the same rotation, whatever was printed over the page or added to it as comments.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PagePlace(PageSlot);
+pub struct PagePlace {
+    slot: PageSlot,
+    /// What makes the content smaller, to leave room for a header, a footer or both.
+    shrunk: Vec<Shrunk>,
+}
+
+/// Header, footer, margin and font size.
+type Shrunk = (bool, bool, f32, f32);
 
 impl PagePlace {
     /// The number of [`EditSession::page_id`].
     pub fn id(&self) -> u64 {
-        self.0.slot_id
+        self.slot.slot_id
     }
 }
 
@@ -1959,7 +1966,37 @@ impl EditSession {
 
     /// Every page as it lies now, to tell later which of them are still the same.
     pub fn page_places(&self) -> Vec<PagePlace> {
-        self.current.pages.iter().cloned().map(PagePlace).collect()
+        let mut places: Vec<PagePlace> = self
+            .current
+            .pages
+            .iter()
+            .map(|slot| PagePlace {
+                slot: slot.clone(),
+                shrunk: Vec::new(),
+            })
+            .collect();
+        for layer in &self.current.overlays {
+            let OverlayLayer::HeaderFooter(cfg) = layer else {
+                continue;
+            };
+            let any = |texts: [&String; 3]| texts.iter().any(|t| !t.trim().is_empty());
+            let header = any([&cfg.header_left, &cfg.header_center, &cfg.header_right]);
+            let footer = any([&cfg.footer_left, &cfg.footer_center, &cfg.footer_right]);
+            if !cfg.shrink_to_avoid_overlap || !(header || footer) {
+                continue;
+            }
+            let shrunk = (header, footer, cfg.margin_y, cfg.font_size);
+            let on: Vec<usize> = match &cfg.pages {
+                Some(pages) => pages.clone(),
+                None => (0..places.len()).collect(),
+            };
+            for page in on {
+                if let Some(place) = places.get_mut(page) {
+                    place.shrunk.push(shrunk);
+                }
+            }
+        }
+        places
     }
 
     /// Where the page with this id is now.
