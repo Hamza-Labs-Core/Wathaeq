@@ -836,14 +836,31 @@ pub(crate) fn build_outlines(
 /// Hierarchical outline node preserving destination details (`/XYZ`, `/FitH`, `/FitV`, `/FitR`,
 /// etc.), external `/A` actions, destinationless containers, colors (`/C`), style flags (`/F`),
 /// and collapsed state (`/Count < 0`).
-struct OutlineTreeNode {
-    title: PdfVal,
+pub(crate) struct OutlineTreeNode {
+    /// The title in the file that it comes from.
+    pub(crate) id: Option<ObjectIdentifier>,
+    pub(crate) title: PdfVal,
     dest: Option<PdfVal>,
     action: Option<PdfVal>,
     color: Option<PdfVal>,
     flags: Option<PdfVal>,
     closed: bool,
-    children: Vec<OutlineTreeNode>,
+    pub(crate) children: Vec<OutlineTreeNode>,
+}
+
+impl OutlineTreeNode {
+    pub(crate) fn to_place(title: PdfVal, dest: PdfVal) -> Self {
+        Self {
+            id: None,
+            title,
+            dest: Some(dest),
+            action: None,
+            color: None,
+            flags: None,
+            closed: false,
+            children: Vec::new(),
+        }
+    }
 }
 
 /// Write a forest of `OutlineTreeNode`s as a valid PDF `/Outlines` tree inside `builder`.
@@ -1027,6 +1044,28 @@ fn extract_remapped_outline_forest(
     src_page_to_dst: &HashMap<ObjectIdentifier, (u32, u16)>,
     old_idx_to_dst: &HashMap<usize, (u32, u16)>,
     keep_named_dests: bool,
+    copier_builder: Option<(&mut PdfCopier<'_>, &mut PdfBuilder)>,
+    limits: Limits,
+) -> Result<Vec<OutlineTreeNode>> {
+    remapped_outline_forest(
+        src_doc,
+        src_page_to_dst,
+        old_idx_to_dst,
+        keep_named_dests,
+        false,
+        copier_builder,
+        limits,
+    )
+}
+
+/// [`extract_remapped_outline_forest`]. With `keep_lost`, a title whose page was never in the file
+/// stays, as a title that leads nowhere.
+fn remapped_outline_forest(
+    src_doc: &Document,
+    src_page_to_dst: &HashMap<ObjectIdentifier, (u32, u16)>,
+    old_idx_to_dst: &HashMap<usize, (u32, u16)>,
+    keep_named_dests: bool,
+    keep_lost: bool,
     mut copier_builder: Option<(&mut PdfCopier<'_>, &mut PdfBuilder)>,
     limits: Limits,
 ) -> Result<Vec<OutlineTreeNode>> {
@@ -1058,9 +1097,11 @@ fn extract_remapped_outline_forest(
         depth: usize,
         src_page_to_dst: &HashMap<ObjectIdentifier, (u32, u16)>,
         old_idx_to_dst: &HashMap<usize, (u32, u16)>,
+        src_page_ids: &HashMap<ObjectIdentifier, usize>,
         named_dests: &HashMap<(bool, Vec<u8>), usize>,
         dests_truncated: bool,
         keep_named_dests: bool,
+        keep_lost: bool,
         copier_builder: &mut Option<(&mut PdfCopier<'_>, &mut PdfBuilder)>,
         limits: Limits,
         visited: &mut HashSet<ObjectIdentifier>,
@@ -1089,9 +1130,11 @@ fn extract_remapped_outline_forest(
                     depth + 1,
                     src_page_to_dst,
                     old_idx_to_dst,
+                    src_page_ids,
                     named_dests,
                     dests_truncated,
                     keep_named_dests,
+                    keep_lost,
                     copier_builder,
                     limits,
                     visited,
@@ -1113,6 +1156,20 @@ fn extract_remapped_outline_forest(
                 Dangling,
             }
 
+            // Whether the file itself has the page that this one names.
+            let was_lost = |dest: Option<HObject<'_>>| match dest {
+                Some(HObject::Array(arr)) => match arr.raw_iter().next() {
+                    Some(MaybeRef::Ref(r)) => !src_page_ids.contains_key(&r.into()),
+                    Some(MaybeRef::NotRef(HObject::Number(n))) => usize::try_from(n.as_i64())
+                        .map_or(true, |i| i >= src_page_ids.len()),
+                    _ => true,
+                },
+                Some(HObject::String(s)) => {
+                    !named_dests.contains_key(&(false, s.as_bytes().to_vec()))
+                }
+                Some(HObject::Name(n)) => !named_dests.contains_key(&(true, n.as_ref().to_vec())),
+                _ => true,
+            };
             let resolve_named = |is_name: bool, name_bytes: &[u8]| -> Result<LinkOutcome> {
                 if name_bytes.len() > limits.max_string_bytes {
                     return Err(Error::BudgetExceeded(
@@ -1234,6 +1291,18 @@ fn extract_remapped_outline_forest(
                 LinkOutcome::Container
             };
 
+            let outcome = match outcome {
+                LinkOutcome::Dangling
+                    if keep_lost
+                        && was_lost(dict.get::<HObject<'_>>(b"Dest").or_else(|| {
+                            dict.get::<HDict<'_>>(b"A")?.get::<HObject<'_>>(b"D")
+                        })) =>
+                {
+                    LinkOutcome::Container
+                }
+                other => other,
+            };
+
             let title = dict
                 .get::<hayro_syntax::object::String<'_>>(b"Title")
                 .map(|s| PdfVal::Str(s.as_bytes().to_vec()))
@@ -1248,6 +1317,7 @@ fn extract_remapped_outline_forest(
             match outcome {
                 LinkOutcome::Container => {
                     out.push(OutlineTreeNode {
+                        id: Some(cur),
                         title,
                         dest: None,
                         action: None,
@@ -1259,6 +1329,7 @@ fn extract_remapped_outline_forest(
                 }
                 LinkOutcome::Dest(dest) => {
                     out.push(OutlineTreeNode {
+                        id: Some(cur),
                         title,
                         dest: Some(dest),
                         action: None,
@@ -1270,6 +1341,7 @@ fn extract_remapped_outline_forest(
                 }
                 LinkOutcome::Action(action) => {
                     out.push(OutlineTreeNode {
+                        id: Some(cur),
                         title,
                         dest: None,
                         action: Some(action),
@@ -1298,14 +1370,49 @@ fn extract_remapped_outline_forest(
         0,
         src_page_to_dst,
         old_idx_to_dst,
+        &src_page_ids,
         &named_dests,
         dests_truncated,
         keep_named_dests,
+        keep_lost,
         &mut copier_builder,
         limits,
         &mut visited,
         &mut total_seen,
     )
+}
+
+/// The titles of the file that the edited document still has, in reading order with their depth.
+pub(crate) fn forest_ids(session: &EditSession) -> Result<Vec<(ObjectIdentifier, usize)>> {
+    fn walk(nodes: &[OutlineTreeNode], depth: usize, out: &mut Vec<(ObjectIdentifier, usize)>) {
+        for node in nodes {
+            out.extend(node.id.map(|id| (id, depth)));
+            walk(&node.children, depth + 1, out);
+        }
+    }
+    let base = &session.sources[0];
+    let pages = base.raw_pdf().pages();
+    let (mut by_id, mut by_index) = (HashMap::new(), HashMap::new());
+    for index in session.current.pages.iter().filter_map(|s| s.base_page_index) {
+        by_index.insert(index, (0, 0));
+        if let Some(id) = pages.get(index).and_then(|p| p.raw().obj_id()) {
+            by_id.insert(id, (0, 0));
+        }
+    }
+    // A document written again has already lost the titles that led nowhere.
+    let keep_lost = session.current.bookmarks.is_some() || session.pages_untouched();
+    let forest = remapped_outline_forest(
+        base,
+        &by_id,
+        &by_index,
+        true,
+        keep_lost,
+        None,
+        session.limits,
+    )?;
+    let mut out = Vec::new();
+    walk(&forest, 0, &mut out);
+    Ok(out)
 }
 
 /// Filter and remap `outline` items through `old_to_new_page` (legacy helper kept for compatibility).
@@ -1469,6 +1576,8 @@ pub(crate) struct DocumentPatch {
     pub(crate) overlay_slot_targets: Vec<Option<Vec<u64>>>,
     /// Top-level bookmarks automatically added by ordered merges: `(title, target_slot_id)`.
     pub(crate) added_bookmarks: Vec<(String, u64)>,
+    /// The outline when it was changed by hand. Later merges still go to `added_bookmarks`.
+    pub(crate) bookmarks: Option<Arc<Vec<crate::bookmarks::Entry>>>,
     /// True if any structural change occurred beyond in-place base-page rotation/crop/labels/overlays.
     pub(crate) structural_edit: bool,
     /// Highlights, notes and other comments added, changed or deleted.
@@ -1609,6 +1718,7 @@ impl EditSession {
                 overlays: Vec::new(),
                 overlay_slot_targets: Vec::new(),
                 added_bookmarks: Vec::new(),
+                bookmarks: None,
                 structural_edit: false,
                 marks: Arc::default(),
             },
@@ -3120,14 +3230,22 @@ impl EditSession {
         // Rebuild `/Outlines` preserving hierarchy, destinationless headers, external actions,
         // and explicit view parameters (`/XYZ`, `/FitH`, etc.), copying indirect action objects
         // through `copiers[0]` so cross-document / compact object IDs are always remapped.
-        let mut outline_forest = extract_remapped_outline_forest(
+        let mut outline_forest = remapped_outline_forest(
             &self.sources[0],
             &base_src_id_to_dst_ref,
             &base_idx_to_dst_ref,
             true,
+            self.current.bookmarks.is_some(),
             Some((&mut copiers[0], &mut builder)),
             self.limits,
         )?;
+        if let Some(entries) = &self.current.bookmarks {
+            let slots = self.current.pages.iter().map(|s| s.slot_id);
+            let pages: HashMap<u64, u32> = slots.zip(slot_page_ids.iter().copied()).collect();
+            outline_forest = crate::bookmarks::arrange(outline_forest, entries, |slot| {
+                pages.get(&slot).map(|id| (*id, 0))
+            });
+        }
         if !self.current.added_bookmarks.is_empty() {
             let slot_to_page_id: HashMap<u64, u32> = self
                 .current
@@ -3139,6 +3257,7 @@ impl EditSession {
             for (title, sid) in &self.current.added_bookmarks {
                 if let Some(&pid) = slot_to_page_id.get(sid) {
                     outline_forest.push(OutlineTreeNode {
+                        id: None,
                         title: PdfVal::text_str(title),
                         dest: Some(PdfVal::Array(vec![
                             PdfVal::obj_ref(pid),
@@ -3416,7 +3535,8 @@ impl EditSession {
         let mut catalog_dirty = needs_new_pages_tree
             || labels_dirty
             || !self.current.overlays.is_empty()
-            || !self.current.added_bookmarks.is_empty();
+            || !self.current.added_bookmarks.is_empty()
+            || self.current.bookmarks.is_some();
 
         for (slot_idx, slot) in self.current.pages.iter().enumerate() {
             let (planned_pid, planned_gen) = planned_slot_refs[slot_idx];
@@ -3664,16 +3784,24 @@ impl EditSession {
             } else {
                 PdfVal::Dict(vec![(b"Type".to_vec(), PdfVal::name(b"Catalog"))])
             };
-            if needs_new_pages_tree {
-                catalog.dict_set(b"Pages", PdfVal::obj_ref(new_pages_id));
-                let mut outline_forest = extract_remapped_outline_forest(
+            if needs_new_pages_tree || self.current.bookmarks.is_some() {
+                let mut outline_forest = remapped_outline_forest(
                     base_doc,
                     &base_src_id_to_dst_ref,
                     &base_idx_to_dst_ref,
                     true,
+                    self.current.bookmarks.is_some(),
                     None,
                     self.limits,
                 )?;
+                if let Some(entries) = &self.current.bookmarks {
+                    let slots = self.current.pages.iter().map(|s| s.slot_id);
+                    let pages: HashMap<u64, (u32, u16)> =
+                        slots.zip(page_refs.iter().copied()).collect();
+                    outline_forest = crate::bookmarks::arrange(outline_forest, entries, |slot| {
+                        pages.get(&slot).copied()
+                    });
+                }
                 if !self.current.added_bookmarks.is_empty() {
                     let slot_to_page_ref: HashMap<u64, (u32, u16)> = self
                         .current
@@ -3685,6 +3813,7 @@ impl EditSession {
                     for (title, sid) in &self.current.added_bookmarks {
                         if let Some(&(pid, pgen)) = slot_to_page_ref.get(sid) {
                             outline_forest.push(OutlineTreeNode {
+                                id: None,
                                 title: PdfVal::text_str(title),
                                 dest: Some(PdfVal::Array(vec![
                                     PdfVal::Ref(pid, pgen),
@@ -3704,6 +3833,9 @@ impl EditSession {
                 } else {
                     catalog.dict_remove(b"Outlines");
                 }
+            }
+            if needs_new_pages_tree {
+                catalog.dict_set(b"Pages", PdfVal::obj_ref(new_pages_id));
 
                 // If any base pages were deleted, clean dangling destinations & AcroForm widgets
                 // pointing to deleted base pages incrementally too!
@@ -5457,6 +5589,7 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
                 if !bookmark_title.trim().is_empty() {
                     let first_pid = page_ids[start_page_pos];
                     outline_roots.push(OutlineTreeNode {
+                        id: None,
                         title: PdfVal::text_str(bookmark_title),
                         dest: Some(PdfVal::Array(vec![
                             PdfVal::obj_ref(first_pid),
@@ -5504,6 +5637,7 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
                 page_ids.push(pid);
                 if !bookmark_title.trim().is_empty() {
                     outline_roots.push(OutlineTreeNode {
+                        id: None,
                         title: PdfVal::text_str(bookmark_title),
                         dest: Some(PdfVal::Array(vec![
                             PdfVal::obj_ref(pid),

@@ -6,11 +6,11 @@ import {
     AttachmentEntry,
     HighlightBox,
     OrganizerCard,
-    OutlineEntry,
     PageMetrics,
     SignatureEntry,
     WathaeqViewer,
 } from "viewer.slint";
+import { Bookmarks, BookmarkStep, OutlineEntry } from "bookmarks.slint";
 import { TitleBar } from "titlebar.slint";
 import { CloseBar, CloseQuestion, CloseAnswer } from "close.slint";
 import { Markup, MarkBox, MarkCard } from "markup.slint";
@@ -32,7 +32,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Protecting, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, PrintState, PrintRow, PrintRowKind }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Protecting, Bookmarks, BookmarkStep, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, PrintState, PrintRow, PrintRowKind }
 // The Settings and help windows of the Kit, and what fills them.
 export { MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 

@@ -163,6 +163,7 @@ pub(crate) fn bind(
         move || {
             let Some(win) = weak.upgrade() else { return };
             if !installing.load(Ordering::SeqCst) {
+                super::bookmarks::settle(&win);
                 apply(&win, &mut state.borrow_mut(), &refresh, remove);
             }
         }

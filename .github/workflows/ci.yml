@@ -65,13 +65,13 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --no-fail-fast --features slint/renderer-software,test-probe -- --include-ignored --nocapture --test-threads=1 cold_raster_timing cached_repaints_skip_mapping
+        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test bookmarks --no-fail-fast --features slint/renderer-software,test-probe -- --include-ignored --nocapture --test-threads=1 cold_raster_timing cached_repaints_skip_mapping time_to_change
       - name: Render website samples at 1x and 2x
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --test marks --test forms --test sign --test protect --test layout --test tabs --test recover --test parts --test shared --test selection --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
+        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --test marks --test forms --test sign --test protect --test layout --test tabs --test recover --test parts --test shared --test selection --test bookmarks --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: runner.os == 'Linux'
         with:
@@ -195,3 +195,10 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans sources
+      # The same check as in the release, with the Kit of release.yml.
+      - name: Every library in the app has its license text
+        if: ${{ !cancelled() }}
+        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@a3f784ad0295169aaa70e36af206566025ff5a02
+        with:
+          package: wathaeq
+          title: Wathaeq

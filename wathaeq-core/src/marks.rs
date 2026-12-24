@@ -1202,6 +1202,7 @@ impl EditSession {
         alone.current.overlays.clear();
         alone.current.overlay_slot_targets.clear();
         alone.current.added_bookmarks.clear();
+        alone.current.bookmarks = None;
         alone.current.structural_edit = true;
         Ok(Arc::new(Document::open(
             alone.build_compact()?,
@@ -1470,6 +1471,7 @@ impl EditSession {
         !c.structural_edit
             && c.overlays.is_empty()
             && c.added_bookmarks.is_empty()
+            && c.bookmarks.is_none()
             && matches!(
                 c.page_labels,
                 crate::pages::PageLabelsPatch::Unchanged(_)
