@@ -1484,7 +1484,7 @@ impl EditSession {
             }
             return Ok(Arc::clone(&self.materialize_marks()?.sources[0]));
         }
-        let bytes = self.save_bytes_with_options(crate::writer::SaveOptions {
+        let bytes = self.save_open(crate::writer::SaveOptions {
             mode: crate::writer::SaveMode::Compact,
             allow_decrypt: true,
         })?;

@@ -5,7 +5,7 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.29"
+version = "0.1.33"
 edition = "2021"
 rust-version = "1.95"
 license = "MPL-2.0"
@@ -30,6 +30,11 @@ unicode-casefold = "0.2"
 unicode-normalization = "0.1"
 arboard = { version = "3", default-features = false }
 url = "2.5"
+# Passwords for saved files.
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+sha2 = "0.10"
+getrandom = "0.3"
 rfd = "0.18"
 pdf-writer = "0.16.0"
 image = { version = "0.25", default-features = false, features = ["png"] }

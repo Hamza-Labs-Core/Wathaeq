@@ -150,7 +150,26 @@ impl Document {
         let xref_outcome = verify_xref_prev_chain(&bytes, limits)?;
 
         let loaded = match password {
-            Some(password) => Pdf::new_with_password(bytes, password),
+            Some(password) => {
+                // Other apps change a password before they use it: "é" typed in two parts is the
+                // same as "é" typed at once.
+                let other = crate::protect::prepare(password)
+                    .ok()
+                    .filter(|other| other != password.as_bytes())
+                    .and_then(|other| String::from_utf8(other).ok());
+                match other {
+                    None => Pdf::new_with_password(bytes, password),
+                    Some(other) => {
+                        let bytes = Arc::new(bytes);
+                        match Pdf::new_with_password(Arc::clone(&bytes), password) {
+                            Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => {
+                                Pdf::new_with_password(bytes, &other)
+                            }
+                            loaded => loaded,
+                        }
+                    }
+                }
+            }
             None => Pdf::new(bytes),
         };
         let pdf = loaded.map_err(|err| match err {

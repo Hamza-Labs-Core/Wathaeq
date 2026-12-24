@@ -394,6 +394,36 @@ fn a_decision_is_recorded_under_the_name_of_who_made_it() {
 }
 
 #[test]
+fn taking_a_decision_back_leaves_those_of_others() {
+    let date = "D:20261223101500Z";
+    let mut edit = open(&foreign());
+    let id = edit.marks().0[2].id;
+    let said = |edit: &EditSession| {
+        let mark = edit.marks().0.remove(2);
+        (mark.state, mark.state_by)
+    };
+    let omar = (ReviewState::Accepted, "Omar".to_string());
+    assert!(edit.set_review_state(id, ReviewState::Accepted, "Omar", date).unwrap());
+    // Both before anything is saved, and with Omar's in the file.
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    for mut edit in [edit, open(&saved)] {
+        let id = edit.marks().0[2].id;
+        assert!(!edit.set_review_state(id, ReviewState::None, "Sara", date).unwrap());
+        assert!(edit.set_review_state(id, ReviewState::Accepted, "Sara", date).unwrap());
+        let both = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
+        assert_eq!(said(&both), (ReviewState::Accepted, "Sara".into()));
+        // Sara takes it back, at once or after saving.
+        for mut edit in [edit, both] {
+            let id = edit.marks().0[2].id;
+            assert!(edit.set_review_state(id, ReviewState::None, "Sara", date).unwrap());
+            assert_eq!(said(&edit), omar);
+            assert_eq!(said(&open(&edit.save_bytes(SaveMode::Incremental).unwrap())), omar);
+            assert_eq!(said(&open(&edit.save_bytes(SaveMode::Compact).unwrap())), omar);
+        }
+    }
+}
+
+#[test]
 fn what_the_list_shows_is_what_a_save_keeps() {
     let text = |more: &str| {
         format!("<< /Type /Annot /Subtype /Text /Rect [0 0 20 20] {more} >>")

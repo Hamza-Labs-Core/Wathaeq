@@ -327,6 +327,7 @@ impl Signer {
         let ui = win.global::<Signing>();
         ui.set_problem("".into());
         self.recall();
+        win.global::<super::Protecting>().invoke_close();
         ui.set_open(true);
     }
 
