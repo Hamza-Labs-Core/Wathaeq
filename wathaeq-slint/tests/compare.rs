@@ -2,7 +2,7 @@
 //! Two files side by side in the real window.
 mod common;
 
-use common::{click, find, key, on_ui_thread, picture, settle, wait_until};
+use common::{click, find, key, on_ui_thread, picture, picture_at, settle, wait_until};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, Model};
 use std::path::PathBuf;
@@ -767,6 +767,57 @@ fn screenshots() {
             let png = wathaeq_core::encode_png(shot.width(), shot.height(), shot.as_bytes());
             let file = dir.join(format!("detail-{lang}-compare-narrow.png"));
             std::fs::write(file, png.unwrap()).unwrap();
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// The picture for the website: a contract in two versions.
+#[test]
+#[ignore = "writes website pictures"]
+fn contract_screenshots() {
+    let Some(dir) = std::env::var_os("WATHAEQ_SHOTS").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    on_ui_thread(move || {
+        for (lang, rtl, names, added) in [
+            (
+                "ar",
+                true,
+                ["عقد الصيانة - قديم.pdf", "عقد الصيانة - جديد.pdf"],
+                "ويحق لأي طرف إنهاؤه",
+            ),
+            (
+                "en",
+                false,
+                [
+                    "Maintenance agreement - old.pdf",
+                    "Maintenance agreement - new.pdf",
+                ],
+                "Either side can end it",
+            ),
+        ] {
+            let folder = Folder::new("contract");
+            let [old, new] = ["old", "new"].map(|version| {
+                let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("../docs/samples/contract-{lang}-{version}.pdf"));
+                let name = names[usize::from(version == "new")];
+                folder.put(name, std::fs::read(path).unwrap())
+            });
+            let (ui, _tabs) = compared(rtl, old, new);
+            let found = rows(&ui);
+            let said: Vec<(&str, &str)> = found
+                .iter()
+                .map(|r| (r.old.as_str(), r.new.as_str()))
+                .collect();
+            assert!(said.contains(&("72", "24")), "{said:?}");
+            assert!(said.iter().any(|(_, new)| new.contains(added)), "{said:?}");
+            for (theme, dark) in [("dark", true), ("light", false)] {
+                ui.set_dark(dark);
+                let file = dir.join(format!("retina-{lang}-compare-contract-{theme}.png"));
+                picture_at(&ui, &file, slint::LogicalSize::new(1152., 720.), 2.5);
+            }
             let _ = ui.hide();
         }
     });
