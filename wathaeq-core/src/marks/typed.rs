@@ -267,6 +267,7 @@ impl Writer {
 impl EditSession {
     /// Type `text` onto the page at `index` as an undoable edit. `quad` says where it begins and
     /// how wide it may be, as the page is shown; [`measure_text`] tells how much it needs.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_text(
         &mut self,
         index: usize,
