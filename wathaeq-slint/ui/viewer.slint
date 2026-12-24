@@ -1688,16 +1688,16 @@ export component WathaeqViewer inherits Rectangle {
                     }
                     Across {
                         spacing: 6px;
-                        // The bar's primary action keeps its label; Cancel is an icon.
+                        // The answers to a question keep their words.
                         open-link-button := IconLabelButton {
                             icon: InsertIcons.link;
                             label: root.rtl ? "فتح" : "Open";
                             primary: true;
                             clicked => { root.close-link(true); }
                         }
-                        leave-link-button := IconButton {
+                        leave-link-button := IconLabelButton {
                             icon: AppIcons.close;
-                            text: root.rtl ? "إلغاء" : "Cancel";
+                            label: root.rtl ? "إلغاء" : "Cancel";
                             clicked => { root.close-link(false); }
                         }
                     }
