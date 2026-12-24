@@ -309,7 +309,7 @@ export component OutlinePane inherits Rectangle {
                                     Bookmarks.settle(true);
                                 }
                             }
-                            key-pressed(e) => {
+                            pressed(e) => {
                                 if e.text == Key.Return {
                                     Bookmarks.settle(true);
                                     keys.focus();

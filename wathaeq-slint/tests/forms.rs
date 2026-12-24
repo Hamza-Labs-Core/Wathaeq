@@ -588,3 +588,24 @@ fn a_question_about_a_web_address_gives_the_keys_back() {
         }
     });
 }
+
+/// The rules are the kit's, and tested there.
+#[test]
+fn the_arrows_home_and_end_follow_arabic_text_in_a_field() {
+    on_ui_thread(|| {
+        let w = sample_form::words(true);
+        let (ui, _) = open(true);
+        focus(&ui, w.name);
+        type_text(ui.window(), "بحر");
+        press(&ui, Key::Home);
+        type_text(ui.window(), "م");
+        // Over one letter, to the left.
+        press(&ui, Key::LeftArrow);
+        type_text(ui.window(), "و");
+        press(&ui, Key::End);
+        type_text(ui.window(), "ة");
+        press(&ui, Key::Return);
+        assert_eq!(boxed(&ui, w.name).text, "مبوحرة");
+        let _ = ui.hide();
+    });
+}
