@@ -2,7 +2,7 @@
 //! Blacking out through the real window: marking, the new file, and what stays as it was.
 mod common;
 
-use common::{key, on_ui_thread, picture, settle, wait_until};
+use common::{key, on_ui_thread, picture, sample_form, settle, text_starting, wait_until};
 use slint::{
     platform::{Key, WindowEvent},
     ComponentHandle, Model,
@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{Allowed, Document, EditSession, Limits, Protection, SaveMode};
-use wathaeq_slint::{Bookmarks, Markup, PartsWriter, Redacting, TabSet, ViewerWindow};
+use wathaeq_slint::{
+    Bookmarks, Forms, Markup, Numbering, PartsWriter, Redacting, TabSet, Tabs, ViewerWindow,
+};
 
 /// Writes the copy beside the file, as the app does.
 struct Beside;
@@ -207,7 +209,7 @@ fn search_results_are_marked_together_and_taken_back_together() {
 }
 
 #[test]
-fn marks_leave_when_the_pages_change() {
+fn marks_stay_when_something_is_added_and_leave_with_their_page() {
     on_ui_thread(|| {
         let bytes = sample(false);
         let (ui, _tabs, folder) = window("pages", false, &bytes);
@@ -226,7 +228,10 @@ fn marks_leave_when_the_pages_change() {
         assert_eq!((red.get_count(), red.get_has_outline()), (1, true));
         ui.invoke_organize_insert_blank();
         settle(ui.window());
-        assert_eq!(red.get_count(), 0);
+        assert_eq!((red.get_count(), red.get_lost()), (1, 0));
+        ui.invoke_organize_rotate_page(0, 90);
+        settle(ui.window());
+        assert_eq!((red.get_count(), red.get_lost()), (0, 1));
         red.invoke_apply();
         assert!(!red.get_busy());
         assert!(
@@ -235,6 +240,197 @@ fn marks_leave_when_the_pages_change() {
             ui.get_error_text()
         );
         assert!(!folder.0.join("new.pdf").exists());
+    });
+}
+
+/// Where the window is while the pages change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Bar {
+    Open,
+    Closed,
+    OtherTab,
+}
+
+const LOST: [&str; 2] = ["Marks removed because", "أُزيلت تحديدات لأن"];
+
+/// An empty page and a form behind it, with a mark on the first and two on the second.
+fn marked(name: &str, rtl: bool) -> (ViewerWindow, Rc<TabSet>, Folder) {
+    let bytes = sample_form::after(rtl, 0, 1);
+    let (ui, tabs, folder) = window(name, rtl, &bytes);
+    let red = ui.global::<Redacting>();
+    ui.invoke_run_command("redact".into());
+    settle(ui.window());
+    red.invoke_add_area(0, 10., 10., 60., 40.);
+    red.invoke_add_area(1, 10., 10., 60., 40.);
+    red.invoke_add_area(1, 10., 60., 60., 90.);
+    assert_eq!((red.get_count(), red.get_lost()), (3, 0));
+    (ui, tabs, folder)
+}
+
+#[test]
+fn marks_stay_on_the_same_content_and_removed_ones_are_counted() {
+    type Change = fn(&ViewerWindow);
+    let watermark: Change = |ui| {
+        ui.invoke_organize_apply_watermark("Draft".into(), 0.4, 45, false, false);
+    };
+    let bates: Change = |ui| ui.invoke_organize_apply_bates("A".into(), 1);
+    // What is done, how many marks are left on both pages, and how many were removed.
+    let changes: [(&str, Change, [usize; 2], i32); 12] = [
+        (
+            "numbers",
+            |ui| ui.global::<Numbering>().invoke_apply(),
+            [1, 2],
+            0,
+        ),
+        ("watermark", watermark, [1, 2], 0),
+        ("bates", bates, [1, 2], 0),
+        (
+            "strip",
+            |ui| {
+                ui.invoke_organize_apply_bates("A".into(), 1);
+                ui.invoke_organize_strip_overlays();
+            },
+            [1, 2],
+            0,
+        ),
+        (
+            "comment",
+            |ui| ui.global::<Markup>().invoke_place_note(0, 120., 100.),
+            [1, 2],
+            0,
+        ),
+        (
+            "entry",
+            |ui| {
+                let forms = ui.global::<Forms>();
+                let boxes = forms.invoke_boxes(1, forms.get_version());
+                let day = boxes.iter().find(|b| b.label == "Tuesday").unwrap();
+                forms.invoke_toggle(day.place);
+                assert!(ui.get_dirty());
+            },
+            [1, 2],
+            0,
+        ),
+        (
+            "undo",
+            |ui| {
+                ui.invoke_organize_apply_watermark("Draft".into(), 0.4, 45, false, false);
+                ui.invoke_organize_undo();
+            },
+            [1, 2],
+            0,
+        ),
+        // The marks of the page behind it go along.
+        ("delete", |ui| ui.invoke_organize_delete_page(0), [2, 0], 1),
+        (
+            "delete and undo",
+            |ui| {
+                ui.invoke_organize_delete_page(0);
+                ui.invoke_organize_undo();
+            },
+            [0, 2],
+            1,
+        ),
+        ("move", |ui| ui.invoke_organize_drag_move(0, 1), [2, 1], 0),
+        (
+            "rotate",
+            |ui| ui.invoke_organize_rotate_page(1, 90),
+            [1, 0],
+            2,
+        ),
+        // Another message comes after it.
+        (
+            "delete, then numbers",
+            |ui| {
+                ui.invoke_organize_delete_page(0);
+                ui.global::<Numbering>().invoke_apply();
+            },
+            [2, 0],
+            1,
+        ),
+    ];
+    on_ui_thread(move || {
+        for (name, change, left, lost) in changes {
+            for bar in [Bar::Open, Bar::Closed, Bar::OtherTab] {
+                let case = format!("{name}, {bar:?}");
+                let (ui, tabs, folder) = marked("same", false);
+                let red = ui.global::<Redacting>();
+                if bar == Bar::Closed {
+                    red.invoke_close();
+                }
+                change(&ui);
+                settle(ui.window());
+                assert!(ui.get_error_text().is_empty(), "{case}");
+                if bar == Bar::OtherTab {
+                    let other = folder.0.join("other.pdf");
+                    std::fs::write(&other, sample(false)).unwrap();
+                    tabs.open(other);
+                    settle(ui.window());
+                    assert_eq!((red.get_count(), red.get_lost()), (0, 0), "{case}");
+                    ui.global::<Tabs>().invoke_select(0);
+                    settle(ui.window());
+                }
+                if bar != Bar::Open {
+                    assert!(!red.get_open(), "{case}");
+                    ui.invoke_run_command("redact".into());
+                }
+                ui.set_organize_mode(false);
+                settle(ui.window());
+                assert!(red.get_open(), "{case}");
+                let on = [0, 1].map(|page| red.invoke_boxes(page, 0).row_count());
+                assert_eq!(on, left, "{case}");
+                assert_eq!(red.get_count() as usize, left[0] + left[1], "{case}");
+                assert_eq!(red.get_lost(), lost, "{case}");
+                let said = text_starting(ui.window(), LOST[0]);
+                assert_eq!(said.is_some(), lost > 0, "{case}: {said:?}");
+                if let Some(said) = said {
+                    assert!(said.contains(&format!(": {lost}.")), "{case}: {said}");
+                }
+                let _ = ui.hide();
+            }
+        }
+    });
+}
+
+#[test]
+fn a_file_without_the_removed_marks_needs_a_yes() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let say = |en: &'static str, ar: &'static str| if rtl { ar } else { en };
+            let (ui, _tabs, folder) = marked("lost", rtl);
+            let red = ui.global::<Redacting>();
+            let new = folder.0.join("new.pdf");
+            ui.invoke_organize_delete_page(0);
+            ui.set_organize_mode(false);
+            settle(ui.window());
+            // Another mark does not make up for it.
+            red.invoke_add_area(0, 100., 10., 160., 40.);
+            assert_eq!((red.get_count(), red.get_lost()), (3, 1));
+
+            red.invoke_apply();
+            settle(ui.window());
+            assert!(red.get_asks_lost() && !red.get_busy() && !new.exists());
+            // The key that asked is still held down, and that is no yes.
+            key(ui.window(), Key::Return);
+            settle(ui.window());
+            assert!(!red.get_asks_lost() && !red.get_busy() && !new.exists());
+            assert_eq!((red.get_count(), red.get_lost()), (3, 1));
+            let line = text_starting(ui.window(), LOST[usize::from(rtl)]);
+            assert!(line.is_some(), "it stays after a no");
+
+            red.invoke_apply();
+            settle(ui.window());
+            named(&ui, say("Save a Copy Without Them", "حفظ نسخة بدونها"))
+                .unwrap()
+                .invoke_accessible_default_action();
+            finish(&ui);
+            assert!(new.exists(), "{}", ui.get_error_text());
+            // The next file starts afresh.
+            ui.global::<Tabs>().invoke_select(0);
+            settle(ui.window());
+            assert_eq!((red.get_count(), red.get_lost()), (0, 0));
+            let _ = ui.hide();
+        }
     });
 }
 
