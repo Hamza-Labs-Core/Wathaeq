@@ -43,6 +43,9 @@ SEEN = {
         "الضمان", "توقيع المورد", "توقيع المشتري",
     ],
 }
+# The text comment on each sample. It is in the list of comments, so the page does not read it.
+COMMENT = {"en": "Confirm studio access", "ar": "يرجى تأكيد موعد التركيب"}
+LINK = "https://example.com/terms?a=1"
 PAGE = re.compile(r"(?:Page|صفحة) (\d+)(.*)")
 failures = []
 
@@ -71,7 +74,7 @@ def missing_in_order(wanted, text):
 
 class Windows:
     PAGE, TEXT = 50006, 50020
-    LINK, HEADING = 50005, 30173
+    LINK, BUTTON, HEADING = 50005, 50000, 30173
 
     def __init__(self):
         import comtypes.client
@@ -81,6 +84,7 @@ class Windows:
         # Real places on the screen, also where the display is scaled.
         self.user.SetProcessDPIAware()
         api = comtypes.client.GetModule("UIAutomationCore.dll")
+        self.api = api
         self.uia = comtypes.client.CreateObject(
             "{ff48dba4-60ef-4201-aa87-54103eef594e}", interface=api.IUIAutomation
         )
@@ -127,6 +131,26 @@ class Windows:
         from ctypes.wintypes import POINT
 
         return self.uia.ElementFromPoint(POINT(int(x), int(y))).CurrentName or ""
+
+    def press(self, app, name):
+        """Do what a screen reader does to follow a link or press a button."""
+        element = self.named(self.window(app), name)
+        pattern = element.GetCurrentPattern(10000)
+        pattern.QueryInterface(self.api.IUIAutomationInvokePattern).Invoke()
+
+    def named(self, element, name):
+        if (element.CurrentName or "") == name:
+            return element
+        child = self.walker.GetFirstChildElement(element)
+        while child:
+            found = self.named(child, name)
+            if found:
+                return found
+            child = self.walker.GetNextSiblingElement(child)
+        return None
+
+    def has_keyboard(self):
+        return self.uia.GetFocusedElement().CurrentName or ""
 
     def focus(self, app):
         window = self.window(app)
@@ -205,6 +229,24 @@ class Mac:
         error, found = self.api.AXUIElementCopyElementAtPosition(app, x, y, None)
         return "" if error or found is None else str(self.get(found, "AXValue") or "")
 
+    def press(self, app, name):
+        self.api.AXUIElementPerformAction(self.named(self.window(app), name), "AXPress")
+
+    def named(self, element, name):
+        if name in [self.get(element, a) for a in ("AXValue", "AXDescription", "AXTitle")]:
+            return element
+        for child in self.get(element, "AXChildren") or []:
+            found = self.named(child, name)
+            if found:
+                return found
+        return None
+
+    def has_keyboard(self):
+        app = self.api.AXUIElementCreateApplication(self.process.pid)
+        element = self.get(app, "AXFocusedUIElement")
+        said = [self.get(element, a) for a in ("AXTitle", "AXDescription", "AXValue")] if element else []
+        return next((str(s) for s in said if s), "")
+
     def page_down(self, app):
         for down in (True, False):
             event = self.api.CGEventCreateKeyboardEvent(None, 121, down)
@@ -248,11 +290,56 @@ def wait(view, app, page, seconds=40):
     return elements
 
 
+def with_link(file):
+    """A page with one link and one line."""
+    def stream(content):
+        return f"<< /Length {len(content)} >>\nstream\n{content}\nendstream"
+
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 500] /Contents 4 0 R "
+        "/Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>",
+        stream("BT /F1 14 Tf 30 450 Td (Read the terms) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Type /Annot /Subtype /Link /Rect [30 440 200 470] /A << /S /URI /URI ({LINK}) >> >>",
+    ]
+    out, places = "%PDF-1.7\n", []
+    for n, content in enumerate(objects, 1):
+        places.append(len(out))
+        out += f"{n} 0 obj\n{content}\nendobj\n"
+    table = len(out)
+    out += f"xref\n0 {len(places) + 1}\n0000000000 65535 f \n"
+    out += "".join(f"{p:010} 00000 n \n" for p in places)
+    out += f"trailer\n<< /Size {len(places) + 1} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n"
+    file.write_text(out, "ascii", newline="\n")
+
+
+def follow(view, app, file):
+    """A link has a name, and following it asks first, with the exact address."""
+    name = "Link: Read the terms, example.com"
+    view.start(START, "en", file)
+    elements = wait(view, app, 1)
+    try:
+        said = [e["name"] for e in elements]
+        check("Link: it is offered with its words and where it leads", name in said, str([s for s in said if "ink" in s]))
+        if name in said:
+            view.press(app, name)
+            time.sleep(1)
+            said = [e["name"] for e in view.walk(view.window(app))]
+            check("Link: the question shows the exact address", any(LINK in s for s in said))
+            keyboard = view.has_keyboard()
+            check("Link: the question has the keyboard", keyboard == "Open", keyboard)
+    finally:
+        view.close(app)
+
+
 def written(app, file, out):
     text = out / (file.stem + ".txt")
     subprocess.run([str(app), "export-text", "-o", str(text), str(file)], check=True, timeout=60)
     lines = text.read_text("utf-8-sig").replace("\f", "\n").split("\n")
-    return [line.strip() for line in lines if line.strip()]
+    lines = [line.strip() for line in lines if line.strip()]
+    return [line for line in lines if plain(line) not in map(plain, COMMENT.values())]
 
 
 def compare(name, lang, elements, page, wanted, view):
@@ -270,7 +357,7 @@ def compare(name, lang, elements, page, wanted, view):
     under = [view.at(e["place"][0] + e["place"][2] / 2, e["place"][1] + e["place"][3] / 2) for e in lines]
     same = sum(a == b for a, b in zip(under, read))
     print(f"note: {same} of {len(read)} lines are also found by pointing at them")
-    print(f"note: headings {sum(e['heading'] for e in lines)}, links {sum(e['link'] for e in elements)}")
+    print(f"note: {sum(e['heading'] for e in lines)} lines are headings")
     return lines
 
 
@@ -318,7 +405,9 @@ def nvda(view, app, folder, out, name, lang, lines):
 
 
 def main():
-    app, start, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()
+    global START
+    app, start, out = (Path(arg).resolve() for arg in sys.argv[1:4])
+    START = start
     reader = Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else None
     out.mkdir(parents=True, exist_ok=True)
     view = Windows() if os.name == "nt" else Mac()
@@ -345,6 +434,10 @@ def main():
         finally:
             (out / f"{name}.json").write_text(json.dumps(elements, ensure_ascii=False, indent=1), "utf-8")
             view.close(app)
+    link = out / "link.pdf"
+    with_link(link)
+    follow(view, app, link)
+
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as f:

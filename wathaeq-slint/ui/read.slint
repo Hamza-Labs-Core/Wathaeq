@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
-// The text of the pages in view, for screen readers.
+// The text of the pages in view, for screen readers, and their links.
+import { Tokens } from "@maktab-kit/kit.slint";
 
 // One line of a page, in page points of the turned page.
 export struct ReadLine {
     text: string,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+}
+
+// The place of a link, in page points of the turned page.
+export struct ReadLink {
     x: float,
     y: float,
     w: float,
@@ -15,7 +24,50 @@ export global ReadAloud {
     in-out property <int> version;
     // What a page is called: its number, and whether its text can be read.
     // Only a screen reader asks for this, and that is what starts the reading.
-    pure callback name(page: int, rtl: bool, version: int) -> string;
+    // With `fields`, form fields are elements of their own and not part of the lines.
+    pure callback name(page: int, rtl: bool, fields: bool, version: int) -> string;
     // The lines of a page in reading order. None until a screen reader has asked for its name.
-    pure callback lines(page: int, version: int) -> [ReadLine];
+    pure callback lines(page: int, fields: bool, version: int) -> [ReadLine];
+    // The links of a page that lead somewhere, what they are called, and following one.
+    pure callback links(page: int, version: int) -> [ReadLink];
+    pure callback link-name(page: int, link: int, rtl: bool, version: int) -> string;
+    callback open-link(page: int, link: int);
+}
+
+// A link on the page, for the keyboard and screen readers. The mouse clicks the page itself.
+export component PageLink inherits Rectangle {
+    in property <string> name;
+    in property <bool> enabled: true;
+    callback open();
+    // Scroll so that this link is in view.
+    callback reveal(length, length);
+
+    accessible-role: button;
+    accessible-label: root.name;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.open(); } }
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        changed has-focus => {
+            if self.has-focus { root.reveal(root.absolute-position.y, root.height); }
+        }
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                root.open();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if keys.has-focus: Rectangle {
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: parent.height + 4px;
+        border-radius: 3px;
+        border-width: 2px;
+        border-color: Tokens.focus;
+    }
 }

@@ -1520,6 +1520,21 @@ impl Session {
         if self.last_query.trim().is_empty() {
             return String::new();
         }
+        let found = self.format_matches(rtl);
+        // Only pages that were searched are asked, so nothing is read here.
+        let known = AtomicBool::new(true);
+        let unread = (0..self.doc.page_count()).any(|page| {
+            let text = self.doc.page_text_cancellable(page, &known);
+            text.is_ok_and(|t| t.unknown_letters || t.truncated)
+        });
+        match (unread, rtl) {
+            (false, _) => found,
+            (true, false) => format!("{found} · some text could not be read"),
+            (true, true) => format!("{found} · تعذّرت قراءة بعض النص"),
+        }
+    }
+
+    fn format_matches(&self, rtl: bool) -> String {
         if self.matches.is_empty() {
             return if rtl {
                 "لا توجد نتائج".to_string()
@@ -1594,19 +1609,22 @@ impl Session {
         let info = self.doc.page_info(page).ok()?;
         let (x, y) = view_to_page(info, self.options.rotation, vx, vy);
         let link = self.doc.link_at(page, x, y).ok()??;
-        match &link.target {
-            LinkTarget::InternalPage(target_page) => Some(ActivatedTarget::JumpPage(*target_page)),
-            LinkTarget::ExternalUri(uri) => match classify_link(uri) {
-                LinkClass::Allowed { .. } => Some(ActivatedTarget::ExternalUri(uri.clone())),
-                LinkClass::Blocked { reason } => {
-                    tracing::warn!(reason, "blocked unsafe PDF link click");
-                    None
-                }
-            },
-            LinkTarget::Blocked(kind) => {
-                tracing::warn!(?kind, "blocked active PDF link action");
-                None
+        let target = Self::target(&link.target);
+        if target.is_none() {
+            tracing::warn!("blocked unsafe PDF link click");
+        }
+        target
+    }
+
+    /// Where a link leads, if it may be followed.
+    fn target(target: &LinkTarget) -> Option<ActivatedTarget> {
+        match target {
+            LinkTarget::InternalPage(page) => Some(ActivatedTarget::JumpPage(*page)),
+            LinkTarget::ExternalUri(uri) => {
+                let allowed = matches!(classify_link(uri), LinkClass::Allowed { .. });
+                allowed.then(|| ActivatedTarget::ExternalUri(uri.clone()))
             }
+            LinkTarget::Blocked(_) => None,
         }
     }
 

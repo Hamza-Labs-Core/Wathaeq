@@ -2,15 +2,16 @@
 //! What a screen reader finds on the pages, through the real window.
 mod common;
 
-use common::{on_ui_thread, settle, wait_until};
+use common::{click, find, key, on_ui_thread, settle, wait_until};
 use i_slint_core::{
     accessibility::{accessible_descendents, AccessibleStringProperty},
     items::{AccessibleRole, ItemRc},
     window::WindowInner,
 };
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
-use slint::{ComponentHandle, Model};
-use wathaeq_slint::{ReadAloud, ViewerWindow};
+use slint::{platform::Key, ComponentHandle, Model};
+use wathaeq_core::{Allowed, EditSession, Limits, Protection, SaveMode};
+use wathaeq_slint::{Forms, ReadAloud, ViewerWindow};
 
 /// Pages of lines from top to bottom. Text that is not English is written as `/ActualText`.
 fn pdf(pages: &[&[&str]]) -> Vec<u8> {
@@ -49,6 +50,66 @@ fn pdf(pages: &[&[&str]]) -> Vec<u8> {
         pdf.stream(content, &c.finish());
     }
     pdf.finish()
+}
+
+/// One page with "Name" on it, and these objects (numbered from 10) as its annotations. The first
+/// one is a form field.
+fn with_annotations(annotations: &[&str], streams: &[(i32, &str)]) -> Vec<u8> {
+    let kids: Vec<String> = (0..annotations.len()).map(|i| format!("{} 0 R", 10 + i)).collect();
+    let text = |s: &str| format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len());
+    let font = "/Font << /F1 5 0 R >>";
+    let mut objects = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [10 0 R] \
+             /DR << /Font << /F1 5 0 R >> >> /DA (/F1 12 Tf 0 g) >> >>".to_string()),
+        (2, "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_string()),
+        (3, format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 500] /Contents 4 0 R \
+             /Resources << {font} >> /Annots [{}] >>", kids.join(" "))),
+        (4, text("BT /F1 14 Tf 30 450 Td (Name and terms) Tj ET")),
+        (5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string()),
+        (6, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 500] >>".to_string()),
+    ];
+    objects.extend((10..).zip(annotations.iter().map(|a| a.to_string())));
+    for (number, content) in streams {
+        let form = format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << {font} >> /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        );
+        objects.push((*number, form));
+    }
+    objects.sort();
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut places = vec![None; objects.last().unwrap().0 as usize + 1];
+    for (number, object) in &objects {
+        places[*number as usize] = Some(out.len());
+        out.extend(format!("{number} 0 obj\n{object}\nendobj\n").bytes());
+    }
+    let table = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", places.len()).bytes());
+    for place in &places[1..] {
+        let row = place.map_or("0000000000 65535 f \n".into(), |p| format!("{p:010} 00000 n \n"));
+        out.extend(row.bytes());
+    }
+    let size = places.len();
+    out.extend(
+        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n").bytes(),
+    );
+    out
+}
+
+/// What has the keyboard.
+fn focused(ui: &ViewerWindow) -> String {
+    let item = WindowInner::from_pub(ui.window()).focus_item.borrow().upgrade();
+    let mut item = item.and_then(|i| i.parent_item(i_slint_core::item_tree::ParentItemTraversalMode::StopAtPopups));
+    while let Some(at) = item {
+        if let Some(name) = at.accessible_string_property(AccessibleStringProperty::Label) {
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+        item = at.parent_item(i_slint_core::item_tree::ParentItemTraversalMode::StopAtPopups);
+    }
+    String::new()
 }
 
 /// Every text and picture in the order a screen reader goes through them.
@@ -129,7 +190,7 @@ fn only_the_pages_in_view_are_read_and_only_for_a_screen_reader() {
 
         // Selecting reads the page, but nobody has asked for its lines.
         ui.invoke_select_all(0);
-        let read = |page| ui.global::<ReadAloud>().invoke_lines(page, 0).row_count();
+        let read = |page| ui.global::<ReadAloud>().invoke_lines(page, false, 0).row_count();
         assert_eq!(read(0), 0);
 
         settle(ui.window());
@@ -184,5 +245,165 @@ fn turning_the_page_keeps_its_text() {
         let after = pages(&ui, "Page 1", "Second");
         assert_eq!(names(&after[..3]), ["Page 1", "First", "Second"]);
         assert!(before[1].2 < before[2].2 && after[1].2 > after[2].2);
+    });
+}
+
+#[test]
+fn a_page_says_when_some_letters_are_not_known() {
+    on_ui_thread(|| {
+        let some = pdf(&[&["Header", "\u{1}\u{2}\u{3}"]]);
+        for (rtl, says) in [
+            (false, "Page 1, some of its text could not be read"),
+            (true, "صفحة 1، تعذّرت قراءة بعض نصها"),
+        ] {
+            let (ui, _) = common::window(some.clone(), "Part.pdf", rtl);
+            settle(ui.window());
+            pages(&ui, says, says);
+        }
+        // A search on such a page says it as well.
+        let session = |bytes| {
+            wathaeq_slint::Session::open_with_limits(bytes, Limits::attachment(), "a".into())
+        };
+        let (_, _, status) = session(some).unwrap().find("total", false, false);
+        assert_eq!(status, "No matches · some text could not be read");
+        let (_, _, status) = session(pdf(&[&["Header"]])).unwrap().find("total", false, true);
+        assert_eq!(status, "لا توجد نتائج");
+    });
+}
+
+#[test]
+fn a_line_stays_the_same_element_while_other_pages_are_read() {
+    on_ui_thread(|| {
+        let (ui, _) = common::window(pdf(&[&["One", "Two"], &["Three"]]), "Two.pdf", false);
+        settle(ui.window());
+        pages(&ui, "Page 1", "Two");
+        let read = ui.global::<ReadAloud>();
+        let before = read.invoke_lines(0, false, 0);
+        read.set_version(read.get_version() + 1);
+        settle(ui.window());
+        assert!(before == read.invoke_lines(0, false, 0));
+        // Another turn moves every line.
+        ui.set_rotation(90);
+        ui.invoke_rotate_changed(90);
+        assert!(before != read.invoke_lines(0, false, 0));
+    });
+}
+
+const NAME_FIELD: &str = "<< /Type /Annot /Subtype /Widget /FT /Tx /T (Full name) /V (Nora) \
+    /DA (/F1 12 Tf 0 g) /Rect [30 380 230 400] /AP << /N 20 0 R >> >>";
+
+#[test]
+fn what_fields_and_comments_write_is_not_read_twice() {
+    on_ui_thread(|| {
+        let file = with_annotations(
+            &[
+                NAME_FIELD,
+                "<< /Type /Annot /Subtype /FreeText /Contents (Please check) /DA (/F1 12 Tf 0 g) \
+                 /Rect [30 300 230 320] /AP << /N 21 0 R >> >>",
+                // A stamp is not in the list of text comments, so it stays.
+                "<< /Type /Annot /Subtype /Stamp /Rect [30 200 230 220] /AP << /N 22 0 R >> >>",
+            ],
+            &[
+                (20, "BT /F1 12 Tf 2 5 Td (Nora) Tj ET"),
+                (21, "BT /F1 12 Tf 2 5 Td (Please check) Tj ET"),
+                (22, "BT /F1 12 Tf 2 5 Td (APPROVED) Tj ET"),
+            ],
+        );
+        let (ui, _) = common::window(file, "Form.pdf", false);
+        settle(ui.window());
+        assert!(ui.global::<Forms>().get_available());
+        let all = pages(&ui, "Page 1", "APPROVED");
+        assert_eq!(names(&all[..3]), ["Page 1", "Name and terms", "APPROVED"]);
+        assert!(find(ui.window(), "Full name").is_some());
+        // Without the form, the field's text is part of the page.
+        let read = ui.global::<ReadAloud>();
+        let lines = || {
+            read.invoke_name(0, false, false, 0);
+            let lines = read.invoke_lines(0, false, 0);
+            lines.iter().map(|l| l.text.to_string()).collect::<Vec<_>>()
+        };
+        wait_until("lines with the field", || !lines().is_empty());
+        assert_eq!(lines(), ["Name and terms", "Nora", "APPROVED"]);
+    });
+}
+
+#[test]
+fn links_are_named_reached_and_opened_with_the_keyboard() {
+    on_ui_thread(|| {
+        let file = with_annotations(
+            &[
+                "<< /Type /Annot /Subtype /Link /Rect [100 440 200 470] \
+                 /A << /S /URI /URI (https://example.com/terms?a=1) >> >>",
+                "<< /Type /Annot /Subtype /Link /Rect [30 100 200 120] /Dest [6 0 R /Fit] >>",
+                "<< /Type /Annot /Subtype /Link /Rect [30 60 200 80] \
+                 /A << /S /JavaScript /JS (app.alert\\(1\\)) >> >>",
+            ],
+            &[],
+        );
+        let (ui, _) = common::window(file, "Links.pdf", false);
+        ui.invoke_focus_viewer();
+        settle(ui.window());
+        let read = ui.global::<ReadAloud>();
+        // The one that runs a script is not offered.
+        assert_eq!(read.invoke_links(0, 0).row_count(), 2);
+        let web = "Link: terms, example.com";
+        wait_until(web, || read.invoke_link_name(0, 0, false, 0) == web);
+        assert_eq!(read.invoke_link_name(0, 1, false, 0), "Link: to page 2");
+        assert_eq!(read.invoke_link_name(0, 0, true, 0), "رابط: terms، example.com");
+
+        let reach = |name: &str| {
+            for _ in 0..80 {
+                if focused(&ui) == name {
+                    return;
+                }
+                key(ui.window(), Key::Tab);
+                settle(ui.window());
+            }
+            panic!("{name} is never reached");
+        };
+        reach(web);
+        key(ui.window(), Key::Return);
+        settle(ui.window());
+        assert_eq!(ui.get_pending_link_url(), "https://example.com/terms?a=1");
+        let question = "Open external link: example.com (\u{2066}https://example.com/terms?a=1\u{2069})";
+        assert!(find(ui.window(), question).is_some());
+        // Enter now answers the question, and Escape leaves it.
+        assert_eq!(focused(&ui), "Open");
+        key(ui.window(), Key::Escape);
+        settle(ui.window());
+        assert_eq!(ui.get_pending_link_url(), "");
+
+        reach("Link: to page 2");
+        key(ui.window(), Key::Return);
+        settle(ui.window());
+        assert_eq!(ui.get_current_page(), 2);
+
+        // The question can be answered with the mouse too, so its bar has its height.
+        read.invoke_open_link(0, 0);
+        settle(ui.window());
+        click(ui.window(), "Cancel");
+        assert_eq!(ui.get_pending_link_url(), "");
+    });
+}
+
+#[test]
+fn a_file_that_forbids_copying_is_still_read_aloud() {
+    on_ui_thread(|| {
+        let mut edit = EditSession::open(pdf(&[&["For your ears"]]), Limits::attachment()).unwrap();
+        let allowed = Allowed {
+            copy: false,
+            ..Allowed::default()
+        };
+        let lifts: String = ('a'..='j').collect();
+        edit.protect(Some(Protection::new("", &lifts, allowed).unwrap()))
+            .unwrap();
+        let (ui, _) = common::window(
+            edit.save_bytes(SaveMode::Compact).unwrap(),
+            "Locked.pdf",
+            false,
+        );
+        settle(ui.window());
+        let all = pages(&ui, "Page 1", "For your ears");
+        assert_eq!(names(&all[..2]), ["Page 1", "For your ears"]);
     });
 }

@@ -18,7 +18,7 @@ import {
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
 import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
-import { ReadAloud } from "read.slint";
+import { PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
@@ -309,6 +309,11 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <string> pending-link-url: "";
     in property <string> pending-link-host: "";
     in property <bool> pending-link-warning: false;
+    // The link was opened with the keyboard or by a screen reader, so the question takes the keyboard.
+    private property <bool> link-from-keys: false;
+    private property <string> link-question: (root.rtl ? "فتح رابط خارجي: " : "Open external link: ")
+        + (root.pending-link-host != "" ? root.pending-link-host + " (\u{2066}" + root.pending-link-url + "\u{2069})"
+            : "\u{2066}" + root.pending-link-url + "\u{2069}");
 
     // Status, search & security cues
     in property <string> status: "";
@@ -1552,50 +1557,71 @@ export component WathaeqViewer inherits Rectangle {
         }
 
         // Safe link confirmation bar (when user clicks an external link in standalone mode)
-        if root.pending-link-url != "": Rectangle {
+        if root.pending-link-url != "": link-bar := Rectangle {
             background: root.pending-link-warning
                 ? Tokens.err-bg
                 : Tokens.focus.with-alpha(Tokens.dark ? 0.14 : 0.1);
             border-width: 1px;
             border-color: root.pending-link-warning ? root.accent-coral : root.accent-blue;
-            Across {
-                padding: 6px;
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-                alignment: space-between;
-                if root.pending-link-warning: StateIcon {
-                    state: StateKind.warning;
-                    text: root.rtl ? "رابط غير آمن" : "Unsafe link";
+            accessible-role: groupbox;
+            accessible-label: (root.pending-link-warning ? (root.rtl ? "رابط غير آمن. " : "Unsafe link. ") : "")
+                + root.link-question;
+            function leave() {
+                root.pending-link-url = "";
+                if root.link-from-keys {
+                    root.link-from-keys = false;
+                    keys.focus();
                 }
-                Text {
-                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                    horizontal-stretch: 1;
-                    text: (root.rtl ? "فتح رابط خارجي: " : "Open external link: ")
-                        + (root.pending-link-host != "" ? root.pending-link-host : root.pending-link-url);
-                    color: root.ink-primary;
-                    font-size: 12px;
-                    font-weight: 500;
-                    vertical-alignment: center;
-                    overflow: elide;
+            }
+            init => { if root.link-from-keys { open-link-button.focus-button(); } }
+            FocusScope {
+                focus-on-click: false;
+                focus-on-tab-navigation: false;
+                capture-key-pressed(e) => {
+                    if e.text == Key.Escape {
+                        link-bar.leave();
+                        return accept;
+                    }
+                    return reject;
                 }
                 Across {
-                    spacing: 6px;
-                    // The bar's primary action keeps its label; Cancel is an icon.
-                    IconLabelButton {
-                        icon: InsertIcons.link;
-                        label: root.rtl ? "فتح" : "Open";
-                        primary: true;
-                        clicked => {
-                            let u = root.pending-link-url;
-                            root.pending-link-url = "";
-                            root.confirm-link(u);
-                        }
+                    padding: 6px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    alignment: space-between;
+                    if root.pending-link-warning: StateIcon {
+                        state: StateKind.warning;
+                        text: root.rtl ? "رابط غير آمن" : "Unsafe link";
                     }
-                    IconButton {
-                        icon: AppIcons.close;
-                        text: root.rtl ? "إلغاء" : "Cancel";
-                        clicked => { root.pending-link-url = ""; }
+                    Text {
+                        horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        horizontal-stretch: 1;
+                        text: root.link-question;
+                        color: root.ink-primary;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Across {
+                        spacing: 6px;
+                        // The bar's primary action keeps its label; Cancel is an icon.
+                        open-link-button := IconLabelButton {
+                            icon: InsertIcons.link;
+                            label: root.rtl ? "فتح" : "Open";
+                            primary: true;
+                            clicked => {
+                                let u = root.pending-link-url;
+                                link-bar.leave();
+                                root.confirm-link(u);
+                            }
+                        }
+                        IconButton {
+                            icon: AppIcons.close;
+                            text: root.rtl ? "إلغاء" : "Cancel";
+                            clicked => { link-bar.leave(); }
+                        }
                     }
                 }
             }
@@ -1674,13 +1700,13 @@ export component WathaeqViewer inherits Rectangle {
                             );
                             image-fit: fill;
                             accessible-role: image;
-                            accessible-label: ReadAloud.name(page-idx, root.rtl, ReadAloud.version);
+                            accessible-label: ReadAloud.name(page-idx, root.rtl, Forms.available, ReadAloud.version);
                         }
 
                         // The text of the page for screen readers, line by line. Draws nothing.
                         // They are told nothing about what is scrolled out of view, so a line
                         // there waits at the edge of what is.
-                        for line in ReadAloud.lines(page-idx, ReadAloud.version): Rectangle {
+                        for line in ReadAloud.lines(page-idx, Forms.available, ReadAloud.version): Rectangle {
                             private property <length> left: book.absolute-position.x - sheet-frame.absolute-position.x;
                             private property <length> top: book.absolute-position.y - sheet-frame.absolute-position.y;
                             x: clamp(
@@ -1768,6 +1794,7 @@ export component WathaeqViewer inherits Rectangle {
                                         }
                                     } else if abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px {
                                         if !Markup.available || !Markup.pick(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale) {
+                                            root.link-from-keys = false;
                                             root.activate(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
                                         }
                                     }
@@ -1777,6 +1804,22 @@ export component WathaeqViewer inherits Rectangle {
                                 if self.dragging && !self.boxing && !(self.marking && Markup.tool == 4) {
                                     root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, true);
                                 }
+                            }
+                        }
+
+                        for link[n] in ReadAloud.links(page-idx, ReadAloud.version): PageLink {
+                            x: link.x * root.scale * 1px;
+                            y: link.y * root.scale * 1px;
+                            width: link.w * root.scale * 1px;
+                            height: link.h * root.scale * 1px;
+                            name: ReadAloud.link-name(page-idx, n, root.rtl, ReadAloud.version);
+                            enabled: !root.update-installing;
+                            reveal(top, tall) => { root.reveal(top, tall); }
+                            open => {
+                                // This link can scroll away. The question takes the keyboard itself.
+                                keys.focus();
+                                root.link-from-keys = true;
+                                ReadAloud.open-link(page-idx, n);
                             }
                         }
 
