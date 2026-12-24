@@ -46,7 +46,7 @@ jobs:
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --test marks --test forms --test sign --test writing --test compare --test protect --test layout --test tabs --test recover --test parts --test shared --test selection --test bookmarks --test recent --test places --test redact --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
+        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --test marks --test forms --test sign --test writing --test compare --test protect --test layout --test tabs --test recover --test parts --test smaller --test shared --test selection --test bookmarks --test recent --test places --test redact --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: runner.os == 'Linux'
         with:
@@ -141,6 +141,12 @@ jobs:
         run: cargo test --locked -j 4 -p wathaeq-core --test protect files_for_other_readers -- --ignored
       - name: Open them with qpdf and pdftotext
         run: bash .github/other-readers.sh "$RUNNER_TEMP/locked"
+      - name: Save smaller copies
+        env:
+          WATHAEQ_SMALLER: ${{ runner.temp }}/smaller
+        run: cargo test --locked -j 4 -p wathaeq-core --test smaller files_for_other_readers -- --ignored
+      - name: Open those too
+        run: bash .github/smaller-readers.sh "$RUNNER_TEMP/smaller"
   wasm32-check:
     runs-on: ubuntu-latest
     steps:

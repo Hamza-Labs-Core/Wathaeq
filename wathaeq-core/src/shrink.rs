@@ -31,17 +31,6 @@ const LEAST: usize = 64;
 /// Slower than what files are usually written with, and tighter.
 const TIGHT: u8 = 9;
 
-/// What is done, starting with the most.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd)]
-enum Depth {
-    /// Only packing.
-    Pack,
-    /// Also keeping what is there twice only once.
-    Once,
-    /// Also photos in less detail.
-    Photos,
-}
-
 impl EditSession {
     /// The document as it is now in as few bytes as this can do, with the password it is given.
     /// `show` hears how much is done, from 0 to 1. A signature does not survive this: its picture
@@ -56,7 +45,8 @@ impl EditSession {
             mode: SaveMode::Compact,
             allow_decrypt,
         };
-        for depth in [Depth::Photos, Depth::Once, Depth::Pack] {
+        // Without less detail in photos if anything would look different with it.
+        for photos in [true, false] {
             let mut pictures = 0;
             let mut differs = false;
             let made = self.save_changed(options, self.protection(), &mut |builder| {
@@ -65,7 +55,7 @@ impl EditSession {
                     cancel,
                 };
                 let old = work.start(builder)?;
-                pictures = work.shrink(builder, &old, depth, show)?;
+                pictures = work.shrink(builder, &old, photos, show)?;
                 differs = !work.shows_the_same(&old, builder, show)?;
                 if differs {
                     return Err(Error::InvalidPdf(
@@ -75,7 +65,7 @@ impl EditSession {
                 Ok(())
             });
             match made {
-                Err(_) if differs && depth != Depth::Pack => {}
+                Err(_) if differs && photos => {}
                 made => {
                     return Ok(Smaller {
                         bytes: made?,
@@ -85,7 +75,7 @@ impl EditSession {
                 }
             }
         }
-        unreachable!("the last depth always returns")
+        unreachable!("the second time always returns")
     }
 }
 
@@ -102,10 +92,14 @@ impl Work<'_> {
         Ok(())
     }
 
-    /// The document before anything is made smaller.
+    /// The document before anything is made smaller, with what is there twice only once.
     fn start(&self, builder: &mut PdfBuilder) -> Result<Document> {
         self.go_on()?;
         unsign(builder);
+        // Pictures that differ only in which copy of a mask they use are equal after the first
+        // time.
+        keep_once(builder);
+        keep_once(builder);
         let doc = Document::open(builder.finish_compact(self.limits)?, self.limits)?;
         if doc.has_unexposed_pages() {
             return Err(Error::BudgetExceeded("too many pages to copy".into()));
@@ -117,11 +111,11 @@ impl Work<'_> {
         &self,
         builder: &mut PdfBuilder,
         old: &Document,
-        depth: Depth,
+        photos: bool,
         show: &mut dyn FnMut(f32),
     ) -> Result<usize> {
         let mut pictures = 0;
-        if depth >= Depth::Photos {
+        if photos {
             // Writing gives everything new numbers.
             let (_, new) = builder.surviving(self.limits.clamped())?;
             let numbers: HashMap<u32, u32> = new.into_iter().map(|(old, new)| (new, old)).collect();
@@ -133,11 +127,6 @@ impl Work<'_> {
                     *old = photo;
                 }
             }
-        }
-        if depth >= Depth::Once {
-            // Pictures that differ only in which copy of a mask they use are equal after this.
-            keep_once(builder);
-            keep_once(builder);
         }
         let ids: Vec<u32> = builder.objects().keys().copied().collect();
         let count = ids.len();
