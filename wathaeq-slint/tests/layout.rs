@@ -278,6 +278,24 @@ fn a_long_line_at_the_bottom_is_shown_whole() {
             let (_, zoom) = lowest(&ui, |l| l.ends_with('%'));
             assert!(zoom.min_y() > height - 60., "{zoom:?}");
             assert!(!zoom.intersects(&at), "{zoom:?} {at:?}");
+            // Fitting the whole page follows the bar, and the bar does not follow the zoom.
+            let mut seen = Vec::new();
+            for command in ["fit-page", "zoom-in", "zoom-in", "fit-page"] {
+                ui.invoke_run_command(command.into());
+                settle(ui.window());
+                let shown = || {
+                    let (item, _) = lowest(&ui, |l| l.ends_with('%'));
+                    item.accessible_string_property(AccessibleStringProperty::Label)
+                };
+                let zoom = shown();
+                for _ in 0..3 {
+                    settle(ui.window());
+                    assert_eq!(shown(), zoom);
+                    assert_eq!(lowest(&ui, |l| l == line).1, at);
+                }
+                seen.push(zoom);
+            }
+            assert!(seen[0] == seen[3] && seen[0] != seen[2], "{seen:?}");
             // A short one takes the usual height again.
             ui.set_status("Saved".into());
             settle(ui.window());

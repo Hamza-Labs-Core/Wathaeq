@@ -3992,8 +3992,11 @@ export component WathaeqViewer inherits Rectangle {
             status-side := Across {
                 x: Tokens.rtl ? 12px : status-bar.width - self.width - 12px;
                 y: (status-bar.height - self.height) / 2;
-                width: self.preferred-width;
+                // Fixed, with room for any zoom: the height of the bar must not follow the zoom,
+                // because a zoom that fits the whole page follows the height.
+                width: 72px;
                 height: 26px;
+                alignment: end;
                 spacing: 6px;
                 // The safe mode is a state: an icon with a tooltip. The zoom is content.
                 if !Markup.available: StateIcon {
