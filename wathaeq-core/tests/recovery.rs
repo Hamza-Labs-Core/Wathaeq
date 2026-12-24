@@ -124,10 +124,7 @@ fn pages_of_another_locked_file_are_not_kept_openly() {
     open.insert_from_document(1, other.clone(), None).unwrap();
     assert!(open.recovery_bytes(None).is_err());
 
-    let mut edit = session(
-        locked(&word(1), "", Allowed::default()),
-        Some(&word(1)),
-    );
+    let mut edit = session(locked(&word(1), "", Allowed::default()), Some(&word(1)));
     edit.insert_from_document(1, other, None).unwrap();
     let lock = EditSession::lock_of(edit.base_document(), &word(1)).unwrap();
     assert!(edit.recovery_bytes(Some(&lock)).is_err());

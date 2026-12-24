@@ -132,8 +132,10 @@ fn work(folder: &Path, jobs: &mpsc::Receiver<Job>, took: &AtomicU64) {
                     session.recovery_bytes(lock.as_deref())
                 }));
                 let written = match made {
-                    Ok(Ok(bytes)) => write_whole(&source_of(&copy), source.to_string_lossy().as_bytes())
-                        .and_then(|()| write_whole(&copy, &bytes)),
+                    Ok(Ok(bytes)) => {
+                        write_whole(&source_of(&copy), source.to_string_lossy().as_bytes())
+                            .and_then(|()| write_whole(&copy, &bytes))
+                    }
                     Ok(Err(err)) => {
                         tracing::info!(%err, "no copy of the unsaved changes can be kept");
                         Ok(())
@@ -445,11 +447,13 @@ impl TabSet {
             return;
         }
         let set = Rc::downgrade(self);
-        store.timer.start(TimerMode::SingleShot, store.pause(), move || {
-            if let Some(set) = set.upgrade() {
-                set.keep_now();
-            }
-        });
+        store
+            .timer
+            .start(TimerMode::SingleShot, store.pause(), move || {
+                if let Some(set) = set.upgrade() {
+                    set.keep_now();
+                }
+            });
     }
 
     /// Make a copy of every tab with changes that have none yet, and drop those not needed.
@@ -471,7 +475,10 @@ impl TabSet {
             if tab.kept.as_ref().is_some_and(|k| k.state == state) {
                 continue;
             }
-            let number = tab.kept.as_ref().map_or_else(|| store.number(), |k| k.number);
+            let number = tab
+                .kept
+                .as_ref()
+                .map_or_else(|| store.number(), |k| k.number);
             tab.kept = Some(Kept { number, state });
             store.send(Job::Keep {
                 number,
@@ -535,7 +542,8 @@ mod tests {
     use super::*;
 
     fn folder(name: &str) -> PathBuf {
-        let all = std::env::temp_dir().join(format!("wathaeq-unsaved-{name}-{}", std::process::id()));
+        let all =
+            std::env::temp_dir().join(format!("wathaeq-unsaved-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&all);
         all
     }
@@ -550,7 +558,9 @@ mod tests {
         write_whole(&source_of(&copy), "/a/عقد.pdf".as_bytes()).unwrap();
         assert!(lost_in(&all).is_empty(), "it is still running");
         // It stops without closing: the lock goes, the files stay.
-        let Store { folder: at, lock, .. } = store;
+        let Store {
+            folder: at, lock, ..
+        } = store;
         drop(lock);
         let lost = lost_in(&all);
         assert_eq!(lost.len(), 1);

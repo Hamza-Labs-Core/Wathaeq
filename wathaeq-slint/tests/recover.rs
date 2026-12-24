@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Unsaved changes come back after the app stopped, and nothing is kept once they are saved or
+//! not wanted.
+mod common;
+
+use common::{
+    click, find, on_ui_thread, picture, sample_form, settle, tabbed, type_text, wait_until,
+};
+use slint::{ComponentHandle, Model};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use wathaeq_core::{Allowed, Document, EditSession, Error, Limits, Protection, SaveMode};
+use wathaeq_slint::{CloseAnswer, CloseQuestion, Forms, Recover, TabSet, Tabs, ViewerWindow};
+
+struct Folder(PathBuf);
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let folder =
+            std::env::temp_dir().join(format!("wathaeq-recover-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        Self(folder)
+    }
+
+    fn form(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, sample_form::bytes(false, 0)).unwrap();
+        path
+    }
+
+    fn unsaved(&self) -> PathBuf {
+        self.0.join("unsaved")
+    }
+
+    /// The copies that are kept now.
+    fn copies(&self) -> Vec<PathBuf> {
+        let list = |dir: &Path| -> Vec<PathBuf> {
+            let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            all.map(|f| f.path()).collect()
+        };
+        let all = list(&self.unsaved()).into_iter();
+        let files = all.filter(|p| p.is_dir()).flat_map(|p| list(&p));
+        files
+            .filter(|p| p.extension().is_some_and(|e| e == "pdf"))
+            .collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        std::fs::read_dir(self.unsaved()).unwrap().next().is_none()
+    }
+
+    /// A window that keeps its unsaved changes here.
+    fn window(&self, rtl: bool, open: &[&Path]) -> (ViewerWindow, Rc<TabSet>, common::SavedFiles) {
+        let (ui, tabs, saved, _) = tabbed(rtl);
+        for path in open {
+            tabs.open(path.to_path_buf());
+        }
+        tabs.keep_unsaved(&self.unsaved());
+        settle(ui.window());
+        (ui, tabs, saved)
+    }
+
+    /// A window that stops with this text in the form and not saved.
+    fn stopped(&self, path: &Path, text: &str) {
+        let (ui, tabs, _) = self.window(false, &[path]);
+        fill(&ui, text);
+        tabs.keep_now();
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+    }
+}
+
+fn place(ui: &ViewerWindow) -> (i32, String) {
+    let forms = ui.global::<Forms>();
+    let label = sample_form::words(false).name;
+    let boxes = forms.invoke_boxes(0, forms.get_version());
+    let found = boxes.iter().find(|b| b.label == label).unwrap();
+    (found.place, found.text.into())
+}
+
+/// Write a name in the form that is showing.
+fn fill(ui: &ViewerWindow, text: &str) {
+    ui.global::<Forms>().invoke_focus(place(ui).0);
+    settle(ui.window());
+    type_text(ui.window(), text);
+    ui.invoke_finish_typing();
+    settle(ui.window());
+    assert!(ui.get_dirty());
+}
+
+fn asked(ui: &ViewerWindow) -> bool {
+    ui.global::<Recover>().get_open()
+}
+
+fn count(ui: &ViewerWindow) -> usize {
+    ui.global::<Tabs>().get_items().row_count()
+}
+
+#[test]
+fn unsaved_changes_come_back_in_place_of_the_same_file() {
+    on_ui_thread(|| {
+        for (rtl, back) in [(false, "Get them back"), (true, "استعادة")] {
+            let folder = Folder::new(if rtl { "back-ar" } else { "back-en" });
+            let path = folder.form("عقد.pdf");
+            let before = std::fs::read(&path).unwrap();
+            folder.stopped(&path, "Mona");
+            assert_eq!(folder.copies().len(), 1);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+
+            let (ui, tabs, saved) = folder.window(rtl, &[&path]);
+            assert!(asked(&ui));
+            let text = ui.global::<Recover>().get_text();
+            assert!(text.contains("عقد.pdf"), "{text}");
+            click(ui.window(), back);
+            settle(ui.window());
+            assert!(!asked(&ui));
+            assert_eq!((count(&ui), tabs.path()), (1, Some(path.clone())));
+            assert_eq!(place(&ui).1, "Mona");
+            assert!(ui.get_dirty());
+            // The copy belongs to this window now, so another one does not ask.
+            assert_eq!(folder.copies().len(), 1);
+            let (other, others, _) = folder.window(rtl, &[]);
+            assert!(!asked(&other));
+            others.finish();
+            other.hide().unwrap();
+
+            assert!(ui.invoke_save_answered(false, false));
+            settle(ui.window());
+            assert!(!ui.get_dirty());
+            assert_eq!(saved.borrow().len(), 1);
+            wait_until("end of the copy", || folder.copies().is_empty());
+            tabs.finish();
+            assert!(folder.is_empty());
+            ui.hide().unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_file_with_changes_of_its_own_stays_beside_the_copy() {
+    on_ui_thread(|| {
+        let folder = Folder::new("beside");
+        let path = folder.form("a.pdf");
+        folder.stopped(&path, "Mona");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        fill(&ui, "Sami");
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert_eq!(count(&ui), 2);
+        assert_eq!(place(&ui).1, "Mona");
+        tabs.select(0);
+        settle(ui.window());
+        assert_eq!(place(&ui).1, "Sami");
+        // The window ends without a question, as when the person signs out.
+        tabs.finish();
+        assert_eq!(folder.copies().len(), 2);
+        ui.hide().unwrap();
+        let (ui, tabs, _) = folder.window(false, &[]);
+        assert_eq!(ui.global::<Recover>().get_count(), 2);
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn later_asks_again_and_not_keeping_deletes_the_copies() {
+    on_ui_thread(|| {
+        let folder = Folder::new("later");
+        let path = folder.form("a.pdf");
+        folder.stopped(&path, "Mona");
+        for answer in ["Later", "Don't keep them"] {
+            let (ui, tabs, _) = folder.window(false, &[]);
+            assert!(asked(&ui), "{answer}");
+            click(ui.window(), answer);
+            settle(ui.window());
+            assert!(!asked(&ui) && count(&ui) == 0);
+            tabs.finish();
+            ui.hide().unwrap();
+        }
+        assert!(folder.is_empty());
+    });
+}
+
+#[test]
+fn nothing_is_kept_after_undo_or_when_the_changes_are_not_wanted() {
+    on_ui_thread(|| {
+        let folder = Folder::new("dropped");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        fill(&ui, "Mona");
+        tabs.keep_now();
+        wait_until("a copy", || folder.copies().len() == 1);
+        while ui.get_can_undo() {
+            ui.invoke_undo();
+            settle(ui.window());
+        }
+        assert!(!ui.get_dirty());
+        wait_until("end of the copy", || folder.copies().is_empty());
+
+        fill(&ui, "Sami");
+        tabs.keep_now();
+        wait_until("another copy", || folder.copies().len() == 1);
+        tabs.close(0);
+        let question = ui.global::<CloseQuestion>();
+        assert!(question.get_open());
+        question.invoke_answer(CloseAnswer::Discard);
+        settle(ui.window());
+        assert_eq!(count(&ui), 0);
+        tabs.finish();
+        assert!(folder.is_empty());
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn the_copy_of_a_locked_file_asks_for_its_password() {
+    on_ui_thread(|| {
+        let folder = Folder::new("locked");
+        let path = folder.0.join("a.pdf");
+        let word: String = ('b'..='i').collect();
+        let bytes = sample_form::bytes(false, 0);
+        let mut edit = EditSession::open(bytes, Limits::attachment()).unwrap();
+        let lock = Protection::new(&word, "", Allowed::default()).unwrap();
+        edit.protect(Some(lock)).unwrap();
+        std::fs::write(&path, edit.save_bytes(SaveMode::Compact).unwrap()).unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        ui.invoke_unlock_password(word.as_str().into());
+        settle(ui.window());
+        fill(&ui, "Mona");
+        tabs.keep_now();
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+        let copy = std::fs::read(&folder.copies()[0]).unwrap();
+        let opened = Document::open(copy, Limits::attachment());
+        assert!(matches!(opened, Err(Error::PasswordRequired)));
+
+        // Closed without the password, it is still there the next time.
+        for unlock in [false, true] {
+            let (ui, tabs, _) = folder.window(false, &[]);
+            assert!(asked(&ui));
+            click(ui.window(), "Get them back");
+            settle(ui.window());
+            assert!(ui.get_password_required());
+            if unlock {
+                ui.invoke_unlock_password(word.as_str().into());
+                settle(ui.window());
+                assert!(ui.get_dirty());
+                assert_eq!(place(&ui).1, "Mona");
+            }
+            tabs.close(0);
+            settle(ui.window());
+            if unlock {
+                let question = ui.global::<CloseQuestion>();
+                assert!(question.get_open());
+                question.invoke_answer(CloseAnswer::Discard);
+                settle(ui.window());
+            }
+            tabs.finish();
+            assert_eq!(folder.copies().len(), usize::from(!unlock));
+            ui.hide().unwrap();
+        }
+        assert!(folder.is_empty());
+    });
+}
+
+/// `retina-{ar,en}-recover-{dark,light}.png`, made on CI beside the other pictures.
+#[test]
+#[ignore = "writes pictures to WATHAEQ_SHOTS"]
+fn screenshots() {
+    let Some(dir) = std::env::var_os("WATHAEQ_SHOTS").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    on_ui_thread(move || {
+        for (lang, rtl) in [("ar", true), ("en", false)] {
+            let folder = Folder::new(&format!("shot-{lang}"));
+            let path = folder.form(if rtl { "عقد.pdf" } else { "Agreement.pdf" });
+            folder.stopped(&path, "Mona");
+            let (ui, tabs, _) = folder.window(rtl, &[&path]);
+            assert!(find(ui.window(), if rtl { "لاحقًا" } else { "Later" }).is_some());
+            let paper = ui.global::<wathaeq_slint::PageView>();
+            paper.on_remember(|_| {});
+            for (theme, dark) in [("dark", true), ("light", false)] {
+                ui.set_dark(dark);
+                paper.set_choice(if dark { 1 } else { -1 });
+                picture(&ui, &dir.join(format!("retina-{lang}-recover-{theme}.png")));
+            }
+            tabs.finish();
+        }
+    });
+}
