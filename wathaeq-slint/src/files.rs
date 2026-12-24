@@ -11,11 +11,11 @@ use slint::{ComponentHandle, LogicalPosition};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use wathaeq_core::{Document, Error, Limits, Result};
+use wathaeq_core::{Document, Error, Limits};
 
 impl MergeQueueItem {
     /// Read a file, with the pages of `range` or all of them.
-    pub(crate) fn read(path: &Path, range: &str, limits: Limits) -> Result<Self> {
+    pub(crate) fn read(path: &Path, range: &str, limits: Limits) -> Result<Self, Error> {
         let label = path.file_name().map(|n| n.to_string_lossy().into_owned());
         let bytes = read_bounded_local_file(path, limits)?;
         let range = range.trim();
@@ -59,7 +59,7 @@ fn one_range(paths: &[PathBuf], range: &str, rtl: bool) -> Result<(), String> {
 
 impl Session {
     /// Insert a PDF, or the pages of `range` from it, or a picture in front of page `at`.
-    fn insert_file(&mut self, path: &Path, range: &str, at: usize) -> Result<usize> {
+    fn insert_file(&mut self, path: &Path, range: &str, at: usize) -> Result<usize, Error> {
         let item = MergeQueueItem::read(path, range, self.edit.limits())?;
         let bytes = item.bytes.to_vec();
         let added = if bytes.starts_with(b"%PDF-") {
