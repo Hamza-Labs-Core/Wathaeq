@@ -14,17 +14,19 @@ import { Across } from "across.slint";
 // by wathaeq-render with the document's own fonts.
 import {
     Tokens, Accents, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind, Tooltip, TooltipState,
-    PageView, AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
+    PageView, RecentFiles, AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons, NavIcons, StateIcons,
 } from "@maktab-kit/kit.slint";
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
 import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
 import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
+import { RecentList } from "recent.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
 import { RedactBar, RedactMark, RedactReport, Redacting } from "redact.slint";
 import { Bookmarks, OutlineEntry, OutlinePane } from "bookmarks.slint";
+import { Places, PageBox } from "places.slint";
 import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
 
 export struct PageMetrics {
@@ -303,6 +305,9 @@ export component WathaeqViewer inherits Rectangle {
     // Password unlock & safe link confirmation states
     in-out property <bool> password-required: false;
     in property <string> password-error: "";
+    private property <bool> password-typed;
+    // Someone is typing the password of the file.
+    out property <bool> password-started: root.password-required && root.password-typed;
     in-out property <string> pending-link-url <=> Typing.address;
     in property <string> pending-link-host: "";
     in property <bool> pending-link-warning: false;
@@ -544,16 +549,34 @@ export component WathaeqViewer inherits Rectangle {
     // Another file shows before the last one was back in its place.
     public function forget-place() { root.back-page = 0; }
     function go-back() {
-        root.current-page = root.back-page;
         root.invert-paper = root.back-invert;
         pan.value = root.back-sideways;
-        let row = PageLayout.first-of(PageLayout.row-of(max(0, root.back-page - 1)));
+        root.land(root.back-page - 1, root.back-offset);
+    }
+    // Show a page from this far down.
+    function land(page: int, offset: float) {
+        root.current-page = page + 1;
+        let row = PageLayout.first-of(PageLayout.row-of(max(0, page)));
         let end = root.single-page-mode
             ? root.row-height(row) * root.scale * 1px + root.gap : root.book-end();
         book.content-y = -max(0px, min(
-            root.seen-top(root.back-page - 1) + root.back-offset * root.scale * 1px,
+            root.seen-top(page) + offset * root.scale * 1px,
             end - book.height
         ));
+    }
+    // Back to the place before this one, or forward again.
+    function step-place(ahead: bool) {
+        let to = Places.step(ahead, root.current-page - 1, root.page-offset);
+        if to.page >= 0 {
+            root.organize-mode = false;
+            root.land(to.page, to.offset);
+        }
+    }
+    function type-page() {
+        if root.pages > 0 && !root.update-installing {
+            root.organize-mode = false;
+            Places.typing = true;
+        }
     }
     Timer {
         interval: 200ms;
@@ -695,8 +718,11 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "select-document" { root.organize-mode = false; root.select-document(); }
         else if id == "next-page" { root.turn(1); }
         else if id == "previous-page" { root.turn(-1); }
-        else if id == "first-page" { root.jump(0, 0); }
-        else if id == "last-page" { root.jump(max(0, root.pages - 1), 0); }
+        else if id == "first-page" { root.travel(0, 0, false); }
+        else if id == "last-page" { root.travel(root.pages - 1, 0, false); }
+        else if id == "go-to-page" { root.type-page(); }
+        else if id == "go-back" { root.step-place(false); }
+        else if id == "go-forward" { root.step-place(true); }
         else if id == "zoom-in" { root.zoom = min(8.0, root.scale * 1.2); }
         else if id == "zoom-out" { root.zoom = max(0.25, root.scale / 1.2); }
         else if id == "fit-width" { root.zoom = 0; }
@@ -748,6 +774,14 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "move-later" { root.organize-move(1); }
     }
 
+    // Like `jump`, and Back returns from there.
+    public function travel(page: int, y: float, search: bool) {
+        if page >= 0 && page < root.pages {
+            Places.leave(root.current-page - 1, root.page-offset, page, search);
+            root.jump(page, y);
+        }
+    }
+
     public function jump(page: int, y: float) {
         if page >= 0 && page < root.pages {
             root.current-page = page + 1;
@@ -769,7 +803,7 @@ export component WathaeqViewer inherits Rectangle {
     function search(back: bool) {
         let idx = root.find(query.text, back);
         if idx >= 0 {
-            root.jump(idx, root.match-y);
+            root.travel(idx, root.match-y, true);
         }
     }
 
@@ -937,7 +971,13 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.modifiers.control && (e.text == "g" || e.text == "G" || e.text == "ل") {
-                root.turn(1);
+                root.type-page();
+                return accept;
+            }
+            if e.modifiers.alt && !e.modifiers.control && !e.modifiers.meta
+                && (e.text == Key.LeftArrow || e.text == Key.RightArrow)
+            {
+                root.step-place(e.text == Key.RightArrow);
                 return accept;
             }
             if e.modifiers.control && (e.text == "+" || e.text == "=") {
@@ -1005,11 +1045,11 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.text == Key.Home {
-                root.jump(0, 0);
+                root.travel(0, 0, false);
                 return accept;
             }
             if e.text == Key.End {
-                root.jump(max(0, root.pages - 1), 0);
+                root.travel(root.pages - 1, 0, false);
                 return accept;
             }
             if e.text == Key.Escape {
@@ -1173,14 +1213,11 @@ export component WathaeqViewer inherits Rectangle {
                                 text: root.rtl ? "الصفحة السابقة" : "Previous page";
                                 clicked => { root.turn(-1); }
                             }
-                            Text {
-                                text: root.pages > 0
-                                    ? (root.current-page + " / " + root.pages)
-                                    : "0 / 0";
-                                font-size: 12px;
-                                font-weight: 600;
-                                color: root.ink-primary;
-                                vertical-alignment: center;
+                            PageBox {
+                                page: root.current-page;
+                                pages: root.pages;
+                                go(page) => { root.travel(page, 0, false); }
+                                done => { keys.focus(); }
                             }
                             IconButton {
                                 icon: NavIcons.next;
@@ -2039,18 +2076,35 @@ export component WathaeqViewer inherits Rectangle {
             }
 
             // Empty viewer welcome state when launched with no document (e.g. Start menu or update relaunch)
-            if root.pages == 0 && !root.password-required && !root.organize-mode: Rectangle {
+            if root.pages == 0 && !root.password-required && !root.organize-mode: welcome := Rectangle {
                 x: book.x;
                 y: 0px;
                 width: book.width;
                 height: parent.height;
                 background: transparent;
 
+                property <length> gap: 14px;
+                // The files opened last, when there is room for two of them.
+                property <length> list: RecentFiles.files.length > 0
+                    ? min(self.recent-full, parent.height - 196px - self.gap - 48px) : 0px;
+                property <length> recent-full: 46px + RecentFiles.files.length * 44px;
+                property <bool> listed: self.list >= min(self.recent-full, 134px);
+                property <length> top: max(0px,
+                    (self.height - 196px - (self.listed ? self.gap + self.list : 0px)) / 2);
+
+                if welcome.listed: RecentList {
+                    x: (parent.width - self.width) / 2;
+                    y: welcome.top + 196px + welcome.gap;
+                    width: min(460px, max(280px, parent.width - 48px));
+                    height: welcome.list;
+                    enabled: !root.update-installing;
+                }
+
                 Rectangle {
                     width: min(460px, max(280px, parent.width - 48px));
                     height: 196px;
                     x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
+                    y: welcome.top;
                     border-radius: 10px;
                     background: root.bg-surface;
                     border-width: 1px;
@@ -2198,7 +2252,7 @@ export component WathaeqViewer inherits Rectangle {
                             accessible-label: root.rtl
                                 ? ("مصغرة الصفحة " + (i + 1))
                                 : ("Thumbnail page " + (i + 1));
-                            accessible-action-default => { root.jump(i, 0); }
+                            accessible-action-default => { root.travel(i, 0, false); }
 
                             VerticalLayout {
                                 padding: 8px;
@@ -2262,7 +2316,7 @@ export component WathaeqViewer inherits Rectangle {
 
                             TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.jump(i, 0); }
+                                clicked => { root.travel(i, 0, false); }
                             }
                         }
                     }
@@ -2275,7 +2329,7 @@ export component WathaeqViewer inherits Rectangle {
                         narrow: root.compact;
                         page: root.current-page - 1;
                         page-offset: root.page-offset;
-                        jump(page, y) => { root.jump(page, y); }
+                        jump(page, y) => { root.travel(page, y, false); }
                         toggle(index) => { root.toggle-outline(index); }
                         done => { keys.focus(); }
                     }
@@ -3460,7 +3514,10 @@ export component WathaeqViewer inherits Rectangle {
                             horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                             input-type: InputType.password;
                             enabled: !root.update-installing;
+                            init => { root.password-typed = false; }
+                            changed text => { root.password-typed = self.text != ""; }
                             placeholder-text: root.rtl ? "أدخل كلمة المرور" : "Enter document password";
+                            accessible-label: self.placeholder-text;
                             accepted => {
                                 if !root.update-installing {
                                     root.unlock-password(self.text);

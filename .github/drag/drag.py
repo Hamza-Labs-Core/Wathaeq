@@ -262,7 +262,7 @@ class Drag:
 
 
 def line(before, after):
-    """Where the line of the page grid has come up, from left to right, or None."""
+    """Where the line of the page grid has come up, from the left and its top, or None."""
     scale = after.width / SCREEN
     box = [int(v * scale) for v in (LEFT, TOP, LEFT + WIDE, TOP + HIGH)]
     changed = ImageChops.difference(before.crop(box), after.crop(box)).convert("L").point(lambda v: 255 * (v > 24))
@@ -275,7 +275,8 @@ def line(before, after):
         while end < len(tall) and tall[end]:
             end += 1
         if 3 <= (end - x) / scale <= 6:
-            return LEFT + (x + end) / 2 / scale
+            top = changed.crop(((x + end) // 2, 0, (x + end) // 2 + 1, changed.height)).getbbox()[1]
+            return LEFT + (x + end) / 2 / scale, TOP + top / scale
         x = max(end, x) + 1
     return None
 
@@ -349,7 +350,8 @@ def main():
                 break
             time.sleep(0.5)
         else:
-            check("the window of Wathaeq opens", False)
+            check("the window of Wathaeq opens", False, f"exit code {process.poll()}")
+            shot("0-no-window")
             return
         time.sleep(3)
         view.place(process)
@@ -376,14 +378,17 @@ def main():
         shot("2-over-the-reader")
         drag.drop()
 
+        def organize():
+            view.press("k")
+            time.sleep(1)
+            view.write("organize mode")
+            time.sleep(1)
+            shot("3-command")
+            view.named("Return")
+            time.sleep(2)
+
         click()
-        view.press("k")
-        time.sleep(1)
-        view.write("organize mode")
-        time.sleep(1)
-        shot("3-command")
-        view.named("Return")
-        time.sleep(2)
+        organize()
         before = shot("4-page-grid")
 
         drag = Drag(view, added)
@@ -391,28 +396,37 @@ def main():
         drag.to(x, y)
         place = line(before, shot("5-over-the-grid"))
         check("a line shows where the files go", place is not None)
-        check("the line is beside the pointer", place is not None and abs(place - x) <= STEP / 2 + 6, f"{place}, not {x}")
+        start, top = place or (x, y)
+        check("the line is beside the pointer", abs(start - x) <= STEP / 2 + 6, f"{start}, not {x}")
         # To the line in front of the first page, and then to the next one.
-        start = place or x
         for _ in range(4):
             if start - STEP < 10:
                 break
             drag.to(start - STEP, y)
             now = line(before, shot("6-first-line"))
-            if now is None or abs(now - start) < 6:
+            if now is None or abs(now[0] - start) < 6:
                 break
-            start = now
+            start = now[0]
         for wide in (30, -30):
             drag.to(start + STEP + wide, y)
             now = line(before, shot("7-second-line"))
-            check("the next line is one page on", now is not None and abs(now - start - STEP) <= 4, f"{start} -> {now}")
+            check("the next line is one page on", now is not None and abs(now[0] - start - STEP) <= 4, f"{start} -> {now}")
         drag.drop()
-        shot("8-dropped")
+
+        def second(picture):
+            """The picture on the second page card, without its border."""
+            scale = picture.width / SCREEN
+            left = start + STEP + 22
+            return picture.crop([int(v * scale) for v in (left, top + 20, left + 130, top + 190)])
+
+        dropped = shot("8-dropped")
+        check("the first drop puts another page on the second card", different(second(before), second(dropped)) > 20)
         # One Undo takes both files out again, so that only the next ones are in the saved file.
         click()
         view.press("z")
         time.sleep(1.5)
-        shot("8-undone")
+        undone = different(second(before), second(shot("8-undone")))
+        check("one Undo brings the second page back", undone == 0, f"{undone} dots differ")
         drag = Drag(view, added)
         drag.to(start + STEP, y)
         drag.drop()
@@ -421,21 +435,36 @@ def main():
         view.press("s")
         time.sleep(4)
         shot("9-saved")
+
+        # The other file from the reader is in the tab beside it. It gets one page more as well.
+        view.press("w")
+        time.sleep(1.5)
+        shot("10-other-tab")
+        click()
+        organize()
+        shot("11-other-grid")
+        drag = Drag(view, added[:1])
+        drag.to(start + STEP, y)
+        drag.drop()
+        shot("12-other-dropped")
+        click()
+        view.press("s")
+        time.sleep(4)
+        shot("13-other-saved")
     finally:
         process.kill()
         process.wait(20)
 
-    saved = sorted(folder.glob("*-edited*.pdf"))
-    names = [f.name for f in saved]
-    check("one file was saved, and it is one of those dropped in the reader",
-          names in (["first-edited.pdf"], ["second-edited.pdf"]), str(names))
-    if len(saved) == 1:
-        name = saved[0].stem.removesuffix("-edited")
-        pages = words(app, saved[0], out)
-        print("note: the pages are", pages)
-        check("the files went in between the first two pages",
-              pages in ([f"{name}1", *new, f"{name}2", f"{name}3"] for new in (["new", "arabic"], ["arabic", "new"])),
-              str(pages))
+    saved = {f.stem.removesuffix("-edited"): words(app, f, out) for f in folder.glob("*-edited*.pdf")}
+    print("note: the pages are", saved)
+    check("both files dropped in the reader were open", sorted(saved) == ["first", "second"], str(sorted(saved)))
+    both = [name for name, pages in saved.items() if len(pages) == 5]
+    check("two files went in between the first two pages, once",
+          len(both) == 1 and saved[both[0]] in (
+              [f"{both[0]}1", *new, f"{both[0]}2", f"{both[0]}3"] for new in (["new", "arabic"], ["arabic", "new"])),
+          str(saved))
+    check("one file went in there in the other tab",
+          any(pages == [f"{name}1", "new", f"{name}2", f"{name}3"] for name, pages in saved.items()), str(saved))
 
 
 main()

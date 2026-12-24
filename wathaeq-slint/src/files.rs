@@ -3,8 +3,8 @@
 //! between the pages, or put on the merge list.
 
 use super::{
-    parse_page_list_ordered, read_bounded_local_file, CloseQuestion, Dropping, ExportQuestion,
-    MergeQueueItem, Redacting, Session, TabSet, ViewerWindow,
+    parse_page_list_ordered, read_bounded_local_file, CloseQuestion, Dropping, ExportQuestion, Markup,
+    MergeQueueItem, Protecting, Redacting, Session, TabSet, ViewerWindow,
 };
 use maktab_kit::drops::Drag;
 use slint::{ComponentHandle, LogicalPosition};
@@ -43,6 +43,21 @@ impl MergeQueueItem {
 fn about(path: &Path, err: impl std::fmt::Display) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     format!("\u{2068}{}\u{2069}: {err}", name.to_string_lossy())
+}
+
+/// Why a picture does not open in a tab, or what is wrong with another file.
+pub(crate) fn not_a_document(path: &Path, err: String, rtl: bool) -> String {
+    let kind = path.extension().unwrap_or_default().to_string_lossy();
+    let kinds = ["png", "jpg", "jpeg", "webp", "tif", "tiff"];
+    if !kinds.iter().any(|known| kind.eq_ignore_ascii_case(known)) {
+        return err;
+    }
+    if rtl {
+        "هذه صورة. لإضافتها إلى مستند مفتوح، انتقل إلى وضع التنظيم وأفلتها بين الصفحات."
+    } else {
+        "This is a picture. To add it to an open document, go to Organize mode and drop it between the pages."
+    }
+    .to_string()
 }
 
 fn one_range(paths: &[PathBuf], range: &str, rtl: bool) -> Result<(), String> {
@@ -197,11 +212,15 @@ impl TabSet {
     }
 }
 
-/// A question or a report waits for an answer.
+/// A question or a report waits for an answer, or someone is typing a password, which is gone when
+/// another file shows.
 fn asking(win: &ViewerWindow) -> bool {
     win.global::<CloseQuestion>().get_open()
         || win.global::<ExportQuestion>().get_open()
         || !win.global::<Redacting>().get_report().is_empty()
+        || !win.global::<Markup>().get_question().is_empty()
+        || win.global::<Protecting>().get_open()
+        || win.get_password_started()
         || !win.get_pending_link_url().is_empty()
 }
 

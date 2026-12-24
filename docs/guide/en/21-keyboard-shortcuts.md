@@ -6,10 +6,12 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 
 | Keys | Action |
 | --- | --- |
-| <kbd>Page Down</kbd>, <kbd>Ctrl+G</kbd> | Next page |
+| <kbd>Page Down</kbd> | Next page |
 | <kbd>Page Up</kbd> | Previous page |
 | <kbd>Home</kbd> | First page |
 | <kbd>End</kbd> | Last page |
+| <kbd>Ctrl+G</kbd> | Go to a page by its number or label |
+| <kbd>Alt+←</kbd>, <kbd>Alt+→</kbd> | Back to where you were, or forward again |
 | <kbd>Ctrl+=</kbd>, <kbd>Ctrl++</kbd> | Zoom in |
 | <kbd>Ctrl+-</kbd> | Zoom out |
 | <kbd>Ctrl+0</kbd> | Fit width |
@@ -20,6 +22,17 @@ On a Mac, press <kbd>Cmd</kbd> in place of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+A</kbd> | Select all the text of the page. Again: the text of every page |
 | <kbd>Ctrl+C</kbd> | Copy |
 | <kbd>Esc</kbd> | Close the protection details, or cancel a link |
+
+## Recent files
+
+These keys work while the list on the page without a file has the focus.
+
+| Keys | Action |
+| --- | --- |
+| <kbd>↑</kbd>, <kbd>↓</kbd>, <kbd>Home</kbd>, <kbd>End</kbd> | Go to another file |
+| <kbd>Enter</kbd> | Open the file |
+| <kbd>→</kbd>, <kbd>←</kbd> | Go to the pin, and back |
+| <kbd>Delete</kbd> | Remove the file from the list |
 
 ## Find
 

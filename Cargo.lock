@@ -2925,6 +2925,7 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "objc2-app-kit 0.3.2",
+ "rfd",
  "semver",
  "serde",
  "serde_json",
@@ -6804,7 +6805,3 @@ dependencies = [
  "syn 3.0.10",
  "winnow",
 ]
-
-[[patch.unused]]
-name = "maktab-kit"
-version = "0.9.27"

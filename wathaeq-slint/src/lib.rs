@@ -22,8 +22,11 @@ mod markup;
 mod numbering;
 mod paper;
 mod parts;
+mod places;
 mod protect;
 mod read;
+#[cfg(feature = "recent-files")]
+pub mod recent;
 mod redact;
 mod save_as;
 mod selection;
@@ -74,6 +77,8 @@ const THUMB_CACHE_BYTES: usize = 12 * 1024 * 1024;
 
 /// Said when a page cannot be drawn, in English and Arabic.
 const RENDER_FAILED: [&str; 2] = ["Failed to render a page.", "تعذّر عرض إحدى الصفحات."];
+/// While the text of the pages is searched, in English and in Arabic.
+const SEARCHING: [&str; 2] = ["Searching…", "جارٍ البحث…"];
 
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
@@ -436,6 +441,7 @@ pub struct Session {
     last_query: String,
     visible_pages: Vec<usize>,
     rows: layout::Rows,
+    trail: places::Trail,
     /// The document was asked which way its pages turn.
     asked_direction: bool,
     partial_pages: HashMap<usize, bool>,
@@ -532,6 +538,7 @@ impl Session {
             last_query: String::new(),
             visible_pages: vec![0],
             rows: layout::Rows::default(),
+            trail: places::Trail::default(),
             asked_direction: false,
             partial_pages: HashMap::new(),
             collapsed_outline: HashSet::new(),
@@ -1968,6 +1975,9 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ),
     ("first-page", "First page", "الصفحة الأولى", "Home", false),
     ("last-page", "Last page", "الصفحة الأخيرة", "End", false),
+    ("go-to-page", "Go to page", "الانتقال إلى صفحة", "Ctrl+G", false),
+    ("go-back", "Back to where you were", "الرجوع إلى حيث كنت", "Alt+Left", false),
+    ("go-forward", "Forward again", "التقدم مرة أخرى", "Alt+Right", false),
     ("zoom-in", "Zoom in", "تكبير العرض", "Ctrl+=", false),
     ("zoom-out", "Zoom out", "تصغير العرض", "Ctrl+-", false),
     ("fit-width", "Fit width", "ملاءمة العرض", "Ctrl+0", false),
@@ -2331,15 +2341,15 @@ fn new_window_inner_with_spawner(
     let last = Rc::clone(&query);
     win.global::<Bookmarks>()
         .on_arrows(|titles| titles.iter().any(|title| title.has_children));
+    let weak = win.as_weak();
     win.on_filter_commands(move |items, text, organize, can_save| {
         *last.borrow_mut() = text.clone();
-        Rc::new(VecModel::from(palette_rows(
-            items.iter(),
-            &text,
-            organize,
-            can_save,
-        )))
-        .into()
+        let mut rows = palette_rows(items.iter(), &text, organize, can_save);
+        // Without a file there is nothing to search in, and Return takes the first row.
+        if weak.upgrade().is_some_and(|w| w.get_pages() == 0) {
+            rows.retain(|row| row.id != FIND_QUERY);
+        }
+        Rc::new(VecModel::from(rows)).into()
     });
     let weak = win.as_weak();
     win.on_command(move |id| {
@@ -3279,7 +3289,7 @@ fn bind_session(
                     w.set_match_y(y);
                     w.set_status(status.into());
                     if page_idx >= 0 {
-                        w.invoke_jump(page_idx, y);
+                        w.invoke_travel(page_idx, y, true);
                     }
                 }
             }
@@ -3505,7 +3515,7 @@ fn bind_session(
             };
 
             if let Some(w) = weak.upgrade() {
-                w.set_status(if rtl_now { "جارٍ البحث…" } else { "Searching…" }.into());
+                w.set_status(SEARCHING[usize::from(rtl_now)].into());
             }
 
             let tx = search_done_tx.clone();
@@ -3555,7 +3565,7 @@ fn bind_session(
             if let Some(w) = weak.upgrade() {
                 match target {
                     ActivatedTarget::JumpPage(dest) => {
-                        w.invoke_jump(dest as i32, 0.0);
+                        w.invoke_travel(dest as i32, 0.0, false);
                     }
                     ActivatedTarget::ExternalUri(uri) => ask_to_open(&w, &uri),
                 }
@@ -3674,6 +3684,10 @@ fn bind_session(
                 Ok(true) => {
                     if let Some(prev) = search_cancel.borrow_mut().take() {
                         prev.store(true, Ordering::Relaxed);
+                        // The search that stops here has nothing more to say.
+                        if SEARCHING.contains(&w.get_status().as_str()) {
+                            w.set_status("".into());
+                        }
                     }
                     {
                         let mut g = search_gen.borrow_mut();
@@ -3710,6 +3724,7 @@ fn bind_session(
                 }
             }
             sync_organizer_ui(w, s);
+            places::changed(w);
             markup::sync(w, s);
             forms::sync(w, s);
         })
@@ -3955,10 +3970,12 @@ fn bind_session(
             };
             match res {
                 Ok(inserted) => {
-                    w.invoke_mark_insert_inline_applied(
-                        w.get_insert_source_path(),
-                        w.get_insert_page_range(),
-                    );
+                    // Dropped files have nothing to do with what is typed in the fields.
+                    let (typed, pages) = (w.get_insert_source_path(), w.get_insert_page_range());
+                    let name = typed.trim();
+                    if *range == pages && (name.is_empty() || paths == [PathBuf::from(name)]) {
+                        w.invoke_mark_insert_inline_applied(typed, pages);
+                    }
                     w.set_error_text("".into());
                     if let Some(n) = inserted {
                         refresh(&w, &mut s);
@@ -4340,6 +4357,7 @@ fn bind_session(
         })
     };
     layout::bind(win, &state);
+    places::bind(win, &state);
     bookmarks::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
     read::bind(win, &state);

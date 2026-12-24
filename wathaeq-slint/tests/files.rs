@@ -2,12 +2,12 @@
 //! Files chosen in the dialog of the system or dropped on the window.
 mod common;
 
-use common::{click, find, on_ui_thread, settle};
+use common::{click, find, on_ui_thread, settle, type_text};
 use maktab_kit::drops::Drag;
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
-use wathaeq_slint::{CloseQuestion, Dropping, TabSet, Tabs, ViewerWindow};
+use wathaeq_slint::{CloseQuestion, Dropping, Markup, Protecting, TabSet, Tabs, ViewerWindow};
 #[cfg(feature = "winit")]
 use wathaeq_slint::Typing;
 
@@ -232,10 +232,54 @@ fn files_dropped_behind_a_question_are_left_alone() {
         close(true);
         tabs.drag(Drag::Dropped(vec![new.clone()], there));
         close(false);
+        ui.global::<Markup>().set_question("Really?".into());
+        tabs.drag(Drag::Dropped(vec![new.clone()], there));
+        ui.global::<Markup>().set_question("".into());
+        ui.global::<Protecting>().set_open(true);
+        tabs.drag(Drag::Dropped(vec![new.clone()], there));
+        ui.global::<Protecting>().set_open(false);
         assert_eq!(words(&ui), ["one", "two"]);
         assert_eq!(titles(&ui), ["Book.pdf"]);
+        // A path that nobody used is still not used after a drop.
+        ui.set_insert_source_path("typed.pdf".into());
         tabs.drag(Drag::Dropped(vec![new], there));
         assert_eq!(words(&ui), ["one", "new", "two"]);
+        assert!(ui.get_inline_edit_dirty());
+    });
+}
+
+#[test]
+fn a_drop_does_not_take_a_password_that_is_being_typed() {
+    on_ui_thread(|| {
+        let folder = Folder::new("password");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        let file = folder.pdf("One.pdf", &["one"]);
+        ui.set_password_required(true);
+        settle(ui.window());
+        assert!(!ui.get_password_started());
+        click(ui.window(), "Enter document password");
+        type_text(ui.window(), "ab");
+        settle(ui.window());
+        assert!(ui.get_password_started());
+        tabs.drag(Drag::Dropped(vec![file.clone()], None));
+        assert!(titles(&ui).is_empty() && ui.get_password_started());
+        ui.set_password_required(false);
+        tabs.drag(Drag::Dropped(vec![file], None));
+        assert_eq!(titles(&ui), ["One.pdf"]);
+    });
+}
+
+#[test]
+fn a_picture_dropped_in_the_reader_says_where_pictures_go() {
+    on_ui_thread(|| {
+        for (rtl, said) in [(false, "This is a picture."), (true, "هذه صورة.")] {
+            let folder = Folder::new(if rtl { "picture-ar" } else { "picture" });
+            let (ui, tabs, _, _) = common::tabbed(rtl);
+            let picture = folder.file("Photo.JPG", include_bytes!("library.jpg"));
+            tabs.drag(Drag::Dropped(vec![picture], None));
+            assert!(ui.get_error_text().starts_with(said));
+            assert!(titles(&ui).is_empty());
+        }
     });
 }
 

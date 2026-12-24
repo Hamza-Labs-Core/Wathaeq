@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MPL-2.0
+// Go to a page by its number or its label, and back to where you were.
+import { Tokens, Tooltip, Field } from "@maktab-kit/kit.slint";
+
+// A place in the document. The page is counted from 0, and -1 means nowhere.
+export struct Place { page: int, offset: float }
+
+export global Places {
+    // The number of the page is being typed.
+    in-out property <bool> typing;
+    // Changes when the labels may have changed.
+    in property <int> version;
+    // The label of a page when it is not its number, or "".
+    pure callback label(page: int, version: int) -> string;
+    // The page with this label or number, or -1. Looks from this page onwards first.
+    callback find(text: string, page: int) -> int;
+    // The keyboard is with nothing that can use it.
+    callback unheld() -> bool;
+    // The pages go from here to another page. `search` when a search does it.
+    callback leave(page: int, offset: float, to: int, search: bool);
+    // The place before this one, or the one after it.
+    callback step(ahead: bool, page: int, offset: float) -> Place;
+}
+
+// Shows the page and how many there are. A press lets you type another one.
+export component PageBox inherits Rectangle {
+    in property <int> page;
+    in property <int> pages;
+    callback go(int);
+    // The keyboard goes back to the pages.
+    callback done();
+
+    private property <string> name: Tokens.rtl ? "الانتقال إلى صفحة" : "Go to page";
+    private property <string> label: root.pages > 0 ? Places.label(root.page - 1, Places.version) : "";
+    private property <string> of: root.pages > 0 ? root.page + " / " + root.pages : "0 / 0";
+    // What the field says before anything is typed.
+    private property <string> here: root.label != "" ? root.label : root.page;
+    private property <length> room: min(220px, shown.preferred-width + 12px);
+    private property <bool> wrong;
+
+    function begin() {
+        if root.pages > 0 {
+            tip.hide();
+            root.wrong = false;
+            Places.typing = true;
+        }
+    }
+
+    width: Places.typing ? max(72px, root.room) : root.room;
+    height: 28px;
+    border-radius: 5px;
+    background: touch.has-hover || Places.typing ? Tokens.surface : transparent;
+
+    shown := Text {
+        visible: !Places.typing;
+        width: 100%;
+        height: 100%;
+        text: root.label != "" ? root.label + " (" + root.of + ")" : root.of;
+        font-size: 12px;
+        font-weight: 600;
+        color: Tokens.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    if !Places.typing: Rectangle {
+        accessible-role: button;
+        accessible-label: root.name;
+        accessible-value: shown.text;
+        accessible-enabled: root.pages > 0;
+        accessible-action-default => { root.begin(); }
+        keys := FocusScope {
+            focus-on-click: false;
+            enabled: root.pages > 0;
+            key-pressed(e) => {
+                if e.text == " " || e.text == Key.Return {
+                    root.begin();
+                    return accept;
+                }
+                if e.text == Key.Escape && tip.dismiss() { return accept; }
+                return reject;
+            }
+            changed has-focus => { root.focused = self.has-focus; }
+        }
+        if keys.has-focus: Rectangle {
+            border-width: 2px;
+            border-color: Tokens.focus;
+            border-radius: 5px;
+        }
+    }
+    private property <bool> focused;
+    touch := TouchArea {
+        enabled: !Places.typing && root.pages > 0;
+        mouse-cursor: pointer;
+        clicked => { root.begin(); }
+    }
+    tip := Tooltip {
+        width: 100%;
+        height: 100%;
+        text: root.name;
+        hovered: touch.has-hover && !Places.typing;
+        focused: root.focused && !Places.typing;
+    }
+
+    if Places.typing: Rectangle {
+        border-radius: 5px;
+        border-width: root.wrong ? 2px : 1px;
+        border-color: root.wrong ? Tokens.warn-ink : Tokens.accent;
+        clip: true;
+        input := Field {
+            x: 6px;
+            width: parent.width - 12px;
+            height: parent.height;
+            text: root.here;
+            font-size: 12px;
+            horizontal-alignment: center;
+            accessible-role: text-input;
+            accessible-label: root.name;
+            accessible-description: !root.wrong ? "" : Tokens.rtl ? "لا توجد هذه الصفحة" : "There is no such page";
+            init => {
+                self.focus();
+                self.select-all();
+            }
+            edited => { root.wrong = false; }
+            changed has-focus => {
+                if !self.has-focus {
+                    Places.typing = false;
+                    // Another program is in front now, for example.
+                    if Places.unheld() { root.done(); }
+                }
+            }
+            key-pressed(e) => {
+                if e.text == Key.Return {
+                    // Another page can have the same label.
+                    let stay = self.text == root.here;
+                    let to = stay ? root.page - 1 : Places.find(self.text, root.page - 1);
+                    if stay {
+                        Places.typing = false;
+                        root.done();
+                    } else if to >= 0 {
+                        Places.typing = false;
+                        root.go(to);
+                        root.done();
+                    } else {
+                        root.wrong = true;
+                        self.select-all();
+                    }
+                    return accept;
+                }
+                if e.text == Key.Escape {
+                    Places.typing = false;
+                    root.done();
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+}
