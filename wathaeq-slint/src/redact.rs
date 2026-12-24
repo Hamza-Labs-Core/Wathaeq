@@ -15,7 +15,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use wathaeq_core::redact::{extras, redact, Counts, Extras, PagePicture};
+use std::time::{Duration, Instant};
+use wathaeq_core::redact::{extras, redact, text_marks, text_strips, Counts, Extras, PagePicture};
 use wathaeq_core::{Document, Error, Rect, RedactArea, RedactError, RedactOptions, Redacted};
 use wathaeq_render::{render_checked, RenderOptions};
 
@@ -23,6 +24,8 @@ use wathaeq_render::{render_checked, RenderOptions};
 const TOOL: i32 = 5;
 /// Smallest free area worth marking, in points.
 const MIN_AREA: f32 = 3.0;
+/// Marking every search result takes no longer than this, or a bit more.
+const LONGEST: Duration = Duration::from_secs(2);
 
 /// The part of a [`Session`] that belongs to blacking out.
 #[derive(Default)]
@@ -100,28 +103,23 @@ impl Marked {
 }
 
 impl Session {
-    /// The places of some text on its page.
-    fn text_areas(&self, page: usize, start: usize, end: usize) -> Vec<RedactArea> {
-        let (Ok(info), Ok(text)) = (self.doc.page_info(page), self.doc.page_text(page)) else {
+    /// The places of some text on its page, as high as its letters. The same letters go when
+    /// `quick`, but tails can look out of a mark.
+    fn text_areas(&self, page: usize, parts: &[(usize, usize)], quick: bool) -> Vec<RedactArea> {
+        let Ok(text) = self.doc.page_text(page) else {
             return Vec::new();
         };
-        let upright = matches!(info.rotation % 360, 0 | 180);
-        text.selection_rects(start..end)
-            .into_iter()
-            .map(|r| {
-                // Lines that are set close reach into each other. A bit less than the whole line
-                // still touches each of its own letters.
-                let less = if upright { r.w.min(r.h) * 0.12 } else { 0.0 };
-                RedactArea {
-                    page,
-                    rect: Rect {
-                        y: r.y + less,
-                        h: r.h - 2.0 * less,
-                        ..r
-                    },
-                }
-            })
-            .collect()
+        let parts = parts.iter();
+        let lines: Vec<Rect> = parts
+            .flat_map(|(start, end)| text.selection_rects(*start..*end))
+            .collect();
+        let marks = if quick {
+            text_strips(&self.doc, page, &lines)
+        } else {
+            text_marks(&self.doc, page, &lines)
+        };
+        let marks = marks.into_iter();
+        marks.map(|rect| RedactArea { page, rect }).collect()
     }
 
     fn boxes_to_black_out(&self, page: usize) -> Vec<RedactBox> {
@@ -221,7 +219,7 @@ impl Pen {
                     return false;
                 };
                 if let Some(range) = span.on(page, text.text.len()) {
-                    areas.extend(s.text_areas(page, range.start, range.end));
+                    areas.extend(s.text_areas(page, &[(range.start, range.end)], false));
                 }
                 true
             })
@@ -257,7 +255,7 @@ impl Pen {
                 let Some(m) = s.active_match.and_then(|i| s.matches.get(i)).cloned() else {
                     return false;
                 };
-                let areas = s.text_areas(m.page, m.start, m.end);
+                let areas = s.text_areas(m.page, &[(m.start, m.end)], false);
                 s.marked.add(areas)
             })
     }
@@ -355,11 +353,14 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
             return;
         }
         p.change(|s| {
-            let areas = s
-                .matches
-                .iter()
-                .flat_map(|m| s.text_areas(m.page, m.start, m.end))
-                .collect();
+            let start = Instant::now();
+            let mut areas = Vec::new();
+            for found in s.matches.chunk_by(|a, b| a.page == b.page) {
+                let parts: Vec<_> = found.iter().map(|m| (m.start, m.end)).collect();
+                // The window must not stand still for a long file.
+                let quick = start.elapsed() > LONGEST;
+                areas.extend(s.text_areas(found[0].page, &parts, quick));
+            }
             s.marked.add(areas)
         });
         let capped = p.state.borrow().matches_capped;
