@@ -18,6 +18,7 @@ import {
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
 import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
+import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
@@ -308,6 +309,13 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <string> pending-link-url: "";
     in property <string> pending-link-host: "";
     in property <bool> pending-link-warning: false;
+    // The link was opened with the keyboard or by a screen reader, so the question takes the keyboard.
+    private property <bool> link-from-keys: false;
+    // Counts up with each such link.
+    private property <int> link-asks: 0;
+    private property <string> link-question: (root.rtl ? "فتح رابط خارجي: " : "Open external link: ")
+        + (root.pending-link-host != "" ? root.pending-link-host + " (\u{2066}" + root.pending-link-url + "\u{2069})"
+            : "\u{2066}" + root.pending-link-url + "\u{2069}");
 
     // Status, search & security cues
     in property <string> status: "";
@@ -897,7 +905,10 @@ export component WathaeqViewer inherits Rectangle {
                 root.toggle-two();
                 return accept;
             }
-            // Tab goes into the form.
+            // Tab goes to the links in view, and after them into the form.
+            if e.text == Key.Tab && !e.modifiers.shift && keys.has-focus && link-keys.enter() {
+                return accept;
+            }
             if e.text == Key.Tab && !e.modifiers.shift && Forms.available && !root.organize-mode
                 && !root.update-installing && Forms.go(1) {
                 return accept;
@@ -1555,50 +1566,79 @@ export component WathaeqViewer inherits Rectangle {
         }
 
         // Safe link confirmation bar (when user clicks an external link in standalone mode)
-        if root.pending-link-url != "": Rectangle {
+        if root.pending-link-url != "": link-bar := Rectangle {
             background: root.pending-link-warning
                 ? Tokens.err-bg
                 : Tokens.focus.with-alpha(Tokens.dark ? 0.14 : 0.1);
             border-width: 1px;
             border-color: root.pending-link-warning ? root.accent-coral : root.accent-blue;
-            Across {
-                padding: 6px;
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-                alignment: space-between;
-                if root.pending-link-warning: StateIcon {
-                    state: StateKind.warning;
-                    text: root.rtl ? "رابط غير آمن" : "Unsafe link";
+            accessible-role: groupbox;
+            accessible-label: (root.pending-link-warning ? (root.rtl ? "رابط غير آمن. " : "Unsafe link. ") : "")
+                + root.link-question;
+            function leave() {
+                root.pending-link-url = "";
+                if root.link-from-keys {
+                    root.link-from-keys = false;
+                    keys.focus();
                 }
-                Text {
-                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                    horizontal-stretch: 1;
-                    text: (root.rtl ? "فتح رابط خارجي: " : "Open external link: ")
-                        + (root.pending-link-host != "" ? root.pending-link-host : root.pending-link-url);
-                    color: root.ink-primary;
-                    font-size: 12px;
-                    font-weight: 500;
-                    vertical-alignment: center;
-                    overflow: elide;
+            }
+            function take() { if root.link-from-keys { open-link-button.focus-button(); } }
+            init => { link-bar.take(); }
+            // Another link was chosen while the question was there.
+            private property <int> asks: root.link-asks;
+            changed asks => { link-bar.take(); }
+            FocusScope {
+                focus-on-click: false;
+                focus-on-tab-navigation: false;
+                capture-key-pressed(e) => {
+                    if e.text == Key.Escape {
+                        link-bar.leave();
+                        return accept;
+                    }
+                    // The key that opened the question is still down. That is no answer.
+                    if e.repeat && (e.text == Key.Return || e.text == " ") {
+                        return accept;
+                    }
+                    return reject;
                 }
                 Across {
-                    spacing: 6px;
-                    // The answers to a question keep their words.
-                    IconLabelButton {
-                        icon: InsertIcons.link;
-                        label: root.rtl ? "فتح" : "Open";
-                        primary: true;
-                        clicked => {
-                            let u = root.pending-link-url;
-                            root.pending-link-url = "";
-                            root.confirm-link(u);
-                        }
+                    padding: 6px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    alignment: space-between;
+                    if root.pending-link-warning: StateIcon {
+                        state: StateKind.warning;
+                        text: root.rtl ? "رابط غير آمن" : "Unsafe link";
                     }
-                    IconLabelButton {
-                        icon: AppIcons.close;
-                        label: root.rtl ? "إلغاء" : "Cancel";
-                        clicked => { root.pending-link-url = ""; }
+                    Text {
+                        horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                        horizontal-stretch: 1;
+                        text: root.link-question;
+                        color: root.ink-primary;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Across {
+                        spacing: 6px;
+                        // The answers to a question keep their words.
+                        open-link-button := IconLabelButton {
+                            icon: InsertIcons.link;
+                            label: root.rtl ? "فتح" : "Open";
+                            primary: true;
+                            clicked => {
+                                let u = root.pending-link-url;
+                                link-bar.leave();
+                                root.confirm-link(u);
+                            }
+                        }
+                        IconLabelButton {
+                            icon: AppIcons.close;
+                            label: root.rtl ? "إلغاء" : "Cancel";
+                            clicked => { link-bar.leave(); }
+                        }
                     }
                 }
             }
@@ -1627,6 +1667,19 @@ export component WathaeqViewer inherits Rectangle {
         area := Rectangle {
             vertical-stretch: 1;
             clip: true;
+
+            link-keys := LinkKeys {
+                width: 100%;
+                height: 100%;
+                rtl: root.rtl;
+                enabled: !root.organize-mode && !root.update-installing;
+                press => {
+                    keys.focus();
+                    root.link-from-keys = true;
+                    ReadAloud.press-link();
+                    root.link-asks += 1;
+                }
+            }
 
             // Main scrollable PDF canvas (Continuous or Single-Page — visible in Reader mode)
             book := ListView {
@@ -1677,9 +1730,29 @@ export component WathaeqViewer inherits Rectangle {
                             );
                             image-fit: fill;
                             accessible-role: image;
-                            accessible-label: root.rtl
-                                ? ("صفحة " + (page-idx + 1))
-                                : ("Page " + (page-idx + 1));
+                            accessible-label: ReadAloud.name(page-idx, root.rtl, Forms.available, ReadAloud.version);
+                        }
+
+                        // The text of the page for screen readers, line by line. Draws nothing.
+                        // They are told nothing about what is scrolled out of view, so a line
+                        // there waits at the edge of what is.
+                        for line in ReadAloud.lines(page-idx, Forms.available, ReadAloud.version): Rectangle {
+                            private property <length> left: book.absolute-position.x - sheet-frame.absolute-position.x;
+                            private property <length> top: book.absolute-position.y - sheet-frame.absolute-position.y;
+                            x: clamp(
+                                line.x * root.scale * 1px,
+                                max(0px, self.left) + 1px - self.width,
+                                min(sheet-frame.width, self.left + book.visible-width) - 1px
+                            );
+                            y: clamp(
+                                line.y * root.scale * 1px,
+                                max(0px, self.top) + 1px - self.height,
+                                min(sheet-frame.height, self.top + book.visible-height) - 1px
+                            );
+                            width: line.w * root.scale * 1px;
+                            height: line.h * root.scale * 1px;
+                            accessible-role: text;
+                            accessible-label: line.text;
                         }
 
                         // Text selection and search highlights
@@ -1754,6 +1827,7 @@ export component WathaeqViewer inherits Rectangle {
                                         }
                                     } else if !self.extending && abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px {
                                         if !Markup.available || !Markup.pick(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale) {
+                                            root.link-from-keys = false;
                                             root.activate(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
                                         }
                                     }
@@ -1769,6 +1843,23 @@ export component WathaeqViewer inherits Rectangle {
                                         root.select-far(page-idx, self.mouse-x / 1px, self.mouse-y / 1px, root.scale, root.gap / 1px);
                                     }
                                 }
+                            }
+                        }
+
+                        for link[n] in ReadAloud.links(page-idx, ReadAloud.version): PageLink {
+                            x: link.x * root.scale * 1px;
+                            y: link.y * root.scale * 1px;
+                            width: link.w * root.scale * 1px;
+                            height: link.h * root.scale * 1px;
+                            name: ReadAloud.link-name(page-idx, n, root.rtl, ReadAloud.version);
+                            enabled: !root.update-installing;
+                            current: link-keys.held && ReadAloud.is-current(page-idx, n, ReadAloud.moves, ReadAloud.version);
+                            reveal(top, tall) => { root.reveal(top, tall); }
+                            open => {
+                                keys.focus();
+                                root.link-from-keys = true;
+                                ReadAloud.open-link(page-idx, n);
+                                root.link-asks += 1;
                             }
                         }
 
