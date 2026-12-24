@@ -6,6 +6,7 @@ import {
     Tokens, IconButton, IconLabelButton, AppIcons, EditIcons, InsertIcons,
 } from "@maktab-kit/kit.slint";
 import { ColorDot, Markup, MarkBox } from "markup.slint";
+import { Typing } from "typing.slint";
 import "../assets/fonts/ArefRuqaa-Regular.ttf";
 import { Across, TickLine } from "across.slint";
 
@@ -33,6 +34,8 @@ export global Signing {
 
     // The selected signature on the page.
     in property <bool> placed: false;
+    // It is text that was typed on the page, which the frame moves in the same way.
+    in property <bool> text: false;
     in property <int> page: -1;
     in property <MarkBox> box;
     // The frame takes the keyboard when it appears.
@@ -410,7 +413,10 @@ export component SignFrame inherits Rectangle {
         border-width: keys.has-focus ? 2px : 1px;
         border-color: Tokens.focus;
         accessible-role: image;
-        accessible-label: root.rtl
+        accessible-label: Signing.text ? (root.rtl
+            ? "نص على الصفحة. Enter يعدّله، والأسهم تنقله، وزائد وناقص يغيّران حجمه، و Delete يحذفه."
+            : "Text on the page. Enter edits it, arrow keys move it, plus and minus resize it, Delete removes it.")
+            : root.rtl
             ? "توقيع. الأسهم تنقله، وزائد وناقص يغيّران حجمه، و Delete يحذفه."
             : "Signature. Arrow keys move it, plus and minus resize it, Delete removes it.";
         keys := FocusScope {
@@ -461,6 +467,10 @@ export component SignFrame inherits Rectangle {
                     root.stretch(1, 1, root.new-w / 1.08);
                     return accept;
                 }
+                if Signing.text && (e.text == Key.Return || e.text == Key.F2) {
+                    Typing.edit();
+                    return accept;
+                }
                 if e.text == Key.Delete || e.text == Key.Backspace {
                     root.moving = false;
                     Signing.remove();
@@ -495,6 +505,7 @@ export component SignFrame inherits Rectangle {
                         }
                     }
                 }
+                double-clicked => { if Signing.text { Typing.edit(); } }
                 moved => {
                     // The frame moves under the pointer, so each move adds to the last.
                     if root.moving || abs(self.mouse-x - self.pressed-x) > 2px

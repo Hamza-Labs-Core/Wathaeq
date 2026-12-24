@@ -18,6 +18,27 @@ With no text selected, the tool stays on: drag over text to mark it, or drag ove
 
 You can add your name under the list. It is optional and is saved with each comment you make.
 
+## Type text on a page
+
+Use this for a line to add on the page itself, such as a date on a form without fields.
+
+1. Click **Type text**, then click the page where the text begins.
+2. Type. <kbd>Return</kbd> begins a new line. Choose a color in the bar, and the size with **Smaller text** and **Larger text**.
+3. Press <kbd>Esc</kbd>, or click somewhere else. The text is now on the page.
+
+To do this with the keyboard, press <kbd>Ctrl+K</kbd> and run **Type text on this page**. The text begins in the middle of what you see of the page.
+
+Click the text to select it. Then you can:
+
+- drag it, or move it with the arrow keys. With <kbd>Shift</kbd> the steps are small.
+- drag a corner, or press <kbd>+</kbd> or <kbd>-</kbd>, to make the letters larger or smaller.
+- double-click it, or press <kbd>Return</kbd>, to change the words.
+- press <kbd>Delete</kbd> to remove it.
+
+You can still change the text after you save the file and open it again. Arabic is written from the right. The text always uses the font of Wathaeq. If that font lacks a letter, a message names it, and your text stays open until you change it.
+
+This text lies on top of the page. The text that was already in the file does not change.
+
 ## Change or delete a comment
 
 - Click a comment on the page or in the list to select it.

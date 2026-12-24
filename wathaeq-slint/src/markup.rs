@@ -195,6 +195,9 @@ impl Session {
         for m in self.comments() {
             let mut h = DefaultHasher::new();
             (m.id, m.color).hash(&mut h);
+            if let Some(size) = m.size {
+                (size.to_bits(), &m.text).hash(&mut h);
+            }
             if m.can_move {
                 for v in m.quads.iter().flatten() {
                     v.to_bits().hash(&mut h);
@@ -556,8 +559,10 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
                 text: m.text.clone().into(),
                 author: m.author.clone().into(),
                 day: day(&m.date).into(),
-                can_recolor: m.can_recolor,
-                can_edit: m.can_edit_text,
+                // Typed text is changed where it is on the page.
+                can_recolor: m.can_recolor && m.size.is_none(),
+                can_edit: m.can_edit_text && m.size.is_none(),
+                on_page: m.can_edit_text && m.size.is_some(),
                 can_delete: m.can_delete,
                 can_answer: m.kind != MarkKind::Signature,
                 reply: m.answers.is_some(),
@@ -596,6 +601,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     ui.set_selected(index.map_or(-1, |i| i as i32));
     ui.set_version(ui.get_version().wrapping_add(1));
     super::sign::sync(win, session);
+    super::typing::sync(win, session);
     if more {
         let weak = win.as_weak();
         slint::Timer::single_shot(Duration::from_millis(60), move || {
@@ -635,6 +641,14 @@ pub(crate) enum Action {
     /// A signature, on this page, around this height of the turned view.
     Sign(Arc<SignPicture>, usize, f32),
     Move(MarkId, Rect),
+    /// Open the field for new text at a point of the turned view.
+    Write(usize, f32, f32),
+    /// Open it for text that is on the page already.
+    Rewrite(MarkId),
+    /// New text in a box of the turned view.
+    Type(usize, Rect, String, f32, [u8; 3]),
+    /// The words, size and colour of typed text.
+    Retype(MarkId, String, f32, [u8; 3]),
     /// Compact, without encryption, and the file chosen for it.
     Save(bool, bool, Option<SaveTarget>),
 }
@@ -752,6 +766,8 @@ pub(crate) struct Desk {
     told_copy: Cell<bool>,
     /// The person was told what comments do to the signatures of this file.
     told: Cell<bool>,
+    /// Where text is being typed.
+    pub(crate) typing: Cell<super::typing::Place>,
 }
 
 impl Desk {
@@ -795,7 +811,7 @@ impl Desk {
         self.request_now(action)
     }
 
-    fn request_now(&self, action: Action) -> bool {
+    pub(crate) fn request_now(&self, action: Action) -> bool {
         let Some(win) = self.weak.upgrade() else {
             return false;
         };
@@ -819,7 +835,15 @@ impl Desk {
             return true;
         }
         let filling = matches!(action, Action::Fill(..) | Action::ClearForm);
-        let signing = matches!(action, Action::Sign(..) | Action::Move(..));
+        let signing = match &action {
+            Action::Sign(..) => true,
+            Action::Move(id, _) => {
+                let s = self.parts.state.borrow();
+                let mark = s.markup.list.iter().find(|m| m.id == *id);
+                mark.is_none_or(|m| m.size.is_none())
+            }
+            _ => false,
+        };
         let rtl = win.get_rtl();
         let (notice, dirty, pages, copy, locked) = {
             let s = self.parts.state.borrow();
@@ -878,6 +902,19 @@ impl Desk {
         if matches!(action, Action::Fill(..) | Action::ClearForm) {
             return super::forms::run(self, win, &action);
         }
+        // Asked about a signed file first, so that no words wait for the answer.
+        match action {
+            Action::Write(page, x, y) => {
+                self.select(None);
+                super::typing::begin(self, win, page, x, y);
+                return true;
+            }
+            Action::Rewrite(id) => {
+                super::typing::edit(self, win, id);
+                return true;
+            }
+            _ => {}
+        }
         let ui = win.global::<Markup>();
         let rtl = win.get_rtl();
         let author = ui.get_author().to_string();
@@ -930,7 +967,15 @@ impl Desk {
                     true
                 }),
             Action::Move(id, to) => s.move_signature(*id, *to),
-            Action::Fill(..) | Action::ClearForm | Action::Save(..) => Ok(false),
+            Action::Type(page, to, text, size, color) => s
+                .type_text(*page, *to, text, *size, *color, &author)
+                .map(|_| true),
+            Action::Retype(id, text, size, color) => s.retype(*id, text, *size, *color),
+            Action::Fill(..)
+            | Action::ClearForm
+            | Action::Save(..)
+            | Action::Write(..)
+            | Action::Rewrite(..) => Ok(false),
         };
         match result {
             Ok(changed) => {
@@ -974,8 +1019,9 @@ impl Desk {
         true
     }
 
-    /// Keep what is in the comment editor.
+    /// Keep what is in the comment editor and in the field on the page.
     fn commit(&self) {
+        super::typing::finish(self, false);
         let Some(win) = self.weak.upgrade() else {
             return;
         };
@@ -1009,7 +1055,7 @@ impl Desk {
             .map(|m| m.id)
     }
 
-    fn select(&self, id: Option<MarkId>) {
+    pub(crate) fn select(&self, id: Option<MarkId>) {
         self.commit();
         let Some(win) = self.weak.upgrade() else {
             return;
@@ -1035,6 +1081,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         asked: Cell::default(),
         told_copy: Cell::new(false),
         told: Cell::new(false),
+        typing: Cell::default(),
     });
 
     let d = Rc::clone(&desk);
@@ -1048,7 +1095,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         if notice.is_refusal() {
             ui.set_tool(0);
             win.set_error_text(refusal(notice, win.get_rtl()).into());
-        } else if tool != 4 && has_text {
+        } else if tool < 4 && has_text {
             d.request(Action::Selection(tool));
         } else {
             ui.set_tool(if ui.get_tool() == tool { 0 } else { tool });
@@ -1133,6 +1180,10 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         };
         if let Some((page, y)) = place {
             win.invoke_jump(page as i32, y);
+        }
+        // Its frame has the keys that change it.
+        if win.global::<Signing>().get_text() {
+            win.global::<Signing>().set_grab(true);
         }
     });
     let d = Rc::clone(&desk);
@@ -1254,12 +1305,13 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     let d = Rc::clone(&desk);
     let filler = super::forms::bind(win, &desk, can_save);
     super::sign::bind(win, &desk);
+    super::typing::bind(win, &desk);
     let f = Rc::clone(&filler);
     win.on_organize_save(move |compact, decrypt| {
         if let Some(win) = d.weak.upgrade() {
             super::bookmarks::settle(&win);
         }
-        if f.commit() {
+        if super::typing::settle(&d) && f.commit() {
             d.request(Action::Save(compact, decrypt, take_chosen()));
         }
     });
@@ -1269,8 +1321,9 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         if let Some(win) = d.weak.upgrade() {
             super::bookmarks::settle(&win);
         }
+        let typed = super::typing::settle(&d);
         d.commit();
-        !f.commit()
+        !f.commit() || !typed
     });
     let d = Rc::clone(&desk);
     win.on_save_warning(move || {
@@ -1292,6 +1345,9 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
             return false;
         };
         super::bookmarks::settle(&win);
+        if !super::typing::settle(&d) {
+            return false;
+        }
         d.commit();
         // A change that waits for an answer is not in the file yet.
         if !filler.settle() || !d.pending.borrow().is_empty() {

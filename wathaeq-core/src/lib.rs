@@ -62,7 +62,8 @@ pub use image_io::{
 };
 pub use limits::Limits;
 pub use marks::{
-    EditNotice, Mark, MarkId, MarkKind, NewMark, Quad, ReviewState, MAX_MARK_TEXT, NOTE_SIZE,
+    measure_text, untypable_letter, EditNotice, Mark, MarkId, MarkKind, NewMark, Quad, ReviewState,
+    MAX_MARK_TEXT, NOTE_SIZE, TEXT_SIZES,
 };
 pub use sign_picture::{stroke_commands, SignPicture};
 pub use outline::{EmbeddedFile, OutlineItem};

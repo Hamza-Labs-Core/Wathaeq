@@ -27,6 +27,7 @@ mod selection;
 mod shared;
 mod sign;
 mod tabs;
+mod typing;
 pub use data::data_folder;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
@@ -2023,6 +2024,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "Add a note to this page",
         "إضافة ملاحظة إلى هذه الصفحة",
         "Ctrl+Shift+M",
+        false,
+    ),
+    (
+        "text",
+        "Type text on this page",
+        "كتابة نص على هذه الصفحة",
+        "",
         false,
     ),
     (

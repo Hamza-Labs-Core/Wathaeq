@@ -9,7 +9,7 @@ use crate::document::{Document, Rect};
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::marks::{EditNotice, Quad};
-use crate::overlay::form_text::TextFont;
+use crate::overlay::form_text::{wrap_words, TextFont};
 use crate::pages::EditSession;
 use crate::preflight::decode_stream_bounded;
 use crate::security::decode_pdf_string_bounded;
@@ -1412,46 +1412,7 @@ impl<'a> Fonts<'a> {
 
     /// Break a paragraph into lines no wider than `limit` ems.
     fn wrap(&mut self, face: &Face, text: &str, limit: f64) -> Result<Vec<String>> {
-        let space = self.width(face, " ")?;
-        let mut out = Vec::new();
-        for paragraph in text.split('\n') {
-            let mut line = String::new();
-            let mut used = 0.0;
-            for (i, word) in paragraph.split(' ').enumerate() {
-                let mut wide = self.width(face, word)?;
-                if i > 0 {
-                    if used + space + wide <= limit {
-                        line.push(' ');
-                        used += space;
-                    } else {
-                        out.push(std::mem::take(&mut line));
-                        used = 0.0;
-                    }
-                }
-                if wide > limit {
-                    // Longer than a whole line: cut between letters.
-                    let mut piece = String::new();
-                    for c in word.chars() {
-                        piece.push(c);
-                        if self.width(face, &piece)? > limit && piece.chars().count() > 1 {
-                            piece.pop();
-                            line.push_str(&piece);
-                            out.push(std::mem::take(&mut line));
-                            piece.clear();
-                            piece.push(c);
-                        }
-                    }
-                    wide = self.width(face, &piece)?;
-                    line.push_str(&piece);
-                    used = wide;
-                    continue;
-                }
-                line.push_str(word);
-                used += wide;
-            }
-            out.push(line);
-        }
-        Ok(out)
+        wrap_words(text, limit, |piece| self.width(face, piece))
     }
 }
 
@@ -1465,7 +1426,7 @@ fn name_token(out: &mut Vec<u8>, name: &[u8]) {
     }
 }
 
-fn reads_right_to_left(text: &str) -> bool {
+pub(crate) fn reads_right_to_left(text: &str) -> bool {
     text.chars()
         .any(|c| matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFEFC))
 }
@@ -2417,7 +2378,7 @@ fn clean_value(
 }
 
 /// The first letter that cannot be drawn.
-fn missing_letter(font: &[u8], text: &str) -> Result<Option<char>> {
+pub(crate) fn missing_letter(font: &[u8], text: &str) -> Result<Option<char>> {
     if text.chars().all(|c| c == '\n' || matches!(c, ' '..='~')) {
         return Ok(None);
     }
