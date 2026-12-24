@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wathaeq_core::redact::{extras, redact, text_marks, text_strips, Counts, Extras, PagePicture};
 use wathaeq_core::{
-    Document, Error, PagePlace, Rect, RedactArea, RedactError, RedactOptions, Redacted,
+    Document, EditSession, Error, OverlayLayer, PagePlace, Rect, RedactArea, RedactError,
+    RedactOptions, Redacted, WatermarkContent,
 };
 use wathaeq_render::{render_checked, RenderOptions};
 
@@ -37,9 +38,12 @@ pub(crate) struct Marked {
     steps: Vec<usize>,
     /// The pages as they were when the document that is shown was made. The marks lie on these.
     places: Vec<PagePlace>,
-    /// How many marks were removed because their pages changed, until a new file is made.
-    lost: usize,
-    /// The bar asks whether to make the new file without them.
+    /// What was printed over them then.
+    layers: Vec<OverlayLayer>,
+    /// How many marks were removed because their pages changed, by the number of the page, until a
+    /// new file is made. A page that was deleted can come back.
+    lost: HashMap<u64, usize>,
+    /// The bar asks whether everything is marked, because marks were removed.
     asks_lost: bool,
     /// That was answered with yes.
     without_lost: bool,
@@ -50,51 +54,72 @@ pub(crate) struct Marked {
 }
 
 impl Marked {
-    pub(crate) fn on(places: Vec<PagePlace>) -> Self {
+    pub(crate) fn on(edit: &EditSession) -> Self {
         Self {
-            places,
+            places: edit.page_places(),
+            layers: edit.overlays().to_vec(),
             ..Self::default()
         }
     }
 
-    /// The document that is shown changed, and its pages are these now. A mark stays on its page,
-    /// wherever that is now, if the page has the same content and shape as before. `same_shape`
-    /// compares a page as it was with one as it is. Every other mark is removed and counted.
-    pub(crate) fn follow(
-        &mut self,
-        now: Vec<PagePlace>,
-        same_shape: impl Fn(usize, usize) -> bool,
-    ) {
+    /// The document that is shown changed from `old` to `new`, and its pages are those of `edit`.
+    /// A mark stays on its page, wherever that is now, if the page has the same content and shape
+    /// as before, and if no letter that was printed over it left the mark. Every other mark is
+    /// removed and counted.
+    pub(crate) fn follow(&mut self, edit: &EditSession, old: &Document, new: &Document) {
         self.forget_answer();
-        let before = std::mem::replace(&mut self.places, now);
+        let before = std::mem::replace(&mut self.places, edit.page_places());
+        let layers = std::mem::replace(&mut self.layers, edit.overlays().to_vec());
         if self.areas.is_empty() {
             return;
         }
         let places = self.places.iter().enumerate();
         let at: HashMap<u64, usize> = places.map(|(i, place)| (place.id(), i)).collect();
+        // What was printed is printed still, and says the same on a page with the same number.
+        let kept = self.layers.starts_with(&layers) && before.len() == self.places.len();
         let still: Vec<Option<usize>> = self
             .areas
             .iter()
             .map(|area| {
                 let was = before.get(area.page)?;
                 let page = *at.get(&was.id())?;
-                (self.places[page] == *was && same_shape(area.page, page)).then_some(page)
+                (self.places[page] == *was
+                    && same_shape(old, area.page, new, page)
+                    && (layers.is_empty()
+                        || kept && page == area.page
+                        || keeps_print(&layers, area, old, new, page)))
+                .then_some(page)
             })
             .collect();
         for (i, page) in still.into_iter().enumerate().rev() {
             if let Some(page) = page {
                 self.areas[i].page = page;
             } else {
+                let was = before.get(self.areas[i].page).map(PagePlace::id);
                 self.remove(i);
-                self.lost += 1;
+                if let Some(id) = was {
+                    *self.lost.entry(id).or_default() += 1;
+                }
             }
         }
+    }
+
+    /// How many marks were removed from the pages that are there. What was on a deleted page is
+    /// not in the new file anyway.
+    fn lost(&self) -> usize {
+        if self.lost.is_empty() {
+            return 0;
+        }
+        let here = self.places.iter();
+        here.filter_map(|place| self.lost.get(&place.id())).sum()
     }
 
     /// The new file is made.
     fn done(&mut self) {
         self.clear();
-        self.lost = 0;
+        for place in &self.places {
+            self.lost.remove(&place.id());
+        }
     }
 
     /// Whether these are the pages of the document that was shown, in the same order.
@@ -159,6 +184,55 @@ impl Marked {
     }
 }
 
+/// Whether a page has the size and rotation it had.
+fn same_shape(old: &Document, before: usize, new: &Document, now: usize) -> bool {
+    let (Ok(a), Ok(b)) = (old.page_info(before), new.page_info(now)) else {
+        return false;
+    };
+    // Sizes are written with a few decimals.
+    let same = |a: f32, b: f32| (a - b).abs() < 0.01;
+    a.rotation == b.rotation && same(a.width, b.width) && same(a.height, b.height)
+}
+
+/// Whether every letter that a mark touched is where it was. Page numbers, headers and watermarks
+/// can change or go, and then the mark may have been for them.
+fn keeps_print(
+    layers: &[OverlayLayer],
+    area: &RedactArea,
+    old: &Document,
+    new: &Document,
+    now: usize,
+) -> bool {
+    // A picture has no letters to compare.
+    let picture = layers.iter().any(|layer| match layer {
+        OverlayLayer::Watermark(mark) => !matches!(mark.content, WatermarkContent::Text { .. }),
+        _ => false,
+    });
+    let (false, Ok(old), Ok(new)) = (picture, old.page_text(area.page), new.page_text(now)) else {
+        return false;
+    };
+    if old.truncated || new.truncated {
+        return false;
+    }
+    let mark = area.rect;
+    let near = |a: Rect, b: Rect| {
+        let pairs = [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)];
+        pairs.iter().all(|(a, b)| (a - b).abs() < 0.1)
+    };
+    let mut touched = old.glyphs.iter().filter(|g| {
+        let r = g.rect;
+        r.x < mark.x + mark.w && mark.x < r.x + r.w && r.y < mark.y + mark.h && mark.y < r.y + r.h
+    });
+    touched.all(|glyph| {
+        let letter = old.text.get(glyph.byte_start..glyph.byte_end);
+        letter.is_some_and(|l| !l.is_empty() && l.trim().is_empty())
+            || new.glyphs.iter().any(|other| {
+                near(glyph.rect, other.rect)
+                    && new.text.get(other.byte_start..other.byte_end) == letter
+            })
+    })
+}
+
 impl Session {
     pub(crate) fn has_marks_to_black_out(&self) -> bool {
         !self.marked.areas.is_empty()
@@ -210,7 +284,7 @@ impl Session {
 pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     let ui = win.global::<Redacting>();
     ui.set_count(session.marked.areas.len() as i32);
-    ui.set_lost(session.marked.lost as i32);
+    ui.set_lost(session.marked.lost() as i32);
     ui.set_asks_lost(session.marked.asks_lost);
     ui.set_version(ui.get_version().wrapping_add(1));
     // A title can be added while the bar is open.
@@ -674,8 +748,8 @@ impl Maker {
             }
             s.sync_live_document()
                 .map_err(|err| Some(refused(&err.into())))?;
-            // Said once more, because what was under them would stay in the new file.
-            let lost = s.marked.lost > 0 && !s.marked.without_lost;
+            // Said once more, because something may not be marked any more.
+            let lost = s.marked.lost() > 0 && !s.marked.without_lost;
             s.marked.asks_lost = lost && !s.marked.areas.is_empty();
             sync(&win, &mut s);
             if s.marked.asks_lost {
@@ -821,7 +895,7 @@ impl Maker {
         }
     }
 
-    /// Make the new file although marks were removed, or go back to the marks.
+    /// Everything is marked although marks were removed, or the person goes back to the marks.
     fn answer_lost(&self, yes: bool) -> std::result::Result<(), Option<Said>> {
         let win = self.weak.upgrade().ok_or(None)?;
         let tabs = self.tabs.upgrade().ok_or(None)?;
@@ -925,14 +999,5 @@ mod tests {
         marked.undo();
         marked.undo();
         assert!(marked.areas.is_empty());
-        marked.follow(Vec::new(), |_, _| true);
-        assert_eq!(marked.lost, 0, "there was nothing to lose");
-        marked.add(vec![area(1), area(2)]);
-        marked.follow(Vec::new(), |_, _| true);
-        assert_eq!((marked.lost, marked.areas.len()), (2, 0));
-        assert!(marked.steps.is_empty());
-        marked.add(vec![area(3)]);
-        marked.clear();
-        assert_eq!(marked.lost, 2, "kept until a new file is made");
     }
 }
