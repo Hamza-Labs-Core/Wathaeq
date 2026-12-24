@@ -8,9 +8,10 @@ use super::{
     update::{
         restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
     },
-    CloseQuestion, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, SaveSink,
-    Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
+    CloseQuestion, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, Recover,
+    SaveSink, Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
 };
+use recover::{Kept, Recovery};
 use slint::{ComponentHandle, VecModel, Weak};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use wathaeq_core::{Error, Limits};
+
+mod recover;
 
 type Save = Rc<dyn Fn(Vec<u8>, bool, &[PathBuf]) -> Result<String, String>>;
 pub(crate) type MakeSinks = Box<dyn Fn(PathBuf, bool) -> (SaveSink, ExportPageSink)>;
@@ -68,6 +71,10 @@ struct Tab {
     place: String,
     /// The changes are not wanted when the update that asked about them goes on.
     let_go: bool,
+    /// The copy of its unsaved changes.
+    kept: Option<Kept>,
+    /// Such a copy, brought back, that still waits for its password.
+    back_unsaved: bool,
 }
 
 impl Tab {
@@ -80,6 +87,8 @@ impl Tab {
             back: None,
             place: String::new(),
             let_go: false,
+            kept: None,
+            back_unsaved: false,
         }
     }
 
@@ -137,6 +146,8 @@ pub struct TabSet {
     asked_from: Cell<Option<usize>>,
     /// Why a file of the last time did not come back, said once another one shows.
     problem: RefCell<String>,
+    /// Copies of unsaved changes, for when the app stops.
+    recovery: Recovery,
 }
 
 impl TabSet {
@@ -159,6 +170,7 @@ impl TabSet {
             closing: Cell::new(false),
             asked_from: Cell::new(None),
             problem: RefCell::default(),
+            recovery: Recovery::default(),
         });
         *set.binding.tabs.borrow_mut() = Rc::downgrade(&set);
         let ui = win.global::<Tabs>();
@@ -729,16 +741,29 @@ impl TabSet {
         let (Some(win), Some(i)) = (self.free_window(), self.current.get()) else {
             return;
         };
-        let (bytes, path) = match &self.tabs.borrow()[i] {
+        let (opened, path) = match &self.tabs.borrow()[i] {
             Tab {
                 held: Held::Locked(bytes),
                 path,
+                back_unsaved,
                 ..
-            } => (bytes.clone(), path.clone()),
+            } => {
+                let title = name(path);
+                let opened = if *back_unsaved {
+                    Session::from_copy(bytes, Some(password), self.limits, title)
+                } else {
+                    Session::open_with_password(bytes.clone(), password, self.limits, title)
+                };
+                (opened, path.clone())
+            }
             _ => return,
         };
-        match Session::open_with_password(bytes, password, self.limits, name(&path)) {
+        match opened {
             Ok(session) => {
+                let back = std::mem::take(&mut self.tabs.borrow_mut()[i].back_unsaved);
+                if back {
+                    self.came_back(i, &session);
+                }
                 let held = self.held(&path, session);
                 self.tabs.borrow_mut()[i].held = held;
                 self.show(i);
@@ -789,7 +814,8 @@ impl TabSet {
 
     fn remove(self: &Rc<Self>, i: usize) {
         self.asked_from.set(None);
-        self.tabs.borrow_mut().remove(i);
+        let gone = self.tabs.borrow_mut().remove(i);
+        self.forget_copy(&gone);
         match self.current.get() {
             Some(c) if c == i => {
                 self.current.set(None);
@@ -865,6 +891,7 @@ impl TabSet {
     /// The current file was changed, saved or undone.
     pub(crate) fn changed(win: &ViewerWindow) {
         use slint::Model;
+        win.global::<Recover>().invoke_edited();
         let ui = win.global::<Tabs>();
         let (Ok(i), items) = (usize::try_from(ui.get_current()), ui.get_items()) else {
             return;
