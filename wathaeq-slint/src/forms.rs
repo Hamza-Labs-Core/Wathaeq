@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use wathaeq_core::{
     read_date, write_date, EditNotice, FieldFormat, FieldId, FieldKind, FieldProblem, FieldValue, Form,
-    FormField, Rect,
+    FormField, Quad, Rect,
 };
 
 /// Letters the file's own fonts do not have, such as Arabic, are drawn with this one.
@@ -98,6 +98,16 @@ impl Session {
     fn field_at(&self, place: usize) -> Option<(&FormField, usize)> {
         let &(f, w) = self.forms.form.order.get(place)?;
         Some((self.forms.form.fields.get(f)?, w))
+    }
+
+    /// Where the fields of a page are, in the page's own space.
+    pub(crate) fn field_quads(&self, page: usize) -> Vec<Quad> {
+        (0..self.forms.form.order.len())
+            .filter_map(|place| self.field_at(place))
+            .filter_map(|(field, widget)| field.widgets.get(widget))
+            .filter(|w| w.page == Some(page))
+            .map(|w| w.quad)
+            .collect()
     }
 
     fn box_rect(&self, field: &FormField, widget: usize) -> Option<(usize, Rect)> {

@@ -5657,7 +5657,6 @@ dependencies = [
  "cbc",
  "getrandom 0.3.4",
  "harfrust",
- "hayro-font",
  "hayro-interpret",
  "hayro-syntax",
  "miniz_oxide 0.8.9",
