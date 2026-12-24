@@ -2,6 +2,7 @@
 //! What was marked is gone from the file, not only covered, and nothing else is.
 
 use hayro_syntax::object::{Array, Dict, Object, Stream};
+use wathaeq_core::text::SourcePaint;
 use wathaeq_core::{
     Document, EditSession, Error, HeaderFooterConfig, Limits, OverlayLayer, Rect, RedactArea,
     RedactError, Redacted,
@@ -127,6 +128,28 @@ fn places(bytes: &[u8], page: usize) -> Vec<(String, Rect)> {
         .map(|g| (text.text[g.byte_start..g.byte_end].to_string(), g.rect))
         .filter(|(t, _)| !t.trim().is_empty())
         .collect()
+}
+
+#[test]
+fn every_box_is_a_shape_of_its_own() {
+    // As one shape, the dark page would take the whole part between them for painted.
+    let base = one_page(
+        "BT /F1 10 Tf 40 200 Td (Name: SECRET end) Tj 0 -100 Td (HIDDEN low) Tj ET",
+        "",
+        "",
+        &[],
+    );
+    let new = redact(&base, &[letters(6, 6, 91.0), letters(0, 6, 191.0)]);
+    let doc = open(&new.bytes);
+    let text = doc.page_text(0).unwrap();
+    let fills: Vec<Rect> = text
+        .paints
+        .iter()
+        .filter(|(_, paint)| !matches!(paint, SourcePaint::Text(_)))
+        .map(|(rect, _)| *rect)
+        .collect();
+    assert_eq!(fills.len(), 2, "{fills:?}");
+    assert!(fills.iter().all(|r| r.h < 20.0), "{fills:?}");
 }
 
 #[test]
