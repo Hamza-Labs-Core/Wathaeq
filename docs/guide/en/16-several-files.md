@@ -55,7 +55,7 @@ Wathaeq compares the words, not the page they are on. A new page or a longer par
 - When every word of a page is the same, its pictures and drawings are compared too. When some words changed, they are not. A line at the top then says on how many pages that is so. Very small changes in a picture can be missed.
 - A very small difference is not marked, such as another font with nearly the same letters, or a thin pale line. A line at the top then says on how many pages that is so.
 - Another color or font of the same words is a change when the words stay in the same places. When the lines are broken elsewhere, only the words, their colors and the pictures are compared.
-- A page number that changed because a page was added is not listed. Numbers of bills and the like at the top or bottom are.
+- A page number at the top or bottom that is different is not listed. A line at the top of the window says that there are some. A number counts as a page number when it is close to the position of its page, stands after a word such as "Page", or is written like "3 of 9". All others are listed, such as the numbers of bills.
 - Not compared: comments, the text of notes, the addresses that links go to, and what is in form fields but not shown.
 - A sentence that moved is shown as removed in one place and added in the other.
 

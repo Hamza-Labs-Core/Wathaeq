@@ -41,6 +41,9 @@ jobs:
       - name: Time blacking out in a long file
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo test --release --locked -j 2 -p wathaeq-core --test redact -- --ignored --nocapture time_to_black_out_in_a_long_file
+      - name: Time comparing the look of a long file
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: cargo test --release --locked -j 2 -p wathaeq-render --test looks -- --ignored --nocapture time_to_compare_a_long_file
       - name: Render website samples at 1x and 2x
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
@@ -173,7 +176,7 @@ jobs:
       # The same check as in the release, with the Kit of release.yml.
       - name: Every library in the app has its license text
         if: ${{ !cancelled() }}
-        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.26
+        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.30
         with:
           package: wathaeq
           title: Wathaeq
