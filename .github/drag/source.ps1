@@ -14,6 +14,7 @@ $form.Add_Shown({ [Console]::Out.WriteLine('ready') })
 $form.Add_MouseDown({
     $data = New-Object System.Windows.Forms.DataObject
     $data.SetFileDropList($files)
+    [Console]::Out.WriteLine('started')
     # Returns when the files are let go.
     $done = $form.DoDragDrop($data, [System.Windows.Forms.DragDropEffects]'Copy, Move, Link')
     [Console]::Out.WriteLine("done: $done")

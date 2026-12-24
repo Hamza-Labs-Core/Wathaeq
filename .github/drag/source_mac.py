@@ -32,6 +32,7 @@ class Source(NSView):
             item.setDraggingFrame_contents_(NSMakeRect(0, 0, 16, 16), None)
             items.append(item)
         self.beginDraggingSessionWithItems_event_source_(items, event, self)
+        print("started", flush=True)
 
     @objc.typedSelector(b"Q@:@q")
     def draggingSession_sourceOperationMaskForDraggingContext_(self, _session, _context):

@@ -16,6 +16,7 @@ for the events of the window serves both.
 import os
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -119,6 +120,8 @@ class Mac:
         import Quartz
 
         self.ax, self.q, self.down, self.pid = ax, Quartz, False, None
+        # Keys go to the program itself, or like those of a keyboard to the program in front.
+        self.keyboard = False
         check("the runner may move the pointer", ax.AXIsProcessTrusted())
 
     def place(self, process):
@@ -150,11 +153,22 @@ class Mac:
         self.down = down
         self.mouse(self.q.kCGEventLeftMouseDown if down else self.q.kCGEventLeftMouseUp)
 
+    COMMAND = 55
+
     def key(self, code, command=False):
-        for down in (True, False):
-            event = self.q.CGEventCreateKeyboardEvent(None, code, down)
-            self.q.CGEventSetFlags(event, self.q.kCGEventFlagMaskCommand if command else 0)
-            self.q.CGEventPostToPid(self.pid, event)
+        # The program hears of Command only when that key itself goes down, as on a keyboard: the
+        # flag on the letter alone does nothing.
+        steps = [(code, True, command), (code, False, command)]
+        if command:
+            steps = [(self.COMMAND, True, True), *steps, (self.COMMAND, False, False)]
+        for number, down, held in steps:
+            event = self.q.CGEventCreateKeyboardEvent(None, number, down)
+            self.q.CGEventSetFlags(event, self.q.kCGEventFlagMaskCommand if held else 0)
+            if self.keyboard:
+                self.q.CGEventPost(self.q.kCGHIDEventTap, event)
+            else:
+                self.q.CGEventPostToPid(self.pid, event)
+            time.sleep(0.02)
 
     def press(self, letter):
         self.key(self.CODES[letter], command=True)
@@ -251,11 +265,18 @@ class Drag:
         )
         line = self.process.stdout.readline().strip()
         check("the window with the files is there", line == "ready", line)
+        self.said, self.asked = [], False
+        self.listener = threading.Thread(target=self.listen, daemon=True)
+        self.listener.start()
         self.x, self.y = SOURCE[0] + 50, SOURCE[1] + 50
         view.move(self.x, self.y)
         time.sleep(0.5)
         view.button(True)
         time.sleep(0.3)
+
+    def listen(self):
+        for text in self.process.stdout:
+            self.said.append(text.strip())
 
     def to(self, x, y):
         """Like a hand: in small steps."""
@@ -265,13 +286,21 @@ class Drag:
             time.sleep(0.015)
         self.x, self.y = x, y
         time.sleep(0.6)
+        if not self.asked:
+            self.asked = True
+            check("the other program starts the drag", "started" in self.said, f"it said {self.said}")
 
     def drop(self):
         self.view.button(False)
         time.sleep(2)
         self.process.kill()
-        said = self.process.communicate()[0].strip()
-        print(f"note: the other program says {said!r}")
+        self.process.wait(20)
+        self.listener.join(5)
+        print(f"note: the other program says {self.said}")
+        # macOS says 0 and Windows None when nobody took the files.
+        done = [text for text in self.said if text.startswith("done")]
+        check("the drag ends with the files taken", bool(done) and done[-1] not in ("done: 0", "done: None"),
+              f"it said {self.said}")
 
 
 def line(before, after):
@@ -306,13 +335,20 @@ def field(view, click, shot):
         scale = picture.width / SCREEN
         return picture.crop([int(v * scale) for v in (LEFT, TOP, LEFT + WIDE, TOP + 160)])
 
-    click()
-    view.press("f")
-    time.sleep(0.5)
-    empty = bar("f1-empty")
-    view.write("ab")
-    time.sleep(0.5)
-    short = bar("f2-short")
+    def start():
+        click()
+        view.press("f")
+        time.sleep(0.5)
+        empty = bar("f1-empty")
+        view.write("ab")
+        time.sleep(0.5)
+        return empty, bar("f2-short")
+
+    empty, short = start()
+    if sys.platform == "darwin" and different(empty, short) <= 20:
+        print("note: keys sent to the program itself did not arrive, now like those of a keyboard")
+        view.keyboard = True
+        empty, short = start()
     view.write("c")
     time.sleep(0.5)
     wanted = bar("f3-wanted")
@@ -376,6 +412,11 @@ def main():
             SCREEN = view.q.CGDisplayBounds(view.q.CGMainDisplayID()).size.width
         print(f"note: the screen is {SCREEN} wide, the picture {first.width}")
 
+        def window(picture):
+            """Only Wathaeq, without its last lines: the Dock of macOS is over them."""
+            scale = picture.width / SCREEN
+            return picture.crop([int(v * scale) for v in (LEFT, TOP, LEFT + WIDE, TOP + HIGH - 40)])
+
         def click():
             """Give the window the keyboard, at a place where nothing happens."""
             view.move(210, 620)
@@ -385,13 +426,19 @@ def main():
 
         field(view, click, shot)
 
-        # In the reader both files open, and the last one is showing.
+        # In the reader both files open, and the last one is showing. The three checks tell apart
+        # that no drag started, that the window did not get it and that no file opened.
+        before = window(shot("2-before"))
         drag = Drag(view, readers)
         drag.to(400, 400)
-        shot("2-over-the-reader")
+        seen = different(before, window(shot("2-over-the-reader")))
+        check("the window shows that files are over it", seen > 2000, f"{seen} dots differ")
         drag.drop()
+        seen = different(before, window(shot("2-dropped")))
+        check("another file is showing after the drop", seen > 5000, f"{seen} dots differ")
 
-        def organize():
+        def organize(name):
+            reader = window(shot("3-reader"))
             view.press("k")
             time.sleep(1)
             view.write("organize mode")
@@ -402,10 +449,13 @@ def main():
             shot("3-command")
             view.named("Return")
             time.sleep(2)
+            grid = shot(name)
+            seen = different(reader, window(grid))
+            check("the page grid opens", seen > 5000, f"{seen} dots differ, see 3-command.png and {name}.png")
+            return grid
 
         click()
-        organize()
-        before = shot("4-page-grid")
+        before = organize("4-page-grid")
 
         drag = Drag(view, added)
         x, y = 300, 390
@@ -413,6 +463,7 @@ def main():
         place = line(before, shot("5-over-the-grid"))
         check("a line shows where the files go", place is not None, "see 4-page-grid.png and 5-over-the-grid.png")
         if place is None:
+            drag.drop()
             return
         start, top = place
         check("the line is beside the pointer", abs(start - x) <= STEP / 2 + 6, f"{start}, not {x}")
@@ -459,8 +510,7 @@ def main():
         time.sleep(1.5)
         shot("10-other-tab")
         click()
-        organize()
-        shot("11-other-grid")
+        organize("11-other-grid")
         drag = Drag(view, added[:1])
         drag.to(start + STEP, y)
         drag.drop()
