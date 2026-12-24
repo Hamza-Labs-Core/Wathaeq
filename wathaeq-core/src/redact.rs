@@ -298,7 +298,7 @@ impl EditSession {
             let boxes: Vec<RedactArea> = areas.iter().filter(|a| a.page == page).copied().collect();
             let marked = marked.get(&page).map_or(&[][..], Vec::as_slice);
             let draw = draw.ok_or(RedactError::NotDrawn(page))?;
-            change.flatten(page, &boxes, marked, draw)?;
+            change.flatten(page, &boxes, marked, &whole, draw)?;
             let all = drawn::all_on(doc, page)?;
             change.words.extend(words::on_page(doc, page, &all));
             change.removed.extend(all);

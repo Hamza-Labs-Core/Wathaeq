@@ -32,17 +32,19 @@ const FINE: f64 = 300.0 / 72.0;
 const MOST_PIXELS: f64 = 40e6;
 
 impl Change<'_> {
-    /// The page becomes one picture. `areas` are black in it.
+    /// The page becomes one picture. `areas` are black in it. It is drawn from `shown`, the file
+    /// before what is hidden went, so that nothing that people see can be missing.
     pub(super) fn flatten(
         &mut self,
         page: usize,
         areas: &[RedactArea],
         marked: &[Area],
+        shown: &Document,
         draw: &DrawPage<'_>,
     ) -> Outcome<()> {
         let unsure = RedactError::Unsure(page);
         let (raw, (id, gen)) = self.page(page)?;
-        if super::fonts::may_lack_text(self.doc, page) || self.may_lack_fields(page, marked)? {
+        if super::fonts::may_lack_text(shown, page) || self.may_lack_fields(page, marked)? {
             return Err(RedactError::NotDrawn(page));
         }
         let (w, h) = raw.render_dimensions();
@@ -52,7 +54,7 @@ impl Change<'_> {
             .min(self.limits.max_image_pixels as f64);
         // A little less, because sides are rounded up.
         let scale = FINE.min((most * 0.99 / (w * h)).sqrt());
-        let picture = draw(self.doc, page, scale).ok_or(RedactError::NotDrawn(page))?;
+        let picture = draw(shown, page, scale).ok_or(RedactError::NotDrawn(page))?;
         let (across, down) = (picture.width as usize, picture.height as usize);
         let mut rgba = picture.rgba;
         if across == 0 || down == 0 || rgba.len() != across * down * 4 {

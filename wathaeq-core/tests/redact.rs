@@ -1605,15 +1605,14 @@ fn words_in_a_list_above_the_pages_go_too() {
     assert!(!has(&new.bytes, "SECRET"));
     assert_eq!(text(&new.bytes, 1).trim(), "second");
     // Words that belong to something on another page stay with it.
-    let said = "/Span /MC0 BDC BT /F1 10 Tf 40 200 Td (second) Tj ET EMC";
-    let new = redact(&base(said), &marked);
-    assert!(has(&new.bytes, "SECRET"));
-    // But not when nobody can see what they belong to.
-    for inside in [
-        "",
-        "BT /F1 10 Tf () Tj [() 5] TJ ET",
-        "BT /F1 10 Tf 3 Tr (second) Tj ET",
-    ] {
+    // The letters over a scan are there to be searched, so they count too.
+    for how in ["", "3 Tr"] {
+        let said = format!("/Span /MC0 BDC BT /F1 10 Tf {how} 40 200 Td (second) Tj ET EMC");
+        let new = redact(&base(&said), &marked);
+        assert!(has(&new.bytes, "SECRET"), "{how}");
+    }
+    // But not when they belong to nothing.
+    for inside in ["", "BT /F1 10 Tf () Tj [() 5] TJ ET"] {
         assert_eq!(
             try_redact(&base(&format!("/Span /MC0 BDC {inside} EMC")), &marked).unwrap_err(),
             RedactError::Unreadable(vec![1]),
@@ -1837,40 +1836,130 @@ fn a_look_that_is_shown_keeps_a_comment_or_a_field_on_a_hidden_layer() {
 /// it names, so what is on it is shown on the second.
 #[test]
 fn a_shown_shape_is_never_taken_out_as_hidden() {
-    let base = |inner: &str| {
-        let page = |contents: usize, list: &str| {
-            format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} 0 R \
-                 /Resources << /Font << /F1 5 0 R >> {list} /XObject << /Fm1 9 0 R >> >> >>"
-            )
-        };
-        pdf(&[
-            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R] \
-             /D << /OFF [6 0 R] >> >> >>"
-                .to_string(),
-            "<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 >>".into(),
-            page(4, "/Properties << /L1 6 0 R >>"),
-            stream("", "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET"),
-            FONT.into(),
-            "<< /Type /OCG /Name (One) >>".into(),
-            page(8, ""),
-            stream("", "/Fm1 Do"),
-            stream(
-                "/Type /XObject /Subtype /Form /BBox [0 0 400 300]",
-                &format!("/OC /L1 BDC {inner} EMC"),
-            ),
-        ])
-    };
     for inner in [
         "0 0 50 50 re f",
         "q 1 0 0 RG 4 w 0 0 m 50 50 l S Q",
         "q 0 0 50 50 re W n 1 0 0 rg 0 0 90 90 re f Q",
     ] {
-        match try_redact(&base(inner), &[letters(0, 6, 91.0)]) {
+        match try_redact(&hidden_on_one_page(inner), &[letters(0, 6, 91.0)]) {
             Ok(new) => assert!(has(&new.bytes, inner), "{inner}"),
             Err(why) => assert_eq!(why, RedactError::Unreadable(vec![1]), "{inner}"),
         }
     }
+}
+
+/// Two pages with one drawing. What it has is on a layer that is off for the first page, and the
+/// second does not know that layer, so it shows it.
+fn hidden_on_one_page(inner: &str) -> Vec<u8> {
+    let page = |contents: usize, list: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} 0 R \
+             /Resources << /Font << /F1 5 0 R >> {list} /XObject << /Fm1 9 0 R >> >> >>"
+        )
+    };
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R] \
+         /D << /OFF [6 0 R] >> >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 >>".into(),
+        page(4, "/Properties << /L1 6 0 R >>"),
+        stream("", "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET"),
+        FONT.into(),
+        "<< /Type /OCG /Name (One) >>".into(),
+        page(8, ""),
+        stream("", "/Fm1 Do"),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 400 300]",
+            &format!("/OC /L1 BDC {inner} EMC"),
+        ),
+    ])
+}
+
+/// A page that becomes a picture is drawn from the file as it was, with all that it shows.
+#[test]
+fn the_picture_of_a_page_has_every_shown_shape() {
+    let shape = "0 0 50 50 re f";
+    let drawn = std::cell::Cell::new(0);
+    let draw = |doc: &Document, page: usize, scale: f64| {
+        assert_eq!(page, 1);
+        let there = doc.raw_pdf().objects().into_iter().any(|o| match o {
+            Object::Stream(s) => s.decoded_data().is_ok_and(|d| find(&d, shape)),
+            _ => false,
+        });
+        assert!(
+            there,
+            "the shape that the page shows is in the file to draw"
+        );
+        drawn.set(drawn.get() + 1);
+        white(doc, page, scale)
+    };
+    let options = RedactOptions {
+        pictures: [1].into(),
+        ..RedactOptions::default()
+    };
+    let edit = EditSession::open(hidden_on_one_page(shape), Limits::standalone()).unwrap();
+    let new = edit
+        .redact(&[letters(0, 6, 91.0)], &options, Some(&draw))
+        .unwrap();
+    assert_eq!((drawn.get(), new.counts.flat_pages), (1, 1));
+    // It is only in the picture now.
+    assert!(!has(&new.bytes, shape) && !has(&new.bytes, "xxxxxx"));
+}
+
+/// The box is in the pixels of the picture, whatever the page showed below it.
+#[test]
+fn a_marked_word_is_black_in_the_picture_of_its_page() {
+    // Every dot of the page has a colour that says where it was.
+    let draw = |doc: &Document, page: usize, scale: f64| {
+        let mut picture = white(doc, page, scale)?;
+        for (i, dot) in picture.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *dot = [200 + (i % 50) as u8, 100, 100 + (i % 7) as u8, 255];
+        }
+        Some(picture)
+    };
+    let options = RedactOptions {
+        pictures: [1].into(),
+        ..RedactOptions::default()
+    };
+    let word = "BT /F1 10 Tf 40 200 Td (SECRET) Tj ET";
+    let marked = RedactArea {
+        page: 1,
+        ..letters(0, 6, 91.0)
+    };
+    let edit = EditSession::open(hidden_on_one_page(word), Limits::standalone()).unwrap();
+    let new = edit.redact(&[marked], &options, Some(&draw)).unwrap();
+    assert!(!has(&new.bytes, "SECRET"));
+
+    let doc = open(&new.bytes);
+    let picture = doc
+        .raw_pdf()
+        .objects()
+        .into_iter()
+        .find_map(|o| match o {
+            Object::Stream(s) if s.dict().contains_key(b"Width") => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    let side = |key: &[u8]| picture.dict().get::<usize>(key).unwrap();
+    let (wide, high) = (side(b"Width"), side(b"Height"));
+    let pixels = picture.decoded_data().unwrap();
+    let dots = pixels.len() / wide / high;
+    assert_eq!(dots * wide * high, pixels.len());
+    let scale = 300.0 / 72.0;
+    let (mut black, mut kept) = (0, 0);
+    for (i, dot) in pixels.chunks_exact(dots).enumerate() {
+        let (x, y) = ((i % wide) as f32 / scale, (i / wide) as f32 / scale);
+        let r = marked.rect;
+        if x >= r.x && x < r.x + r.w - 0.3 && y >= r.y && y < r.y + r.h - 0.3 {
+            // A picture that is kept smaller can be off by a shade.
+            assert!(dot.iter().all(|c| *c < 12), "{dot:?} at {x} {y}");
+            black += 1;
+        } else if x < r.x - 6.0 || x > r.x + r.w + 6.0 || y < r.y - 6.0 || y > r.y + r.h + 6.0 {
+            assert!(dot[0] > 90, "{dot:?} at {x} {y}");
+            kept += 1;
+        }
+    }
+    assert!(black > 5000 && kept > 1_000_000, "{black} {kept}");
 }
 
 /// What a hidden layer has on a page with shapes, frames and colours goes without a question.
