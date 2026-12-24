@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MPL-2.0
+// What happens with the files that are dragged over the window, said before they are let go.
+import { Tokens } from "@maktab-kit/kit.slint";
+
+export global Dropping {
+    // Files from another program are over the window.
+    in-out property <bool> over;
+    // They would go in front of this page, counted from 0. -1 when they would open as tabs.
+    in-out property <int> page: -1;
+    // Where the line that shows this is in the page grid.
+    in-out property <int> row;
+    in-out property <int> col;
+    in-out property <bool> at-end;
+}
+
+export component DropNote inherits Rectangle {
+    private property <string> words: Dropping.page < 0
+        ? (Tokens.rtl ? "أفلت الملفات لفتحها" : "Drop the files to open them")
+        : Dropping.at-end
+        ? (Tokens.rtl ? "أفلت الملفات لإدراجها في النهاية" : "Drop the files to insert them at the end")
+        : (Tokens.rtl ? "أفلت الملفات لإدراجها قبل الصفحة " + (Dropping.page + 1)
+            : "Drop the files to insert them before page " + (Dropping.page + 1));
+    border-width: Dropping.page < 0 ? 3px : 0px;
+    border-color: Tokens.focus;
+
+    Rectangle {
+        y: parent.height - self.height - 24px;
+        width: note.preferred-width + 24px;
+        height: 36px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Tokens.border-control;
+        background: Tokens.popover;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: #00000044;
+        note := Text {
+            text: root.words;
+            color: Tokens.ink;
+            font-size: 13px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+    }
+}
