@@ -614,8 +614,10 @@ impl TabSet {
             forget(copy);
             tab.kept = Some(Kept::of(number, state));
         }
+        let real = self.real(source);
+        tab.real.clone_from(&real);
         let clean = self
-            .find(source)
+            .find(source, real.as_deref())
             .filter(|i| !self.tabs.borrow()[*i].unsaved() && !self.tabs.borrow()[*i].back_unsaved);
         let mut tabs = self.tabs.borrow_mut();
         Ok(match clean {

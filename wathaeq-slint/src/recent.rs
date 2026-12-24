@@ -2,6 +2,7 @@
 //! The files opened last, on the start page and in the command field. The list itself is the one
 //! that all Maktab apps share the code of; each app keeps its own on this computer.
 
+use super::tabs::opening;
 use super::{PaletteItem, RecentFiles, RecentGone, TabSet, ViewerWindow};
 use maktab_kit::recent::Shown;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -51,11 +52,10 @@ pub fn install_beside(
 
     let mut passing = vec![passing.to_path_buf()];
     passing.extend(passing[0].canonicalize());
-    tabs.set_opened(Box::new(move |path| {
+    tabs.set_opened(Box::new(move |path, real| {
         list.settle();
         // A folder can have two names, for example a short one.
-        let real = path.canonicalize();
-        let paths = [Some(path), real.as_deref().ok()];
+        let paths = [Some(path), real];
         if (paths.iter().flatten()).any(|path| passing.iter().any(|p| path.starts_with(p))) {
             return;
         }
@@ -176,13 +176,7 @@ impl List {
             if let Some(win) = self.win.upgrade() {
                 let mut opening = self.opening.borrow_mut();
                 if let Some((path, said)) = opening.as_mut() {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    let text = if win.get_rtl() {
-                        format!("يجري فتح \u{2068}{name}\u{2069}. قد يحتاج القرص إلى بعض الوقت.")
-                    } else {
-                        format!("Opening \u{2068}{name}\u{2069}. The drive can take a while.")
-                    };
-                    *said = text.into();
+                    *said = opening(path, win.get_rtl()).into();
                     win.set_status(said.clone());
                 }
             }

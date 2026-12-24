@@ -6,6 +6,7 @@ Open several PDF files in one window. Each one has a tab under the title bar.
 
 - Click **Open a file** in the toolbar or at the end of the tabs, or press <kbd>Ctrl+O</kbd>. You can choose several files at once.
 - A file that is already open is shown, not opened a second time.
+- A network drive can take a while to answer. Wathaeq says so below the page, and you can go on reading the other files.
 
 A PDF that you double-click in its folder opens in a window of its own.
 

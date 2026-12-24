@@ -41,6 +41,8 @@ pub mod plural;
 pub use parts::PartsWriter;
 pub use save_as::{save_target, SaveTarget};
 pub use shared::{in_arabic, start_settings};
+#[cfg(feature = "test-probe")]
+pub use tabs::DriveAnswer;
 pub use tabs::TabSet;
 pub mod update;
 

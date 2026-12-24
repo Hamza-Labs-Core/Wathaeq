@@ -7,11 +7,12 @@ use slint::{platform::WindowEvent, ComponentHandle, Model};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
     after_update, save_target, update::saved_as, window_with_tabs_and_update_backend, CloseAnswer,
-    CloseQuestion, ExportQuestion, ExportTarget, Forms, Markup, Splitting, TabItem, TabSet, Tabs,
+    CloseQuestion, DriveAnswer, ExportQuestion, ExportTarget, Forms, Markup, Splitting, TabItem, TabSet, Tabs,
     ViewerWindow,
 };
 
@@ -326,6 +327,123 @@ fn a_failed_update_keeps_the_files_for_the_next_time() {
         settle(ui.window());
         assert_eq!(titles(&ui), ["form.pdf"]);
         assert!(kept.borrow().is_none());
+        let _ = ui.hide();
+    });
+}
+
+/// Drives that answer, except for the file `slow` as long as the flag is not set.
+fn drives(tabs: &TabSet, slow: PathBuf) -> (Arc<AtomicBool>, Arc<Mutex<Vec<PathBuf>>>) {
+    let (awake, asked) = (Arc::<AtomicBool>::default(), Arc::<Mutex<Vec<_>>>::default());
+    let (flag, list) = (Arc::clone(&awake), Arc::clone(&asked));
+    tabs.set_drives(move |path| {
+        list.lock().unwrap().push(path.to_path_buf());
+        while path == slow && !flag.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        DriveAnswer {
+            real: path.canonicalize().ok(),
+            ..DriveAnswer::default()
+        }
+    });
+    (awake, asked)
+}
+
+#[test]
+fn a_new_file_opens_while_the_drive_of_an_open_one_is_gone() {
+    on_ui_thread(|| {
+        let folder = Folder::new("gone-drive");
+        let (book, form) = (folder.book("book.pdf"), folder.form("form.pdf"));
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(book.clone());
+        let (_, asked) = drives(&tabs, book.clone());
+        tabs.open(form.clone());
+        settle(ui.window());
+        assert_eq!(titles(&ui), ["book.pdf", "form.pdf"]);
+        assert_eq!(ui.global::<Tabs>().get_current(), 1);
+        // The tab that is open already shows, and so does the other one.
+        tabs.open(book);
+        assert_eq!(ui.global::<Tabs>().get_current(), 0);
+        std::fs::create_dir(folder.0.join("inside")).unwrap();
+        tabs.open(folder.0.join("inside").join("..").join("form.pdf"));
+        assert_eq!(ui.global::<Tabs>().get_current(), 1);
+        assert_eq!(titles(&ui).len(), 2);
+        let asked = asked.lock().unwrap();
+        assert!(asked.iter().all(|path| path.ends_with("form.pdf")), "{asked:?}");
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_drive_that_is_slow_does_not_hold_up_the_window() {
+    on_ui_thread(|| {
+        let folder = Folder::new("slow-drive");
+        let (book, form) = (folder.book("book.pdf"), folder.form("form.pdf"));
+        for rtl in [false, true] {
+            let (ui, tabs, _, _) = common::tabbed(rtl);
+            let current = || ui.global::<Tabs>().get_current();
+            let (awake, _) = drives(&tabs, book.clone());
+            tabs.restore(vec![book.clone(), form.clone()], 0);
+            settle(ui.window());
+            assert_eq!(titles(&ui), ["book.pdf", "form.pdf"]);
+            assert_eq!(current(), 1);
+            assert!(ui.get_error_text().contains("book.pdf"));
+
+            // Who chooses another file meanwhile stays there.
+            tabs.select(0);
+            assert!(ui.get_status().contains("book.pdf"));
+            assert_eq!(current(), 1);
+            tabs.select(1);
+            assert_eq!(ui.get_status(), "");
+            tabs.select(0);
+            awake.store(true, Ordering::SeqCst);
+            wait_until("answer of the drive", || current() == 0);
+            assert_eq!((ui.get_status(), ui.get_error_text()), ("".into(), "".into()));
+            assert!(ui.get_pages() > 0);
+            let _ = ui.hide();
+
+            // Of files that are chosen together none is lost, and the last one shows.
+            let (ui, tabs, _, _) = common::tabbed(rtl);
+            let (awake, _) = drives(&tabs, book.clone());
+            tabs.open(book.clone());
+            assert!(ui.get_status().contains("book.pdf"));
+            tabs.open(form.clone());
+            assert_eq!(titles(&ui), ["form.pdf"]);
+            awake.store(true, Ordering::SeqCst);
+            wait_until("tab", || items(&ui).len() == 2);
+            assert_eq!(ui.global::<Tabs>().get_current(), 0);
+            tabs.select(1);
+            assert_eq!(ui.global::<Tabs>().get_current(), 1);
+            assert!(ui.get_error_text().is_empty() && ui.get_pages() > 0);
+            let _ = ui.hide();
+
+            // Alone in the window, it shows as soon as the drive answers.
+            let (ui, tabs, _, _) = common::tabbed(rtl);
+            let (awake, _) = drives(&tabs, book.clone());
+            tabs.restore(vec![book.clone()], 0);
+            assert_eq!(ui.global::<Tabs>().get_current(), -1);
+            assert!(ui.get_status().contains("book.pdf"));
+            awake.store(true, Ordering::SeqCst);
+            wait_until("file", || ui.global::<Tabs>().get_current() == 0);
+            assert_eq!(ui.get_error_text(), "");
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
+fn a_file_of_the_last_time_that_is_open_by_another_name_shows_once() {
+    on_ui_thread(|| {
+        let folder = Folder::new("two-names");
+        let (book, form) = (folder.book("book.pdf"), folder.form("form.pdf"));
+        std::fs::create_dir(folder.0.join("inside")).unwrap();
+        let other = folder.0.join("inside").join("..").join("book.pdf");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.restore(vec![book, form, other], 0);
+        settle(ui.window());
+        tabs.select(1);
+        tabs.select(2);
+        assert_eq!(titles(&ui), ["book.pdf", "form.pdf"]);
+        assert_eq!(ui.global::<Tabs>().get_current(), 0);
         let _ = ui.hide();
     });
 }
