@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+mod bookmarks;
 mod close;
 mod data;
 mod forms;
@@ -438,6 +439,8 @@ pub struct Session {
     marked: redact::Marked,
     /// Locks copies of unsaved changes as the file is locked.
     lock: Option<wathaeq_core::Protection>,
+    /// The next change is only one of the outline.
+    only_titles: bool,
 }
 
 impl Session {
@@ -529,6 +532,7 @@ impl Session {
             forms: forms::FormState::default(),
             marked: redact::Marked::default(),
             lock: None,
+            only_titles: false,
         };
         session.note_opened();
         session
@@ -539,6 +543,7 @@ impl Session {
     ///
     /// Returns `Ok(true)` if `self.doc` was refreshed and caches were invalidated.
     pub fn sync_live_document(&mut self) -> Result<bool> {
+        let only_titles = std::mem::take(&mut self.only_titles);
         let rev = self.edit.revision();
         if rev == self.doc_revision {
             return Ok(false);
@@ -547,7 +552,12 @@ impl Session {
         let new_count = new_doc.page_count();
         self.doc = new_doc;
         self.doc_revision = rev;
-        if self.note_live_change() {
+        let only_comments = self.note_live_change();
+        if only_titles {
+            // Selected text and search results are where they were too.
+            return Ok(true);
+        }
+        if only_comments {
             // Only comments changed: every page, search result and bookmark is where it was.
             self.selection = None;
             self.selection_anchor = None;
@@ -1991,6 +2001,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("sidebar", "Sidebar", "الشريط الجانبي", "", false),
     ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
     ("outline", "Outline", "الفهرس", "", false),
+    ("add-title", "Add a title", "إضافة عنوان", "", false),
     ("attachments", "Attached files", "الملفات المرفقة", "", false),
     ("signatures", "Signatures", "التوقيعات", "", false),
     ("reader", "Reader mode", "وضع القراءة", "", false),
@@ -2156,7 +2167,7 @@ pub fn command_name(id: i32) -> Option<&'static str> {
 
 /// The command field's rows for `query` out of `items`: an in-document search for `query` when
 /// it is not empty, then the commands whose Arabic, English or shortcut text contains it.
-/// Page-organizer commands only apply while `organize`, and Save only when `can_save`.
+/// Page-organizer commands only apply while `organize`, and Save and the like only when `can_save`.
 pub fn palette_rows(
     items: impl IntoIterator<Item = PaletteItem>,
     query: &str,
@@ -2180,7 +2191,7 @@ pub fn palette_rows(
             return false;
         };
         (organize || !organize_only)
-            && (can_save || !matches!(name, "save" | "save-as" | "password" | "redact"))
+            && (can_save || !matches!(name, "save" | "save-as" | "password" | "redact" | "add-title"))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
     out
@@ -2311,6 +2322,8 @@ fn new_window_inner_with_spawner(
     // The query the rows were last filtered for: the in-document search row finds it.
     let query = Rc::new(RefCell::new(slint::SharedString::new()));
     let last = Rc::clone(&query);
+    win.global::<Bookmarks>()
+        .on_arrows(|titles| titles.iter().any(|title| title.has_children));
     win.on_filter_commands(move |items, text, organize, can_save| {
         *last.borrow_mut() = text.clone();
         Rc::new(VecModel::from(palette_rows(
@@ -3549,6 +3562,12 @@ fn bind_session(
         win.on_toggle_outline(move |idx| {
             let entries = state.borrow_mut().toggle_outline_node(idx.max(0) as usize);
             if let Some(w) = weak.upgrade() {
+                // Tools never work on a title that does not show.
+                let titles = w.global::<Bookmarks>();
+                let chosen = titles.get_chosen();
+                if chosen >= 0 && !entries.iter().any(|e| e.index == chosen) {
+                    titles.set_chosen(idx);
+                }
                 w.set_outline(Rc::new(VecModel::from(entries)).into());
             }
         });
@@ -3668,6 +3687,7 @@ fn bind_session(
                     layout::show_sizes(w, s);
                     read::refresh(w);
                     w.set_outline(Rc::new(VecModel::from(s.visible_outline())).into());
+                    bookmarks::forget(w, s.document().outline().len());
                     w.set_footer_meta(s.footer_meta(rtl_now).into());
                     w.set_partial_notice(false);
                     let max_page = (new_count.max(1)) as i32;
@@ -3738,6 +3758,9 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_rotate(deg);
             if let Some(w) = weak.upgrade() {
@@ -3759,6 +3782,9 @@ fn bind_session(
         win.on_organize_rotate_page(move |idx, deg| {
             if installing.load(Ordering::SeqCst) {
                 return;
+            }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
             }
             let mut s = state.borrow_mut();
             let res = s.edit.rotate_pages(&[idx.max(0) as usize], deg);
@@ -3782,6 +3808,9 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_move(delta);
             if let Some(w) = weak.upgrade() {
@@ -3803,6 +3832,9 @@ fn bind_session(
         win.on_organize_drag_move(move |from, to| {
             if installing.load(Ordering::SeqCst) {
                 return;
+            }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
             }
             let mut s = state.borrow_mut();
             let res = s.organize_drag_move(from.max(0) as usize, to.max(0) as usize);
@@ -3826,6 +3858,9 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_delete();
             if let Some(w) = weak.upgrade() {
@@ -3847,6 +3882,9 @@ fn bind_session(
         win.on_organize_delete_page(move |idx| {
             if installing.load(Ordering::SeqCst) {
                 return;
+            }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
             }
             let mut s = state.borrow_mut();
             let p = idx.max(0) as usize;
@@ -3871,6 +3909,9 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_insert_blank();
             if let Some(w) = weak.upgrade() {
@@ -3892,6 +3933,9 @@ fn bind_session(
         win.on_organize_insert_from_file(move |path_str, range_str, at_idx| {
             if installing.load(Ordering::SeqCst) {
                 return;
+            }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
             }
             let trimmed = path_str.as_str().trim();
             if trimmed.is_empty() {
@@ -4026,6 +4070,9 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
+            }
             let mut s = state.borrow_mut();
             let at = s.edit.page_count();
             let res = s.merge_queue_apply(at);
@@ -4054,6 +4101,9 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_crop_margins(margin_pt);
             if let Some(w) = weak.upgrade() {
@@ -4076,6 +4126,9 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_crop_rect(left, top, right, bottom);
             if let Some(w) = weak.upgrade() {
@@ -4097,6 +4150,9 @@ fn bind_session(
         win.on_organize_set_labels(move |style_idx, prefix| {
             if installing.load(Ordering::SeqCst) {
                 return;
+            }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
             }
             let mut s = state.borrow_mut();
             let res = s.organize_set_labels(style_idx, prefix.to_string());
@@ -4163,6 +4219,9 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_apply_watermark(text.to_string(), opacity, angle, behind, tile);
             if let Some(w) = weak.upgrade() {
@@ -4198,6 +4257,9 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
+            }
             let mut s = state.borrow_mut();
             let res = s.organize_apply_bates(prefix.to_string(), start.max(1) as u64);
             if let Some(w) = weak.upgrade() {
@@ -4232,6 +4294,9 @@ fn bind_session(
         win.on_organize_strip_overlays(move || {
             if installing.load(Ordering::SeqCst) {
                 return;
+            }
+            if let Some(w) = weak.upgrade() {
+                bookmarks::settle(&w);
             }
             let mut s = state.borrow_mut();
             let res = s.organize_strip_overlays();
@@ -4307,6 +4372,7 @@ fn bind_session(
         })
     };
     layout::bind(win, &state);
+    bookmarks::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
     read::bind(win, &state);
     protect::bind(win, &state, &installing_flag, can_save);

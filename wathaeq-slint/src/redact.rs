@@ -152,6 +152,10 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     let ui = win.global::<Redacting>();
     ui.set_count(session.marked.areas.len() as i32);
     ui.set_version(ui.get_version().wrapping_add(1));
+    // A title can be added while the bar is open.
+    if ui.get_open() && !session.doc.outline().is_empty() {
+        ui.set_has_outline(true);
+    }
     let asked = &session.marked.asked;
     ui.set_question_many(asked.len() > 1);
     let numbers: Vec<String> = asked.iter().map(|p| (p + 1).to_string()).collect();

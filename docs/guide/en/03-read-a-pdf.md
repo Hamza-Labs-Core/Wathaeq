@@ -12,6 +12,20 @@ Read in **Reader mode**.
 
 Click **Sidebar** to show or hide the side pane.
 
+## Change the outline
+
+The outline is the list of titles beside the pages. Other readers show it as bookmarks. The tools above the list change it:
+
+- **Add a title** adds one for the place you are reading, and you type its name. If you selected text, that text is the name. The command field has **Add a title** too.
+- **Rename the title**, or double-click the title, or press <kbd>F2</kbd>. <kbd>Enter</kbd> keeps the new name and <kbd>Esc</kbd> the old one.
+- **Move the title up** and **Move the title down** change the order.
+- **Put it under the title above** and **Take it out one level** change the level.
+- **Delete the title**, or press <kbd>Delete</kbd>. The titles under it are deleted with it.
+
+The tools work on the title you clicked. A title moves together with those under it. <kbd>↑</kbd> and <kbd>↓</kbd> go through the titles. Press <kbd>Ctrl+Z</kbd> to undo. The change is in the file when you save.
+
+When you delete a page, the titles that lead to it go too. If the author of a file with a password does not allow changes, its titles stay as they are.
+
 ## Zoom
 
 - Click **Zoom in** or **Zoom out**. Each step makes the page 20% larger, or takes one such step back. The zoom goes from 25% to 800%.

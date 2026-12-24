@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{Allowed, Document, EditSession, Limits, Protection, SaveMode};
-use wathaeq_slint::{Markup, PartsWriter, Redacting, TabSet, ViewerWindow};
+use wathaeq_slint::{Bookmarks, Markup, PartsWriter, Redacting, TabSet, ViewerWindow};
 
 /// Writes the copy beside the file, as the app does.
 struct Beside;
@@ -215,6 +215,12 @@ fn marks_leave_when_the_pages_change() {
         let marks = ui.global::<Markup>();
         marks.invoke_place_note(0, 520., 300.);
         assert_eq!(red.get_count(), 1);
+        // Nor does a title, and the bar says that titles are left out.
+        let titles = ui.global::<Bookmarks>();
+        titles.invoke_add(0, 0.0);
+        titles.set_draft("A title".into());
+        titles.invoke_settle(true);
+        assert_eq!((red.get_count(), red.get_has_outline()), (1, true));
         ui.invoke_organize_insert_blank();
         settle(ui.window());
         assert_eq!(red.get_count(), 0);

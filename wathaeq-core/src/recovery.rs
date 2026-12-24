@@ -2,8 +2,10 @@
 //! Copies of unsaved changes, for the next start after a crash.
 //!
 //! A copy is not a PDF. It holds the files the document is made of as they were opened, and the
-//! changes beside them, so there is one also when saving would refuse the document. Only the
-//! same [`VERSION`] reads it.
+//! changes beside them, so there is one also when saving would refuse the document.
+//!
+//! An update must never cost anyone their unsaved changes. So every version reads the copies of
+//! all versions before it, and leaves a copy of a newer one as it is.
 
 use crate::document::Document;
 use crate::error::{Error, Result};
@@ -26,8 +28,9 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 const HEAD: &[u8] = b"wathaeq-unsaved ";
-/// To be raised with every change to what is packed.
-const VERSION: u32 = 1;
+/// To be raised with every change to what is packed. What is new says since when it is there, in
+/// [`packed!`], and a copy made by the version before is added to `tests/data`.
+const VERSION: u32 = 2;
 
 packed!(struct PdfBox { x0, y0, x1, y1 });
 packed!(enum PageOrigin {
@@ -76,7 +79,8 @@ packed!(enum OverlayLayer {
     2: Bates { 0: config },
 });
 packed!(struct DocumentPatch {
-    pages, page_labels, overlays, overlay_slot_targets, added_bookmarks, structural_edit, marks,
+    pages, page_labels, overlays, overlay_slot_targets, added_bookmarks,
+    bookmarks since 2, structural_edit, marks,
 });
 packed!(enum ImageColor { 0: Gray {}, 1: Rgb {}, 2: Cmyk {} });
 packed!(struct DecodedImage { width, height, color, pixels, alpha, raw_jpeg });
@@ -122,6 +126,11 @@ impl<'a> Plain<'a> {
         self.parts.push(Cow::Owned(self.last));
         self.parts
     }
+}
+
+/// The number goes up by one at a time. One that is far off is damaged, and no update would help.
+fn is_newer(version: u32) -> bool {
+    (VERSION + 1..=VERSION + 100).contains(&version)
 }
 
 impl EditSession {
@@ -200,16 +209,26 @@ impl EditSession {
         Ok(RecoveryCopy(parts))
     }
 
-    /// The document of [`EditSession::recovery_bytes`], with changes that are not saved.
-    /// [`Error::PasswordRequired`] when it needs another `password`.
+    /// Whether a newer version of the app made this copy, of which the beginning is enough. Such
+    /// a copy is for that version, and has to stay as it is.
+    pub fn is_newer_recovery(copy: &[u8]) -> bool {
+        let version = copy.strip_prefix(HEAD).and_then(|rest| rest.first_chunk());
+        version.is_some_and(|v| is_newer(u32::from_le_bytes(*v)))
+    }
+
+    /// The document of [`EditSession::recovery_bytes`], with changes that are not saved. Copies
+    /// of older versions are read too. [`Error::PasswordRequired`] when it needs another
+    /// `password`, and [`Error::NewerVersion`] when only a newer version can read it.
     pub fn from_recovery(copy: &[u8], password: Option<&str>, limits: Limits) -> Result<Self> {
         let broken = || Error::InvalidPdf("this copy of unsaved changes is damaged".into());
         let rest = copy.strip_prefix(HEAD).ok_or_else(broken)?;
         let (version, rest) = rest.split_at_checked(4).ok_or_else(broken)?;
-        if version != VERSION.to_le_bytes() {
-            return Err(Error::InvalidPdf(
-                "another version of the app made this copy of unsaved changes".into(),
-            ));
+        let version = version.try_into().map_or(0, u32::from_le_bytes);
+        if is_newer(version) {
+            return Err(Error::NewerVersion);
+        }
+        if !(1..=VERSION).contains(&version) {
+            return Err(broken());
         }
         let (sum, body) = rest.split_at_checked(32).ok_or_else(broken)?;
         if Sha256::digest(body).as_slice() != sum {
@@ -223,7 +242,8 @@ impl EditSession {
             }
             _ => return Err(broken()),
         };
-        Self::unpack_session(&mut Reader::new(&plain), password, limits)?.ok_or_else(broken)
+        Self::unpack_session(&mut Reader::new(&plain, version), password, limits)?
+            .ok_or_else(broken)
     }
 
     fn unpack_session(
