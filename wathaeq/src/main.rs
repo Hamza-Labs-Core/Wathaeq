@@ -28,6 +28,7 @@
 // window. `maktab_kit::console` keeps the command line and the errors working.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod attached;
 mod edited_copy;
 mod open_files;
 mod parts;
@@ -63,6 +64,7 @@ use wathaeq_slint::update::{
     safe_default_output_dir, saved_as,
     validate_output_path_outside_install_dir,
 };
+use wathaeq_slint::drives::{self, InUse};
 use wathaeq_slint::{
     after_update, save_target, window_with_tabs, ExportQuestion, ExportTarget, Session, TabSet, ViewerWindow,
 };
@@ -107,11 +109,14 @@ fn looks_like_negative_number(s: &str) -> bool {
         .is_some_and(|c| c.is_ascii_digit() || c == '.')
 }
 
-fn path_occupied(candidate: &Path) -> bool {
-    !matches!(
-        std::fs::symlink_metadata(candidate),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound
-    )
+/// Whether something has this name. An error when the drive can't say, which would be the same for
+/// every other name.
+fn path_occupied(candidate: &Path) -> std::io::Result<bool> {
+    match drives::at(candidate) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 fn resolve_output_dir(
@@ -184,7 +189,7 @@ fn resolve_safe_edited_output_path_in_dir(
     };
 
     let first = parent.join(format!("{stem}-edited.pdf"));
-    if !collides(&first) && !path_occupied(&first) {
+    if !collides(&first) && !path_occupied(&first).unwrap() {
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&first, managed, rtl)?;
         }
@@ -193,7 +198,7 @@ fn resolve_safe_edited_output_path_in_dir(
     let start_idx = if redirected { 1usize } else { 2usize };
     for n in start_idx..=10_000 {
         let candidate = parent.join(format!("{stem}-edited-{n}.pdf"));
-        if !collides(&candidate) && !path_occupied(&candidate) {
+        if !collides(&candidate) && !path_occupied(&candidate).unwrap() {
             if let Some(managed) = install_dir {
                 validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
             }
@@ -215,27 +220,35 @@ fn publish_safe_edited_pdf_in_dir(
     rtl: bool,
     pdf_bytes: &[u8],
 ) -> Result<(PathBuf, bool), String> {
+    // A copy of a file from the program folder goes to another folder.
+    let elsewhere = install_dir.is_some_and(|managed| base_path.starts_with(managed));
+    if !elsewhere {
+        edited_copy::check_drive(base_path, edited_copy::Chosen::ByItself, rtl)?;
+    }
+    let failed = |path: &Path, err: &std::io::Error| {
+        edited_copy::failure(path, err, edited_copy::Chosen::ByItself, rtl)
+    };
+    let taken = |path: &Path| path_occupied(path).map_err(|err| failed(path, &err));
     let stem = base_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("document");
     let (parent, redirected) = resolve_output_dir(base_path, install_dir, fallback_override);
 
-    let collides = |candidate: &Path| -> bool {
-        same_file_target(base_path, candidate)
-            || extra_inputs.iter().any(|p| same_file_target(p, candidate))
-    };
+    let base = base_path.to_path_buf();
+    let in_use = InUse::of(extra_inputs.iter().chain([&base]));
+    let collides = |candidate: &Path| in_use.has(candidate);
 
     let first = parent.join(format!("{stem}-edited.pdf"));
     if !collides(&first) {
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&first, managed, rtl)?;
         }
-        if !path_occupied(&first) {
+        if !taken(&first)? {
             match edited_copy::create_new(&first, pdf_bytes) {
                 Ok(()) => return Ok((first, redirected)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(edited_copy::failure(&first, &e, edited_copy::Chosen::ByItself, rtl)),
+                Err(e) => return Err(failed(&first, &e)),
             }
         }
     }
@@ -243,7 +256,7 @@ fn publish_safe_edited_pdf_in_dir(
     let start_idx = if redirected { 1usize } else { 2usize };
     for n in start_idx..=10_000 {
         let candidate = parent.join(format!("{stem}-edited-{n}.pdf"));
-        if collides(&candidate) || path_occupied(&candidate) {
+        if collides(&candidate) || taken(&candidate)? {
             continue;
         }
         if let Some(managed) = install_dir {
@@ -252,7 +265,7 @@ fn publish_safe_edited_pdf_in_dir(
         match edited_copy::create_new(&candidate, pdf_bytes) {
             Ok(()) => return Ok((candidate, redirected)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(edited_copy::failure(&candidate, &e, edited_copy::Chosen::ByItself, rtl)),
+            Err(e) => return Err(failed(&candidate, &e)),
         }
     }
     Err("Refusing to overwrite any existing or contributing file".to_string())
@@ -314,7 +327,7 @@ fn resolve_safe_export_page_path_in_dir(
     };
 
     let first = parent.join(format!("{stem}-page-{:04}.{ext}", page + 1));
-    if !collides(&first) && (!redirected || !path_occupied(&first)) {
+    if !collides(&first) && (!redirected || !path_occupied(&first).unwrap()) {
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&first, managed, rtl)?;
         }
@@ -323,7 +336,7 @@ fn resolve_safe_export_page_path_in_dir(
     let start_idx = if redirected { 1usize } else { 2usize };
     for n in start_idx..=10_000 {
         let candidate = parent.join(format!("{stem}-page-{:04}-{n}.{ext}", page + 1));
-        if !collides(&candidate) && !path_occupied(&candidate) {
+        if !collides(&candidate) && !path_occupied(&candidate).unwrap() {
             if let Some(managed) = install_dir {
                 validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
             }
@@ -350,14 +363,15 @@ fn count_taken_page_images(
         return 0;
     }
     pages
-        .filter(|page| path_occupied(&parent.join(format!("{stem}-page-{:04}.{ext}", page + 1))))
+        .filter(|page| path_occupied(&parent.join(format!("{stem}-page-{:04}.{ext}", page + 1))).unwrap_or(false))
         .count() as i32
 }
 
 /// Let `win` ask before exported images take the place of others next to the file it shows.
 fn ask_before_replacing_images(win: &ViewerWindow, shown: impl Fn() -> Option<PathBuf> + 'static) {
     win.global::<ExportQuestion>().on_taken(move |pages, ext| {
-        shown().map_or(0, |base| {
+        let shown = shown().filter(|base| drives::answers(base, drives::SOON));
+        shown.map_or(0, |base| {
             let install_dir = default_managed_install_dir();
             count_taken_page_images(&base, pages.iter(), &ext, install_dir.as_deref())
         })
@@ -381,16 +395,18 @@ fn publish_safe_export_page_in_dir(
     replace: bool,
     img_bytes: &[u8],
 ) -> Result<(PathBuf, bool), String> {
+    let taken = |path: &Path| {
+        path_occupied(path).map_err(|e| format!("Export failed ({:?})", e.kind()))
+    };
     let stem = base_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("document");
     let (parent, redirected) = resolve_output_dir(base_path, install_dir, fallback_override);
 
-    let collides = |candidate: &Path| -> bool {
-        same_file_target(base_path, candidate)
-            || extra_inputs.iter().any(|p| same_file_target(p, candidate))
-    };
+    let base = base_path.to_path_buf();
+    let in_use = InUse::of(extra_inputs.iter().chain([&base]));
+    let collides = |candidate: &Path| in_use.has(candidate);
 
     let first = parent.join(format!("{stem}-page-{:04}.{ext}", page + 1));
     if !collides(&first) {
@@ -402,7 +418,7 @@ fn publish_safe_export_page_in_dir(
                 .map_err(|e| format!("Export failed ({:?})", e.kind()))?;
             return Ok((first, false));
         }
-        if !path_occupied(&first) {
+        if !taken(&first)? {
             match edited_copy::create_new(&first, img_bytes) {
                 Ok(()) => return Ok((first, redirected)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -414,7 +430,7 @@ fn publish_safe_export_page_in_dir(
     let start_idx = if redirected { 1usize } else { 2usize };
     for n in start_idx..=10_000 {
         let candidate = parent.join(format!("{stem}-page-{:04}-{n}.{ext}", page + 1));
-        if collides(&candidate) || path_occupied(&candidate) {
+        if collides(&candidate) || taken(&candidate)? {
             continue;
         }
         if let Some(managed) = install_dir {
@@ -568,47 +584,10 @@ fn read_bounded(path: &Path, max_bytes: usize) -> std::result::Result<Vec<u8>, E
     Ok(buf)
 }
 
-/// Normalize a path for same-file comparison, handling non-existent output paths via parent canonicalization.
-fn normalized_identity(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        let parent_dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(canon_parent) = std::fs::canonicalize(parent_dir) {
-            return canon_parent.join(name);
-        }
-    }
-    path.to_path_buf()
-}
-
-/// Return true if `input` and `output` refer to the same filesystem target (protecting source PDFs),
-/// comparing native `(dev, ino)` identities for existing paths (catching hard links) and falling
-/// back to canonicalized paths for nonexistent output targets.
+/// Return true if `input` and `output` refer to the same file (protecting source PDFs), also as
+/// hard links or when `output` is not there yet.
 fn same_file_target(input: &Path, output: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(input), std::fs::metadata(output)) {
-            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
-                return true;
-            }
-        }
-    }
-    let a = normalized_identity(input);
-    let b = normalized_identity(output);
-    #[cfg(windows)]
-    {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
+    drives::is_same_file(input, output)
 }
 
 /// Launch a user-confirmed, strictly validated and normalized `http`/`https`/`mailto` link
@@ -2025,6 +2004,7 @@ fn run() -> ExitCode {
                 open_files::wire(&win, &tabs);
                 wathaeq_slint::recent::install(&win, &tabs, wathaeq_slint::data_folder());
                 tabs.set_parts_writer(Arc::new(parts::BesideSource));
+                tabs.set_attached_store(Arc::new(attached::ChosenPlace));
                 let shown = Rc::downgrade(&tabs);
                 ask_before_replacing_images(&win, move || shown.upgrade()?.path());
                 win.set_app_menu(cfg!(target_os = "macos"));
@@ -2644,8 +2624,7 @@ mod cli_tests {
         assert_eq!(wathaeq_core::format_page_label(&labels2, 0), "1");
         assert_eq!(wathaeq_core::format_page_label(&labels2, 1), "i");
 
-        // 11. Round 3: hard-link alias detection on Unix!
-        #[cfg(unix)]
+        // 11. Round 3: hard-link alias detection!
         {
             let alias = dir.join("src-hardlink.pdf");
             if std::fs::hard_link(&src_pdf, &alias).is_ok() {

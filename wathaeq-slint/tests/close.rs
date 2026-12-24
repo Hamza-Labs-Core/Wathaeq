@@ -400,6 +400,33 @@ fn keep_editing_keeps_the_window_and_the_changes() {
     });
 }
 
+/// The window can close while a menu is open, with Alt+F4 or from the taskbar.
+#[test]
+fn an_open_menu_closes_before_the_question_comes() {
+    on_ui_thread(|| {
+        let (ui, disk) = window(false);
+        let window = ui.window();
+        let menus = || WindowInner::from_pub(window).active_popups().iter().count();
+        ui.invoke_organize_insert_blank();
+        ui.invoke_show_palette();
+        pump();
+        assert_eq!(menus(), 1);
+        close(&ui);
+        assert!(asking(&ui));
+        assert_eq!(menus(), 0, "the menu is over the question");
+        key(window, Key::Escape);
+        pump();
+        assert!(!asking(&ui) && window.is_visible());
+        // The keyboard is back in the document.
+        let text = SharedString::from(Key::Control);
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        key(window, "s");
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+        assert_eq!(disk.files.borrow().len(), 1);
+        ui.hide().unwrap();
+    });
+}
+
 #[test]
 fn a_failed_save_keeps_the_window_open() {
     on_ui_thread(|| {

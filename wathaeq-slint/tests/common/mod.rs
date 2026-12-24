@@ -265,8 +265,12 @@ pub fn type_text(window: &slint::Window, text: &str) {
 
 /// Save the window as it looks at 2x, once its pages are drawn.
 pub fn picture(ui: &ViewerWindow, file: &Path) {
-    let size = LogicalSize::new(1440., 900.);
-    let scale_factor = 2.;
+    picture_at(ui, file, LogicalSize::new(1440., 900.), 2.);
+}
+
+/// The same for a window of another size.
+#[allow(dead_code)]
+pub fn picture_at(ui: &ViewerWindow, file: &Path, size: LogicalSize, scale_factor: f32) {
     ui.window()
         .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
     ui.window().set_size(size.to_physical(scale_factor));

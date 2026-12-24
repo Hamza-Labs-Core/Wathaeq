@@ -3,7 +3,6 @@
 // `WathaeqViewer`. Hosts that embed the viewer (Bareed) import `viewer.slint` directly.
 import { AboutSlint, Button, Palette } from "std-widgets.slint";
 import {
-    AttachmentEntry,
     HighlightBox,
     OrganizerCard,
     PageMetrics,
@@ -26,10 +25,12 @@ import { PageLayout } from "layout.slint";
 import { ReadAloud, ReadLine, ReadLink } from "read.slint";
 import { Tabs, TabItem, TabStrip } from "tabs.slint";
 import { Numbering, Splitting } from "parts.slint";
+import { Shrinking } from "smaller.slint";
 import { Dropping } from "drop.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import { RecoverBar, Recover, RecoverAnswer } from "recover.slint";
 import { RecentGone, GoneQuestion } from "recent.slint";
+import { AttachmentEntry, Attached, AttachedAnswer, AttachedQuestion } from "attached.slint";
 import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
@@ -40,7 +41,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace }
 // The Settings and help windows of the Kit, and what fills them.
 export { FileNames, CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
@@ -172,9 +173,16 @@ export component ViewerWindow inherits Window {
         Typing.asking = true;
         unsaved.ask();
     }
+    private property <bool> asks-to-close: CloseQuestion.open;
+    changed asks-to-close => { if !root.asks-to-close { CloseQuestion.ended(); } }
     // The keys go back to what was typed in when the question came.
     public function give-keys-back() {
         if root.update-installing { return; }
+        if Attached.title != "" || RecentFiles.missing != "" {
+            // That question shows again, and takes them.
+            Typing.asking = false;
+            return;
+        }
         let place = Typing.asking ? Typing.place : 0;
         Typing.asking = false;
         view.return-keys(place);
@@ -618,7 +626,14 @@ export component ViewerWindow inherits Window {
     }
 
     // A recent file that is not where it was.
-    if RecentFiles.missing != "": GoneQuestion {
+    if RecentFiles.missing != "" && !CloseQuestion.open: GoneQuestion {
+        width: 100%;
+        height: 100%;
+        answered => { root.focus-viewer(); }
+    }
+
+    // An attached file that can run something, before it is saved.
+    if Attached.title != "" && !CloseQuestion.open: AttachedQuestion {
         width: 100%;
         height: 100%;
         answered => { root.focus-viewer(); }

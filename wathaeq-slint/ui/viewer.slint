@@ -25,12 +25,14 @@ import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { TypeField, Writing } from "writing.slint";
 import { RecentList } from "recent.slint";
+import { AttachmentEntry, AttachedPane } from "attached.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
 import { RedactBar, RedactMark, RedactReport, Redacting } from "redact.slint";
 import { Bookmarks, OutlineEntry, OutlinePane } from "bookmarks.slint";
 import { Places, PageBox } from "places.slint";
 import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
+import { Shrinking, ShrinkingPanel } from "smaller.slint";
 
 export struct PageMetrics {
     w: float,
@@ -44,12 +46,6 @@ export struct HighlightBox {
     w: float,
     h: float,
     active: bool,
-}
-
-export struct AttachmentEntry {
-    name: string,
-    detail: string,
-    warning: bool,
 }
 
 export struct SignatureEntry {
@@ -795,6 +791,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "inspector" { root.organize(); if root.organize-mode { root.inspector-open = !root.inspector-open; } }
         else if id == "page-numbers" { root.organize(); if root.organize-mode { root.inspector-open = true; Numbering.wanted = 1; } }
         else if id == "split" { root.organize(); if root.organize-mode { root.inspector-open = true; Splitting.wanted = 1; } }
+        else if id == "smaller" { root.organize(); if root.organize-mode { root.inspector-open = true; Shrinking.wanted = 1; } }
         else if id == "save-mode" { root.save-compact = !root.save-compact; }
         else if id == "insert-blank" { root.organize-insert-blank(); }
         else if id == "delete-pages" { root.organize-delete(); }
@@ -2405,39 +2402,12 @@ export component WathaeqViewer inherits Rectangle {
                         done => { keys.focus(); }
                     }
 
-                    // Tab 2: Embedded Files (Read-Only)
-                    if root.sidebar-tab == 2: ListView {
+                    // Tab 2: the files inside the PDF
+                    if root.sidebar-tab == 2: AttachedPane {
                         vertical-stretch: 1;
-                        for file in root.attachments: Rectangle {
-                            height: 44px;
-                            width: root.sidebar-w - 4px;
-                            VerticalLayout {
-                                padding: 8px;
-                                spacing: 2px;
-                                Across {
-                                    spacing: 4px;
-                                    if file.warning: StateIcon {
-                                        state: StateKind.warning;
-                                        color: root.accent-coral;
-                                        text: root.rtl ? "مرفق قد يكون خطِرًا" : "Possibly unsafe attachment";
-                                    }
-                                    Text {
-                                        text: file.name;
-                                        font-size: 12px;
-                                        font-weight: 500;
-                                        color: file.warning ? root.accent-coral : root.ink-primary;
-                                        overflow: elide;
-                                    }
-                                }
-                                Text {
-                                    horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                                    text: file.detail;
-                                    font-size: 10px;
-                                    color: root.ink-muted;
-                                    overflow: elide;
-                                }
-                            }
-                        }
+                        width: root.sidebar-w;
+                        files: root.attachments;
+                        enabled: !root.update-installing;
                     }
 
                     // Tab 3: Cryptographic Signatures (never claims verified unless `verified == true`)
@@ -2931,6 +2901,10 @@ export component WathaeqViewer inherits Rectangle {
                         if Splitting.available: SplittingPanel {
                             enabled: !root.update-installing;
                             selected: root.selected-count;
+                            reveal => { inspector.show(self.y); }
+                        }
+                        if Shrinking.available: ShrinkingPanel {
+                            enabled: !root.update-installing;
                             reveal => { inspector.show(self.y); }
                         }
 

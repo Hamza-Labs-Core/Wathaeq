@@ -1314,7 +1314,7 @@ fn compare(
         }
         // A box can be drawn as a line, or before another one, and look the same.
         let is_unsure = || {
-            if !listed && !but.is_empty() && look.has_other_drawing_at(a, b, &but) {
+            if !but.is_empty() && look.has_other_drawing_at(a, b, &but) {
                 return true;
             }
             if !listed {

@@ -13,6 +13,7 @@
 // First, so that the others have its macro.
 #[macro_use]
 mod pack;
+mod attached;
 mod bookmarks;
 pub mod compare;
 pub mod document;
@@ -43,12 +44,15 @@ pub mod search;
 pub mod sign_picture;
 pub mod security;
 mod shaping;
+mod shrink;
 pub mod signature;
 mod stand_in;
 pub mod text;
 pub mod writer;
 
+pub use attached::{AttachedFile, AttachedLook, Risk};
 pub use shaping::ARABIC_FONT;
+pub use shrink::Smaller;
 pub use bookmarks::BookmarkMove;
 pub use compare::{Change, ChangeKind, Comparer, Comparison};
 pub use document::{Document, Metadata, PageInfo, PageLink, Rect};
@@ -83,7 +87,7 @@ pub use pages::{
     parse_page_list_ordered, parse_page_selection, read_page_labels, select_all, select_even,
     select_odd, split_by_bookmarks, split_by_ranges, split_by_size, split_every_n, to_arabic_indic,
     AtomicInsertSource, BookmarkSpec, CropSpec, EditSession, EditablePageSummary, MergeInput,
-    OverlayLayer, PageBoxes, PageLabelRange, PageLabelStyle, PageSize, PdfBox,
+    OverlayLayer, PageBoxes, PageLabelRange, PageLabelStyle, PagePlace, PageSize, PdfBox,
 };
 pub use parts::{plan_parts, split_document, Part, SplitBy};
 pub use preflight::{preflight_page, PreflightReport, PreflightViolation};
@@ -102,5 +106,8 @@ pub use signature::{
 };
 pub use text::{Caret, GlyphBox, PageText};
 #[cfg(not(target_arch = "wasm32"))]
-pub use writer::{write_atomic, write_atomic_create_new, write_atomic_stream};
+pub use writer::{
+    write_atomic, write_atomic_create_new, write_atomic_create_new_with, write_atomic_stream,
+    write_atomic_with,
+};
 pub use writer::{PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions};

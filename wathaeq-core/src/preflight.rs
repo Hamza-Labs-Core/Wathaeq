@@ -1879,6 +1879,17 @@ fn extract_filters_and_params<'a>(dict: &Dict<'a>) -> Vec<(Filter, Dict<'a>)> {
     inspect_stream_filters(dict).0
 }
 
+/// Whether the stream is packed in a way that is not known here, so that its unpacked bytes
+/// would not be its content.
+pub(crate) fn has_unknown_filter(dict: &Dict<'_>) -> bool {
+    // Missing settings are no reason: only the names say how it is packed.
+    let lost = |key: &[u8]| {
+        dict.get::<Array<'_>>(key)
+            .is_some_and(|names| names.raw_iter().count() != names.iter::<Object<'_>>().count())
+    };
+    inspect_stream_filters(dict).1 || lost(b"F") || lost(b"Filter")
+}
+
 fn has_unresolved_filter_or_params(dict: &Dict<'_>) -> bool {
     for key in [b"F".as_slice(), b"Filter", b"DP", b"DecodeParms"] {
         if !dict.contains_key(key) {

@@ -23,6 +23,7 @@ use std::{
 use wathaeq_core::Limits;
 use wathaeq_render::ExportedPageImage;
 use wathaeq_slint::{
+    drives::silence,
     new_window_with_update_backend,
     update::{parse_release_public_key, saved_as, UpdateBackend, RELEASE_PUB_HEX},
     window_after_update, window_editable_with_update_backend,
@@ -260,6 +261,15 @@ fn obey(ui: &ViewerWindow, order: &str) {
             panel.invoke_apply();
         }
         "keep" => ui.invoke_organize_save(false, false),
+        // The same, while the drive of the files says nothing for a while.
+        "keep-late" => {
+            let part = std::env::var(PART).unwrap();
+            let root = part.split('\n').nth(2).unwrap();
+            let gone = silence(Path::new(root));
+            ui.invoke_organize_save(false, false);
+            ui.invoke_check_updates();
+            slint::Timer::single_shot(Duration::from_secs(1), move || drop(gone));
+        }
         "note" => {
             let marks = ui.global::<Markup>();
             marks.invoke_place_note(0, 520., 300.);
@@ -784,6 +794,19 @@ fn every_tab_of_every_window_comes_back() {
     app.until(&many, &["tab=2 ", "locked=true"]);
     app.tell(&many, "unlock secret");
     app.until(&many, &["page=3 into=40 zoom=6", "locked=false"]);
+}
+
+#[test]
+fn a_save_that_waits_for_its_drive_is_done_before_the_update() {
+    let Some(mut app) = app("late-save") else { return };
+    app.open("tabs", "عقد جديد.pdf|a.pdf");
+    app.until("tabs", &["tab=1 ", ENGLISH, "dirty=false"]);
+    app.tell("tabs", "keep-late");
+    app.until("tabs", &["Available"]);
+    // Nothing was changed, so the update would ask nothing.
+    app.tell("tabs", "update");
+    app.all_closed();
+    assert!(app.root.join("a-edited.pdf").exists());
 }
 
 #[test]

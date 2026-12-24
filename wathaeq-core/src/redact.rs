@@ -11,7 +11,7 @@
 //! A page that cannot be read well enough is refused, unless the person agrees that it becomes a
 //! picture: see [`RedactOptions::pictures`].
 
-mod calls;
+pub(crate) mod calls;
 mod cff;
 mod content;
 mod drawn;
@@ -21,6 +21,7 @@ mod fonts;
 mod hidden;
 mod layers;
 mod scrub;
+mod tall;
 mod tidy;
 mod words;
 
@@ -45,6 +46,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
+pub use tall::{text_marks, text_strips};
 
 /// A part of a page to be removed, as it is shown.
 #[derive(Debug, Clone, Copy, PartialEq)]

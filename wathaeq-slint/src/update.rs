@@ -1022,7 +1022,8 @@ impl UpdateRuntime {
             .state
             .lock()
             .is_ok_and(|state| state.active_exports.load(Ordering::Acquire) != 0);
-        if exporting {
+        // So is a save that waits for its drive.
+        if exporting || ui.global::<Tabs>().get_saves_waiting() > 0 {
             return;
         }
         let tabs = self.tabs();
@@ -1059,14 +1060,16 @@ impl UpdateRuntime {
         question.set_updating(true);
         question.set_warning(ui.invoke_save_warning());
         question.set_unapplied(!changes);
+        crate::close::name_left_out(&ui);
         if let Some(tabs) = &tabs {
             if asks {
                 question.invoke_count(tabs.left_to_ask(true));
             }
         }
         if asks {
-            question.invoke_show();
+            // Menus close first, and give the keyboard back before the question takes it.
             crate::close::raise(&ui);
+            question.invoke_show();
         }
     }
 
@@ -2090,9 +2093,9 @@ pub(crate) fn bind_window_updater_with_spawner(
     setup: UpdaterSetup,
     spawner: WorkerSpawner,
 ) -> WindowUpdaterBinding {
-    let close_guard = crate::close::CloseGuard::bind(ui);
     let installing_flag = Arc::new(AtomicBool::new(false));
     let active_exports = Arc::new(AtomicUsize::new(0));
+    let close_guard = crate::close::CloseGuard::bind(ui, Arc::clone(&active_exports));
 
     let (config, installed, active_doc_path, backend): (
         UpdateConfig,

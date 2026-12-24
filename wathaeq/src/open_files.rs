@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wathaeq_core::write_atomic;
 use wathaeq_slint::update::{default_managed_install_dir, safe_default_output_dir};
-use wathaeq_slint::{Comparing, TabSet, Tabs, ViewerWindow};
+use wathaeq_slint::{drives, Comparing, TabSet, Tabs, ViewerWindow};
 
 /// More than this would not fit a row of tabs anyway.
 const MOST: usize = 50;
@@ -85,8 +85,11 @@ fn save_as(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
     let (Some(win), Some((from, name))) = (weak.upgrade(), tabs.name_to_save()) else {
         return;
     };
-    let folder = safe_default_output_dir(&name, default_managed_install_dir().as_deref());
-    let folder = std::path::absolute(&folder).unwrap_or(folder);
+    // When the drive of the file is gone, the system offers a folder it knows.
+    let folder = drives::answers(&name, drives::SOON).then(|| {
+        let folder = safe_default_output_dir(&name, default_managed_install_dir().as_deref());
+        std::path::absolute(&folder).unwrap_or(folder)
+    });
     let title = if win.get_rtl() {
         "حفظ باسم"
     } else {
@@ -96,9 +99,12 @@ fn save_as(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
         .set_parent(&win.window().window_handle())
         .set_title(title)
         .add_filter("PDF", &["pdf"])
-        .set_directory(folder)
-        .set_file_name(name.file_name().unwrap_or_default().to_string_lossy())
-        .save_file();
+        .set_file_name(name.file_name().unwrap_or_default().to_string_lossy());
+    let dialog = match folder {
+        Some(folder) => dialog.set_directory(folder),
+        None => dialog,
+    };
+    let dialog = dialog.save_file();
     let (weak, tabs) = (weak.clone(), Rc::clone(tabs));
     let _ = slint::spawn_local(async move {
         let Some(file) = dialog.await else { return };
@@ -127,7 +133,8 @@ fn as_pdf(chosen: &Path) -> Result<PathBuf, String> {
     let mut name = chosen.file_name().unwrap_or_default().to_os_string();
     name.push(".pdf");
     let path = chosen.with_file_name(&name);
-    if path_occupied(&path) {
+    // The save says so when the drive is gone.
+    if path_occupied(&path).unwrap_or(false) {
         return Err(name.to_string_lossy().into_owned());
     }
     Ok(path)

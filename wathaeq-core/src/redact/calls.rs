@@ -28,6 +28,10 @@ struct Calls {
     /// Patterns, masks and letters that were looked into.
     seen: HashSet<u128>,
     full: bool,
+    /// Numbers of objects, and how fine pictures are, do not matter.
+    loose: bool,
+    /// Some pictures are too heavy to be read, so none is.
+    unread: bool,
 }
 
 const PATH: u64 = 1;
@@ -113,7 +117,9 @@ impl Calls {
             }
             Paint::Pattern(p) => match &**p {
                 Pattern::Shading(p) => {
-                    self.note(SHADING, p.shading.cache_key() as u64);
+                    // The key is made from the numbers of objects too.
+                    let key = p.shading.cache_key() as u64;
+                    self.note(SHADING, if self.loose { 0 } else { key });
                     self.at.push(p.opacity);
                     self.corners(p.matrix, 100.0, 100.0);
                 }
@@ -167,9 +173,7 @@ impl Calls {
                     a.to_bits() == b.to_bits() || (a - b).abs() <= most + a.abs() * 1e-5
                 })
         };
-        !self.full
-            && !other.full
-            && self.what == other.what
+        self.what == other.what
             && like(&self.at, &other.at, 0.05)
             && like(&self.near, &other.near, 0.6)
     }
@@ -214,18 +218,22 @@ impl<'a> Device<'a> for Calls {
         let (stream, paint) = match &image {
             Image::Stencil(s) => {
                 let mut paint = None;
-                // The smallest size: only the colour matters.
-                s.with_stencil(|_, p| paint = Some(p.clone()), Some((1, 1)));
+                if !self.unread {
+                    // The smallest size: only the colour matters.
+                    s.with_stencil(|_, p| paint = Some(p.clone()), Some((1, 1)));
+                }
                 (s.stream(), paint)
             }
             Image::Raster(r) => (r.stream(), None),
         };
         // One that is written in the page has no number.
         let id = stream.dict().obj_id().map_or(0, |id| id.obj_number);
-        self.note(PICTURE, id as u64);
+        self.note(PICTURE, if self.loose { 0 } else { id as u64 });
         self.note(props.blend_mode as u64, u64::from(paint.is_some()));
         let (w, h) = (image.width(), image.height());
-        self.note(w.into(), h.into());
+        if !self.loose {
+            self.note(w.into(), h.into());
+        }
         self.corners(props.transform, w.into(), h.into());
         if let Some(paint) = &paint {
             self.paint(paint);
@@ -265,7 +273,7 @@ impl<'a> Device<'a> for Calls {
     }
 }
 
-fn of(doc: &Document, page: usize) -> Option<Calls> {
+fn of(doc: &Document, page: usize, loose: bool, unread: bool) -> Option<Calls> {
     let pages = doc.raw_pdf().pages();
     let page = pages.get(page)?;
     let far = 1e7;
@@ -276,15 +284,29 @@ fn of(doc: &Document, page: usize) -> Option<Calls> {
         page.xref(),
         InterpreterSettings::default(),
     );
-    let mut calls = Calls::default();
+    let mut calls = Calls {
+        loose,
+        unread,
+        ..Calls::default()
+    };
     interpret_page(page, &mut context, &mut calls);
     Some(calls)
 }
 
 /// Whether this app shows the same on a page of both files, with its comments and fields.
 pub(super) fn same_on(old: &Document, new: &Document, page: usize) -> bool {
-    match (of(old, page), of(new, page)) {
-        (Some(old), Some(new)) => old.is_like(&new),
+    match (of(old, page, false, false), of(new, page, false, false)) {
+        (Some(old), Some(new)) => !old.full && !new.full && old.is_like(&new),
+        _ => false,
+    }
+}
+
+/// The same for a file that was written anew, where objects have other numbers and pictures can
+/// be less fine. Of a page with very much on it, this compares as much as fits. `unread` when a
+/// picture on it is too heavy to be read.
+pub(crate) fn alike_on(old: &Document, new: &Document, page: usize, unread: bool) -> bool {
+    match (of(old, page, true, unread), of(new, page, true, unread)) {
+        (Some(old), Some(new)) => old.full == new.full && old.is_like(&new),
         _ => false,
     }
 }
