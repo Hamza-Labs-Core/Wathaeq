@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Files chosen in the dialog of the system or dropped on the window.
+mod common;
+
+use common::{click, find, on_ui_thread, settle};
+use maktab_kit::drops::Drag;
+use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use wathaeq_slint::{Dropping, TabSet, Tabs, ViewerWindow};
+
+struct Folder(PathBuf);
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let name = format!("wathaeq-files-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        Self(folder)
+    }
+
+    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// A PDF with one of these words on each page.
+    fn pdf(&self, name: &str, words: &[&str]) -> PathBuf {
+        let mut pdf = Pdf::new();
+        let (catalog, tree, font) = (Ref::new(1), Ref::new(2), Ref::new(3));
+        let page = |i: usize| Ref::new(4 + 2 * i as i32);
+        pdf.catalog(catalog).pages(tree);
+        pdf.pages(tree)
+            .kids((0..words.len()).map(page))
+            .count(words.len() as i32);
+        pdf.type1_font(font).base_font(Name(b"Helvetica"));
+        for (i, word) in words.iter().enumerate() {
+            let content = Ref::new(5 + 2 * i as i32);
+            let mut p = pdf.page(page(i));
+            p.media_box(Rect::new(0.0, 0.0, 200.0, 300.0));
+            p.parent(tree);
+            p.contents(content);
+            p.resources().fonts().pair(Name(b"F1"), font);
+            p.finish();
+            let mut c = Content::new();
+            c.begin_text();
+            c.set_font(Name(b"F1"), 14.0);
+            c.next_line(30.0, 250.0);
+            c.show(Str(word.as_bytes()));
+            c.end_text();
+            pdf.stream(content, &c.finish());
+        }
+        self.file(name, &pdf.finish())
+    }
+}
+
+/// The word on every page.
+fn words(ui: &ViewerWindow) -> Vec<String> {
+    let copied = Rc::new(RefCell::new(String::new()));
+    let log = Rc::clone(&copied);
+    ui.on_copy_text(move |text| *log.borrow_mut() = text.into());
+    let read = |page| {
+        copied.borrow_mut().clear();
+        ui.invoke_select_all(page);
+        ui.invoke_copy();
+        copied.borrow().trim().to_string()
+    };
+    (0..ui.get_pages()).map(read).collect()
+}
+
+/// A document in the page grid.
+fn grid(folder: &Folder, rtl: bool, words: &[&str]) -> (ViewerWindow, Rc<TabSet>) {
+    let (ui, tabs, _, _) = common::tabbed(rtl);
+    tabs.open(folder.pdf("Book.pdf", words));
+    ui.set_organize_mode(true);
+    settle(ui.window());
+    (ui, tabs)
+}
+
+/// The gap in front of a page in the grid.
+fn before(ui: &ViewerWindow, page: usize) -> LogicalPosition {
+    let rtl = ui.get_rtl();
+    let label = if rtl {
+        format!("تحديد الصفحة {page}")
+    } else {
+        format!("Select page {page}")
+    };
+    let (x, y) = find(ui.window(), &label).unwrap();
+    LogicalPosition::new(if rtl { x + 24. } else { x - 24. }, y)
+}
+
+fn titles(ui: &ViewerWindow) -> Vec<String> {
+    let items = ui.global::<Tabs>().get_items();
+    items.iter().map(|tab| tab.title.to_string()).collect()
+}
+
+#[test]
+fn dropped_files_go_between_the_pages_as_one_change() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let folder = Folder::new(if rtl { "between-ar" } else { "between" });
+            let (ui, tabs) = grid(&folder, rtl, &["one", "two", "three"]);
+            // Not in the order of their names.
+            let files = vec![
+                folder.pdf("z.pdf", &["first", "second"]),
+                folder.file("a.jpg", include_bytes!("library.jpg")),
+                folder.pdf("b.pdf", &["third"]),
+            ];
+            let note = if rtl {
+                "أفلت الملفات لإدراجها قبل الصفحة 2"
+            } else {
+                "Drop the files to insert them before page 2"
+            };
+            let there = Some(before(&ui, 2));
+            tabs.drag(Drag::Over(there));
+            settle(ui.window());
+            assert!(find(ui.window(), note).is_some());
+            tabs.drag(Drag::Dropped(files, there));
+            settle(ui.window());
+            assert!(!ui.global::<Dropping>().get_over());
+            assert!(find(ui.window(), note).is_none());
+            assert_eq!(ui.get_error_text(), "");
+            let all = ["one", "first", "second", "", "third", "two", "three"];
+            assert_eq!(words(&ui), all);
+            assert_eq!(titles(&ui), ["Book.pdf"]);
+
+            ui.invoke_organize_undo();
+            assert_eq!(words(&ui), ["one", "two", "three"]);
+        }
+    });
+}
+
+#[test]
+fn dropped_files_can_go_to_the_start_and_the_end() {
+    on_ui_thread(|| {
+        let folder = Folder::new("ends");
+        let (ui, tabs) = grid(&folder, false, &["one", "two"]);
+        let new = folder.pdf("new.pdf", &["new"]);
+        tabs.drag(Drag::Dropped(vec![new.clone()], Some(before(&ui, 1))));
+        assert_eq!(words(&ui), ["new", "one", "two"]);
+        ui.invoke_organize_undo();
+        settle(ui.window());
+
+        // Where a third page would be.
+        let (first, second) = (before(&ui, 1), before(&ui, 2));
+        let end = LogicalPosition::new(2. * second.x - first.x + 60., second.y);
+        tabs.drag(Drag::Over(Some(end)));
+        settle(ui.window());
+        assert!(find(ui.window(), "Drop the files to insert them at the end").is_some());
+        tabs.drag(Drag::Dropped(vec![new], Some(end)));
+        assert_eq!(words(&ui), ["one", "two", "new"]);
+    });
+}
+
+#[test]
+fn files_over_the_edge_of_the_grid_scroll_it() {
+    on_ui_thread(|| {
+        let folder = Folder::new("scroll");
+        let (ui, tabs) = grid(&folder, false, &["page"; 24]);
+        let dropping = ui.global::<Dropping>();
+        let first = before(&ui, 1);
+        let below = LogicalPosition::new(first.x, 860.);
+        tabs.drag(Drag::Over(Some(below)));
+        settle(ui.window());
+        let seen = dropping.get_page();
+        assert!(seen < 20, "{seen}");
+        for _ in 0..150 {
+            tabs.drag(Drag::Over(Some(below)));
+            settle(ui.window());
+        }
+        assert_eq!(dropping.get_page(), 20);
+        // And back to the first page.
+        let above = LogicalPosition::new(first.x, first.y - 30.);
+        for _ in 0..150 {
+            tabs.drag(Drag::Over(Some(above)));
+            settle(ui.window());
+        }
+        assert_eq!(dropping.get_page(), 0);
+        tabs.drag(Drag::Left);
+        settle(ui.window());
+        assert!(!dropping.get_over());
+    });
+}
+
+#[test]
+fn files_dropped_in_the_reader_open_as_tabs() {
+    on_ui_thread(|| {
+        let folder = Folder::new("tabs");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        let here = Some(LogicalPosition::new(700., 500.));
+        tabs.drag(Drag::Over(here));
+        settle(ui.window());
+        assert!(find(ui.window(), "Drop the files to open them").is_some());
+        let files = vec![
+            folder.pdf("One.pdf", &["one"]),
+            folder.file("Broken.pdf", b"not a document"),
+            folder.pdf("Two.pdf", &["two"]),
+        ];
+        tabs.drag(Drag::Dropped(files, here));
+        settle(ui.window());
+        assert!(find(ui.window(), "Drop the files to open them").is_none());
+        assert_eq!(titles(&ui), ["One.pdf", "Two.pdf"]);
+        assert_eq!(words(&ui), ["two"]);
+        let said = ui.get_error_text();
+        assert!(said.contains("Broken.pdf") && !said.contains("One.pdf"), "{said}");
+    });
+}
+
+#[test]
+fn one_broken_file_leaves_the_pages_and_the_list_as_they_were() {
+    on_ui_thread(|| {
+        let folder = Folder::new("broken");
+        let (ui, tabs) = grid(&folder, false, &["one", "two"]);
+        let good = folder.pdf("Good.pdf", &["good"]);
+        let bad = folder.file("Bad.pdf", b"%PDF-1.7\nnothing");
+        let gone = folder.0.join("Gone.pdf");
+        tabs.add_files(vec![good.clone()], "", None);
+        for wrong in [&bad, &gone] {
+            tabs.add_files(vec![good.clone(), wrong.clone()], "", Some(1));
+            assert_eq!(words(&ui), ["one", "two"]);
+            let name = wrong.file_name().unwrap().to_str().unwrap();
+            let said = ui.get_error_text();
+            assert!(said.contains(name) && !said.contains("Good"), "{said}");
+            assert_eq!(ui.get_merge_sources().row_count(), 1);
+        }
+        assert!(!ui.get_can_undo());
+        // Pages are chosen for one file, not for several.
+        tabs.add_files(vec![good.clone(), good.clone()], "1", Some(0));
+        assert!(ui.get_error_text().starts_with("A page range is for one file only"));
+        tabs.add_files(vec![good.clone(), gone], "", None);
+        assert_eq!(ui.get_merge_sources().row_count(), 1);
+    });
+}
+
+#[test]
+fn the_buttons_ask_for_files_when_no_path_is_typed() {
+    on_ui_thread(|| {
+        let folder = Folder::new("dialog");
+        let (ui, tabs) = grid(&folder, false, &["one", "two"]);
+        ui.window().set_size(LogicalSize::new(1440., 1800.));
+        ui.set_inspector_open(true);
+        settle(ui.window());
+        // In place of the dialog.
+        let two = folder.pdf("Two.pdf", &["left out", "taken"]);
+        let one = folder.pdf("One.pdf", &["other"]);
+        let set = Rc::clone(&tabs);
+        ui.global::<Tabs>().on_pick_pages(move |range, at| {
+            let files = if range.is_empty() {
+                vec![two.clone(), one.clone()]
+            } else {
+                vec![two.clone()]
+            };
+            set.add_files(files, &range, usize::try_from(at).ok());
+        });
+        ui.set_insert_page_range("2".into());
+        click(ui.window(), "Choose Files to Insert");
+        settle(ui.window());
+        assert_eq!(ui.get_error_text(), "");
+        assert_eq!(words(&ui), ["taken", "one", "two"]);
+        assert!(!ui.get_inline_edit_dirty());
+
+        ui.set_insert_page_range("".into());
+        click(ui.window(), "Add to the merge queue");
+        settle(ui.window());
+        let list: Vec<_> = ui.get_merge_sources().iter().collect();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].contains("Two.pdf") && list[1].contains("One.pdf"));
+
+        // With a path, the button takes that file.
+        ui.set_insert_source_path("somewhere.pdf".into());
+        settle(ui.window());
+        assert!(find(ui.window(), "Choose Files to Insert").is_none());
+        assert!(find(ui.window(), "Insert Here").is_some());
+    });
+}

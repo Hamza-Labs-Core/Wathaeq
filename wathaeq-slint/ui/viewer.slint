@@ -21,6 +21,7 @@ import { LayoutMenu, PageLayout } from "layout.slint";
 import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
+import { Dropping, DropNote } from "drop.slint";
 import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
 
 export struct PageMetrics {
@@ -282,6 +283,8 @@ export component WathaeqViewer inherits Rectangle {
     private property <string> applied-bates-prefix: "DOC-";
     private property <string> applied-label-prefix: "";
     private property <string> applied-insert-source-path: "";
+    // The files to insert come from the dialog of the system.
+    private property <bool> chooses: root.can-open && root.insert-source-path == "";
     private property <string> applied-insert-page-range: "";
     private property <string> applied-select-range-text: "";
     out property <bool> range-edit-dirty:
@@ -384,6 +387,8 @@ export component WathaeqViewer inherits Rectangle {
     // The host lets people choose files to open.
     in property <bool> can-open: false;
     callback open-file();
+    // Choose files to insert in front of a page, or for the merge list (-1), with a page range.
+    callback choose-files(string, int);
     // The host can ask for a name and a folder to save to.
     in property <bool> can-save-as: false;
     callback save-as();
@@ -400,6 +405,8 @@ export component WathaeqViewer inherits Rectangle {
     callback organize-insert-blank();
     callback organize-insert-from-file(string, string, int);
     callback organize-merge-add(string, string);
+    // The same for the files that were chosen or dropped.
+    callback organize-add-files(string, int);
     callback organize-merge-move(int, int);
     callback organize-merge-remove(int);
     callback organize-merge-apply();
@@ -451,6 +458,9 @@ export component WathaeqViewer inherits Rectangle {
     private property <int> grid-cols: root.compact ? 2 : 4;
     private property <length> card-w: 176px;
     private property <length> card-h: 248px;
+    // Where the page grid is scrolled to, and where dragged files scroll it.
+    private property <length> grid-y;
+    private property <length> grid-to;
     private property <float> dpr: 1px / 1phx;
     private property <bool> shift-held: false;
     private property <bool> ctrl-held: false;
@@ -743,6 +753,32 @@ export component WathaeqViewer inherits Rectangle {
                 min(0px, book.height - book.content-height),
                 book.content-y - min(y - 48px, y + tall - book.height + 48px)
             );
+        }
+    }
+
+    // Files are dragged over this place in the window. In the page grid they go between two pages,
+    // and near its upper and lower edge it scrolls.
+    public function drag-over(x: length, y: length) {
+        let across = x - area.absolute-position.x - (root.rtl ? root.inspector-w : 0px);
+        let down = y - area.absolute-position.y;
+        let wide = area.width - root.inspector-w;
+        let count = root.organizer-cards.length;
+        Dropping.page = -1;
+        if root.organize-mode && count > 0 && across >= 0 && across <= wide && down >= 0 && down <= area.height {
+            let start = root.rtl ? wide - across : across;
+            let row = clamp(floor((down - root.grid-y - 48px) / (root.card-h + 24px)), 0,
+                ceil(count / root.grid-cols) - 1);
+            let col = clamp(round((start - 14px) / (root.card-w + 20px)), 0,
+                min(root.grid-cols, count - row * root.grid-cols));
+            Dropping.row = row;
+            Dropping.col = col;
+            Dropping.page = row * root.grid-cols + col;
+            Dropping.at-end = Dropping.page >= count;
+            if down < 48px {
+                root.grid-to = root.grid-y + 14px;
+            } else if down > area.height - 48px {
+                root.grid-to = root.grid-y - 14px;
+            }
         }
     }
 
@@ -2301,6 +2337,24 @@ export component WathaeqViewer inherits Rectangle {
                         ? 0
                         : ceil(root.organizer-cards.length / root.grid-cols)) * (root.card-h + 24px)
                 );
+                private property <length> to: root.grid-to;
+                init => { root.grid-y = self.content-y; }
+                changed content-y => { root.grid-y = self.content-y; }
+                changed to => {
+                    self.content-y = clamp(self.to, min(0px, self.height - self.content-height), 0px);
+                }
+
+                // Where dropped files go.
+                if Dropping.over && Dropping.page >= 0: Rectangle {
+                    x: (root.rtl
+                        ? parent.width - 14px - Dropping.col * (root.card-w + 20px)
+                        : 14px + Dropping.col * (root.card-w + 20px)) - 2px;
+                    y: 48px + Dropping.row * (root.card-h + 24px);
+                    width: 4px;
+                    height: 214px;
+                    border-radius: 2px;
+                    background: root.accent-blue;
+                }
 
                 // Selection summary pill at top of grid
                 Rectangle {
@@ -2511,6 +2565,13 @@ export component WathaeqViewer inherits Rectangle {
                         }
                     }
                 }
+            }
+
+            if Dropping.over: DropNote {
+                x: root.rtl ? root.inspector-w : 0px;
+                y: 0px;
+                width: parent.width - root.inspector-w;
+                height: parent.height;
             }
 
             // Phase 2 Collapsible Right Inspector Drawer (Watermark, Bates & Export — mirrors to left in RTL)
@@ -3007,7 +3068,9 @@ export component WathaeqViewer inherits Rectangle {
                             height: 30px;
                             enabled: !root.update-installing;
                             text <=> root.insert-source-path;
-                            placeholder-text: root.rtl ? "مسار PDF أو صورة (PNG/JPEG/WebP/TIFF)" : "PDF or image file path…";
+                            placeholder-text: root.can-open
+                                ? (root.rtl ? "أو اكتب مسار ملف PDF أو صورة" : "Or type the path of a PDF or picture")
+                                : root.rtl ? "مسار PDF أو صورة (PNG/JPEG/WebP/TIFF)" : "PDF or image file path…";
                             accessible-label: root.rtl ? "مسار ملف الإدراج أو الدمج" : "Insert or merge file path";
                         }
                         insert-range-input := LineEdit {
@@ -3024,9 +3087,14 @@ export component WathaeqViewer inherits Rectangle {
                             IconLabelButton {
                                 icon: AppIcons.import;
                                 enabled: !root.update-installing;
-                                label: root.rtl ? "إدراج هنا" : "Insert Here";
+                                // Without a path, the dialog of the system asks for the files.
+                                label: root.chooses
+                                    ? (root.rtl ? "اختيار ملفات للإدراج" : "Choose Files to Insert")
+                                    : (root.rtl ? "إدراج هنا" : "Insert Here");
                                 clicked => {
-                                    if !root.update-installing {
+                                    if root.chooses && !root.update-installing {
+                                        root.choose-files(root.insert-page-range, root.preview-page-index);
+                                    } else if !root.update-installing {
                                         root.organize-insert-from-file(
                                             root.insert-source-path,
                                             root.insert-page-range,
@@ -3040,7 +3108,9 @@ export component WathaeqViewer inherits Rectangle {
                                 enabled: !root.update-installing;
                                 text: root.rtl ? "إضافة إلى قائمة الدمج" : "Add to the merge queue";
                                 clicked => {
-                                    if !root.update-installing {
+                                    if root.chooses && !root.update-installing {
+                                        root.choose-files(root.insert-page-range, -1);
+                                    } else if !root.update-installing {
                                         root.organize-merge-add(root.insert-source-path, root.insert-page-range);
                                     }
                                 }

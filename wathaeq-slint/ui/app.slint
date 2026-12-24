@@ -21,6 +21,7 @@ import { PageLayout } from "layout.slint";
 import { ReadAloud, ReadLine, ReadLink } from "read.slint";
 import { Tabs, TabItem, TabStrip } from "tabs.slint";
 import { Numbering, Splitting } from "parts.slint";
+import { Dropping } from "drop.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import { RecoverBar, Recover, RecoverAnswer } from "recover.slint";
 import {
@@ -31,7 +32,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Protecting, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Protecting, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer }
 // The Settings and help windows of the Kit, and what fills them.
 export { MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
@@ -153,6 +154,10 @@ export component ViewerWindow inherits Window {
     public function forget-place() { view.forget-place(); }
 
     // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
+    // Files are dragged over this place in the window, in logical pixels.
+    public function drag-over(x: float, y: float) {
+        view.drag-over(x * 1px, y * 1px);
+    }
     public function mark-insert-inline-applied(path: string, range: string) {
         view.mark-insert-inline-applied(path, range);
     }
@@ -343,6 +348,7 @@ export component ViewerWindow inherits Window {
     callback organize-insert-blank <=> view.organize-insert-blank;
     callback organize-insert-from-file <=> view.organize-insert-from-file;
     callback organize-merge-add <=> view.organize-merge-add;
+    callback organize-add-files <=> view.organize-add-files;
     callback organize-merge-move <=> view.organize-merge-move;
     callback organize-merge-remove <=> view.organize-merge-remove;
     callback organize-merge-apply <=> view.organize-merge-apply;
@@ -550,6 +556,7 @@ export component ViewerWindow inherits Window {
                 standalone: true;
                 can-open: Tabs.available;
                 open-file => { Tabs.pick(); }
+                choose-files(range, at) => { Tabs.pick-pages(range, at); }
                 can-save-as: Tabs.can-save-as && root.can-save;
                 save-as => { Tabs.save-as(); }
                 width: 100%;
