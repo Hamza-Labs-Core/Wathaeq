@@ -69,6 +69,8 @@ struct Found {
     /// On some pages the same words are at other places, or belong to no page of the other file.
     /// How they look was not compared.
     moved: bool,
+    /// Some pages have another page number, which is not in `changes`.
+    renumbered: bool,
     /// Something could not be read or drawn.
     incomplete: bool,
 }
@@ -215,7 +217,7 @@ impl Work {
         let tops = rects(doc, p, p.page).into_iter().map(|r| r.y);
         let y = tops.reduce(f32::min).or_else(|| {
             // Nothing is here in this file. Show the words beside it.
-            let glyphs = &doc.page_text(p.page).ok()?.glyphs;
+            let glyphs = &guarded(|| doc.page_text(p.page))?.ok()?.glyphs;
             let at = glyphs.partition_point(|g| g.byte_end < p.byte);
             Some(glyphs.get(at).or(glyphs.last())?.rect.y)
         });
@@ -263,9 +265,11 @@ impl Work {
 fn rects(doc: &Document, part: &Part, page: usize) -> Vec<Rect> {
     let areas = part.areas.iter().filter(|a| a.0 == page).map(|a| a.1);
     let mut out: Vec<Rect> = areas.collect();
-    let spots = part.spots.iter().filter(|s| s.page == page);
-    if let Ok(text) = doc.page_text(page) {
-        out.extend(spots.flat_map(|s| text.selection_rects(s.range.clone())));
+    let mut spots = part.spots.iter().filter(|s| s.page == page).peekable();
+    if spots.peek().is_some() {
+        if let Some(Ok(text)) = guarded(|| doc.page_text(page)) {
+            out.extend(spots.flat_map(|s| text.selection_rects(s.range.clone())));
+        }
     }
     out
 }
@@ -427,6 +431,7 @@ impl Desk {
                         ui.set_pictures(found.pictures as i32);
                         ui.set_uncompared(found.uncompared as i32);
                         ui.set_moved(found.moved);
+                        ui.set_renumbered(found.renumbered);
                         ui.set_incomplete(found.incomplete);
                         work.painter = paint(&found.docs, &work.post, &work.cancel);
                         work.changes = found.changes;
@@ -484,6 +489,7 @@ fn reset(win: &ViewerWindow, open: bool) {
     ui.set_pictures(0);
     ui.set_uncompared(0);
     ui.set_moved(false);
+    ui.set_renumbered(false);
     ui.set_incomplete(false);
     ui.set_open(open);
 }
@@ -656,6 +662,32 @@ fn same_drawings(old: &PageText, new: &PageText) -> bool {
         })
 }
 
+/// Where words have another color. Both pages have the same words.
+fn recolored(old: &PageText, new: &PageText) -> Pair<Vec<Rect>> {
+    let inks = |text: &PageText| -> Vec<(Rect, [u8; 3])> {
+        let paints = text.paints.iter();
+        paints
+            .filter_map(|(r, paint)| match paint {
+                SourcePaint::Text(c) | SourcePaint::Type3(c) => Some((*r, *c)),
+                _ => None,
+            })
+            .collect()
+    };
+    let (a, b) = (inks(old), inks(new));
+    if a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| is_near(&a.0, &b.0, NEAR)) {
+        let both = a.into_iter().zip(b).filter(|(a, b)| a.1 != b.1);
+        let (a, b) = both.map(|(a, b)| (a.0, b.0)).unzip();
+        return [a, b];
+    }
+    // The lines are broken elsewhere: colors that only one of the pages has.
+    let only = |a: &[(Rect, [u8; 3])], b: &[(Rect, [u8; 3])]| -> Vec<Rect> {
+        let there: HashSet<[u8; 3]> = b.iter().map(|i| i.1).collect();
+        let left = a.iter().filter(|i| !there.contains(&i.1));
+        left.map(|i| i.0).collect()
+    };
+    [only(&a, &b), only(&b, &a)]
+}
+
 /// What is compared, page by page.
 struct Looking<'a> {
     docs: &'a Pair<Arc<Document>>,
@@ -734,14 +766,6 @@ impl Looking<'_> {
     /// The places that count, on a page of one of the files.
     fn areas(&self, places: &[Place], file: usize, page: usize, but: &[Rect]) -> Vec<Rect> {
         let (w, h) = self.size(file, page);
-        let within = |a: &Rect, b: &Rect| {
-            // A little more than the letters is marked around them.
-            let more = 4.0;
-            a.x >= b.x - more
-                && a.y >= b.y - more
-                && a.x + a.w <= b.x + b.w + more
-                && a.y + a.h <= b.y + b.h + more
-        };
         let areas = places.iter().map(|p| Rect {
             x: p.x * w,
             y: p.y * h,
@@ -749,9 +773,18 @@ impl Looking<'_> {
             h: p.h * h,
         });
         areas
-            .filter(|a| !but.iter().any(|b| within(a, b)))
+            .filter(|a| !but.iter().any(|b| is_within(a, b)))
             .collect()
     }
+}
+
+fn is_within(a: &Rect, b: &Rect) -> bool {
+    // A little more than the letters is marked around them.
+    let more = 4.0;
+    a.x >= b.x - more
+        && a.y >= b.y - more
+        && a.x + a.w <= b.x + b.w + more
+        && a.y + a.h <= b.y + b.h + more
 }
 
 /// The box around both.
@@ -773,6 +806,8 @@ struct Plan {
     pictures: usize,
     uncompared: usize,
     moved: bool,
+    /// Words with another color, on pages that belong together.
+    colored: HashMap<(usize, usize), Pair<Vec<Rect>>>,
 }
 
 impl Plan {
@@ -790,7 +825,13 @@ impl Plan {
             let pictured = has_picture(old) || has_picture(new) || !same_drawings(old, new);
             if changed.contains(&(0, a)) || changed.contains(&(1, b)) {
                 self.uncompared += usize::from(pictured);
-            } else if pictured {
+                continue;
+            }
+            let colored = recolored(old, new);
+            if colored.iter().any(|c| !c.is_empty()) {
+                self.colored.insert((a, b), colored);
+            }
+            if pictured {
                 self.pictures += 2;
                 self.pairs.push((Some(a), Some(b), FINE));
             } else if look.same_places((a, b)) {
@@ -976,9 +1017,26 @@ fn compare(
         incomplete |= partial;
         if !places.is_empty() {
             let but = look.numbered((a, b));
-            let on = |file: usize, page: usize| (page, look.areas(&places, file, page, &but));
-            looks.push((Some(on(0, a)), Some(on(1, b))));
+            let colored = plan.colored.remove(&(a, b)).unwrap_or_default();
+            let mut areas = [
+                look.areas(&places, 0, a, &but),
+                look.areas(&places, 1, b, &but),
+            ];
+            for (areas, more) in areas.iter_mut().zip(colored) {
+                let new = more.into_iter();
+                let new = new.filter(|r| !areas.iter().any(|a| is_within(r, a)));
+                let new: Vec<Rect> = new.collect();
+                areas.extend(new);
+            }
+            let [old, new] = areas;
+            looks.push((Some((a, old)), Some((b, new))));
         }
+    }
+    // Where nothing else is different, or nothing else was compared.
+    let mut colored: Vec<_> = plan.colored.drain().collect();
+    colored.sort_unstable_by_key(|c| c.0);
+    for ((a, b), [old, new]) in colored {
+        looks.push((Some((a, old)), Some((b, new))));
     }
     if cancel.load(Ordering::Relaxed) {
         return None;
@@ -986,12 +1044,14 @@ fn compare(
     for (old, new) in looks {
         found.add_picture(old, new);
     }
+    let renumbered = found.is_renumbered();
     Some(Found {
         changes: found.changes,
         docs: docs.clone(),
         pictures: plan.pictures,
         uncompared: plan.uncompared,
         moved: plan.moved,
+        renumbered,
         incomplete,
     })
 }

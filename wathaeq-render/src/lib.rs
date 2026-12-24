@@ -824,6 +824,24 @@ pub fn render_region_checked_with_preflight<'a>(
     cancel: &AtomicBool,
     cache: &RenderCache<'a>,
 ) -> Result<Rendered> {
+    render_region(
+        doc, page, scale, options, region, preflight, cancel, cache, false,
+    )
+}
+
+/// The same. With `smooth`, pictures that are drawn larger than they are get no steps.
+#[allow(clippy::too_many_arguments)]
+fn render_region<'a>(
+    doc: &'a Document,
+    page: usize,
+    scale: f32,
+    options: RenderOptions,
+    region: RegionPx,
+    preflight: &PreflightReport,
+    cancel: &AtomicBool,
+    cache: &RenderCache<'a>,
+    smooth: bool,
+) -> Result<Rendered> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
@@ -990,7 +1008,10 @@ pub fn render_region_checked_with_preflight<'a>(
         let tile_transform =
             Affine::translate((-(exp_left as f64), -(exp_top as f64))) * page_transform;
 
-        let render_settings = RenderSettings::default();
+        let render_settings = RenderSettings {
+            force_image_interpolation: smooth,
+            ..RenderSettings::default()
+        };
         render_into(
             raw_page,
             cache,

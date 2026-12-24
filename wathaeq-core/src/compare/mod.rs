@@ -8,7 +8,7 @@ mod words;
 use crate::document::Rect;
 use crate::text::PageText;
 use align::Run;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use words::{Line, Word, Words};
@@ -88,6 +88,8 @@ pub struct Comparison {
     running: [Vec<Vec<Line>>; 2],
     /// Those of `changes` that are in them.
     in_running: Vec<Change>,
+    /// See [`Comparison::is_renumbered`].
+    renumbered: bool,
 }
 
 /// Takes the pages of both files and finds what changed.
@@ -143,6 +145,7 @@ impl Comparer {
             pairs,
             running: [old_lines, new_lines],
             in_running: Vec::new(),
+            renumbered: false,
         };
         found.compare_running();
         Some(found)
@@ -231,10 +234,16 @@ impl Comparison {
         lines.map(|l| l.range.clone()).collect()
     }
 
+    /// Some pages that belong together have another page number, which is no change.
+    pub fn is_renumbered(&self) -> bool {
+        self.renumbered
+    }
+
     fn compare_running(&mut self) {
         let before = std::mem::take(&mut self.in_running);
         self.changes.retain(|c| !before.contains(c));
-        self.in_running = running_changes(&self.running[0], &self.running[1], &self.pairs);
+        (self.in_running, self.renumbered) =
+            running_changes(&self.running[0], &self.running[1], &self.pairs);
         for change in self.in_running.clone() {
             self.insert(change);
         }
@@ -547,15 +556,47 @@ fn wordless(old: &Stream, new: &Stream, pairs: &[(usize, usize)]) -> Vec<Wordles
     found.into_values().collect()
 }
 
+/// Numbers that rise with the pages are page numbers when they begin alike in both files, or are the
+/// same on pages that belong together. Otherwise they are something else, such as the numbers of
+/// bills.
+fn other_numbers(old: &Line, new: &Line) -> bool {
+    let mut both = old.numbers.iter().zip(&new.numbers);
+    both.any(|((a, from), (b, to))| a != b && from != to)
+}
+
 /// Headers and footers that a page has in one file and its partner doesn't. The same change on many
-/// pages is one change.
-fn running_changes(old: &[Vec<Line>], new: &[Vec<Line>], pairs: &[(usize, usize)]) -> Vec<Change> {
+/// pages is one change. The last value says whether there are other page numbers besides.
+fn running_changes(
+    old: &[Vec<Line>],
+    new: &[Vec<Line>],
+    pairs: &[(usize, usize)],
+) -> (Vec<Change>, bool) {
+    let mut renumbered = false;
     let mut found: BTreeMap<(Vec<u32>, Vec<u32>), Change> = BTreeMap::new();
     for &(a, b) in pairs {
-        let keys = |lines: &'_ [Line]| -> HashSet<u32> { lines.iter().map(|l| l.key).collect() };
-        let (in_old, in_new) = (keys(&old[a]), keys(&new[b]));
-        let gone: Vec<&Line> = old[a].iter().filter(|l| !in_new.contains(&l.key)).collect();
-        let come: Vec<&Line> = new[b].iter().filter(|l| !in_old.contains(&l.key)).collect();
+        let differs = |line: &&Line, others: &[Line], is_old: bool| {
+            let Some(other) = others.iter().find(|l| l.key == line.key) else {
+                return true;
+            };
+            let (old, new) = if is_old {
+                (*line, other)
+            } else {
+                (other, *line)
+            };
+            other_numbers(old, new)
+        };
+        let gone: Vec<&Line> = old[a]
+            .iter()
+            .filter(|l| differs(l, &new[b], true))
+            .collect();
+        let come: Vec<&Line> = new[b]
+            .iter()
+            .filter(|l| differs(l, &old[a], false))
+            .collect();
+        renumbered |= old[a].iter().any(|l| {
+            let same = new[b].iter().find(|m| m.key == l.key);
+            same.is_some_and(|m| m.text != l.text && !other_numbers(l, m))
+        });
         if gone.is_empty() && come.is_empty() {
             continue;
         }
@@ -589,7 +630,7 @@ fn running_changes(old: &[Vec<Line>], new: &[Vec<Line>], pairs: &[(usize, usize)
         change.old.spots.extend(spots(&gone, a));
         change.new.spots.extend(spots(&come, b));
     }
-    found.into_values().collect()
+    (found.into_values().collect(), renumbered)
 }
 
 #[cfg(test)]

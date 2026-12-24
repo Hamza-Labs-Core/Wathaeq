@@ -37,6 +37,8 @@ pub(super) struct Line {
     pub(super) words: Range<usize>,
     pub(super) range: Range<usize>,
     pub(super) text: String,
+    /// The page numbers in it, and how far each is from the position of the page.
+    pub(super) numbers: Vec<(i64, i64)>,
 }
 
 /// Every word that was read, with a number.
@@ -234,7 +236,7 @@ pub(super) fn running(
             }
         }
     }
-    let mut keys: [Vec<(String, bool)>; 2] = Default::default();
+    let mut keys: [Vec<(String, Vec<(i64, i64)>)>; 2] = Default::default();
     let mut on_pages: [HashMap<String, HashSet<usize>>; 2] = Default::default();
     for (side, edges) in edges.iter().enumerate() {
         let pages = [old.len(), new.len()][side] as i64;
@@ -246,13 +248,16 @@ pub(super) fn running(
                     .is_some_and(|s| n - e.page as i64 == *s)
                     || (counted.contains(&place) && n == e.page as i64 + 1)
             };
-            let numbered = e.numbers.iter().enumerate().any(|(i, n)| is_page(i, n.0));
+            let numbers = e.numbers.iter().enumerate();
+            let numbers = numbers.filter(|(i, n)| is_page(*i, n.0));
+            let numbers: Vec<(i64, i64)> =
+                numbers.map(|(_, (n, _))| (*n, n - e.page as i64)).collect();
             let mut key = e.pattern.clone();
             for (slot, (n, id)) in e.numbers.iter().enumerate() {
                 key.push('\u{1}');
                 if is_page(slot, *n) {
                     key.push('p');
-                } else if numbered && *n == pages {
+                } else if !numbers.is_empty() && *n == pages {
                     key.push('n');
                 } else {
                     key.push_str(words.name(*id));
@@ -262,14 +267,14 @@ pub(super) fn running(
                 .entry(key.clone())
                 .or_default()
                 .insert(e.page);
-            keys[side].push((key, numbered));
+            keys[side].push((key, numbers));
         }
     }
     let mut found = [vec![Vec::new(); old.len()], vec![Vec::new(); new.len()]];
     for (side, edges) in edges.iter().enumerate() {
         let pages = [old, new][side];
-        for (e, (key, numbered)) in edges.iter().zip(&keys[side]) {
-            let least = if *numbered { 2 } else { 3 };
+        for (e, (key, numbers)) in edges.iter().zip(&keys[side]) {
+            let least = if numbers.is_empty() { 3 } else { 2 };
             if !on_pages
                 .iter()
                 .any(|on| on.get(key).is_some_and(|p| p.len() >= least))
@@ -289,6 +294,7 @@ pub(super) fn running(
                 words: e.words.clone(),
                 range: all[0].range.start..all[all.len() - 1].range.end,
                 text,
+                numbers: numbers.clone(),
             });
         }
     }

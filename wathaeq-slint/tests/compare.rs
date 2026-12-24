@@ -261,11 +261,13 @@ fn another_photo_or_drawing_beside_the_same_words_is_a_change() {
         assert_eq!(found.len(), 1);
         assert!(found[0].picture);
 
-        // The same words in another color.
-        let red = "1 0 0 rg ".to_string() + &lines(700, &whole);
-        let (found, _) = said(drawn(&lines(700, &whole), SHADES), drawn(&red, SHADES));
-        assert_eq!(found.len(), 1);
-        assert!(found[0].picture);
+        // The same words in a color that is hardly another one, also when they moved.
+        for new in [&whole[..], &words[..]] {
+            let grey = "0.12 g ".to_string() + &lines(700, new);
+            let (found, _) = said(drawn(&lines(700, &whole), SHADES), drawn(&grey, SHADES));
+            assert_eq!(found.len(), 1);
+            assert!(found[0].picture);
+        }
 
         assert_eq!(
             said(old.clone(), old),
@@ -275,6 +277,22 @@ fn another_photo_or_drawing_beside_the_same_words_is_a_change() {
             )
         );
     });
+}
+
+fn other_page_numbers_are_named() {
+    let folder = Folder::new("numbers");
+    let [old, _] = folder.versions(false);
+    let (ui, _tabs) = compared(false, old.clone(), old);
+    let comparing = ui.global::<Comparing>();
+    assert!(!comparing.get_renumbered());
+    comparing.set_renumbered(true);
+    settle(ui.window());
+    assert!(find(
+        ui.window(),
+        "Only page numbers are different. Small changes on scans can be missed."
+    )
+    .is_some());
+    let _ = ui.hide();
 }
 
 #[test]
@@ -291,6 +309,9 @@ fn only_what_was_compared_is_called_the_same() {
         let (found, status) = said(page(lines(700, &whole)), page(lines(700, &words)));
         assert_eq!(found, []);
         assert!(status.starts_with("The words are the same."), "{status}");
+
+        // Nobody takes another page number for a change, but it is said.
+        other_page_numbers_are_named();
 
         // The words of a page changed, so its photo was not compared.
         let folder = Folder::new("both");
@@ -410,6 +431,17 @@ fn screenshots() {
                 ui.set_dark(dark);
                 picture(&ui, &dir.join(format!("retina-{lang}-compare-{theme}.png")));
             }
+            // The note is there in full in a narrow window too.
+            let comparing = ui.global::<Comparing>();
+            comparing.set_incomplete(true);
+            comparing.set_uncompared(12);
+            let size = slint::LogicalSize::new(640., 480.).to_physical(2.);
+            ui.window().set_size(size);
+            settle(ui.window());
+            let shot = ui.window().take_snapshot().unwrap();
+            let png = wathaeq_core::encode_png(shot.width(), shot.height(), shot.as_bytes());
+            let file = dir.join(format!("detail-{lang}-compare-narrow.png"));
+            std::fs::write(file, png.unwrap()).unwrap();
             let _ = ui.hide();
         }
     });
