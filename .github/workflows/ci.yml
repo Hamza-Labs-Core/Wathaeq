@@ -70,7 +70,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test bookmarks --no-fail-fast --features slint/renderer-software,test-probe -- --include-ignored --nocapture --test-threads=1 cold_raster_timing cached_repaints_skip_mapping time_to_change
+        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test bookmarks --test redact --no-fail-fast --features slint/renderer-software,test-probe -- --include-ignored --nocapture --test-threads=1 cold_raster_timing cached_repaints_skip_mapping time_to_change
       - name: Time blacking out in a long file
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo test --release --locked -j 2 -p wathaeq-core --test redact -- --ignored --nocapture time_to_black_out_in_a_long_file
