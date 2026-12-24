@@ -19,7 +19,7 @@ struct Layer {
     bottom: usize,
     paint: SourcePaint,
     mapped: Rgb,
-    /// A light fill that is the paper of the page.
+    /// A light fill that is the paper of the page, or a band across it.
     paper: bool,
 }
 
@@ -147,6 +147,9 @@ fn unknown_ink(p: Paper, rgb: Rgb, bg: Rgb, mapped_bg: Rgb) -> Pixel {
 
 /// How large a part of the page a fill has to be to stand for the paper.
 const PAGE: f32 = 0.78;
+
+/// A fill across the page that is higher than this, in points, is a band and no highlight.
+const BAND: f32 = 40.;
 
 /// A page that has a light colour of its own turns dark like white paper, with a hint of it.
 fn page_fill(p: Paper, rgb: Rgb) -> Rgb {
@@ -355,6 +358,7 @@ fn apply(
     let mut budget = 0usize;
     let mut fills = 0usize;
     for &(r, paint) in &text.paints {
+        let paper = r.w * r.h >= area * PAGE || r.w >= info.width * PAGE && r.h >= BAND;
         let r = page_rect_to_view(info, key.rotation, r);
         let margin = if matches!(paint, SourcePaint::Rule(_)) {
             (sx * 2.).ceil()
@@ -368,7 +372,7 @@ fn apply(
             bottom: (((r.y + r.h) * sy + margin).ceil() as usize).min(h),
             paint,
             mapped: p.page,
-            paper: r.w * r.h >= area * PAGE && matches!(paint, SourcePaint::Fill(c) if !is_dark(c)),
+            paper: paper && matches!(paint, SourcePaint::Fill(c) if !is_dark(c)),
         };
         if layer.left >= layer.right || layer.top >= layer.bottom {
             continue;
@@ -699,8 +703,21 @@ mod tests {
         use wathaeq_core::Limits;
         let cream = [250, 243, 224];
         let number = |c: [u8; 3]| c.map(|v| format!("{:.4}", f32::from(v) / 255.)).join(" ");
-        for fill in [cream, [255, 240, 120], [140, 200, 230]] {
-            for ink in [[0; 3], [140, 26, 26], [13, 60, 120]] {
+        for (fill, high) in [
+            (cream, 200),
+            ([255, 240, 120], 200),
+            ([140, 200, 230], 200),
+            // A band across the page.
+            ([140, 200, 230], 90),
+        ] {
+            // Also text that can hardly be read on it, white text on cream for example.
+            for ink in [
+                [0; 3],
+                [140, 26, 26],
+                [13, 60, 120],
+                [255; 3],
+                [235, 225, 205],
+            ] {
                 let mut pdf = Pdf::new();
                 let [root, pages, page, stream, font] = [1, 2, 3, 4, 5].map(Ref::new);
                 pdf.catalog(root).pages(pages);
@@ -714,8 +731,9 @@ mod tests {
                     .pair(Name(b"F1"), font);
                 pdf.type1_font(font).base_font(Name(b"Helvetica-Bold"));
                 let content = format!(
-                    "{} rg 0 0 200 200 re f {} rg BT /F1 40 Tf 20 135 Td (HILL) Tj ET",
+                    "{} rg 0 {} 200 {high} re f {} rg BT /F1 40 Tf 20 135 Td (HILL) Tj ET",
                     number(fill),
+                    200 - high,
                     number(ink)
                 );
                 pdf.stream(stream, content.as_bytes());
@@ -731,11 +749,11 @@ mod tests {
                     apply(&doc, key, white.rgba(), &mut mapped, &stop);
                     let output = mapped.as_bytes().as_chunks::<4>().0;
                     let page = theme(mode).unwrap().page;
-                    let [r, g, b, _] = output[190 * 200 + 100];
+                    let [r, g, b, _] = output[5 * 200 + 100];
                     let ground = [r, g, b];
                     assert!(contrast(ground, page) < 1.5, "{fill:?}: {ground:?}");
                     let mut letters = 0;
-                    for (_, to) in source
+                    for (_, to) in source[..80 * 200]
                         .iter()
                         .zip(output)
                         .filter(|(s, _)| **s == opaque(ink))

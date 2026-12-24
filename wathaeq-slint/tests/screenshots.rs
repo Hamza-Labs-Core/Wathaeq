@@ -93,6 +93,15 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
         }
     } else {
         let designed = kind == "designed";
+        if kind == "cream" {
+            c.set_fill_rgb(0.98, 0.95, 0.88)
+                .rect(0., 0., 612., 792.)
+                .fill_nonzero();
+        } else if kind == "band" {
+            c.set_fill_rgb(0.55, 0.78, 0.86)
+                .rect(0., 712., 612., 80.)
+                .fill_nonzero();
+        }
         if kind == "mixed" {
             for (x, h) in [(386., 38.), (424., 52.), (462., 69.)] {
                 c.set_fill_rgb(0.03, 0.54, 0.49)
@@ -161,7 +170,7 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
             "Oasis Library     /     Quarterly bulletin                                         01",
         ),
     ] {
-        if designed {c.set_fill_rgb(0.92,0.96,0.99);} else if y==112. {c.set_fill_rgb(0.02,0.24,0.74);} else if size > 15. {
+        if designed {c.set_fill_rgb(0.92,0.96,0.99);} else if kind == "band" && y == 730. {c.set_fill_rgb(1.,1.,1.);} else if y==112. {c.set_fill_rgb(0.02,0.24,0.74);} else if size > 15. {
             c.set_fill_rgb(0.06, 0.30, 0.34);
         } else {
             c.set_fill_rgb(0.12, 0.17, 0.22);
@@ -439,6 +448,36 @@ fn screenshots() {
             *state.borrow_mut() = doc;
             ui.set_versions(Rc::new(VecModel::from(vec![i as i32 + 4; 2])).into());
             shot(lang, kind);
+        }
+        // What stays and what turns, in each dark colour.
+        for (i, (kind, turns)) in [
+            ("cream", true),
+            ("scan", false),
+            ("designed", false),
+            ("band", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (id, name) in [
+                (-1, "white"),
+                (1, "graphite"),
+                (2, "slate"),
+                (3, "warm-charcoal"),
+            ] {
+                let mut doc = Session::open(sample(kind, &scan)).unwrap();
+                let raster =
+                    |d: &mut Session| d.raster_sync(0, 1., false).unwrap().to_rgba8().unwrap();
+                let source = raster(&mut doc);
+                view.set_choice(id);
+                doc.set_reading_paper(id.max(0));
+                let same = source.as_bytes() == raster(&mut doc).as_bytes();
+                assert_eq!(same, id < 0 || !turns, "{kind} {name}");
+                *state.borrow_mut() = doc;
+                let version = 40 + 5 * i as i32 + id;
+                ui.set_versions(Rc::new(VecModel::from(vec![version; 2])).into());
+                shot(lang, &format!("{kind}-page-{name}"));
+            }
         }
     }
 }
