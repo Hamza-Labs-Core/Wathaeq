@@ -9,7 +9,7 @@ use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::pages::EditSession;
-use crate::preflight::{expansion_limit, preflight_page};
+use crate::preflight::{expansion_limit, preflight_page, PreflightReport};
 use crate::redact::calls::alike_on;
 use crate::writer::{PdfBuilder, PdfVal, SaveMode, SaveOptions};
 use std::collections::{HashMap, HashSet};
@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Smaller {
     /// The new file.
     pub bytes: Vec<u8>,
-    /// How many bytes the open file has. The new one can have more.
+    /// How many bytes the open file has, or would have if it was saved with the changes made
+    /// since. The new one can have more.
     pub before: usize,
     /// How many pictures are kept in less detail.
     pub pictures: usize,
@@ -67,11 +68,18 @@ impl EditSession {
             match made {
                 Err(_) if differs && photos => {}
                 made => {
+                    let bytes = made?;
+                    let mut before = self.base_bytes.len();
+                    if self.is_dirty() {
+                        let saved =
+                            self.save_changed(options, self.protection(), &mut |_| Ok(()))?;
+                        before = before.max(saved.len());
+                    }
                     return Ok(Smaller {
-                        bytes: made?,
-                        before: self.base_bytes.len(),
+                        bytes,
+                        before,
                         pictures,
-                    })
+                    });
                 }
             }
         }
@@ -116,12 +124,29 @@ impl Work<'_> {
     ) -> Result<usize> {
         let mut pictures = 0;
         if photos {
+            let hidden = photo::show_hidden(builder);
+            let shown;
+            let doc = if hidden.is_empty() {
+                old
+            } else {
+                shown = Document::open(builder.finish_compact(self.limits)?, self.limits)?;
+                &shown
+            };
             // Writing gives everything new numbers.
             let (_, new) = builder.surviving(self.limits.clamped())?;
             let numbers: HashMap<u32, u32> = new.into_iter().map(|(old, new)| (new, old)).collect();
-            let fit = photo::which(builder, &numbers);
-            let photos = photo::smaller(old, &fit, self.cancel, &mut |part| show(part * 0.6))?;
+            let file = photo::File {
+                doc,
+                builder,
+                numbers: &numbers,
+            };
+            let photos = photo::smaller(&file, self.cancel, &mut |part| show(part * 0.6))?;
             pictures = photos.len();
+            for (id, val) in hidden {
+                if let Some(changed) = builder.get_object_mut(id) {
+                    *changed = val;
+                }
+            }
             for (id, photo) in photos {
                 if let Some(old) = builder.get_object_mut(numbers[&id]) {
                     *old = photo;
@@ -157,8 +182,10 @@ impl Work<'_> {
         for page in 0..count {
             self.go_on()?;
             // One that is too heavy to show is not drawn here either.
-            if may_draw(old, page, self.cancel)? && !alike_on(old, &new, page) {
-                return Ok(false);
+            if let Some(report) = looked_at(old, page, self.cancel)? {
+                if !alike_on(old, &new, page, report.has_render_violation()) {
+                    return Ok(false);
+                }
             }
             show(0.8 + 0.2 * (page + 1) as f32 / count as f32);
         }
@@ -166,14 +193,15 @@ impl Work<'_> {
     }
 }
 
-/// Whether drawing this page stays within the limits.
-fn may_draw(doc: &Document, page: usize, cancel: &AtomicBool) -> Result<bool> {
+/// What is known about a page before it is drawn, or `None` when not even its pictures can be left
+/// out to draw the rest within the limits.
+fn looked_at(doc: &Document, page: usize, cancel: &AtomicBool) -> Result<Option<PreflightReport>> {
     let pages = doc.raw_pdf().pages();
     let Some(page) = pages.get(page) else {
-        return Ok(false);
+        return Ok(None);
     };
     let report = preflight_page(page, doc.limits(), Some(cancel))?;
-    Ok(!report.has_render_violation())
+    Ok((!report.has_text_violation()).then_some(report))
 }
 
 /// Take out signatures, which cover bytes that the copy does not have. What they look like stays.

@@ -160,6 +160,130 @@ fn a_photo_that_is_shown_large_keeps_its_pixels() {
 }
 
 #[test]
+fn one_damaged_or_huge_picture_does_not_stop_the_others() {
+    let small = "q 144 0 0 108 20 20 cm /P1 Do Q";
+    let other = "q 100 0 0 100 0 0 cm /P2 Do Q";
+    let kind = "/Type /XObject /Subtype /Image /ColorSpace /DeviceRGB /BitsPerComponent 8";
+    let damaged = stream(
+        &format!("{kind} /Width 600 /Height 400 /Filter /DCTDecode"),
+        &[b'x'; 20_000],
+    );
+    let huge = stream(
+        &format!("{kind} /Width 60000 /Height 40000 /Filter /DCTDecode"),
+        &[b'x'; 20_000],
+    );
+    for broken in [damaged, huge] {
+        let before = book(&[small, other], &[photo(1, ""), broken]);
+        let new = shrink(&session(&before)).unwrap();
+        assert_eq!(new.pictures, 1);
+        assert!(new.bytes.len() < before.len() / 2);
+        let one = open(&new.bytes);
+        let size = b"/Width 300";
+        assert_eq!(count(&new.bytes, size), 1);
+        assert_eq!(one.page_count(), 2);
+        // The other one is still there, as it was.
+        assert_eq!(count(&new.bytes, &[b'x'; 20_000]), 1);
+    }
+}
+
+#[test]
+fn a_page_that_is_too_heavy_keeps_its_own_photos_only() {
+    let small = "q 144 0 0 108 20 20 cm /P1 Do Q";
+    let page = |content: usize, pictures: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {content} 0 R \
+             /Resources << /XObject << {pictures} >> >> >>"
+        )
+        .into_bytes()
+    };
+    // The content of the second page cannot be unpacked.
+    let broken = stream("/Filter /FlateDecode", &[7; 400]);
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        page(5, "/P1 7 0 R"),
+        page(6, "/P1 8 0 R"),
+        stream("", small.as_bytes()),
+        broken,
+        photo(1, ""),
+        photo(2, ""),
+    ];
+    let new = shrink(&session(&file(&objects))).unwrap();
+    assert_eq!(new.pictures, 1);
+    assert_eq!(count(&new.bytes, b"/Width 300"), 1);
+    assert_eq!(count(&new.bytes, b"/Width 1200"), 1);
+}
+
+#[test]
+fn colours_that_are_changed_when_drawn_are_not_changed_twice() {
+    let function = b"<< /FunctionType 2 /N 1 /Domain [0 1] /C0 [1] /C1 [0] >>".to_vec();
+    for (turned, pictures) in [
+        ("6 0 R", 0),
+        ("[6 0 R 6 0 R 6 0 R 6 0 R]", 0),
+        ("/Identity", 1),
+    ] {
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources \
+                 << /XObject << /P1 5 0 R >> /ExtGState << /G << /TR {turned} >> >> >> >>"
+            )
+            .into_bytes(),
+            stream("", b"/G gs q 144 0 0 108 20 20 cm /P1 Do Q"),
+            photo(1, ""),
+            function.clone(),
+        ];
+        let new = shrink(&session(&file(&objects))).unwrap();
+        assert_eq!(new.pictures, pictures, "{turned}");
+    }
+}
+
+#[test]
+fn a_photo_is_as_fine_as_where_it_is_hidden_or_only_printed() {
+    let small = "q 144 0 0 108 20 20 cm /P1 Do Q";
+    let large = "q 216 0 0 162 20 20 cm /P1 Do Q";
+    let layer = format!("{small} /OC /L BDC {large} EMC");
+    let stamp = |flags: u32| {
+        format!(
+            "/Annots [<< /Type /Annot /Subtype /Stamp /Rect [0 0 400 300] /F {flags} \
+             /AP << /N 7 0 R >> >>]"
+        )
+    };
+    let off = "/OCProperties << /OCGs [6 0 R] /D << /OFF [6 0 R] >> >>";
+    for (layers, notes, content, size) in [
+        (off, String::new(), layer.as_str(), (450, 338)),
+        ("", stamp(4), small, (450, 338)),
+        // Only printed, and hidden.
+        ("", stamp(4 | 32), small, (450, 338)),
+        ("", stamp(2), small, (450, 338)),
+        ("", String::new(), small, (300, 225)),
+    ] {
+        let objects = [
+            format!("<< /Type /Catalog /Pages 2 0 R {layers} >>").into_bytes(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R {notes} \
+                 /Resources << /XObject << /P1 5 0 R >> /Properties << /L 6 0 R >> >> >>"
+            )
+            .into_bytes(),
+            stream("", content.as_bytes()),
+            photo(1, ""),
+            b"<< /Type /OCG /Name (Hidden) >>".to_vec(),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 400 300] \
+                 /Resources << /XObject << /P1 5 0 R >> >>",
+                large.as_bytes(),
+            ),
+        ];
+        let new = shrink(&session(&file(&objects))).unwrap();
+        assert_eq!(sizes(&new.bytes, 0), [size], "{layers} {notes}");
+        // Were the hidden ones shown now, the photo would not have been touched.
+        assert_eq!(new.pictures, 1);
+    }
+}
+
+#[test]
 fn a_photo_in_a_pattern_or_a_mask_is_left_alone() {
     let small = "q 144 0 0 108 20 20 cm /P1 Do Q";
     let tile = stream(
@@ -290,6 +414,18 @@ fn changes_that_are_not_saved_are_in_the_copy() {
     assert_eq!(doc.page_info(0).unwrap().rotation, 90);
     assert!(doc.page_text(1).unwrap().text.contains("Leaf 2"));
     assert!(edit.is_dirty());
+}
+
+#[test]
+fn a_copy_with_new_pages_is_compared_with_the_file_that_has_them() {
+    let mut edit = session(&book(&[""], &[]));
+    let scans = book(&["q 144 0 0 108 20 20 cm /P1 Do Q"], &[photo(1, "")]);
+    edit.insert_from_document(1, open(&scans).into(), None)
+        .unwrap();
+    let new = shrink(&edit).unwrap();
+    assert_eq!(new.pictures, 1);
+    assert!(new.before > photo(1, "").len());
+    assert!(new.bytes.len() < new.before / 3);
 }
 
 #[test]
