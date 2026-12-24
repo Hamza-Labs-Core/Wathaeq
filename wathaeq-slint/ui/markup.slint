@@ -8,7 +8,7 @@ import {
     AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons,
 } from "@maktab-kit/kit.slint";
 import { Across, Answers } from "across.slint";
-import { Typing } from "typing.slint";
+import { Writing } from "writing.slint";
 
 export struct MarkCard {
     id: int,
@@ -234,7 +234,7 @@ export component MarkupBar inherits Rectangle {
     in property <bool> signing;
     // Text on the page is selected.
     in property <bool> text-selected;
-    private property <bool> typing: Typing.open || Markup.tool == 6
+    private property <bool> typing: Writing.open || Markup.tool == 6
         || (Markup.tool == 0 && (root.text-selected || Markup.last-tool == 6));
     callback undo();
     callback redo();
@@ -280,14 +280,14 @@ export component MarkupBar inherits Rectangle {
             spacing: 2px;
             accessible-role: groupbox;
             accessible-label: root.rtl ? "لون النص" : "Text color";
-            for ink[i] in Typing.inks: ColorDot {
+            for ink[i] in Writing.inks: ColorDot {
                 ink: ink;
-                name: Typing.ink-name(i, root.rtl);
+                name: Writing.ink-name(i, root.rtl);
                 enabled: root.enabled;
-                chosen: Typing.ink == i;
+                chosen: Writing.ink == i;
                 clicked => {
-                    Typing.ink = i;
-                    Typing.restyle();
+                    Writing.ink = i;
+                    Writing.restyle();
                 }
             }
         }
@@ -298,12 +298,12 @@ export component MarkupBar inherits Rectangle {
             IconButton {
                 icon: SizeIcons.smaller;
                 text: root.rtl ? "نص أصغر" : "Smaller text";
-                enabled: root.enabled && Typing.size > 4;
-                clicked => { Typing.resize(false); }
+                enabled: root.enabled && Writing.size > 4;
+                clicked => { Writing.resize(false); }
             }
             Text {
                 width: 34px;
-                text: round(Typing.size * 10) / 10;
+                text: round(Writing.size * 10) / 10;
                 font-size: 12px;
                 color: Tokens.ink;
                 horizontal-alignment: center;
@@ -313,8 +313,8 @@ export component MarkupBar inherits Rectangle {
             IconButton {
                 icon: SizeIcons.larger;
                 text: root.rtl ? "نص أكبر" : "Larger text";
-                enabled: root.enabled && Typing.size < 144;
-                clicked => { Typing.resize(true); }
+                enabled: root.enabled && Writing.size < 144;
+                clicked => { Writing.resize(true); }
             }
         }
         if !root.typing: Across {
@@ -633,7 +633,7 @@ export component CommentsPanel inherits Rectangle {
                     icon: EditIcons.edit;
                     text: root.rtl ? "تعديل النص على الصفحة" : "Edit the text on the page";
                     enabled: root.enabled;
-                    clicked => { Typing.edit(); }
+                    clicked => { Writing.edit(); }
                 }
             }
             if root.card.can-edit || Markup.replying: box := TextEdit {

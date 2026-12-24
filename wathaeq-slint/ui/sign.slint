@@ -6,7 +6,7 @@ import {
     Tokens, IconButton, IconLabelButton, AppIcons, EditIcons, InsertIcons,
 } from "@maktab-kit/kit.slint";
 import { ColorDot, Markup, MarkBox } from "markup.slint";
-import { Typing } from "typing.slint";
+import { Writing } from "writing.slint";
 import "../assets/fonts/ArefRuqaa-Regular.ttf";
 import { Across, TickLine } from "across.slint";
 
@@ -468,7 +468,7 @@ export component SignFrame inherits Rectangle {
                     return accept;
                 }
                 if Signing.text && (e.text == Key.Return || e.text == Key.F2) {
-                    Typing.edit();
+                    Writing.edit();
                     return accept;
                 }
                 if e.text == Key.Delete || e.text == Key.Backspace {
@@ -505,7 +505,7 @@ export component SignFrame inherits Rectangle {
                         }
                     }
                 }
-                double-clicked => { if Signing.text { Typing.edit(); } }
+                double-clicked => { if Signing.text { Writing.edit(); } }
                 moved => {
                     // The frame moves under the pointer, so each move adds to the last.
                     if root.moving || abs(self.mouse-x - self.pressed-x) > 2px

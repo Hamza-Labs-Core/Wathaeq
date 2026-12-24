@@ -19,7 +19,7 @@ import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "
 import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
-import { TypeField, Typing } from "typing.slint";
+import { TypeField, Writing } from "writing.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Bookmarks, OutlineEntry, OutlinePane } from "bookmarks.slint";
 import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
@@ -771,7 +771,7 @@ export component WathaeqViewer inherits Rectangle {
         Markup.open = true;
         Markup.tool = 0;
         let page = max(0, min(root.pages - 1, root.current-page - 1));
-        Typing.begin(page, -1, root.middle-of(page));
+        Writing.begin(page, -1, root.middle-of(page));
     }
 
     // Open or close the signature panel.
@@ -1770,7 +1770,7 @@ export component WathaeqViewer inherits Rectangle {
                                             Markup.place-note(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
                                         } else if Markup.tool == 6 {
                                             Markup.tool = 0;
-                                            Typing.begin(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
+                                            Writing.begin(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
                                         } else if self.boxing {
                                             self.boxing = false;
                                             Markup.free(
@@ -1818,7 +1818,7 @@ export component WathaeqViewer inherits Rectangle {
                             }
                         }
 
-                        if Typing.open && Typing.page == page-idx: TypeField {
+                        if Writing.open && Writing.page == page-idx: TypeField {
                             rtl: root.rtl;
                             enabled: !root.update-installing;
                             night: root.invert-paper || PageView.active > 0;
@@ -1827,7 +1827,7 @@ export component WathaeqViewer inherits Rectangle {
                             done => { keys.focus(); }
                         }
 
-                        if Signing.placed && !Typing.open && Signing.page == page-idx: SignFrame {
+                        if Signing.placed && !Writing.open && Signing.page == page-idx: SignFrame {
                             width: 100%;
                             height: 100%;
                             rtl: root.rtl;

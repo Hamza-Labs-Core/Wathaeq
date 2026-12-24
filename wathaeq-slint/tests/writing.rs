@@ -9,7 +9,7 @@ use slint::{
 };
 use std::path::PathBuf;
 use wathaeq_core::{EditSession, Limits, Mark};
-use wathaeq_slint::{Markup, Signing, Typing, ViewerWindow};
+use wathaeq_slint::{Markup, Signing, Writing, ViewerWindow};
 
 fn agreement(rtl: bool) -> Vec<u8> {
     let lang = if rtl { "ar" } else { "en" };
@@ -44,7 +44,7 @@ const FRAME: &str =
 fn text_is_typed_where_the_page_is_clicked_and_changed_with_keys() {
     on_ui_thread(|| {
         let (ui, saved) = open(false);
-        let (typing, frame) = (ui.global::<Typing>(), ui.global::<Signing>());
+        let (typing, frame) = (ui.global::<Writing>(), ui.global::<Signing>());
         click(ui.window(), "Type text");
         assert_eq!(ui.global::<Markup>().get_tool(), 6);
         let (x, y) = find(ui.window(), "Page 1").unwrap();
@@ -118,7 +118,7 @@ fn text_is_typed_where_the_page_is_clicked_and_changed_with_keys() {
 fn a_save_takes_what_is_being_typed_and_waits_for_a_letter_the_font_lacks() {
     on_ui_thread(|| {
         let (ui, saved) = open(false);
-        let typing = ui.global::<Typing>();
+        let typing = ui.global::<Writing>();
         ui.invoke_run_command("text".into());
         settle(ui.window());
         assert!(typing.get_open());
@@ -143,7 +143,7 @@ fn a_save_takes_what_is_being_typed_and_waits_for_a_letter_the_font_lacks() {
 fn nothing_typed_leaves_nothing_and_empty_text_goes() {
     on_ui_thread(|| {
         let (ui, _) = open(false);
-        let typing = ui.global::<Typing>();
+        let typing = ui.global::<Writing>();
         typing.invoke_begin(0, 100., 100.);
         settle(ui.window());
         type_text(ui.window(), "  ");
@@ -170,7 +170,7 @@ fn nothing_typed_leaves_nothing_and_empty_text_goes() {
 fn arabic_grows_to_the_left_and_text_stays_on_the_page() {
     on_ui_thread(|| {
         let (ui, saved) = open(true);
-        let (typing, frame) = (ui.global::<Typing>(), ui.global::<Signing>());
+        let (typing, frame) = (ui.global::<Writing>(), ui.global::<Signing>());
         typing.invoke_begin(0, 300., 100.);
         typing.set_draft("دُفع".into());
         typing.invoke_finish(true);
@@ -219,7 +219,7 @@ fn screenshots() {
             let (ui, _) = open(rtl);
             let paper = ui.global::<wathaeq_slint::PageView>();
             paper.on_remember(|_| {});
-            let typing = ui.global::<Typing>();
+            let typing = ui.global::<Writing>();
             typing.set_size(20.);
             typing.set_ink(1);
             typing.invoke_begin(0, if rtl { 470. } else { 120. }, 420.);

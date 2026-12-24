@@ -4,7 +4,7 @@
 use super::{
     markup::{pdf_date, Action, Desk},
     sign::upright,
-    view_to_page, Session, Signing, Typing, TypingRoom, ViewerWindow,
+    view_to_page, Session, Signing, Writing, WritingRoom, ViewerWindow,
 };
 use slint::{Color, ComponentHandle, Model};
 use std::rc::Rc;
@@ -266,7 +266,7 @@ pub(crate) fn missing(text: &str, rtl: bool) -> Option<String> {
 
 /// Show the size and colour of the selected text in the bar.
 pub(crate) fn sync(win: &ViewerWindow, session: &Session) {
-    let ui = win.global::<Typing>();
+    let ui = win.global::<Writing>();
     let mark = session.selected_mark().filter(|m| m.size.is_some());
     win.global::<Signing>().set_text(mark.is_some());
     if let (Some(mark), false) = (mark, ui.get_open()) {
@@ -280,7 +280,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &Session) {
 }
 
 fn style(win: &ViewerWindow, old: Option<[u8; 3]>) -> (f32, [u8; 3]) {
-    let ui = win.global::<Typing>();
+    let ui = win.global::<Writing>();
     let ink = usize::try_from(ui.get_ink())
         .ok()
         .and_then(|i| ui.get_inks().row_data(i))
@@ -291,7 +291,7 @@ fn style(win: &ViewerWindow, old: Option<[u8; 3]>) -> (f32, [u8; 3]) {
 
 /// Open the field at a point of the view, or in the middle of the lines when `x` is negative.
 pub(crate) fn begin(desk: &Desk, win: &ViewerWindow, page: usize, x: f32, y: f32) {
-    let ui = win.global::<Typing>();
+    let ui = win.global::<Writing>();
     if ui.get_open() {
         return;
     }
@@ -321,7 +321,7 @@ pub(crate) fn begin(desk: &Desk, win: &ViewerWindow, page: usize, x: f32, y: f32
 
 /// Open the field in the place of the selected text.
 pub(crate) fn edit(desk: &Desk, win: &ViewerWindow, id: MarkId) {
-    if win.global::<Typing>().get_open() {
+    if win.global::<Writing>().get_open() {
         return;
     }
     let found = {
@@ -346,7 +346,7 @@ pub(crate) fn edit(desk: &Desk, win: &ViewerWindow, id: MarkId) {
 }
 
 fn open(desk: &Desk, win: &ViewerWindow, place: Place, text: &str) {
-    let ui = win.global::<Typing>();
+    let ui = win.global::<Writing>();
     desk.typing.set(place);
     ui.set_page(place.page as i32);
     ui.set_left(place.left);
@@ -356,20 +356,20 @@ fn open(desk: &Desk, win: &ViewerWindow, place: Place, text: &str) {
     ui.set_open(true);
 }
 
-fn room(desk: &Desk, text: &str, size: f32) -> TypingRoom {
+fn room(desk: &Desk, text: &str, size: f32) -> WritingRoom {
     let rtl = desk.weak.upgrade().is_some_and(|w| w.get_rtl());
     let right = right_to_left(text, rtl);
     let place = desk.typing.get();
     let state = desk.parts.state.try_borrow().ok();
     let Some(seen) = state.and_then(|s| s.seen_size(place.page).ok()) else {
-        return TypingRoom {
+        return WritingRoom {
             w: NARROWEST,
             h: size * 2.0,
             right,
         };
     };
     let (w, h) = measured(text, size, limit(place, seen.0, right));
-    TypingRoom {
+    WritingRoom {
         w: w.max(size),
         h,
         right,
@@ -382,7 +382,7 @@ pub(crate) fn finish(desk: &Desk, keyboard: bool) -> bool {
     let Some(win) = desk.weak.upgrade() else {
         return true;
     };
-    let ui = win.global::<Typing>();
+    let ui = win.global::<Writing>();
     if !ui.get_open() {
         return true;
     }
@@ -441,7 +441,7 @@ fn restyle(desk: &Desk) {
     let Some(win) = desk.weak.upgrade() else {
         return;
     };
-    if win.global::<Typing>().get_open() {
+    if win.global::<Writing>().get_open() {
         return;
     }
     let old = {
@@ -466,7 +466,7 @@ fn limit(place: Place, wide: f32, right: bool) -> f32 {
 }
 
 pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>) {
-    let ui = win.global::<Typing>();
+    let ui = win.global::<Writing>();
     ui.set_open(false);
     ui.set_draft("".into());
     let d = Rc::clone(desk);

@@ -601,7 +601,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     ui.set_selected(index.map_or(-1, |i| i as i32));
     ui.set_version(ui.get_version().wrapping_add(1));
     super::sign::sync(win, session);
-    super::typing::sync(win, session);
+    super::writing::sync(win, session);
     if more {
         let weak = win.as_weak();
         slint::Timer::single_shot(Duration::from_millis(60), move || {
@@ -767,7 +767,7 @@ pub(crate) struct Desk {
     /// The person was told what comments do to the signatures of this file.
     told: Cell<bool>,
     /// Where text is being typed.
-    pub(crate) typing: Cell<super::typing::Place>,
+    pub(crate) typing: Cell<super::writing::Place>,
 }
 
 impl Desk {
@@ -906,11 +906,11 @@ impl Desk {
         match action {
             Action::Write(page, x, y) => {
                 self.select(None);
-                super::typing::begin(self, win, page, x, y);
+                super::writing::begin(self, win, page, x, y);
                 return true;
             }
             Action::Rewrite(id) => {
-                super::typing::edit(self, win, id);
+                super::writing::edit(self, win, id);
                 return true;
             }
             _ => {}
@@ -1021,7 +1021,7 @@ impl Desk {
 
     /// Keep what is in the comment editor and in the field on the page.
     fn commit(&self) {
-        super::typing::finish(self, false);
+        super::writing::finish(self, false);
         let Some(win) = self.weak.upgrade() else {
             return;
         };
@@ -1305,13 +1305,13 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     let d = Rc::clone(&desk);
     let filler = super::forms::bind(win, &desk, can_save);
     super::sign::bind(win, &desk);
-    super::typing::bind(win, &desk);
+    super::writing::bind(win, &desk);
     let f = Rc::clone(&filler);
     win.on_organize_save(move |compact, decrypt| {
         if let Some(win) = d.weak.upgrade() {
             super::bookmarks::settle(&win);
         }
-        if super::typing::settle(&d) && f.commit() {
+        if super::writing::settle(&d) && f.commit() {
             d.request(Action::Save(compact, decrypt, take_chosen()));
         }
     });
@@ -1321,7 +1321,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         if let Some(win) = d.weak.upgrade() {
             super::bookmarks::settle(&win);
         }
-        let typed = super::typing::settle(&d);
+        let typed = super::writing::settle(&d);
         d.commit();
         !f.commit() || !typed
     });
@@ -1345,7 +1345,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
             return false;
         };
         super::bookmarks::settle(&win);
-        if !super::typing::settle(&d) {
+        if !super::writing::settle(&d) {
             return false;
         }
         d.commit();

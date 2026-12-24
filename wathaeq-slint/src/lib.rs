@@ -27,7 +27,7 @@ mod selection;
 mod shared;
 mod sign;
 mod tabs;
-mod typing;
+mod writing;
 pub use data::data_folder;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};

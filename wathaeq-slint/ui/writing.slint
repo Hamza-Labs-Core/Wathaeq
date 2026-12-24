@@ -3,14 +3,14 @@
 import { Tokens, IconButton, Field } from "@maktab-kit/kit.slint";
 
 // How much room the words need, in page points.
-export struct TypingRoom {
+export struct WritingRoom {
     w: float,
     h: float,
     // They read from right to left, so the box grows to the left.
     right: bool,
 }
 
-export global Typing {
+export global Writing {
     // Words are being written on a page.
     in-out property <bool> open: false;
     in property <int> page: -1;
@@ -26,7 +26,7 @@ export global Typing {
     out property <[color]> inks: [#1b1b1f, #1f3fa8, #b3261e, #1e6b34];
     out property <[color]> night-inks: [#ececf0, #8fb0ff, #ffa8a0, #8fd6a3];
 
-    pure callback room(string, float) -> TypingRoom;
+    pure callback room(string, float) -> WritingRoom;
     // Begin at a place of the view. Beside the page (-1), it is at the start of the line.
     callback begin(int, float, float);
     // Change the words of the selected text.
@@ -61,14 +61,14 @@ export component TypeField inherits Rectangle {
     callback done();
 
     private property <length> unit: root.scale * 1px;
-    private property <TypingRoom> room: Typing.room(Typing.draft, Typing.size);
+    private property <WritingRoom> room: Writing.room(Writing.draft, Writing.size);
 
     // A little more than needed, so that a line is not broken here before it is on the page.
-    width: (root.room.w + Typing.size * 0.6) * root.unit;
+    width: (root.room.w + Writing.size * 0.6) * root.unit;
     height: max(root.room.h * root.unit, input.preferred-height + 4 * root.unit);
-    x: root.room.right ? Typing.right * root.unit - root.width : Typing.left * root.unit;
+    x: root.room.right ? Writing.right * root.unit - root.width : Writing.left * root.unit;
     // Up a little when it would leave the page, as the text does later.
-    y: max(0px, min(Typing.top * root.unit, root.tall - root.height));
+    y: max(0px, min(Writing.top * root.unit, root.tall - root.height));
     background: root.night ? #39393c : #ffffff;
     border-width: 1px;
     border-color: Tokens.focus;
@@ -84,10 +84,10 @@ export component TypeField inherits Rectangle {
         width: root.width - 4 * root.unit;
         single-line: false;
         wrap: word-wrap;
-        text <=> Typing.draft;
+        text <=> Writing.draft;
         font-family: "Alexandria";
-        font-size: Typing.size * root.unit;
-        color: root.night ? Typing.night-inks[Typing.ink] : Typing.inks[Typing.ink];
+        font-size: Writing.size * root.unit;
+        color: root.night ? Writing.night-inks[Writing.ink] : Writing.inks[Writing.ink];
         horizontal-alignment: root.room.right ? right : left;
         vertical-alignment: top;
         enabled: root.enabled;
@@ -95,12 +95,12 @@ export component TypeField inherits Rectangle {
         accessible-label: root.rtl ? "نص على الصفحة" : "Text on the page";
         init => { self.focus(); }
         changed has-focus => {
-            if !self.has-focus && Typing.open { Typing.finish(false); }
+            if !self.has-focus && Writing.open { Writing.finish(false); }
         }
         key-pressed(e) => {
             if e.text == Key.Escape || (e.text == Key.Return && e.modifiers.control) {
-                Typing.finish(true);
-                if !Typing.open { root.done(); }
+                Writing.finish(true);
+                if !Writing.open { root.done(); }
                 return accept;
             }
             return reject;
