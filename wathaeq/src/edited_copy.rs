@@ -471,7 +471,7 @@ mod tests {
             // The plain save says the same, and the next choice works.
             let beside = EditedCopy::new(closed.join("a.pdf"));
             let said = beside.save(&[], None, None, false, b"x").unwrap_err();
-            assert_eq!(said, "You can't write in this folder. Choose another folder.");
+            assert_eq!(said, "You can't write in this folder. Use Save As to save it under another name or in another folder.");
             let open = replacing(&dir.join("c.pdf"));
             beside.save_as(&open, &[], None, false, b"x").unwrap();
             assert_eq!(save(&beside, &[], b"y"), open.path);

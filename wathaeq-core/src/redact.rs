@@ -389,11 +389,12 @@ impl<'a> Change<'a> {
             None => content.extend(balanced(data, self.limits)?),
         }
         content.extend_from_slice(b"\nQ\nq 0 g\n");
+        // Each on its own: as one shape, the whole part between them counts as painted.
         for r in boxes(areas) {
-            let line = format!("{} {} {} {} re\n", r.x0, r.y0, r.width(), r.height());
+            let line = format!("{} {} {} {} re f\n", r.x0, r.y0, r.width(), r.height());
             content.extend_from_slice(line.as_bytes());
         }
-        content.extend_from_slice(b"f\nQ\n");
+        content.extend_from_slice(b"Q\n");
         let stream = packed(PdfVal::Dict(Vec::new()), content, self.limits);
         let stream = self.builder.try_add_object(stream)?;
         dict.dict_set(b"Contents", PdfVal::obj_ref(stream));
