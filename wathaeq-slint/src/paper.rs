@@ -380,6 +380,14 @@ struct Span {
     rule: Option<Blend>,
 }
 
+/// Hardly anybody can tell the two apart.
+fn alike(a: Rgb, b: Rgb) -> bool {
+    (0..3).all(|i| a[i].abs_diff(b[i]) < 16)
+}
+
+/// The number of a photo or a code among the layers that pixels belong to.
+const PHOTO: u16 = u16::MAX;
+
 /// The fill in `behind` that shows at this place.
 fn topmost(
     text: &PageText,
@@ -388,6 +396,7 @@ fn topmost(
     (x, y): (f32, f32),
     work: &mut usize,
 ) -> Option<usize> {
+    *work += behind.len();
     behind.iter().rev().copied().find(|&j| {
         let l = &layers[j];
         if !l.rect.contains(x, y) {
@@ -396,18 +405,19 @@ fn topmost(
         let SourcePaint::Shape(_, shape) = l.paint else {
             return true;
         };
-        let shape = &text.shapes[shape as usize];
-        *work += shape.contours.iter().map(Vec::len).sum::<usize>();
-        shape.contains(x, y)
+        text.shapes[shape as usize].contains_counted(x, y, work)
     })
 }
 
-/// Gives each layer the colour it has on the dark page. `false` when that takes too long.
-fn colours(p: Paper, text: &PageText, layers: &mut [Layer]) -> bool {
+/// Gives each layer the colour it has on the dark page. `false` when that takes too long, or
+/// nobody waits for it any more.
+fn colours(p: Paper, text: &PageText, layers: &mut [Layer], cancel: &AtomicBool) -> bool {
     let middle = |r: Rect| (r.x + r.w / 2., r.y + r.h / 2.);
     let mut behind = Vec::new();
     let mut under = vec![None; layers.len()];
     let mut holds_text = vec![false; layers.len()];
+    // Text or another colour is on it. A photo is not counted: it often has a white plate.
+    let mut holds = vec![false; layers.len()];
     // One colour of the document stays one colour, so that a legend fits its chart.
     let mut texted = HashSet::new();
     let mut work = 0;
@@ -417,14 +427,20 @@ fn colours(p: Paper, text: &PageText, layers: &mut [Layer]) -> bool {
             continue;
         }
         under[i] = topmost(text, layers, &behind, middle(l.rect), &mut work);
-        if work > 50_000_000 {
+        if work > 50_000_000 || cancel.load(Ordering::Relaxed) {
             return false;
         }
         match l.paint {
-            SourcePaint::Fill(_) | SourcePaint::Shape(..) => behind.push(i),
+            SourcePaint::Fill(_) | SourcePaint::Shape(..) => {
+                behind.push(i);
+                if let Some(j) = under[i] {
+                    holds[j] |= !alike(rgb_of(l.paint), rgb_of(layers[j].paint));
+                }
+            }
             SourcePaint::Text(_) | SourcePaint::Type3(_) => {
                 if let Some(j) = under[i] {
                     holds_text[j] = true;
+                    holds[j] = true;
                     if !layers[j].paper {
                         texted.insert(rgb_of(layers[j].paint));
                     }
@@ -433,6 +449,14 @@ fn colours(p: Paper, text: &PageText, layers: &mut [Layer]) -> bool {
             _ => {}
         }
     }
+    // A card can be made of several parts in one colour.
+    for i in (0..layers.len()).rev() {
+        if let Some(j) = under[i].filter(|_| holds[i]) {
+            holds[j] |= alike(rgb_of(layers[i].paint), rgb_of(layers[j].paint));
+        }
+    }
+    // It lies on a dark panel and looks as it does in the file.
+    let mut kept = vec![false; layers.len()];
     for i in 0..layers.len() {
         let l = layers[i];
         let rgb = rgb_of(l.paint);
@@ -456,10 +480,20 @@ fn colours(p: Paper, text: &PageText, layers: &mut [Layer]) -> bool {
         let mark = !holds_text[i]
             && shape.is_some_and(|s| !s.boxes && (s.grain() < 5. || !s.plain && w.min(h) <= 40.));
         let light = contrast(WHITE, rgb) < 1.6;
+        let on_dark = is_dark(below) && is_dark(ground);
+        let on_kept = under[i].is_some_and(|j| kept[j])
+            && (alike(rgb, below) || light && contrast(WHITE, below) < 1.6);
+        // A sign on a button, or a bar on a dark panel, and what lies on them.
+        kept[i] = !l.paper
+            && (on_kept
+                || light && on_dark && (!holds[i] || !holds_text[i] && w * h <= 2500.)
+                || !light && on_dark && !holds_text[i] && !mark && {
+                    let mapped = mapped_fill(p, rgb, texted.contains(&rgb));
+                    contrast(mapped, ground) < relative(rgb, below).min(3.)
+                });
         layers[i].mapped = if l.paper {
             page_fill(p, rgb)
-        } else if light && !holds_text[i] && w * h <= 2500. && is_dark(below) && is_dark(ground) {
-            // A sign on a button.
+        } else if kept[i] {
             rgb
         } else if mark && relative(rgb, below) < 1.1 {
             ground
@@ -473,11 +507,10 @@ fn colours(p: Paper, text: &PageText, layers: &mut [Layer]) -> bool {
         } else {
             mapped_fill(p, rgb, texted.contains(&rgb))
         };
-        // Without a line, a dark box that keeps its colour can hardly be seen on a dark page.
+        // What could be told from its ground in the file, and hardly can on the dark page.
         layers[i].outlined = !l.paper
             && !mark
-            && relative(rgb, below) >= 2.3
-            && contrast(WHITE, rgb) >= 2.3
+            && relative(rgb, below) >= 3.
             && contrast(layers[i].mapped, ground) < 2.9;
     }
     true
@@ -536,7 +569,7 @@ fn apply(
     // allocated raster is rounded up and may contain an extra blank row.
     // Clamped renders were excluded by the partial-page check above.
     let scale = key.scale();
-    let codes = codes::find(text);
+    let codes = codes::find(text, cancel);
     let mut layers = Vec::new();
     let mut images = Vec::new();
     let paints = text.paints.iter().map(|&(r, paint)| (r, paint, false));
@@ -585,7 +618,7 @@ fn apply(
         }
         layers.push(layer);
     }
-    if layers.len() >= usize::from(u16::MAX) || !colours(p, text, &mut layers) {
+    if layers.len() >= usize::from(u16::MAX) || !colours(p, text, &mut layers, cancel) {
         return;
     }
     // An explicitly requested full-page scan has no vector runs. Only
@@ -713,9 +746,7 @@ fn apply(
                         let [left, top, right, bottom] = l.edges;
                         let row_edge = (y as f32) < top || bottom < (y + 1) as f32;
                         for (x, cell) in (l.left..).zip(&mut cells[l.left..l.right]) {
-                            let edge = row_edge
-                                || (x as f32) < left
-                                || right < (x + 1) as f32;
+                            let edge = row_edge || (x as f32) < left || right < (x + 1) as f32;
                             // Two of the same colour that share a pixel, like the cells of a
                             // table, still show what is beneath both.
                             let joins = edge
@@ -764,6 +795,11 @@ fn apply(
                             }
                         }
                     }
+                }
+            }
+            if outlined {
+                for (owner, _) in owner.iter_mut().zip(&cells).filter(|(_, cell)| cell.image) {
+                    *owner = PHOTO;
                 }
             }
             if work > most {
@@ -938,7 +974,14 @@ fn apply(
         }
     }
     if outlined {
-        outlines(&layers, &owners, output, (w, scale), opaque(p.edge));
+        outlines(
+            &layers,
+            &owners,
+            original,
+            output,
+            (w, scale),
+            opaque(p.edge),
+        );
     }
     for image in images {
         image_edges(
@@ -951,19 +994,21 @@ fn apply(
 }
 
 /// Draws a line inside the edge of the fills that need one, but not between two of the same
-/// colour and not around what lies on them.
+/// colour, not around what lies on them, and not over their own border or letters.
 fn outlines(
     layers: &[Layer],
     owners: &[u16],
+    original: &[u8],
     output: &mut [u8],
     (w, scale): (usize, f32),
     edge: Pixel,
 ) {
     let wide = if scale >= 1.5 { 2 } else { 1 };
+    let original = original.as_chunks::<4>().0;
     let output = output.as_chunks_mut::<4>().0;
     let h = owners.len() / w;
     for (at, &n) in owners.iter().enumerate() {
-        if n == 0 || !layers[usize::from(n) - 1].outlined {
+        if n == 0 || n == PHOTO || !layers[usize::from(n) - 1].outlined {
             continue;
         }
         let own = &layers[usize::from(n) - 1];
@@ -978,19 +1023,48 @@ fn outlines(
             let (x, y) = ((other % w) as f32 + 0.5, (other / w) as f32 + 0.5);
             let [left, top, right, bottom] = own.edges;
             let beside = x < left || right <= x || y < top || bottom <= y;
+            if m == PHOTO {
+                return beside;
+            }
             let next = &layers[usize::from(m) - 1];
             beside && !next.outlined && rgb_of(next.paint) != rgb
         };
-        let beside = (1..=wide).any(|d| {
-            x >= d && outside(at - d)
-                || x + d < w && outside(at + d)
-                || y >= d && outside(at - d * w)
-                || y + d < h && outside(at + d * w)
+        // The way to each side, and how many pixels there are.
+        let ways = [
+            (-1, x),
+            (1, w - 1 - x),
+            (-(w as isize), y),
+            (w as isize, h - 1 - y),
+        ];
+        let needed = ways.into_iter().any(|(step, room)| {
+            let towards = |d: usize| at.wrapping_add_signed(step * d as isize);
+            let Some(d) = (1..=wide.min(room)).find(|&d| outside(towards(d))) else {
+                return false;
+            };
+            let beyond = original[towards(d)];
+            (0..d).all(|d| shows(original[towards(d)], rgb, beyond))
         });
-        if beside {
+        if needed {
             output[at] = edge;
         }
     }
+}
+
+/// A fill shows in this pixel, alone or together with what is beyond its edge. Its border and
+/// letters on it have other colours.
+fn shows(px: Pixel, fill: Rgb, beyond: Pixel) -> bool {
+    let k = (0..3).max_by_key(|&i| fill[i].abs_diff(beyond[i])).unwrap();
+    let whole = f32::from(fill[k]) - f32::from(beyond[k]);
+    let share = if whole == 0. {
+        1.
+    } else {
+        (f32::from(px[k]) - f32::from(beyond[k])) / whole
+    };
+    share >= 0.3
+        && (0..3).all(|i| {
+            let (from, to) = (f32::from(beyond[i]), f32::from(fill[i]));
+            (from + (to - from) * share.min(1.) - f32::from(px[i])).abs() <= 4.
+        })
 }
 
 #[cfg(test)]
@@ -1193,7 +1267,7 @@ mod tests {
         use pdf_writer::{types::BlendMode, Name, Pdf, Rect, Ref};
         use wathaeq_core::Limits;
         let mut pdf = Pdf::new();
-        let [root, pages, page, stream, font, over] = [1, 2, 3, 4, 5, 6].map(Ref::new);
+        let [root, pages, page, stream, font, over, photo] = [1, 2, 3, 4, 5, 6, 7].map(Ref::new);
         pdf.catalog(root).pages(pages);
         pdf.pages(pages).kids([page]).count(1);
         {
@@ -1204,7 +1278,15 @@ mod tests {
             let mut resources = page.resources();
             resources.fonts().pair(Name(b"F1"), font);
             resources.ext_g_states().pair(Name(b"Over"), over);
+            resources.x_objects().pair(Name(b"Photo"), photo);
         }
+        let pixels: Vec<u8> = (0..300).map(|i| (i * 83 % 251) as u8).collect();
+        pdf.image_xobject(photo, &pixels)
+            .width(10)
+            .height(10)
+            .bits_per_component(8)
+            .color_space()
+            .device_rgb();
         pdf.type1_font(font).base_font(Name(b"Helvetica-Bold"));
         pdf.ext_graphics(over).blend_mode(BlendMode::Multiply);
         pdf.stream(stream, content.as_bytes());
@@ -1316,6 +1398,133 @@ mod tests {
                 // The line goes all around, also where another fill comes after.
                 let lines = (0..200).filter(|&row| at(&output, row, columns.start - 2) == p.edge);
                 assert_eq!(lines.count(), 2);
+            }
+        }
+    }
+
+    const NAVY: &str = "0.08 0.2 0.42 rg";
+
+    #[test]
+    fn light_things_on_a_dark_panel_can_be_seen() {
+        for (panel, thing) in [
+            (NAVY, "1 1 1 rg"),
+            (TEAL, "1 0.9 0.2 rg"),
+            (NAVY, "0.78 0.78 0.78 rg"),
+            // Less than 3 to 1 in the file.
+            (TEAL, "0.95 0.35 0.3 rg"),
+        ] {
+            for shape in [
+                "120 65 60 60 re f",
+                // The same in two parts, and one with round corners.
+                "120 65 60 60 re f 130 75 40 40 re f",
+                "130 65 m 170 65 l 180 65 180 75 180 80 c 180 125 l 120 125 l 120 80 l \
+                 120 75 120 65 130 65 c f",
+            ] {
+                let page = format!("{panel} 0 60 200 140 re f 1 1 1 rg {HILL} {thing} {shape}");
+                let (source, dark) = shown(&page);
+                let real = contrast(at(&source, 105, 150), at(&source, 80, 60));
+                for (_, output) in dark {
+                    let ground = at(&output, 80, 60);
+                    assert_eq!(ground, at(&source, 80, 60));
+                    for (row, column) in [(105, 150), (78, 150), (130, 174)] {
+                        let rgb = at(&output, row, column);
+                        let seen = contrast(rgb, ground);
+                        assert!(seen >= real.min(3.) - 0.01, "{thing}: {rgb:?} {seen}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_with_text_on_a_dark_panel_turns_dark_and_has_a_line() {
+        let page = format!(
+            "{NAVY} 0 60 200 140 re f 1 1 1 rg {HILL} 110 65 80 60 re f \
+             0 0 0 rg BT /F1 20 Tf 125 85 Td (HILL) Tj ET"
+        );
+        let (source, dark) = shown(&page);
+        for (p, output) in dark {
+            assert!(contrast(at(&output, 80, 115), p.page) < 1.5);
+            // Its four edges.
+            for (row, column) in [(100, 110), (100, 189), (75, 150), (134, 150)] {
+                assert_eq!(at(&output, row, column), p.edge, "{row} {column}");
+            }
+            let mut letters = 0;
+            for row in 90..116 {
+                for column in 120..180 {
+                    if at(&source, row, column) == [0; 3] {
+                        letters += 1;
+                        assert!(contrast(at(&output, row, column), p.page) >= 4.5);
+                    }
+                }
+            }
+            assert!(letters > 50, "{letters}");
+        }
+    }
+
+    #[test]
+    fn the_line_leaves_photos_borders_and_letters_alone() {
+        // The photo lies over the right edge of the box.
+        let page =
+            format!("{TEAL} 10 100 130 80 re f 1 1 1 rg {HILL} q 40 0 0 40 120 110 cm /Photo Do Q");
+        let (source, dark) = shown(&page);
+        for (p, output) in dark {
+            for row in 50..90 {
+                for column in 120..160 {
+                    let [now, real] = [&output, &source].map(|all| at(all, row, column));
+                    assert_eq!(now, real, "{row} {column}");
+                }
+            }
+            // The rest of that edge has its line.
+            assert_eq!(at(&output, 30, 139), p.edge);
+        }
+        // A yellow border, half of it on the box, and a letter that reaches the lower edge.
+        let page = format!(
+            "{TEAL} 10 100 130 80 re f 1 0.9 0.2 RG 4 w 10 100 130 80 re S \
+             1 1 1 rg BT /F1 40 Tf 40 98 Td (HILL) Tj ET"
+        );
+        for (p, output) in shown(&page).1 {
+            for row in 20..100 {
+                assert_ne!(at(&output, row, 139), p.edge, "{row}");
+                assert_ne!(at(&output, row, 137), p.edge, "{row}");
+            }
+        }
+        let page = format!("{TEAL} 10 100 130 80 re f 1 1 1 rg {HILL} 40 90 20 40 re f");
+        let (source, dark) = shown(&page);
+        assert_eq!(at(&source, 99, 50), WHITE);
+        for (p, output) in dark {
+            assert_ne!(at(&output, 99, 50), p.edge);
+            assert_eq!(at(&output, 99, 100), p.edge);
+        }
+    }
+
+    #[test]
+    fn only_what_is_harder_to_see_than_in_the_file_gets_a_line() {
+        // Orange has 2.8 to 1 on white paper, and navy has 12 to 1.
+        for (fill, line) in [("0.9 0.5 0.12 rg", false), (NAVY, true)] {
+            let page = format!("{fill} 10 100 130 80 re f 160 100 30 80 re f 1 1 1 rg {HILL}");
+            for (p, output) in shown(&page).1 {
+                for column in [10, 139, 160, 189] {
+                    let has = at(&output, 60, column) == p.edge;
+                    assert_eq!(has, line, "{fill} {column}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_dark_header_of_a_table_is_no_barcode() {
+        // Twelve cells in a row, the first one narrow, and then their words.
+        let mut table = format!("{TEAL} 10 150 3 30 re f ");
+        let mut words = String::from("1 1 1 rg ");
+        for i in 0..12 {
+            table += &format!("{} 150 13 30 re f ", 15 + 15 * i);
+            words += &format!("BT /F1 9 Tf {} 160 Td (H) Tj ET ", 18 + 15 * i);
+        }
+        for (p, output) in shown(&(table + &words)).1 {
+            // The paper around it is dark.
+            for (row, column) in [(16, 100), (54, 100), (35, 6)] {
+                assert_eq!(at(&output, row, column), p.page, "{row} {column}");
             }
         }
     }
