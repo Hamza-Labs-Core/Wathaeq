@@ -281,16 +281,22 @@ impl TabSet {
 
     /// Open a file in a tab of its own, or show the tab it is already open in.
     pub fn open(self: &Rc<Self>, path: PathBuf) {
-        let Some(win) = self.free_window() else {
-            return;
-        };
-        match self.try_open(path.clone()) {
-            Ok(()) => self.binding.opened_by_hand(&path),
-            Err(err) => win.set_error_text(err.into()),
+        if let (Err(err), Some(win)) = (self.open_one(&path), self.weak.upgrade()) {
+            win.set_error_text(err.into());
         }
     }
 
     /// [`TabSet::open`], with the reason when the file cannot be read.
+    pub(crate) fn open_one(self: &Rc<Self>, path: &Path) -> Result<(), String> {
+        if let Some(win) = self.free_window() {
+            self.try_open(path.to_path_buf())
+                .map_err(|err| crate::files::not_a_document(path, err, win.get_rtl()))?;
+            self.binding.opened_by_hand(path);
+        }
+        Ok(())
+    }
+
+    /// Open a file, or show the tab it is already open in.
     pub(crate) fn try_open(self: &Rc<Self>, path: PathBuf) -> Result<(), String> {
         if let Some(i) = self.find(&path) {
             self.select(i);

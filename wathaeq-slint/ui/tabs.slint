@@ -23,6 +23,8 @@ export global Tabs {
 
     // Choose files to open.
     callback pick();
+    // Choose files to insert in front of a page, or for the merge list (-1), with a page range.
+    callback pick-pages(string, int);
     // Choose where to save the current file, and save it there.
     callback save-as();
     callback select(int);
