@@ -4727,6 +4727,27 @@ fn clean_dests_tree(
     Ok(min_key.zip(max_key))
 }
 
+/// Take out of the form, and of the places that links go to, what was on pages that are gone.
+/// A form without fields stays, unless pages are missing (`partial`).
+pub(crate) fn drop_lost(
+    builder: &mut PdfBuilder,
+    catalog: &mut PdfVal,
+    page_ids: &[u32],
+    partial: bool,
+    max_depth: usize,
+) -> Result<()> {
+    let form = catalog.dict_get(b"AcroForm").filter(|_| !partial).cloned();
+    let pages: HashSet<u32> = page_ids.iter().copied().collect();
+    let none = HashSet::new();
+    clean_deleted_page_refs_and_acroform(
+        builder, page_ids, catalog, &pages, &none, None, None, max_depth,
+    )?;
+    if let Some(form) = form.filter(|_| catalog.dict_get(b"AcroForm").is_none()) {
+        catalog.dict_set(b"AcroForm", form);
+    }
+    Ok(())
+}
+
 /// Semantically clean dangling deleted-page destinations (explicit AND named!) on `/Catalog`
 /// (`/Dests`, `/Names /Dests`, `/OpenAction`) and surviving pages' annotations, and recursively
 /// clean both direct and indirect `/AcroForm /Fields` and field `/Kids` arrays (dropping empty
@@ -5327,7 +5348,6 @@ pub(crate) fn apply_overlays_compact_preserving(
     let mut copier = PdfCopier::new(pdf, limits);
     copier.mark_source_pages_tree_pruned();
     copier.seed_mapping(xref.root_id(), catalog_id);
-    copier.look_for_lost();
 
     let count = doc.page_count();
     let mut page_ids = Vec::with_capacity(count);
@@ -5359,6 +5379,8 @@ pub(crate) fn apply_overlays_compact_preserving(
             }
         }
     }
+
+    copier.leave_rest(&(0..count).collect(), &preallocated_annots, true);
 
     for (pos, &pid) in page_ids.iter().enumerate() {
         copier.import_page_into(pos, pid, pages_id, Some(&preallocated_annots), true, &mut builder)?;
@@ -5412,6 +5434,7 @@ pub(crate) fn apply_overlays_compact_preserving(
     }
     let there: HashSet<u32> = page_ids.iter().copied().collect();
     let partial = copier.is_partial();
+    drop_lost(&mut builder, &mut catalog, &page_ids, partial, limits.max_depth)?;
     crate::left_out::clean(&mut builder, &mut catalog, &there, partial, limits.max_depth);
 
     builder.set_object(catalog_id, catalog);

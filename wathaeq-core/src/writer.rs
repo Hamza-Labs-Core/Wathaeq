@@ -849,8 +849,9 @@ impl<'a> PdfCopier<'a> {
         self.partial
     }
 
-    /// Pages were deleted in an earlier save that kept them in the file: a form field or a part of
-    /// the document for one recipient still names one that the file does not show.
+    /// Pages were deleted in an earlier save that kept them in the file: a form field that is on no
+    /// other page, or a part of the document for one recipient, still names one that the file does
+    /// not show. A page that was only replaced has its fields on the new one too.
     pub(crate) fn look_for_lost(&mut self) {
         let xref = self.pdf.xref();
         let catalog = xref.get::<HDict<'_>>(xref.root_id());
@@ -865,6 +866,28 @@ impl<'a> PdfCopier<'a> {
         };
         let is_page = |d: &HDict<'_>| {
             d.get::<HName<'_>>(b"Type").as_deref() == Some(b"Page".as_slice())
+        };
+        let name = |field: &HDict<'_>| {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            let mut at = Some(field.clone());
+            for _ in 0..32 {
+                let Some(part) = at else { break };
+                out.extend(part.get::<HString<'_>>(b"T").map(|t| t.as_bytes().to_vec()));
+                at = part.get::<HDict<'_>>(b"Parent");
+            }
+            out
+        };
+        let mut placed: HashSet<Vec<Vec<u8>>> = HashSet::new();
+        for page in self.pdf.pages().iter() {
+            let annots = page.raw().get::<HArray<'_>>(b"Annots");
+            let annots = annots.iter().flat_map(|a| a.filter_iter::<HDict<'_>>());
+            placed.extend(annots.filter(|annot| is_field(annot)).map(|field| name(&field)));
+        }
+        let is_lost_field = |d: &HDict<'_>| {
+            is_field(d) && {
+                let name = name(d);
+                !name.is_empty() && !placed.contains(&name)
+            }
         };
         let names_lost = |d: &HDict<'_>, key: &[u8]| {
             let id = d.get_ref(key).map(ObjectIdentifier::from);
@@ -881,9 +904,9 @@ impl<'a> PdfCopier<'a> {
                 return annots
                     .iter()
                     .flat_map(|a| a.filter_iter::<HDict<'_>>())
-                    .any(|annot| is_field(&annot));
+                    .any(|annot| is_lost_field(&annot));
             }
-            is_field(dict) && names_lost(dict, b"P")
+            names_lost(dict, b"P") && is_lost_field(dict)
                 || names_lost(dict, b"Start")
                 || names_lost(dict, b"End")
         });

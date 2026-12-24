@@ -28,7 +28,7 @@ use crate::writer::{
     convert_maybe_ref_preserving, inspect_pdf_base_xref, PdfBuilder, PdfCopier, PdfVal, Written,
 };
 use hayro_syntax::object::{
-    Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
+    Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
 };
 use hayro_syntax::xref::XRef;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -4191,21 +4191,33 @@ pub fn strip_wathaeq_overlays_checked(
     let mut copier = PdfCopier::new(pdf, limits);
     copier.mark_source_pages_tree_pruned();
     copier.seed_mapping(xref.root_id(), catalog_id);
-    copier.look_for_lost();
 
     let count = doc.page_count();
     let mut page_ids = Vec::with_capacity(count);
+    let mut annots: HashMap<ObjectIdentifier, u32> = HashMap::new();
     for p in 0..count {
         let pid = builder.try_alloc_id()?;
         page_ids.push(pid);
         if let Some(oid) = pdf.pages()[p].raw().obj_id() {
             copier.seed_mapping(oid, pid);
         }
+        let list = pdf.pages()[p].raw().get::<HArray<'_>>(b"Annots");
+        for annot in list.iter().flat_map(HArray::raw_iter) {
+            let Some(id) = annot.as_obj_ref().map(ObjectIdentifier::from) else {
+                continue;
+            };
+            if let std::collections::hash_map::Entry::Vacant(e) = annots.entry(id) {
+                let new_id = builder.try_alloc_id()?;
+                e.insert(new_id);
+                copier.seed_mapping(id, new_id);
+            }
+        }
     }
+    copier.leave_rest(&(0..count).collect(), &annots, true);
 
     let mut removed_ocg_ids: HashSet<u32> = HashSet::new();
     for (p, &pid) in page_ids.iter().enumerate() {
-        copier.import_page_into(p, pid, pages_id, None, true, &mut builder)?;
+        copier.import_page_into(p, pid, pages_id, Some(&annots), true, &mut builder)?;
         strip_page_overlays(&mut builder, pid, kind_filter, &mut removed_ocg_ids);
     }
 
@@ -4238,6 +4250,8 @@ pub fn strip_wathaeq_overlays_checked(
     }
     let there: HashSet<u32> = page_ids.iter().copied().collect();
     let partial = copier.is_partial();
+    let depth = limits.max_depth;
+    crate::pages::drop_lost(&mut builder, &mut catalog, &page_ids, partial, depth)?;
     crate::left_out::clean(&mut builder, &mut catalog, &there, partial, limits.max_depth);
 
     builder.set_object(catalog_id, catalog);

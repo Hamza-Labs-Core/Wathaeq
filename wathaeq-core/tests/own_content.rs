@@ -451,8 +451,61 @@ fn a_form_leaves_the_values_of_other_pages_behind() {
         }
         // Earlier versions left the second copy of the values when they deleted a page.
         book.deleted = true;
-        let new = save(&session(&book.file()), SaveMode::Compact);
+        let old = book.file();
+        let new = save(&session(&old), SaveMode::Compact);
         has_only_first_values(&new, "deleted by an earlier version");
+        let doc = open(&old);
+        let new = strip_wathaeq_overlays(&doc, None).unwrap();
+        has_only_first_values(&new, "without overlays");
+        let numbers = BatesConfig::default();
+        let new = apply_bates_batch(&[(&doc, "a.pdf")], &numbers, Limits::standalone());
+        has_only_first_values(&new.unwrap().0[0], "numbered");
+    }
+}
+
+#[test]
+fn a_page_that_was_only_replaced_does_not_count_as_deleted() {
+    let button = "/Type /Annot /Subtype /Widget /Rect [100 100 180 120]";
+    let place = format!("{button} /FT /Tx /T (one)");
+    // The old page is still in the file, with the same field or with the one before it.
+    for second in ["/Annots [16 0 R 22 0 R]", "/Annots [19 0 R 22 0 R]"] {
+        let mut book = Book::new(false);
+        book.deleted = true;
+        book.catalog = "/AcroForm << /Fields [16 0 R 17 0 R 20 0 R] /XFA 18 0 R >> \
+                        /PieceInfo << /App << /Private (NOTES) >> >>";
+        book.first = "/Annots [16 0 R 21 0 R]";
+        book.second = second;
+        book.more = vec![
+            format!("<< {place} /P 3 0 R /V (VALUE-ON-FIRST) >>"),
+            "<< /FT /Tx /T (hidden) /V (VALUE-WITHOUT-PLACE) >>".into(),
+            stream("", "<xdp>VALUES-OF-THE-WHOLE-FORM</xdp>"),
+            format!("<< {place} /P 5 0 R /V (VALUE-BEFORE) >>"),
+            "<< /FT /Btn /Ff 32768 /T (group) /V /CHOICE-ON-FIRST /Kids [21 0 R 22 0 R] >>".into(),
+            format!("<< {button} /P 3 0 R /Parent 20 0 R /AS /CHOICE-ON-FIRST >>"),
+            format!("<< {button} /P 5 0 R /Parent 20 0 R /AS /CHOICE-ON-SECOND >>"),
+        ];
+        let old = book.file();
+        let doc = open(&old);
+        let numbers = BatesConfig::default();
+        let numbered = apply_bates_batch(&[(&doc, "a.pdf")], &numbers, Limits::standalone());
+        for new in [
+            save(&session(&old), SaveMode::Compact),
+            strip_wathaeq_overlays(&doc, None).unwrap(),
+            numbered.unwrap().0.remove(0),
+        ] {
+            for text in [
+                "VALUE-ON-FIRST",
+                "VALUE-WITHOUT-PLACE",
+                "CHOICE-ON-FIRST",
+                "VALUES-OF-THE-WHOLE-FORM",
+                "NOTES",
+            ] {
+                assert!(holds(&new, text), "{second}: {text}");
+            }
+            for text in [SECOND, "VALUE-BEFORE", "CHOICE-ON-SECOND"] {
+                assert!(!holds(&new, text), "{second}: {text}");
+            }
+        }
     }
 }
 
