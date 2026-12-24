@@ -380,8 +380,8 @@ fn a_photo_without_losses_becomes_one_with_and_keeps_its_mask() {
     assert_eq!(new.pictures, 1);
     assert!(new.bytes.len() < before.len() / 10);
     // The mask is as fine as it was, and the picture is seen through it.
-    let all = extract_embedded_images(&open(&new.bytes), None).unwrap();
-    assert!(all.iter().any(|i| (i.width, i.height) == (600, 400)));
+    assert_eq!(count(&new.bytes, b"/Width 600"), 1);
+    assert_eq!(count(&new.bytes, b"/Height 400"), 1);
     assert_eq!(count(&new.bytes, b"/SMask"), 1);
 }
 

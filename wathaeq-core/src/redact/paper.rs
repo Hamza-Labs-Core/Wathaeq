@@ -65,23 +65,23 @@ fn without_hidden(doc: &Arc<Document>) -> Outcome<OnPaper> {
     // the pages, knows only that one.
     let bytes = printed_state(&whole, &base)?;
     let paper = Document::open(bytes.clone(), limits)?;
-    let (doc, unclear) = match clear(&paper, &bytes, &BTreeSet::new())? {
+    let (cleared, unclear) = match clear(&paper, &bytes, &BTreeSet::new())? {
         None => (paper, BTreeSet::new()),
         Some(cleared) => {
             let tidy = drawn::tidy(&cleared.doc, &cleared.bytes, &cleared.gone, &cleared.prints)?;
-            let doc = match tidy {
+            let tidied = match tidy {
                 Some(bytes) => Document::open(bytes, limits)?,
                 None => cleared.doc,
             };
-            (doc, cleared.bad)
+            (tidied, cleared.bad)
         }
     };
-    if doc.page_count() != whole.page_count() {
+    if cleared.page_count() != whole.page_count() {
         return Err(RedactError::Unsure(0));
     }
     Ok(OnPaper {
-        layers: Layers::read(&doc),
-        doc: Arc::new(doc),
+        layers: Layers::read(&cleared),
+        doc: Arc::new(cleared),
         unclear,
         source: Arc::clone(doc),
     })

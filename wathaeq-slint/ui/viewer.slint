@@ -28,6 +28,7 @@ import { RecentList } from "recent.slint";
 import { AttachmentEntry, AttachedPane } from "attached.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
+import { Waiting, WaitingBar } from "waiting.slint";
 import { RedactBar, RedactMark, RedactReport, Redacting } from "redact.slint";
 import { Bookmarks, OutlineEntry, OutlinePane } from "bookmarks.slint";
 import { Places, PageBox } from "places.slint";
@@ -497,6 +498,18 @@ export component WathaeqViewer inherits Rectangle {
             ? max(root.page-height(first), root.page-height(first + 1)) : root.page-height(first);
     }
 
+    // Where a page begins from the left, moved when it is wider than the window.
+    pure function sheet-left(page: int) -> length {
+        let own = root.page-width(page) * root.scale * 1px;
+        if !PageLayout.two {
+            return max(0px, (book.width - own) / 2) - pan.value * max(0px, own - book.width);
+        }
+        let wide = root.fit-width-ref * root.scale * 1px + PageLayout.spine;
+        let middle = max(book.width, wide) / 2 - pan.value * max(0px, wide - book.width);
+        return PageLayout.on-right(page) ? middle + PageLayout.spine / 2
+            : middle - PageLayout.spine / 2 - own;
+    }
+
     // Where the last row ends. The list only knows this after it was laid out again.
     pure function book-end() -> length {
         let last = PageLayout.first-of(PageLayout.rows(root.pages) - 1);
@@ -564,6 +577,7 @@ export component WathaeqViewer inherits Rectangle {
             root.seen-top(page) + offset * root.scale * 1px,
             end - book.height
         ));
+        root.drag-follow();
     }
     // Back to the place before this one, or forward again.
     function step-place(ahead: bool) {
@@ -588,11 +602,15 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
     changed current-page => {
+        root.drag-check();
         if root.single-page-mode {
             root.report();
         }
     }
-    changed single-page-mode => { root.report(); }
+    changed single-page-mode => {
+        root.drag-check();
+        root.report();
+    }
     // The comment editor and the name of a title close, and their words are kept.
     changed organize-mode => {
         Markup.commit();
@@ -606,6 +624,7 @@ export component WathaeqViewer inherits Rectangle {
         root.rtl-changed(root.rtl);
     }
     changed rotation => {
+        root.drag-check();
         let typing = Writing.open;
         root.rotate-changed(root.rotation);
         // The field with the keyboard is gone.
@@ -832,6 +851,7 @@ export component WathaeqViewer inherits Rectangle {
                     max(0px, root.book-end() - book.height)
                 );
             }
+            root.drag-follow();
         }
     }
 
@@ -861,6 +881,248 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    // Whether this place of the window is in the page grid.
+    public pure function in-grid(x: length, y: length) -> bool {
+        let across = x - area.absolute-position.x - (root.rtl ? root.inspector-w : 0px);
+        let down = y - area.absolute-position.y;
+        return root.organize-mode && !Comparing.open && across >= 0 && across <= area.width - root.inspector-w
+            && down >= 0 && down <= area.height;
+    }
+
+    // The left button is down on a page, to select, to mark or to click.
+    private property <bool> dragging: false;
+    // The mouse holds it. `follow` watches the pointer then, because the page can scroll away.
+    private property <bool> held: false;
+    private property <bool> marking: Markup.tool > 0 && !root.update-installing;
+    // Drawing a free area, because the drag began away from text.
+    private property <bool> boxing: false;
+    // Shift and a click select up to there.
+    private property <bool> extending: false;
+    // The press is on its way from the page to `follow`.
+    private property <bool> handing: false;
+    // How the pages were turned when it began.
+    private property <int> drag-rotation;
+    // The page the drag began on, where on it in points, and where its row begins in the view.
+    private property <int> drag-page: 0;
+    private property <float> from-x;
+    private property <float> from-y;
+    private property <length> drag-top;
+    // The pointer in the view.
+    private property <length> drag-x;
+    private property <length> drag-y;
+    private property <bool> drag-moved: false;
+    // How far the pointer is beyond the upper edge of the view (below zero) or the lower one.
+    // The edge itself counts, because the window can end there.
+    private property <length> drag-past: root.drag-y < 4px ? root.drag-y - 4px
+        : root.drag-y > book.visible-height - 4px ? root.drag-y - book.visible-height + 4px : 0px;
+
+    // When the edge scrolled last, or 0.
+    private property <duration> edge-time: 0ms;
+    // A key is moving the pages.
+    private property <bool> keyed: false;
+    // The pages were moved to another place, and the rows there are not laid out yet.
+    private property <bool> drag-unsure: false;
+    // Counts up to ask the rows where they are.
+    private property <int> drag-asks: 0;
+
+    // Whether the page the drag began on is still there as it was.
+    pure function drag-holds() -> bool {
+        return root.drag-page < root.pages && root.rotation == root.drag-rotation && !root.organize-mode
+            && (!root.single-page-mode
+                || PageLayout.row-of(root.current-page - 1) == PageLayout.row-of(root.drag-page));
+    }
+
+    // How far the row can go up and down in the view. A free area stays on its page, and one
+    // page at a time shows no other.
+    pure function drag-low() -> length {
+        let page = root.drag-page;
+        let row = PageLayout.first-of(PageLayout.row-of(page));
+        let below = root.single-page-mode || root.boxing
+            ? root.row-height(row) * root.scale * 1px + root.gap
+            : root.book-end() - root.page-top(page);
+        return min(root.drag-top, book.visible-height - below);
+    }
+    pure function drag-high() -> length {
+        return max(root.drag-top,
+            root.single-page-mode || root.boxing ? 0px : root.page-top(root.drag-page));
+    }
+
+    // The pointer on the page the drag began on, in points.
+    pure function to-x() -> float {
+        return (root.drag-x - root.sheet-left(root.drag-page)) / 1px / root.scale;
+    }
+    pure function to-y() -> float {
+        return (root.drag-y - root.drag-top - root.gap / 2) / 1px / root.scale;
+    }
+
+    // Pressed this far from the corner of a page whose row begins at `top`.
+    function drag-start(page: int, x: length, y: length, top: length, shift: bool) {
+        keys.focus();
+        Forms.menu = false;
+        root.dragging = true;
+        // The page keeps its number until then.
+        Waiting.held = true;
+        root.drag-moved = false;
+        root.drag-page = page;
+        root.drag-rotation = root.rotation;
+        root.drag-unsure = false;
+        root.edge-time = 0ms;
+        root.drag-top = top;
+        root.drag-x = root.sheet-left(page) + x;
+        root.drag-y = top + root.gap / 2 + y;
+        root.from-x = x / 1px / root.scale;
+        root.from-y = y / 1px / root.scale;
+        root.extending = shift && !root.marking;
+        root.current-page = page + 1;
+        root.boxing = root.marking && Markup.tool != 4 && Markup.tool != 6
+            && !Markup.on-text(page, root.from-x, root.from-y);
+        root.select(page, root.from-x, root.from-y, root.extending);
+    }
+
+    pure function near-start() -> bool {
+        return abs(root.to-x() - root.from-x) * root.scale < 4
+            && abs(root.to-y() - root.from-y) * root.scale < 4;
+    }
+
+    function drag-to(x: length, y: length) {
+        root.drag-x = x;
+        root.drag-y = y;
+        if !root.near-start() { root.drag-moved = true; }
+        if root.drag-past == 0px { root.edge-time = 0ms; }
+        root.drag-select();
+    }
+
+    // Select up to the pointer.
+    function drag-select() {
+        root.drag-check();
+        if !root.dragging || root.boxing || (root.marking && (Markup.tool == 4 || Markup.tool == 6)) {
+            return;
+        }
+        let page = root.drag-page;
+        let x = root.to-x();
+        let y = root.to-y();
+        if y >= 0 && y <= root.page-height(page)
+            && (!PageLayout.two || (x >= 0 && x <= root.page-width(page)))
+        {
+            root.select(page, x, y, true);
+        } else {
+            root.select-far(page, x * root.scale, y * root.scale, root.scale, root.gap / 1px);
+        }
+    }
+
+    // Move the pages under a held button, and take what comes under the pointer.
+    function drag-scroll(by: length) {
+        root.drag-check();
+        if !root.held || (root.marking && (Markup.tool == 4 || Markup.tool == 6)) { return; }
+        // The list keeps its place exactly while it moves by less than a view at a time.
+        let step = clamp(by, -book.visible-height, book.visible-height);
+        let top = clamp(root.drag-top + step, root.drag-low(), root.drag-high());
+        if top != root.drag-top {
+            book.content-y += top - root.drag-top;
+            root.drag-top = top;
+            root.drag-select();
+        }
+    }
+
+    // The pages went to another place during a drag. Only a key takes the drag along: a search
+    // result that comes late must not mark everything up to its page.
+    function drag-follow() {
+        if !root.dragging { return; }
+        if !root.keyed || root.boxing || !root.held {
+            root.drag-stop();
+            return;
+        }
+        root.drag-top = root.seen-top(root.drag-page) + book.content-y;
+        root.drag-unsure = true;
+        root.drag-select();
+    }
+
+    // A row says where the page of the drag is.
+    function drag-place(top: length) {
+        if root.dragging && root.drag-holds() && abs((top - root.drag-top) / 1px) > 0.01 {
+            root.drag-top = top;
+            if root.held { root.drag-select(); }
+        }
+    }
+
+    // End the drag without marking anything. True when its selection looks ready to be marked,
+    // so that it has to go too.
+    public function drag-cancel() -> bool {
+        let clear = root.dragging && root.marking && !root.boxing
+            && Markup.tool != 4 && Markup.tool != 6;
+        if root.dragging { Waiting.held = false; }
+        root.dragging = false;
+        root.held = false;
+        root.handing = false;
+        root.boxing = false;
+        return clear;
+    }
+
+    // The same, and that selection goes.
+    public function drag-stop() {
+        if root.drag-cancel() { root.select(root.drag-page, root.from-x, root.from-y, false); }
+    }
+
+    function drag-check() {
+        if root.dragging && !root.drag-holds() { root.drag-stop(); }
+    }
+
+    function drag-end() {
+        root.drag-check();
+        if !root.dragging { return; }
+        let page = root.drag-page;
+        let x = root.to-x();
+        let y = root.to-y();
+        let boxed = root.boxing;
+        let click = !root.extending && root.near-start();
+        root.drag-cancel();
+        if root.marking {
+            if Markup.tool == 4 {
+                Markup.place-note(page, max(0, x), max(0, y));
+            } else if Markup.tool == 6 {
+                Markup.tool = 0;
+                Writing.begin(page, max(0, x), max(0, y));
+            } else if boxed && Markup.tool == 5 {
+                Redacting.add-area(page, root.from-x, root.from-y, x, y);
+            } else if boxed {
+                Markup.free(page, Markup.tool, root.from-x, root.from-y, x, y);
+            } else if Markup.tool == 5 {
+                Redacting.add-dragged();
+            } else {
+                Markup.mark-dragged(Markup.tool);
+            }
+        } else if click {
+            if !Markup.available || !Markup.pick(page, x, y) {
+                root.link-from-keys = false;
+                root.activate(page, x, y);
+            }
+        }
+    }
+
+    // Beyond the upper or lower edge the pages go on by themselves, faster further out: by so
+    // much in each millisecond, and never far at once when the computer is busy.
+    Timer {
+        interval: 16ms;
+        running: root.held && root.drag-moved
+            && ((root.drag-past < 0px && root.drag-high() - root.drag-top > 0.1px)
+                || (root.drag-past > 0px && root.drag-top - root.drag-low() > 0.1px));
+        triggered => {
+            let now = animation-tick();
+            let gone = root.edge-time == 0ms ? 16ms : clamp(now - root.edge-time, 0ms, 50ms);
+            root.edge-time = now;
+            let step = clamp(abs(root.drag-past / 1px) * 0.01, 0.06, 2.5) * (gone / 1ms) * 1px;
+            root.drag-scroll(root.drag-past < 0px ? step : -step);
+        }
+    }
+    Timer {
+        interval: 30ms;
+        running: root.dragging && root.drag-unsure;
+        triggered => {
+            root.drag-unsure = false;
+            root.drag-asks += 1;
+        }
+    }
+
     // Files are dragged over this place in the window. In the page grid they go between two pages,
     // and near its upper and lower edge it scrolls.
     public function drag-over(x: length, y: length) {
@@ -869,7 +1131,8 @@ export component WathaeqViewer inherits Rectangle {
         let wide = area.width - root.inspector-w;
         let count = root.organizer-cards.length;
         Dropping.page = -1;
-        if root.organize-mode && count > 0 && across >= 0 && across <= wide && down >= 0 && down <= area.height {
+        // The pages behind two files that are compared cannot be seen.
+        if root.organize-mode && !Comparing.open && count > 0 && across >= 0 && across <= wide && down >= 0 && down <= area.height {
             let start = root.rtl ? wide - across : across;
             let row = clamp(floor((down - root.grid-y - 48px) / (root.card-h + 24px)), 0,
                 ceil(count / root.grid-cols) - 1);
@@ -964,6 +1227,9 @@ export component WathaeqViewer inherits Rectangle {
     keys := FocusScope {
         width: 100%;
         height: 100%;
+        // A press on a page takes the keyboard. It goes when something else opens or the window
+        // is left, and the button may be let go there.
+        focus-lost => { root.drag-stop(); }
         changed has-focus => {
             if self.has-focus && root.pending-link-url == "" && !Typing.asking { Typing.place = 0; }
         }
@@ -1039,7 +1305,9 @@ export component WathaeqViewer inherits Rectangle {
             if e.modifiers.alt && !e.modifiers.control && !e.modifiers.meta
                 && (e.text == Key.LeftArrow || e.text == Key.RightArrow)
             {
+                root.keyed = true;
                 root.step-place(e.text == Key.RightArrow);
+                root.keyed = false;
                 return accept;
             }
             if e.modifiers.control && (e.text == "+" || e.text == "=") {
@@ -1099,19 +1367,27 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.text == Key.PageDown {
+                root.keyed = true;
                 root.turn(1);
+                root.keyed = false;
                 return accept;
             }
             if e.text == Key.PageUp {
+                root.keyed = true;
                 root.turn(-1);
+                root.keyed = false;
                 return accept;
             }
             if e.text == Key.Home {
+                root.keyed = true;
                 root.travel(0, 0, false);
+                root.keyed = false;
                 return accept;
             }
             if e.text == Key.End {
+                root.keyed = true;
                 root.travel(root.pages - 1, 0, false);
+                root.keyed = false;
                 return accept;
             }
             if e.text == Key.Escape {
@@ -1854,6 +2130,8 @@ export component WathaeqViewer inherits Rectangle {
             }
         }
 
+        if Waiting.text != "": WaitingBar { }
+
         // Error banner (when opening or rendering fails)
         if root.error-text != "": Rectangle {
             background: Tokens.err-bg;
@@ -1891,6 +2169,36 @@ export component WathaeqViewer inherits Rectangle {
                 }
             }
 
+            // Follows the pointer while a page is held. It lies behind the pages, which pass the
+            // press on to it, and unlike them it stays when they scroll away.
+            follow := TouchArea {
+                x: book.x;
+                y: book.y;
+                width: book.width;
+                height: book.height;
+                enabled: root.held && !root.organize-mode;
+                mouse-cursor: root.marking ? crosshair : default;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        // Another button ends the drag: Slint lets go of the mouse with any of
+                        // them. A second left press means that a release never came.
+                        if !root.handing { root.drag-stop(); }
+                        root.handing = false;
+                    } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                        root.drag-x = self.mouse-x;
+                        root.drag-y = self.mouse-y;
+                        root.drag-end();
+                    } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                        root.drag-stop();
+                    }
+                }
+                moved => { root.drag-to(self.mouse-x, self.mouse-y); }
+                scroll-event(e) => {
+                    root.drag-scroll(e.delta-y);
+                    return accept;
+                }
+            }
+
             // Main scrollable PDF canvas (Continuous or Single-Page — visible in Reader mode)
             book := ListView {
                 visible: !root.organize-mode;
@@ -1898,7 +2206,7 @@ export component WathaeqViewer inherits Rectangle {
                 width: max(0px, parent.width - root.sidebar-w - root.comments-w);
                 height: max(0px, parent.height - (pan-bar.visible ? pan-bar.height : 0px));
 
-                for row[i] in (root.single-page-mode ? min(1, root.pages) : PageLayout.rows(root.pages)): Rectangle {
+                for row[i] in (root.single-page-mode ? min(1, root.pages) : PageLayout.rows(root.pages)): strip := Rectangle {
                     // A row holds one page, or two side by side.
                     private property <int> row-idx: root.single-page-mode
                         ? PageLayout.row-of(max(0, min(root.pages - 1, root.current-page - 1))) : i;
@@ -1906,19 +2214,21 @@ export component WathaeqViewer inherits Rectangle {
                     height: root.row-height(self.first) * root.scale * 1px + root.gap;
                     width: book.width;
                     clip: true;
-                    // Middle of the row, moved when it is wider than the window.
-                    private property <length> wide: root.fit-width-ref * root.scale * 1px + PageLayout.spine;
-                    private property <length> middle: max(self.width, self.wide) / 2
-                        - pan.value * max(0px, self.wide - self.width);
+                    // Where the row begins in the view. The list can place it anew, so a drag
+                    // takes its place from here.
+                    private property <length> top: self.absolute-position.y - book.absolute-position.y;
+                    private property <int> asks: root.drag-asks;
+                    function tell() {
+                        root.drag-place(root.single-page-mode ? self.top
+                            : self.top + root.page-top(root.drag-page) - root.page-top(self.first));
+                    }
+                    changed top => { self.tell(); }
+                    changed asks => { self.tell(); }
 
                     // Elevated PDF sheet container
                     for side in PageLayout.count-of(row-idx, root.pages): sheet-frame := Rectangle {
                         private property <int> page-idx: first + side;
-                        x: !PageLayout.two
-                            ? max(0px, (parent.width - self.width) / 2)
-                                - pan.value * max(0px, self.width - parent.width)
-                            : PageLayout.on-right(page-idx) ? parent.middle + PageLayout.spine / 2
-                            : parent.middle - PageLayout.spine / 2 - self.width;
+                        x: root.sheet-left(page-idx);
                         y: root.gap / 2;
                         width: root.page-width(page-idx) * root.scale * 1px;
                         height: root.page-height(page-idx) * root.scale * 1px;
@@ -1987,11 +2297,11 @@ export component WathaeqViewer inherits Rectangle {
                             visible: !Signing.placed;
                         }
                         // The area being marked
-                        if hit.boxing: Rectangle {
-                            x: min(hit.down-x, hit.mouse-x);
-                            y: min(hit.down-y, hit.mouse-y);
-                            width: abs(hit.mouse-x - hit.down-x);
-                            height: abs(hit.mouse-y - hit.down-y);
+                        if root.dragging && root.boxing && root.drag-page == page-idx: Rectangle {
+                            x: min(root.from-x, root.to-x()) * root.scale * 1px;
+                            y: min(root.from-y, root.to-y()) * root.scale * 1px;
+                            width: abs(root.to-x() - root.from-x) * root.scale * 1px;
+                            height: abs(root.to-y() - root.from-y) * root.scale * 1px;
                             border-width: 1px;
                             border-color: Tokens.focus;
                             background: Markup.tool == 5 ? #00000099 : Markup.colors[Markup.chosen[Markup.tool]].with-alpha(0.4);
@@ -1999,72 +2309,41 @@ export component WathaeqViewer inherits Rectangle {
 
                         // Pointer interaction for selection & link clicks
                         hit := TouchArea {
-                            private property <bool> marking: Markup.tool > 0 && !root.update-installing;
-                            // Drawing a free area, because the drag began away from text.
-                            property <bool> boxing: false;
-                            mouse-cursor: self.marking ? crosshair : default;
-                            private property <bool> dragging: false;
-                            // Shift and a click select up to there.
-                            private property <bool> extending: false;
-                            property <length> down-x: 0px;
-                            property <length> down-y: 0px;
+                            // Turned off by its own press, it leaves the mouse to `follow`. A
+                            // finger stays here.
+                            enabled: !root.held;
+                            mouse-cursor: root.marking ? crosshair : default;
+                            function go-on() {
+                                root.drag-x = root.sheet-left(page-idx) + self.mouse-x;
+                                root.drag-y = strip.top + root.gap / 2 + self.mouse-y;
+                            }
+                            // A button is down here already. It holds the mouse, so another press
+                            // could not be passed on.
+                            private property <bool> down: false;
                             pointer-event(e) => {
+                                if e.kind == PointerEventKind.down {
+                                    if self.down { return; }
+                                    self.down = true;
+                                } else if e.kind != PointerEventKind.move {
+                                    self.down = false;
+                                }
                                 if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
-                                    keys.focus();
-                                    Forms.menu = false;
-                                    self.dragging = true;
-                                    self.down-x = self.mouse-x;
-                                    self.down-y = self.mouse-y;
-                                    self.extending = e.modifiers.shift && !self.marking;
-                                    root.current-page = page-idx + 1;
-                                    self.boxing = self.marking && Markup.tool != 4 && Markup.tool != 6
-                                        && !Markup.on-text(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
-                                    root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, self.extending);
-                                } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging {
-                                    self.dragging = false;
-                                    if self.marking {
-                                        if Markup.tool == 4 {
-                                            Markup.place-note(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
-                                        } else if Markup.tool == 6 {
-                                            Markup.tool = 0;
-                                            Writing.begin(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
-                                        } else if self.boxing {
-                                            self.boxing = false;
-                                            if Markup.tool == 5 {
-                                                Redacting.add-area(
-                                                    page-idx,
-                                                    self.down-x / 1px / root.scale, self.down-y / 1px / root.scale,
-                                                    self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale
-                                                );
-                                                return;
-                                            }
-                                            Markup.free(
-                                                page-idx, Markup.tool,
-                                                self.down-x / 1px / root.scale, self.down-y / 1px / root.scale,
-                                                self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale
-                                            );
-                                        } else if Markup.tool == 5 {
-                                            Redacting.add-dragged();
-                                        } else {
-                                            Markup.mark-dragged(Markup.tool);
-                                        }
-                                    } else if !self.extending && abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px {
-                                        if !Markup.available || !Markup.pick(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale) {
-                                            root.link-from-keys = false;
-                                            root.activate(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
-                                        }
-                                    }
+                                    root.drag-start(page-idx, self.mouse-x, self.mouse-y, strip.top, e.modifiers.shift);
+                                    root.handing = e.touch-finger-id == 0;
+                                    root.held = root.handing;
+                                } else if root.held || !root.dragging {
+                                    return;
+                                } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                                    self.go-on();
+                                    root.drag-end();
+                                } else if e.kind == PointerEventKind.cancel {
+                                    root.drag-stop();
                                 }
                             }
                             moved => {
-                                if self.dragging && !self.boxing && !(self.marking && (Markup.tool == 4 || Markup.tool == 6)) {
-                                    if self.mouse-y >= 0 && self.mouse-y <= self.height
-                                        && (!PageLayout.two || (self.mouse-x >= 0 && self.mouse-x <= self.width))
-                                    {
-                                        root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, true);
-                                    } else {
-                                        root.select-far(page-idx, self.mouse-x / 1px, self.mouse-y / 1px, root.scale, root.gap / 1px);
-                                    }
+                                if root.dragging && !root.held {
+                                    self.go-on();
+                                    root.drag-to(root.drag-x, root.drag-y);
                                 }
                             }
                         }
@@ -2606,6 +2885,7 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
                             pointer-event(e) => {
+                                Waiting.pointer(e.button, e.kind);
                                 if root.update-installing { return; }
                                 if e.kind == PointerEventKind.down {
                                     self.dragging = false;
@@ -2732,7 +3012,7 @@ export component WathaeqViewer inherits Rectangle {
                 }
             }
 
-            if Dropping.over: DropNote {
+            if Dropping.over && !Comparing.open: DropNote {
                 x: root.rtl ? root.inspector-w : 0px;
                 y: 0px;
                 width: parent.width - root.inspector-w;
@@ -3706,47 +3986,51 @@ export component WathaeqViewer inherits Rectangle {
             }
         }
 
-        // Bottom Status Bar (26px)
+        // Bottom Status Bar (26px, or as many lines as what it says needs)
         Rectangle {
             height: 1px;
             background: root.border-hairline;
         }
-        Rectangle {
-            height: 26px;
+        status-bar := Rectangle {
+            height: max(26px, status-words.preferred-height + 10px);
             background: root.bg-toolbar;
 
-            Across {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: parent.height;
-                padding-left: 12px;
-                padding-right: 12px;
-                alignment: space-between;
+            status-words := Text {
+                x: Tokens.rtl ? status-side.width + 24px : 12px;
+                y: (status-bar.height - self.height) / 2;
+                width: max(1px, status-bar.width - status-side.width - 36px);
+                height: self.preferred-height;
+                text: root.status != "" ? root.status : root.footer-meta;
+                font-size: 11px;
+                color: root.ink-secondary;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                vertical-alignment: center;
+                wrap: root.status != "" ? word-wrap : no-wrap;
+                overflow: root.status != "" ? clip : elide;
+            }
 
-                Text {
-                    text: root.status != "" ? root.status : root.footer-meta;
-                    font-size: 11px;
-                    color: root.ink-secondary;
-                    vertical-alignment: center;
+            status-side := Across {
+                x: Tokens.rtl ? 12px : status-bar.width - self.width - 12px;
+                y: (status-bar.height - self.height) / 2;
+                // Fixed, with room for any zoom: the height of the bar must not follow the zoom,
+                // because a zoom that fits the whole page follows the height.
+                width: 72px;
+                height: 26px;
+                alignment: end;
+                spacing: 6px;
+                // The safe mode is a state: an icon with a tooltip. The zoom is content.
+                if !Markup.available: StateIcon {
+                    cross-axis-self-alignment: center;
+                    state: StateKind.custom;
+                    icon: StateIcons.read-only;
+                    color: root.ink-muted;
+                    text: root.rtl ? "وثائق · قراءة آمنة" : "Wathaeq · Read-only safe mode";
                 }
-
-                Across {
-                    spacing: 6px;
-                    // The safe mode is a state: an icon with a tooltip. The zoom is content.
-                    if !Markup.available: StateIcon {
-                        cross-axis-self-alignment: center;
-                        state: StateKind.custom;
-                        icon: StateIcons.read-only;
-                        color: root.ink-muted;
-                        text: root.rtl ? "وثائق · قراءة آمنة" : "Wathaeq · Read-only safe mode";
-                    }
-                    Text {
-                        text: Math.round(root.scale * 100) + "%";
-                        font-size: 11px;
-                        color: root.ink-muted;
-                        vertical-alignment: center;
-                    }
+                Text {
+                    text: Math.round(root.scale * 100) + "%";
+                    font-size: 11px;
+                    color: root.ink-muted;
+                    vertical-alignment: center;
                 }
             }
         }
@@ -3760,5 +4044,9 @@ export component WathaeqViewer inherits Rectangle {
         paper: PageView.force ? -PageView.active : PageView.active;
         dpr: root.dpr;
         done => { keys.focus(); }
+    }
+    if Comparing.open && Dropping.over: DropNote {
+        width: 100%;
+        height: 100%;
     }
 }

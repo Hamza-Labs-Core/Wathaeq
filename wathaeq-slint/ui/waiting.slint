@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MPL-2.0
+// Files whose drive has not answered yet.
+import { Tokens, StateIcon, StateKind, AppIcons, IconLabelButton } from "@maktab-kit/kit.slint";
+import { Across } from "across.slint";
+
+export global Waiting {
+    // Which files are waited for, or nothing.
+    in property <string> text;
+    // The pointer is held down on a page or in the grid. No pages come in between.
+    in-out property <bool> held: false;
+    // The window lost the focus meanwhile, and then it may never hear of the end.
+    in-out property <bool> left;
+    // Where the pointer was seen last in the window.
+    in-out property <float> pointer-x;
+    in-out property <float> pointer-y;
+    // The pointer does something on a page. Other buttons do not end what the left one began. When
+    // the page is scrolled away meanwhile, only the window hears of the end.
+    public function pointer(button: PointerEventButton, kind: PointerEventKind) {
+        if button == PointerEventButton.left && kind == PointerEventKind.down {
+            self.held = true;
+        } else if kind == PointerEventKind.cancel
+            || (button == PointerEventButton.left && kind == PointerEventKind.up) {
+            self.held = false;
+        }
+    }
+    callback cancel();
+}
+
+export component WaitingBar inherits Rectangle {
+    background: Tokens.focus.with-alpha(Tokens.dark ? 0.14 : 0.1);
+    accessible-role: groupbox;
+    accessible-label: Waiting.text;
+    Across {
+        padding: 4px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        alignment: space-between;
+        StateIcon {
+            state: StateKind.custom;
+            icon: AppIcons.info;
+            color: Tokens.focus;
+            text: Tokens.rtl ? "انتظار القرص" : "Waiting for a drive";
+        }
+        Text {
+            horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+            horizontal-stretch: 1;
+            text: Waiting.text;
+            color: Tokens.ink;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        IconLabelButton {
+            icon: AppIcons.close;
+            label: Tokens.rtl ? "إلغاء" : "Cancel";
+            clicked => { Waiting.cancel(); }
+        }
+    }
+}

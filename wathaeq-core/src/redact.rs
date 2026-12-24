@@ -35,6 +35,7 @@ use crate::protect::Protection;
 use crate::writer::{
     checked_pdf_gen, convert_dict_preserving_refs, convert_maybe_ref_preserving,
     inspect_pdf_base_xref, IncrementalWriter, PdfBuilder, PdfVal, SaveMode, SaveOptions,
+    Written,
 };
 use crate::Error;
 use content::{balanced, look, overlap, packed, Eraser, Seen, State};
@@ -167,6 +168,8 @@ pub struct Redacted {
     pub counts: Counts,
     /// A picture or drawing that was removed is also used in another place, where it stays.
     pub elsewhere: bool,
+    /// Something could not be read to its end, so the file may hold content of deleted pages.
+    pub unclear: bool,
 }
 
 /// Why nothing was removed.
@@ -342,7 +345,8 @@ impl EditSession {
             Some(bytes) => (Document::open(bytes.clone(), limits)?, bytes),
             None => (changed, bytes),
         };
-        let bytes = EditSession::try_from_document(changed.into(), bytes)?.save_open(save)?;
+        let Written { bytes, unclear } =
+            EditSession::try_from_document(changed.into(), bytes)?.save_checked(save)?;
         let new = Document::open(bytes.clone(), limits)?;
         if new.page_count() != doc.page_count() {
             return Err(RedactError::Unsure(0));
@@ -379,6 +383,7 @@ impl EditSession {
             bytes,
             counts,
             elsewhere,
+            unclear,
         })
     }
 }

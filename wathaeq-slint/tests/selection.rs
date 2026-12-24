@@ -2,59 +2,18 @@
 //! Text selected over several pages: dragging on, the whole document, copying and marking it.
 mod common;
 
-use common::{on_ui_thread, settle, wait_until};
-use slint::{ComponentHandle, Model};
+use common::{
+    cropped, hold, let_go, line_at, move_to, on_ui_thread, pages, settle, wait_until, wheel,
+};
+use slint::{
+    platform::{Key, WindowEvent},
+    ComponentHandle, LogicalPosition, Model,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{Document, EditSession, Limits, SaveMode};
-use wathaeq_slint::{Markup, ReadAloud, ViewerWindow};
-
-/// Pages of 400 by 300 points with one line each, 40 points from the top. An empty string gives
-/// a page without text.
-fn pages(lines: &[&str]) -> Vec<u8> {
-    cropped(lines, "", "")
-}
-
-/// The same with `extra` for every page and `more` drawn on it.
-fn cropped(lines: &[&str], extra: &str, more: &str) -> Vec<u8> {
-    let kids: String = (0..lines.len())
-        .map(|i| format!("{} 0 R ", 4 + 2 * i))
-        .collect();
-    let mut bodies = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", lines.len()),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
-    ];
-    for (i, line) in lines.iter().enumerate() {
-        bodies.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] {extra} /Contents {} 0 R \
-             /Resources << /Font << /F1 3 0 R >> >> >>",
-            5 + 2 * i
-        ));
-        let data = if line.is_empty() {
-            more.to_string()
-        } else {
-            format!("BT /F1 20 Tf 40 250 Td ({line}) Tj ET {more}")
-        };
-        bodies.push(format!(
-            "<< /Length {} >>\nstream\n{data}\nendstream",
-            data.len()
-        ));
-    }
-    let mut out = String::from("%PDF-1.7\n");
-    let mut table = String::from("0000000000 65535 f \n");
-    for (i, body) in bodies.iter().enumerate() {
-        table += &format!("{:010} 00000 n \n", out.len());
-        out += &format!("{} 0 obj\n{body}\nendobj\n", i + 1);
-    }
-    let start = out.len();
-    let size = bodies.len() + 1;
-    out += &format!(
-        "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
-    );
-    out.into_bytes()
-}
+use wathaeq_slint::{Markup, PageLayout, ReadAloud, ViewerWindow};
 
 fn window(lines: &[&str]) -> (ViewerWindow, Rc<RefCell<String>>) {
     window_of(pages(lines))
@@ -343,5 +302,288 @@ fn a_highlight_over_two_pages_is_one_step_to_undo() {
         assert_eq!(marks.get_cards().row_count(), 0);
         ui.invoke_organize_redo();
         assert_eq!(marks.get_cards().row_count(), 2);
+    });
+}
+
+const LINES: [&str; 12] = [
+    "line a", "line b", "line c", "line d", "line e", "line f", "line g", "line h", "line i",
+    "line j", "line k", "line l",
+];
+
+/// Twelve pages at their own size, about two and a half of them in view.
+fn twelve() -> (ViewerWindow, Rc<RefCell<String>>) {
+    let (ui, copied) = window(&LINES);
+    ui.set_zoom(1.);
+    settle(ui.window());
+    (ui, copied)
+}
+
+#[test]
+fn the_wheel_scrolls_while_text_is_dragged_over() {
+    on_ui_thread(|| {
+        let (ui, copied) = twelve();
+        let (x, y) = line_at(&ui, LINES[0]);
+        let start = (x - 60., y);
+        hold(&ui, start);
+        move_to(&ui, (x + 100., y + 10.));
+        assert_eq!(shown(&ui)[..2], [1, 0]);
+
+        // The page it began on is long gone from the list, and the drag goes on.
+        wheel(&ui, (x + 100., y + 10.), -200., 10);
+        assert!(
+            (ui.get_scroll_y() + 2000.).abs() < 1.,
+            "{}",
+            ui.get_scroll_y()
+        );
+        assert_eq!(shown(&ui), [1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]);
+        // It follows the mouse there too, and back up.
+        move_to(&ui, (x + 100., y + 328.));
+        assert_eq!(shown(&ui), [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0]);
+        move_to(&ui, (x + 100., y + 10.));
+        wheel(&ui, (x + 100., y + 10.), 200., 8);
+        assert_eq!(shown(&ui), [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let_go(&ui, (x + 100., y + 10.));
+
+        // Now it is over: the mouse and the wheel change nothing that is selected.
+        move_to(&ui, (x + 100., y + 400.));
+        let before = ui.get_scroll_y();
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(x, y),
+            delta_x: 0.,
+            delta_y: -300.,
+        });
+        wait_until("the pages to scroll", || {
+            settle(ui.window());
+            ui.get_scroll_y() < before - 200.
+        });
+        ui.invoke_copy();
+        assert_eq!(*copied.borrow(), "line a\nline b");
+
+        // It ends at the last page and at the first.
+        let at = (x + 100., y + 100.);
+        hold(&ui, at);
+        wheel(&ui, at, -700., 12);
+        let end = ui.get_scroll_y();
+        assert!(end < -2800. && end > -3816., "{end}");
+        wheel(&ui, at, -700., 2);
+        assert!((ui.get_scroll_y() - end).abs() < 1.);
+        wheel(&ui, at, 700., 12);
+        assert!(ui.get_scroll_y().abs() < 0.5);
+        let_go(&ui, at);
+        // Pages can be pressed again.
+        hold(&ui, start);
+        move_to(&ui, (x + 100., y));
+        let_go(&ui, (x + 100., y));
+        ui.invoke_copy();
+        assert_eq!(*copied.borrow(), "line a");
+    });
+}
+
+#[test]
+fn a_drag_beyond_the_edge_scrolls_until_it_comes_back_or_ends() {
+    on_ui_thread(|| {
+        let (ui, _) = twelve();
+        let (x, y) = line_at(&ui, LINES[0]);
+        let still = |what: &str| {
+            settle(ui.window());
+            let before = ui.get_scroll_y();
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(150) {
+                settle(ui.window());
+            }
+            assert_eq!(ui.get_scroll_y(), before, "{what}");
+        };
+        // Holding still at the edge is no drag.
+        hold(&ui, (x - 60., y));
+        still("a press");
+        move_to(&ui, (x, 1100.));
+        wait_until("page six", || {
+            settle(ui.window());
+            shown(&ui)[5] == 1
+        });
+        assert_eq!(shown(&ui)[..6], [1; 6]);
+        move_to(&ui, (x, y + 100.));
+        still("back on the pages");
+        assert!(ui.get_scroll_y() < -300.);
+
+        move_to(&ui, (x, -300.));
+        wait_until("the first page", || {
+            settle(ui.window());
+            ui.get_scroll_y().abs() < 0.5
+        });
+        assert_eq!(shown(&ui)[1..], [0; 11]);
+
+        move_to(&ui, (x, 1100.));
+        wait_until("scrolling", || {
+            settle(ui.window());
+            ui.get_scroll_y() < -100.
+        });
+        let_go(&ui, (x, 1100.));
+        still("let go");
+    });
+}
+
+#[test]
+fn a_drag_with_a_highlight_tool_scrolls_and_an_area_stays_on_its_page() {
+    on_ui_thread(|| {
+        let (ui, _) = twelve();
+        let marks = ui.global::<Markup>();
+        marks.invoke_press(1);
+        assert_eq!(marks.get_tool(), 1);
+        let (x, y) = line_at(&ui, LINES[0]);
+        let at = (x + 100., y + 10.);
+        hold(&ui, (x - 10., y));
+        move_to(&ui, at);
+        wheel(&ui, at, -200., 5);
+        let_go(&ui, at);
+        let cards = marks.get_cards();
+        assert_eq!(cards.row_count(), 4);
+        assert_eq!(cards.row_data(3).unwrap().page, 3);
+
+        // On an empty part of the page.
+        ui.set_zoom(4.);
+        settle(ui.window());
+        ui.invoke_jump(0, 0.);
+        let (x, y) = line_at(&ui, LINES[0]);
+        assert_eq!(marks.get_tool(), 1);
+        let from = (x, y + 200.);
+        hold(&ui, from);
+        move_to(&ui, (x + 80., y + 220.));
+        wheel(&ui, (x + 80., y + 220.), -300., 8);
+        let down = -ui.get_scroll_y();
+        assert!(down > 100. && down < 1218. - 500., "{down}");
+        let_go(&ui, (x + 80., y + 220.));
+        let cards = marks.get_cards();
+        assert_eq!(cards.row_count(), 5);
+        let on_first = (0..5).filter(|i| cards.row_data(*i).unwrap().page == 0);
+        assert_eq!(on_first.count(), 2);
+    });
+}
+
+#[test]
+fn one_page_at_a_time_scrolls_only_the_page_that_is_shown() {
+    on_ui_thread(|| {
+        let (ui, _) = twelve();
+        ui.set_single_page_mode(true);
+        ui.set_zoom(4.);
+        let (x, y) = line_at(&ui, LINES[0]);
+        hold(&ui, (x - 250., y));
+        move_to(&ui, (x + 100., y + 50.));
+        wheel(&ui, (x + 100., y + 50.), -400., 12);
+        let down = -ui.get_scroll_y();
+        assert!(down > 100. && down < 1218. - 500., "{down}");
+        move_to(&ui, (x + 100., 1100.));
+        for _ in 0..20 {
+            settle(ui.window());
+        }
+        assert_eq!(ui.get_current_page(), 1);
+        assert_eq!(shown(&ui)[..2], [1, 0]);
+        let_go(&ui, (x + 100., 1100.));
+        assert!((ui.get_scroll_y() + down).abs() < 1.);
+    });
+}
+
+/// A click with Shift asks the page that is really there, so both ways must select the same.
+#[test]
+fn a_scrolled_drag_ends_where_a_click_with_shift_would() {
+    on_ui_thread(|| {
+        // Every third page is three times as tall.
+        let mut bytes = String::from_utf8(pages(&LINES)).unwrap();
+        let mut from = 0;
+        for i in 0..LINES.len() {
+            let at = from + bytes[from..].find("400 300]").unwrap();
+            if i % 3 == 1 {
+                bytes.replace_range(at..at + 8, "400 900]");
+            }
+            from = at + 8;
+        }
+        for (two, rtl, turn, zoom) in [
+            (false, false, 0, 1.),
+            (false, true, 0, 1.75),
+            (true, false, 0, 1.),
+            (true, true, 0, 0.8),
+            (true, true, 90, 1.),
+            (false, false, 270, 1.25),
+        ] {
+            let what = format!("two {two}, rtl {rtl}, turned {turn}, zoom {zoom}");
+            let (ui, _) = common::window(bytes.clone().into_bytes(), "Pages.pdf", rtl);
+            let copied = Rc::new(RefCell::new(String::new()));
+            let log = Rc::clone(&copied);
+            ui.on_copy_text(move |text| *log.borrow_mut() = text.into());
+            let layout = ui.global::<PageLayout>();
+            layout.set_two(two);
+            layout.set_from_right(rtl);
+            layout.invoke_changed_layout();
+            ui.set_rotation(turn);
+            ui.invoke_rotate_changed(turn);
+            ui.set_zoom(zoom);
+            let start = line_at(&ui, LINES[0]);
+            hold(&ui, start);
+            for step in 1..=6 {
+                wheel(&ui, start, -170., 3);
+                move_to(&ui, (start.0 + 5. * step as f32, start.1 + 60.));
+            }
+            let end = (start.0 + 30., start.1 + 60.);
+            let_go(&ui, end);
+            settle(ui.window());
+            ui.invoke_copy();
+            wait_until("the copied text", || !copied.borrow().is_empty());
+            let dragged = copied.take();
+            assert!(dragged.contains("line c"), "{what}: {dragged}");
+
+            let text: slint::SharedString = Key::Shift.into();
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            hold(&ui, end);
+            let_go(&ui, end);
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+            ui.invoke_copy();
+            wait_until("the copied text", || !copied.borrow().is_empty());
+            assert_eq!(copied.take(), dragged, "{what}");
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
+fn page_down_during_a_drag_selects_on_to_the_pointer() {
+    on_ui_thread(|| {
+        let (ui, _) = twelve();
+        let (x, y) = line_at(&ui, LINES[0]);
+        let at = (x + 100., y + 10.);
+        hold(&ui, (x - 60., y));
+        move_to(&ui, at);
+        for page in 1..=6 {
+            common::key(ui.window(), Key::PageDown);
+            assert_eq!(shown(&ui)[page - 1..page + 2], [1, 1, 0], "page {page}");
+            settle(ui.window());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        settle(ui.window());
+        assert_eq!(shown(&ui)[5..8], [1, 1, 0]);
+        let_go(&ui, at);
+    });
+}
+
+/// Far out the pages move 2.5 pixels in a millisecond, and never for more than 50 of them.
+#[test]
+fn the_edge_scrolls_by_the_time_that_went_by() {
+    on_ui_thread(|| {
+        let (ui, _) = twelve();
+        let (x, y) = line_at(&ui, LINES[0]);
+        let sleep = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        hold(&ui, (x - 60., y));
+        move_to(&ui, (x, 5000.));
+        wait_until("scrolling", || ui.get_scroll_y() < -1.);
+        // One step comes after each wait. A second one could begin while it is drawn.
+        for (wait, least) in [(30, 74.), (300, 124.), (30, 74.), (300, 124.)] {
+            let before = ui.get_scroll_y();
+            sleep(wait);
+            common::pump();
+            let step = before - ui.get_scroll_y();
+            assert!((least..=170.).contains(&step), "{step} after {wait} ms");
+        }
+        let_go(&ui, (x, 5000.));
     });
 }

@@ -2,7 +2,6 @@
 //! The files opened last, on the start page and in the command field. The list itself is the one
 //! that all Maktab apps share the code of; each app keeps its own on this computer.
 
-use super::tabs::opening;
 use super::{PaletteItem, RecentFiles, RecentGone, TabSet, ViewerWindow};
 use maktab_kit::recent::Shown;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -64,6 +63,16 @@ pub fn install_beside(
             win.global::<RecentFiles>().invoke_refresh();
         }
     }));
+}
+
+/// Said while a drive is asked for this file.
+fn opening(path: &Path, rtl: bool) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if rtl {
+        format!("يجري فتح \u{2068}{name}\u{2069}. قد يحتاج القرص إلى بعض الوقت.")
+    } else {
+        format!("Opening \u{2068}{name}\u{2069}. The drive can take a while.")
+    }
 }
 
 /// What is known about a file of the list.

@@ -90,9 +90,54 @@ pub fn window_event(
     drops: &Listener,
     event: &slint::winit_030::winit::event::WindowEvent,
 ) {
-    // Known before the fields lose the keys to the help window.
-    if let slint::winit_030::winit::event::WindowEvent::Focused(active) = event {
-        win.global::<crate::Typing>().set_active(*active);
+    use slint::winit_030::winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
+    let waiting = win.global::<crate::Waiting>();
+    let moved = |to: &slint::winit_030::winit::dpi::PhysicalPosition<f64>| {
+        let to = to.to_logical::<f32>(f64::from(win.window().scale_factor()));
+        waiting.set_pointer_x(to.x);
+        waiting.set_pointer_y(to.y);
+    };
+    // Pages say themselves that they are pressed. The buttons in the grid do not.
+    let pressed = || {
+        let (x, y) = (waiting.get_pointer_x(), waiting.get_pointer_y());
+        waiting.set_held(win.invoke_in_grid(x, y));
+    };
+    match event {
+        // Known before the fields lose the keys to the help window.
+        WindowEvent::Focused(active) => {
+            win.global::<crate::Typing>().set_active(*active);
+            if !active && waiting.get_held() {
+                waiting.set_left(true);
+            }
+        }
+        WindowEvent::CursorMoved { position, .. } => {
+            moved(position);
+            // Whoever comes back has let go of the button elsewhere.
+            if waiting.get_left() && win.global::<crate::Typing>().get_active() {
+                waiting.set_left(false);
+                waiting.set_held(false);
+            }
+        }
+        WindowEvent::MouseInput {
+            state,
+            button: MouseButton::Left,
+            ..
+        } => {
+            waiting.set_left(false);
+            match state {
+                ElementState::Pressed => pressed(),
+                ElementState::Released => waiting.set_held(false),
+            }
+        }
+        WindowEvent::Touch(touch) => match touch.phase {
+            TouchPhase::Started => {
+                moved(&touch.location);
+                pressed();
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => waiting.set_held(false),
+            TouchPhase::Moved => {}
+        },
+        _ => {}
     }
     drops.hear(event);
 }

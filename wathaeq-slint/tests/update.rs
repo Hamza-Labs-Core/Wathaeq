@@ -3,6 +3,8 @@
 //! self-updater in `ViewerWindow` (injected directly into the SINGLE production
 //! binding path — never binding a second updater).
 
+mod common;
+
 use i_slint_core::{
     accessibility::AccessibleStringProperty,
     input::{InternalKeyEvent, KeyEventType},
@@ -704,6 +706,59 @@ fn a_cancelled_question_keeps_the_update_for_later() {
         wait_until(Duration::from_secs(5), || !ui.window().is_visible());
         assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// The update stops once for the line about a save that could not read all of the file, and the
+/// next one goes through.
+#[test]
+fn what_a_save_could_not_read_stops_the_update_once() {
+    run_on_ui_thread(|| {
+        let dir = unique_test_dir("unread-save");
+        let backend = ScriptedBackend::new(
+            move |_, _, _| Ok(Some(sample_staged("0.2.0"))),
+            move |_, _| Ok(()),
+        );
+        // The text in the content of each page never ends.
+        let bytes = common::cropped(&["line a", "line b", "line c"], "", "(never closed");
+        let session = Session::open_with_limits(bytes, Limits::standalone(), "a.pdf".into());
+        let ui = window_editable_with_update_backend(
+            session.unwrap(),
+            false,
+            Some(dir.join("a.pdf")),
+            |_, _, _| Ok("Saved".into()),
+            |_, _| Ok(String::new()),
+            test_config(&dir),
+            false,
+            backend.clone(),
+        )
+        .unwrap();
+        ui.show().unwrap();
+        ui.window().set_size(LogicalSize::new(1200., 820.));
+        ui.invoke_check_updates();
+        let phase = |phase| wait_until(Duration::from_secs(5), || ui.get_update_phase() == phase);
+        phase(UpdatePhase::Available);
+        ui.set_save_compact(true);
+        ui.invoke_organize_delete_page(1);
+        assert!(ui.get_dirty());
+        let update = ui.global::<KitText>().get_update_now();
+        click(ui.window(), &update);
+        let question = ui.global::<CloseQuestion>();
+        wait_until(Duration::from_secs(5), || question.get_open());
+        question.invoke_answer(CloseAnswer::Save);
+        phase(UpdatePhase::Blocked);
+        assert!(ui.window().is_visible() && !ui.get_dirty() && !question.get_open());
+        let said = ui.get_status();
+        assert!(said.contains("Part of it couldn't be read"), "{said}");
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+
+        ui.invoke_check_updates();
+        phase(UpdatePhase::Available);
+        pump();
+        click(ui.window(), &update);
+        wait_until(Duration::from_secs(5), || !ui.window().is_visible());
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

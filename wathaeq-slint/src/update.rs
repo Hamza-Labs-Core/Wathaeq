@@ -929,6 +929,8 @@ struct UpdateRuntime {
     /// Typed words that don't fit their field when the question opened. Closing drops them.
     stuck: Cell<bool>,
     asked: RefCell<Option<Asked>>,
+    /// The person was shown that the update waits for the files of this window.
+    shown: Cell<bool>,
     asked_timer: slint::Timer,
     startup_timer: RefCell<Option<slint::Timer>>,
     recheck_timer: RefCell<Option<slint::Timer>>,
@@ -982,6 +984,7 @@ impl UpdateRuntime {
         match request {
             Request::Prepare(answer) => {
                 *self.asked.borrow_mut() = Some(Asked(answer));
+                self.shown.set(false);
                 self.consider();
                 if self.asked.borrow().is_some() {
                     let weak = Rc::downgrade(self);
@@ -1028,6 +1031,15 @@ impl UpdateRuntime {
             || ui.global::<Tabs>().get_saves_waiting() > 0
             || crate::print_window::busy(&ui)
         {
+            return;
+        }
+        if crate::waiting::holds_update(&ui) {
+            // The update can have been started in another window.
+            if !self.shown.replace(true) {
+                // Files wait behind the print window, and so does the way to cancel them.
+                crate::print_window::dismiss(&ui);
+                crate::close::raise(&ui);
+            }
             return;
         }
         // An idle print window makes room for the question.
@@ -1116,7 +1128,14 @@ impl UpdateRuntime {
                     ui.invoke_give_keys_back();
                 } else {
                     ui.global::<Typing>().set_place(0);
-                    self.consider();
+                    if ui.global::<CloseQuestion>().get_unread() {
+                        // There is something to read about the new file. The changes are saved,
+                        // so the next update is not held up by them.
+                        self.refuse_update();
+                        ui.invoke_give_keys_back();
+                    } else {
+                        self.consider();
+                    }
                 }
             }
         }
@@ -2168,6 +2187,7 @@ pub(crate) fn bind_window_updater_with_spawner(
         kept: RefCell::new(None),
         stuck: Cell::new(false),
         asked: RefCell::new(None),
+        shown: Cell::new(false),
         asked_timer: slint::Timer::default(),
         startup_timer: RefCell::new(None),
         recheck_timer: RefCell::new(None),

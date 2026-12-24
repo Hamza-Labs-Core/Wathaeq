@@ -2,21 +2,26 @@
 //! Files chosen in the dialog of the system or dropped on the window.
 mod common;
 
-use common::{click, find, key, on_ui_thread, settle, tap, type_text};
+use common::{click, find, key, on_ui_thread, sample_form, settle, tap, type_text, wait_until};
 use maktab_kit::drops::Drag;
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 use slint::{
     platform::{Key, WindowEvent},
     ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString,
 };
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use wathaeq_core::{EditSession, Limits};
+use wathaeq_slint::drives::{silence, stick};
 use wathaeq_slint::{
-    Attached, CloseQuestion, Comparing, Dropping, Markup, PrintState, Protecting, RecentFiles,
-    TabSet, Tabs, ViewerWindow, Writing,
+    Attached, Bookmarks, CloseAnswer, CloseQuestion, Comparing, DriveAnswer, Dropping, Forms,
+    Markup, PrintState, Protecting, RecentFiles, TabSet, Tabs, Typing, ViewerWindow, Waiting,
+    Writing,
 };
-#[cfg(feature = "winit")]
-use wathaeq_slint::Typing;
 
 struct Folder(PathBuf);
 impl Drop for Folder {
@@ -254,8 +259,12 @@ fn files_dropped_behind_a_question_are_left_alone() {
         ui.global::<Attached>().set_title("setup.exe".into());
         tabs.drag(Drag::Dropped(vec![new.clone()], there));
         ui.global::<Attached>().set_title("".into());
+        // The other file of a comparison needs its password.
         ui.global::<Comparing>().set_open(true);
+        ui.global::<Comparing>().set_locked(true);
         tabs.drag(Drag::Dropped(vec![new.clone()], there));
+        assert!(ui.global::<Comparing>().get_open());
+        ui.global::<Comparing>().set_locked(false);
         ui.global::<Comparing>().set_open(false);
         assert_eq!(words(&ui), ["one", "two"]);
         assert_eq!(titles(&ui), ["Book.pdf"]);
@@ -264,6 +273,780 @@ fn files_dropped_behind_a_question_are_left_alone() {
         tabs.drag(Drag::Dropped(vec![new], there));
         assert_eq!(words(&ui), ["one", "new", "two"]);
         assert!(ui.get_inline_edit_dirty());
+    });
+}
+
+#[test]
+fn files_dropped_on_a_comparison_end_it_and_open_as_tabs() {
+    on_ui_thread(|| {
+        let folder = Folder::new("comparison");
+        let (ui, tabs) = grid(&folder, false, &["one", "two"]);
+        let new = folder.pdf("new.pdf", &["new"]);
+        let there = Some(before(&ui, 2));
+        let comparing = ui.global::<Comparing>();
+        comparing.set_open(true);
+        settle(ui.window());
+        // The pages behind it take no files.
+        for at in [there, None] {
+            tabs.drag(Drag::Over(at));
+            settle(ui.window());
+            assert_eq!(ui.global::<Dropping>().get_page(), -1);
+            assert!(find(ui.window(), "Drop the files to open them").is_some());
+        }
+        tabs.drag(Drag::Dropped(vec![new], there));
+        assert!(!comparing.get_open());
+        assert_eq!(titles(&ui), ["Book.pdf", "new.pdf"]);
+        assert_eq!(words(&ui), ["new"]);
+        // What is wrong with a file can be seen, and so can the file that shows already.
+        comparing.set_open(true);
+        tabs.drag(Drag::Dropped(vec![folder.file("Bad.pdf", b"nothing")], there));
+        assert!(!comparing.get_open() && !ui.get_error_text().is_empty());
+        comparing.set_open(true);
+        tabs.drag(Drag::Dropped(vec![folder.0.join("new.pdf")], there));
+        assert!(!comparing.get_open());
+        assert_eq!(titles(&ui).len(), 2);
+    });
+}
+
+/// The line about files whose drive has not answered.
+fn waiting(ui: &ViewerWindow) -> String {
+    ui.global::<Waiting>().get_text().into()
+}
+
+/// Let the window go on for a while in which nothing may happen.
+fn pass(time: u64) {
+    let start = Instant::now();
+    wait_until("time", || start.elapsed() > Duration::from_millis(time));
+}
+
+/// Files whose names begin with "Slow" are on a drive that answers once this is set.
+fn slow_drive(tabs: &TabSet) -> Arc<AtomicBool> {
+    let awake = Arc::<AtomicBool>::default();
+    let flag = Arc::clone(&awake);
+    tabs.set_drives(move |path| {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        while name.starts_with("Slow") && !flag.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        DriveAnswer {
+            real: path.canonicalize().ok(),
+            ..DriveAnswer::default()
+        }
+    });
+    awake
+}
+
+#[test]
+fn several_files_of_a_slow_drive_hold_up_the_window_once() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let folder = Folder::new(if rtl { "slow-ar" } else { "slow" });
+            let (ui, tabs, _, _) = common::tabbed(rtl);
+            let awake = slow_drive(&tabs);
+            let slow: Vec<_> = (0..8)
+                .map(|i| folder.pdf(&format!("Slow{i}.pdf"), &["slow"]))
+                .collect();
+            let mut files = vec![
+                folder.pdf("Near.pdf", &["near"]),
+                folder.file("Broken.pdf", b"not a document"),
+            ];
+            files.extend(slow);
+            let start = Instant::now();
+            tabs.drag(Drag::Dropped(files, None));
+            // One after the other they would take two seconds.
+            assert!(start.elapsed() < Duration::from_millis(1500));
+            assert_eq!(titles(&ui), ["Near.pdf"]);
+            assert!(ui.get_error_text().contains("Broken.pdf"));
+            assert!(waiting(&ui).contains('8'), "{}", waiting(&ui));
+
+            awake.store(true, Ordering::SeqCst);
+            wait_until("tabs", || titles(&ui).len() == 9);
+            wait_until("last file", || words(&ui) == ["slow"]);
+            let current = ui.global::<Tabs>().get_current() as usize;
+            assert_eq!(titles(&ui)[current], "Slow7.pdf");
+            // The broken one is still named.
+            assert!(ui.get_error_text().contains("Broken.pdf"));
+            assert_eq!(waiting(&ui), "");
+        }
+    });
+}
+
+#[test]
+fn a_slow_file_does_not_show_over_a_question_that_was_asked_meanwhile() {
+    on_ui_thread(|| {
+        let folder = Folder::new("meanwhile");
+        let slow = [
+            folder.pdf("Slow1.pdf", &["slow"]),
+            folder.pdf("Slow2.pdf", &["slow"]),
+        ];
+        let ask = |ui: &ViewerWindow, which: usize, on: bool| match which {
+            0 => ui.global::<Comparing>().set_open(on),
+            1 => ui.global::<CloseQuestion>().set_open(on),
+            _ => {
+                let title = if on { "setup.exe" } else { "" };
+                ui.global::<Attached>().set_title(title.into());
+            }
+        };
+        let asks = |ui: &ViewerWindow, which: usize| match which {
+            0 => ui.global::<Comparing>().get_open(),
+            1 => ui.global::<CloseQuestion>().get_open(),
+            _ => !ui.global::<Attached>().get_title().is_empty(),
+        };
+        for which in 0..3 {
+            // Chosen alone, and with others.
+            for count in 1..=2 {
+                let (ui, tabs, _, _) = common::tabbed(false);
+                tabs.open(folder.pdf("Near.pdf", &["near"]));
+                let awake = slow_drive(&tabs);
+                tabs.open_all(slow[..count].to_vec());
+                ask(&ui, which, true);
+                awake.store(true, Ordering::SeqCst);
+                wait_until("tabs", || titles(&ui).len() == 1 + count);
+                assert!(asks(&ui, which), "{which}");
+                assert_eq!(ui.global::<Tabs>().get_current(), 0);
+                assert_eq!(waiting(&ui), "");
+                ask(&ui, which, false);
+                assert_eq!(words(&ui), ["near"]);
+                tabs.select(1);
+                wait_until("file", || words(&ui) == ["slow"]);
+                assert_eq!(ui.get_error_text(), "");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_slow_file_does_not_take_a_password_that_is_being_typed() {
+    on_ui_thread(|| {
+        let folder = Folder::new("slow-password");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        let awake = slow_drive(&tabs);
+        tabs.open(folder.pdf("Slow.pdf", &["slow"]));
+        ui.set_password_required(true);
+        settle(ui.window());
+        click(ui.window(), "Password");
+        type_text(ui.window(), "ab");
+        settle(ui.window());
+        awake.store(true, Ordering::SeqCst);
+        wait_until("tab", || titles(&ui) == ["Slow.pdf"]);
+        assert!(ui.get_password_started());
+        assert_eq!(ui.global::<Tabs>().get_current(), -1);
+    });
+}
+
+#[test]
+fn files_of_a_slow_drive_go_between_the_pages_once_it_answers() {
+    on_ui_thread(|| {
+        let folder = Folder::new("slow-pages");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = [
+            folder.pdf("far/a.pdf", &["first"]),
+            folder.pdf("far/b.pdf", &["second"]),
+        ];
+        let near = folder.pdf("near.pdf", &["near"]);
+        let (ui, tabs) = grid(&folder, false, &["one", "two"]);
+        let there = Some(before(&ui, 2));
+        let drop_slow = || {
+            settle(ui.window());
+            let start = Instant::now();
+            tabs.drag(Drag::Dropped(slow.to_vec(), there));
+            assert!(start.elapsed() < Duration::from_millis(1500));
+            assert!(waiting(&ui).contains("2 files"), "{}", waiting(&ui));
+        };
+        let undo = || {
+            ui.invoke_organize_undo();
+            settle(ui.window());
+            assert_eq!(words(&ui), ["one", "two"]);
+        };
+        let all = ["one", "first", "second", "two"];
+
+        let gone = silence(&far);
+        drop_slow();
+        assert_eq!(ui.get_pages(), 2);
+        drop(gone);
+        wait_until("pages", || ui.get_pages() == 4);
+        assert_eq!(words(&ui), all);
+        assert_eq!(ui.get_error_text(), "");
+        assert_eq!(waiting(&ui), "");
+        undo();
+
+        // A question has to be answered first.
+        let gone = silence(&far);
+        drop_slow();
+        ui.global::<CloseQuestion>().set_open(true);
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 2);
+        assert!(waiting(&ui).contains("ready"));
+        ui.global::<CloseQuestion>().set_open(false);
+        wait_until("pages after the question", || ui.get_pages() == 4);
+        undo();
+
+        // Behind a comparison they wait too.
+        let gone = silence(&far);
+        drop_slow();
+        ui.global::<Comparing>().set_open(true);
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 2);
+        ui.global::<Comparing>().set_open(false);
+        wait_until("pages after the comparison", || ui.get_pages() == 4);
+        undo();
+
+        // Others come first, and the place moves along with its page.
+        let gone = silence(&far);
+        drop_slow();
+        tabs.add_files(vec![near.clone()], "", Some(0));
+        assert_eq!(ui.get_pages(), 3);
+        // The same place: what was chosen first stays first.
+        tabs.add_files(vec![near.clone()], "", Some(2));
+        // The same files again count once.
+        tabs.add_files(slow.to_vec(), "", Some(2));
+        assert!(waiting(&ui).contains("2 files"), "{}", waiting(&ui));
+        drop(gone);
+        wait_until("both", || ui.get_pages() == 6);
+        pass(300);
+        let both = ["near", "one", "first", "second", "near", "two"];
+        assert_eq!(words(&ui), both);
+        ui.invoke_organize_undo();
+        ui.invoke_organize_undo();
+        undo();
+
+        // The pages are others by now, so nobody knows where these would go.
+        let gone = silence(&far);
+        drop_slow();
+        tabs.add_files(vec![near.clone()], "", Some(0));
+        ui.invoke_organize_undo();
+        assert_eq!(ui.get_pages(), 2);
+        drop(gone);
+        wait_until("line", || {
+            ui.get_error_text().contains("the document changed")
+        });
+        assert_eq!(words(&ui), ["one", "two"]);
+
+        // The merge list takes them all the same.
+        let gone = silence(&far);
+        tabs.add_files(slow.to_vec(), "", None);
+        tabs.add_files(vec![near.clone()], "", Some(0));
+        drop(gone);
+        wait_until("list", || ui.get_merge_sources().row_count() == 2);
+        assert_eq!(ui.get_error_text(), "");
+        undo();
+
+        // The same document shows again.
+        tabs.open(near);
+        tabs.select(0);
+        let gone = silence(&far);
+        drop_slow();
+        tabs.select(1);
+        // The line stays, whatever shows.
+        ui.set_status("Something else".into());
+        assert!(waiting(&ui).contains("2 files"));
+        tabs.select(0);
+        assert!(waiting(&ui).contains("2 files"));
+        drop(gone);
+        wait_until("pages after coming back", || ui.get_pages() == 4);
+        undo();
+
+        // Another one shows.
+        let gone = silence(&far);
+        drop_slow();
+        tabs.select(1);
+        drop(gone);
+        wait_until("line about the other file", || {
+            ui.get_error_text().contains("no longer showing")
+        });
+        assert_eq!(words(&ui), ["near"]);
+        tabs.select(0);
+        assert_eq!(words(&ui), ["one", "two"]);
+    });
+}
+
+#[test]
+fn a_wait_can_be_cancelled_and_comes_to_an_end() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let folder = Folder::new(if rtl { "end-ar" } else { "end" });
+            let far = folder.0.join("far");
+            std::fs::create_dir(&far).unwrap();
+            let slow = folder.pdf("far/a.pdf", &["slow"]);
+            let (ui, tabs) = grid(&folder, rtl, &["one", "two"]);
+
+            let gone = silence(&far);
+            tabs.add_files(vec![slow.clone()], "", Some(1));
+            settle(ui.window());
+            assert!(waiting(&ui).contains("a.pdf"));
+            click(ui.window(), if rtl { "إلغاء" } else { "Cancel" });
+            assert_eq!(waiting(&ui), "");
+            drop(gone);
+            pass(500);
+            assert_eq!((ui.get_pages(), ui.get_error_text()), (2, "".into()));
+
+            // The drive never answers. What it says later is not wanted any more.
+            let gone = silence(&far);
+            tabs.add_files(vec![slow.clone()], "", Some(1));
+            tabs.add_files(vec![slow.clone()], "", None);
+            wait_until("end of the wait", || waiting(&ui).is_empty());
+            let said = ui.get_error_text();
+            assert!(said.contains(if rtl { "لا يستجيب" } else { "does not answer" }), "{said}");
+            drop(gone);
+            pass(500);
+            assert_eq!(ui.get_pages(), 2);
+            assert_eq!(ui.get_merge_sources().row_count(), 0);
+            ui.set_error_text("".into());
+
+            // The same for a file that opens.
+            let awake = slow_drive(&tabs);
+            let file = folder.pdf("Slow.pdf", &["slow"]);
+            tabs.open(file.clone());
+            assert!(waiting(&ui).contains("Slow.pdf"));
+            ui.global::<Waiting>().invoke_cancel();
+            assert_eq!(waiting(&ui), "");
+            tabs.open(file);
+            wait_until("end of the second wait", || waiting(&ui).is_empty());
+            assert!(ui.get_error_text().contains("Slow.pdf"));
+            awake.store(true, Ordering::SeqCst);
+            pass(500);
+            assert_eq!(titles(&ui), ["Book.pdf"]);
+
+            // A document that is closed misses nothing.
+            ui.set_error_text("".into());
+            let gone = silence(&far);
+            tabs.add_files(vec![slow], "", Some(1));
+            tabs.close(0);
+            wait_until("closed document", || waiting(&ui).is_empty());
+            drop(gone);
+            pass(300);
+            assert_eq!(ui.get_error_text(), "");
+        }
+    });
+}
+
+#[test]
+fn pages_come_after_what_is_being_written() {
+    on_ui_thread(|| {
+        let folder = Folder::new("written");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = folder.pdf("far/a.pdf", &["slow"]);
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(folder.pdf("Book.pdf", &["one", "two"]));
+        ui.global::<Markup>().set_open(true);
+        settle(ui.window());
+
+        // Words on the page.
+        let gone = silence(&far);
+        tabs.add_files(vec![slow.clone()], "", Some(1));
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(0, 50., 100.);
+        typing.set_draft("Hal".into());
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 2);
+        assert!(typing.get_open() && typing.get_draft() == "Hal");
+        assert!(waiting(&ui).contains("ready"));
+        typing.set_draft("Half".into());
+        typing.invoke_finish(false);
+        wait_until("page after the words", || ui.get_pages() == 3);
+        assert_eq!(ui.get_error_text(), "");
+        ui.invoke_organize_undo();
+        settle(ui.window());
+
+        // The name of a title.
+        let gone = silence(&far);
+        tabs.add_files(vec![slow], "", Some(1));
+        let titles = ui.global::<Bookmarks>();
+        titles.invoke_add(0, 0.0);
+        titles.set_draft("Chap".into());
+        assert!(titles.get_editing() >= 0);
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 2);
+        assert!(titles.get_editing() >= 0 && titles.get_draft() == "Chap");
+        titles.set_draft("Chapter".into());
+        titles.invoke_settle(true);
+        wait_until("page after the name", || ui.get_pages() == 3);
+    });
+}
+
+#[test]
+fn pages_wait_for_the_text_of_a_comment_and_for_a_form_field() {
+    on_ui_thread(|| {
+        let folder = Folder::new("fields");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = folder.pdf("far/a.pdf", &["slow"]);
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(folder.file("Form.pdf", &sample_form::after(false, 0, 1)));
+        settle(ui.window());
+
+        let gone = silence(&far);
+        tabs.add_files(vec![slow.clone()], "", Some(0));
+        // The text of a comment has the keys.
+        ui.global::<Typing>().set_place(2);
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 2);
+        assert!(waiting(&ui).contains("ready"));
+        ui.global::<Typing>().set_place(0);
+        wait_until("page after the comment", || ui.get_pages() == 3);
+        ui.invoke_organize_undo();
+        settle(ui.window());
+
+        let gone = silence(&far);
+        tabs.add_files(vec![slow], "", Some(0));
+        let forms = ui.global::<Forms>();
+        let label = sample_form::words(false).name;
+        let boxes = forms.invoke_boxes(1, forms.get_version());
+        let place = boxes.iter().find(|b| b.label == label).unwrap().place;
+        forms.invoke_focus(place);
+        forms.set_draft("Sara".into());
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 2);
+        assert_eq!((forms.get_focused(), forms.get_draft()), (place, "Sara".into()));
+        assert!(forms.invoke_commit());
+        forms.invoke_leave(place);
+        wait_until("page after the field", || ui.get_pages() == 3);
+        // The words are in their field, on the page behind it.
+        let boxes = forms.invoke_boxes(2, forms.get_version());
+        assert!(boxes.iter().any(|b| b.label == label && b.text == "Sara"));
+        assert_eq!(ui.get_error_text(), "");
+    });
+}
+
+#[test]
+fn a_selected_page_stays_selected_when_others_come() {
+    on_ui_thread(|| {
+        let folder = Folder::new("selected");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = folder.pdf("far/a.pdf", &["slow"]);
+        let (ui, tabs) = grid(&folder, false, &["one", "two", "three"]);
+        let selected = |ui: &ViewerWindow| -> Vec<i32> {
+            let cards = ui.get_organizer_cards();
+            let cards = cards.iter().filter(|card| card.selected);
+            cards.map(|card| card.page_index).collect()
+        };
+        ui.invoke_toggle_page_select(1, false, false);
+        assert_eq!(selected(&ui), [1]);
+
+        let gone = silence(&far);
+        tabs.add_files(vec![slow.clone()], "", Some(0));
+        drop(gone);
+        wait_until("page", || ui.get_pages() == 4);
+        assert_eq!(selected(&ui), [2]);
+        ui.invoke_organize_undo();
+        settle(ui.window());
+        assert_eq!(selected(&ui), [1]);
+        ui.invoke_organize_redo();
+        settle(ui.window());
+        assert_eq!((ui.get_pages(), selected(&ui)), (4, vec![2]));
+        ui.invoke_organize_undo();
+        settle(ui.window());
+        assert_eq!(selected(&ui), [1]);
+        // Files that come at once do the same.
+        tabs.add_files(vec![slow.clone()], "", Some(0));
+        settle(ui.window());
+        assert_eq!(selected(&ui), [2]);
+        ui.invoke_organize_delete();
+        settle(ui.window());
+        assert_eq!(words(&ui), ["slow", "one", "three"]);
+
+        // While a page is dragged none come in between.
+        let gone = silence(&far);
+        tabs.add_files(vec![slow], "", Some(0));
+        ui.set_organize_mode(true);
+        settle(ui.window());
+        let gap = before(&ui, 2);
+        let position = LogicalPosition::new(gap.x + 94., gap.y + 60.);
+        let button = slint::platform::PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 3);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        wait_until("page after the drag", || ui.get_pages() == 4);
+    });
+}
+
+/// The native events of the pointer, which reach the window before anything in it.
+#[cfg(feature = "winit")]
+struct Pointer<'a>(&'a ViewerWindow, maktab_kit::drops::Listener);
+
+#[cfg(feature = "winit")]
+impl<'a> Pointer<'a> {
+    fn new(ui: &'a ViewerWindow) -> Self {
+        Self(ui, maktab_kit::drops::Listener::new(ui, |_, _| {}))
+    }
+
+    fn hear(&self, event: slint::winit_030::winit::event::WindowEvent) {
+        wathaeq_slint::window_event(self.0, &self.1, &event);
+    }
+
+    fn go(&self, position: LogicalPosition) {
+        use slint::winit_030::winit::{dpi, event};
+        let to = dpi::LogicalPosition::new(position.x, position.y);
+        self.hear(event::WindowEvent::CursorMoved {
+            device_id: event::DeviceId::dummy(),
+            position: to.to_physical(f64::from(self.0.window().scale_factor())),
+        });
+        let moved = WindowEvent::PointerMoved { position };
+        self.0.window().dispatch_event(moved);
+    }
+
+    fn button(&self, position: LogicalPosition, right: bool, down: bool) {
+        use slint::platform::PointerEventButton;
+        use slint::winit_030::winit::event;
+        self.hear(event::WindowEvent::MouseInput {
+            device_id: event::DeviceId::dummy(),
+            state: if down {
+                event::ElementState::Pressed
+            } else {
+                event::ElementState::Released
+            },
+            button: if right {
+                event::MouseButton::Right
+            } else {
+                event::MouseButton::Left
+            },
+        });
+        let button = if right {
+            PointerEventButton::Right
+        } else {
+            PointerEventButton::Left
+        };
+        self.0.window().dispatch_event(if down {
+            WindowEvent::PointerPressed { position, button }
+        } else {
+            WindowEvent::PointerReleased { position, button }
+        });
+    }
+}
+
+#[cfg(feature = "winit")]
+#[test]
+fn pages_wait_as_long_as_the_left_button_is_down_and_no_longer() {
+    on_ui_thread(|| {
+        let folder = Folder::new("button");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = folder.pdf("far/a.pdf", &["slow"]);
+        let (ui, tabs) = grid(&folder, false, &["page"; 30]);
+        let pointer = Pointer::new(&ui);
+        let late = || {
+            let gone = silence(&far);
+            tabs.add_files(vec![slow.clone()], "", Some(0));
+            gone
+        };
+        let stays = |pages: i32| {
+            pass(600);
+            assert_eq!(ui.get_pages(), pages);
+            assert!(waiting(&ui).contains("ready"));
+        };
+
+        // On the buttons of a card, which are not part of the card itself.
+        for name in ["Rotate page 2 90° CW", "Select page 2"] {
+            let gone = late();
+            settle(ui.window());
+            // The line about the files moves the grid down.
+            let (x, y) = find(ui.window(), name).unwrap();
+            let at = LogicalPosition::new(x, y);
+            pointer.go(at);
+            pointer.button(at, false, true);
+            drop(gone);
+            stays(30);
+            // Away from the button, so that nothing is clicked.
+            let gap = before(&ui, 2);
+            pointer.go(gap);
+            pointer.button(gap, false, false);
+            wait_until("page after the button", || {
+                assert_eq!(ui.get_error_text(), "", "{name}");
+                ui.get_pages() == 31
+            });
+            ui.invoke_organize_undo();
+            settle(ui.window());
+        }
+
+        // Another button ends what the left one began on a page, so nothing is in the way then.
+        ui.set_organize_mode(false);
+        settle(ui.window());
+        let held = || ui.global::<Waiting>().get_held();
+        let mut places = (0..20).map(|i| LogicalPosition::new(750., 250. + 20. * i as f32));
+        let on_page = places.find(|at| {
+            pointer.button(*at, false, true);
+            let on_page = held();
+            pointer.button(*at, false, false);
+            on_page
+        });
+        let at = on_page.unwrap();
+        assert!(!held());
+        let gone = late();
+        pointer.go(at);
+        pointer.button(at, false, true);
+        assert!(held());
+        pointer.button(at, true, true);
+        assert!(!held());
+        drop(gone);
+        wait_until("page after the other button", || ui.get_pages() == 31);
+        pointer.button(at, true, false);
+        pointer.button(at, false, false);
+        ui.invoke_organize_undo();
+        settle(ui.window());
+
+        // The pressed page is far away when the button goes up.
+        ui.set_scroll_y(0.);
+        settle(ui.window());
+        pointer.button(at, false, true);
+        assert!(held());
+        let gone = late();
+        ui.set_scroll_y(-9000.);
+        settle(ui.window());
+        drop(gone);
+        stays(30);
+        pointer.button(at, false, false);
+        wait_until("page after the scroll", || ui.get_pages() == 31);
+        ui.invoke_organize_undo();
+        settle(ui.window());
+
+        // Or its card is deleted.
+        ui.set_organize_mode(true);
+        settle(ui.window());
+        let gap = before(&ui, 1);
+        let card = LogicalPosition::new(gap.x + 94., gap.y + 60.);
+        pointer.go(card);
+        pointer.button(card, false, true);
+        ui.invoke_organize_delete_page(0);
+        settle(ui.window());
+        pointer.button(card, false, false);
+        drop(late());
+        wait_until("page after the deleted one", || ui.get_pages() == 30);
+
+        // The button goes up in another window, and this one never hears of it.
+        use slint::winit_030::winit::event::WindowEvent as Native;
+        pointer.go(card);
+        pointer.button(card, false, true);
+        let gone = late();
+        pointer.hear(Native::Focused(false));
+        pointer.go(gap);
+        drop(gone);
+        stays(30);
+        pointer.hear(Native::Focused(true));
+        assert!(held());
+        pointer.go(card);
+        wait_until("page after the focus", || ui.get_pages() == 31);
+    });
+}
+
+#[test]
+fn closing_with_files_on_the_way_says_that_they_will_be_missing() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let folder = Folder::new(if rtl { "leave-ar" } else { "leave" });
+            let far = folder.0.join("far");
+            std::fs::create_dir(&far).unwrap();
+            let slow = folder.pdf("far/a.pdf", &["slow"]);
+            let (ui, tabs) = grid(&folder, rtl, &["one", "two"]);
+            ui.invoke_organize_rotate_page(0, 90);
+            let line = if rtl { "قيد الانتظار" } else { "still to come" };
+            let question = ui.global::<CloseQuestion>();
+            let ask = || {
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                settle(ui.window());
+                assert!(question.get_open());
+                question.get_warning().contains(line)
+            };
+            assert!(!ask());
+            question.invoke_answer(CloseAnswer::Cancel);
+            let gone = silence(&far);
+            tabs.add_files(vec![slow], "", Some(0));
+            assert!(ask());
+            // Nothing comes in behind the question.
+            drop(gone);
+            pass(600);
+            assert!(question.get_open());
+            assert_eq!(ui.get_pages(), 2);
+            question.invoke_answer(CloseAnswer::Cancel);
+            wait_until("the late page", || ui.get_pages() == 3);
+            assert!(!question.get_open());
+        }
+    });
+}
+
+#[test]
+fn a_drive_that_stops_in_the_middle_of_a_file_is_given_up() {
+    on_ui_thread(|| {
+        let folder = Folder::new("stuck");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = folder.pdf("far/a.pdf", &["slow"]);
+        let (ui, tabs) = grid(&folder, false, &["one", "two"]);
+        let stuck = stick(&far);
+        tabs.add_files(vec![slow.clone()], "", Some(1));
+        assert!(waiting(&ui).contains("a.pdf"));
+        wait_until("end of the wait", || waiting(&ui).is_empty());
+        let said = ui.get_error_text();
+        assert!(said.contains("does not answer"), "{said}");
+
+        // The same file right after Cancel is waited for again.
+        tabs.add_files(vec![slow.clone()], "", Some(1));
+        assert!(waiting(&ui).contains("a.pdf"));
+        ui.global::<Waiting>().invoke_cancel();
+        assert_eq!(waiting(&ui), "");
+        tabs.add_files(vec![slow], "", Some(1));
+        assert!(waiting(&ui).contains("a.pdf"));
+        drop(stuck);
+        wait_until("page", || ui.get_pages() == 3);
+        pass(300);
+        assert_eq!(words(&ui), ["one", "slow", "two"]);
+    });
+}
+
+#[test]
+fn files_whose_turn_comes_late_on_a_slow_drive_open_too() {
+    on_ui_thread(|| {
+        let folder = Folder::new("turns");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        // Four at a time, so the last ones are asked for after more than the two seconds that a
+        // drive has here.
+        tabs.set_drives(|path| {
+            std::thread::sleep(Duration::from_millis(800));
+            DriveAnswer {
+                real: path.canonicalize().ok(),
+                ..DriveAnswer::default()
+            }
+        });
+        let files: Vec<_> = (0..16)
+            .map(|i| folder.pdf(&format!("F{i}.pdf"), &["page"]))
+            .collect();
+        tabs.open_all(files);
+        wait_until("all files", || titles(&ui).len() == 16);
+        assert_eq!(ui.get_error_text(), "");
+        assert_eq!(waiting(&ui), "");
+    });
+}
+
+#[test]
+fn a_tab_that_was_clicked_shows_after_the_comparison() {
+    on_ui_thread(|| {
+        let folder = Folder::new("clicked");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(folder.pdf("Near.pdf", &["near"]));
+        let awake = slow_drive(&tabs);
+        tabs.restore(vec![folder.pdf("Slow.pdf", &["slow"])], 0);
+        tabs.select(1);
+        assert!(waiting(&ui).contains("Slow.pdf"));
+        ui.global::<Comparing>().set_open(true);
+        awake.store(true, Ordering::SeqCst);
+        pass(600);
+        assert!(ui.global::<Comparing>().get_open());
+        assert_eq!(ui.global::<Tabs>().get_current(), 0);
+        ui.global::<Comparing>().set_open(false);
+        wait_until("tab", || ui.global::<Tabs>().get_current() == 1);
+        assert_eq!(words(&ui), ["slow"]);
     });
 }
 

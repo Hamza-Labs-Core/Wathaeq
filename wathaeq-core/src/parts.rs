@@ -4,7 +4,7 @@
 
 use crate::document::Document;
 use crate::error::{Error, Result};
-use crate::pages::{extract_pages, parse_page_list_ordered};
+use crate::pages::{extract_pages_checked, parse_page_list_ordered};
 use std::ops::ControlFlow;
 
 /// Where to cut a document.
@@ -27,6 +27,9 @@ pub struct Part {
     pub title: Option<String>,
     /// Its pages, from zero.
     pub pages: Vec<usize>,
+    /// Something on its pages could not be read to its end, so the file may hold content of
+    /// other pages. Known once it is made.
+    pub unclear: bool,
 }
 
 impl Part {
@@ -34,6 +37,7 @@ impl Part {
         Self {
             title: None,
             pages: pages.into_iter().collect(),
+            unclear: false,
         }
     }
 }
@@ -83,6 +87,7 @@ fn at_bookmarks(doc: &Document) -> Vec<Part> {
                 .map(|((start, title), end)| Part {
                     title: title.map(str::to_string),
                     pages: (start..end).collect(),
+                    unclear: false,
                 })
                 .collect();
         }
@@ -130,11 +135,13 @@ pub fn split_document(
         ControlFlow::Break(()) => Err(Error::Cancelled),
     };
     if let Some(parts) = plan_parts(doc, by)? {
-        for (i, part) in parts.iter().enumerate() {
-            let bytes = extract_pages(doc, &part.pages)?;
-            put(part, bytes, (i + 1) as f32 / parts.len() as f32)?;
+        let count = parts.len();
+        for (i, mut part) in parts.into_iter().enumerate() {
+            let new = extract_pages_checked(doc, &part.pages)?;
+            part.unclear = new.unclear;
+            put(&part, new.bytes, (i + 1) as f32 / count as f32)?;
         }
-        return Ok(parts.len());
+        return Ok(count);
     }
     let SplitBy::Size(most) = *by else {
         return Ok(0);
@@ -142,18 +149,18 @@ pub fn split_document(
     let total = doc.page_count();
     let (mut start, mut count, mut guess) = (0, 0, 1);
     while start < total {
-        let (mut end, mut bytes) = (start + 1, extract_pages(doc, &[start])?);
+        let (mut end, mut new) = (start + 1, extract_pages_checked(doc, &[start])?);
         // Take more pages in growing steps, then in shrinking ones once they no longer fit.
         let (mut step, mut growing) = (guess, true);
-        while step > 0 && bytes.len() <= most {
+        while step > 0 && new.bytes.len() <= most {
             let next = end.saturating_add(step).min(total);
             if next == end {
                 break;
             }
             let pages: Vec<usize> = (start..next).collect();
-            let more = extract_pages(doc, &pages)?;
-            if more.len() <= most {
-                (end, bytes) = (next, more);
+            let more = extract_pages_checked(doc, &pages)?;
+            if more.bytes.len() <= most {
+                (end, new) = (next, more);
                 step = if growing { step * 2 } else { step / 2 };
             } else {
                 growing = false;
@@ -162,7 +169,9 @@ pub fn split_document(
         }
         guess = ((end - start) / 2).max(1);
         count += 1;
-        put(&Part::plain(start..end), bytes, end as f32 / total as f32)?;
+        let mut part = Part::plain(start..end);
+        part.unclear = new.unclear;
+        put(&part, new.bytes, end as f32 / total as f32)?;
         start = end;
     }
     Ok(count)

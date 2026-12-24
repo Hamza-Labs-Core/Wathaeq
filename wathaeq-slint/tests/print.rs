@@ -5,21 +5,22 @@ use maktab_kit::print::{
     session::Printers,
     setup::{Orientation, Paper as Sized, Scale},
     system::{JobOptions, Printer, Sides},
-    Cancel, Error, Printout, Result, Setup, Source,
+    Cancel, Error, Printout, Result, Setup, Source, Tell,
 };
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wathaeq_core::marks::MarkKind;
 use wathaeq_core::{merge_sources, Document, Limits, MergeInput};
 use wathaeq_render::{render_checked, RenderOptions};
 use wathaeq_slint::print::{open, Desktop, Paper};
+use wathaeq_slint::print_window::{self, Hooks};
 use wathaeq_slint::{
-    command_name, palette_items, window_editable, CloseQuestion, PrintState, Redacting,
-    Session, ViewerWindow,
+    command_name, palette_items, window_editable, CloseQuestion, PrintState, Redacting, Session,
+    ViewerWindow,
 };
 
 fn sample(lang: &str) -> Vec<u8> {
@@ -125,7 +126,9 @@ fn marks_are_printed() {
     );
     assert!(mark.unwrap().is_some());
     let at = Some((400., 300.));
-    session.place_note(0, at, false, [159, 211, 255], "").unwrap();
+    session
+        .place_note(0, at, false, [159, 211, 255], "")
+        .unwrap();
     // As the window does after every edit.
     assert!(session.sync_live_document().unwrap());
     let (w, h, before) = pixels(session.document(), 0);
@@ -411,14 +414,21 @@ fn print_window_captures() {
     let desktop = || Desktop {
         printers: || Arc::new(Notes),
     };
-    for arabic in [false, true] {
+    let langs = [(false, "en"), (true, "ar")];
+    let all = langs.map(|lang| [("window", lang), ("warning", lang)]);
+    for (kind, (arabic, lang)) in all.into_iter().flatten() {
         let nothing = |_: Vec<u8>, _: bool, _: &[PathBuf]| Ok(String::new());
-        let lang = if arabic { "ar" } else { "en" };
-        let session = copies(lang, 1);
-        let ui =
-            window_editable(copies(lang, 1), arabic, nothing, |_, _| Ok(String::new())).unwrap();
-        let weak = ui.as_weak();
-        ui.on_print(move || open(&weak.unwrap(), &session, desktop()));
+        let warns = kind == "warning";
+        // With a warning: its second page has a picture that cannot be drawn.
+        let session = || {
+            if warns {
+                with_broken_page(lang)
+            } else {
+                copies(lang, 1)
+            }
+        };
+        let ui = window_editable(session(), arabic, nothing, |_, _| Ok(String::new())).unwrap();
+        let session = session();
         ui.show().unwrap();
         let window = ui.window();
         let size = slint::PhysicalSize::new(2720, 1680);
@@ -428,21 +438,42 @@ fn print_window_captures() {
             size: size.to_logical(2.),
         });
         ui.invoke_focus_viewer();
-        ctrl_p(&ui);
+        if warns {
+            print_and_be_held(&ui, &session, Arc::new(Notes));
+        } else {
+            let weak = ui.as_weak();
+            ui.on_print(move || open(&weak.unwrap(), &session, desktop()));
+            ctrl_p(&ui);
+        }
         for (look, dark) in [("dark", true), ("light", false)] {
             ui.set_dark(dark);
             wait(&ui, |s| {
                 !s.get_busy() && s.get_can_print() && s.get_preview().size().width > 0
             });
+            assert_eq!(ui.global::<PrintState>().get_notes().is_empty(), !warns);
             let shot = ui.window().take_snapshot().unwrap();
             assert_eq!((shot.width(), shot.height()), (2720, 1680));
-            let name = format!("window-{}-{look}@2x.png", if arabic { "ar" } else { "en" });
-            let file = folder.join(name);
+            let file = folder.join(format!("{kind}-{lang}-{look}@2x.png"));
             let png = wathaeq_core::encode_png(shot.width(), shot.height(), shot.as_bytes());
             std::fs::write(file, png.unwrap()).unwrap();
         }
         ui.hide().unwrap();
     }
+}
+
+/// The agreement in this language, and a page with a picture that cannot be
+/// drawn.
+fn with_broken_page(lang: &str) -> Session {
+    let limits = Limits::standalone();
+    let docs =
+        [sample(lang), pictures(&[true])].map(|bytes| Document::open(bytes, limits).unwrap());
+    let inputs = docs.each_ref().map(|doc| MergeInput::Pdf {
+        doc,
+        pages: None,
+        bookmark_title: String::new(),
+    });
+    let bytes = merge_sources(&inputs, limits).unwrap();
+    Session::open_with_limits(bytes, limits, "Agreement.pdf".into()).unwrap()
 }
 
 /// Two pages of 400 by 300 points: a word on a layer that is off, and nothing
@@ -557,39 +588,63 @@ fn comments_stay_where_they_are_on_an_unfinished_page() {
     }
 }
 
-/// A picture that cannot be drawn is missing on the paper too, so the window
-/// names its page.
-#[test]
-fn a_page_with_a_broken_picture_is_named() {
-    let page = |contents: usize| {
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} 0 R \
-             /Resources << /XObject << /Im 7 0 R >> >> >>"
-        )
-    };
-    let bytes = file(&[
+/// A document with one page for each of `broken`. Those that are have a picture
+/// that cannot be drawn.
+fn pictures(broken: &[bool]) -> Vec<u8> {
+    let kids: String = (0..broken.len())
+        .map(|i| format!("{} 0 R ", i + 6))
+        .collect();
+    let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
-        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
-        page(5),
-        page(6),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", broken.len()),
         stream("", "0 0 50 50 re f"),
-        stream("", "q 200 0 0 200 50 50 cm /Im Do Q"),
+        stream("", "0 0 50 50 re f q 200 0 0 200 100 50 cm /Im Do Q"),
         stream(
             "/Type /XObject /Subtype /Image /Width 40 /Height 40 /BitsPerComponent 8 \
              /ColorSpace /DeviceGray /Filter [/ASCIIHexDecode /DCTDecode]",
             // It says how large it is, but the tables to read it are not there.
             "FFD8 FFC0000B080028002801011100 FFDA0008010100003F00 0000 FFD9>",
         ),
-    ]);
-    let limits = Limits::standalone();
-    let session = Session::open_with_limits(bytes, limits, "Plan.pdf".into()).unwrap();
+    ];
+    objects.extend(broken.iter().map(|&broken| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {} 0 R \
+             /Resources << /XObject << /Im 5 0 R >> >> >>",
+            if broken { 4 } else { 3 }
+        )
+    }));
+    file(&objects)
+}
+
+fn plan(bytes: Vec<u8>) -> Session {
+    Session::open_with_limits(bytes, Limits::standalone(), "Plan.pdf".into()).unwrap()
+}
+
+type Found = Vec<(String, String)>;
+
+/// What a closer look tells, one time after the other.
+fn look(paper: &Paper, setup: &Setup, sheet: usize) -> Vec<Found> {
+    let told = Mutex::new(Vec::new());
+    let tell = |found: Found| told.lock().unwrap().push(found);
+    let looked = paper.look(setup, sheet, &Cancel::default(), &tell);
+    assert_eq!(looked, Ok(()));
+    told.into_inner().unwrap()
+}
+
+/// A picture that cannot be drawn is missing on the paper too, so the window
+/// names its page. The preview does not wait for that.
+#[test]
+fn a_page_with_a_broken_picture_is_named() {
+    let session = plan(pictures(&[false, true]));
     let paper = Paper::new(&session, 0);
     // The second time it is known.
     for _ in 0..2 {
         let job = build(&paper, &Setup::default());
-        assert_eq!((job.sheets.len(), job.partial), (2, true));
-        assert_eq!(job.notes.len(), 1);
-        let (english, arabic) = &job.notes[0];
+        assert_eq!((job.sheets.len(), job.partial), (2, false));
+        assert!(job.notes.is_empty(), "{:?}", job.notes);
+        let told = look(&paper, &Setup::default(), 0);
+        assert_eq!((told.len(), told[0].len()), (1, 1));
+        let (english, arabic) = &told[0][0];
         assert!(english.starts_with("Page 2 has a picture or a font"));
         assert!(arabic.contains("الصفحة 2"));
     }
@@ -597,8 +652,132 @@ fn a_page_with_a_broken_picture_is_named() {
         pages: "1".into(),
         ..Setup::default()
     };
-    let job = build(&paper, &first);
-    assert!(!job.partial && job.notes.is_empty());
+    assert!(look(&paper, &first, 0).is_empty());
+}
+
+/// The pages on screen are looked at first. Each time all that is known is
+/// told, and never less than before.
+#[test]
+fn a_closer_look_begins_with_the_sheet_on_screen() {
+    let session = plan(pictures(&[true; 12]));
+    let paper = Paper::new(&session, 0);
+    let told = look(&paper, &Setup::default(), 6);
+    assert_eq!(told.len(), 12);
+    // At most four pages are looked at together.
+    let first = &told[0][0].0;
+    let near = (7..=10).any(|page| first.starts_with(&format!("Page {page} has")));
+    assert!(near, "{first}");
+    for (n, found) in told.iter().enumerate().skip(1) {
+        let (english, arabic) = &found[0];
+        assert!(english.starts_with(&format!("{} pages have", n + 1)));
+        assert!(arabic.contains(&format!("وعددها {} ", n + 1)));
+    }
+    assert!(told[11][0].0.contains(": 1–12."));
+    // Two to a side, the same pages are known at once.
+    let again = look(&paper, &with("layout", 1), 0);
+    assert_eq!(again, [told[11].clone()]);
+    // The sides that are not printed now are not spoken of.
+    let fronts = look(&paper, &with("layout", 7), 0);
+    assert!(fronts[0][0].0.starts_with("6 pages have"), "{fronts:?}");
+}
+
+#[test]
+fn a_closer_look_can_be_stopped() {
+    let session = plan(pictures(&[true; 3]));
+    let paper = Paper::new(&session, 0);
+    let cancel = Cancel::default();
+    let tell = |_: Found| cancel.cancel();
+    let stopped = paper.look(&Setup::default(), 0, &cancel, &tell);
+    assert_eq!(stopped, Err(Error::Cancelled));
+    // What was cut short is looked at again.
+    let told = look(&paper, &Setup::default(), 0);
+    let last = told.last().unwrap();
+    assert!(last[0].0.contains(": 1–3."), "{last:?}");
+}
+
+static OFFICE: AtomicUsize = AtomicUsize::new(0);
+/// Counts the jobs of one test.
+struct Office;
+impl Printers for Office {
+    fn list(&self) -> Result<Vec<Printer>> {
+        Notes.list()
+    }
+    fn print(&self, _: &Printout, _: &JobOptions, _: &Cancel) -> Result<()> {
+        OFFICE.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A document that is looked at closely only after its job was asked for.
+struct Asked {
+    paper: Paper,
+    asked: Arc<AtomicBool>,
+}
+impl Source for Asked {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        self.paper.build(setup, cancel)
+    }
+    fn look(&self, setup: &Setup, sheet: usize, cancel: &Cancel, tell: &Tell<'_>) -> Result<()> {
+        while !self.asked.load(Ordering::SeqCst) {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.paper.look(setup, sheet, cancel, tell)
+    }
+}
+
+/// Opens the print window for a document with a broken picture and prints. The
+/// picture is found after that, so the job is held back.
+fn print_and_be_held(ui: &ViewerWindow, session: &Session, printers: Arc<dyn Printers>) {
+    let paper = Paper::new(session, 0);
+    let config = paper.config(ui.get_rtl());
+    let asked = Arc::new(AtomicBool::new(false));
+    let source = Asked {
+        paper,
+        asked: Arc::clone(&asked),
+    };
+    let hooks = Hooks {
+        printers,
+        ..Hooks::default()
+    };
+    print_window::open(ui, config, Arc::new(source), hooks);
+    wait(ui, |state| state.get_can_print());
+    let state = ui.global::<PrintState>();
+    state.invoke_print();
+    assert!(state.get_printing() && state.get_why_not_printed().is_empty());
+    asked.store(true, Ordering::SeqCst);
+    wait(ui, |state| !state.get_why_not_printed().is_empty());
+}
+
+/// Nothing goes to the printer before the user could read that a picture is
+/// missing. Asked again, it is printed.
+#[test]
+fn a_broken_picture_holds_the_job_back_once() {
+    i_slint_backend_testing::init_no_event_loop();
+    let words = [
+        (false, "Page 2 has a picture", "Nothing was printed yet"),
+        (true, "في الصفحة 2 صورة", "لم يُطبع شيء بعد"),
+    ];
+    for (jobs, (arabic, note, held)) in words.into_iter().enumerate() {
+        let broken = || plan(pictures(&[false, true]));
+        let nothing = |_: Vec<u8>, _: bool, _: &[PathBuf]| Ok(String::new());
+        let ui = window_editable(broken(), arabic, nothing, |_, _| Ok(String::new())).unwrap();
+        ui.show().unwrap();
+        print_and_be_held(&ui, &broken(), Arc::new(Office));
+        let state = ui.global::<PrintState>();
+        assert!(state.get_notes().contains(note), "{}", state.get_notes());
+        let why = state.get_why_not_printed();
+        assert!(why.contains(held), "{why}");
+        assert_eq!(OFFICE.load(Ordering::SeqCst), jobs);
+        wait(&ui, |state| {
+            if state.get_open() && state.get_can_print() && !state.get_printing() {
+                state.invoke_print();
+            }
+            !state.get_open()
+        });
+        assert_eq!(OFFICE.load(Ordering::SeqCst), jobs + 1);
+        ui.hide().unwrap();
+    }
 }
 
 /// A protected file is printed, and saved as an open PDF only when the user

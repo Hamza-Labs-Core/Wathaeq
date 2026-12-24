@@ -5,21 +5,21 @@
 use super::parts::{done, failed, name_of, not_written, say, PartsWriter, Said};
 use super::selection::{redraw, MOST_PAGES};
 use super::{
-    page_rect_to_view, tabs::TabSet, ExportFlightGuard, Markup, RedactBox, Redacting, Session,
-    ViewerWindow,
+    page_rect_to_view, tabs::TabSet, ExportFlightGuard, Markup, PagesToCheck, RedactBox, Redacting,
+    Session, ViewerWindow,
 };
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use wathaeq_core::redact::{extras, redact, text_marks, text_strips, Counts, Extras, PagePicture};
 use wathaeq_core::{
-    Document, EditSession, Error, GlyphBox, OverlayLayer, PagePlace, PageText, Rect, RedactArea,
-    RedactError, RedactOptions, Redacted, WatermarkContent,
+    covers, find_divided, Divided, Document, EditSession, Error, GlyphBox, OverlayLayer, PagePlace,
+    PageText, Rect, RedactArea, RedactError, RedactOptions, Redacted, WatermarkContent,
 };
 use wathaeq_render::{render_checked, RenderOptions};
 
@@ -51,6 +51,80 @@ pub(crate) struct Marked {
     asked: BTreeSet<usize>,
     /// Pages that may become pictures.
     pictures: BTreeSet<usize>,
+    /// Search results were marked, so the pages where a search can miss a word are named.
+    looked: bool,
+    /// Those pages, by their numbers: text lies over other text, letters cannot be read, or the
+    /// page is a picture.
+    over: HashSet<u64>,
+    unread: HashSet<u64>,
+    scans: HashSet<u64>,
+    /// The same, but with some words of their own.
+    stamped: HashSet<u64>,
+    /// Pages where one of the names that were looked for may be divided, and those that there was
+    /// no time to look at.
+    divided: HashSet<u64>,
+    unchecked: HashSet<u64>,
+    /// The pages are being read again after a change.
+    reading: Option<Reading>,
+}
+
+/// Reads every page of a document on a thread of its own, for as long as anyone wants it.
+struct Reading {
+    doc: Weak<Document>,
+    stop: Arc<AtomicBool>,
+    /// Nothing more comes, whether every page could be read or not.
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Reading {
+    /// The bar hears when it is done.
+    fn start(doc: &Arc<Document>, win: &ViewerWindow) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (all, stopped, weak) = (Arc::clone(doc), Arc::clone(&stop), win.as_weak());
+        let end = Arc::clone(&done);
+        let read = move || {
+            // Whatever happens, the bar must not wait for ever.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for page in 0..all.page_count() {
+                    if stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = all.page_text_cancellable(page, &stopped);
+                }
+            }));
+            end.store(true, Ordering::Relaxed);
+            let _ = weak.upgrade_in_event_loop(|w| w.global::<Redacting>().invoke_read_again());
+        };
+        let thread = std::thread::Builder::new().name("wathaeq-read-again".into());
+        if thread.spawn(read).is_err() {
+            done.store(true, Ordering::Relaxed);
+        }
+        Self {
+            doc: Arc::downgrade(doc),
+            stop,
+            done,
+        }
+    }
+
+    fn is_of(&self, doc: &Arc<Document>) -> bool {
+        self.doc.as_ptr() == Arc::as_ptr(doc)
+    }
+}
+
+/// Page numbers as people write them: "1–3; 7".
+fn ranges(pages: &[usize]) -> String {
+    let runs = pages.chunk_by(|a, b| a + 1 == *b).map(|run| match run {
+        [first, .., last] => format!("{first}–{last}"),
+        _ => run[0].to_string(),
+    });
+    runs.collect::<Vec<_>>().join("; ")
 }
 
 impl Marked {
@@ -124,6 +198,20 @@ impl Marked {
         here.filter_map(|place| self.lost.get(&place.id())).sum()
     }
 
+    /// The numbers to show for these pages.
+    fn to_check(&self, pages: &HashSet<u64>) -> PagesToCheck {
+        let places = self.places.iter().enumerate();
+        let numbers: Vec<usize> = places
+            .filter(|(_, place)| pages.contains(&place.id()))
+            .map(|(i, _)| i + 1)
+            .collect();
+        PagesToCheck {
+            count: numbers.len() as i32,
+            pages: ranges(&numbers).into(),
+            all: numbers.len() > 1 && numbers.len() == self.places.len(),
+        }
+    }
+
     /// The new file is made.
     fn done(&mut self) {
         self.clear();
@@ -132,9 +220,27 @@ impl Marked {
         }
     }
 
+    /// Whether these are the pages of the document that was shown, in the same order.
+    pub(crate) fn has_pages(&self, places: &[PagePlace]) -> bool {
+        let ids = |places: &[PagePlace]| places.iter().map(PagePlace::id).collect::<Vec<_>>();
+        ids(&self.places) == ids(places)
+    }
+
     fn clear(&mut self) {
         self.areas.clear();
         self.steps.clear();
+        for pages in [
+            &mut self.over,
+            &mut self.unread,
+            &mut self.scans,
+            &mut self.stamped,
+            &mut self.divided,
+            &mut self.unchecked,
+        ] {
+            pages.clear();
+        }
+        self.looked = false;
+        self.reading = None;
         self.forget_answer();
     }
 
@@ -266,16 +372,128 @@ fn keeps_print(
 }
 
 impl Session {
+    pub(crate) fn has_marks_to_black_out(&self) -> bool {
+        !self.marked.areas.is_empty()
+    }
+
     /// The places of some text on its page, as high as its letters. The same letters go when
     /// `quick`, but tails can look out of a mark.
     fn text_areas(&self, page: usize, parts: &[(usize, usize)], quick: bool) -> Vec<RedactArea> {
+        self.areas_of(page, parts, None, quick)
+    }
+
+    /// Everything the last search looked for, with the pages where it may be divided. The search
+    /// reads a page as people do and can miss a word that lies over other text or goes on in the
+    /// next line of a cell, so these are looked for as well.
+    fn found_areas(&self) -> (Vec<RedactArea>, Divided) {
+        let start = Instant::now();
+        // Only pages that were searched are asked, so nothing is read here.
+        let known = AtomicBool::new(true);
+        let mut areas = Vec::new();
+        let pages = 0..self.doc.page_count();
+        let texts = pages.map(|page| self.doc.page_text_cancellable(page, &known).ok());
+        // The rest of the time is for the marks.
+        let is_late = || start.elapsed() > LONGEST / 2;
+        let divided = find_divided(texts, &self.last_query, is_late);
+        for page in 0..self.doc.page_count() {
+            let more = divided.marks.iter().filter(|(on, _)| *on == page);
+            let more: Vec<Rect> = more.map(|(_, rect)| *rect).collect();
+            let from = self.matches.partition_point(|m| m.page < page);
+            let found = self.matches[from..].iter().take_while(|m| m.page == page);
+            let parts: Vec<_> = found.map(|m| (m.start, m.end)).collect();
+            let text = self.doc.page_text_cancellable(page, &known);
+            if parts.is_empty() && more.is_empty() && !text.is_ok_and(|t| t.apart.is_some()) {
+                continue;
+            }
+            // The window must not stand still for a long file.
+            let quick = start.elapsed() > LONGEST;
+            let also = Some((self.last_query.as_str(), more));
+            areas.extend(self.areas_of(page, &parts, also, quick));
+        }
+        (areas, divided)
+    }
+
+    /// Work out again on which pages a search can miss a word. True while pages are still being
+    /// read; those stay as they were. A page that cannot be read is one to look at.
+    fn look_again(&mut self, win: &ViewerWindow) -> bool {
+        if !self.marked.looked {
+            return false;
+        }
+        let known = AtomicBool::new(true);
+        let mut unread = Vec::new();
+        for (page, place) in self.marked.places.iter().enumerate() {
+            let Ok(text) = self.doc.page_text_cancellable(page, &known) else {
+                unread.push(place.id());
+                continue;
+            };
+            let has_words = text.text.chars().any(char::is_alphanumeric);
+            for (pages, is_one) in [
+                (&mut self.marked.over, text.over),
+                (&mut self.marked.unread, text.unread || text.truncated),
+                (&mut self.marked.scans, text.picture && !has_words),
+                (&mut self.marked.stamped, text.picture && has_words),
+            ] {
+                if is_one {
+                    pages.insert(place.id());
+                } else {
+                    pages.remove(&place.id());
+                }
+            }
+        }
+        if unread.is_empty() {
+            return false;
+        }
+        let reading = self.marked.reading.take().filter(|r| r.is_of(&self.doc));
+        let reading = reading.unwrap_or_else(|| Reading::start(&self.doc, win));
+        let done = reading.done.load(Ordering::Relaxed);
+        self.marked.reading = Some(reading);
+        if done {
+            self.marked.unread.extend(unread);
+        }
+        !done
+    }
+
+    /// What a search that found nothing has to add, or nothing.
+    pub(crate) fn may_be_missed(&self, rtl: bool) -> Option<String> {
+        // Only pages that were searched are asked, so nothing is read here.
+        let known = AtomicBool::new(true);
+        let over = |page: &usize| {
+            let text = self.doc.page_text_cancellable(*page, &known);
+            text.is_ok_and(|t| t.over)
+        };
+        let pages: Vec<usize> = (0..self.doc.page_count()).filter(over).collect();
+        // The status bar has no room for a list. The bar for blacking out shows it.
+        Some(match (pages.as_slice(), rtl) {
+            ([], _) => return None,
+            ([page], false) => format!("a word can be missed on page {}", page + 1),
+            ([page], true) => format!("قد تفوت كلمة في الصفحة {}", page + 1),
+            (many, false) => format!("a word can be missed on {} pages", many.len()),
+            (many, true) => format!("قد تفوت كلمة في صفحات عددها {}", many.len()),
+        })
+    }
+
+    fn areas_of(
+        &self,
+        page: usize,
+        parts: &[(usize, usize)],
+        also: Option<(&str, Vec<Rect>)>,
+        quick: bool,
+    ) -> Vec<RedactArea> {
         let Ok(text) = self.doc.page_text(page) else {
             return Vec::new();
         };
         let parts = parts.iter();
-        let lines: Vec<Rect> = parts
+        let mut lines: Vec<Rect> = parts
             .flat_map(|(start, end)| text.selection_rects(*start..*end))
             .collect();
+        if let Some((query, more)) = also {
+            lines.extend(text.found_apart(query, &lines));
+            for new in more {
+                if !lines.iter().any(|line| covers(line, &new)) {
+                    lines.push(new);
+                }
+            }
+        }
         let marks = if quick {
             text_strips(&self.doc, page, &lines)
         } else {
@@ -310,9 +528,18 @@ impl Session {
 
 /// Show the marks of the session. Called after every edit as well.
 pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
+    let checking = session.look_again(win);
     let ui = win.global::<Redacting>();
+    ui.set_checking(checking);
     ui.set_count(session.marked.areas.len() as i32);
     ui.set_lost(session.marked.lost() as i32);
+    let marked = &session.marked;
+    ui.set_over(marked.to_check(&marked.over));
+    ui.set_unread(marked.to_check(&marked.unread));
+    ui.set_pictures(marked.to_check(&marked.scans));
+    ui.set_mostly_pictures(marked.to_check(&marked.stamped));
+    ui.set_divided(marked.to_check(&marked.divided));
+    ui.set_unchecked(marked.to_check(&marked.unchecked));
     ui.set_asks_lost(session.marked.asks_lost);
     ui.set_version(ui.get_version().wrapping_add(1));
     // A title can be added while the bar is open.
@@ -494,7 +721,7 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
     });
     let p = Rc::clone(&pen);
     ui.on_mark_found(move || {
-        if p.state.borrow().matches.is_empty() {
+        if p.state.borrow().last_query.trim().is_empty() {
             if let Some(win) = p.window() {
                 win.set_status(
                     if win.get_rtl() {
@@ -507,17 +734,31 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
             }
             return;
         }
+        let (mut nothing, mut found_none) = (false, false);
         p.change(|s| {
-            let start = Instant::now();
-            let mut areas = Vec::new();
-            for found in s.matches.chunk_by(|a, b| a.page == b.page) {
-                let parts: Vec<_> = found.iter().map(|m| (m.start, m.end)).collect();
-                // The window must not stand still for a long file.
-                let quick = start.elapsed() > LONGEST;
-                areas.extend(s.text_areas(found[0].page, &parts, quick));
-            }
+            let (areas, divided) = s.found_areas();
+            let places = &s.marked.places;
+            let ids = |pages: &[usize]| -> Vec<u64> {
+                let pages = pages.iter().filter_map(|page| places.get(*page));
+                pages.map(PagePlace::id).collect()
+            };
+            let (unsure, unchecked) = (ids(&divided.unsure), ids(&divided.unchecked));
+            s.marked.divided.extend(unsure);
+            s.marked.unchecked.extend(unchecked);
+            nothing = areas.is_empty();
+            found_none = s.matches.is_empty();
+            s.marked.looked = true;
             s.marked.add(areas)
         });
+        if let Some(win) = p.window().filter(|_| nothing || found_none) {
+            // The search found nothing, but there are marks now: it must not say so any longer.
+            let status = if nothing {
+                p.state.borrow().format_search_status(win.get_rtl())
+            } else {
+                String::new()
+            };
+            win.set_status(status.into());
+        }
         let capped = p.state.borrow().matches_capped;
         if let Some(win) = p.window().filter(|_| capped) {
             say(
@@ -527,6 +768,12 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
                     "نتائج البحث أكثر مما يمكن عرضه، وقد حُدد المعروض منها فقط. ابحث مرة أخرى في الملف الجديد.",
                 ),
             );
+        }
+    });
+    let p = Rc::clone(&pen);
+    ui.on_read_again(move || {
+        if let Some(win) = p.weak.upgrade() {
+            sync(&win, &mut p.state.borrow_mut());
         }
     });
     let p = Rc::clone(&pen);
@@ -694,6 +941,8 @@ fn report(name: &str, done: &Redacted, options: &RedactOptions, had: Extras, rtl
         "A removed picture or drawing is also used in another place of the file, where it stays.",
         "توجد صورة أو رسم مما حُذف في موضع آخر من الملف، وهو باقٍ هناك.",
     );
+    let [en, ar] = super::parts::UNCLEAR;
+    add(done.unclear, en, ar);
     add(
         true,
         "The new file has no title, author, scripts or reading structure for screen readers.",
@@ -780,7 +1029,8 @@ impl Maker {
             let lost = s.marked.lost() > 0 && !s.marked.without_lost;
             s.marked.asks_lost = lost && !s.marked.areas.is_empty();
             sync(&win, &mut s);
-            if s.marked.asks_lost {
+            // The bar says so. Its pages to look at come before the new file.
+            if s.marked.asks_lost || ui.get_checking() {
                 return Err(None);
             }
             let pictures = s.marked.pictures.clone();

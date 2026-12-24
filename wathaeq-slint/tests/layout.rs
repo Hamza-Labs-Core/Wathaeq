@@ -3,8 +3,13 @@
 mod common;
 
 use common::{click, key, on_ui_thread, picture, sample_book, settle};
-use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
-use slint::{platform::Key, ComponentHandle};
+use i_slint_core::{
+    accessibility::AccessibleStringProperty,
+    items::{ComplexText, ItemRc, TextWrap},
+    lengths::{LogicalLength, LogicalRect},
+    window::WindowInner,
+};
+use slint::{platform::Key, ComponentHandle, LogicalSize};
 use std::{ops::ControlFlow, path::PathBuf};
 use wathaeq_slint::{PageLayout, ViewerWindow};
 
@@ -209,6 +214,114 @@ fn screenshots() {
                     click(ui.window(), button);
                 }
             }
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// The lowest text like this, and where it is in the window.
+fn lowest(ui: &ViewerWindow, wanted: impl Fn(&str) -> bool) -> (ItemRc, LogicalRect) {
+    let mut found: Option<(ItemRc, LogicalRect)> = None;
+    ItemRc::new_root(WindowInner::from_pub(ui.window()).component()).visit_descendants(|item| {
+        let label = item.accessible_string_property(AccessibleStringProperty::Label);
+        if label.is_some_and(|l| wanted(&l)) && item.is_visible() {
+            let g = item.geometry();
+            let at = LogicalRect::new(item.map_to_native_window(g.origin), g.size);
+            if found.as_ref().is_none_or(|(_, b)| b.origin.y < at.origin.y) {
+                found = Some((item.clone(), at));
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found.unwrap()
+}
+
+/// The smallest window still shows all of a long line at the bottom.
+#[test]
+fn a_long_line_at_the_bottom_is_shown_whole() {
+    let long = [
+        "Saved (compact): Agreement about the new building, second draft.pdf Part of it couldn't be \
+         read, so it may also contain content from other pages or from deleted ones.",
+        "حُفظ الملف (compact): عقد المبنى الجديد، المسودة الثانية بعد المراجعة.pdf تعذّرت قراءة جزء منه، \
+         لذلك قد يبقى فيه محتوى من صفحات أخرى أو من صفحات محذوفة.",
+    ];
+    on_ui_thread(move || {
+        for (rtl, line) in [(false, long[0]), (true, long[1])] {
+            let (ui, _) = common::window(sample_book::bytes(rtl, 2, ""), "Book.pdf", rtl);
+            let (width, height) = (640., 420.);
+            ui.window().set_size(LogicalSize::new(width, height));
+            settle(ui.window());
+            ui.set_status(line.into());
+            settle(ui.window());
+            let (item, at) = lowest(&ui, |l| l == line);
+            let text = item.downcast::<ComplexText>().unwrap();
+            let adapter = WindowInner::from_pub(ui.window()).window_adapter();
+            let size = |max: Option<f32>, wrap| {
+                let max = max.map(LogicalLength::new);
+                adapter
+                    .renderer()
+                    .text_size(text.as_pin_ref(), &item, max, wrap)
+            };
+            let one = size(None, TextWrap::NoWrap);
+            let all = size(Some(at.width()), TextWrap::WordWrap);
+            // It needs more than one line, and has the room.
+            assert!(
+                one.width > at.width() && all.height > one.height,
+                "{one:?} {all:?}"
+            );
+            assert!(all.height <= at.height(), "{all:?} {at:?}");
+            assert!(at.min_x() >= 0. && at.max_x() <= width, "{at:?}");
+            assert!(at.min_y() >= 0. && at.max_y() <= height, "{at:?}");
+            let (_, zoom) = lowest(&ui, |l| l.ends_with('%'));
+            assert!(zoom.min_y() > height - 60., "{zoom:?}");
+            assert!(!zoom.intersects(&at), "{zoom:?} {at:?}");
+            // Fitting the whole page follows the bar, and the bar does not follow the zoom.
+            let mut seen = Vec::new();
+            for command in ["fit-page", "zoom-in", "zoom-in", "fit-page"] {
+                ui.invoke_run_command(command.into());
+                settle(ui.window());
+                let shown = || {
+                    let (item, _) = lowest(&ui, |l| l.ends_with('%'));
+                    item.accessible_string_property(AccessibleStringProperty::Label)
+                };
+                let zoom = shown();
+                for _ in 0..3 {
+                    settle(ui.window());
+                    assert_eq!(shown(), zoom);
+                    assert_eq!(lowest(&ui, |l| l == line).1, at);
+                }
+                seen.push(zoom);
+            }
+            assert!(seen[0] == seen[3] && seen[0] != seen[2], "{seen:?}");
+            // The width of a text counts the space where a line ends, which may hang over the edge
+            // and shows nothing. So measure each line, with and without it.
+            let width_of = |part: &str| {
+                ui.set_status(part.into());
+                size(None, TextWrap::NoWrap).width
+            };
+            let mut lines = vec![String::new()];
+            for word in line.split_inclusive(' ') {
+                let last = lines.last_mut().unwrap();
+                let longer = format!("{last}{word}");
+                if last.is_empty() || width_of(longer.trim_end()) <= at.width() {
+                    *last = longer;
+                } else {
+                    lines.push(word.into());
+                }
+            }
+            let widest = lines.iter().map(|l| width_of(l)).fold(0., f32::max);
+            assert!(
+                (widest - all.width).abs() < 0.5,
+                "{widest} {all:?} {lines:?}"
+            );
+            for line in &lines {
+                let shown = width_of(line.trim_end());
+                assert!(shown <= at.width(), "{shown} {at:?} {line:?}");
+            }
+            // A short one takes the usual height again.
+            ui.set_status("Saved".into());
+            settle(ui.window());
+            assert!(lowest(&ui, |l| l == "Saved").1.height() < all.height);
             let _ = ui.hide();
         }
     });

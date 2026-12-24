@@ -59,12 +59,12 @@ Click **Page layout** to choose how pages are shown:
 
 ## Copy text
 
-1. Drag over the text to select it. You can drag on into the next pages.
+1. Drag over the text to select it. You can drag on into the next pages: turn the mouse wheel while you hold the button, or move the pointer above or below the pages. The further out it is, the faster they scroll.
 2. Press <kbd>Ctrl+C</kbd> or click **Copy**. The text goes to the clipboard as plain text.
 
 Check the text after you paste it. Some Arabic words can come out with their letters in the wrong order, an amount such as "250 USD" can come out as "USD 250", and on a page with columns the lines of the columns can be mixed. When a file does not say which letters it shows, Wathaeq tells you that some text could not be read.
 
-For a longer text, click where it begins, scroll to the end and click there while you hold <kbd>Shift</kbd>.
+Or click where it begins, scroll to the end and click there while you hold <kbd>Shift</kbd>. With one page at a time, a drag stays on the pages that are shown.
 
 Press <kbd>Ctrl+A</kbd> to select all the text of the page. Press it again to select the text of every page. A long document can take a while to copy, and you can keep reading.
 
@@ -135,10 +135,12 @@ The window tells you what is not on the pages:
 - **Hidden layers** are not printed, and what is on them is not in the saved PDF. A layer or a watermark that is only for the screen stays on the screen, and one that is only for print is printed. Some files decide with a formula (`/VE`) when something is shown. Wathaeq does not calculate it, so what depends only on such a formula is printed. Look at the preview first.
 - **Comments and form fields** that their file does not mean for paper are not printed. The window says how many.
 - **Damaged pages** are left out, and the others are printed. The window names them.
-- **Pictures and fonts that cannot be drawn** can be missing or look different. The window names their pages.
-- **Parts that you marked but did not [black out](20-black-out.md) yet** can still be read. The window says so when you closed the bar, and the pages cannot be saved as a PDF.
+- **Pictures and fonts that cannot be drawn** can be missing or look different. Wathaeq looks for them once the preview shows, and the window names their pages as it finds them.
+- **Parts that you marked but did not black out yet** can still be read. [Black them out](20-black-out.md) first. The window says so when you closed the bar, and the pages cannot be saved as a PDF.
 - **A protected file** is printed as it is. Its saved PDF would be open to everyone, so you have to turn on **PDF without protection** first. If the author does not allow copying, the pages can only be printed.
 - **Parts that another app marked to be blacked out** can still be read. Such pages can be printed, but not saved as a PDF.
+
+If you click **Print** or **Save as PDF** before all pages are checked, Wathaeq first finishes the check, for up to ten seconds. If it finds something, or if the time is not enough, the window tells you so and nothing is printed or saved yet. Click again to go on anyway.
 
 Limits of printing:
 

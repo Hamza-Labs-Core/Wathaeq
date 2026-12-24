@@ -6,15 +6,16 @@ use maktab_kit::print::{
     session::{Config, Extra, Outcome, Printers, System},
     setup::{Orientation, Scale},
     system::Sides,
-    Cancel, Error, Printout, Result, Setup, Source,
+    Cancel, Error, Printout, Result, Setup, Source, Tell,
 };
 use slint::ComponentHandle;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use wathaeq_core::print::{
-    arrange, reads_rtl, write_sheets, Arrangement, Faces, NotPrinted, PaperDocument, SheetOptions,
+    arrange, reads_rtl, write_sheets, Arrangement, Faces, NotPrinted, PaperDocument, Sheet,
+    SheetOptions,
 };
 use wathaeq_core::{format_page_label, read_page_labels, Document, PrintScale};
 use wathaeq_render::{render_checked, PartialReason, RenderOptions};
@@ -240,69 +241,54 @@ impl Paper {
     }
 }
 
+/// The pages that were chosen, and how they lie on the sheets.
+struct Plan {
+    pages: Vec<usize>,
+    /// Of all pages of the document.
+    sizes: Vec<(f32, f32)>,
+    options: SheetOptions,
+}
+
+impl Plan {
+    fn sheets(&self, pages: &[usize]) -> Vec<Sheet> {
+        arrange(&self.sizes, pages, &self.options)
+    }
+}
+
+fn failed(error: wathaeq_core::Error) -> Error {
+    match error {
+        wathaeq_core::Error::Cancelled => Error::Cancelled,
+        error => {
+            tracing::warn!(%error, "the document could not be laid out for printing");
+            Error::Document(error.to_string())
+        }
+    }
+}
+
 impl Source for Paper {
     fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
-        let mut pages = match self.what.get(setup.option("what")) {
-            Some(What::Current) => vec![self.current],
-            Some(What::Chosen) => {
-                // The range counts the pages of the document here too.
-                let named = setup.selected(self.doc.page_count())?;
-                let mut pages = self.chosen.clone();
-                pages.retain(|page| named.contains(page));
-                pages
-            }
-            _ => setup.selected(self.doc.page_count())?,
-        };
-        if pages.is_empty() {
-            return Err(Error::NoPages);
-        }
-        let arrangement = LAYOUTS[setup.option("layout").min(LAYOUTS.len() - 1)];
-        let rtl = match setup.option("order") {
-            1 => false,
-            2 => true,
-            _ => reads_rtl(&self.doc),
-        };
+        let plan = self.plan(setup)?;
         cancel.check()?;
-        let options = SheetOptions {
-            paper: setup.paper.size(),
-            landscape: match setup.orientation {
-                Orientation::Document => None,
-                Orientation::Portrait => Some(false),
-                Orientation::Landscape => Some(true),
-            },
-            arrangement,
-            rtl,
-        };
-        let sizes: Vec<_> = self
-            .doc
-            .pages()
-            .iter()
-            .map(|page| (page.width, page.height))
-            .collect();
         let scale = match setup.scale {
             Scale::Fit | Scale::Width => PrintScale::Fit,
             Scale::Actual => PrintScale::Actual,
             Scale::Percent(percent) => PrintScale::CustomPercent(percent.into()),
         };
+        let SheetOptions {
+            arrangement, rtl, ..
+        } = plan.options;
         let stop = || cancel.is_cancelled();
-        let failed = |error| match error {
-            wathaeq_core::Error::Cancelled => Error::Cancelled,
-            error => {
-                tracing::warn!(%error, "the document could not be laid out for printing");
-                Error::Document(error.to_string())
-            }
-        };
         let paper = self.on_paper().map_err(failed)?;
         cancel.check()?;
         let mut damaged = self.damaged();
         // One damaged page does not keep the others from the paper.
         let (pdf, sheets, printed) = loop {
-            let mut good = pages.clone();
+            let mut good = plan.pages.clone();
             good.retain(|page| !damaged.contains(page));
             if good.is_empty() {
                 return Err(Error::Document("no page can be printed".into()));
             }
-            let sheets = arrange(&sizes, &good, &options);
+            let sheets = plan.sheets(&good);
             match write_sheets(&paper, &sheets, scale, &self.title, rtl, &stop) {
                 Ok(pdf) => break (pdf, sheets, good),
                 Err(wathaeq_core::Error::Cancelled) => return Err(Error::Cancelled),
@@ -317,11 +303,11 @@ impl Source for Paper {
                 }
             }
         };
-        pages.retain(|page| damaged.contains(page));
+        let mut missing = plan.pages;
+        missing.retain(|page| damaged.contains(page));
         let left = paper.not_printed(&printed);
-        let undrawn = self.undrawn(&paper, &printed, cancel)?;
         let marked = printed.iter().any(|page| self.marked.contains(page));
-        let mut notes = notes(&pages, &undrawn, left, self.named);
+        let mut notes = notes(&missing, left, self.named);
         // Otherwise it is the reason not to save them.
         if marked && !self.may_copy {
             notes.insert(0, (MARKED.0.into(), MARKED.1.into()));
@@ -330,43 +316,123 @@ impl Source for Paper {
             pdf,
             sheets: sheets.iter().map(|sheet| sheet.size).collect(),
             // Pages over the safety limits are not on screen either.
-            partial: self.doc.has_unexposed_pages() || !pages.is_empty() || !undrawn.is_empty(),
+            partial: self.doc.has_unexposed_pages() || !missing.is_empty(),
             notes,
             paper_only: self.paper_only(setup, left, marked),
             sides: (arrangement == Arrangement::Booklet(Faces::Both)).then_some(Sides::ShortEdge),
         })
     }
+
+    /// Finds the pages with a picture or a font that cannot be drawn. That
+    /// takes longer than the preview, which does not wait for it.
+    fn look(&self, setup: &Setup, sheet: usize, cancel: &Cancel, tell: &Tell<'_>) -> Result<()> {
+        let mut plan = self.plan(setup)?;
+        cancel.check()?;
+        let paper = self.on_paper().map_err(failed)?;
+        let damaged = self.damaged();
+        let mut good = std::mem::take(&mut plan.pages);
+        good.retain(|page| !damaged.contains(page));
+        if good.is_empty() {
+            return Ok(());
+        }
+        let sheets = plan.sheets(&good);
+        // The sheet on screen, those after it, and then those before it.
+        let (before, rest) = sheets.split_at(sheet.min(sheets.len()));
+        let mut pages = Vec::new();
+        for &(page, _) in rest.iter().chain(before).flat_map(|sheet| &sheet.pages) {
+            if !pages.contains(&page) {
+                pages.push(page);
+            }
+        }
+        self.find_undrawn(&paper, &pages, cancel, tell)
+    }
 }
 
 impl Paper {
+    fn plan(&self, setup: &Setup) -> Result<Plan> {
+        let pages = match self.what.get(setup.option("what")) {
+            Some(What::Current) => vec![self.current],
+            Some(What::Chosen) => {
+                // The range counts the pages of the document here too.
+                let named = setup.selected(self.doc.page_count())?;
+                let mut pages = self.chosen.clone();
+                pages.retain(|page| named.contains(page));
+                pages
+            }
+            _ => setup.selected(self.doc.page_count())?,
+        };
+        if pages.is_empty() {
+            return Err(Error::NoPages);
+        }
+        let options = SheetOptions {
+            paper: setup.paper.size(),
+            landscape: match setup.orientation {
+                Orientation::Document => None,
+                Orientation::Portrait => Some(false),
+                Orientation::Landscape => Some(true),
+            },
+            arrangement: LAYOUTS[setup.option("layout").min(LAYOUTS.len() - 1)],
+            rtl: match setup.option("order") {
+                1 => false,
+                2 => true,
+                _ => reads_rtl(&self.doc),
+            },
+        };
+        let sizes = self.doc.pages().iter();
+        Ok(Plan {
+            pages,
+            sizes: sizes.map(|page| (page.width, page.height)).collect(),
+            options,
+        })
+    }
+
     fn damaged(&self) -> BTreeSet<usize> {
         let known = self.damaged.lock();
         known.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Those of `pages` with a picture or a font that cannot be drawn. Each is
-    /// drawn once, very small, for all choices.
-    fn undrawn(
+    /// Tells which of `pages` have a picture or a font that cannot be drawn,
+    /// after each one that is found. Each page is drawn once, very small, for
+    /// all choices, in the order given.
+    fn find_undrawn(
         &self,
         paper: &PaperDocument,
         pages: &[usize],
         cancel: &Cancel,
-    ) -> Result<Vec<usize>> {
+        tell: &Tell<'_>,
+    ) -> Result<()> {
         let known = || self.undrawn.lock().unwrap_or_else(PoisonError::into_inner);
-        let new: BTreeSet<usize> = {
+        // Told while nobody else can add a page, so the longest list is last.
+        let tell_of = |known: &BTreeMap<usize, bool>| {
+            let mut found: Vec<usize> = pages.to_vec();
+            found.retain(|page| known.get(page) == Some(&true));
+            found.sort_unstable();
+            if !found.is_empty() {
+                tell(vec![undrawn_note(&found)]);
+            }
+        };
+        let new: Vec<usize> = {
             let known = known();
+            tell_of(&known);
             let new = pages.iter().filter(|page| !known.contains_key(*page));
             new.copied().collect()
         };
-        let new: Vec<usize> = new.into_iter().collect();
         let next = AtomicUsize::new(0);
         let look = || {
             while !cancel.is_cancelled() {
                 let Some(&page) = new.get(next.fetch_add(1, Ordering::Relaxed)) else {
                     break;
                 };
-                let lacks = lacks_something(paper.document(), page);
-                known().insert(page, lacks);
+                let lacks = lacks_something(paper.document(), page, cancel);
+                // One that was cut short says nothing about its page.
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let mut known = known();
+                known.insert(page, lacks);
+                if lacks {
+                    tell_of(&known);
+                }
             }
         };
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -375,16 +441,12 @@ impl Paper {
                 scope.spawn(look);
             }
         });
-        cancel.check()?;
-        let known = known();
-        let lacks = |page: &usize| known.get(page) == Some(&true);
-        Ok(pages.iter().copied().filter(|page| lacks(page)).collect())
+        cancel.check()
     }
 }
 
-fn lacks_something(doc: &Document, page: usize) -> bool {
-    let stop = AtomicBool::new(false);
-    let small = render_checked(doc, page, 0.1, RenderOptions::default(), &stop);
+fn lacks_something(doc: &Document, page: usize, cancel: &Cancel) -> bool {
+    let small = render_checked(doc, page, 0.1, RenderOptions::default(), cancel.flag());
     small.map_or(true, |small| {
         // Comments without a look are counted already.
         let counts = |reason: &PartialReason| {
@@ -426,14 +488,31 @@ fn list(pages: &[usize], comma: &str) -> String {
     list
 }
 
+/// That these pages, at least one, have something that cannot be drawn.
+fn undrawn_note(pages: &[usize]) -> (String, String) {
+    if let [page] = pages {
+        let page = page + 1;
+        return (
+            format!("Page {page} has a picture or a font that Wathaeq cannot draw. It can be missing or look different."),
+            format!("في الصفحة {page} صورة أو خط لا يستطيع وثائق رسمه، فقد ينقص أو يظهر بشكل مختلف."),
+        );
+    }
+    let n = pages.len();
+    (
+        format!(
+            "{n} pages have pictures or fonts that Wathaeq cannot draw: {}. These can be missing or look different.",
+            list(pages, ", ")
+        ),
+        format!(
+            "في هذه الصفحات وعددها {n} صور أو خطوط لا يستطيع وثائق رسمها: {}. قد تنقص أو تظهر بشكل مختلف.",
+            list(pages, "، ")
+        ),
+    )
+}
+
 /// What the user should know about the pages, in English and Arabic: those that
 /// are missing, what is not on the others, and how the pages are counted.
-fn notes(
-    missing: &[usize],
-    undrawn: &[usize],
-    left: NotPrinted,
-    named: bool,
-) -> Vec<(String, String)> {
+fn notes(missing: &[usize], left: NotPrinted, named: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
     match missing.len() {
         0 => {}
@@ -452,29 +531,6 @@ fn notes(
             format!(
                 "تعذّر تجهيز هذه الصفحات وعددها {n}، فتُركت: {}.",
                 list(missing, "، ")
-            ),
-        )),
-    }
-    match undrawn.len() {
-        0 => {}
-        1 => out.push((
-            format!(
-                "Page {} has a picture or a font that Wathaeq cannot draw. It can be missing or look different.",
-                undrawn[0] + 1
-            ),
-            format!(
-                "في الصفحة {} صورة أو خط لا يستطيع وثائق رسمه، فقد ينقص أو يظهر بشكل مختلف.",
-                undrawn[0] + 1
-            ),
-        )),
-        n => out.push((
-            format!(
-                "{n} pages have pictures or fonts that Wathaeq cannot draw: {}. These can be missing or look different.",
-                list(undrawn, ", ")
-            ),
-            format!(
-                "في هذه الصفحات وعددها {n} صور أو خطوط لا يستطيع وثائق رسمها: {}. قد تنقص أو تظهر بشكل مختلف.",
-                list(undrawn, "، ")
             ),
         )),
     }
@@ -557,6 +613,9 @@ pub fn open(win: &ViewerWindow, session: &Session, desktop: Desktop) {
         }),
         printers: (desktop.printers)(),
     };
+    // The button of a drag on the pages is let go over the print window.
+    win.invoke_drag_stop();
+    win.global::<crate::Waiting>().set_held(false);
     crate::print_window::open(win, paper.config(arabic), Arc::new(paper), hooks);
 }
 
@@ -585,7 +644,8 @@ pub(crate) fn bind(win: &ViewerWindow, session: std::rc::Rc<std::cell::RefCell<S
     win.on_print(move || {
         let Some(win) = weak.upgrade() else { return };
         if win.get_update_installing()
-            || win.global::<crate::PrintState>().get_open()
+            // Also when the window is about to close.
+            || crate::close::settles(&win)
             || crate::files::waits_for_answer(&win)
         {
             return;
