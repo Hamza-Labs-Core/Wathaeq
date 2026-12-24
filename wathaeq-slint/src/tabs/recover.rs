@@ -765,6 +765,55 @@ impl TabSet {
         self.keep(Which::All);
     }
 
+    /// The session of the computer ends: when this returns, what is typed now is in the copies,
+    /// or `left` is over. Whether nothing is missing. It asks nothing, and the window can go on
+    /// after it.
+    pub fn keep_for_shutdown(self: &Rc<Self>, left: Duration) -> bool {
+        let start = Instant::now();
+        // In the middle of a command, the last regular copies are what is left.
+        let free = |tab: &Tab| match &tab.held {
+            Held::Open(open) => open.state.try_borrow_mut().is_ok(),
+            _ => true,
+        };
+        let idle = self
+            .tabs
+            .try_borrow_mut()
+            .is_ok_and(|tabs| tabs.iter().all(free));
+        let Some(win) = self.weak.upgrade().filter(|_| idle) else {
+            return false;
+        };
+        // Typed words that don't fit their field are in no copy.
+        let stuck = win.invoke_finish_typing();
+        // A copy on its way can be older than the changes, and its report must not pass for
+        // that of the next one.
+        self.heard_all(start, left);
+        self.keep(Which::All);
+        self.heard_all(start, left);
+        let tabs = self.tabs.borrow();
+        let kept = |tab: &Tab| match &tab.held {
+            Held::Open(open) => {
+                let session = open.state.borrow();
+                let copy = tab.kept.as_ref().filter(|k| k.refused.is_none());
+                !session.edit.is_dirty()
+                    || copy.is_some_and(|k| k.copy.as_ref() == Some(&state(&session)))
+            }
+            _ => true,
+        };
+        !stuck && tabs.iter().all(kept)
+    }
+
+    /// Wait until no copy is on its way, but not longer than `left` from `start`.
+    fn heard_all(self: &Rc<Self>, start: Instant, left: Duration) {
+        loop {
+            self.listen();
+            let waits = |tab: &Tab| tab.kept.as_ref().is_some_and(|k| k.sent.is_some());
+            if !self.tabs.borrow().iter().any(waits) || start.elapsed() >= left {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn keep(self: &Rc<Self>, which: Which) {
         self.listen();
         let store = self.recovery.store.borrow();

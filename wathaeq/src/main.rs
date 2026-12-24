@@ -66,7 +66,7 @@ use wathaeq_slint::update::{
 };
 use wathaeq_slint::drives::{self, InUse};
 use wathaeq_slint::{
-    after_update, save_target, window_with_tabs, ExportQuestion, ExportTarget, Session, TabSet, ViewerWindow,
+    after_update, save_target, window_with_tabs, ExportQuestion, ExportTarget, Session, TabSet, Tabs, ViewerWindow,
 };
 
 /// The name of the app, for the title of a message box.
@@ -2158,6 +2158,17 @@ fn show(win: &ViewerWindow, tabs: &Rc<TabSet>) -> ExitCode {
     if let Some(folder) = signing::own_file("unsaved") {
         tabs.keep_unsaved(&folder);
     }
+    // Shutdown, sign-out and Quit from the Dock do not close the window.
+    let keeps = Rc::downgrade(tabs);
+    maktab_kit::session::install(
+        win,
+        move |_, left| {
+            keeps
+                .upgrade()
+                .is_none_or(|tabs| tabs.keep_for_shutdown(left))
+        },
+        |win| win.get_unsaved_open() || win.global::<Tabs>().get_saves_waiting() > 0,
+    );
     let ran = win.run();
     tabs.finish();
     if let Err(err) = ran {

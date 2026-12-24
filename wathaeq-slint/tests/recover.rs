@@ -166,6 +166,56 @@ fn unsaved_changes_come_back_in_place_of_the_same_file() {
 }
 
 #[test]
+fn the_end_of_the_session_keeps_what_is_typed_now() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("session");
+        let (a, b) = (folder.form("a.pdf"), folder.form("b.pdf"));
+        let before = std::fs::read(&a).unwrap();
+        let (ui, tabs, _) = folder.window(false, &[&a, &b]);
+        // Nothing is unsaved.
+        assert!(tabs.keep_for_shutdown(long));
+        assert!(folder.copies().is_empty());
+        // Two files, and nobody left the field in the second one. Nothing waits here for a copy.
+        tabs.select(0);
+        settle(ui.window());
+        fill(&ui, "Mona");
+        tabs.select(1);
+        settle(ui.window());
+        ui.global::<Forms>().invoke_focus(place(&ui).0);
+        settle(ui.window());
+        type_text(ui.window(), "Sa");
+        assert!(tabs.keep_for_shutdown(long));
+        assert_eq!(folder.copies().len(), 2);
+        assert!(!ui.get_unsaved_open());
+        assert_eq!(std::fs::read(&a).unwrap(), before);
+        // The shutdown was called off, and the person goes on.
+        fill(&ui, "Sami");
+        assert!(tabs.keep_for_shutdown(long));
+        assert_eq!(folder.copies().len(), 2);
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[]);
+        assert_eq!(ui.global::<Recover>().get_count(), 2);
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        let mut names: Vec<_> = (0..2)
+            .map(|i| {
+                tabs.select(i);
+                settle(ui.window());
+                place(&ui).1
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names[0], "Mona");
+        assert!(names[1].contains("Sami"), "{}", names[1]);
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
 fn a_file_with_changes_of_its_own_stays_beside_the_copy() {
     on_ui_thread(|| {
         let folder = Folder::new("beside");
