@@ -1189,7 +1189,7 @@ export component WathaeqViewer inherits Rectangle {
                         enabled: !root.update-installing && root.pages > 0;
                         clicked => { root.save-as(); }
                     }
-                    if Comparing.available && root.width >= 1000px: IconButton {
+                    if Comparing.available && root.width >= 1040px: IconButton {
                         icon: CompareIcons.compare;
                         text: root.rtl ? "مقارنة بملف آخر" : "Compare with another file";
                         enabled: !root.update-installing && root.pages > 0;
