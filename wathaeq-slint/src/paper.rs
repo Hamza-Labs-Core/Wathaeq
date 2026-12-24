@@ -104,11 +104,27 @@ fn limit_contrast(bg: Rgb, ink: Rgb, max: f32) -> Rgb {
     mix(bg, ink, lo)
 }
 
+const WHITE: Rgb = [255; 3];
+
+/// Light text can be read on it, so it is no glare on a dark page.
+fn is_dark(fill: Rgb) -> bool {
+    contrast(WHITE, fill) >= 4.5
+}
+
+/// For text whose own colour cannot be read on this fill.
+fn ink_on(p: Paper, rgb: Rgb, fill: Rgb) -> Rgb {
+    if is_dark(fill) {
+        WHITE
+    } else {
+        p.marked_ink(rgb)
+    }
+}
+
 fn unknown_ink(p: Paper, rgb: Rgb, bg: Rgb, mapped_bg: Rgb) -> Pixel {
     let distance = (0..3).map(|i| rgb[i].abs_diff(bg[i])).max().unwrap();
     let ink = p.ink(rgb);
     let ink = if relative(ink, mapped_bg) < 3. {
-        p.marked_ink(rgb)
+        ink_on(p, rgb, mapped_bg)
     } else {
         ink
     };
@@ -132,6 +148,8 @@ fn mapped_fill(p: Paper, rgb: Rgb, behind_text: bool) -> Rgb {
     let hi = *rgb.iter().max().unwrap();
     if lo >= 173 || hi - lo < 28 {
         limit_contrast(p.page, p.shading(rgb), relative([255; 3], rgb))
+    } else if behind_text && is_dark(rgb) {
+        rgb
     } else if behind_text {
         p.marker(rgb)
     } else {
@@ -499,7 +517,7 @@ fn apply(
                             {
                                 l.mapped
                             } else {
-                                p.marked_ink(rgb)
+                                ink_on(p, rgb, blend.paper)
                             };
                             painted = true;
                         }
@@ -521,8 +539,10 @@ fn apply(
             let paper = opaque(p.page);
             let bg = opaque(blend.bg);
             let mapped_bg = opaque(blend.paper);
+            // White on a colour is a letter or a line, not the page.
+            let letters = painted && blend.ink == WHITE && blend.bg != WHITE;
             let span = &mut row[a..b];
-            if span == &whites[..b - a] {
+            if !letters && span == &whites[..b - a] {
                 span.copy_from_slice(&backing[..b - a]);
                 continue;
             }
@@ -546,7 +566,7 @@ fn apply(
                 .map(|r| &*strokes.entry(r).or_insert_with(|| Ramp::new(r)));
             for px in span {
                 if *px == white {
-                    *px = paper;
+                    *px = if letters { opaque(blend.text) } else { paper };
                     continue;
                 }
                 if *px == bg {
@@ -654,6 +674,71 @@ mod tests {
                 *px = opaque(mark);
             }
             assert!(pixels(&raster).as_bytes() == raster);
+        }
+    }
+
+    #[test]
+    fn a_dark_header_keeps_its_colour_and_its_light_text() {
+        use pdf_writer::{Name, Pdf, Rect, Ref};
+        use wathaeq_core::Limits;
+        let teal = [13, 92, 102];
+        // The colour of the fill and of the text on it, and whether the fill stays.
+        let cases = [
+            (teal, [255; 3], true),
+            (teal, [204, 230, 230], true),
+            (teal, [0; 3], true),
+            ([153, 26, 26], [255; 3], true),
+            ([255, 230, 51], [13, 26, 77], false),
+            ([102, 217, 153], [255; 3], false),
+        ];
+        let number = |c: [u8; 3]| c.map(|v| format!("{:.4}", f32::from(v) / 255.)).join(" ");
+        for (fill, ink, stays) in cases {
+            let mut pdf = Pdf::new();
+            let [root, pages, page, stream, font] = [1, 2, 3, 4, 5].map(Ref::new);
+            pdf.catalog(root).pages(pages);
+            pdf.pages(pages).kids([page]).count(1);
+            pdf.page(page)
+                .parent(pages)
+                .media_box(Rect::new(0., 0., 200., 200.))
+                .contents(stream)
+                .resources()
+                .fonts()
+                .pair(Name(b"F1"), font);
+            pdf.type1_font(font).base_font(Name(b"Helvetica-Bold"));
+            let content = format!(
+                "{} rg 0 120 200 60 re f {} rg BT /F1 40 Tf 20 135 Td (HILL) Tj ET",
+                number(fill),
+                number(ink)
+            );
+            pdf.stream(stream, content.as_bytes());
+            let doc = Document::open(pdf.finish(), Limits::standalone()).unwrap();
+            let stop = AtomicBool::new(false);
+            let cache = RenderCache::new();
+            let white = render_screen_with_cache(&doc, 0, 1., 0, &stop, &cache).unwrap();
+            let source = white.rgba.as_chunks::<4>().0;
+            for mode in 1..=3 {
+                let mut key = RenderKey::new(0, 1., false, Default::default());
+                key.paper = mode;
+                let mut mapped = super::super::Pixels::clone_from_slice(&white.rgba, 200, 200);
+                apply(&doc, key, &white.rgba, &mut mapped, &stop);
+                let output = mapped.as_bytes().as_chunks::<4>().0;
+                let page = theme(mode).unwrap().page;
+                assert_eq!(output[190 * 200 + 100], opaque(page));
+                let ground = output[30 * 200 + 5];
+                assert_eq!(ground == opaque(fill), stays, "{fill:?}");
+                let ground = [ground[0], ground[1], ground[2]];
+                let mut letters = 0;
+                for (from, to) in source.iter().zip(output) {
+                    if *from == opaque(ink) && from != &[255; 4]
+                        || ink == [255; 3] && *from == [255; 4] && *to != opaque(page)
+                    {
+                        letters += 1;
+                        let to = [to[0], to[1], to[2]];
+                        assert!(contrast(to, ground) >= 4.5, "{ink:?} on {fill:?}: {to:?}");
+                    }
+                }
+                assert!(letters > 100, "{ink:?} on {fill:?}: {letters}");
+            }
         }
     }
 

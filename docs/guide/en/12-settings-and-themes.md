@@ -31,6 +31,8 @@ In the dark theme, pages open on a dark page.
 
 The same choice is in Settings, for all Maktab apps. Only **Apply to all pages** is for this window. Some pages with gradients or transparency stay white.
 
+Light areas on the page turn dark. Dark areas with light text on them stay as they are, and highlights stay bright.
+
 The dark page is for the screen only. Your files do not change.
 
 ## Night paper contrast
