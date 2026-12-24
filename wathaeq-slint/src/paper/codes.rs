@@ -2,6 +2,7 @@
 //! QR codes and barcodes that a page draws from small boxes. A phone reads them dark on light,
 //! so they keep their real colours, with the light surround they need.
 use super::{is_dark, Rgb, WHITE};
+use std::sync::atomic::{AtomicBool, Ordering};
 use wathaeq_core::{
     paint_bounds,
     text::{PageText, SourcePaint},
@@ -41,6 +42,7 @@ const MOST: usize = 30_000_000;
 struct Look<'a> {
     text: &'a PageText,
     left: usize,
+    cancel: &'a AtomicBool,
 }
 
 impl Look<'_> {
@@ -54,9 +56,10 @@ impl Look<'_> {
             }
             if let Some(shape) = piece.shape {
                 let shape = &self.text.shapes[shape as usize];
-                let points: usize = shape.contours.iter().map(Vec::len).sum();
+                let mut points = 0;
+                let inside = shape.contains_counted(x, y, &mut points);
                 self.left = self.left.saturating_sub(points);
-                if !shape.contains(x, y) {
+                if !inside {
                     continue;
                 }
             }
@@ -75,6 +78,9 @@ impl Look<'_> {
             let size = side / n as f32;
             let far = n - 8;
             let corners = [(0, 0), (far, 0), (0, far)];
+            if self.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let fits = corners.iter().all(|&(left, top)| {
                 (0..8).all(|y| {
                     (0..8).all(|x| {
@@ -97,7 +103,7 @@ impl Look<'_> {
 }
 
 /// The width of the narrowest bar when the pieces are the bars of a barcode.
-fn bars(pieces: &[Piece], [_, t, _, b]: Zone) -> Option<f32> {
+fn bars(text: &PageText, pieces: &[Piece], [_, t, _, b]: Zone) -> Option<f32> {
     let bars: Vec<_> = pieces.iter().filter(|p| p.dark).map(|p| p.at).collect();
     // Some codes have a few longer bars.
     let full = |z: &Zone| (z[1] - t).abs() < 0.5 && b - z[3] < (b - t) * 0.2;
@@ -110,7 +116,15 @@ fn bars(pieces: &[Piece], [_, t, _, b]: Zone) -> Option<f32> {
         && narrow <= 4.
         && (1.5..=9.).contains(&(wide / narrow))
         && b - t >= 5. * narrow;
-    fits.then_some(narrow)
+    // The dark cells of a table have words on them, the bars of a code never do.
+    let written = || {
+        text.paints.iter().any(|(r, paint)| {
+            let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+            let on = |z: &Zone| z[0] <= x && x < z[2] && z[1] <= y && y < z[3];
+            matches!(paint, SourcePaint::Text(_) | SourcePaint::Type3(_)) && bars.iter().any(on)
+        })
+    };
+    (fits && !written()).then_some(narrow)
 }
 
 /// Splits pieces that are far from each other.
@@ -145,7 +159,7 @@ fn groups(mut pieces: Vec<Piece>, axis: usize, tries: usize, out: &mut Vec<Vec<P
 }
 
 /// The codes of a page with the light surround they need.
-pub(super) fn find(text: &PageText) -> Vec<Rect> {
+pub(super) fn find(text: &PageText, cancel: &AtomicBool) -> Vec<Rect> {
     let mut runs: Vec<Vec<Piece>> = Vec::new();
     let mut colour: Option<Rgb> = None;
     for &(r, paint) in &text.paints {
@@ -186,9 +200,16 @@ pub(super) fn find(text: &PageText) -> Vec<Rect> {
             }),
         }
     }
-    let mut look = Look { text, left: MOST };
+    let mut look = Look {
+        text,
+        left: MOST,
+        cancel,
+    };
     let mut codes = Vec::new();
     for run in runs {
+        if cancel.load(Ordering::Relaxed) {
+            return codes;
+        }
         // White around the code is no part of it.
         let first = run.iter().position(|p| p.dark).unwrap_or(0);
         let mut parts = Vec::new();
@@ -197,7 +218,7 @@ pub(super) fn find(text: &PageText) -> Vec<Rect> {
             let code = around(part.iter().filter(|p| p.dark).map(|p| p.at));
             let quiet = if let Some(size) = look.qr(&part, code) {
                 [4. * size; 2]
-            } else if let Some(narrow) = bars(&part, code) {
+            } else if let Some(narrow) = bars(text, &part, code) {
                 [10. * narrow, 2. * narrow]
             } else {
                 continue;

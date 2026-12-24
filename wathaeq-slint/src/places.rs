@@ -133,7 +133,7 @@ fn unheld(win: &ViewerWindow) -> bool {
         return false;
     }
     let holder = window.focus_item.borrow().upgrade();
-    // Not by the type of the item: that compares addresses, which differ on macOS.
+    // Not by the type of the item, which Slint tells by an address.
     holder.is_none_or(|item| {
         item.accessible_role() == AccessibleRole::TextInput && !window.text_input_focused()
     })
