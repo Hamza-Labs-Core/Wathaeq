@@ -62,7 +62,7 @@ pub(super) fn which(builder: &PdfBuilder, numbers: &HashMap<u32, u32>) -> HashMa
     }
     numbers
         .iter()
-        .filter(|(_, id)| !masks.contains(id))
+        .filter(|(_, id)| !masks.contains(*id))
         .filter_map(|(new, id)| Some((*new, fitting(builder, builder.get_object(*id)?)?)))
         .collect()
 }
@@ -187,8 +187,8 @@ pub(super) fn smaller(
         taker.sizes = sizes
             .shown
             .iter()
-            .filter(|(id, (first, _))| *first == page && fit.contains_key(id))
-            .filter(|(id, _)| !sizes.unsure.contains(id))
+            .filter(|(id, (first, _))| *first == page && fit.contains_key(*id))
+            .filter(|(id, _)| !sizes.unsure.contains(*id))
             .map(|(id, (_, size))| (*id, *size))
             .collect();
         if !taker.sizes.is_empty() {
@@ -224,8 +224,7 @@ fn id_of(image: &Image<'_, '_>) -> Option<u32> {
         Image::Stencil(s) => s.stream(),
         Image::Raster(r) => r.stream(),
     };
-    let id = stream.dict().obj_id()?;
-    u32::try_from(id.obj_number).ok()
+    Some(stream.dict().obj_id()?.obj_number)
 }
 
 /// How large each picture is shown at most, and on which page first.
