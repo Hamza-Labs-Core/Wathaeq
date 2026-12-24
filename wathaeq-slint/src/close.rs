@@ -72,6 +72,10 @@ impl CloseGuard {
         if self.discard.take() {
             return CloseRequestResponse::HideWindow;
         }
+        // A job on its way to the printer: the print window asks first.
+        if crate::print_window::hold_close(&ui) {
+            return CloseRequestResponse::KeepWindowShown;
+        }
         // The question must not end up under the print window.
         let print = ui.global::<crate::PrintState>();
         if print.get_open() {

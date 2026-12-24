@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Printing and "Save as PDF" from the viewer. The printers only take notes.
+use maktab_kit::files::{self, Answer};
 use maktab_kit::print::{
     session::Printers,
     setup::{Orientation, Paper as Sized, Scale},
@@ -302,18 +303,15 @@ fn wait(ui: &ViewerWindow, ready: impl Fn(&PrintState<'_>) -> bool) {
 #[test]
 fn ctrl_p_prints_and_saves() {
     i_slint_backend_testing::init_no_event_loop();
+    files::stand_in_save(|save| {
+        assert_eq!(save.name, "Agreement (print).pdf");
+        assert_eq!(save.title, "Save as PDF");
+        Answer::Files(vec![saved_to()])
+    });
     let nothing = |_: Vec<u8>, _: bool, _: &[PathBuf]| Ok(String::new());
     let ui = window_editable(copies("en", 5), false, nothing, |_, _| Ok(String::new())).unwrap();
     // The same document, with a desktop that only takes notes.
     let desktop = Desktop {
-        save_pdf: |suggested, arabic| {
-            let name = suggested.file_name().unwrap();
-            assert_eq!(
-                (name.to_str(), arabic),
-                (Some("Agreement (print).pdf"), false)
-            );
-            Some(saved_to())
-        },
         printers: || Arc::new(Notes),
     };
     let session = copies("en", 5);

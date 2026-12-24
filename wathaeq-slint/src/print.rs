@@ -20,8 +20,6 @@ use wathaeq_core::{Document, PrintScale};
 /// nothing reaches a real printer.
 #[derive(Clone, Copy)]
 pub struct Desktop {
-    /// Asks where to save a PDF, in Arabic or English, starting from this path.
-    pub save_pdf: fn(&Path, bool) -> Option<PathBuf>,
     /// Where the printers are.
     pub printers: fn() -> Arc<dyn Printers>,
 }
@@ -29,7 +27,6 @@ pub struct Desktop {
 impl Default for Desktop {
     fn default() -> Self {
         Self {
-            save_pdf: maktab_kit::print::ask_for_pdf,
             printers: || Arc::new(System),
         }
     }
@@ -242,7 +239,6 @@ pub fn open(win: &ViewerWindow, session: &Session, desktop: Desktop) {
     let suggested = paper.suggested(arabic);
     let hooks = crate::print_window::Hooks {
         suggest: Box::new(move |_| suggested.clone()),
-        save_as: Box::new(desktop.save_pdf),
         closed: Box::new(|win, outcome| {
             if let Some(told) = told(&outcome, win.get_rtl()) {
                 win.set_status(told.into());
