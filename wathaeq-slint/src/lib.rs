@@ -24,6 +24,7 @@ mod parts;
 mod places;
 mod protect;
 mod read;
+mod redact;
 mod save_as;
 mod selection;
 mod shared;
@@ -439,6 +440,7 @@ pub struct Session {
     collapsed_outline: HashSet<usize>,
     markup: markup::MarkState,
     forms: forms::FormState,
+    marked: redact::Marked,
     /// Locks copies of unsaved changes as the file is locked.
     lock: Option<wathaeq_core::Protection>,
     /// The next change is only one of the outline.
@@ -533,6 +535,7 @@ impl Session {
             collapsed_outline: HashSet::new(),
             markup: markup::MarkState::default(),
             forms: forms::FormState::default(),
+            marked: redact::Marked::default(),
             lock: None,
             only_titles: false,
         };
@@ -565,6 +568,7 @@ impl Session {
             self.selection_anchor = None;
             return Ok(true);
         }
+        self.marked.pages_changed();
         self.page_cache.clear();
         self.thumb_cache.clear();
         self.partial_pages.clear();
@@ -2060,6 +2064,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     ("password", "File password", "كلمة مرور للملف", "", false),
+    (
+        "redact",
+        "Black out for good",
+        "حجب نهائي",
+        "",
+        false,
+    ),
     ("theme", "Switch appearance", "تبديل المظهر", "", false),
     ("language", "Switch language", "تبديل اللغة", "", false),
     ("save", "Save", "حفظ", "Ctrl+S", false),
@@ -2188,14 +2199,14 @@ pub fn palette_rows(
             return false;
         };
         (organize || !organize_only)
-            && (can_save || !matches!(name, "save" | "save-as" | "password" | "add-title"))
+            && (can_save || !matches!(name, "save" | "save-as" | "password" | "redact" | "add-title"))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
     out
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 7] = [
+const TAB_COMMANDS: [&str; 8] = [
     "open",
     "close-tab",
     "next-tab",
@@ -2203,6 +2214,7 @@ const TAB_COMMANDS: [&str; 7] = [
     "reopen-tabs",
     "save-as",
     "split",
+    "redact",
 ];
 
 /// [`palette_rows`] over all of the viewer's commands.
@@ -4378,6 +4390,7 @@ fn bind_session(
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
     read::bind(win, &state);
     protect::bind(win, &state, &installing_flag, can_save);
+    redact::bind(win, &state, &installing_flag);
     markup::bind(
         win,
         markup::Parts {

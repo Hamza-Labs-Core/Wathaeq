@@ -153,6 +153,7 @@ export component ProtectPanel inherits Rectangle {
                         Across {
                             spacing: 8px;
                             Secret {
+                                place: 40;
                                 enabled: root.enabled;
                                 text <=> Protecting.password;
                                 placeholder-text: root.rtl ? "كلمة المرور" : "Password";
@@ -163,6 +164,7 @@ export component ProtectPanel inherits Rectangle {
                                 reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
                             }
                             Secret {
+                                place: 41;
                                 enabled: root.enabled;
                                 text <=> Protecting.password-again;
                                 placeholder-text: root.rtl ? "مرة أخرى" : "Again";
@@ -209,6 +211,7 @@ export component ProtectPanel inherits Rectangle {
                         Across {
                             spacing: 8px;
                             Secret {
+                                place: 42;
                                 enabled: root.enabled;
                                 text <=> Protecting.owner;
                                 placeholder-text: root.rtl ? "كلمة المرور" : "Password";
@@ -218,6 +221,7 @@ export component ProtectPanel inherits Rectangle {
                                 reveal => { area.show(self.absolute-position.y - fields.absolute-position.y, self.height); }
                             }
                             Secret {
+                                place: 43;
                                 enabled: root.enabled;
                                 text <=> Protecting.owner-again;
                                 placeholder-text: root.rtl ? "مرة أخرى" : "Again";
