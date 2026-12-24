@@ -4,7 +4,7 @@
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str};
 use std::sync::atomic::AtomicBool;
 use wathaeq_core::{encode_jpeg, Document, Limits};
-use wathaeq_render::looks::{differences, same, Sheet, FINE, QUICK};
+use wathaeq_render::looks::{differences, same, Difference, Sheet, FINE, QUICK};
 use wathaeq_render::{render_checked, RenderCache, RenderOptions};
 
 const WIDE: f32 = 300.0;
@@ -122,7 +122,8 @@ fn a_changed_digit_is_always_noted() {
                 };
                 for (i, j) in [(0, 1), (1, 0)] {
                     let found = found(i, j);
-                    assert!(found.any, "{size} {scale} {a} {b}");
+                    let told = found.more || !found.places.is_empty();
+                    assert!(told, "{size} {scale} {a} {b}");
                     // On the line with the total, when it is listed.
                     let line = 30.0 + size * 1.5;
                     for place in &found.places {
@@ -130,8 +131,7 @@ fn a_changed_digit_is_always_noted() {
                         assert!(top < line && end > line - size && end - top < size * 2.0);
                     }
                 }
-                let same = found(0, 0);
-                assert!(!same.any && same.places.is_empty());
+                assert_eq!(found(0, 0), Difference::default());
             }
         }
     }
