@@ -51,4 +51,4 @@ A very large or very complex file can reach a safety limit, such as 20,000 pages
 
 ## Close a file
 
-Click **Close** in the title bar. If you have unsaved changes, a bar asks **Save your changes to “name.pdf” before closing?** with the name of your file. Choose **Save**, **Don't save** or **Cancel**. See [Save](10-save.md).
+Click **Close** in the title bar. If you have unsaved changes, a bar asks **Save your changes to “name.pdf” before closing?** with the name of your file. Choose **Save**, **Keep editing** or **Discard changes**. See [Save](10-save.md).

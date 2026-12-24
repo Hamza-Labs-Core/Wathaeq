@@ -225,6 +225,8 @@ fn a_changed_tab_asks_before_it_closes() {
         click(ui.window(), "Close a.pdf");
         settle(ui.window());
         assert_eq!(ui.get_doc_title(), "a.pdf");
+        let asked = ui.global::<CloseQuestion>().get_text();
+        assert!(asked.contains("before closing the tab?"), "{asked}");
         answer(&ui, CloseAnswer::Cancel);
         assert_eq!(titles(&ui), ["a.pdf", "b.pdf"]);
         tabs.close(0);

@@ -59,14 +59,16 @@ Otherwise **Save** shows an error, in English, until you agree to a copy without
 With unsaved changes, a bar asks **Save your changes to “name.pdf” before closing?** with the name of your file.
 
 - **Save** saves the document, then closes the window. If the save does not work, the window stays open and shows the reason.
-- **Don't save** closes the window without your changes.
-- **Cancel**, or <kbd>Esc</kbd>, keeps the window open.
+- **Keep editing**, or <kbd>Esc</kbd>, keeps the window open.
+- **Discard changes** closes the window without saving.
+
+When you close a tab with unsaved changes, the same bar asks about its file. Only the tab closes.
 
 On a Mac, <kbd>Cmd+Q</kbd> asks the same question. Quitting from the Dock, or shutting down the Mac, does not ask: save first.
 
 ## If Wathaeq stops before you save
 
-A few seconds after a change, Wathaeq keeps a copy of the document with your changes on your computer. When you save, undo the changes or choose **Don't save**, the copy is deleted.
+A few seconds after a change, Wathaeq keeps a copy of the document with your changes on your computer. When you save, undo the changes or choose **Discard changes**, the copy is deleted.
 
 If Wathaeq or the computer stops first, a bar asks the next time you open Wathaeq: **The last changes to “name.pdf” were not saved. There is a copy from 14:32. Get them back?** The time is when the copy was made.
 

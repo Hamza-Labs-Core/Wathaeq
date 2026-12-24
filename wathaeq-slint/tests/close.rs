@@ -272,6 +272,17 @@ fn save_writes_the_changes_then_closes() {
             // The title bar has a Save of its own, so the answer goes through the keyboard,
             // where the question's Save has the focus.
             assert!(find(ui.window(), answer).is_some());
+            // A key that is held down answers nothing.
+            for text in [Key::Return, Key::Space].map(SharedString::from) {
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyPressRepeated { text });
+            }
+            assert!(asking(&ui) && disk.files.borrow().is_empty());
+            // Keep editing is in the middle, in reading order.
+            let middle = if rtl { "متابعة التحرير" } else { "Keep editing" };
+            let last = if rtl { "تجاهل التغييرات" } else { "Discard changes" };
+            let x = |label| find(ui.window(), label).unwrap().0;
+            assert_eq!(x(middle) < x(last), !rtl);
             key(ui.window(), Key::Return);
             gone(&ui);
             let files = disk.files.borrow();
@@ -283,9 +294,9 @@ fn save_writes_the_changes_then_closes() {
 }
 
 #[test]
-fn dont_save_closes_without_writing() {
+fn discard_closes_without_writing() {
     on_ui_thread(|| {
-        for (rtl, answer) in [(false, "Don't save"), (true, "عدم الحفظ")] {
+        for (rtl, answer) in [(false, "Discard changes"), (true, "تجاهل التغييرات")] {
             let (ui, disk) = window(rtl);
             ui.invoke_organize_insert_blank();
             close(&ui);
@@ -298,9 +309,9 @@ fn dont_save_closes_without_writing() {
 }
 
 #[test]
-fn cancel_keeps_the_window_and_the_changes() {
+fn keep_editing_keeps_the_window_and_the_changes() {
     on_ui_thread(|| {
-        for (rtl, answer) in [(false, "Cancel"), (true, "إلغاء")] {
+        for (rtl, answer) in [(false, "Keep editing"), (true, "متابعة التحرير")] {
             let (ui, disk) = window(rtl);
             ui.invoke_organize_insert_blank();
             let pages = ui.get_pages();

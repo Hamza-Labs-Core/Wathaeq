@@ -29,6 +29,9 @@ export global CloseQuestion {
                           : "Save your changes to “" + root.file + "” before updating?")
             : root.updating
             ? (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
+            : root.file != "" && Tabs.closing-tab
+            ? (Tokens.rtl ? "هل تريد حفظ تغييراتك في «" + root.file + "» قبل إغلاق التبويب؟"
+                          : "Save your changes to “" + root.file + "” before closing the tab?")
             : root.file != ""
             ? (Tokens.rtl ? "هل تريد حفظ تغييراتك في «" + root.file + "» قبل الإغلاق؟"
                           : "Save your changes to “" + root.file + "” before closing?")
@@ -50,6 +53,11 @@ export component CloseBar inherits Rectangle {
         accessible-role: groupbox;
         accessible-label: CloseQuestion.text;
         init => { if !root.typing { first.focus-button(); } }
+        // A key that is held down since before the question came answers nothing.
+        capture-key-pressed(e) => {
+            if e.repeat && (e.text == Key.Return || e.text == " ") { return accept; }
+            return reject;
+        }
         key-pressed(e) => {
             if e.text == Key.Escape {
                 CloseQuestion.answer(CloseAnswer.cancel);
@@ -97,17 +105,19 @@ export component CloseBar inherits Rectangle {
                     CloseQuestion.answer(CloseQuestion.unapplied ? CloseAnswer.cancel : CloseAnswer.save);
                 }
             }
+            // Save, Keep editing, Discard changes: the same in every Maktab app.
+            if !CloseQuestion.unapplied: IconLabelButton {
+                icon: AppIcons.close;
+                label: CloseQuestion.updating ? (Tokens.rtl ? "إلغاء التحديث" : "Cancel update")
+                    : (Tokens.rtl ? "متابعة التحرير" : "Keep editing");
+                clicked => { CloseQuestion.answer(CloseAnswer.cancel); }
+            }
             IconLabelButton {
                 icon: CloseQuestion.unapplied ? AppIcons.import : EditIcons.delete;
                 label: CloseQuestion.unapplied
                     ? (Tokens.rtl ? "التحديث على أي حال" : "Update anyway")
-                    : (Tokens.rtl ? "عدم الحفظ" : "Don't save");
+                    : (Tokens.rtl ? "تجاهل التغييرات" : "Discard changes");
                 clicked => { CloseQuestion.answer(CloseAnswer.discard); }
-            }
-            if !CloseQuestion.unapplied: IconLabelButton {
-                icon: AppIcons.close;
-                label: Tokens.rtl ? "إلغاء" : "Cancel";
-                clicked => { CloseQuestion.answer(CloseAnswer.cancel); }
             }
         }
     }
