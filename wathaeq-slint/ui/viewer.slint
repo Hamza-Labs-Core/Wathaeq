@@ -22,6 +22,7 @@ import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
+import { Bookmarks, OutlineEntry, OutlinePane } from "bookmarks.slint";
 import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
 
 export struct PageMetrics {
@@ -36,15 +37,6 @@ export struct HighlightBox {
     w: float,
     h: float,
     active: bool,
-}
-
-export struct OutlineEntry {
-    title: string,
-    page: int,
-    depth: int,
-    has-children: bool,
-    expanded: bool,
-    index: int,
 }
 
 export struct AttachmentEntry {
@@ -575,8 +567,11 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
     changed single-page-mode => { root.report(); }
-    // The comment editor closes, and its words are kept.
-    changed organize-mode => { Markup.commit(); }
+    // The comment editor and the name of a title close, and their words are kept.
+    changed organize-mode => {
+        Markup.commit();
+        Bookmarks.settle(true);
+    }
     changed rtl => {
         // The kit's controls mirror their directional icons from `Tokens.rtl`.
         Tokens.rtl = root.rtl;
@@ -602,6 +597,12 @@ export component WathaeqViewer inherits Rectangle {
         if root.dark && root.standalone { root.invert-paper = false; }
         Tokens.dark = root.dark;
         Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    // The pages can change from here on, so a name being written goes to its title first.
+    function organize() {
+        Bookmarks.settle(true);
+        root.organize-mode = true;
     }
 
     // Finds `text` in the document (the command palette's in-document search).
@@ -687,10 +688,18 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "sidebar" { root.sidebar-open = !root.sidebar-open; }
         else if id == "thumbnails" { root.sidebar-open = true; root.sidebar-tab = 0; }
         else if id == "outline" { root.sidebar-open = true; root.sidebar-tab = 1; }
+        else if id == "add-title" {
+            if Bookmarks.available && !root.update-installing && root.pages > 0 {
+                root.organize-mode = false;
+                root.sidebar-open = true;
+                root.sidebar-tab = 1;
+                Bookmarks.add(root.current-page - 1, root.page-offset);
+            }
+        }
         else if id == "attachments" { root.sidebar-open = true; root.sidebar-tab = 2; }
         else if id == "signatures" { root.sidebar-open = true; root.sidebar-tab = 3; }
         else if id == "reader" { root.organize-mode = false; }
-        else if id == "organize" { root.organize-mode = true; }
+        else if id == "organize" { root.organize(); }
         else if id == "comments" { if Markup.available { root.toggle-comments(); } }
         else if id == "highlight" { root.mark(1); }
         else if id == "underline" { root.mark(2); }
@@ -706,9 +715,9 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "save" { root.organize-save(root.save-compact, root.allow-decrypt-save); }
         else if id == "undo" { root.organize-undo(); }
         else if id == "redo" { root.organize-redo(); }
-        else if id == "inspector" { root.organize-mode = true; root.inspector-open = !root.inspector-open; }
-        else if id == "page-numbers" { root.organize-mode = true; root.inspector-open = true; Numbering.wanted = 1; }
-        else if id == "split" { root.organize-mode = true; root.inspector-open = true; Splitting.wanted = 1; }
+        else if id == "inspector" { root.organize(); root.inspector-open = !root.inspector-open; }
+        else if id == "page-numbers" { root.organize(); root.inspector-open = true; Numbering.wanted = 1; }
+        else if id == "split" { root.organize(); root.inspector-open = true; Splitting.wanted = 1; }
         else if id == "save-mode" { root.save-compact = !root.save-compact; }
         else if id == "insert-blank" { root.organize-insert-blank(); }
         else if id == "delete-pages" { root.organize-delete(); }
@@ -1093,7 +1102,7 @@ export component WathaeqViewer inherits Rectangle {
                                 icon: AppIcons.organize;
                                 text: root.rtl ? "وضع التنظيم" : "Organize mode";
                                 checked: root.organize-mode;
-                                clicked => { root.organize-mode = true; }
+                                clicked => { root.organize(); }
                             }
                         }
                     }
@@ -1659,7 +1668,7 @@ export component WathaeqViewer inherits Rectangle {
                     }
                     Across {
                         spacing: 6px;
-                        // The bar's primary action keeps its label; Cancel is an icon.
+                        // The answers to a question keep their words.
                         open-link-button := IconLabelButton {
                             icon: InsertIcons.link;
                             label: root.rtl ? "فتح" : "Open";
@@ -1670,9 +1679,9 @@ export component WathaeqViewer inherits Rectangle {
                                 root.confirm-link(u);
                             }
                         }
-                        IconButton {
+                        IconLabelButton {
                             icon: AppIcons.close;
-                            text: root.rtl ? "إلغاء" : "Cancel";
+                            label: root.rtl ? "إلغاء" : "Cancel";
                             clicked => { link-bar.leave(); }
                         }
                     }
@@ -2180,54 +2189,16 @@ export component WathaeqViewer inherits Rectangle {
                     }
 
                     // Tab 1: Collapsible Outline / Bookmarks
-                    if root.sidebar-tab == 1: ListView {
+                    if root.sidebar-tab == 1: OutlinePane {
                         vertical-stretch: 1;
-                        for entry in root.outline: Rectangle {
-                            height: 30px;
-                            width: root.sidebar-w - 4px;
-                            accessible-role: button;
-                            accessible-label: entry.title;
-                            accessible-action-default => {
-                                if entry.page >= 0 {
-                                    root.jump(entry.page, 0);
-                                }
-                            }
-
-                            property <length> indent: 8px + entry.depth * 12px;
-                            property <length> toggle-space: entry.has-children ? 32px : 0px;
-                            if entry.has-children: IconButton {
-                                x: root.rtl ? parent.width - parent.indent - self.width : parent.indent;
-                                y: (parent.height - self.height) / 2;
-                                icon: entry.expanded ? NavIcons.expand : NavIcons.next;
-                                directional: !entry.expanded;
-                                text: entry.expanded
-                                    ? (root.rtl ? "طي" : "Collapse")
-                                    : (root.rtl ? "توسيع" : "Expand");
-                                clicked => { root.toggle-outline(entry.index); }
-                            }
-                            Text {
-                                x: root.rtl ? 8px : parent.indent + parent.toggle-space;
-                                width: max(0px, parent.width - parent.indent - parent.toggle-space - 8px);
-                                height: parent.height;
-                                text: entry.title;
-                                font-size: 12px;
-                                color: root.ink-primary;
-                                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            TouchArea {
-                                property <length> leading: entry.has-children ? 38px + entry.depth * 12px : 0px;
-                                x: root.rtl ? 0px : self.leading;
-                                width: max(0px, parent.width - self.leading);
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    if entry.page >= 0 {
-                                        root.jump(entry.page, 0);
-                                    }
-                                }
-                            }
-                        }
+                        entries: root.outline;
+                        enabled: !root.update-installing && root.pages > 0;
+                        narrow: root.compact;
+                        page: root.current-page - 1;
+                        page-offset: root.page-offset;
+                        jump(page, y) => { root.jump(page, y); }
+                        toggle(index) => { root.toggle-outline(index); }
+                        done => { keys.focus(); }
                     }
 
                     // Tab 2: Embedded Files (Read-Only)

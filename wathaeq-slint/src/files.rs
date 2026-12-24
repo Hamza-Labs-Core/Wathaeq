@@ -81,6 +81,7 @@ impl Session {
         rtl: bool,
     ) -> Result<usize, String> {
         one_range(paths, range, rtl)?;
+        let at = at.min(self.edit.page_count());
         if let [path] = paths {
             return self.insert_file(path, range, at).map_err(|e| e.to_string());
         }

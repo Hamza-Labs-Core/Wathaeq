@@ -10,7 +10,9 @@ use slint::{platform::Key, ComponentHandle, Model};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wathaeq_core::{Allowed, EditSession, Error, Limits, Protection, SaveMode};
-use wathaeq_slint::{CloseAnswer, CloseQuestion, Forms, Recover, TabSet, Tabs, ViewerWindow};
+use wathaeq_slint::{
+    CloseAnswer, CloseQuestion, Forms, Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
+};
 
 struct Folder(PathBuf);
 impl Drop for Folder {
@@ -514,6 +516,55 @@ fn a_copy_that_cannot_be_read_is_offered_once_and_stays() {
         tabs.finish();
         ui.hide().unwrap();
         assert!(copy.with_extension("unreadable").exists());
+    });
+}
+
+/// The copy that 0.1.36 kept, and one that this version can't read yet.
+#[test]
+fn copies_of_other_versions_are_not_lost() {
+    on_ui_thread(|| {
+        let folder = Folder::new("versions");
+        let (one, two) = (folder.form("a.pdf"), folder.form("b.pdf"));
+        folder.all_stopped(&[&one, &two], "Mona");
+        let of = |name: &str| {
+            let mut copies = folder.copies().into_iter();
+            let is = |copy: &PathBuf| {
+                let file = std::fs::read_to_string(copy.with_extension("txt")).unwrap();
+                file.ends_with(name)
+            };
+            copies.find(is).unwrap()
+        };
+        let copies = [of("a.pdf"), of("b.pdf")];
+        let old = include_bytes!("../../wathaeq-core/tests/data/recovery-1.unsaved");
+        std::fs::write(&copies[0], old).unwrap();
+        let mut newer = std::fs::read(&copies[1]).unwrap();
+        newer[16..20].copy_from_slice(&50u32.to_le_bytes());
+        std::fs::write(&copies[1], &newer).unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[]);
+        // Only the older one is offered, and the other one is named.
+        assert_eq!(ui.global::<Recover>().get_count(), 1);
+        let said = "There are unsaved changes to \u{2068}b.pdf\u{2069} from a newer version of \
+                    Wathaeq. Update Wathaeq to get them back.";
+        assert_eq!(ui.get_error_text(), said);
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert_eq!((ui.get_doc_title().as_str(), ui.get_pages()), ("a.pdf", 3));
+        assert!(ui.get_dirty());
+        tabs.finish();
+        ui.hide().unwrap();
+
+        // Whatever is answered about others, it stays as it was.
+        let (ui, tabs, _) = folder.window(true, &[]);
+        assert!(ui.get_error_text().contains("إصدار أحدث"));
+        if asked(&ui) {
+            ui.global::<Recover>().invoke_answer(RecoverAnswer::Drop);
+            settle(ui.window());
+        }
+        tabs.finish();
+        ui.hide().unwrap();
+        assert_eq!(std::fs::read(&copies[1]).unwrap(), newer);
+        assert!(copies[1].with_extension("txt").exists());
     });
 }
 
