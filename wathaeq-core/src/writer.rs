@@ -25,10 +25,12 @@ use hayro_syntax::xref::XRef;
 use hayro_syntax::Pdf;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
+use crate::unfinished::{Name, Work};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 /// Serialization strategy when saving a modified PDF.
@@ -1856,28 +1858,25 @@ where
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
 
-    let mut created: Option<(PathBuf, File)> = None;
+    let mut created: Option<(Work, File)> = None;
     for attempt in 0u32..64 {
         let candidate = parent.join(format!(".{stem}.wathaeq-tmp-{pid}-{nanos}-{attempt}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(f) => {
-                created = Some((candidate, f));
+        match Work::make(candidate) {
+            Ok(made) => {
+                created = Some(made);
                 break;
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err.into()),
         }
     }
-    let (tmp_path, tmp_file) = created.ok_or_else(|| {
+    let (work, tmp_file) = created.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "could not allocate unique temporary file",
         )
     })?;
+    let tmp_path = work.to_path_buf();
 
     let mut writer = std::io::BufWriter::new(tmp_file);
     let res = match write_fn(&mut writer) {
@@ -1954,6 +1953,18 @@ pub fn write_atomic_create_new_with(
     })
 }
 
+/// Write a file that must not exist yet on a drive without hard links: its name is taken with an
+/// empty file first. `ready` is called for the finished file before it gets its name.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_by_taking_name(
+    out_path: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce(&Path),
+) -> std::io::Result<()> {
+    let name = Name::take(out_path)?;
+    write_atomic_with(out_path, bytes, ready).inspect_err(|_| name.give_back())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn write_atomic_create_new_by<F>(
     out_path: &Path,
@@ -1981,29 +1992,26 @@ where
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
 
-    let mut created: Option<(PathBuf, File)> = None;
+    let mut created: Option<(Work, File)> = None;
     for attempt in 0u32..64 {
         let candidate =
             parent.join(format!(".{stem}.wathaeq-new-{pid}-{seq}-{nanos}-{attempt}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(f) => {
-                created = Some((candidate, f));
+        match Work::make(candidate) {
+            Ok(made) => {
+                created = Some(made);
                 break;
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         }
     }
-    let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+    let (work, mut tmp_file) = created.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "could not allocate unique temporary file",
         )
     })?;
+    let tmp_path = work.to_path_buf();
 
     if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
         drop(tmp_file);

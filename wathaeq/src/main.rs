@@ -44,6 +44,7 @@ use std::process::{Command, ExitCode};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use wathaeq_core::logging::{default_log_dir, init_file_logging};
 use wathaeq_core::{
     classify_link, export_text_to_writer, extract_embedded_images, extract_pages, impose_for_print,
@@ -2003,7 +2004,7 @@ fn run() -> ExitCode {
                 signing::wire(&win);
                 open_files::wire(&win, &tabs);
                 wathaeq_slint::recent::install(&win, &tabs, wathaeq_slint::data_folder());
-                tabs.set_parts_writer(Arc::new(parts::BesideSource));
+                tabs.set_parts_writer(Arc::new(parts::BesideSource::default()));
                 tabs.set_attached_store(Arc::new(attached::ChosenPlace));
                 let shown = Rc::downgrade(&tabs);
                 ask_before_replacing_images(&win, move || shown.upgrade()?.path());
@@ -2160,6 +2161,10 @@ fn show(win: &ViewerWindow, tabs: &Rc<TabSet>) -> ExitCode {
     }
     let ran = win.run();
     tabs.finish();
+    // Files that are still being written get a moment to end. Then nothing half done may stay.
+    if !tabs.stop_writing(Duration::from_secs(5)) {
+        wathaeq_core::abandon_unfinished_files(Duration::from_secs(2));
+    }
     if let Err(err) = ran {
         tracing::error!(%err, "viewer exited with error");
         maktab_kit::console::fail(APP, &format!("Viewer exited with error: {err}"));

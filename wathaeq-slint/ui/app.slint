@@ -36,14 +36,14 @@ import {
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
     MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit,
     RecentFile, RecentFiles,
-    CaretKeys,
+    CaretKeys, FileNames, UnsavedAnswer, UnsavedOccasion, UnsavedDialog,
 } from "@maktab-kit/kit.slint";
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
 export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, PagesToCheck, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace }
 // The Settings and help windows of the Kit, and what fills them.
-export { CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
+export { FileNames, CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
 export component ViewerWindow inherits Window {
     title: "وثائق · Wathaeq";
@@ -151,6 +151,43 @@ export component ViewerWindow inherits Window {
         view.focus();
     }
 
+    // Whether the question about unsaved changes shows, and what it asks.
+    out property <bool> unsaved-open: unsaved.open;
+    out property <string> close-question: CloseQuestion.unapplied ? CloseQuestion.text : unsaved.title;
+    private property <bool> asks-to-save: CloseQuestion.open && !CloseQuestion.unapplied;
+    private property <int> asked: CloseQuestion.asked;
+    changed asked => { if root.asks-to-save { root.ask-to-save(); } }
+    changed asks-to-save => {
+        if root.asks-to-save {
+            if !unsaved.open { root.ask-to-save(); }
+        } else if unsaved.open {
+            // Nothing is left to ask about, or another file shows.
+            unsaved.open = false;
+            root.give-keys-back();
+        } else {
+            Typing.asking = false;
+        }
+    }
+    function ask-to-save() {
+        // Before the question takes the keys.
+        Typing.asking = true;
+        unsaved.ask();
+    }
+    private property <bool> asks-to-close: CloseQuestion.open;
+    changed asks-to-close => { if !root.asks-to-close { CloseQuestion.ended(); } }
+    // The keys go back to what was typed in when the question came.
+    public function give-keys-back() {
+        if root.update-installing { return; }
+        if Attached.title != "" || RecentFiles.missing != "" {
+            // That question shows again, and takes them.
+            Typing.asking = false;
+            return;
+        }
+        let place = Typing.asking ? Typing.place : 0;
+        Typing.asking = false;
+        view.return-keys(place);
+    }
+
     // What an update brings back: how far the view is into the current page (in page points),
     // the sideways position and the selected text as "page from to".
     out property <float> page-offset: view.page-offset;
@@ -170,6 +207,7 @@ export component ViewerWindow inherits Window {
     public function mark-insert-inline-applied(path: string, range: string) {
         view.mark-insert-inline-applied(path, range);
     }
+    public function let-typed-go() { view.let-typed-go(); }
     public function mark-watermark-inline-applied(text: string) {
         view.mark-watermark-inline-applied(text);
     }
@@ -588,14 +626,14 @@ export component ViewerWindow inherits Window {
     }
 
     // A recent file that is not where it was.
-    if RecentFiles.missing != "": GoneQuestion {
+    if RecentFiles.missing != "" && !CloseQuestion.open: GoneQuestion {
         width: 100%;
         height: 100%;
         answered => { root.focus-viewer(); }
     }
 
     // An attached file that can run something, before it is saved.
-    if Attached.title != "": AttachedQuestion {
+    if Attached.title != "" && !CloseQuestion.open: AttachedQuestion {
         width: 100%;
         height: 100%;
         answered => { root.focus-viewer(); }
@@ -614,6 +652,19 @@ export component ViewerWindow inherits Window {
     TooltipLayer {
         width: 100%;
         height: 100%;
+    }
+    // Over everything.
+    unsaved := UnsavedDialog {
+        occasion: CloseQuestion.updating ? UnsavedOccasion.update
+            : Tabs.closing-tab ? UnsavedOccasion.close-tab : UnsavedOccasion.close;
+        name: CloseQuestion.file;
+        note: CloseQuestion.warning;
+        number: CloseQuestion.number;
+        count: CloseQuestion.total;
+        answered(chosen) => {
+            CloseQuestion.answer(chosen == UnsavedAnswer.save ? CloseAnswer.save
+                : chosen == UnsavedAnswer.discard ? CloseAnswer.discard : CloseAnswer.cancel);
+        }
     }
 
 

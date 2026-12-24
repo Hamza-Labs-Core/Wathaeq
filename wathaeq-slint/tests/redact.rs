@@ -12,7 +12,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{Allowed, Document, EditSession, Limits, Protection, SaveMode};
 use wathaeq_slint::{
-    Bookmarks, Forms, Markup, Numbering, PartsWriter, Redacting, TabSet, Tabs, ViewerWindow,
+    Bookmarks, CloseAnswer, CloseQuestion, Forms, Markup, Numbering, PartsWriter, Redacting,
+    TabSet, Tabs, ViewerWindow,
 };
 
 /// Writes the copy beside the file, as the app does.
@@ -265,6 +266,144 @@ fn marked(name: &str, rtl: bool) -> (ViewerWindow, Rc<TabSet>, Folder) {
     red.invoke_add_area(1, 10., 60., 60., 90.);
     assert_eq!((red.get_count(), red.get_lost()), (3, 0));
     (ui, tabs, folder)
+}
+
+#[test]
+fn marks_that_are_not_used_are_asked_about() {
+    on_ui_thread(|| {
+        let (ui, tabs, folder) = marked("unused", false);
+        let question = ui.global::<CloseQuestion>();
+        let close = || {
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+        };
+        let bar = "What you marked to black out is not blacked out yet. Close anyway?";
+        // Also when another file shows.
+        let other = folder.0.join("other.pdf");
+        std::fs::write(&other, sample(false)).unwrap();
+        tabs.open(other);
+        settle(ui.window());
+        close();
+        assert!(question.get_open() && question.get_unapplied());
+        assert_eq!(ui.get_close_question(), bar);
+        assert!(common::find(ui.window(), bar).is_some());
+        question.invoke_answer(CloseAnswer::Cancel);
+        settle(ui.window());
+        assert!(ui.window().is_visible());
+        assert_eq!(ui.global::<Redacting>().get_count(), 3);
+
+        // Saving leaves them out, so the bar follows.
+        ui.invoke_organize_insert_blank();
+        let at = ui.global::<Tabs>().get_current() as usize;
+        tabs.close(at);
+        assert!(question.get_open() && !question.get_unapplied());
+        question.invoke_answer(CloseAnswer::Save);
+        settle(ui.window());
+        assert!(!ui.get_dirty() && question.get_open() && question.get_unapplied());
+        assert_eq!(ui.global::<Tabs>().get_items().row_count(), 2);
+        question.invoke_answer(CloseAnswer::Discard);
+        settle(ui.window());
+        assert_eq!(ui.global::<Tabs>().get_items().row_count(), 1);
+        close();
+        assert!(!ui.window().is_visible());
+    });
+}
+
+fn pump_for(ms: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        common::pump();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_double_click_on_close_anyway_answers_for_one_file_only() {
+    on_ui_thread(|| {
+        let (ui, tabs, folder) = marked("double", false);
+        let question = ui.global::<CloseQuestion>();
+        let files = || ui.global::<Tabs>().get_items().row_count();
+        let other = folder.0.join("other.pdf");
+        std::fs::write(&other, sample(false)).unwrap();
+        tabs.open(other);
+        settle(ui.window());
+        ui.global::<Redacting>()
+            .invoke_add_area(0, 10., 10., 60., 40.);
+        assert_eq!(ui.global::<Redacting>().get_count(), 1);
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        assert!(question.get_open() && question.get_unapplied());
+        pump_for(700);
+        common::click(ui.window(), "Close anyway");
+        wait_until("the question about the next file", || {
+            files() == 1 && question.get_open()
+        });
+        common::click(ui.window(), "Close anyway");
+        settle(ui.window());
+        assert!(question.get_open() && ui.window().is_visible() && files() == 1);
+        // The keyboard starts at the answer that changes nothing.
+        common::key(ui.window(), slint::platform::Key::Return);
+        settle(ui.window());
+        assert!(!question.get_open() && ui.window().is_visible());
+        assert_eq!(ui.global::<Redacting>().get_count(), 3);
+        let _ = ui.hide();
+    });
+}
+
+/// The bar says what is still left out once the new file is there. With nothing left it goes
+/// away, and the new file shows.
+#[test]
+fn the_bar_about_closing_follows_the_new_file() {
+    on_ui_thread(|| {
+        for typed in [true, false] {
+            let (ui, _tabs, _folder) = marked("follows", false);
+            let question = ui.global::<CloseQuestion>();
+            let files = || ui.global::<Tabs>().get_items().row_count();
+            if typed {
+                ui.set_watermark_text("Draft 7".into());
+            }
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            assert!(question.get_open() && question.get_unapplied());
+            assert!(ui.get_close_question().contains("not blacked out"));
+            ui.global::<Redacting>().invoke_apply();
+            if typed {
+                wait_until("the shorter question", || {
+                    ui.get_close_question()
+                        == "Some files or text are not in the document yet. Close anyway?"
+                });
+                assert!(question.get_open() && files() == 1);
+                question.invoke_answer(CloseAnswer::Cancel);
+            }
+            wait_until("the tab of the new file", || files() == 2);
+            assert!(!question.get_open() && ui.window().is_visible());
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// The question is about the file that shows, so the new file waits.
+#[test]
+fn the_new_file_does_not_come_behind_the_question_about_closing() {
+    on_ui_thread(|| {
+        let (ui, _tabs, folder) = marked("behind", false);
+        let question = ui.global::<CloseQuestion>();
+        let files = || ui.global::<Tabs>().get_items().row_count();
+        ui.invoke_organize_insert_blank();
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        assert!(question.get_open());
+        ui.global::<Redacting>().invoke_apply();
+        wait_until("the new file", || folder.0.join("new.pdf").exists());
+        for _ in 0..60 {
+            common::pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(question.get_open() && files() == 1);
+        question.invoke_answer(CloseAnswer::Cancel);
+        wait_until("the tab of the new file", || files() == 2);
+        assert!(!question.get_open() && !ui.global::<Redacting>().get_busy());
+    });
 }
 
 #[test]
