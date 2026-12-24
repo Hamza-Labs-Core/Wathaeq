@@ -538,7 +538,7 @@ fn copies_of_other_versions_are_not_lost() {
         let old = include_bytes!("../../wathaeq-core/tests/data/recovery-1.unsaved");
         std::fs::write(&copies[0], old).unwrap();
         let mut newer = std::fs::read(&copies[1]).unwrap();
-        newer[16..20].copy_from_slice(&1000u32.to_le_bytes());
+        newer[16..20].copy_from_slice(&50u32.to_le_bytes());
         std::fs::write(&copies[1], &newer).unwrap();
 
         let (ui, tabs, _) = folder.window(false, &[]);

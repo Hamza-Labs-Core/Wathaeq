@@ -436,6 +436,8 @@ pub struct Session {
     forms: forms::FormState,
     /// Locks copies of unsaved changes as the file is locked.
     lock: Option<wathaeq_core::Protection>,
+    /// The next change is only one of the outline.
+    only_titles: bool,
 }
 
 impl Session {
@@ -526,6 +528,7 @@ impl Session {
             markup: markup::MarkState::default(),
             forms: forms::FormState::default(),
             lock: None,
+            only_titles: false,
         };
         session.note_opened();
         session
@@ -536,6 +539,7 @@ impl Session {
     ///
     /// Returns `Ok(true)` if `self.doc` was refreshed and caches were invalidated.
     pub fn sync_live_document(&mut self) -> Result<bool> {
+        let only_titles = std::mem::take(&mut self.only_titles);
         let rev = self.edit.revision();
         if rev == self.doc_revision {
             return Ok(false);
@@ -544,7 +548,12 @@ impl Session {
         let new_count = new_doc.page_count();
         self.doc = new_doc;
         self.doc_revision = rev;
-        if self.note_live_change() {
+        let only_comments = self.note_live_change();
+        if only_titles {
+            // Selected text and search results are where they were too.
+            return Ok(true);
+        }
+        if only_comments {
             // Only comments changed: every page, search result and bookmark is where it was.
             self.selection = None;
             self.selection_anchor = None;

@@ -128,6 +128,11 @@ impl<'a> Plain<'a> {
     }
 }
 
+/// The number goes up by one at a time. One that is far off is damaged, and no update would help.
+fn is_newer(version: u32) -> bool {
+    (VERSION + 1..=VERSION + 100).contains(&version)
+}
+
 impl EditSession {
     /// The document as it is now, without the steps to undo. Cheap enough to make while someone
     /// works, and then packed on another thread.
@@ -208,7 +213,7 @@ impl EditSession {
     /// a copy is for that version, and has to stay as it is.
     pub fn is_newer_recovery(copy: &[u8]) -> bool {
         let version = copy.strip_prefix(HEAD).and_then(|rest| rest.first_chunk());
-        version.is_some_and(|v| u32::from_le_bytes(*v) > VERSION)
+        version.is_some_and(|v| is_newer(u32::from_le_bytes(*v)))
     }
 
     /// The document of [`EditSession::recovery_bytes`], with changes that are not saved. Copies
@@ -219,10 +224,10 @@ impl EditSession {
         let rest = copy.strip_prefix(HEAD).ok_or_else(broken)?;
         let (version, rest) = rest.split_at_checked(4).ok_or_else(broken)?;
         let version = version.try_into().map_or(0, u32::from_le_bytes);
-        if version > VERSION {
+        if is_newer(version) {
             return Err(Error::NewerVersion);
         }
-        if version == 0 {
+        if !(1..=VERSION).contains(&version) {
             return Err(broken());
         }
         let (sum, body) = rest.split_at_checked(32).ok_or_else(broken)?;
