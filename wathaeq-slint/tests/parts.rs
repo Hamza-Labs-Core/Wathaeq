@@ -33,6 +33,9 @@ impl PartsWriter for Shelf {
     fn redacted(&self, source: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
         Ok(source.into())
     }
+    fn smaller(&self, source: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Ok(source.into())
+    }
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf> {
         Ok(source.with_file_name("new files"))
     }

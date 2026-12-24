@@ -33,6 +33,7 @@ mod save_as;
 mod selection;
 mod shared;
 mod sign;
+mod smaller;
 mod tabs;
 mod writing;
 pub use data::data_folder;
@@ -513,14 +514,14 @@ impl Session {
         session.edit = edit;
         session.lock = lock;
         session.sync_live_document()?;
-        session.marked = redact::Marked::on(session.edit.page_places());
+        session.marked = redact::Marked::on(&session.edit);
         Ok(session)
     }
 
     fn from_document(doc: Arc<Document>, bytes: Vec<u8>, filename: String) -> Self {
         let edit = EditSession::from_document(Arc::clone(&doc), bytes);
         let doc_revision = edit.revision();
-        let places = edit.page_places();
+        let marked = redact::Marked::on(&edit);
         let title = doc
             .metadata()
             .title
@@ -557,7 +558,7 @@ impl Session {
             collapsed_outline: HashSet::new(),
             markup: markup::MarkState::default(),
             forms: forms::FormState::default(),
-            marked: redact::Marked::on(places),
+            marked,
             lock: None,
             only_titles: false,
         };
@@ -590,15 +591,7 @@ impl Session {
             self.selection_anchor = None;
             return Ok(true);
         }
-        let new_doc = Arc::clone(&self.doc);
-        self.marked.follow(self.edit.page_places(), |before, now| {
-            let (Ok(a), Ok(b)) = (old_doc.page_info(before), new_doc.page_info(now)) else {
-                return false;
-            };
-            // Sizes are written with a few decimals.
-            let same = |a: f32, b: f32| (a - b).abs() < 0.01;
-            a.rotation == b.rotation && same(a.width, b.width) && same(a.height, b.height)
-        });
+        self.marked.follow(&self.edit, &old_doc, &self.doc);
         self.page_cache.clear();
         self.thumb_cache.clear();
         self.partial_pages.clear();
@@ -2137,6 +2130,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
+    (
+        "smaller",
+        "Make a smaller copy",
+        "إنشاء نسخة أصغر",
+        "",
+        false,
+    ),
     ("save-mode", "Compact save", "حفظ مضغوط", "", true),
     (
         "rotate-pages-cw",
@@ -2251,7 +2251,7 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 9] = [
+const TAB_COMMANDS: [&str; 10] = [
     "open",
     "close-tab",
     "next-tab",
@@ -2259,6 +2259,7 @@ const TAB_COMMANDS: [&str; 9] = [
     "reopen-tabs",
     "save-as",
     "split",
+    "smaller",
     "redact",
     "compare",
 ];
@@ -4655,6 +4656,7 @@ fn sync_organizer_ui(win: &ViewerWindow, session: &Session) {
     win.set_merge_sources(Rc::new(VecModel::from(merge_labels)).into());
     win.set_dirty(session.edit.is_dirty());
     win.set_doc_encrypted(session.edit.requires_decrypt_consent());
+    smaller::sync(win, session);
     win.set_can_undo(session.edit.can_undo());
     win.set_can_redo(session.edit.can_redo());
     TabSet::changed(win);

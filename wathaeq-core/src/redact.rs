@@ -11,7 +11,7 @@
 //! A page that cannot be read well enough is refused, unless the person agrees that it becomes a
 //! picture: see [`RedactOptions::pictures`].
 
-mod calls;
+pub(crate) mod calls;
 mod cff;
 mod content;
 mod drawn;

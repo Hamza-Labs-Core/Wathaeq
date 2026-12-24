@@ -188,7 +188,7 @@ impl PdfVal {
     }
 
     /// Collect all indirect reference object numbers directly or transitively contained in this value.
-    fn collect_refs(&self, out: &mut Vec<u32>) {
+    pub(crate) fn collect_refs(&self, out: &mut Vec<u32>) {
         match self {
             Self::Ref(n, _) => out.push(*n),
             Self::Array(items) => {
