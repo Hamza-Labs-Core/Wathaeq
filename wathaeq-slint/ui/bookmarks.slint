@@ -58,7 +58,44 @@ export component OutlinePane inherits Rectangle {
     private property <int> back: Bookmarks.back;
     changed back => { keys.focus(); }
     changed chosen => { root.show-row(Bookmarks.step(0)); }
-    changed naming => { if root.naming >= 0 { root.show-row(Bookmarks.step(0)); } }
+    changed naming => {
+        root.naming-row = -1;
+        if root.naming >= 0 { root.find-name(); }
+    }
+    // The row of the name being written, once it is in view.
+    private property <int> naming-row: -1;
+    // The pane opened with a name to write: its rows are not laid out yet.
+    private property <bool> fresh;
+    init => { root.fresh = Bookmarks.editing >= 0; }
+    Timer {
+        interval: 16ms;
+        running: root.fresh && rows.height > 0px;
+        triggered => {
+            root.fresh = false;
+            root.find-name();
+        }
+    }
+    // The field goes away when its row is scrolled out of view. Its words are kept, and the
+    // list has the keyboard again.
+    Timer {
+        interval: 250ms;
+        running: root.naming >= 0 && root.naming-row >= 0;
+        triggered => {
+            let top = root.naming-row * root.line + rows.content-y;
+            if top <= -root.line || top >= rows.height { root.leave-name(); }
+        }
+    }
+    function find-name() {
+        let at = Bookmarks.step(0);
+        root.show-row(at);
+        root.naming-row = at;
+    }
+    function leave-name() {
+        if Bookmarks.editing >= 0 {
+            Bookmarks.settle(true);
+            keys.focus();
+        }
+    }
     private property <bool> can: root.enabled && Bookmarks.chosen >= 0;
     private property <length> tool: root.narrow ? 24px : 28px;
     private property <IconShape> inward: {
@@ -172,7 +209,11 @@ export component OutlinePane inherits Rectangle {
             accessible-role: list;
             accessible-label: Tokens.rtl ? "الفهرس" : "Outline";
             key-pressed(e) => {
-                if Bookmarks.editing >= 0 { return reject; }
+                if Bookmarks.editing >= 0 {
+                    // The keys of the name field come by here too.
+                    if !self.has-focus { return reject; }
+                    Bookmarks.settle(true);
+                }
                 if e.text == Key.UpArrow { root.step(-1); return accept; }
                 if e.text == Key.DownArrow { root.step(1); return accept; }
                 if e.text == Key.Escape { root.done(); return accept; }
@@ -188,7 +229,8 @@ export component OutlinePane inherits Rectangle {
                     property <bool> picked: Bookmarks.available && Bookmarks.chosen == entry.index;
                     property <bool> naming: Bookmarks.editing == entry.index;
                     property <length> indent: 8px + entry.depth * 12px;
-                    property <length> toggle-space: entry.has-children ? 32px : 0px;
+                    // Also without an arrow, so that what is under a title begins further in.
+                    property <length> toggle-space: 32px;
                     height: root.line;
                     width: root.width - 4px;
                     background: self.picked ? Tokens.accent-soft : transparent;
@@ -204,7 +246,11 @@ export component OutlinePane inherits Rectangle {
                         text: entry.expanded
                             ? (Tokens.rtl ? "طي" : "Collapse")
                             : (Tokens.rtl ? "توسيع" : "Expand");
-                        clicked => { root.toggle(entry.index); }
+                        clicked => {
+                            let at = entry.index;
+                            root.leave-name();
+                            root.toggle(at);
+                        }
                     }
                     if !self.naming: Text {
                         x: Tokens.rtl ? 8px : parent.indent + parent.toggle-space;

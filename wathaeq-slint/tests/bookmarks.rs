@@ -164,6 +164,191 @@ fn a_new_title_far_down_comes_into_view_to_be_named() {
     });
 }
 
+fn saved_titles(saved: &common::Saved) -> Vec<String> {
+    let bytes = saved.borrow().last().unwrap().clone();
+    let doc = Document::open(bytes, Limits::attachment()).unwrap();
+    doc.outline().iter().map(|o| o.title.clone()).collect()
+}
+
+/// A name is remembered by where its title is, and deleting a page moves the titles.
+#[test]
+fn a_name_being_written_never_goes_to_another_title() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(TWO_CHAPTERS, false);
+        tool(&ui, "Pen: and ink");
+        let titles = ui.global::<Bookmarks>();
+        titles.invoke_add(3, 0.0);
+        titles.set_draft("Ink".into());
+        ui.invoke_run_command("organize".into());
+        ui.invoke_organize_delete_page(1);
+        ui.invoke_organize_save(false, false);
+        settle(ui.window());
+        assert_eq!(saved_titles(&saved), ["Ink", "Composing"]);
+
+        // The same without the command, and when the page goes at once.
+        ui.invoke_organize_undo();
+        ui.set_organize_mode(false);
+        settle(ui.window());
+        titles.set_chosen(1);
+        titles.invoke_edit();
+        titles.set_draft("Black ink".into());
+        ui.invoke_organize_delete_page(1);
+        assert!(!naming(&ui));
+        ui.invoke_organize_save(false, false);
+        settle(ui.window());
+        assert_eq!(saved_titles(&saved), ["Black ink", "Composing"]);
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn a_name_that_stays_the_same_changes_nothing() {
+    on_ui_thread(|| {
+        // More spaces than a new name could have.
+        let bytes = sample_book::bytes(false, 6, TWO_CHAPTERS);
+        let bytes = replace(bytes, "(Composing)", "(A   title)");
+        let (ui, _) = common::window(bytes, "Book.pdf", false);
+        settle(ui.window());
+        ui.invoke_run_command("outline".into());
+        settle(ui.window());
+        for title in ["Pen: and ink", "A   title"] {
+            tool(&ui, title);
+            press(&ui, Key::F2);
+            assert!(naming(&ui));
+            press(&ui, Key::Return);
+            assert!(!naming(&ui) && !ui.get_dirty() && !ui.get_can_undo());
+        }
+        ui.hide().unwrap();
+    });
+}
+
+/// Put `new` in the place of `old`, with spaces after it so that nothing moves in the file.
+fn replace(mut bytes: Vec<u8>, old: &str, new: &str) -> Vec<u8> {
+    let at = bytes.windows(old.len()).position(|w| w == old.as_bytes());
+    let new = format!("{new:<0$}", old.len());
+    assert_eq!(new.len(), old.len());
+    bytes[at.unwrap()..][..old.len()].copy_from_slice(new.as_bytes());
+    bytes
+}
+
+/// Some programs write a place far below the page for "this page".
+#[test]
+fn a_place_that_is_not_on_the_page_leads_to_the_page() {
+    on_ui_thread(|| {
+        let bytes = sample_book::bytes(false, 6, TWO_CHAPTERS);
+        let old = "<< /Title (Composing) /Dest [15 0 R /Fit] >>";
+        let bytes = replace(bytes, old, "<</Title(Far)/Dest[15 0 R/FitH -32768]>>");
+        let (ui, _) = common::window(bytes, "Book.pdf", false);
+        settle(ui.window());
+        ui.invoke_run_command("outline".into());
+        settle(ui.window());
+        tool(&ui, "Far");
+        assert_eq!(ui.get_current_page(), 5);
+        assert_eq!(ui.global::<Bookmarks>().invoke_offset(1), 0.0);
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn the_keyboard_works_on_after_the_name_field_went_away() {
+    on_ui_thread(|| {
+        let (ui, _) = open("", false);
+        let titles = ui.global::<Bookmarks>();
+        for i in 0..60 {
+            titles.invoke_add(i % 6, 0.0);
+            titles.set_draft(format!("Title {i}").into());
+            titles.invoke_settle(true);
+        }
+        titles.set_chosen(1);
+        titles.invoke_move(BookmarkStep::Inward);
+        settle(ui.window());
+
+        // Its title is under one that closes.
+        titles.set_chosen(1);
+        settle(ui.window());
+        tool(&ui, "Rename the title");
+        assert!(naming(&ui));
+        type_text(ui.window(), "Under");
+        tool(&ui, "Collapse");
+        assert!(!naming(&ui));
+        assert_eq!((chosen(&ui), shown(&ui).len()), (0, 59));
+        press(&ui, Key::DownArrow);
+        assert_eq!(chosen(&ui), 2);
+        press(&ui, Key::UpArrow);
+        tool(&ui, "Expand");
+        assert_eq!(shown(&ui)[1], "  Under 2");
+
+        // Its row is scrolled away.
+        press(&ui, Key::F2);
+        type_text(ui.window(), "First");
+        let (x, y) = find(ui.window(), "Title 5").unwrap();
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(x, y),
+                delta_x: 0.0,
+                delta_y: -900.0,
+            });
+        common::wait_until("the name to be taken", || !naming(&ui));
+        assert_eq!(shown(&ui)[0], "First 1");
+        press(&ui, Key::DownArrow);
+        assert_eq!(chosen(&ui), 1);
+        press(&ui, Key::Delete);
+        assert_eq!(shown(&ui)[1], "Title 2 3");
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn the_command_shows_the_new_title_when_the_side_pane_was_closed() {
+    on_ui_thread(|| {
+        let (ui, _) = open("", false);
+        let titles = ui.global::<Bookmarks>();
+        for i in 0..60 {
+            titles.invoke_add(i % 6, 0.0);
+            titles.set_draft(format!("Title {i}").into());
+            titles.invoke_settle(true);
+        }
+        titles.set_chosen(-1);
+        ui.invoke_run_command("sidebar".into());
+        settle(ui.window());
+        ui.invoke_run_command("add-title".into());
+        common::wait_until("the field for the name", || {
+            settle(ui.window());
+            find(ui.window(), "Name of the title").is_some()
+        });
+        type_text(ui.window(), "Last");
+        press(&ui, Key::Return);
+        assert!(shown(&ui)[60].starts_with("Last"), "{}", shown(&ui)[60]);
+        ui.hide().unwrap();
+    });
+}
+
+/// Every change writes the outline and reads the document again on the thread of the window.
+#[test]
+#[ignore = "a measurement, made on CI"]
+fn time_to_change_a_title_of_a_large_file() {
+    let pages = 1_000;
+    let titles = format!("/Outlines << /First {} 0 R >>", 7 + 2 * pages);
+    let bytes = sample_book::bytes(false, pages, &titles);
+    let size = bytes.len();
+    on_ui_thread(move || {
+        let (ui, _) = common::window(bytes, "Book.pdf", false);
+        settle(ui.window());
+        let titles = ui.global::<Bookmarks>();
+        let mut times = Vec::new();
+        for i in 0..5 {
+            titles.set_chosen(0);
+            titles.invoke_edit();
+            titles.set_draft(format!("Name {i}").into());
+            let start = std::time::Instant::now();
+            titles.invoke_settle(true);
+            times.push(start.elapsed().as_millis());
+        }
+        eprintln!("OUTLINE_CHANGE pages={pages} bytes={size} ms={times:?}");
+        ui.hide().unwrap();
+    });
+}
+
 #[test]
 fn a_locked_file_says_why_its_titles_stay() {
     on_ui_thread(|| {
@@ -201,6 +386,39 @@ fn the_command_is_there_only_where_the_file_can_be_saved() {
         rows.iter().any(|r| r.en == "Add a title")
     };
     assert!(listed(true) && !listed(false));
+}
+
+/// Only the titles with others under them have an arrow, but all leave its place free.
+#[test]
+fn what_is_under_a_title_begins_further_in() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _) = open(TWO_CHAPTERS, rtl);
+            let titles = ui.global::<Bookmarks>();
+            titles.set_chosen(1);
+            titles.invoke_move(BookmarkStep::Inward);
+            settle(ui.window());
+            assert!(shown(&ui)[1].starts_with("  "));
+            let mut begins = Vec::new();
+            for i in [0, 1] {
+                titles.set_chosen(i);
+                titles.invoke_edit();
+                settle(ui.window());
+                let name = if rtl {
+                    "اسم العنوان"
+                } else {
+                    "Name of the title"
+                };
+                // The field ends at the same edge in every row, so its middle moves half as far.
+                let middle = find(ui.window(), name).unwrap().0;
+                begins.push(if rtl { -middle } else { middle });
+                titles.invoke_settle(false);
+                settle(ui.window());
+            }
+            assert!(begins[1] >= begins[0] + 5.0, "{begins:?}");
+            ui.hide().unwrap();
+        }
+    });
 }
 
 /// `retina-{ar,en}-outline-{dark,light}.png`, made on CI beside the other pictures.
