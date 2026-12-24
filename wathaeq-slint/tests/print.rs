@@ -443,10 +443,11 @@ fn print_window_captures() {
         printers: || Arc::new(Notes),
     };
     let langs = [(false, "en"), (true, "ar")];
-    let all = langs.map(|lang| [("window", lang), ("warning", lang)]);
+    let all = langs.map(|lang| ["window", "warning", "update"].map(|kind| (kind, lang)));
     for (kind, (arabic, lang)) in all.into_iter().flatten() {
         let nothing = |_: Vec<u8>, _: bool, _: &[PathBuf]| Ok(String::new());
-        let warns = kind == "warning";
+        // An update waits only for a job that was held back.
+        let warns = kind != "window";
         // With a warning: its second page has a picture that cannot be drawn.
         let session = || {
             if warns {
@@ -468,6 +469,7 @@ fn print_window_captures() {
         ui.invoke_focus_viewer();
         if warns {
             print_and_be_held(&ui, &session, Arc::new(Notes));
+            ui.set_update_waits_for_print(kind == "update");
         } else {
             let weak = ui.as_weak();
             ui.on_print(move || open(&weak.unwrap(), &session, desktop()));
@@ -479,6 +481,7 @@ fn print_window_captures() {
                 !s.get_busy() && s.get_can_print() && s.get_preview().size().width > 0
             });
             assert_eq!(ui.global::<PrintState>().get_notes().is_empty(), !warns);
+            assert_eq!(ui.get_print_notice().is_empty(), kind != "update");
             let shot = ui.window().take_snapshot().unwrap();
             assert_eq!((shot.width(), shot.height()), (2720, 1680));
             let file = folder.join(format!("{kind}-{lang}-{look}@2x.png"));

@@ -95,13 +95,14 @@ jobs:
           path: ${{ runner.temp }}/print
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        # The print window, also with a warning: English and Arabic, dark and light.
+        # The print window, also with a warning and with an update that waits: English and Arabic, dark and light.
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         with:
           name: wathaeq-print-window
           path: |
             ${{ runner.temp }}/print/window-*@2x.png
             ${{ runner.temp }}/print/warning-*@2x.png
+            ${{ runner.temp }}/print/update-*@2x.png
           if-no-files-found: error
       - name: Compare cold white and Graphite renders
         if: ${{ !cancelled() }}
