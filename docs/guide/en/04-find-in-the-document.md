@@ -5,7 +5,7 @@
 1. Press <kbd>Ctrl+F</kbd>, or click the search field **Find in document** in the toolbar.
 2. Type the words, then press <kbd>Enter</kbd>.
 3. Press <kbd>Enter</kbd> or click **Next match** for the next one. Click **Previous match** for the one before.
-4. The status bar shows which match you are on, like **Match 2 of 7**. When there is none, it says **No matches**.
+4. The status bar shows which match you are on, like **Match 2 of 7**. When there is none, it says **No matches**. It adds **some text could not be read** when a page has letters that the file does not identify.
 
 Wathaeq jumps to the page of each match and marks every match on it. The current match has a brighter mark.
 

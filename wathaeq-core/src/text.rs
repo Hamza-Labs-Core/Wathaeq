@@ -6,14 +6,16 @@
 use crate::document::Rect;
 use crate::limits::Limits;
 use crate::security::decode_pdf_string_bounded;
-use hayro_interpret::font::{Glyph, GlyphRun, PositionedGlyph};
+use hayro_interpret::font::{
+    FontData, Glyph, GlyphId, GlyphRun, PositionedGlyph, StandardFont,
+};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
 use hayro_interpret::hayro_syntax::page::{Page, Rotation};
 use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect as KurboRect, Shape};
 use hayro_interpret::{
     interpret_page, BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, Image,
-    ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, RenderContent, SoftMask,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -73,6 +75,10 @@ pub struct PageText {
     /// True if extraction hit `Limits::max_page_text_bytes`, `max_page_glyphs`,
     /// `max_ops_per_page`, or was cancelled.
     pub truncated: bool,
+    /// True if a letter was left out or guessed, because the file does not say which one it is.
+    pub unknown_letters: bool,
+    /// True if some of these letters are in the text as a guess, so they can be wrong.
+    pub guessed_letters: bool,
 }
 
 impl fmt::Debug for PageText {
@@ -82,6 +88,8 @@ impl fmt::Debug for PageText {
             .field("glyphs", &self.glyphs.len())
             .field("rotation", &self.rotation)
             .field("truncated", &self.truncated)
+            .field("unknown_letters", &self.unknown_letters)
+            .field("guessed_letters", &self.guessed_letters)
             .finish()
     }
 }
@@ -407,11 +415,15 @@ fn rotation_degrees(rot: Rotation) -> u16 {
 /// Interprets glyphs in unrotated page space so pages with built-in `/Rotate 90/180/270`
 /// group lines and order reading direction accurately, then rotates final glyph boxes into
 /// rendered display coordinates.
-#[tracing::instrument(level = "debug", skip(page, cancel), fields(max_bytes = limits.max_page_text_bytes))]
+///
+/// What an annotation writes inside one of the areas `without` (in rendered page points) is
+/// left out. The text of the page itself is not, wherever it is.
+#[tracing::instrument(level = "debug", skip(page, cancel, without), fields(max_bytes = limits.max_page_text_bytes))]
 pub(crate) fn extract_page_text(
     page: &Page<'_>,
     limits: Limits,
     cancel: Option<&AtomicBool>,
+    without: &[Rect],
 ) -> PageText {
     let rot_deg = rotation_degrees(page.rotation());
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -460,14 +472,18 @@ pub(crate) fn extract_page_text(
         * Affine::translate((-crop.x0, -crop.y0));
 
     let cache = InterpreterCache::new();
-    let settings = InterpreterSettings::default();
-    let mut ctx = Context::new(
-        unrotated,
-        KurboRect::new(0.0, 0.0, base_w as f64, base_h as f64),
-        &cache,
-        page.xref(),
-        settings,
-    );
+    let context = |render_content| {
+        Context::new(
+            unrotated,
+            KurboRect::new(0.0, 0.0, base_w as f64, base_h as f64),
+            &cache,
+            page.xref(),
+            InterpreterSettings {
+                render_content,
+                ..InterpreterSettings::default()
+            },
+        )
+    };
 
     let mut device = TextExtractorDevice {
         paints: Vec::new(),
@@ -485,9 +501,29 @@ pub(crate) fn extract_page_text(
         run_seq: 0,
         last_fill_sig: None,
         style: 0,
+        unknown_letters: false,
+        guessed_letters: false,
+        paper: (base_w, base_h),
+        without: Vec::new(),
     };
 
-    interpret_page(page, &mut ctx, &mut device);
+    if without.is_empty() {
+        interpret_page(page, &mut context(RenderContent::all()), &mut device);
+    } else {
+        interpret_page(page, &mut context(RenderContent::PAGE), &mut device);
+        // Drawing knows nothing of the page's own turn.
+        let (w, h, back) = match page.rotation() {
+            Rotation::None => (base_w, base_h, Rotation::None),
+            Rotation::Horizontal => (base_h, base_w, Rotation::FlippedHorizontal),
+            Rotation::Flipped => (base_w, base_h, Rotation::Flipped),
+            Rotation::FlippedHorizontal => (base_h, base_w, Rotation::Horizontal),
+        };
+        device.without = without
+            .iter()
+            .map(|r| apply_page_rotation(w, h, back, *r))
+            .collect();
+        interpret_page(page, &mut context(RenderContent::ANNOTATIONS), &mut device);
+    }
     while let Some(frame) = device.actual_text_stack.pop() {
         device.flush_actual_text(frame);
     }
@@ -506,6 +542,8 @@ pub(crate) fn extract_page_text(
         *r = apply_page_rotation(base_w, base_h, page.rotation(), *r);
     }
     result.complex_paint = device.complex_paint;
+    result.unknown_letters = device.unknown_letters;
+    result.guessed_letters = device.guessed_letters;
     result
 }
 
@@ -526,6 +564,14 @@ struct TextExtractorDevice<'c> {
     last_fill_sig: Option<RunSig>,
     /// The style of the string being drawn.
     style: u64,
+    /// A letter was left out or guessed.
+    unknown_letters: bool,
+    /// A letter was guessed.
+    guessed_letters: bool,
+    /// Width and height of the page that is shown, before its own turn.
+    paper: (f32, f32),
+    /// Areas whose text is left out from now on.
+    without: Vec<Rect>,
 }
 
 impl TextExtractorDevice<'_> {
@@ -3848,6 +3894,13 @@ impl Device<'_> for TextExtractorDevice<'_> {
         if glyphs.is_empty() {
             return;
         }
+        if !self.without.is_empty() {
+            let r = run_bounds(props.transform, glyphs).0;
+            let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            if self.without.iter().any(|area| area.contains(x, y)) {
+                return;
+            }
+        }
         let colour = self.solid(&props);
         self.style = run_style(&glyphs[0], colour);
         if !matches!(mode, DrawMode::Invisible) {
@@ -3932,6 +3985,8 @@ impl Device<'_> for TextExtractorDevice<'_> {
 
         self.run_seq = self.run_seq.saturating_add(1);
         let run_id = self.run_seq;
+        // All the letters of a run have the same font.
+        let mut two_byte = None;
 
         for (idx, glyph) in glyphs.iter().enumerate() {
             if self.truncated {
@@ -3972,7 +4027,17 @@ impl Device<'_> for TextExtractorDevice<'_> {
                 h: (font_size * 1.15).max(4.0),
             };
 
-            match glyph.as_unicode() {
+            // Nobody misses a letter that a cropped page hides.
+            let seen = rect.x < self.paper.0
+                && rect.x + rect.w > 0.0
+                && rect.y < self.paper.1
+                && baseline_y + font_size * 0.3 > 0.0;
+            let known = glyph.as_unicode();
+            if matches!(known, None | Some(BfString::Char('\0' | '\u{FFFD}'))) {
+                let two_byte = *two_byte.get_or_insert_with(|| has_two_byte_font(glyph));
+                self.unknown_letters |= seen && !is_blank(glyph, two_byte);
+            }
+            match known {
                 Some(BfString::Char(ch)) => {
                     let mut buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut buf);
@@ -3998,9 +4063,12 @@ impl Device<'_> for TextExtractorDevice<'_> {
                     );
                 }
                 None => {
+                    // Most fonts with one byte for each letter keep to ASCII. With two bytes the
+                    // code is often only the letter's place in the font.
                     let code = glyph.char_code();
-                    if (0x20..=0x7E).contains(&code) {
+                    if two_byte == Some(false) && (0x20..=0x7E).contains(&code) {
                         if let Some(ch) = char::from_u32(code) {
+                            self.guessed_letters |= seen && !is_blank(glyph, false);
                             let mut buf = [0u8; 4];
                             let s = ch.encode_utf8(&mut buf);
                             self.push_cluster(
@@ -4034,6 +4102,69 @@ fn replacement_hash(text: &str) -> u64 {
 fn text_hash(text: &str) -> u64 {
     text.bytes().fold(0xcbf29ce484222325, |h, byte| {
         (h ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// Whether the font can have more than one byte for each letter (`/Type0`).
+///
+/// The font library knows this, but says it only when asked to describe a letter.
+fn has_two_byte_font(glyph: &Glyph<'_>) -> bool {
+    /// Keeps the start of a description. The rest can be the whole font.
+    struct Start(String);
+    impl fmt::Write for Start {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.push_str(s);
+            let named = ["font: Type0", "font: Type1", "font: TrueType"];
+            let done = self.0.len() > 256 || named.iter().any(|kind| self.0.contains(kind));
+            if done { Err(fmt::Error) } else { Ok(()) }
+        }
+    }
+    let Glyph::Outline(glyph) = glyph else {
+        return false;
+    };
+    let mut start = Start(String::new());
+    let _ = fmt::Write::write_fmt(&mut start, format_args!("{glyph:?}"));
+    !start.0.contains("font: Type1") && !start.0.contains("font: TrueType")
+}
+
+/// Whether nobody misses this letter, because it shows nothing: a space or the end of a line.
+fn is_blank(glyph: &Glyph<'_>, two_byte: bool) -> bool {
+    let Glyph::Outline(outline) = glyph else {
+        return false;
+    };
+    let space = !two_byte && matches!(glyph.char_code(), 0x09 | 0x0A | 0x0D | 0x20);
+    // A letter that is missing from the font shows nothing either, but it was meant to be read. So
+    // was one in a two-byte font that is not in the file: the font that stands in for it has other
+    // letters in other places.
+    if two_byte && outline.font_data().is_none_or(|font| is_stand_in(&font.data)) {
+        return false;
+    }
+    (space || outline.glyph_id() != GlyphId::NOTDEF) && outline.outline().elements().is_empty()
+}
+
+/// Whether this is one of the fonts that are used in place of a font that is not in the file.
+fn is_stand_in(font: &FontData) -> bool {
+    use StandardFont::*;
+    let fonts = [
+        Helvetica,
+        HelveticaBold,
+        HelveticaOblique,
+        HelveticaBoldOblique,
+        Courier,
+        CourierBold,
+        CourierOblique,
+        CourierBoldOblique,
+        TimesRoman,
+        TimesBold,
+        TimesItalic,
+        TimesBoldItalic,
+        ZapfDingBats,
+        Symbol,
+    ];
+    let font: &[u8] = (**font).as_ref();
+    fonts.iter().any(|stand_in| {
+        let (data, _) = stand_in.get_font_data();
+        (*data).as_ref() == font
     })
 }
 

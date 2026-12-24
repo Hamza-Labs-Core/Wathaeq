@@ -22,6 +22,7 @@ mod numbering;
 mod paper;
 mod parts;
 mod protect;
+mod read;
 mod save_as;
 mod selection;
 mod shared;
@@ -1476,7 +1477,7 @@ impl Session {
             self.matches_capped = capped;
             self.active_match = None;
         }
-        self.step_match(query, backward, rtl)
+        self.step_match(backward, rtl)
     }
 
     /// Apply search results produced on a background worker and step to the requested match.
@@ -1488,23 +1489,16 @@ impl Session {
         backward: bool,
         rtl: bool,
     ) -> (i32, f32, String) {
-        self.last_query = query.clone();
+        self.last_query = query;
         self.matches = matches;
         self.matches_capped = capped;
         self.active_match = None;
-        self.step_match(&query, backward, rtl)
+        self.step_match(backward, rtl)
     }
 
-    fn step_match(&mut self, query: &str, backward: bool, rtl: bool) -> (i32, f32, String) {
+    fn step_match(&mut self, backward: bool, rtl: bool) -> (i32, f32, String) {
         if self.matches.is_empty() {
-            let msg = if query.trim().is_empty() {
-                String::new()
-            } else if rtl {
-                "لا توجد نتائج".to_string()
-            } else {
-                "No matches".to_string()
-            };
-            return (-1, 0.0, msg);
+            return (-1, 0.0, self.format_search_status(rtl));
         }
 
         let len = self.matches.len();
@@ -1549,6 +1543,21 @@ impl Session {
         if self.last_query.trim().is_empty() {
             return String::new();
         }
+        let found = self.format_matches(rtl);
+        // Only pages that were searched are asked, so nothing is read here.
+        let known = AtomicBool::new(true);
+        let unread = (0..self.doc.page_count()).any(|page| {
+            let text = self.doc.page_text_cancellable(page, &known);
+            text.is_ok_and(|t| t.unknown_letters || t.truncated)
+        });
+        match (unread, rtl) {
+            (false, _) => found,
+            (true, false) => format!("{found} · some text could not be read"),
+            (true, true) => format!("{found} · تعذّرت قراءة بعض النص"),
+        }
+    }
+
+    fn format_matches(&self, rtl: bool) -> String {
         if self.matches.is_empty() {
             return if rtl {
                 "لا توجد نتائج".to_string()
@@ -1622,19 +1631,22 @@ impl Session {
         let info = self.doc.page_info(page).ok()?;
         let (x, y) = view_to_page(info, self.options.rotation, vx, vy);
         let link = self.doc.link_at(page, x, y).ok()??;
-        match &link.target {
-            LinkTarget::InternalPage(target_page) => Some(ActivatedTarget::JumpPage(*target_page)),
-            LinkTarget::ExternalUri(uri) => match classify_link(uri) {
-                LinkClass::Allowed { .. } => Some(ActivatedTarget::ExternalUri(uri.clone())),
-                LinkClass::Blocked { reason } => {
-                    tracing::warn!(reason, "blocked unsafe PDF link click");
-                    None
-                }
-            },
-            LinkTarget::Blocked(kind) => {
-                tracing::warn!(?kind, "blocked active PDF link action");
-                None
+        let target = Self::target(&link.target);
+        if target.is_none() {
+            tracing::warn!("blocked unsafe PDF link click");
+        }
+        target
+    }
+
+    /// Where a link leads, if it may be followed.
+    fn target(target: &LinkTarget) -> Option<ActivatedTarget> {
+        match target {
+            LinkTarget::InternalPage(page) => Some(ActivatedTarget::JumpPage(*page)),
+            LinkTarget::ExternalUri(uri) => {
+                let allowed = matches!(classify_link(uri), LinkClass::Allowed { .. });
+                allowed.then(|| ActivatedTarget::ExternalUri(uri.clone()))
             }
+            LinkTarget::Blocked(_) => None,
         }
     }
 
@@ -3350,7 +3362,11 @@ fn bind_session(
                 if let Ok(mut q) = queue.lock() {
                     q.reqs.prune_offscreen(&visible);
                 }
+                let moved = s.visible_pages != visible;
                 s.visible_pages = visible;
+                if let Some(w) = weak.upgrade().filter(|_| moved) {
+                    read::moved(&w);
+                }
             }
             if let Some(w) = weak.upgrade() {
                 w.set_partial_notice(s.any_visible_partial());
@@ -3583,6 +3599,7 @@ fn bind_session(
             s.set_rotation(rot.max(0) as u16);
             if let Some(w) = weak.upgrade() {
                 layout::show_sizes(&w, &s);
+                read::refresh(&w);
                 w.set_partial_notice(false);
                 forms::sync(&w, &mut s);
                 sign::sync(&w, &s);
@@ -3656,6 +3673,7 @@ fn bind_session(
                     marks.set_vec(vec![ver_base; new_count]);
                     w.set_pages(new_count as i32);
                     layout::show_sizes(w, s);
+                    read::refresh(w);
                     w.set_outline(Rc::new(VecModel::from(s.visible_outline())).into());
                     bookmarks::forget(w, s.document().outline().len());
                     w.set_footer_meta(s.footer_meta(rtl_now).into());
@@ -4344,6 +4362,7 @@ fn bind_session(
     layout::bind(win, &state);
     bookmarks::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
+    read::bind(win, &state);
     protect::bind(win, &state, &installing_flag, can_save);
     markup::bind(
         win,

@@ -191,24 +191,30 @@ fn a_password_typed_in_two_parts_is_the_same() {
 #[test]
 fn only_a_password_that_breaks_the_rule_for_mixed_writing_may_be_refused() {
     // A few letters of each script, in every place that matters.
-    let (arabic, latin) = (word(3), "wq".to_string());
+    let from = |first: char, count: u32| -> String {
+        let letters = (0..count).filter_map(|i| char::from_u32(first as u32 + i));
+        letters.collect()
+    };
+    let (arabic, latin) = (word(3), from('p', 2));
+    // The digits of each script.
+    let (digits, eastern) = (from('2', 4), from('\u{662}', 4));
     for fine in [
         String::new(),
         arabic.clone(),
         format!("{arabic} {arabic}"),
-        format!("{arabic}2026-٢٠٢٦{arabic}"),
-        format!("{latin}2026!"),
-        format!("2026{latin}é"),
-        "2026".into(),
-        "٢٠٢٦".into(),
+        format!("{arabic}{digits}-{eastern}{arabic}"),
+        format!("{latin}{digits}!"),
+        format!("{digits}{latin}é"),
+        digits.clone(),
+        eastern.clone(),
         // A joiner is left out before the rule is looked at.
         format!("{arabic}\u{200D}"),
     ] {
         assert!(!may_be_refused(&fine), "{fine}");
     }
     for refused in [
-        format!("{arabic}2026"),
-        format!("{arabic}٢٠٢٦"),
+        format!("{arabic}{digits}"),
+        format!("{arabic}{eastern}"),
         format!("{arabic}!"),
         format!("1{arabic}"),
         format!("{arabic}{latin}{arabic}"),
