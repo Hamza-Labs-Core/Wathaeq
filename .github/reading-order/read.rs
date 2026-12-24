@@ -9,8 +9,11 @@ use wathaeq_core::{Document, Limits};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    let open =
-        |file: &str| Document::open(std::fs::read(file).unwrap(), Limits::attachment()).unwrap();
+    let open = |file: &str| {
+        // compare.py shows the last one when something goes wrong.
+        eprintln!("reading {file}");
+        Document::open(std::fs::read(file).unwrap(), Limits::attachment()).unwrap()
+    };
     if args[1] == "text" {
         for file in std::fs::read_to_string(&args[2]).unwrap().lines() {
             let doc = open(file);

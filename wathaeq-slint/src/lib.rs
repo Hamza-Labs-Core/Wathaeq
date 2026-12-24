@@ -1578,7 +1578,10 @@ impl Session {
         if self.last_query.trim().is_empty() {
             return String::new();
         }
-        let found = self.format_matches(rtl);
+        let mut found = self.format_matches(rtl);
+        if let Some(more) = self.matches.is_empty().then(|| self.may_be_missed(rtl)).flatten() {
+            found = format!("{found} · {more}");
+        }
         // Only pages that were searched are asked, so nothing is read here.
         let known = AtomicBool::new(true);
         let unread = (0..self.doc.page_count()).any(|page| {

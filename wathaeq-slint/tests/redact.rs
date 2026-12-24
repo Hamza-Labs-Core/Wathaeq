@@ -919,3 +919,252 @@ fn a_page_that_cannot_be_shown_whole_does_not_become_a_picture() {
         assert_eq!(red.get_count(), 1, "the marks stay");
     });
 }
+
+/// Pages with these lines: the size of the letters, the place from the lower left, and the words.
+fn lines(pages: &[&[(f32, f32, f32, &str)]]) -> Vec<u8> {
+    use pdf_writer::{Content, Name, Pdf, Rect, Ref, Str};
+    let mut pdf = Pdf::new();
+    let [root, tree, font] = [1, 2, 3].map(Ref::new);
+    let page = |i: usize| Ref::new(10 + 2 * i as i32);
+    let content = |i: usize| Ref::new(11 + 2 * i as i32);
+    pdf.catalog(root).pages(tree);
+    pdf.pages(tree)
+        .kids((0..pages.len()).map(page))
+        .count(pages.len() as i32);
+    pdf.type1_font(font).base_font(Name(b"Courier"));
+    for (i, lines) in pages.iter().enumerate() {
+        pdf.page(page(i))
+            .parent(tree)
+            .media_box(Rect::new(0., 0., 400., 300.))
+            .contents(content(i))
+            .resources()
+            .fonts()
+            .pair(Name(b"F"), font);
+        let mut art = Content::new();
+        for &(size, x, y, words) in *lines {
+            art.begin_text()
+                .set_font(Name(b"F"), size)
+                .next_line(x, y)
+                .show(Str(words.as_bytes()))
+                .end_text();
+        }
+        pdf.stream(content(i), &art.finish());
+    }
+    pdf.finish()
+}
+
+#[test]
+fn a_name_printed_over_other_text_is_marked_and_its_page_is_named() {
+    let heading = (20., 40., 200., "Quarterly report");
+    let header = (10., 45., 205., "Jane Smith");
+    let below = (10., 40., 100., "Signed by Jane Smith");
+    on_ui_thread(move || {
+        // The search alone finds nothing here.
+        let bytes = lines(&[&[heading, header]]);
+        assert!(!text(&open(bytes.clone())).contains("Smith"));
+        let (ui, _tabs, folder) = window("over", false, &bytes);
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        search(&ui, "Miller");
+        let said = "No matches · a word can be missed on page 1";
+        assert_eq!(ui.get_status(), said);
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 0);
+        assert_eq!(ui.get_status(), said);
+        let over = red.get_over();
+        assert_eq!(over.count, 1, "nothing found is no clean result either");
+        search(&ui, "Smith");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 1);
+        assert_eq!(ui.get_status(), "", "there is a mark now");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 1, "nothing is marked twice");
+        assert_eq!((red.get_over().pages.as_str(), over.all), ("1", false));
+        settle(ui.window());
+        let said = text_starting(ui.window(), "On page 1 text lies over other text");
+        assert!(said.is_some());
+        red.invoke_apply();
+        finish(&ui);
+        let new = open(std::fs::read(folder.0.join("new.pdf")).unwrap());
+        let page = new.page_text(0).unwrap();
+        assert!(page.found_apart("Smith", &[]).is_empty());
+        assert!(page.found_apart("Jane", &[]).len() == 1 || page.text.contains("Jane"));
+        assert_eq!(red.get_over().count, 0, "it was about the other file");
+        let _ = ui.hide();
+
+        // Together with what the search does find, and with the pages that need a look.
+        let bytes = lines(&[
+            &[below],
+            &[heading, header, below],
+            &[below],
+            &[header, heading],
+        ]);
+        let (ui, _tabs, _folder) = window("over-more", false, &bytes);
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        search(&ui, "Smith");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 5);
+        red.invoke_undo();
+        assert_eq!(red.get_count(), 0, "one press takes them all back");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 5);
+        assert_eq!(red.get_over().pages, "2; 4");
+        // The pages are looked at again when they change.
+        ui.invoke_organize_apply_watermark("Draft".into(), 0.4, 45, false, false);
+        assert!(red.get_checking());
+        settle(ui.window());
+        wait_until("all pages", || red.get_over().pages == "1–4");
+        wait_until("the end of the check", || !red.get_checking());
+        assert!(red.get_over().all && red.get_over().count == 4);
+        settle(ui.window());
+        let said = text_starting(ui.window(), "On all pages text lies over other text");
+        assert!(said.is_some());
+        search(&ui, "Miller");
+        let said = "No matches · a word can be missed on 4 pages";
+        assert_eq!(ui.get_status(), said);
+        search(&ui, "Smith");
+        ui.invoke_organize_undo();
+        wait_until("two pages", || red.get_over().pages == "2; 4");
+        // The watermark lay over the names in the lower line, so their marks could be for it. They
+        // went with it, and the bar says so.
+        assert_eq!((red.get_count(), red.get_lost()), (2, 3));
+        settle(ui.window());
+        let said = "Marks removed after a change to the pages: 3";
+        assert!(text_starting(ui.window(), said).is_some());
+        search(&ui, "Smith");
+        red.invoke_mark_found();
+        for (page, names) in [1, 2, 1, 1].into_iter().enumerate() {
+            let marks = red.invoke_boxes(page as i32, 0).row_count();
+            assert!(marks >= names, "page {page}: {marks}");
+        }
+        let _ = ui.hide();
+
+        let first = (10., 40., 200., "It was signed by Jane");
+        let second = (10., 40., 188., "Smith on Monday");
+        let (ui, _tabs, _folder) = window("two-lines", false, &lines(&[&[first, second]]));
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        search(&ui, "Jane Smith");
+        assert_eq!(ui.get_status(), "Match 1 of 1");
+        red.invoke_mark_found();
+        assert_eq!((red.get_count(), red.get_over().count), (2, 0));
+        assert_eq!(red.get_divided().count, 0);
+        let _ = ui.hide();
+
+        let bytes = lines(&[&[below]]);
+        let (ui, _tabs, _folder) = window("over-none", false, &bytes);
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        search(&ui, "Smith");
+        red.invoke_mark_found();
+        assert_eq!((red.get_count(), red.get_over().count), (1, 0));
+        let _ = ui.hide();
+    });
+}
+
+/// Pages with a picture all over them, and these words on it.
+fn on_pictures(pages: &[&str]) -> Vec<u8> {
+    use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
+    let mut pdf = Pdf::new();
+    let [root, tree, font, image] = [1, 2, 3, 4].map(Ref::new);
+    let page = |i: usize| Ref::new(10 + 2 * i as i32);
+    let content = |i: usize| Ref::new(11 + 2 * i as i32);
+    pdf.catalog(root).pages(tree);
+    pdf.pages(tree)
+        .kids((0..pages.len()).map(page))
+        .count(pages.len() as i32);
+    pdf.type1_font(font).base_font(Name(b"Courier"));
+    let mut gray = pdf.image_xobject(image, &[200]);
+    gray.width(1).height(1).bits_per_component(8);
+    gray.color_space().device_gray();
+    gray.finish();
+    for (i, words) in pages.iter().enumerate() {
+        let mut one = pdf.page(page(i));
+        one.parent(tree)
+            .media_box(Rect::new(0., 0., 400., 300.))
+            .contents(content(i));
+        let mut resources = one.resources();
+        resources.fonts().pair(Name(b"F"), font);
+        resources.x_objects().pair(Name(b"P"), image);
+        resources.finish();
+        one.finish();
+        let mut art = Content::new();
+        art.save_state()
+            .transform([400., 0., 0., 300., 0., 0.])
+            .x_object(Name(b"P"))
+            .restore_state();
+        art.begin_text()
+            .set_font(Name(b"F"), 10.)
+            .next_line(40., 20.)
+            .show(Str(words.as_bytes()))
+            .end_text();
+        pdf.stream(content(i), &art.finish());
+    }
+    pdf.finish()
+}
+
+#[test]
+fn pages_with_a_big_picture_are_named_as_what_they_are() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let name = if rtl { "pictures-ar" } else { "pictures" };
+            let bytes = on_pictures(&["", "Our plan", "Our team"]);
+            let (ui, _tabs, _folder) = window(name, rtl, &bytes);
+            let red = ui.global::<Redacting>();
+            ui.invoke_run_command("redact".into());
+            search(&ui, "Smith");
+            red.invoke_mark_found();
+            assert_eq!(red.get_pictures().pages, "1");
+            assert_eq!(red.get_mostly_pictures().pages, "2–3");
+            settle(ui.window());
+            let said = if rtl {
+                ["الصفحة 1 صورة", "الصفحات 2–3 معظمها صور"]
+            } else {
+                ["Page 1 is a picture", "Pages 2–3 are mostly pictures"]
+            };
+            for line in said {
+                assert!(text_starting(ui.window(), line).is_some(), "{line}");
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
+fn a_name_that_is_divided_is_marked_or_its_page_is_named() {
+    let table: &[_] = &[
+        (10., 40., 200., "Jane"),
+        (10., 200., 200., "Total"),
+        (10., 40., 188., "Smith"),
+        (10., 200., 188., "250"),
+    ];
+    let columns: &[_] = &[
+        (10., 40., 200., "It was signed"),
+        (10., 250., 200., "Smith agreed"),
+        (10., 40., 188., "today by Jane"),
+        (10., 250., 188., "to pay"),
+    ];
+    on_ui_thread(move || {
+        let (ui, _tabs, _folder) = window("divided", false, &lines(&[table, columns]));
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        search(&ui, "Jane Smith");
+        assert_eq!(ui.get_status(), "No matches");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 2);
+        assert_eq!(ui.get_status(), "", "there are marks now");
+        assert_eq!(red.get_divided().pages, "2");
+        settle(ui.window());
+        let said = text_starting(ui.window(), "On page 2 a name you searched for may be");
+        assert!(said.is_some());
+        // Another name does not take the first one's warning away.
+        search(&ui, "Total");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 3);
+        assert_eq!(red.get_divided().pages, "2");
+        assert_eq!(red.get_unread().count + red.get_pictures().count, 0);
+        red.invoke_clear();
+        let _ = ui.hide();
+    });
+}

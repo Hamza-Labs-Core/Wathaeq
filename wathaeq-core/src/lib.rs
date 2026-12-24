@@ -15,6 +15,7 @@
 mod pack;
 mod attached;
 mod bookmarks;
+mod divided;
 pub mod compare;
 pub mod document;
 pub mod error;
@@ -104,7 +105,8 @@ pub use signature::{
     RevisionSignatureReport, SignatureKind, SignedSlices, TrustPolicy, TrustStatus,
     VerificationStatus, VriEvidence,
 };
-pub use text::{Caret, GlyphBox, PageText};
+pub use divided::{find_divided, Divided};
+pub use text::{covers, Caret, GlyphBox, PageText};
 #[cfg(not(target_arch = "wasm32"))]
 pub use writer::{
     write_atomic, write_atomic_create_new, write_atomic_create_new_with, write_atomic_stream,
