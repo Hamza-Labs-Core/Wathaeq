@@ -30,6 +30,8 @@ struct Calls {
     full: bool,
     /// Numbers of objects, and how fine pictures are, do not matter.
     loose: bool,
+    /// Some pictures are too heavy to be read, so none is.
+    unread: bool,
 }
 
 const PATH: u64 = 1;
@@ -216,8 +218,10 @@ impl<'a> Device<'a> for Calls {
         let (stream, paint) = match &image {
             Image::Stencil(s) => {
                 let mut paint = None;
-                // The smallest size: only the colour matters.
-                s.with_stencil(|_, p| paint = Some(p.clone()), Some((1, 1)));
+                if !self.unread {
+                    // The smallest size: only the colour matters.
+                    s.with_stencil(|_, p| paint = Some(p.clone()), Some((1, 1)));
+                }
                 (s.stream(), paint)
             }
             Image::Raster(r) => (r.stream(), None),
@@ -269,7 +273,7 @@ impl<'a> Device<'a> for Calls {
     }
 }
 
-fn of(doc: &Document, page: usize, loose: bool) -> Option<Calls> {
+fn of(doc: &Document, page: usize, loose: bool, unread: bool) -> Option<Calls> {
     let pages = doc.raw_pdf().pages();
     let page = pages.get(page)?;
     let far = 1e7;
@@ -282,6 +286,7 @@ fn of(doc: &Document, page: usize, loose: bool) -> Option<Calls> {
     );
     let mut calls = Calls {
         loose,
+        unread,
         ..Calls::default()
     };
     interpret_page(page, &mut context, &mut calls);
@@ -290,16 +295,17 @@ fn of(doc: &Document, page: usize, loose: bool) -> Option<Calls> {
 
 /// Whether this app shows the same on a page of both files, with its comments and fields.
 pub(super) fn same_on(old: &Document, new: &Document, page: usize) -> bool {
-    match (of(old, page, false), of(new, page, false)) {
+    match (of(old, page, false, false), of(new, page, false, false)) {
         (Some(old), Some(new)) => !old.full && !new.full && old.is_like(&new),
         _ => false,
     }
 }
 
 /// The same for a file that was written anew, where objects have other numbers and pictures can
-/// be less fine. Of a page with very much on it, this compares as much as fits.
-pub(crate) fn alike_on(old: &Document, new: &Document, page: usize) -> bool {
-    match (of(old, page, true), of(new, page, true)) {
+/// be less fine. Of a page with very much on it, this compares as much as fits. `unread` when a
+/// picture on it is too heavy to be read.
+pub(crate) fn alike_on(old: &Document, new: &Document, page: usize, unread: bool) -> bool {
+    match (of(old, page, true, unread), of(new, page, true, unread)) {
         (Some(old), Some(new)) => old.full == new.full && old.is_like(&new),
         _ => false,
     }

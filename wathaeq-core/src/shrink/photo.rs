@@ -2,10 +2,10 @@
 //! Photos in no more detail than the page needs. Only pictures that are surely photos or scans in
 //! gray or colour are changed. Line art, masks, and anything unusual stay exactly as they are.
 
-use super::may_draw;
+use super::looked_at;
 use crate::document::Document;
 use crate::error::{Error, Result};
-use crate::image_io::encode_jpeg;
+use crate::image_io::{encode_gray_jpeg, encode_jpeg};
 use crate::writer::{PdfBuilder, PdfVal};
 use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect};
@@ -15,6 +15,7 @@ use hayro_interpret::{
     ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask,
 };
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Pixels to an inch of paper in the copy.
@@ -37,13 +38,90 @@ pub(super) struct Kept {
 /// How large a picture is shown, in points.
 type Size = (f64, f64);
 
-/// The pictures that may get smaller, by their number in the written file. `numbers` gives the
-/// number an object of that file has in `builder`.
-pub(super) fn which(builder: &PdfBuilder, numbers: &HashMap<u32, u32>) -> HashMap<u32, Kept> {
+/// A written file and what it was written from.
+pub(super) struct File<'a> {
+    pub doc: &'a Document,
+    pub builder: &'a PdfBuilder,
+    /// The number in `builder` for each number in the written file.
+    pub numbers: &'a HashMap<u32, u32>,
+}
+
+/// The entry that keeps something from being seen on the screen.
+fn hiding(val: &PdfVal) -> Option<&'static [u8]> {
+    let is = |key: &[u8], names: &[&[u8]]| match val.dict_get(key) {
+        Some(PdfVal::Name(name)) => names.contains(&name.as_slice()),
+        _ => false,
+    };
+    // With every layer on, this shows its content only when layers are off.
+    if is(b"Type", &[b"OCMD"]) && is(b"P", &[b"AllOff", b"AnyOff"]) {
+        return Some(b"P");
+    }
+    let hidden = match val.dict_get(b"F")? {
+        PdfVal::Ref(..) => true,
+        // Hidden, or only for printing.
+        flags => flags.as_i64().is_some_and(|flags| flags & (2 | 32) != 0),
+    };
+    let is_note = val.dict_get(b"Rect").is_some() && val.dict_get(b"Subtype").is_some();
+    (hidden && is_note).then_some(b"F".as_slice())
+}
+
+fn has_hidden(val: &PdfVal, depth: usize) -> bool {
+    let inside = |val: &PdfVal| depth < 8 && has_hidden(val, depth + 1);
+    hiding(val).is_some()
+        || match val {
+            PdfVal::Array(items) => items.iter().any(inside),
+            val => {
+                let mut entries = val.dict_entries().into_iter().flatten();
+                entries.any(|(_, val)| inside(val))
+            }
+        }
+}
+
+fn reveal(val: &mut PdfVal, depth: usize) {
+    if let Some(key) = hiding(val) {
+        val.dict_remove(key);
+    }
+    if depth == 8 {
+        return;
+    }
+    match val {
+        PdfVal::Array(items) => items.iter_mut().for_each(|val| reveal(val, depth + 1)),
+        val => {
+            let entries = val.dict_entries_mut().into_iter().flatten();
+            entries.for_each(|(_, val)| reveal(val, depth + 1));
+        }
+    }
+}
+
+/// Turn on layers that are off, and stamps that are only printed: a photo can be larger there than
+/// where it is seen. Returns what was there, to be put back.
+pub(super) fn show_hidden(builder: &mut PdfBuilder) -> Vec<(u32, PdfVal)> {
+    let catalog = builder.catalog_id();
+    let layers = b"OCProperties";
+    let hidden: Vec<(u32, PdfVal)> = builder
+        .objects()
+        .iter()
+        .filter(|(id, val)| **id == catalog && val.dict_get(layers).is_some() || has_hidden(val, 0))
+        .map(|(id, val)| (*id, val.clone()))
+        .collect();
+    for (id, _) in &hidden {
+        if let Some(val) = builder.get_object_mut(*id) {
+            reveal(val, 0);
+            if *id == catalog {
+                val.dict_remove(layers);
+            }
+        }
+    }
+    hidden
+}
+
+/// The pictures that may get smaller, by their number in the written file.
+fn which(file: &File<'_>) -> HashMap<u32, Kept> {
+    let builder = file.builder;
     let mut masks = HashSet::new();
     for val in builder.objects().values() {
-        // Plain colours mean something else on these pages.
-        if has_own_colours(val, 0) {
+        // Plain colours mean something else on these pages, or are changed when they are drawn.
+        if changes_colours(builder, val, 0) {
             return HashMap::new();
         }
         for name in [b"SMask".as_slice(), b"Mask", b"Alternates"] {
@@ -60,19 +138,28 @@ pub(super) fn which(builder: &PdfBuilder, numbers: &HashMap<u32, u32>) -> HashMa
             }
         }
     }
-    numbers
+    file.numbers
         .iter()
         .filter(|(_, id)| !masks.contains(*id))
         .filter_map(|(new, id)| Some((*new, fitting(builder, builder.get_object(*id)?)?)))
         .collect()
 }
 
-fn has_own_colours(val: &PdfVal, depth: usize) -> bool {
-    let inside = |val: &PdfVal| depth < 8 && has_own_colours(val, depth + 1);
+fn changes_colours(builder: &PdfBuilder, val: &PdfVal, depth: usize) -> bool {
+    let inside = |val: &PdfVal| depth < 8 && changes_colours(builder, val, depth + 1);
+    let is_function = |val: &PdfVal| {
+        let val = val
+            .as_ref_num()
+            .and_then(|id| builder.get_object(id))
+            .unwrap_or(val);
+        matches!(val, PdfVal::Array(_)) || val.dict_get(b"FunctionType").is_some()
+    };
     match val {
         PdfVal::Dict(entries) | PdfVal::Stream { dict: entries, .. } => {
-            entries.iter().any(|(key, val)| {
-                matches!(key.as_slice(), b"DefaultRGB" | b"DefaultGray") || inside(val)
+            entries.iter().any(|(key, val)| match key.as_slice() {
+                b"DefaultRGB" | b"DefaultGray" => true,
+                b"TR" | b"TR2" => is_function(val) || inside(val),
+                _ => inside(val),
             })
         }
         PdfVal::Array(items) => items.iter().any(inside),
@@ -152,26 +239,76 @@ fn fitting(builder: &PdfBuilder, val: &PdfVal) -> Option<Kept> {
     })
 }
 
-/// The pictures out of `fit` that a photo of the size they are shown at makes clearly smaller.
+/// The numbers in the written file of everything a page can use.
+fn used_by(file: &File<'_>, page: usize) -> HashSet<u32> {
+    let id = (file.doc.raw_pdf().pages().get(page))
+        .and_then(|page| file.numbers.get(&page.raw().obj_id()?.obj_number));
+    let Some(id) = id else {
+        // Any of them.
+        return file.numbers.keys().copied().collect();
+    };
+    let is_page = |id: u32| {
+        let kind = file
+            .builder
+            .get_object(id)
+            .and_then(|val| val.dict_get(b"Type"));
+        matches!(kind, Some(PdfVal::Name(name)) if name == b"Page" || name == b"Pages")
+    };
+    let mut used = HashSet::from([*id]);
+    let mut next = vec![*id];
+    // Pages can take their pictures from the groups they are in.
+    let mut group = file.builder.get_object(*id);
+    for _ in 0..64 {
+        let parent = group.and_then(|val| val.dict_get(b"Parent")?.as_ref_num());
+        group = parent.and_then(|id| file.builder.get_object(id));
+        if let Some(shared) = group.and_then(|val| val.dict_get(b"Resources")) {
+            shared.collect_refs(&mut next);
+        }
+    }
+    used.extend(&next);
+    while let Some(id) = next.pop() {
+        let mut refs = Vec::new();
+        if let Some(val) = file.builder.get_object(id) {
+            val.collect_refs(&mut refs);
+        }
+        for id in refs {
+            if !is_page(id) && used.insert(id) {
+                next.push(id);
+            }
+        }
+    }
+    let numbers = file.numbers.iter();
+    numbers
+        .filter(|(_, id)| used.contains(id))
+        .map(|(new, _)| *new)
+        .collect()
+}
+
+/// The pictures of the file that a photo of the size they are shown at makes clearly smaller.
 pub(super) fn smaller(
-    doc: &Document,
-    fit: &HashMap<u32, Kept>,
+    file: &File<'_>,
     cancel: &AtomicBool,
     show: &mut dyn FnMut(f32),
 ) -> Result<HashMap<u32, PdfVal>> {
+    let doc = file.doc;
     let count = doc.page_count();
     let steps = 2.0 * count.max(1) as f32;
+    let fit = &which(file);
     if fit.is_empty() {
         return Ok(HashMap::new());
     }
     let mut sizes = Sizes::default();
     for page in 0..count {
-        if !may_draw(doc, page, cancel)? {
-            // What it needs is not known.
-            return Ok(HashMap::new());
+        if let Some(report) = looked_at(doc, page, cancel)? {
+            // Damaged, or too large to be read.
+            let refused = report.refused_images.iter().map(|id| id.obj_number);
+            sizes.unsure.extend(refused);
+            sizes.page = page;
+            walk(doc, page, &mut sizes);
+        } else {
+            // How large its pictures are is not known.
+            sizes.unsure.extend(used_by(file, page));
         }
-        sizes.page = page;
-        walk(doc, page, &mut sizes);
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
@@ -323,18 +460,24 @@ impl<'a> Device<'a> for Taker<'_> {
         };
         let (w, h) = (image.width(), image.height());
         let mut made = None;
-        raster.with_rgba(
-            |data, _| {
-                let photo = match data {
-                    ImageData::Luma(d) => Photo::new(d.data, d.width, d.height, 1),
-                    ImageData::Rgb(d) => Photo::new(d.data, d.width, d.height, 3),
-                };
-                made = photo
-                    .filter(|p| (p.w, p.h) == (w as usize, h as usize))
-                    .and_then(|p| taken(&p, size, kept));
-            },
-            None,
-        );
+        let read = AssertUnwindSafe(|| {
+            raster.with_rgba(
+                |data, _| {
+                    let photo = match data {
+                        ImageData::Luma(d) => Photo::new(d.data, d.width, d.height, 1),
+                        ImageData::Rgb(d) => Photo::new(d.data, d.width, d.height, 3),
+                    };
+                    made = photo
+                        .filter(|p| (p.w, p.h) == (w as usize, h as usize))
+                        .and_then(|p| taken(&p, size, kept));
+                },
+                None,
+            );
+        });
+        // One that cannot be read stays, and the others go on.
+        if catch_unwind(read).is_err() {
+            return;
+        }
         if let Some(made) = made {
             self.made.insert(id, made);
         }
@@ -386,9 +529,10 @@ impl Photo {
         equal * 2 > (self.w - 1) * self.h
     }
 
-    /// Every new pixel is the average of the ones it covers. The result has four bytes to a pixel.
+    /// Every new pixel is the average of the ones it covers. The result has one byte to a gray
+    /// pixel, and four to one with colours.
     fn at(&self, w: usize, h: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(w * h * 4);
+        let mut out = Vec::with_capacity(w * h * if self.n == 1 { 1 } else { 4 });
         let wide = self.w as f64 / w as f64;
         let tall = self.h as f64 / h as f64;
         let mut row = vec![0f32; w * self.n];
@@ -410,8 +554,11 @@ impl Photo {
             }
             for pixel in sum.chunks_exact(self.n) {
                 let byte = |i: usize| (pixel[i] / weight).round().clamp(0.0, 255.0) as u8;
-                let last = self.n - 1;
-                out.extend([byte(0), byte(last.min(1)), byte(last), 255]);
+                if self.n == 1 {
+                    out.push(byte(0));
+                } else {
+                    out.extend([byte(0), byte(1), byte(2), 255]);
+                }
             }
         }
         out
@@ -464,7 +611,15 @@ fn taken(photo: &Photo, (wide, tall): Size, kept: &Kept) -> Option<PdfVal> {
         return None;
     }
     let (w, h) = (enough(photo.w, wide), enough(photo.h, tall));
-    let new = encode_jpeg(w as u32, h as u32, &photo.at(w, h), QUALITY).ok()?;
+    let pixels = photo.at(w, h);
+    let (colours, new) = if photo.n == 1 {
+        let new = encode_gray_jpeg(w, h, &pixels, QUALITY);
+        (b"DeviceGray".as_slice(), new)
+    } else {
+        let new = encode_jpeg(w as u32, h as u32, &pixels, QUALITY);
+        (b"DeviceRGB".as_slice(), new)
+    };
+    let new = new.ok()?;
     // Losing detail has to pay, and losing it again without fewer pixels even more so.
     let most = match (kept.lossy, (w, h) == (photo.w, photo.h)) {
         (true, true) => 0.6,
@@ -480,7 +635,7 @@ fn taken(photo: &Photo, (wide, tall): Size, kept: &Kept) -> Option<PdfVal> {
     }
     val.dict_set(b"Width", PdfVal::Int(w as i64));
     val.dict_set(b"Height", PdfVal::Int(h as i64));
-    val.dict_set(b"ColorSpace", PdfVal::name(b"DeviceRGB"));
+    val.dict_set(b"ColorSpace", PdfVal::name(colours));
     val.dict_set(b"BitsPerComponent", PdfVal::Int(8));
     val.dict_set(b"Filter", PdfVal::name(b"DCTDecode"));
     if let PdfVal::Stream { data, .. } = &mut val {
@@ -497,10 +652,10 @@ mod tests {
     fn a_pixel_becomes_the_average_of_what_it_covers() {
         let photo = Photo::new((0..24).collect(), 6, 4, 1).unwrap();
         // 0 1 6 7 make 3.5, which rounds up.
-        assert_eq!(photo.at(3, 2)[..8], [4, 4, 4, 255, 6, 6, 6, 255]);
+        assert_eq!(photo.at(3, 2)[..2], [4, 6]);
         // Half pixels count half.
         let photo = Photo::new(vec![0, 90, 240], 3, 1, 1).unwrap();
-        assert_eq!(photo.at(2, 1), [30, 30, 30, 255, 190, 190, 190, 255]);
+        assert_eq!(photo.at(2, 1), [30, 190]);
         let photo = Photo::new(vec![1, 2, 3, 4, 5, 6], 2, 1, 3).unwrap();
         assert_eq!(photo.at(2, 1), [1, 2, 3, 255, 4, 5, 6, 255]);
     }

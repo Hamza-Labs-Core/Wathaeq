@@ -50,8 +50,8 @@ export component ShrinkingPanel inherits VerticalLayout {
     }
     Words {
         text: Tokens.rtl
-            ? "تُحفظ في ملف جديد. تقل دقة الصور فيها إلى ما يناسب الشاشة والطباعة العادية، ويبقى النص كما هو."
-            : "Saved as a new file. Photos get less detail, enough for the screen and everyday printing. Text stays as it is.";
+            ? "تُحفظ في ملف جديد. تقل دقة الصور فيها إلى ما يناسب الشاشة والطباعة العادية. يبقى النص كما هو، إلا في الصفحات الممسوحة ضوئيًا، فالنص فيها جزء من الصورة."
+            : "Saved as a new file. Photos get less detail, enough for the screen and everyday printing. Text stays as it is, except on scanned pages, where it is part of the picture.";
     }
     if Shrinking.signed: Across {
         spacing: 6px;
