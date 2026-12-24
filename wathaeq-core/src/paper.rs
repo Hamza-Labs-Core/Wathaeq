@@ -90,8 +90,7 @@ impl PaperDocument {
     /// [`Self::document`] does not show those.
     pub fn with_paper_comments(&self, page: usize) -> Result<Option<Document>> {
         let doc = &*self.0.doc;
-        let (Some(raw), Some(info)) = (doc.raw_pdf().pages().get(page), doc.pages().get(page))
-        else {
+        let Some(raw) = doc.raw_pdf().pages().get(page) else {
             return Ok(None);
         };
         // To be printed, and not to be seen.
@@ -103,13 +102,20 @@ impl PaperDocument {
         if !annots.is_some_and(|all| all.iter::<Dict<'_>>().any(is_one)) {
             return Ok(None);
         }
+        self.alone(page, &|| false).map(Some)
+    }
+
+    /// One page as it is printed, in a document of its own.
+    pub fn alone(&self, page: usize, cancelled: &dyn Fn() -> bool) -> Result<Document> {
+        let doc = &*self.0.doc;
+        let info = doc.page_info(page)?;
         let size = (info.width, info.height);
         let sheet = Sheet {
             size,
             pages: vec![(page, [0., 0., size.0, size.1])],
         };
-        let pdf = write_sheets(self, &[sheet], PrintScale::Fit, "", false, &|| false)?;
-        Document::open(pdf, doc.limits()).map(Some)
+        let pdf = write_sheets(self, &[sheet], PrintScale::Fit, "", false, cancelled)?;
+        Document::open(pdf, doc.limits())
     }
 
     /// What of `pages` does not get on the paper.

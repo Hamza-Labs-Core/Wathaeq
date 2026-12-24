@@ -445,15 +445,18 @@ fn read_letters(
 }
 
 /// Whether a page can be drawn to look at it. A few drawings that show each other often are more
-/// than anybody can wait for.
+/// than anybody can wait for. Finding out unpacks all that is on the page, so it is done once for
+/// each page of a document.
 fn can_be_looked_at(doc: &Document, page: usize) -> bool {
-    let limits = doc.limits();
-    let raw = doc.raw_pdf().pages().get(page);
-    raw.and_then(|raw| preflight_page(raw, limits, None).ok())
-        .is_some_and(|report| {
-            report.total_ops <= limits.max_ops_per_page
-                && !report.violations.contains(&PreflightViolation::XObjectDepth)
-        })
+    doc.can_look(page, || {
+        let limits = doc.limits();
+        let raw = doc.raw_pdf().pages().get(page);
+        raw.and_then(|raw| preflight_page(raw, limits, None).ok())
+            .is_some_and(|report| {
+                report.total_ops <= limits.max_ops_per_page
+                    && !report.violations.contains(&PreflightViolation::XObjectDepth)
+            })
+    })
 }
 
 /// Whether it is the same letter in the same place.
@@ -1029,5 +1032,27 @@ impl<'a> Change<'a> {
             ids: self.info.ids.as_ref(),
         }
         .write_exact(&self.updates)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_be_looked_at;
+    use crate::{Document, Limits};
+    use pdf_writer::{Pdf, Rect, Ref};
+
+    #[test]
+    fn a_page_is_checked_only_once() {
+        let [catalog, tree, page] = [1, 2, 3].map(Ref::new);
+        let mut pdf = Pdf::new();
+        pdf.catalog(catalog).pages(tree);
+        pdf.pages(tree).kids([page]).count(1);
+        pdf.page(page)
+            .parent(tree)
+            .media_box(Rect::new(0.0, 0.0, 200.0, 200.0));
+        let doc = Document::open(pdf.finish(), Limits::standalone()).unwrap();
+        assert!(can_be_looked_at(&doc, 0));
+        assert!(doc.can_look(0, || panic!("it is known already")));
+        assert!(!can_be_looked_at(&doc, 1), "there is no such page");
     }
 }

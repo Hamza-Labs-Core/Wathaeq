@@ -552,6 +552,124 @@ fn hidden_and_damaged() -> Vec<u8> {
     file(&objects)
 }
 
+/// The owner password of [`for_low_quality_only`].
+fn owner() -> String {
+    ('a'..='h').collect()
+}
+
+/// The same file, which now allows printing in low quality only.
+fn for_low_quality_only(bytes: Vec<u8>) -> Vec<u8> {
+    use wathaeq_core::{Allowed, EditSession, Protection, SaveMode};
+    // Not written as "", which CodeQL takes for a real password in the code.
+    let nobody = String::new();
+    let mut edit = EditSession::open(bytes, Limits::standalone()).unwrap();
+    let allowed = Allowed {
+        print: false,
+        ..Allowed::default()
+    };
+    let protection = Protection::new(&nobody, &owner(), allowed).unwrap();
+    edit.protect(Some(protection)).unwrap();
+    let mut bytes = edit.save_bytes(SaveMode::Compact).unwrap();
+    // Printing is allowed again, but not in full quality.
+    let (before, after) = (b"/P -2056", b"/P -2052");
+    let mut places = 0..bytes.len() - before.len();
+    let at = places.find(|&at| bytes[at..].starts_with(before)).unwrap();
+    bytes[at..][..after.len()].copy_from_slice(after);
+    bytes
+}
+
+/// Black pages for low quality only, each with this many drawing commands or a few more, opened
+/// with a limit of 1000 for one page.
+fn busy(commands: &[usize]) -> Session {
+    let kids: String = (0..commands.len())
+        .map(|i| format!("{} 0 R ", 2 * i + 3))
+        .collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        format!(
+            "<< /Type /Pages /Kids [{kids}] /Count {} >>",
+            commands.len()
+        ),
+    ];
+    for (i, &count) in commands.iter().enumerate() {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {} 0 R >>",
+            2 * i + 4
+        ));
+        // The last two draw the page.
+        let content = "0 g ".repeat(count - 2) + "0 0 400 300 re f";
+        objects.push(stream("", &content));
+    }
+    let limits = Limits {
+        max_ops_per_page: 1000,
+        ..Limits::standalone()
+    };
+    let bytes = for_low_quality_only(file(&objects));
+    Session::open_with(bytes, None, limits, "Plan.pdf".into()).unwrap()
+}
+
+/// How much of the printed sheet is black, in percent.
+fn ink(pdf: &[u8], sheet: usize) -> usize {
+    let doc = Document::open(pdf.to_vec(), Limits::standalone()).unwrap();
+    let (_, _, rgba) = pixels(&doc, sheet);
+    let all = rgba.as_chunks::<4>().0;
+    all.iter().filter(|p| p[0] < 60).count() * 100 / all.len()
+}
+
+/// A sheet can have more on it than one page may have. It is not white for that.
+#[test]
+fn many_busy_pages_for_low_quality_share_a_sheet() {
+    let session = busy(&[300; 9]);
+    let paper = Paper::new(&session, 0);
+    assert!(paper.allowed());
+    let nine = with("layout", 4);
+    let job = build(&paper, &nine);
+    assert_eq!((job.sheets.len(), job.partial), (1, false));
+    assert!(ink(&job.pdf, 0) > 50, "{}", ink(&job.pdf, 0));
+    assert!(look(&paper, &nine, 0).is_empty());
+    // One or two of them on each side of a booklet.
+    let job = build(&paper, &with("layout", 6));
+    assert_eq!((job.sheets.len(), job.partial), (6, false));
+    assert!((0..6).all(|side| ink(&job.pdf, side) > 20));
+
+    // A page that is too much alone is left out and named, and the others are there.
+    let session = busy(&[300, 300, 1500, 300]);
+    let paper = Paper::new(&session, 0);
+    for layout in [0, 2] {
+        let job = build(&paper, &with("layout", layout));
+        assert!(job.partial);
+        let left_out = "Page 3 could not be prepared and is left out.";
+        assert!(
+            job.notes.iter().any(|(note, _)| note == left_out),
+            "{:?}",
+            job.notes
+        );
+        assert!((0..job.sheets.len()).all(|sheet| ink(&job.pdf, sheet) > 40));
+    }
+}
+
+/// Printing adds a few commands to a page. One that is just within the limit is printed or refused,
+/// and never white.
+#[test]
+fn a_page_just_within_the_limit_is_not_printed_white() {
+    let mut printed = Vec::new();
+    for count in [900, 985, 990, 994, 996, 998, 999, 1000, 1001, 1010, 1100] {
+        let session = busy(&[count]);
+        match Paper::new(&session, 0).build(&Setup::default(), &Cancel::default()) {
+            Ok(job) => {
+                assert!(!job.partial && ink(&job.pdf, 0) > 95, "{count}");
+                printed.push(true);
+            }
+            Err(Error::Document(_)) => printed.push(false),
+            Err(error) => panic!("{count}: {error:?}"),
+        }
+    }
+    assert_eq!(
+        (printed.first(), printed.last()),
+        (Some(&true), Some(&false))
+    );
+}
+
 /// A PDF file with these objects, the first of which is the catalog.
 fn file(objects: &[String]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
@@ -1083,23 +1201,7 @@ fn a_protected_file_is_not_saved_open_in_silence() {
 /// Such a file is printed as pictures, and a PDF from it is not better than the paper.
 #[test]
 fn a_file_for_low_quality_only_is_printed_as_pictures() {
-    use wathaeq_core::{Allowed, EditSession, Protection, SaveMode};
-    let owner: String = ('a'..='h').collect();
-    // Not written as "", which CodeQL takes for a real password in the code.
-    let nobody = String::new();
-    let mut edit = EditSession::open(sample("en"), Limits::standalone()).unwrap();
-    let allowed = Allowed {
-        print: false,
-        ..Allowed::default()
-    };
-    let protection = Protection::new(&nobody, &owner, allowed).unwrap();
-    edit.protect(Some(protection)).unwrap();
-    let mut bytes = edit.save_bytes(SaveMode::Compact).unwrap();
-    // Printing is allowed again, but not in full quality.
-    let (before, after) = (b"/P -2056", b"/P -2052");
-    let mut places = 0..bytes.len() - before.len();
-    let at = places.find(|&at| bytes[at..].starts_with(before)).unwrap();
-    bytes[at..][..after.len()].copy_from_slice(after);
+    let bytes = for_low_quality_only(sample("en"));
     let open = |password: Option<&str>| {
         let (bytes, title) = (bytes.clone(), "Agreement.pdf".into());
         Session::open_with(bytes, password, Limits::standalone(), title).unwrap()
@@ -1142,7 +1244,7 @@ fn a_file_for_low_quality_only_is_printed_as_pictures() {
     }
 
     // The owner prints it as it is.
-    let session = open(Some(&owner));
+    let session = open(Some(&owner()));
     let job = build(&Paper::new(&session, 0), &Setup::default());
     assert!(!says_so(&job));
     let printed = Document::open(job.pdf, Limits::standalone()).unwrap();

@@ -37,7 +37,8 @@ impl Role {
             // Attached files, and what other apps keep for themselves.
             (_, b"EF" | b"Metadata" | b"PieceInfo" | b"RichMediaContent" | b"3DD") => None,
             (_, b"XObject") => Some(Self::Pictures),
-            (_, b"SMask" | b"Mask" | b"Image" | b"Thumb") => Some(Self::Picture),
+            // `Obj` is how the structure of a document names a picture on a page.
+            (_, b"SMask" | b"Mask" | b"Image" | b"Thumb" | b"Obj") => Some(Self::Picture),
             (
                 _,
                 b"Font" | b"Pattern" | b"ExtGState" | b"ColorSpace" | b"Shading" | b"Properties"

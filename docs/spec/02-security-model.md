@@ -32,7 +32,7 @@ Every untrusted document passes through `wathaeq_core::Limits`. Two default prof
 | **Object / dictionary / array nesting depth** | `64` | `128` | Reject malformed deep nesting |
 | **XObject / Form recursion depth** | `16` | `32` | Stop recursion, mark `Rendered::partial = true` |
 | **Single stream decompressed size** | `32 MiB` | `128 MiB` | Reject stream, set `partial = true`. A picture may be larger: as many bytes as its width, height and depth need, up to `4` bytes for each pixel of the image limit below (`160 MB` / `288 MB`), and always within the total for its page |
-| **Stream expansion ratio** | `100×` (above `64 KiB` floor) | `200×` (above `64 KiB` floor) | Reject zip-bomb stream. The ratio does not limit what the pixels of a picture need, since a blank scan packs about `1000×` |
+| **Stream expansion ratio** | `100×` (above `128 KiB` floor) | `200×` (above `128 KiB` floor) | Reject zip-bomb stream. The floor is the full size of the letter table of a font (`/CIDToGIDMap`, `131,072` bytes), which is nearly all zeros in many files. The ratio does not limit what the pixels of a picture need, since a blank scan packs about `1000×` |
 | **Total decompressed stream budget (open)** | `128 MiB` | `512 MiB` | Evict/bound memory |
 | **Single decoded image dimensions** | `40,000,000` px (covers 600-DPI A4/Letter scans) | `72,000,000` px (covers 600-DPI A3 and 300-DPI A1 scans) | Reject oversized reachable image + `Rendered::partial = true` |
 | **Rendered page/tile pixel cap** | `16,000,000` px | `32,000,000` px | Cap/tile scale |

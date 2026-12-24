@@ -2426,6 +2426,23 @@ fn heavy(dict: &str) -> String {
     )
 }
 
+/// The other way to write bytes as text. It takes less room, so what packs well still does.
+fn ascii85(data: &[u8]) -> String {
+    let mut out = String::new();
+    for part in data.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..part.len()].copy_from_slice(part);
+        let mut rest = u32::from_be_bytes(word);
+        let mut signs = [0u8; 5];
+        for sign in signs.iter_mut().rev() {
+            *sign = b'!' + (rest % 85) as u8;
+            rest /= 85;
+        }
+        out.extend(signs[..=part.len()].iter().map(|&sign| char::from(sign)));
+    }
+    out + "~>"
+}
+
 /// One page with a secret, and others with these entries. Their objects begin with number 6, and
 /// `more` follow them.
 fn beside(others: &[String], more: &[String]) -> Vec<u8> {
@@ -2538,6 +2555,70 @@ fn attached_files_and_pictures_may_unpack_to_much() {
         assert_eq!(new.counts.letters, 6);
         assert!(!has(&new.bytes, "SECRET"));
     }
+}
+
+/// Many programs write the table that says where each letter is in the font in its full size. It is
+/// nearly all zeros, and packs like an attack.
+#[test]
+fn a_font_with_a_full_letter_table_is_no_reason_to_refuse() {
+    let mut table = vec![0u8; 131_072];
+    for (glyph, letter) in (0x20..0x7f_usize).chain(0x621..0x64b).enumerate() {
+        table[letter * 2 + 1] = glyph as u8 + 1;
+    }
+    let try_with = |table: &[u8]| {
+        let small = ascii85(&miniz_oxide::deflate::compress_to_vec_zlib(table, 9));
+        let most = Limits::standalone().max_stream_expansion_ratio;
+        assert!(small.len() * most < table.len(), "{}", small.len());
+        let page = "/Resources << /Font << /F2 7 0 R >> >>";
+        let more = [
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Mixed /Encoding /Identity-H \
+             /DescendantFonts [8 0 R] >>"
+                .into(),
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Mixed /CIDToGIDMap 9 0 R \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"
+                .into(),
+            stream("/Filter [/ASCII85Decode /FlateDecode]", &small),
+        ];
+        try_redact(&beside(&[page.into()], &more), &[letters(0, 6, 91.0)])
+    };
+    let new = try_with(&table).unwrap();
+    assert_eq!(new.counts.letters, 6);
+    assert!(!has(&new.bytes, "SECRET"));
+    // No font needs more than that.
+    table.push(0);
+    assert_eq!(try_with(&table).unwrap_err(), RedactError::TooLarge);
+}
+
+/// The structure of a document names its pictures too, but not everything that it names is one.
+#[test]
+fn a_blank_scan_may_be_named_by_the_structure() {
+    let white = "/Type /XObject /Subtype /Image /Width 2048 /Height 1024 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray";
+    let base = |named: String| {
+        pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> /XObject << /White 8 0 R >> >> >>"
+                .into(),
+            stream(
+                "",
+                "q 90 0 0 90 9 9 cm /White Do Q BT /F1 10 Tf 40 200 Td (SECRET) Tj ET",
+            ),
+            FONT.into(),
+            "<< /Type /StructTreeRoot /K 7 0 R >>".into(),
+            "<< /Type /StructElem /S /Figure /P 6 0 R /Pg 3 0 R \
+             /K << /Type /OBJR /Obj 9 0 R >> >>"
+                .into(),
+            heavy(white),
+            named,
+        ])
+    };
+    let new = redact(&base(heavy(white)), &[letters(0, 6, 91.0)]);
+    assert_eq!(new.counts.letters, 6);
+    assert!(!has(&new.bytes, "SECRET"));
+    let came = try_redact(&base(heavy("/Type /Other")), &[letters(0, 6, 91.0)]);
+    assert_eq!(came.unwrap_err(), RedactError::TooLarge);
 }
 
 fn tight(bytes: &[u8], areas: &[RedactArea], limits: Limits) -> Result<Redacted, RedactError> {

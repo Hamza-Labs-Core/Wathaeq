@@ -1561,6 +1561,21 @@ pub fn impose_for_print_checked(
     })
 }
 
+/// How many times its own size something is when it is placed in a cell.
+pub(crate) fn placed_scale(
+    (src_w, src_h): (f64, f64),
+    (cell_w, cell_h): (f64, f64),
+    scale_mode: PrintScale,
+) -> f64 {
+    let fit_scale = (cell_w / src_w.max(1.0)).min(cell_h / src_h.max(1.0));
+    match scale_mode {
+        PrintScale::Fit => fit_scale,
+        PrintScale::Actual => 1.0,
+        PrintScale::ShrinkOversized => fit_scale.min(1.0),
+        PrintScale::CustomPercent(pct) => f64::from(pct.clamp(5.0, 800.0)) / 100.0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_placed_form_ops(
     ops: &mut String,
@@ -1573,13 +1588,7 @@ pub(crate) fn append_placed_form_ops(
     cell_h: f64,
     scale_mode: PrintScale,
 ) {
-    let fit_scale = (cell_w / src_w.max(1.0)).min(cell_h / src_h.max(1.0));
-    let s = match scale_mode {
-        PrintScale::Fit => fit_scale,
-        PrintScale::Actual => 1.0,
-        PrintScale::ShrinkOversized => fit_scale.min(1.0),
-        PrintScale::CustomPercent(pct) => f64::from(pct.clamp(5.0, 800.0)) / 100.0,
-    };
+    let s = placed_scale((src_w, src_h), (cell_w, cell_h), scale_mode);
     let draw_w = src_w * s;
     let draw_h = src_h * s;
     let tx = cell_x + (cell_w - draw_w) * 0.5;
