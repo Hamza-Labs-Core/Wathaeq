@@ -3,18 +3,26 @@
 mod common;
 
 use common::{click, find, key, on_ui_thread, picture, settle, wait_until};
-use slint::{platform::Key, ComponentHandle};
+use slint::{
+    platform::{Key, WindowEvent},
+    ComponentHandle,
+};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use wathaeq_core::{Allowed, Document, EditSession, Limits, PageSize, Protection, SaveMode};
-use wathaeq_slint::{PartsWriter, Shrinking, TabSet, ViewerWindow};
+use wathaeq_slint::{CloseAnswer, CloseQuestion, PartsWriter, Shrinking, TabSet, ViewerWindow};
 
 /// Keeps the new file in memory.
 #[derive(Default)]
 struct Shelf {
     made: Mutex<Vec<Vec<u8>>>,
     full: bool,
+    /// Held while the disk is slow.
+    slow: Mutex<()>,
+    writing: AtomicBool,
 }
 
 impl PartsWriter for Shelf {
@@ -28,6 +36,8 @@ impl PartsWriter for Shelf {
         if self.full {
             return Err(std::io::ErrorKind::StorageFull.into());
         }
+        self.writing.store(true, Ordering::Relaxed);
+        let _slow = self.slow.lock().unwrap();
         self.made.lock().unwrap().push(bytes.into());
         Ok(source.with_file_name("report-smaller.pdf"))
     }
@@ -154,6 +164,45 @@ fn a_full_disk_and_stopping_are_said() {
         assert_eq!(ui.get_error_text(), "");
         assert!(ui.get_status().contains("لم يُنشأ"), "{}", ui.get_status());
         let _ = ui.hide();
+    });
+}
+
+/// The copy is not cut off by a window that closes, unless the person says so.
+#[test]
+fn a_window_that_makes_a_copy_does_not_just_close() {
+    on_ui_thread(|| {
+        let bytes = report(false);
+        for changed in [false, true] {
+            let (ui, _tabs, shelf, _folder) = window("close", false, &bytes, false);
+            let question = ui.global::<CloseQuestion>();
+            let close = || {
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                settle(ui.window());
+            };
+            let slow = shelf.slow.lock().unwrap();
+            key(ui.window(), Key::Return);
+            wait_until("the new file", || shelf.writing.load(Ordering::Relaxed));
+            if changed {
+                ui.invoke_organize_insert_blank();
+            }
+            close();
+            assert!(ui.window().is_visible() && !question.get_open());
+            assert!(ui.get_error_text().contains("still writing files"));
+            if changed {
+                // Asked for again, the changes have their question first.
+                std::thread::sleep(Duration::from_millis(600));
+                close();
+                assert!(ui.window().is_visible() && question.get_open());
+                question.invoke_answer(CloseAnswer::Discard);
+            } else {
+                drop(slow);
+                finish(&ui);
+                assert_eq!(shelf.made.lock().unwrap().len(), 1);
+                assert_eq!(ui.get_error_text(), "");
+                close();
+            }
+            wait_until("closed window", || !ui.window().is_visible());
+        }
     });
 }
 

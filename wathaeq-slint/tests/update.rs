@@ -666,7 +666,9 @@ fn a_cancelled_question_keeps_the_update_for_later() {
         click(ui.window(), &t.get_update_now());
         let question = ui.global::<CloseQuestion>();
         wait_until(Duration::from_secs(5), || question.get_open());
-        assert_eq!(question.get_text(), "Save your changes before updating?");
+        wait_until(Duration::from_secs(5), || {
+            find(ui.window(), "Save your changes before updating?").is_some()
+        });
         assert_eq!(ui.get_update_phase(), UpdatePhase::Waiting);
         key(ui.window(), Key::Escape);
         wait_until(Duration::from_secs(5), || {

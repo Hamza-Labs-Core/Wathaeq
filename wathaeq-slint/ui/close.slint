@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-// The question asked before a window with unsaved changes closes, by hand or for an update.
+// The question asked before a window or a tab with unsaved changes closes, by hand or for an
+// update. The window shows it with the dialog of the kit. What saving would leave out has a
+// question of its own in a bar.
 
 import { Tokens, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
 import { Tabs } from "tabs.slint";
@@ -12,37 +14,59 @@ export global CloseQuestion {
     in-out property <bool> updating;
     // Saving would not help: queued files or typed text are not in the document yet.
     in-out property <bool> unapplied;
+    // What is left out: places marked to black out, and other things.
+    in property <bool> marks;
+    in property <bool> others;
+    // The question is over. What came meanwhile can show now.
+    callback ended();
     // What saving does to a signed or certified file.
     in property <string> warning;
+    // How many files are asked about one after another, and how many of them are left, with this
+    // one. No more than one: nothing is counted.
+    in-out property <int> total;
+    in-out property <int> left;
+    out property <int> number: root.total - root.left + 1;
     callback answer(CloseAnswer);
     // Show the question about the file that is showing.
     callback ask();
-    // The file that is showing, which the question is about. Set apart from the sentence, so its
-    // own direction cannot reorder it.
-    property <string> file: Tabs.available && Tabs.current >= 0
-        ? "\u{2068}" + Tabs.items[Tabs.current].title + "\u{2069}" : "";
-    out property <string> text: root.unapplied
-        ? (Tokens.rtl ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد. هل تريد التحديث على أي حال؟"
-                      : "Some files or text are not in the document yet. Update anyway?")
-        : (root.updating && root.file != ""
-            ? (Tokens.rtl ? "هل تريد حفظ تغييراتك في «" + root.file + "» قبل التحديث؟"
-                          : "Save your changes to “" + root.file + "” before updating?")
-            : root.updating
-            ? (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
-            : root.file != ""
-            ? (Tokens.rtl ? "هل تريد حفظ تغييراتك في «" + root.file + "» قبل الإغلاق؟"
-                          : "Save your changes to “" + root.file + "” before closing?")
-            : (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?"))
-        + (self.warning == "" ? "" : " " + self.warning);
+    // Counts up each time the question is asked, also when it was open already.
+    out property <int> asked;
+    public function show() {
+        root.open = true;
+        root.asked += 1;
+    }
+    // The name of the file that is showing, which the question is about.
+    out property <string> file: Tabs.available && Tabs.current >= 0 ? Tabs.items[Tabs.current].title : "";
+    // The question about what is not in the document yet.
+    out property <string> text: root.left-out + (root.updating
+        ? (Tokens.rtl ? " هل تريد التحديث على أي حال؟" : " Update anyway?")
+        : Tokens.rtl ? " هل تريد الإغلاق على أي حال؟" : " Close anyway?");
+    private property <string> left-out: !root.marks
+        ? (Tokens.rtl
+            ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد."
+            : "Some files or text are not in the document yet.")
+        : root.others
+            ? (Tokens.rtl
+                ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد، وما حدّدته للحجب لم يُحجب."
+                : "Some files or text are not in the document yet, and what you marked is not blacked out.")
+            : Tokens.rtl
+                ? "ما حدّدته للحجب لم يُحجب بعد."
+                : "What you marked to black out is not blacked out yet.";
+    // The next question is about the current file, and `left` files are to be asked about.
+    public function count(left: int) {
+        root.left = left;
+        root.total = max(root.total, left);
+    }
 }
 
 export component CloseBar inherits Rectangle {
     // Someone is typing in a field: taking the focus would drop letters not yet accepted.
     in property <bool> typing;
 
-    height: !CloseQuestion.open ? 0px : CloseQuestion.warning == "" ? 42px : 58px;
+    private property <bool> shown: CloseQuestion.open && CloseQuestion.unapplied;
+    height: root.shown ? 42px : 0px;
     clip: true;
-    if CloseQuestion.open: FocusScope {
+    if root.shown: FocusScope {
         width: 100%;
         height: 100%;
         focus-on-click: false;
@@ -50,6 +74,11 @@ export component CloseBar inherits Rectangle {
         accessible-role: groupbox;
         accessible-label: CloseQuestion.text;
         init => { if !root.typing { first.focus-button(); } }
+        // A key that is held down since before the question came answers nothing.
+        capture-key-pressed(e) => {
+            if e.repeat && (e.text == Key.Return || e.text == " ") { return accept; }
+            return reject;
+        }
         key-pressed(e) => {
             if e.text == Key.Escape {
                 CloseQuestion.answer(CloseAnswer.cancel);
@@ -89,25 +118,16 @@ export component CloseBar inherits Rectangle {
             }
             first := IconLabelButton {
                 primary: true;
-                icon: CloseQuestion.unapplied ? EditIcons.undo : AppIcons.save;
-                label: CloseQuestion.unapplied
-                    ? (Tokens.rtl ? "العودة إلى المستند" : "Go back")
-                    : (Tokens.rtl ? "حفظ" : "Save");
-                clicked => {
-                    CloseQuestion.answer(CloseQuestion.unapplied ? CloseAnswer.cancel : CloseAnswer.save);
-                }
+                icon: EditIcons.undo;
+                label: Tokens.rtl ? "العودة إلى المستند" : "Go back";
+                clicked => { CloseQuestion.answer(CloseAnswer.cancel); }
             }
             IconLabelButton {
-                icon: CloseQuestion.unapplied ? AppIcons.import : EditIcons.delete;
-                label: CloseQuestion.unapplied
+                icon: CloseQuestion.updating ? AppIcons.import : AppIcons.check;
+                label: CloseQuestion.updating
                     ? (Tokens.rtl ? "التحديث على أي حال" : "Update anyway")
-                    : (Tokens.rtl ? "عدم الحفظ" : "Don't save");
+                    : Tokens.rtl ? "الإغلاق على أي حال" : "Close anyway";
                 clicked => { CloseQuestion.answer(CloseAnswer.discard); }
-            }
-            if !CloseQuestion.unapplied: IconLabelButton {
-                icon: AppIcons.close;
-                label: Tokens.rtl ? "إلغاء" : "Cancel";
-                clicked => { CloseQuestion.answer(CloseAnswer.cancel); }
             }
         }
     }

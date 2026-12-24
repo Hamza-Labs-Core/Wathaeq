@@ -1827,7 +1827,7 @@ dependencies = [
 
 [[package]]
 name = "guide-build"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "maktab-kit",
 ]
@@ -2917,8 +2917,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.32"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.32#13fbe89ac360a79800516478c9281cae351b9999"
+version = "0.9.35"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.35#760cd0595671464fdc3c1f472bfabd5e86869b65"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -5642,7 +5642,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -5657,7 +5657,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "aes",
  "cbc",
@@ -5681,7 +5681,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "hayro",
  "image",
@@ -5692,7 +5692,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "arboard",
  "chrono",
