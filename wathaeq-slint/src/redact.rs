@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wathaeq_core::redact::{extras, redact, text_marks, text_strips, Counts, Extras, PagePicture};
 use wathaeq_core::{
-    Document, EditSession, Error, OverlayLayer, PagePlace, Rect, RedactArea, RedactError,
-    RedactOptions, Redacted, WatermarkContent,
+    Document, EditSession, Error, GlyphBox, OverlayLayer, PagePlace, PageText, Rect, RedactArea,
+    RedactError, RedactOptions, Redacted, WatermarkContent,
 };
 use wathaeq_render::{render_checked, RenderOptions};
 
@@ -188,8 +188,8 @@ fn same_shape(old: &Document, before: usize, new: &Document, now: usize) -> bool
     a.rotation == b.rotation && same(a.width, b.width) && same(a.height, b.height)
 }
 
-/// Whether every letter that a mark touched is where it was. Page numbers, headers and watermarks
-/// can change or go, and then the mark may have been for them.
+/// Whether every letter that a mark touched is where it was, and no new one is next to them. Page
+/// numbers, headers and watermarks can change, grow or go, and the mark may have been for them.
 fn keeps_print(
     layers: &[OverlayLayer],
     area: &RedactArea,
@@ -199,7 +199,11 @@ fn keeps_print(
 ) -> bool {
     // A picture has no letters to compare.
     let picture = layers.iter().any(|layer| match layer {
-        OverlayLayer::Watermark(mark) => !matches!(mark.content, WatermarkContent::Text { .. }),
+        OverlayLayer::Watermark(mark) => {
+            let pages = mark.pages.as_ref();
+            !matches!(mark.content, WatermarkContent::Text { .. })
+                && pages.is_none_or(|pages| pages.contains(&area.page))
+        }
         _ => false,
     });
     let (false, Ok(old), Ok(new)) = (picture, old.page_text(area.page), new.page_text(now)) else {
@@ -213,18 +217,42 @@ fn keeps_print(
         let pairs = [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)];
         pairs.iter().all(|(a, b)| (a - b).abs() < 0.1)
     };
-    let mut touched = old.glyphs.iter().filter(|g| {
-        let r = g.rect;
-        r.x < mark.x + mark.w && mark.x < r.x + r.w && r.y < mark.y + mark.h && mark.y < r.y + r.h
-    });
-    touched.all(|glyph| {
-        let letter = old.text.get(glyph.byte_start..glyph.byte_end);
+    let meet =
+        |a: Rect, b: Rect| a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    let is_blank = |text: &PageText, glyph: &GlyphBox| {
+        let letter = text.text.get(glyph.byte_start..glyph.byte_end);
         letter.is_some_and(|l| !l.is_empty() && l.trim().is_empty())
-            || new.glyphs.iter().any(|other| {
-                near(glyph.rect, other.rect)
-                    && new.text.get(other.byte_start..other.byte_end) == letter
-            })
-    })
+    };
+    // The same letter at the same place.
+    let is_in = |text: &PageText, from: &PageText, glyph: &GlyphBox| {
+        let letter = from.text.get(glyph.byte_start..glyph.byte_end);
+        text.glyphs.iter().any(|other| {
+            near(glyph.rect, other.rect)
+                && text.text.get(other.byte_start..other.byte_end) == letter
+        })
+    };
+    let touched = old.glyphs.iter();
+    let touched: Vec<&GlyphBox> = touched
+        .filter(|g| meet(g.rect, mark) && !is_blank(old, g))
+        .collect();
+    // A letter that is this close belongs to the same words, whichever way they run.
+    let around: Vec<Rect> = touched
+        .iter()
+        .map(|g| {
+            let (r, by) = (g.rect, g.rect.w.max(g.rect.h));
+            Rect {
+                x: r.x - by,
+                y: r.y - by,
+                w: r.w + 2. * by,
+                h: r.h + 2. * by,
+            }
+        })
+        .collect();
+    let mut close = new.glyphs.iter().filter(|g| {
+        let next = around.iter().any(|around| meet(*around, g.rect));
+        next && !is_blank(new, g)
+    });
+    touched.iter().all(|g| is_in(new, old, g)) && close.all(|g| is_in(old, new, g))
 }
 
 impl Session {
@@ -989,5 +1017,32 @@ mod tests {
         marked.undo();
         marked.undo();
         assert!(marked.areas.is_empty());
+    }
+
+    #[test]
+    fn a_picture_that_goes_takes_only_the_marks_of_its_pages() {
+        let sample = include_bytes!("../../docs/samples/agreement-en.pdf").to_vec();
+        let mut edit = EditSession::open(sample, wathaeq_core::Limits::standalone()).unwrap();
+        let size = wathaeq_core::PageSize::A4;
+        edit.insert_blank_pages(0, 1, size).unwrap();
+        let picture = wathaeq_core::WatermarkConfig {
+            content: WatermarkContent::Image {
+                bytes: include_bytes!("../tests/library.jpg").to_vec(),
+            },
+            pages: Some(vec![1]),
+            ..Default::default()
+        };
+        edit.add_overlay(OverlayLayer::Watermark(picture)).unwrap();
+        let old = edit.live_document().unwrap();
+        let mut marked = Marked::on(&edit);
+        let other = RedactArea { page: 1, ..area(1) };
+        marked.add(vec![area(1), other]);
+        edit.remove_overlays(false).unwrap();
+        let new = edit.live_document().unwrap();
+        marked.follow(&edit, &old, &new);
+        assert_eq!(
+            (marked.areas.as_slice(), marked.lost()),
+            (&[area(1)][..], 1)
+        );
     }
 }
