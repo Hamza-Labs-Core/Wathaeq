@@ -4387,6 +4387,7 @@ fn bind_session(
             } else {
                 SaveMode::Incremental
             };
+            let mut done = false;
             if let Some(sink) = &save_sink {
                 update::take_saved_as();
                 let mut s = state.borrow_mut();
@@ -4400,6 +4401,7 @@ fn bind_session(
                     Ok(msg) => {
                         // Clear dirty ONLY after durable persistence succeeds!
                         s.mark_saved();
+                        done = true;
                         // The tab is the file from Save As, and goes along when a later save had
                         // to take another name.
                         let tabs = updater_binding.tabs.borrow().upgrade();
@@ -4424,6 +4426,7 @@ fn bind_session(
                 }
             }
             w.invoke_save_requested(compact);
+            done
         })
     };
     layout::bind(win, &state);

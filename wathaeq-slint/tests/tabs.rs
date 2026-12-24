@@ -633,6 +633,29 @@ fn a_chosen_file_that_waits_is_neither_replaced_nor_saved_twice() {
         wait_until("end of the wait", || start.elapsed().as_millis() > 300);
         assert!(!same.exists());
         assert_eq!(ui.get_error_text(), "");
+
+        // A second choice that fails leaves the first one waiting.
+        let gone = silence(&far);
+        let first = far.join("first.pdf");
+        tabs.save_as(&other, first.clone());
+        tabs.save_as(&other, folder.0.join("none").join("c.pdf"));
+        assert_eq!(ui.get_error_text(), "Save failed");
+        assert_eq!(ui.global::<Tabs>().get_saves_waiting(), 1);
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(ui.window().is_visible());
+        drop(gone);
+        wait_until("first choice", || first.exists());
+        assert_eq!(titles(&ui), ["b.pdf", "first.pdf"]);
+
+        // Of two that wait, the tab is the last one.
+        let gone = silence(&far);
+        let last = far.join("last.pdf");
+        tabs.save_as(&first, far.join("before.pdf"));
+        tabs.save_as(&first, last.clone());
+        drop(gone);
+        wait_until("both", || ui.global::<Tabs>().get_saves_waiting() == 0);
+        assert!(last.exists());
+        assert_eq!(titles(&ui), ["b.pdf", "last.pdf"]);
         let _ = ui.hide();
     });
 }
