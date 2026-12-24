@@ -119,6 +119,7 @@ A PDF saved from the print window has the pages only, without links, bookmarks o
 Limits of printing:
 
 - On Windows, each page goes to the printer as a picture of up to 600 dots per inch.
+- On macOS and Linux, a print job uses one paper size: that of the first page, or the usual paper of the printer if it does not have that size. A larger page becomes smaller to fit.
 - A PDF saved from the print window has no accessibility tags. A screen reader can read its words, but does not learn what is a heading, a list or a table.
 
 A document that does not allow printing is not printed.
