@@ -664,6 +664,84 @@ fn marks_on_a_header_go_when_the_header_moves() {
     });
 }
 
+/// The marked letters stay where they are, and new ones stand right behind them.
+#[test]
+fn marks_go_when_the_words_under_them_grow() {
+    on_ui_thread(|| {
+        for case in ["Smith", "Page 1 of 1", "سمير"] {
+            let rtl = case == "سمير";
+            let bytes = sample_form::after(rtl, 0, 0);
+            let (ui, tabs, folder) = window("grow", rtl, &bytes);
+            assert_eq!(ui.get_pages(), 1);
+            let red = ui.global::<Redacting>();
+            let numbers = ui.global::<Numbering>();
+            let (before, after) = match case {
+                "Smith" => ("Client Smith", "Client Smithson"),
+                "سمير" => ("العميل سمير", "العميل سميرة"),
+                _ => ("", ""),
+            };
+            // The number is in the middle and the header at the side, or the number is alone.
+            numbers.set_place(if before.is_empty() { 1 } else { 2 });
+            numbers.set_look(if before.is_empty() { 2 } else { 0 });
+            numbers.set_header(before.into());
+            numbers.invoke_apply();
+            settle(ui.window());
+            ui.invoke_run_command("redact".into());
+            ui.set_status("".into());
+            search(&ui, case);
+            red.invoke_mark_found();
+            settle(ui.window());
+            let marks = red.get_count();
+            assert!(marks > 0, "{case}");
+            if before.is_empty() {
+                let more = folder.0.join("more.pdf");
+                std::fs::write(&more, sample_form::after(false, 0, 8)).unwrap();
+                tabs.add_files(vec![more], "", Some(1));
+                settle(ui.window());
+                assert_eq!(ui.get_pages(), 10);
+            } else {
+                numbers.set_header(after.into());
+                numbers.invoke_apply();
+                settle(ui.window());
+            }
+            assert_eq!(ui.get_error_text(), "", "{case}");
+            assert_eq!((red.get_count(), red.get_lost()), (0, marks), "{case}");
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// The text of every marked page is read again on the thread of the window.
+#[test]
+#[ignore = "a measurement, made on CI"]
+fn time_to_change_a_header_over_marks() {
+    on_ui_thread(|| {
+        let pages = 500;
+        let bytes = common::sample_book::bytes(false, pages, "");
+        let (ui, _tabs, _folder) = window("time", false, &bytes);
+        let red = ui.global::<Redacting>();
+        let numbers = ui.global::<Numbering>();
+        let change = |name: String| {
+            numbers.set_header(name.into());
+            let start = std::time::Instant::now();
+            numbers.invoke_apply();
+            start.elapsed().as_millis()
+        };
+        numbers.set_place(2);
+        change("Name".into());
+        let without: Vec<_> = (0..5).map(|i| change(format!("Name {i}"))).collect();
+        ui.invoke_run_command("redact".into());
+        for page in 0..pages as i32 {
+            red.invoke_add_area(page, 40., 200., 400., 500.);
+        }
+        assert_eq!(red.get_count(), pages as i32);
+        let with: Vec<_> = (5..10).map(|i| change(format!("Name {i}"))).collect();
+        assert_eq!(red.get_lost(), 0);
+        eprintln!("HEADER_CHANGE marked={pages} ms={with:?} without_marks_ms={without:?}");
+        let _ = ui.hide();
+    });
+}
+
 #[test]
 fn a_mark_covers_a_bates_number_that_comes_later() {
     on_ui_thread(|| {
