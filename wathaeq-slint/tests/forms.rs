@@ -291,7 +291,8 @@ fn a_viewer_that_cannot_save_has_no_form() {
     });
 }
 
-/// `retina-{ar,en}-form-{dark,light}.png`, made on CI beside the other pictures.
+/// `retina-{ar,en}-form-{dark,slate,warm-charcoal,light}.png`, made on CI beside the other
+/// pictures.
 #[test]
 #[ignore = "writes pictures to WATHAEQ_SHOTS"]
 fn screenshots() {
@@ -354,9 +355,15 @@ fn screenshots() {
             );
             pump();
             assert!(ui.global::<Forms>().get_menu());
-            for (theme, dark) in [("dark", true), ("light", false)] {
-                ui.set_dark(dark);
-                paper.set_choice(if dark { 1 } else { -1 });
+            for (theme, choice) in [
+                ("dark", 1),
+                ("slate", 2),
+                ("warm-charcoal", 3),
+                ("light", -1),
+            ] {
+                ui.set_dark(choice > 0);
+                paper.set_choice(choice);
+                pump();
                 picture(&ui, &dir.join(format!("retina-{lang}-form-{theme}.png")));
             }
             let _ = ui.hide();
