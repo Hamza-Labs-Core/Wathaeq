@@ -5,7 +5,7 @@
 //! the name of a page is what asks for its text: without such a tool nothing is read, and with one
 //! only the pages in view are, away from the window's thread.
 
-use super::selection::off_page;
+use super::selection::{off_page, on_paper};
 use super::{
     ask_to_open, page_rect_to_view, ActivatedTarget, ReadAloud, ReadLine, ReadLink, Session,
     ViewerWindow,
@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use wathaeq_core::{classify_link, Document, LinkClass, PageText, Rect};
+use wathaeq_core::{classify_link, Document, LinkClass, PageInfo, PageText, Rect};
 
 /// Elements for one page. A page with more lines gets several lines in each element.
 const MOST_ELEMENTS: usize = 400;
@@ -164,8 +164,20 @@ impl Session {
     /// The links of a page that lead somewhere, with their places.
     fn open_links(&self, page: usize) -> Vec<(Rect, ActivatedTarget)> {
         let links = self.doc.page_links(page).unwrap_or_default();
-        let open = links.iter().filter_map(|l| Some((l.rect, Self::target(&l.target)?)));
+        let Ok(info) = self.doc.page_info(page) else {
+            return Vec::new();
+        };
+        let seen = links.iter().filter(|l| !off_page(info, &l.rect));
+        let open = seen.filter_map(|l| Some((l.rect, Self::target(&l.target)?)));
         open.collect()
+    }
+
+    /// The links of the pages in view, in order: a page, and the place in its `open_links`.
+    fn links_in_view(&self) -> Vec<(usize, usize)> {
+        let mut pages = self.visible_pages.clone();
+        pages.sort_unstable();
+        let links = |page| (0..self.open_links(page).len()).map(move |link| (page, link));
+        pages.into_iter().flat_map(links).collect()
     }
 }
 
@@ -209,16 +221,24 @@ fn words_in(text: &PageText, area: Rect) -> String {
     words.join(" ").chars().take(LONGEST_NAME).collect()
 }
 
-/// The parts of a page's text to read one after another, with their places on the page.
-fn parts(text: &PageText, most: usize) -> Vec<(String, Rect)> {
-    let mut lines: Vec<Range<usize>> = Vec::new();
-    let mut start = 0;
-    for line in text.text.split('\n') {
-        if !line.trim().is_empty() {
-            lines.push(start..start + line.len());
+/// The parts of a page's text to read one after another, with their places on the page. What a
+/// cropped page hides is left out, as it is when copying.
+fn parts(text: &PageText, info: PageInfo, most: usize) -> Vec<(String, Rect)> {
+    // Each line is what is left of it.
+    let mut lines: Vec<Vec<Range<usize>>> = vec![Vec::new()];
+    for range in on_paper(text, info, 0..text.text.len()) {
+        let mut start = range.start;
+        for (n, piece) in text.slice(range).split('\n').enumerate() {
+            if n > 0 {
+                lines.push(Vec::new());
+            }
+            if let Some(line) = lines.last_mut() {
+                line.push(start..start + piece.len());
+            }
+            start += piece.len() + 1;
         }
-        start += line.len() + 1;
     }
+    lines.retain(|line| line.iter().any(|r| !text.slice(r.clone()).trim().is_empty()));
     let mut place = Rect {
         x: 0.0,
         y: 0.0,
@@ -228,18 +248,19 @@ fn parts(text: &PageText, most: usize) -> Vec<(String, Rect)> {
     lines
         .chunks(lines.len().div_ceil(most.max(1)).max(1))
         .map(|lines| {
-            let range = lines[0].start..lines[lines.len() - 1].end;
+            let ranges = lines.iter().flatten().cloned();
+            let places = ranges.flat_map(|range| text.selection_rects(range));
             // Text without a place of its own is where the text before it was.
-            if let Some(r) = text.selection_rects(range.clone()).into_iter().reduce(around) {
+            if let Some(r) = places.reduce(around) {
                 place = r;
             }
+            let line = |line: &Vec<Range<usize>>| -> String {
+                line.iter().map(|range| text.slice(range.clone())).collect()
+            };
+            let said: Vec<String> = lines.iter().map(line).collect();
             // Some screen readers take no control characters.
-            let said = text
-                .slice(range)
-                .replace(|c: char| c.is_control(), " ")
-                .trim()
-                .to_string();
-            (said, place)
+            let said = said.join(" ").replace(|c: char| c.is_control(), " ");
+            (said.trim().to_string(), place)
         })
         .collect()
 }
@@ -265,6 +286,10 @@ fn name(page: usize, text: Option<&PageText>, failed: bool, rtl: bool) -> String
             (", its text could not be read", "، تعذّرت قراءة نصها")
         }
         Some(t) if t.text.trim().is_empty() => (", no text", "، لا نص فيها"),
+        Some(t) if t.guessed_letters => (
+            ", some of its text could not be read or may be wrong",
+            "، تعذّرت قراءة بعض نصها أو قد يكون فيه خطأ",
+        ),
         Some(t) if t.truncated || t.unknown_letters => (
             ", some of its text could not be read",
             "، تعذّرت قراءة بعض نصها",
@@ -362,9 +387,91 @@ fn same_rows<T: Clone + 'static>(
     rows
 }
 
+/// The pages in view changed.
+pub(crate) fn moved(win: &ViewerWindow) {
+    let ui = win.global::<ReadAloud>();
+    ui.set_moves(ui.get_moves().wrapping_add(1));
+}
+
+/// The link that the keyboard is at, in the document it was in.
+type AtLink = Rc<RefCell<Option<(Weak<Document>, usize, usize)>>>;
+
+/// Whether the keyboard is at this link.
+fn at_link(at: &AtLink, session: &Session, link: (usize, usize)) -> bool {
+    at.borrow().as_ref().is_some_and(|(doc, page, n)| {
+        std::ptr::eq(doc.as_ptr(), Arc::as_ptr(&session.doc)) && (*page, *n) == link
+    })
+}
+
+/// Let the keyboard go from link to link. The links come and go with their pages, so the keyboard
+/// is never on their own elements.
+fn bind_link_keys(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
+    let ui = win.global::<ReadAloud>();
+    let at = AtLink::default();
+    let current = {
+        let (state, at) = (Rc::clone(state), Rc::clone(&at));
+        Rc::new(move || {
+            let state = state.borrow();
+            let mut links = state.links_in_view().into_iter();
+            links.find(|link| at_link(&at, &state, *link))
+        })
+    };
+    {
+        let state = Rc::clone(state);
+        ui.on_any_links(move |_, _| !state.borrow().links_in_view().is_empty());
+    }
+    {
+        let (state, at) = (Rc::clone(state), Rc::clone(&at));
+        ui.on_is_current(move |page, link, _, _| {
+            let link = (page.max(0) as usize, link.max(0) as usize);
+            at_link(&at, &state.borrow(), link)
+        });
+    }
+    {
+        let (current, weak) = (Rc::clone(&current), win.as_weak());
+        ui.on_current_name(move |rtl, _, version| match (weak.upgrade(), current()) {
+            (Some(win), Some((page, link))) => win
+                .global::<ReadAloud>()
+                .invoke_link_name(page as i32, link as i32, rtl, version),
+            _ => Default::default(),
+        });
+    }
+    {
+        let (current, weak) = (Rc::clone(&current), win.as_weak());
+        ui.on_press_link(move || {
+            if let (Some(win), Some((page, link))) = (weak.upgrade(), current()) {
+                win.global::<ReadAloud>()
+                    .invoke_open_link(page as i32, link as i32);
+            }
+        });
+    }
+    let (state, weak) = (Rc::clone(state), win.as_weak());
+    ui.on_go_link(move |by| {
+        let next = {
+            let state = state.borrow();
+            let links = state.links_in_view();
+            let place = links.iter().position(|link| at_link(&at, &state, *link));
+            let next = match place {
+                Some(place) => place.checked_add_signed(by as isize),
+                None if by < 0 => links.len().checked_sub(1),
+                None => Some(0),
+            };
+            let next = next.and_then(|n| links.get(n).copied());
+            let doc = Arc::downgrade(&state.doc);
+            *at.borrow_mut() = next.map(|(page, link)| (doc, page, link));
+            next
+        };
+        if let Some(win) = weak.upgrade() {
+            moved(&win);
+        }
+        next.is_some()
+    });
+}
+
 /// Give the text of `state` to screen readers that use `win`, and its links to the keyboard.
 pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
     let ui = win.global::<ReadAloud>();
+    bind_link_keys(win, state);
     let listening = Rc::new(Cell::new(false));
     let pages = Pages::default();
     // What is known of a page. Reading it starts now if a screen reader asks for the first time.
@@ -390,11 +497,27 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
         let (state, ask) = (Rc::clone(state), Rc::clone(&ask));
         ui.on_name(move |page, rtl, fields, _| {
             let page = page.max(0) as usize;
-            let wanted = state.borrow().to_read(page, fields);
+            let (wanted, info) = {
+                let state = state.borrow();
+                (state.to_read(page, fields), state.doc.page_info(page).ok())
+            };
             let read = ask(&wanted);
             let failed = matches!(read, Read::Failed);
+            let called = |text: &PageText| {
+                let all = 0..text.text.len();
+                if info.is_some_and(|info| on_paper(text, info, all).is_empty()) {
+                    // Whatever is there, a cropped page hides it.
+                    let none = PageText {
+                        truncated: text.truncated,
+                        unknown_letters: text.unknown_letters,
+                        ..PageText::default()
+                    };
+                    return name(page, Some(&none), false, rtl);
+                }
+                name(page, Some(text), false, rtl)
+            };
             wanted
-                .with(&read, |text| name(page, Some(text), false, rtl))
+                .with(&read, called)
                 .unwrap_or_else(|| name(page, None, failed, rtl))
                 .into()
         });
@@ -474,9 +597,7 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
                             h: r.h,
                         }
                     };
-                    let parts = parts(text, MOST_ELEMENTS).into_iter();
-                    // Nobody sees what a cropped page hides.
-                    parts.filter(|(_, r)| !off_page(info, r)).map(line).collect()
+                    parts(text, info, MOST_ELEMENTS).into_iter().map(line).collect()
                 })
             })
             .unwrap_or_default()
@@ -511,9 +632,28 @@ mod tests {
         page
     }
 
+    const PAPER: PageInfo = PageInfo {
+        index: 0,
+        width: 400.0,
+        height: 600.0,
+        rotation: 0,
+    };
+
+    #[test]
+    fn what_a_cropped_page_hides_is_not_in_its_lines() {
+        let narrow = PageInfo { width: 50.0, height: 30.0, ..PAPER };
+        let text = page(&["Total hidden", "Next", "Below"]);
+        for most in [10, 1] {
+            let read = parts(&text, narrow, most);
+            let said: Vec<_> = read.iter().map(|(s, _)| s.as_str()).collect();
+            assert_eq!(said.join(" "), "Total Next");
+            assert!(read.iter().all(|(_, r)| r.x + r.w <= 50.0), "{read:?}");
+        }
+    }
+
     #[test]
     fn lines_keep_their_order_and_place() {
-        let read = parts(&page(&["Total", "  ", "المجموع\u{0}"]), 10);
+        let read = parts(&page(&["Total", "  ", "المجموع\u{0}"]), PAPER, 10);
         let said: Vec<_> = read.iter().map(|(s, _)| s.as_str()).collect();
         assert_eq!(said, ["Total", "المجموع"]);
         let (first, last) = (read[0].1, read[1].1);
@@ -525,11 +665,11 @@ mod tests {
     fn a_page_with_very_many_lines_loses_none_of_them() {
         let lines: Vec<String> = (0..25).map(|n| format!("line{n}")).collect();
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let read = parts(&page(&lines), 10);
+        let read = parts(&page(&lines), PAPER, 10);
         assert!(read.len() <= 10, "{}", read.len());
         let said: Vec<&str> = read.iter().flat_map(|(s, _)| s.split_whitespace()).collect();
         assert_eq!(said, lines);
-        assert!(parts(&page(&[]), 10).is_empty());
+        assert!(parts(&page(&[]), PAPER, 10).is_empty());
     }
 
     #[test]
@@ -549,6 +689,9 @@ mod tests {
         cut.truncated = false;
         cut.unknown_letters = true;
         assert!(name(2, Some(&cut), false, false).contains("some of its text"));
+        cut.guessed_letters = true;
+        assert!(name(2, Some(&cut), false, false).ends_with("or may be wrong"));
+        assert!(name(2, Some(&cut), false, true).ends_with("قد يكون فيه خطأ"));
         let mut drawn = page(&[]);
         drawn.unknown_letters = true;
         let unread = "Page 3, its text could not be read";

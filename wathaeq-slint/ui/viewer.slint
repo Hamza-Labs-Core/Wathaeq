@@ -18,7 +18,7 @@ import {
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
 import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
-import { PageLink, ReadAloud } from "read.slint";
+import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Numbering, NumberingPanel, Splitting, SplittingPanel } from "parts.slint";
@@ -311,6 +311,8 @@ export component WathaeqViewer inherits Rectangle {
     in property <bool> pending-link-warning: false;
     // The link was opened with the keyboard or by a screen reader, so the question takes the keyboard.
     private property <bool> link-from-keys: false;
+    // Counts up with each such link.
+    private property <int> link-asks: 0;
     private property <string> link-question: (root.rtl ? "فتح رابط خارجي: " : "Open external link: ")
         + (root.pending-link-host != "" ? root.pending-link-host + " (\u{2066}" + root.pending-link-url + "\u{2069})"
             : "\u{2066}" + root.pending-link-url + "\u{2069}");
@@ -903,7 +905,10 @@ export component WathaeqViewer inherits Rectangle {
                 root.toggle-two();
                 return accept;
             }
-            // Tab goes into the form.
+            // Tab goes to the links in view, and after them into the form.
+            if e.text == Key.Tab && !e.modifiers.shift && keys.has-focus && link-keys.enter() {
+                return accept;
+            }
             if e.text == Key.Tab && !e.modifiers.shift && Forms.available && !root.organize-mode
                 && !root.update-installing && Forms.go(1) {
                 return accept;
@@ -1577,13 +1582,21 @@ export component WathaeqViewer inherits Rectangle {
                     keys.focus();
                 }
             }
-            init => { if root.link-from-keys { open-link-button.focus-button(); } }
+            function take() { if root.link-from-keys { open-link-button.focus-button(); } }
+            init => { link-bar.take(); }
+            // Another link was chosen while the question was there.
+            private property <int> asks: root.link-asks;
+            changed asks => { link-bar.take(); }
             FocusScope {
                 focus-on-click: false;
                 focus-on-tab-navigation: false;
                 capture-key-pressed(e) => {
                     if e.text == Key.Escape {
                         link-bar.leave();
+                        return accept;
+                    }
+                    // The key that opened the question is still down. That is no answer.
+                    if e.repeat && (e.text == Key.Return || e.text == " ") {
                         return accept;
                     }
                     return reject;
@@ -1654,6 +1667,19 @@ export component WathaeqViewer inherits Rectangle {
         area := Rectangle {
             vertical-stretch: 1;
             clip: true;
+
+            link-keys := LinkKeys {
+                width: 100%;
+                height: 100%;
+                rtl: root.rtl;
+                enabled: !root.organize-mode && !root.update-installing;
+                press => {
+                    keys.focus();
+                    root.link-from-keys = true;
+                    ReadAloud.press-link();
+                    root.link-asks += 1;
+                }
+            }
 
             // Main scrollable PDF canvas (Continuous or Single-Page — visible in Reader mode)
             book := ListView {
@@ -1827,12 +1853,13 @@ export component WathaeqViewer inherits Rectangle {
                             height: link.h * root.scale * 1px;
                             name: ReadAloud.link-name(page-idx, n, root.rtl, ReadAloud.version);
                             enabled: !root.update-installing;
+                            current: link-keys.held && ReadAloud.is-current(page-idx, n, ReadAloud.moves, ReadAloud.version);
                             reveal(top, tall) => { root.reveal(top, tall); }
                             open => {
-                                // This link can scroll away. The question takes the keyboard itself.
                                 keys.focus();
                                 root.link-from-keys = true;
                                 ReadAloud.open-link(page-idx, n);
+                                root.link-asks += 1;
                             }
                         }
 

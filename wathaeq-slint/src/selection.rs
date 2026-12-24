@@ -83,7 +83,7 @@ pub(crate) fn off_page(info: PageInfo, r: &wathaeq_core::Rect) -> bool {
 }
 
 /// `range` without the letters that a cropped page hides, and without the lines they were on.
-fn on_paper(text: &PageText, info: PageInfo, range: Range<usize>) -> Vec<Range<usize>> {
+pub(crate) fn on_paper(text: &PageText, info: PageInfo, range: Range<usize>) -> Vec<Range<usize>> {
     let hidden = |r: &wathaeq_core::Rect| off_page(info, r);
     let bytes = text.text.as_bytes();
     let mut out = Vec::new();

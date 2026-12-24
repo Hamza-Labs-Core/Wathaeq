@@ -3326,7 +3326,11 @@ fn bind_session(
                 if let Ok(mut q) = queue.lock() {
                     q.reqs.prune_offscreen(&visible);
                 }
+                let moved = s.visible_pages != visible;
                 s.visible_pages = visible;
+                if let Some(w) = weak.upgrade().filter(|_| moved) {
+                    read::moved(&w);
+                }
             }
             if let Some(w) = weak.upgrade() {
                 w.set_partial_notice(s.any_visible_partial());

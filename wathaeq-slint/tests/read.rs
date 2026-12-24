@@ -9,7 +9,11 @@ use i_slint_core::{
     window::WindowInner,
 };
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
-use slint::{platform::Key, ComponentHandle, Model};
+use slint::{
+    platform::{Key, WindowEvent},
+    ComponentHandle, Model, SharedString,
+};
+use std::{cell::RefCell, rc::Rc};
 use wathaeq_core::{Allowed, EditSession, Limits, Protection, SaveMode};
 use wathaeq_slint::{Forms, ReadAloud, ViewerWindow};
 
@@ -61,14 +65,15 @@ fn with_annotations(annotations: &[&str], streams: &[(i32, &str)]) -> Vec<u8> {
     let mut objects = vec![
         (1, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [10 0 R] \
              /DR << /Font << /F1 5 0 R >> >> /DA (/F1 12 Tf 0 g) >> >>".to_string()),
-        (2, "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_string()),
+        (2, "<< /Type /Pages /Kids [3 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 5 >>".to_string()),
         (3, format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 500] /Contents 4 0 R \
              /Resources << {font} >> /Annots [{}] >>", kids.join(" "))),
         (4, text("BT /F1 14 Tf 30 450 Td (Name and terms) Tj ET")),
         (5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string()),
-        (6, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 500] >>".to_string()),
     ];
+    let empty = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 500] >>";
+    objects.extend((6..10).map(|n| (n, empty.to_string())));
     objects.extend((10..).zip(annotations.iter().map(|a| a.to_string())));
     for (number, content) in streams {
         let form = format!(
@@ -111,6 +116,39 @@ fn focused(ui: &ViewerWindow) -> String {
     }
     String::new()
 }
+
+/// Press Tab until `name` has the keyboard.
+fn reach(ui: &ViewerWindow, name: &str) {
+    for _ in 0..80 {
+        if focused(ui) == name {
+            return;
+        }
+        key(ui.window(), Key::Tab);
+        settle(ui.window());
+    }
+    panic!("{name} is never reached");
+}
+
+/// Hold a key until it repeats.
+fn hold(ui: &ViewerWindow, text: impl Into<SharedString>) {
+    let text = text.into();
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    settle(ui.window());
+    for _ in 0..3 {
+        ui.window().dispatch_event(WindowEvent::KeyPressRepeated { text: text.clone() });
+        settle(ui.window());
+    }
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+    settle(ui.window());
+}
+
+const LINKS: [&str; 2] = [
+    "<< /Type /Annot /Subtype /Link /Rect [100 440 200 470] \
+     /A << /S /URI /URI (https://example.com/terms?a=1) >> >>",
+    "<< /Type /Annot /Subtype /Link /Rect [30 400 200 420] \
+     /A << /S /URI /URI (https://example.org/) >> >>",
+];
+const WEB: &str = "Link: terms, example.com";
 
 /// Every text and picture in the order a screen reader goes through them.
 fn heard(ui: &ViewerWindow) -> Vec<(bool, String, f32)> {
@@ -351,17 +389,7 @@ fn links_are_named_reached_and_opened_with_the_keyboard() {
         assert_eq!(read.invoke_link_name(0, 1, false, 0), "Link: to page 2");
         assert_eq!(read.invoke_link_name(0, 0, true, 0), "رابط: terms، example.com");
 
-        let reach = |name: &str| {
-            for _ in 0..80 {
-                if focused(&ui) == name {
-                    return;
-                }
-                key(ui.window(), Key::Tab);
-                settle(ui.window());
-            }
-            panic!("{name} is never reached");
-        };
-        reach(web);
+        reach(&ui, web);
         key(ui.window(), Key::Return);
         settle(ui.window());
         assert_eq!(ui.get_pending_link_url(), "https://example.com/terms?a=1");
@@ -373,7 +401,7 @@ fn links_are_named_reached_and_opened_with_the_keyboard() {
         settle(ui.window());
         assert_eq!(ui.get_pending_link_url(), "");
 
-        reach("Link: to page 2");
+        reach(&ui, "Link: to page 2");
         key(ui.window(), Key::Return);
         settle(ui.window());
         assert_eq!(ui.get_current_page(), 2);
@@ -383,6 +411,97 @@ fn links_are_named_reached_and_opened_with_the_keyboard() {
         settle(ui.window());
         click(ui.window(), "Cancel");
         assert_eq!(ui.get_pending_link_url(), "");
+    });
+}
+
+#[test]
+fn holding_enter_on_a_link_is_no_answer_to_the_question() {
+    on_ui_thread(|| {
+        for text in [SharedString::from(Key::Return), " ".into()] {
+            let (ui, _) = common::window(with_annotations(&LINKS, &[]), "Links.pdf", false);
+            let opened = Rc::new(RefCell::new(Vec::new()));
+            let log = Rc::clone(&opened);
+            ui.on_confirm_link(move |url| log.borrow_mut().push(url.to_string()));
+            ui.invoke_focus_viewer();
+            settle(ui.window());
+            reach(&ui, WEB);
+            hold(&ui, text.clone());
+            assert!(opened.borrow().is_empty());
+            assert_eq!(ui.get_pending_link_url(), "https://example.com/terms?a=1");
+            // Pressed again, it is one.
+            assert_eq!(focused(&ui), "Open");
+            key(ui.window(), text);
+            assert_eq!(*opened.borrow(), ["https://example.com/terms?a=1"]);
+        }
+    });
+}
+
+#[test]
+fn the_keyboard_goes_on_when_its_link_is_gone() {
+    on_ui_thread(|| {
+        let (ui, _) = common::window(with_annotations(&LINKS, &[]), "Links.pdf", false);
+        ui.invoke_focus_viewer();
+        settle(ui.window());
+        reach(&ui, WEB);
+        for page in [2, 3] {
+            key(ui.window(), Key::PageDown);
+            settle(ui.window());
+            assert_eq!(ui.get_current_page(), page);
+        }
+        // The link is not in view, so Enter does not open it.
+        assert_ne!(focused(&ui), WEB);
+        key(ui.window(), Key::Return);
+        settle(ui.window());
+        assert_eq!(ui.get_pending_link_url(), "");
+
+        key(ui.window(), Key::Home);
+        settle(ui.window());
+        reach(&ui, WEB);
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        for turned in [90, 180] {
+            key(ui.window(), "r");
+            settle(ui.window());
+            assert_eq!(ui.get_rotation(), turned);
+        }
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    });
+}
+
+#[test]
+fn tab_goes_from_link_to_link_and_back() {
+    on_ui_thread(|| {
+        let (ui, _) = common::window(with_annotations(&LINKS, &[]), "Links.pdf", false);
+        ui.invoke_focus_viewer();
+        settle(ui.window());
+        let second = "Link: example.org";
+        let tab = |to: Key| {
+            key(ui.window(), to);
+            settle(ui.window());
+            focused(&ui)
+        };
+        assert_eq!(tab(Key::Tab), WEB);
+        assert_eq!(tab(Key::Tab), second);
+        assert_eq!(tab(Key::Backtab), WEB);
+        assert_eq!(tab(Key::Tab), second);
+        assert!(!tab(Key::Tab).starts_with("Link"));
+        // Back from the first one, the keyboard leaves the links as well.
+        reach(&ui, second);
+        assert_eq!(tab(Key::Backtab), WEB);
+        assert!(!tab(Key::Backtab).starts_with("Link"));
+
+        // Another link while the question is there takes the keyboard to it again.
+        let read = ui.global::<ReadAloud>();
+        reach(&ui, WEB);
+        key(ui.window(), Key::Return);
+        settle(ui.window());
+        ui.invoke_focus_viewer();
+        read.invoke_go_link(1);
+        settle(ui.window());
+        reach(&ui, second);
+        key(ui.window(), Key::Return);
+        settle(ui.window());
+        assert_eq!(ui.get_pending_link_url(), "https://example.org/");
+        assert_eq!(focused(&ui), "Open");
     });
 }
 

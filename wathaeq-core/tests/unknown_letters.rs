@@ -8,6 +8,11 @@ use wathaeq_core::{Document, Limits, PageText};
 
 /// "Known" in Helvetica, and `codes` in a font with two bytes for each letter and no `/ToUnicode`.
 fn page(codes: &[u8], embedded: bool) -> PageText {
+    page_of(b"Known", codes, embedded)
+}
+
+/// The same with other text in Helvetica, whose letter Z is one that nobody knows.
+fn page_of(latin_text: &[u8], codes: &[u8], embedded: bool) -> PageText {
     let [catalog, tree, page, content, latin, two, cid, about, file] =
         [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Ref::new);
     let mut pdf = Pdf::new();
@@ -20,7 +25,15 @@ fn page(codes: &[u8], embedded: bool) -> PageText {
     resources.fonts().pair(Name(b"L"), latin).pair(Name(b"T"), two);
     resources.finish();
     p.finish();
-    pdf.type1_font(latin).base_font(Name(b"Helvetica"));
+    let mut helvetica = pdf.type1_font(latin);
+    helvetica.base_font(Name(b"Helvetica"));
+    let mut encoding = helvetica.encoding_custom();
+    encoding.base_encoding(Name(b"WinAnsiEncoding"));
+    encoding
+        .differences()
+        .consecutive(b'Z', [Name(b"nobodyknows")]);
+    encoding.finish();
+    helvetica.finish();
     pdf.type0_font(two)
         .base_font(Name(b"Some"))
         .encoding_predefined(Name(b"Identity-H"))
@@ -49,7 +62,7 @@ fn page(codes: &[u8], embedded: bool) -> PageText {
     c.begin_text();
     c.set_font(Name(b"L"), 14.0);
     c.next_line(30.0, 300.0);
-    c.show(Str(b"Known"));
+    c.show(Str(latin_text));
     c.set_font(Name(b"T"), 14.0);
     c.next_line(0.0, -40.0);
     c.show(Str(codes));
@@ -70,4 +83,15 @@ fn a_font_with_two_bytes_for_each_letter_is_never_guessed() {
         assert!(page(&[1, 0x24, 2, 0x25], embedded).unknown_letters);
         assert!(!page(&[], embedded).unknown_letters);
     }
+}
+
+#[test]
+fn a_guess_says_that_it_is_one() {
+    let known = page(&[], false);
+    assert!(!known.guessed_letters && !known.unknown_letters);
+    let guessed = page_of(b"LeZt", &[], false);
+    assert_eq!(guessed.text.trim(), "LeZt");
+    assert!(guessed.guessed_letters && guessed.unknown_letters);
+    // Left out, not guessed.
+    assert!(!page(&[0, 0x24], false).guessed_letters);
 }

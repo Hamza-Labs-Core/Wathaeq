@@ -77,6 +77,8 @@ pub struct PageText {
     pub truncated: bool,
     /// True if a letter was left out or guessed, because the file does not say which one it is.
     pub unknown_letters: bool,
+    /// True if some of these letters are in the text as a guess, so they can be wrong.
+    pub guessed_letters: bool,
 }
 
 impl fmt::Debug for PageText {
@@ -87,6 +89,7 @@ impl fmt::Debug for PageText {
             .field("rotation", &self.rotation)
             .field("truncated", &self.truncated)
             .field("unknown_letters", &self.unknown_letters)
+            .field("guessed_letters", &self.guessed_letters)
             .finish()
     }
 }
@@ -499,6 +502,8 @@ pub(crate) fn extract_page_text(
         last_fill_sig: None,
         style: 0,
         unknown_letters: false,
+        guessed_letters: false,
+        paper: (base_w, base_h),
         without: Vec::new(),
     };
 
@@ -538,6 +543,7 @@ pub(crate) fn extract_page_text(
     }
     result.complex_paint = device.complex_paint;
     result.unknown_letters = device.unknown_letters;
+    result.guessed_letters = device.guessed_letters;
     result
 }
 
@@ -560,6 +566,10 @@ struct TextExtractorDevice<'c> {
     style: u64,
     /// A letter was left out or guessed.
     unknown_letters: bool,
+    /// A letter was guessed.
+    guessed_letters: bool,
+    /// Width and height of the page that is shown, before its own turn.
+    paper: (f32, f32),
     /// Areas whose text is left out from now on.
     without: Vec<Rect>,
 }
@@ -4017,10 +4027,15 @@ impl Device<'_> for TextExtractorDevice<'_> {
                 h: (font_size * 1.15).max(4.0),
             };
 
+            // Nobody misses a letter that a cropped page hides.
+            let seen = rect.x < self.paper.0
+                && rect.x + rect.w > 0.0
+                && rect.y < self.paper.1
+                && baseline_y + font_size * 0.3 > 0.0;
             let known = glyph.as_unicode();
             if matches!(known, None | Some(BfString::Char('\0' | '\u{FFFD}'))) {
                 let two_byte = *two_byte.get_or_insert_with(|| has_two_byte_font(glyph));
-                self.unknown_letters = self.unknown_letters || !is_blank(glyph, two_byte);
+                self.unknown_letters |= seen && !is_blank(glyph, two_byte);
             }
             match known {
                 Some(BfString::Char(ch)) => {
@@ -4053,6 +4068,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
                     let code = glyph.char_code();
                     if two_byte == Some(false) && (0x20..=0x7E).contains(&code) {
                         if let Some(ch) = char::from_u32(code) {
+                            self.guessed_letters |= seen && !is_blank(glyph, false);
                             let mut buf = [0u8; 4];
                             let s = ch.encode_utf8(&mut buf);
                             self.push_cluster(

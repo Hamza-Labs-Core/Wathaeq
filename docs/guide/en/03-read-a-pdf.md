@@ -49,7 +49,7 @@ Press <kbd>Ctrl+A</kbd> to select all the text of the page. Press it again to se
 2. A bar shows the address: **Open external link: …**. Some links are marked **Unsafe link**. Check the address before you open the link.
 3. Click **Open** to open it in your browser or mail program. Click **Cancel** or press <kbd>Esc</kbd> to stay in Wathaeq.
 
-With the keyboard, press <kbd>Tab</kbd> until the link on the page has a frame, then press <kbd>Enter</kbd>.
+With the keyboard, press <kbd>Tab</kbd> until the link on the page has a frame, then press <kbd>Enter</kbd>. <kbd>Tab</kbd> goes to the links in view first, and then into the fields of a form.
 
 A link to another page of the PDF jumps to that page. Other links, such as ones that start a program, do nothing.
 
@@ -60,6 +60,7 @@ A screen reader finds each page by its number, and after it the text of the page
 - Only the pages in view are read. Go to the next page with <kbd>Page Down</kbd>.
 - The page says when its text is still being read, when it has no text, and when some of its text could not be read. A scanned page has no text.
 - The text you type in form fields and the text comments are not repeated in the lines of the page. The fields have names of their own, and the comments are in the side pane.
+- Some files do not say which letters they show, and Wathaeq then guesses some of them. The page says that some of its text may be wrong, but in rare files letters can be wrong without a message.
 - Headings are read as ordinary lines.
 
 This was checked on Windows with NVDA. Other screen readers have not been tried.
