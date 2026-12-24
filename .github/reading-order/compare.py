@@ -73,11 +73,22 @@ def matched(gold, lines):
     return out[::-1]
 
 
+def run(command, **more):
+    """What the reader prints. When it fails, say what it said and which file it was reading."""
+    done = subprocess.run(command, capture_output=True, **more)
+    if done.returncode:
+        said = done.stderr.decode(errors='replace').splitlines()
+        file = next((line[8:] for line in reversed(said) if line.startswith('reading ')), 'no file')
+        words = '\n'.join(line for line in said if not line.startswith('reading '))
+        sys.exit(f'{Path(command[0]).name} failed ({done.returncode}) on {file}:\n{words}')
+    return done.stdout.decode()
+
+
 def read(exe, files):
     def part(i):
         listing = CORPUS / f'{Path(exe).stem}-{i}.txt'
         listing.write_text('\n'.join(files[i::WORKERS]), encoding='utf8')
-        return subprocess.run([exe, 'text', str(listing)], capture_output=True, check=True).stdout.decode()
+        return run([exe, 'text', str(listing)])
     text, hits = {f: [] for f in files}, {}
     with ThreadPoolExecutor(WORKERS) as pool:
         for output in pool.map(part, range(WORKERS)):
@@ -150,8 +161,7 @@ def timing(files, runs):
     rows = {OLD: [], NEW: []}
     for i in range(runs):
         for exe in (OLD, NEW)[:: 1 if i % 2 else -1]:
-            output = subprocess.run([exe, 'time', *files], capture_output=True, check=True, timeout=300)
-            parts = [row.split('\t') for row in output.stdout.decode().splitlines()]
+            parts = [row.split('\t') for row in run([exe, 'time', *files], timeout=300).splitlines()]
             rows[exe].append(sum(float(p[2]) for p in parts) / sum(int(p[1]) for p in parts))
     return [statistics.median(rows[exe]) for exe in (OLD, NEW)]
 

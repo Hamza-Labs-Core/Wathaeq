@@ -26,6 +26,9 @@ pub struct SearchMatch {
 /// - Arabic diacritics (tashkeel `U+064B..=U+065F`, `U+0670`, `U+06D6..=U+06ED`)
 /// - Tatweel (`U+0640`)
 /// - Common alef/hamza/taa-marbuta/alef-maksura variants (`أ إ آ ٱ` -> `ا`, `ى` -> `ي`, `ة` -> `ه`, `ؤ` -> `و`, `ئ` -> `ي`)
+/// - The apostrophes `’ ‘ ʼ` -> `'`, and the hyphens `U+2010 U+2011` -> `-`
+/// - The hyphen that only shows at the end of a line (`U+00AD`), which is left out
+/// - Latin ligatures such as `ﬁ` -> `fi`
 /// - Eastern Arabic-Indic (`٠-٩`) and Persian (`۰-۹`) digits -> ASCII (`0-9`)
 pub fn normalize_for_search(input: &str) -> (String, Vec<(usize, usize)>) {
     normalize_for_search_cancellable(input, None).unwrap_or_default()
@@ -58,7 +61,7 @@ fn normalize_for_search_cancellable(
         let cluster = &input[byte_idx..group_end];
         let has_pres = cluster
             .chars()
-            .any(|c| matches!(c, '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'));
+            .any(|c| matches!(c, '\u{FB00}'..='\u{FB06}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'));
         let expanded: String = if has_pres {
             let mut buf = String::with_capacity(cluster.len());
             for ch in cluster.chars() {
@@ -94,7 +97,7 @@ fn normalize_for_search_cancellable(
 }
 
 /// One space for any spaces and line ends in a row, and where in the original text it all is.
-fn with_single_spaces(text: &str, map: &[(usize, usize)]) -> (String, Vec<(usize, usize)>) {
+pub(crate) fn with_single_spaces(text: &str, map: &[(usize, usize)]) -> (String, Vec<(usize, usize)>) {
     let mut out = String::with_capacity(text.len());
     let mut places: Vec<(usize, usize)> = Vec::with_capacity(map.len());
     for (at, ch) in text.char_indices() {
@@ -114,7 +117,8 @@ fn with_single_spaces(text: &str, map: &[(usize, usize)]) -> (String, Vec<(usize
 fn is_combining_mark(ch: char) -> bool {
     matches!(
         ch,
-        '\u{0300}'..='\u{036F}'
+        '\u{00AD}'
+            | '\u{0300}'..='\u{036F}'
             | '\u{0610}'..='\u{061A}'
             | '\u{064B}'..='\u{065F}'
             | '\u{0670}'
@@ -129,7 +133,8 @@ fn is_combining_mark(ch: char) -> bool {
 fn is_ignored_arabic_mark(ch: char) -> bool {
     matches!(
         ch,
-        '\u{0640}'              // Tatweel
+        '\u{00AD}'              // Soft hyphen
+        | '\u{0640}'            // Tatweel
         | '\u{0610}'..='\u{061A}' // Arabic honorifics
         | '\u{064B}'..='\u{065F}' // Harakat / tashkeel
         | '\u{0670}'            // Superscript alef
@@ -149,6 +154,8 @@ fn fold_arabic_char(ch: char) -> char {
         '\u{0624}' => '\u{0648}',                                        // ؤ -> و
         '\u{0660}'..='\u{0669}' => char::from(b'0' + (ch as u32 - 0x0660) as u8),
         '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (ch as u32 - 0x06F0) as u8),
+        '\u{2018}' | '\u{2019}' | '\u{02BC}' => '\'', // ‘ ’ ʼ -> '
+        '\u{2010}' | '\u{2011}' => '-',
         '\u{00A0}' | '\u{202F}' | '\u{2007}' | '\u{2009}' => ' ',
         other => other,
     }

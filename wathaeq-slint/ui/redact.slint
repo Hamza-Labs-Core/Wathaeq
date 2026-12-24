@@ -15,6 +15,13 @@ export struct RedactBox {
     h: float,
 }
 
+// Pages to look at before the new file is made, as "1–3; 7".
+export struct PagesToCheck {
+    count: int,
+    pages: string,
+    all: bool,
+}
+
 export global Redacting {
     // There is a place for the new files.
     in property <bool> available: false;
@@ -26,9 +33,12 @@ export global Redacting {
     // How many marks were removed because their pages, or what was added to them, changed, until a
     // new file is made. The same places can be marked again by now.
     in property <int> lost: 0;
-    // On how many pages a search can miss a word, once search results were marked, and which.
-    in property <int> over: 0;
-    in property <string> over-pages;
+    // Where a search can miss a word, once search results were marked: text over other text,
+    // letters that cannot be read, pages that are pictures, and names that may be divided.
+    in property <PagesToCheck> over;
+    in property <PagesToCheck> unread;
+    in property <PagesToCheck> pictures;
+    in property <PagesToCheck> divided;
     // The pages are being read again after a change, and the new file waits for that.
     in property <bool> checking: false;
     // They were read again.
@@ -98,6 +108,15 @@ export component RedactBar inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> marking;
     callback done();
+
+    // "page 7", "pages 1–3; 7" or "all pages", as it is written inside a sentence.
+    pure function page-names(p: PagesToCheck) -> string {
+        return p.all
+            ? (Tokens.rtl ? "كل الصفحات" : "all pages")
+            : p.count == 1
+            ? (Tokens.rtl ? "الصفحة " : "page ") + p.pages
+            : (Tokens.rtl ? "الصفحات " : "pages ") + p.pages;
+    }
 
     private property <bool> ready: root.enabled && !Redacting.busy;
     // Before the new file is made, with something to make it of.
@@ -184,15 +203,35 @@ export component RedactBar inherits Rectangle {
             text: Tokens.rtl ? "يجري فحص الصفحات…" : "Checking pages…";
         }
         // A search can miss a word there, so its results are never all there is.
-        if Redacting.over > 0 && !Redacting.busy: Words {
+        if Redacting.over.count > 0 && !Redacting.busy: Words {
             font-weight: 600;
-            text: Redacting.over == 1
+            text: Tokens.rtl
+                ? "في " + root.page-names(Redacting.over) + " نص فوق نص آخر أو نص ليس في أسطر عادية. قد يفوت اسم هناك، فراجعها قبل إنشاء الملف."
+                : "On " + root.page-names(Redacting.over) + " text lies over other text or isn't in plain lines. A name can be missed there. Look there before you make the file.";
+        }
+        if Redacting.unread.count > 0 && !Redacting.busy: Words {
+            font-weight: 600;
+            text: Tokens.rtl
+                ? "تتعذر قراءة بعض الحروف في " + root.page-names(Redacting.unread) + ". قد يفوت اسم هناك، فراجعها قبل إنشاء الملف."
+                : "Some letters on " + root.page-names(Redacting.unread) + " can't be read. A name can be missed there. Look there before you make the file.";
+        }
+        if Redacting.divided.count > 0 && !Redacting.busy: Words {
+            font-weight: 600;
+            text: Tokens.rtl
+                ? "في " + root.page-names(Redacting.divided) + " قد يكون اسم بحثت عنه مقسومًا بين سطرين أو عمودين أو صفحتين. راجعها قبل إنشاء الملف."
+                : "On " + root.page-names(Redacting.divided) + " a name you searched for may be divided between lines, columns or pages. Look there before you make the file.";
+        }
+        if Redacting.pictures.count > 0 && !Redacting.busy: Words {
+            font-weight: 600;
+            text: Redacting.pictures.all
+                ? (Tokens.rtl ? "كل الصفحات صور، فلا يمكن البحث في كلماتها." : "All pages are pictures: their words can't be searched.")
+                : Redacting.pictures.count == 1
                 ? (Tokens.rtl
-                    ? "في صفحة " + Redacting.over-pages + " نص فوق نص آخر أو نص ليس في أسطر عادية. قد يفوت اسم هناك، فراجعها قبل إنشاء الملف."
-                    : "On page " + Redacting.over-pages + " text lies over other text or isn't in plain lines. A name can be missed there. Look at it before you make the file.")
+                    ? "الصفحة " + Redacting.pictures.pages + " صورة، فلا يمكن البحث في كلماتها."
+                    : "Page " + Redacting.pictures.pages + " is a picture: its words can't be searched.")
                 : Tokens.rtl
-                ? "صفحات فيها نص فوق نص آخر أو نص ليس في أسطر عادية: " + Redacting.over + " (" + Redacting.over-pages + "). قد يفوت اسم هناك، فراجعها قبل إنشاء الملف."
-                : "On " + Redacting.over + " pages (" + Redacting.over-pages + ") text lies over other text or isn't in plain lines. A name can be missed there. Look at them before you make the file.";
+                ? "الصفحات " + Redacting.pictures.pages + " صور، فلا يمكن البحث في كلماتها."
+                : "Pages " + Redacting.pictures.pages + " are pictures: their words can't be searched.";
         }
         if Redacting.asks-lost && !Redacting.busy: Across {
             alignment: start;

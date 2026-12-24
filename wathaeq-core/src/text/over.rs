@@ -7,12 +7,15 @@
 //! straight across the page. Where neither way is sure to read a line as people see it, the page is
 //! named as one to look at.
 
-use super::{assemble_logical_page_text, rotation_degrees, GlyphBox, PageText, RawCluster};
+use super::{
+    assemble_logical_page_text, rotation_degrees, GlyphBox, PageText, RawCluster, SourcePaint,
+};
 use crate::document::Rect;
 use crate::limits::Limits;
-use crate::search::find_matches_bounded;
+use crate::search::{find_matches, normalize_for_search};
 use hayro_interpret::hayro_syntax::page::Rotation;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The piece of a string that is printed once more over itself, to look bold.
@@ -25,6 +28,10 @@ const MOST_LOOKS: usize = 8_000_000;
 const HEIGHT: f32 = 0.7;
 /// Words of one name leave no more room between them, by the size of the font.
 const NAME_GAP: f32 = 1.0;
+/// A letter over more squares than this is too large to compare with all the others.
+const MOST_SQUARES: f32 = 4096.0;
+/// Less than this many letters are only a stamp or a title on a picture.
+const FEW_LETTERS: usize = 40;
 /// Lines are laid level this far down, where nothing is cut off at the edge of the page.
 const DOWN: f32 = 1000.0;
 
@@ -181,8 +188,9 @@ impl Drawn {
         }
     }
 
-    /// Where it is, and how it is turned. `None` when it is one level part, whose box is right.
-    pub(super) fn place(self) -> Option<([f32; 2], Place)> {
+    /// Where it is, and how it is turned. `None` when it is on one level line, whose box is right.
+    pub(super) fn place(mut self) -> Option<([f32; 2], Place)> {
+        self.parts = joined(self.parts);
         let first = *self.parts.first()?;
         if !self.turned {
             let place = Place {
@@ -209,6 +217,175 @@ impl Drawn {
         };
         Some((first.turn, place))
     }
+}
+
+/// One part for all that is on one line without a gap. The parts of a letter can be drawn at
+/// different heights.
+fn joined(parts: Vec<Spot>) -> Vec<Spot> {
+    // The first part of each line, and all of the line.
+    let mut lines: Vec<(Spot, Spot)> = Vec::new();
+    for part in parts {
+        let line = lines.iter_mut().rev().take(8).find(|(first, line)| {
+            let size = first.size.max(part.size);
+            let (along, _) = line.seen(part.at);
+            same_turn(first.turn, part.turn)
+                && first.seen(part.at).1.abs() <= size * 0.8
+                && along <= line.width + size * NAME_GAP
+                && along + part.width >= -size * NAME_GAP
+        });
+        let Some((_, line)) = line else {
+            lines.push((part, part));
+            continue;
+        };
+        let (along, up) = line.seen(part.at);
+        let (from, low) = (along.min(0.0), up.min(0.0));
+        let (to, high) = (
+            line.width.max(along + part.width),
+            line.size.max(up + part.size),
+        );
+        *line = Spot {
+            at: line.point(from, low),
+            width: to - from,
+            size: high - low,
+            ..*line
+        };
+    }
+    lines.into_iter().map(|(_, line)| line).collect()
+}
+
+/// The box around all of these.
+pub(super) fn around(boxes: &[Rect]) -> Option<Rect> {
+    boxes.iter().copied().reduce(|a, b| {
+        let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+        Rect {
+            x,
+            y,
+            w: (a.x + a.w).max(b.x + b.w) - x,
+            h: (a.y + a.h).max(b.y + b.h) - y,
+        }
+    })
+}
+
+/// Whether `r` lies in `k`, but for a hair.
+pub fn covers(k: &Rect, r: &Rect) -> bool {
+    const NEAR: f32 = 0.5;
+    k.x <= r.x + NEAR
+        && k.y <= r.y + NEAR
+        && k.x + k.w >= r.x + r.w - NEAR
+        && k.y + k.h >= r.y + r.h - NEAR
+}
+
+/// Where a letter was drawn.
+pub(super) struct Drawing {
+    from: [f32; 2],
+    to: [f32; 2],
+    /// Whether it is a letter or a sign. `None` when nobody knows.
+    is_letter: Option<bool>,
+}
+
+impl Drawing {
+    pub(super) fn new(at: [f32; 2], turn: [f32; 2], width: f32, is_letter: Option<bool>) -> Self {
+        Self {
+            from: at,
+            to: [at[0] + turn[0] * width, at[1] + turn[1] * width],
+            is_letter,
+        }
+    }
+
+    /// Whether nobody can read a word because of this letter and the one before: neither is known,
+    /// or one of them is not and they touch. A bullet stands alone.
+    pub(super) fn is_part_of_a_word(&self, last: Option<&Self>, size: f32) -> bool {
+        let Some(last) = last else {
+            return false;
+        };
+        let room = match (self.is_letter, last.is_letter) {
+            (None, None) => size,
+            (None, Some(true)) | (Some(true), None) => size * 0.12,
+            _ => return false,
+        };
+        let far = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        far(self.from, last.to).min(far(self.to, last.from)) <= room
+    }
+}
+
+/// The letters and digits of `text` as a search compares them.
+fn letters_of(text: &str) -> String {
+    let (text, _) = normalize_for_search(text);
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Whether a replaced text reads otherwise than the letters that are drawn for it. They can be
+/// drawn from either side. When `some_unknown`, others are drawn between them.
+pub(super) fn reads_otherwise(said: &str, drawn: &[RawCluster], some_unknown: bool) -> bool {
+    if drawn.is_empty() || drawn.len() == 1 && drawn[0].text == said {
+        return false;
+    }
+    let forth: String = drawn.iter().map(|c| c.text.as_str()).collect();
+    let back: String = drawn.iter().rev().map(|c| c.text.as_str()).collect();
+    let (said, forth, back) = (letters_of(said), letters_of(&forth), letters_of(&back));
+    let is_in_it = |letters: &str| {
+        let mut rest = said.chars();
+        letters.chars().all(|c| rest.any(|other| other == c))
+    };
+    let is_same = |letters: &str| letters == said || some_unknown && is_in_it(letters);
+    !forth.is_empty() && !is_same(&forth) && !is_same(&back)
+}
+
+/// The letters of a page with those that are drawn in the place of texts that read otherwise.
+pub(super) fn as_drawn(
+    clusters: &[RawCluster],
+    instead: Vec<(Range<usize>, Vec<RawCluster>)>,
+) -> Vec<RawCluster> {
+    let mut all: Vec<RawCluster> = Vec::with_capacity(clusters.len());
+    let mut done = 0;
+    for (replaced, letters) in instead {
+        all.extend_from_slice(clusters.get(done..replaced.start).unwrap_or_default());
+        all.extend(letters);
+        done = done.max(replaced.end);
+    }
+    all.extend_from_slice(clusters.get(done..).unwrap_or_default());
+    for (i, c) in all.iter_mut().enumerate() {
+        c.stream_idx = i;
+    }
+    all
+}
+
+/// Add another way to read a page after those that are there.
+pub(super) fn add_reading(readings: &mut Option<Box<PageText>>, new: Box<PageText>) {
+    match readings {
+        Some(next) => add_reading(&mut next.apart, new),
+        None => *readings = Some(new),
+    }
+}
+
+/// Whether the words of a page are in a picture, as those of a scan are: it has no letters but
+/// pictures or many drawn shapes, or a few letters and a picture over half of the page.
+pub(super) fn is_picture(
+    text: &PageText,
+    paints: &[(Rect, SourcePaint)],
+    (w, h): (f32, f32),
+) -> bool {
+    let count = |t: &PageText| {
+        let letters = t.text.chars().filter(|c| c.is_alphanumeric());
+        letters.take(FEW_LETTERS).count()
+    };
+    let letters = text.readings().map(count).max().unwrap_or(0);
+    if letters >= FEW_LETTERS {
+        return false;
+    }
+    let (mut covered, mut shapes) = (0.0f32, 0usize);
+    for (r, paint) in paints {
+        match paint {
+            SourcePaint::Image => {
+                let across = (r.x + r.w).min(w) - r.x.max(0.0);
+                let down = (r.y + r.h).min(h) - r.y.max(0.0);
+                covered += across.max(0.0) * down.max(0.0);
+            }
+            SourcePaint::Shape(..) | SourcePaint::Thin(_) => shapes += 1,
+            _ => {}
+        }
+    }
+    covered >= w * h * 0.5 || letters == 0 && (covered > 0.0 || shapes >= 20)
 }
 
 /// Where a letter or a word is on the page. `None` when its own box is right.
@@ -270,6 +447,19 @@ pub(super) fn common_turn(clusters: &[RawCluster]) -> Option<[f32; 2]> {
     (all && !is_level(turn)).then_some(turn)
 }
 
+/// A quarter or half turn the way the turn of a page is counted.
+pub(super) fn degrees([a, b]: [f32; 2]) -> u16 {
+    if b > 0.5 {
+        90
+    } else if b < -0.5 {
+        270
+    } else if a < 0.0 {
+        180
+    } else {
+        0
+    }
+}
+
 /// A page whose text is all turned like this, as it is when the text runs from left to right. The
 /// letters are marked where they are on the page.
 pub(super) fn laid_level(
@@ -291,14 +481,18 @@ pub(super) fn laid_level(
 
 type Squares = HashMap<(i32, i32), Vec<usize>>;
 
-/// The squares that a box touches. `None` when it is so far away that it is on no page.
+/// Whether a box is where a page can be.
+fn is_near(r: &Rect) -> bool {
+    let sides = [r.x, r.y, r.x + r.w, r.y + r.h];
+    sides.iter().all(|v| v.abs() < 20_000.0)
+}
+
+/// The squares that a box touches. `None` when it is so far away that it is on no page, and when
+/// there are too many.
 fn squares_of(r: &Rect) -> Option<Vec<(i32, i32)>> {
-    let far = 20_000.0;
-    let near = [r.x, r.y, r.x + r.w, r.y + r.h]
-        .iter()
-        .all(|v| v.abs() < far);
+    let count = (r.w / SQUARE + 2.0) * (r.h / SQUARE + 2.0);
     let square = |v: f32| (v / SQUARE).floor() as i32;
-    near.then(|| {
+    (is_near(r) && count <= MOST_SQUARES).then(|| {
         let across = square(r.x)..=square(r.x + r.w);
         across
             .flat_map(|x| (square(r.y)..=square(r.y + r.h)).map(move |y| (x, y)))
@@ -375,12 +569,13 @@ pub(super) fn find_pieces(clusters: &mut [RawCluster], (w, h): (f32, f32), commo
             }
             let spot = Spot::of(letter);
             let r = spot.bounds();
+            // Nobody misses a letter that a cropped page hides.
+            let seen = r.x < w && r.x + r.w > 0.0 && r.y < h && r.y + r.h > 0.0;
             let Some(mine) = squares_of(&r) else {
+                over |= seen && is_near(&r);
                 echo = false;
                 continue;
             };
-            // Nobody misses a letter that a cropped page hides.
-            let seen = r.x < w && r.x + r.w > 0.0 && r.y < h && r.y + r.h > 0.0;
             over |= seen && is_letter(letter) && !common && !is_level(spot.turn);
             looks += mine.len();
             let near = |test: &mut dyn FnMut(&RawCluster) -> bool| {
@@ -704,11 +899,13 @@ pub(super) fn read_apart<'a>(
         let before = out.text.len();
         out.text.push_str(&line.text);
         out.truncated |= line.truncated;
-        out.glyphs.extend(line.glyphs.into_iter().map(|g| GlyphBox {
+        let moved = |g: GlyphBox| GlyphBox {
             byte_start: g.byte_start + before,
             byte_end: g.byte_end + before,
             ..g
-        }));
+        };
+        out.glyphs.extend(line.glyphs.into_iter().map(moved));
+        out.parts.extend(line.parts.into_iter().map(moved));
     }
     out
 }
@@ -787,26 +984,16 @@ fn on_line(first: &Spot, c: &RawCluster) -> RawCluster {
 }
 
 impl PageText {
-    /// Where `query` is in strings that lie over other text or are turned, for as far as `known`
-    /// does not cover it. The text of the page can miss these.
+    /// Where `query` is in the other readings of the page, for as far as `known` does not cover it.
+    /// The text of the page can miss these.
     pub fn found_apart(&self, query: &str, known: &[Rect]) -> Vec<Rect> {
-        let Some(apart) = &self.apart else {
-            return Vec::new();
-        };
-        let found = find_matches_bounded(0, &apart.text, query, usize::MAX, None);
-        let (found, _) = found.unwrap_or_default();
-        let covers = |k: &Rect, r: &Rect| {
-            const NEAR: f32 = 0.5;
-            k.x <= r.x + NEAR
-                && k.y <= r.y + NEAR
-                && k.x + k.w >= r.x + r.w - NEAR
-                && k.y + k.h >= r.y + r.h - NEAR
-        };
         let mut new: Vec<Rect> = Vec::new();
-        for m in found {
-            for r in apart.selection_rects(m.start..m.end) {
-                if !known.iter().chain(&new).any(|k| covers(k, &r)) {
-                    new.push(r);
+        for text in self.readings().skip(1) {
+            for m in find_matches(0, &text.text, query) {
+                for r in text.selection_rects(m.start..m.end) {
+                    if !known.iter().chain(&new).any(|k| covers(k, &r)) {
+                        new.push(r);
+                    }
                 }
             }
         }

@@ -17,6 +17,7 @@ You do not need to write the text exactly as it appears:
 - Arabic diacritics and tatweel are ignored. The forms of alef are the same letter. So are ى and ي, and so are ة and ه.
 - Eastern Arabic digits and Western digits are the same: `٢٠٢٦` finds `2026`.
 - Words that follow each other are found on two lines as well.
+- Straight and curved apostrophes are the same, and so are the different kinds of hyphen.
 
 ## Search from the command field
 

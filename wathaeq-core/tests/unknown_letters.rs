@@ -86,6 +86,16 @@ fn a_font_with_two_bytes_for_each_letter_is_never_guessed() {
 }
 
 #[test]
+fn a_word_that_nobody_can_read_is_known() {
+    assert!(page(&[0, 0x24, 0, 0x25], false).unread);
+    assert!(page_of(b"LeZt", &[], false).unread, "inside a word");
+    // A bullet, on its own line or before a word.
+    assert!(!page(&[0, 0x24], false).unread);
+    assert!(!page_of(b"Z Known", &[], false).unread);
+    assert!(!page(&[], false).unread);
+}
+
+#[test]
 fn a_guess_says_that_it_is_one() {
     let known = page(&[], false);
     assert!(!known.guessed_letters && !known.unknown_letters);

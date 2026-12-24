@@ -971,14 +971,15 @@ fn a_name_printed_over_other_text_is_marked_and_its_page_is_named() {
         red.invoke_mark_found();
         assert_eq!(red.get_count(), 0);
         assert_eq!(ui.get_status(), said);
-        assert_eq!(red.get_over(), 1, "nothing found is no clean result either");
+        let over = red.get_over();
+        assert_eq!(over.count, 1, "nothing found is no clean result either");
         search(&ui, "Smith");
         red.invoke_mark_found();
         assert_eq!(red.get_count(), 1);
         assert_eq!(ui.get_status(), "", "there is a mark now");
         red.invoke_mark_found();
         assert_eq!(red.get_count(), 1, "nothing is marked twice");
-        assert_eq!(red.get_over_pages(), "1");
+        assert_eq!((red.get_over().pages.as_str(), over.all), ("1", false));
         settle(ui.window());
         let said = text_starting(ui.window(), "On page 1 text lies over other text");
         assert!(said.is_some());
@@ -988,7 +989,7 @@ fn a_name_printed_over_other_text_is_marked_and_its_page_is_named() {
         let page = new.page_text(0).unwrap();
         assert!(page.found_apart("Smith", &[]).is_empty());
         assert!(page.found_apart("Jane", &[]).len() == 1 || page.text.contains("Jane"));
-        assert_eq!(red.get_over(), 0, "it was about the other file");
+        assert_eq!(red.get_over().count, 0, "it was about the other file");
         let _ = ui.hide();
 
         // Together with what the search does find, and with the pages that need a look.
@@ -1004,20 +1005,23 @@ fn a_name_printed_over_other_text_is_marked_and_its_page_is_named() {
         search(&ui, "Smith");
         red.invoke_mark_found();
         assert_eq!(red.get_count(), 5);
-        assert_eq!(red.get_over_pages(), "2; 4");
+        assert_eq!(red.get_over().pages, "2; 4");
         // The pages are looked at again when they change.
         ui.invoke_organize_apply_watermark("Draft".into(), 0.4, 45, false, false);
         assert!(red.get_checking());
         settle(ui.window());
-        wait_until("all pages", || red.get_over_pages() == "1–4");
+        wait_until("all pages", || red.get_over().pages == "1–4");
         wait_until("the end of the check", || !red.get_checking());
-        assert_eq!(red.get_over(), 4);
+        assert!(red.get_over().all && red.get_over().count == 4);
+        settle(ui.window());
+        let said = text_starting(ui.window(), "On all pages text lies over other text");
+        assert!(said.is_some());
         search(&ui, "Miller");
         let said = "No matches · a word can be missed on 4 pages";
         assert_eq!(ui.get_status(), said);
         search(&ui, "Smith");
         ui.invoke_organize_undo();
-        wait_until("two pages", || red.get_over_pages() == "2; 4");
+        wait_until("two pages", || red.get_over().pages == "2; 4");
         assert_eq!(red.get_count(), 5);
         red.invoke_undo();
         assert_eq!(red.get_count(), 0, "one press takes them all back");
@@ -1031,7 +1035,8 @@ fn a_name_printed_over_other_text_is_marked_and_its_page_is_named() {
         search(&ui, "Jane Smith");
         assert_eq!(ui.get_status(), "Match 1 of 1");
         red.invoke_mark_found();
-        assert_eq!((red.get_count(), red.get_over()), (2, 0));
+        assert_eq!((red.get_count(), red.get_over().count), (2, 0));
+        assert_eq!(red.get_divided().count, 0);
         let _ = ui.hide();
 
         let bytes = lines(&[&[below]]);
@@ -1040,7 +1045,45 @@ fn a_name_printed_over_other_text_is_marked_and_its_page_is_named() {
         ui.invoke_run_command("redact".into());
         search(&ui, "Smith");
         red.invoke_mark_found();
-        assert_eq!((red.get_count(), red.get_over()), (1, 0));
+        assert_eq!((red.get_count(), red.get_over().count), (1, 0));
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_name_that_is_divided_is_marked_or_its_page_is_named() {
+    let table: &[_] = &[
+        (10., 40., 200., "Jane"),
+        (10., 200., 200., "Total"),
+        (10., 40., 188., "Smith"),
+        (10., 200., 188., "250"),
+    ];
+    let columns: &[_] = &[
+        (10., 40., 200., "It was signed"),
+        (10., 250., 200., "Smith agreed"),
+        (10., 40., 188., "today by Jane"),
+        (10., 250., 188., "to pay"),
+    ];
+    on_ui_thread(move || {
+        let (ui, _tabs, _folder) = window("divided", false, &lines(&[table, columns]));
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        search(&ui, "Jane Smith");
+        assert_eq!(ui.get_status(), "No matches");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 2);
+        assert_eq!(ui.get_status(), "", "there are marks now");
+        assert_eq!(red.get_divided().pages, "2");
+        settle(ui.window());
+        let said = text_starting(ui.window(), "On page 2 a name you searched for may be");
+        assert!(said.is_some());
+        // Another name does not take the first one's warning away.
+        search(&ui, "Total");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 3);
+        assert_eq!(red.get_divided().pages, "2");
+        assert_eq!(red.get_unread().count + red.get_pictures().count, 0);
+        red.invoke_clear();
         let _ = ui.hide();
     });
 }

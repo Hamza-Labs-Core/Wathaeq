@@ -49,7 +49,18 @@ fn page(content: &str) -> PageText {
         objects.len() + 1
     ));
     let doc = Document::open(out.into_bytes(), Limits::standalone()).unwrap();
-    doc.page_text(0).unwrap().clone()
+    let text = doc.page_text(0).unwrap().clone();
+    // Whatever is on a page, each letter has one box, and they are in the order of the text.
+    let mut reading = Some(&text);
+    while let Some(text) = reading {
+        let mut last = 0;
+        for glyph in &text.glyphs {
+            assert!(glyph.byte_start >= last && glyph.byte_end <= text.text.len());
+            last = glyph.byte_end;
+        }
+        reading = text.apart.as_deref();
+    }
+    text
 }
 
 const ARABIC: &str = "سميرعقدلتوبانه";
@@ -272,7 +283,42 @@ fn a_name_that_goes_on_in_the_next_line_is_found() {
     ));
     assert!(!text.over);
     let found = places(&text, "Jane Smith");
-    assert_eq!(found.len(), 9, "one for each letter: {found:?}");
+    assert_eq!(found.len(), 2, "one for each word: {found:?}");
+}
+
+#[test]
+fn a_ligature_with_parts_at_different_heights_is_one_piece() {
+    let text = page(
+        "/Span << /ActualText <FEFF0644064A> >> BDC BT /F2 14 Tf 40 200 Td (7) Tj \
+         8.4 3 Td (2) Tj ET EMC\n",
+    );
+    assert_eq!((text.glyphs.len(), text.parts.len()), (1, 0));
+    let found = places(&text, "لي");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(is_at(&found[0], 40.0, 16.8), "{found:?}");
+    assert!(text.apart.is_none(), "it reads as it is drawn");
+}
+
+#[test]
+fn letters_that_the_file_says_read_otherwise_are_found_as_they_are_drawn() {
+    for said in ["", " ", "Client 7"] {
+        let text = page(&format!(
+            "{}/Span << /ActualText ({said}) >> BDC {}EMC\n",
+            put("F1", 10.0, 40.0, 200.0, "Signed by Jane"),
+            put("F1", 10.0, 130.0, 200.0, "Smith"),
+        ));
+        assert!(!text.text.contains("Smith"), "{}", text.text);
+        let found = places(&text, "Jane Smith");
+        assert_eq!(found.len(), 1, "{said:?}: {found:?}");
+        assert!(is_at(&found[0], 100.0, 60.0), "{found:?}");
+        assert!(!text.over);
+    }
+}
+
+#[test]
+fn a_letter_of_any_size_is_no_trouble() {
+    let text = page("BT /F1 240 Tf 4000 Tz 0 100 Td (J) Tj ET\n");
+    assert!(text.over, "it is too large to compare with the others");
 }
 
 #[test]
@@ -369,8 +415,14 @@ fn plain_pages_are_not_named() {
             );
         }
     }
-    let over = format!("{lines}{}", up(20.0, 70.0, 40.0, "Quarterly report"));
-    assert!(page(&over).over);
+    let over = page(&format!(
+        "{lines}{}",
+        up(20.0, 70.0, 40.0, "Quarterly report")
+    ));
+    assert!(over.over);
+    for word in ["Quarterly report", "Jane Smith"] {
+        assert!(!places(&over, word).is_empty(), "{word}");
+    }
 }
 
 #[test]
