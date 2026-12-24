@@ -22,15 +22,17 @@ import { Tabs, TabItem, TabStrip } from "tabs.slint";
 import { Numbering, Splitting } from "parts.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import { RecoverBar, Recover, RecoverAnswer } from "recover.slint";
+import { RecentGone } from "recent.slint";
 import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
     MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit,
+    RecentFile, RecentFiles, MissingFile,
 } from "@maktab-kit/kit.slint";
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Protecting, PageLayout, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Protecting, PageLayout, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone }
 // The Settings and help windows of the Kit, and what fills them.
 export { MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
@@ -560,6 +562,13 @@ export component ViewerWindow inherits Window {
                 check-updates => { root.check-updates(); }
             }
         }
+    }
+
+    // A recent file that is not where it was.
+    if RecentFiles.missing != "": MissingFile {
+        width: 100%;
+        height: 100%;
+        answered => { root.focus-viewer(); }
     }
 
     // Last, so the edges lie above the content.

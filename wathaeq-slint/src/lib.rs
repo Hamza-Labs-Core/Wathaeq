@@ -21,6 +21,8 @@ mod numbering;
 mod paper;
 mod parts;
 mod protect;
+#[cfg(feature = "recent-files")]
+pub mod recent;
 mod save_as;
 mod selection;
 mod shared;

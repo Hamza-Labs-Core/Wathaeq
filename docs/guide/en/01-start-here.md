@@ -4,7 +4,7 @@ Wathaeq is the PDF app of the Maktab suite. You read PDF files, copy their text,
 
 ## Start the app
 
-- Start Wathaeq from its shortcut. A box says **No PDF document open**. Type the path of a PDF and click **Open**, or open a PDF with Wathaeq from its folder.
+- Start Wathaeq from its shortcut. A box says **No PDF document open**. Type the path of a PDF and click **Open**, or choose one of your [recent files](02-open-a-pdf.md#open-a-recent-file).
 - Double-click a PDF file linked to Wathaeq.
 - From a terminal: `wathaeq report.pdf`. Add `--lang=ar` or `--lang=en` to choose the language for this time only. Otherwise Wathaeq opens in the language from [Settings](12-settings-and-themes.md#language).
 

@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MPL-2.0
+// The files opened last, for the page that shows when no file is open. The list and its names
+// are the ones of Maktab-Kit.
+import { Tokens, KitText, Icon, Icons, IconButton, MailIcons, RecentFiles } from "@maktab-kit/kit.slint";
+
+export global RecentGone {
+    // For each file of the list: it is not where it was.
+    in property <[bool]> gone;
+    // Look again which files are there.
+    callback look();
+    // The answer is there.
+    callback found();
+}
+
+component Line inherits Text {
+    horizontal-alignment: Tokens.rtl ? right : left;
+    vertical-alignment: center;
+    overflow: elide;
+    accessible-role: none;
+}
+
+export component RecentList inherits Rectangle {
+    in property <bool> enabled: true;
+    private property <length> line: 44px;
+    private property <int> count: RecentFiles.files.length;
+    // The row the keyboard is on.
+    private property <int> at;
+    private property <bool> on-pin;
+    // Pinned files stay in the list, so there may be nothing to clear.
+    private property <bool> clears: root.count > 0 && !RecentFiles.files[root.count - 1].pinned;
+
+    border-radius: 10px;
+    background: Tokens.card;
+    border-width: 1px;
+    border-color: Tokens.border-card;
+
+    init => { RecentFiles.refresh(); RecentGone.look(); }
+    changed count => {
+        root.at = max(0, min(root.at, root.count - 1));
+        RecentGone.look();
+    }
+
+    function choose(row: int) {
+        root.at = max(0, min(row, root.count - 1));
+        let top = root.at * root.line;
+        if top + rows.content-y < 0px {
+            rows.content-y = -top;
+        } else if top + root.line + rows.content-y > rows.height {
+            rows.content-y = rows.height - top - root.line;
+        }
+    }
+    function pin(row: int) {
+        RecentFiles.pin(row);
+        RecentGone.look();
+    }
+    function open(row: int) {
+        if root.enabled && row < root.count { RecentFiles.open(row); }
+    }
+
+    Line {
+        x: Tokens.rtl ? 40px : 12px;
+        y: 6px;
+        width: parent.width - 52px;
+        height: 28px;
+        text: KitText.recent-files;
+        color: Tokens.ink-body;
+        font-size: 12px;
+        font-weight: 600;
+        accessible-role: text;
+    }
+    IconButton {
+        x: Tokens.rtl ? 8px : parent.width - self.width - 8px;
+        y: 6px;
+        picture: Icons.clear;
+        text: KitText.clear-list;
+        enabled: root.enabled && root.clears;
+        clicked => { RecentFiles.clear(); }
+    }
+
+    keys := FocusScope {
+        x: 6px;
+        y: 40px;
+        width: parent.width - 12px;
+        height: max(0px, parent.height - 46px);
+        focus-on-click: false;
+        enabled: root.enabled && root.count > 0;
+        accessible-role: list;
+        accessible-label: KitText.recent-files;
+        accessible-item-count: root.count;
+        // The arrow that points at the pins, which are at the end of the rows.
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.choose(root.at - 1); return accept; }
+            if e.text == Key.DownArrow { root.choose(root.at + 1); return accept; }
+            if e.text == Key.Home { root.choose(0); return accept; }
+            if e.text == Key.End { root.choose(root.count - 1); return accept; }
+            if e.text == Key.LeftArrow { root.on-pin = Tokens.rtl; return accept; }
+            if e.text == Key.RightArrow { root.on-pin = !Tokens.rtl; return accept; }
+            if e.text == Key.Return || e.text == " " {
+                if root.on-pin { root.pin(root.at); } else { root.open(root.at); }
+                return accept;
+            }
+            if e.text == Key.Delete { RecentFiles.remove(root.at); return accept; }
+            return reject;
+        }
+
+        rows := Flickable {
+            width: 100%;
+            height: 100%;
+            content-width: self.width;
+            content-height: root.count * root.line;
+            interactive: self.content-height > self.height;
+            for file[i] in RecentFiles.files: Rectangle {
+                property <bool> here: keys.has-focus && root.at == i;
+                property <bool> missing: i < RecentGone.gone.length && RecentGone.gone[i];
+                y: i * root.line;
+                width: rows.width;
+                height: root.line;
+
+                Rectangle {
+                    border-radius: 6px;
+                    background: parent.here || area.has-hover ? Tokens.accent-soft : transparent;
+                    border-width: parent.here && !root.on-pin ? 1px : 0px;
+                    border-color: Tokens.focus;
+                    accessible-role: list-item;
+                    accessible-label: file.name + ", " + file.folder + (parent.missing ? ", " + gone.text : "");
+                    accessible-item-index: i;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: parent.here && !root.on-pin;
+                    accessible-action-default => { root.open(i); }
+                }
+                area := TouchArea {
+                    enabled: root.enabled;
+                    mouse-cursor: pointer;
+                    clicked => { root.at = i; root.on-pin = false; root.open(i); }
+                }
+                Line {
+                    x: Tokens.rtl ? 40px : 10px;
+                    y: 4px;
+                    width: parent.width - 50px;
+                    height: 20px;
+                    text: "\u{2068}" + file.name + "\u{2069}";
+                    color: parent.missing ? Tokens.ink-body : Tokens.ink;
+                    font-size: 13px;
+                }
+                Line {
+                    x: Tokens.rtl ? 40px + (parent.missing ? gone.width + 8px : 0px) : 10px;
+                    y: 23px;
+                    width: parent.width - 50px - (parent.missing ? gone.width + 8px : 0px);
+                    height: 17px;
+                    text: "\u{2066}" + file.folder + "\u{2069}";
+                    color: Tokens.ink-body;
+                    font-size: 11px;
+                }
+                gone := Line {
+                    x: Tokens.rtl ? 40px : parent.width - self.width - 40px;
+                    y: 23px;
+                    width: self.preferred-width;
+                    height: 17px;
+                    visible: parent.missing;
+                    text: Tokens.rtl ? "غير موجود" : "Not found";
+                    color: Tokens.ink-body;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                Rectangle {
+                    property <bool> chosen: parent.here && root.on-pin;
+                    x: Tokens.rtl ? 6px : parent.width - self.width - 6px;
+                    y: 8px;
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 5px;
+                    background: pin-area.has-hover ? Tokens.accent-soft : transparent;
+                    border-width: self.chosen ? 1px : 0px;
+                    border-color: Tokens.focus;
+                    accessible-role: button;
+                    accessible-label: (file.pinned ? KitText.unpin : KitText.pin) + ": " + file.name;
+                    accessible-checkable: true;
+                    accessible-checked: file.pinned;
+                    accessible-action-default => { if root.enabled { root.pin(i); } }
+                    Icon {
+                        icon: MailIcons.pin;
+                        color: file.pinned ? Tokens.accent-ink : Tokens.ink-body;
+                    }
+                    pin-area := TouchArea {
+                        enabled: root.enabled;
+                        clicked => { root.pin(i); }
+                    }
+                }
+            }
+        }
+    }
+}

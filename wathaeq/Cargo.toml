@@ -9,7 +9,7 @@ license.workspace = true
 [dependencies]
 wathaeq-core = { workspace = true, default-features = true }
 wathaeq-render.workspace = true
-wathaeq-slint = { workspace = true, features = ["winit"] }
+wathaeq-slint = { workspace = true, features = ["winit", "recent-files"] }
 tracing.workspace = true
 # Native move, resize, Snap Layouts and the Windows GUI-subsystem console helper
 # (the `unsafe` FFI stays in Maktab-Kit, outside this crate which forbids it).
