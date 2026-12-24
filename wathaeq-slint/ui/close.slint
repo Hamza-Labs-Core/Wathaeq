@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The question asked before a window with unsaved changes closes, by hand or for an update.
 
-import { Tokens, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
+import { Tokens, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
 import { Tabs } from "tabs.slint";
 
 export enum CloseAnswer { save, discard, cancel }
@@ -104,9 +104,9 @@ export component CloseBar inherits Rectangle {
                     : (Tokens.rtl ? "عدم الحفظ" : "Don't save");
                 clicked => { CloseQuestion.answer(CloseAnswer.discard); }
             }
-            if !CloseQuestion.unapplied: IconButton {
+            if !CloseQuestion.unapplied: IconLabelButton {
                 icon: AppIcons.close;
-                text: Tokens.rtl ? "إلغاء" : "Cancel";
+                label: Tokens.rtl ? "إلغاء" : "Cancel";
                 clicked => { CloseQuestion.answer(CloseAnswer.cancel); }
             }
         }
