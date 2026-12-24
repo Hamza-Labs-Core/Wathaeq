@@ -38,6 +38,9 @@ mod png_rows;
 pub mod preflight;
 mod protect;
 mod reading;
+mod layers;
+mod left_out;
+mod needs;
 pub mod redact;
 mod recovery;
 pub use recovery::RecoveryCopy;
@@ -62,7 +65,8 @@ pub use document::{Document, Metadata, PageInfo, PageLink, Rect};
 pub use error::{Error, Result};
 pub use export::{
     compute_booklet_spreads, export_text, export_text_to_writer, extract_embedded_images,
-    impose_for_print, ExtractedImage, NUpLayout, PrintOptions, PrintScale, TextExportFormat,
+    impose_for_print, impose_for_print_checked, ExtractedImage, NUpLayout, PrintOptions,
+    PrintScale, TextExportFormat,
 };
 pub use forms::{
     read_date, write_date, FieldFormat, FieldId, FieldKind, FieldProblem, FieldValue, Form, FormField,
@@ -81,12 +85,14 @@ pub use sign_picture::{stroke_commands, SignPicture};
 pub use outline::{EmbeddedFile, OutlineItem};
 pub use overlay::{
     apply_bates_batch, count_wathaeq_overlays, expand_overlay_tokens, gregorian_to_hijri,
-    strip_wathaeq_overlays, strip_wathaeq_overlays_with_options, BatesConfig, BatesLog,
+    strip_wathaeq_overlays, strip_wathaeq_overlays_checked,
+    strip_wathaeq_overlays_with_options, BatesConfig, BatesLog,
     BatesLogEntry, BatesPosition, HeaderFooterConfig, OverlayKind, OverlayPlacement,
     WatermarkConfig, WatermarkContent,
 };
 pub use pages::{
-    extract_pages, format_page_label, invert_selection, merge_sources, page_boxes,
+    extract_pages, extract_pages_checked, format_page_label, invert_selection, merge_sources,
+    merge_sources_checked, page_boxes,
     parse_page_list_ordered, parse_page_selection, read_page_labels, select_all, select_even,
     select_odd, split_by_bookmarks, split_by_ranges, split_by_size, split_every_n, to_arabic_indic,
     AtomicInsertSource, BookmarkSpec, CropSpec, EditSession, EditablePageSummary, MergeInput,
@@ -116,4 +122,4 @@ pub use writer::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use unfinished::abandon_unfinished_files;
-pub use writer::{PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions};
+pub use writer::{PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions, Written};

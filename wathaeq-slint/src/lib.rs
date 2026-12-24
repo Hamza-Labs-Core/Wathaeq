@@ -71,6 +71,7 @@ use wathaeq_core::{
     CropSpec, Document, EditSession, Error, ImageFormat, Limits, LinkClass, LinkTarget,
     OverlayLayer, OverlayPlacement, PageInfo, PageLabelRange, PageLabelStyle, PageSize, Rect,
     Result, SaveMode, SaveOptions, SearchMatch, WatermarkConfig, WatermarkContent,
+    Written,
 };
 use wathaeq_render::{
     export_pages_to_images, export_pages_to_images_with, render_checked_with_cache,
@@ -1193,6 +1194,12 @@ impl Session {
     /// Does NOT clear `is_dirty()`; call `Session::mark_saved()` only after durable persistence succeeds.
     pub fn save_edited_bytes_with_options(&self, options: SaveOptions) -> Result<Vec<u8>> {
         self.edit.save_bytes_with_options(options)
+    }
+
+    /// The same, and whether something in the file could not be read to its end, so that it may
+    /// hold content of other pages.
+    pub fn save_edited_checked(&self, options: SaveOptions) -> Result<Written> {
+        self.edit.save_checked(options)
     }
 
     /// Mark the current edit revision as durably saved to disk.
@@ -4384,10 +4391,14 @@ fn bind_session(
                 let mut s = state.borrow_mut();
                 // A file with a password is always written anew.
                 let compact = compact || s.edit.protection().is_some();
+                let mut unclear = false;
                 let written = s
-                    .save_edited_bytes_with_options(SaveOptions { mode, allow_decrypt })
+                    .save_edited_checked(SaveOptions { mode, allow_decrypt })
                     .map_err(|err| format!("{err}"))
-                    .and_then(|bytes| sink(bytes, compact, s.contributing_paths()));
+                    .and_then(|new| {
+                        unclear = new.unclear;
+                        sink(new.bytes, compact, s.contributing_paths())
+                    });
                 match written {
                     Ok(msg) => {
                         // Clear dirty ONLY after durable persistence succeeds!
@@ -4407,7 +4418,11 @@ fn bind_session(
                         }
                         sync_organizer_ui(w, &s);
                         w.set_error_text("".into());
-                        w.set_status(msg.into());
+                        let more = unclear.then(|| parts::UNCLEAR[usize::from(w.get_rtl())]);
+                        w.set_status(match more {
+                            Some(more) => format!("{msg} {more}").into(),
+                            None => msg.into(),
+                        });
                         drop(s);
                         if let Some(tabs) = moved {
                             tabs.refresh();

@@ -25,6 +25,8 @@ pub struct Smaller {
     pub before: usize,
     /// How many pictures are kept in less detail.
     pub pictures: usize,
+    /// Something could not be read to its end, so the copy may hold content of deleted pages.
+    pub unclear: bool,
 }
 
 /// Bytes that hold less than this are not packed again.
@@ -50,11 +52,13 @@ impl EditSession {
         for photos in [true, false] {
             let mut pictures = 0;
             let mut differs = false;
+            let mut unclear = false;
             let made = self.save_changed(options, self.protection(), &mut |builder| {
                 let work = Work {
                     limits: self.limits,
                     cancel,
                 };
+                unclear = builder.is_unclear();
                 let old = work.start(builder)?;
                 pictures = work.shrink(builder, &old, photos, show)?;
                 differs = !work.shows_the_same(&old, builder, show)?;
@@ -79,6 +83,7 @@ impl EditSession {
                         bytes,
                         before,
                         pictures,
+                        unclear,
                     });
                 }
             }

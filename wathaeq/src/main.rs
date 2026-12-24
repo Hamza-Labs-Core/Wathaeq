@@ -47,15 +47,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wathaeq_core::logging::{default_log_dir, init_file_logging};
 use wathaeq_core::{
-    classify_link, export_text_to_writer, extract_embedded_images, extract_pages, impose_for_print,
-    merge_sources, parse_page_list_ordered, parse_page_selection, sanitize_external_url,
+    classify_link, export_text_to_writer, extract_embedded_images, extract_pages_checked,
+    impose_for_print_checked, merge_sources_checked, parse_page_list_ordered, parse_page_selection,
+    sanitize_external_url,
     split_by_bookmarks, split_by_ranges, split_by_size, split_every_n,
-    strip_wathaeq_overlays_with_options, write_atomic,
+    strip_wathaeq_overlays_checked, write_atomic,
     write_atomic_stream, BatesConfig, CropSpec,
     Document, EditSession, Error, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput,
     NUpLayout, OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle,
     PageSize, PrintOptions, PrintScale, SaveMode, SaveOptions, TextExportFormat, WatermarkConfig,
     WatermarkContent,
+    Written,
 };
 use wathaeq_render::{
     export_pages_to_images_with, render_checked, ImageExportOptions, RenderOptions,
@@ -699,6 +701,17 @@ fn write_pdf_safely(inputs: &[PathBuf], output: &Path, bytes: &[u8]) -> Result<(
     write_atomic(output, bytes).map_err(|e| format!("failed to write output ({:?})", e.kind()))
 }
 
+/// The bytes of a new file. Says so when something in it could not be read to its end.
+fn noted(new: Written) -> Vec<u8> {
+    if new.unclear {
+        eprintln!(
+            "note: part of the file could not be read, so the result may also contain content \
+             from other pages or from deleted ones"
+        );
+    }
+    new.bytes
+}
+
 fn check_doc_rewrite_allowed(doc: &Document, allow_decrypt: bool) -> Result<(), String> {
     if doc.security_report().encryption.encrypted && !allow_decrypt {
         return Err(
@@ -1209,9 +1222,11 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 None => (0..session.page_count()).collect(),
             };
             session.rotate_pages(&pages, deg).map_err(|e| e.to_string())?;
-            let out_bytes = session
-                .save_bytes_with_options(save_options)
-                .map_err(|e| e.to_string())?;
+            let out_bytes = noted(
+                session
+                    .save_checked(save_options)
+                    .map_err(|e| e.to_string())?,
+            );
             write_pdf_safely(&inputs, &out_path, &out_bytes)?;
             Ok(format!("Rotated {} page(s) by {deg}°", pages.len()))
         }
@@ -1227,7 +1242,8 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             check_doc_rewrite_allowed(&doc, allow_decrypt)?;
             let pages =
                 parse_page_list_ordered(spec, doc.page_count()).map_err(|e| e.to_string())?;
-            let out_bytes = extract_pages(&doc, &pages).map_err(|e| e.to_string())?;
+            let out_bytes =
+                noted(extract_pages_checked(&doc, &pages).map_err(|e| e.to_string())?);
             write_pdf_safely(&inputs, &out_path, &out_bytes)?;
             Ok(format!("Extracted {} page(s)", pages.len()))
         }
@@ -1243,9 +1259,11 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             let pages =
                 parse_page_selection(spec, session.page_count()).map_err(|e| e.to_string())?;
             session.delete_pages(&pages).map_err(|e| e.to_string())?;
-            let out_bytes = session
-                .save_bytes_with_options(save_options)
-                .map_err(|e| e.to_string())?;
+            let out_bytes = noted(
+                session
+                    .save_checked(save_options)
+                    .map_err(|e| e.to_string())?,
+            );
             write_pdf_safely(&inputs, &out_path, &out_bytes)?;
             Ok(format!("Deleted {} page(s)", pages.len()))
         }
@@ -1307,7 +1325,9 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     },
                 })
                 .collect();
-            let merged = merge_sources(&merge_inputs, limits).map_err(|e| e.to_string())?;
+            let merged = noted(
+                merge_sources_checked(&merge_inputs, limits).map_err(|e| e.to_string())?,
+            );
             write_pdf_safely(&all_paths, &out_path, &merged)?;
             Ok(format!("Merged {} input(s)", parsed_specs.len()))
         }
@@ -1328,6 +1348,10 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             let doc = Document::open_with_password(bytes, &password, limits)
                 .map_err(|e| e.to_string())?;
             check_doc_rewrite_allowed(&doc, allow_decrypt)?;
+            let all: Vec<usize> = (0..doc.page_count()).collect();
+            if let Ok(whole) = extract_pages_checked(&doc, &all) {
+                noted(whole);
+            }
             let parts: Vec<(String, Vec<u8>)> = if by_bookmarks {
                 split_by_bookmarks(&doc).map_err(|e| e.to_string())?
             } else if let Some(rs) = &ranges_spec {
@@ -1428,9 +1452,11 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     },
                 )
                 .map_err(|e| e.to_string())?;
-            let out_bytes = session
-                .save_bytes_with_options(save_options)
-                .map_err(|e| e.to_string())?;
+            let out_bytes = noted(
+                session
+                    .save_checked(save_options)
+                    .map_err(|e| e.to_string())?,
+            );
             write_pdf_safely(&inputs, &out_path, &out_bytes)?;
             Ok(format!("Cropped {} page(s)", pages.len()))
         }
@@ -1520,9 +1546,11 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     font_bytes,
                 }))
                 .map_err(|e| e.to_string())?;
-            let out_bytes = session
-                .save_bytes_with_options(save_options)
-                .map_err(|e| e.to_string())?;
+            let out_bytes = noted(
+                session
+                    .save_checked(save_options)
+                    .map_err(|e| e.to_string())?,
+            );
             write_pdf_safely(&protected_inputs, &out_path, &out_bytes)?;
             Ok("Applied non-destructive watermark".to_string())
         }
@@ -1563,9 +1591,11 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     ..Default::default()
                 }))
                 .map_err(|e| e.to_string())?;
-            let out_bytes = session
-                .save_bytes_with_options(save_options)
-                .map_err(|e| e.to_string())?;
+            let out_bytes = noted(
+                session
+                    .save_checked(save_options)
+                    .map_err(|e| e.to_string())?,
+            );
             write_pdf_safely(&protected_inputs, &out_path, &out_bytes)?;
             Ok("Applied non-destructive header/footer".to_string())
         }
@@ -1596,9 +1626,11 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     ..Default::default()
                 }))
                 .map_err(|e| e.to_string())?;
-            let out_bytes = session
-                .save_bytes_with_options(save_options)
-                .map_err(|e| e.to_string())?;
+            let out_bytes = noted(
+                session
+                    .save_checked(save_options)
+                    .map_err(|e| e.to_string())?,
+            );
             write_pdf_safely(&protected_inputs, &out_path, &out_bytes)?;
             Ok("Applied Bates numbering".to_string())
         }
@@ -1621,8 +1653,10 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             let doc = Document::open_with_password(bytes, &password, limits)
                 .map_err(|e| e.to_string())?;
             check_doc_rewrite_allowed(&doc, allow_decrypt)?;
-            let out_bytes = strip_wathaeq_overlays_with_options(&doc, kind, allow_decrypt)
-                .map_err(|e| e.to_string())?;
+            let out_bytes = noted(
+                strip_wathaeq_overlays_checked(&doc, kind, allow_decrypt)
+                    .map_err(|e| e.to_string())?,
+            );
             write_pdf_safely(&inputs, &out_path, &out_bytes)?;
             Ok("Stripped Wathaeq overlays".to_string())
         }
@@ -1657,9 +1691,11 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             session
                 .replace_pages(&target_pages, rep_doc, &rep_pages)
                 .map_err(|e| e.to_string())?;
-            let out_bytes = session
-                .save_bytes_with_options(save_options)
-                .map_err(|e| e.to_string())?;
+            let out_bytes = noted(
+                session
+                    .save_checked(save_options)
+                    .map_err(|e| e.to_string())?,
+            );
             write_pdf_safely(&protected, &out_path, &out_bytes)?;
             Ok(format!("Replaced {} page(s)", target_pages.len()))
         }
@@ -1689,9 +1725,11 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                         .map_err(|e| e.to_string())?;
                 }
             }
-            let out_bytes = session
-                .save_bytes_with_options(save_options)
-                .map_err(|e| e.to_string())?;
+            let out_bytes = noted(
+                session
+                    .save_checked(save_options)
+                    .map_err(|e| e.to_string())?,
+            );
             write_pdf_safely(&inputs, &out_path, &out_bytes)?;
             Ok("Updated PDF page labels".to_string())
         }
@@ -1839,7 +1877,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 ),
                 None => None,
             };
-            let out_bytes = impose_for_print(
+            let new = impose_for_print_checked(
                 &doc,
                 pages.as_deref(),
                 PrintOptions {
@@ -1855,6 +1893,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 },
             )
             .map_err(|e| e.to_string())?;
+            let out_bytes = noted(new);
             write_pdf_safely(&inputs, &out_path, &out_bytes)?;
             Ok(if booklet {
                 "Generated saddle-stitch booklet PDF".to_string()
