@@ -70,7 +70,15 @@ pub(crate) fn holds(ui: &ViewerWindow) -> bool {
         || !ui.window().is_visible()
 }
 
-/// The same, or the question was just answered. The next one, or the end of the window, comes at once.
+/// Whether the window was asked to close and is still on that way: it asks about changes or a
+/// print job, or a save or a print job has to end first. Quit from the Dock of macOS waits for it.
+pub fn is_closing(ui: &ViewerWindow) -> bool {
+    ui.global::<CloseQuestion>().get_open()
+        || ui.global::<Tabs>().get_saves_waiting() > 0
+        || crate::print_window::busy(ui)
+}
+
+/// [`holds`], or the question was just answered. The next one, or the end of the window, comes at once.
 pub(crate) fn settles(ui: &ViewerWindow) -> bool {
     holds(ui) || ui.global::<CloseQuestion>().get_settling()
 }

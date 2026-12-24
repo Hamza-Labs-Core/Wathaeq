@@ -6,12 +6,22 @@ mod common;
 use common::{
     click, find, key, on_ui_thread, picture, sample_form, settle, tabbed, type_text, wait_until,
 };
-use slint::{platform::Key, ComponentHandle, Model};
+use maktab_kit::print::{
+    session::{Config, Printers},
+    system::{JobOptions, Printer},
+    Cancel, Printout, Result as PrintResult, Setup, Source, Tell,
+};
+use slint::platform::{Key, WindowEvent};
+use slint::{ComponentHandle, Model};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use wathaeq_core::{Allowed, EditSession, Error, Limits, Protection, SaveMode};
 use wathaeq_slint::{
-    CloseAnswer, CloseQuestion, Forms, Markup, Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
+    is_closing, print::Paper, print_window, CloseAnswer, CloseQuestion, Forms, Markup, PrintState,
+    Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -407,6 +417,224 @@ fn the_end_of_the_session_keeps_a_locked_file_locked() {
         let opened = EditSession::from_recovery(&copy, None, Limits::attachment());
         assert!(matches!(opened, Err(Error::PasswordRequired)));
         assert!(EditSession::from_recovery(&copy, Some(&word), Limits::attachment()).is_ok());
+    });
+}
+
+/// A page to print. Something is found out about it once its job was asked for, unless `asked`
+/// is missing.
+struct Page {
+    pdf: Vec<u8>,
+    asked: Option<Arc<AtomicBool>>,
+}
+impl Source for Page {
+    fn build(&self, _: &Setup, _: &Cancel) -> PrintResult<Printout> {
+        Ok(Printout {
+            pdf: self.pdf.clone(),
+            sheets: vec![(595., 842.)],
+            partial: false,
+            notes: vec![],
+            paper_only: None,
+            sides: None,
+        })
+    }
+    fn look(&self, _: &Setup, _: usize, cancel: &Cancel, tell: &Tell<'_>) -> PrintResult<()> {
+        let Some(asked) = &self.asked else {
+            return Ok(());
+        };
+        while !asked.load(Ordering::SeqCst) {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tell(vec![("Something is missing.".into(), "ينقص شيء.".into())]);
+        Ok(())
+    }
+}
+
+/// Has done its job when the test says so. Nothing reaches a real printer.
+struct Office {
+    may_end: Arc<AtomicBool>,
+}
+impl Printers for Office {
+    fn list(&self) -> PrintResult<Vec<Printer>> {
+        Ok(vec![Printer {
+            name: "Office".into(),
+            title: "Office".into(),
+            default: true,
+            duplex: true,
+            color: true,
+        }])
+    }
+    fn print(&self, _: &Printout, _: &JobOptions, cancel: &Cancel) -> PrintResult<()> {
+        while !self.may_end.load(Ordering::SeqCst) {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
+/// Opens the print window and prints. The job runs until the test lets it end, or it is held back.
+fn print(ui: &ViewerWindow, held: bool) -> Arc<AtomicBool> {
+    let may_end = Arc::new(AtomicBool::new(false));
+    let asked = held.then(|| Arc::new(AtomicBool::new(false)));
+    let page = Page {
+        pdf: sample_form::bytes(false, 0),
+        asked: asked.clone(),
+    };
+    let hooks = print_window::Hooks {
+        printers: Arc::new(Office {
+            may_end: Arc::clone(&may_end),
+        }),
+        ..Default::default()
+    };
+    print_window::open(ui, Config::new(false, "a"), Arc::new(page), hooks);
+    let state = ui.global::<PrintState>();
+    wait_until("printer", || {
+        state.invoke_refresh();
+        state.get_can_print()
+    });
+    state.invoke_print();
+    assert!(state.get_printing());
+    if let Some(asked) = asked {
+        asked.store(true, Ordering::SeqCst);
+        wait_until("held job", || {
+            state.invoke_refresh();
+            !state.get_why_not_printed().is_empty()
+        });
+        assert!(!state.get_printing());
+    }
+    settle(ui.window());
+    may_end
+}
+
+/// The end of the session copies what is not saved and leaves the print window alone. Quit from
+/// the Dock goes the way of the close button: a job that runs is asked about first, and one that
+/// was held back makes room for the question about the changes.
+#[test]
+fn the_end_of_the_session_and_quit_while_something_is_printed() {
+    on_ui_thread(|| {
+        for held in [false, true] {
+            let folder = Folder::new(if held { "print-held" } else { "print" });
+            let path = folder.form("a.pdf");
+            let (ui, tabs, _) = folder.window(false, &[&path]);
+            fill(&ui, "Mona");
+            assert!(!is_closing(&ui));
+            let may_end = print(&ui, held);
+            let state = ui.global::<PrintState>();
+            let question = ui.global::<CloseQuestion>();
+            assert_eq!(is_closing(&ui), !held);
+
+            assert!(tabs.keep_for_shutdown(Duration::from_secs(60)));
+            assert_eq!(folder.copies().len(), 1);
+            settle(ui.window());
+            // The shutdown was called off. The window is as it was, and asks nothing.
+            assert!(state.get_open() && !state.get_asking() && !question.get_open());
+            assert_eq!(state.get_printing(), !held);
+            assert_eq!(state.get_why_not_printed().is_empty(), !held);
+
+            let close = || {
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                settle(ui.window());
+            };
+            close();
+            assert!(ui.window().is_visible() && is_closing(&ui));
+            if !held {
+                assert!(state.get_asking() && !question.get_open());
+                may_end.store(true, Ordering::SeqCst);
+                wait_until("end of the job", || {
+                    state.invoke_refresh();
+                    !state.get_open()
+                });
+                // Nobody asks any more, and the window stays.
+                assert!(ui.window().is_visible() && !is_closing(&ui));
+                close();
+            }
+            assert!(!state.get_open() && question.get_open() && is_closing(&ui));
+            question.invoke_answer(CloseAnswer::Cancel);
+            settle(ui.window());
+            assert!(!is_closing(&ui));
+            tabs.stop_at_once();
+            ui.hide().unwrap();
+
+            let (ui, tabs, _) = folder.window(false, &[]);
+            click(ui.window(), "Get them back");
+            settle(ui.window());
+            assert_eq!(place(&ui).1, "Mona");
+            tabs.finish();
+            ui.hide().unwrap();
+        }
+    });
+}
+
+/// The bar that offers the copies is under the print window, and is there again after it.
+#[test]
+fn the_offer_waits_behind_the_print_window() {
+    on_ui_thread(|| {
+        let folder = Folder::new("print-offer");
+        let (a, b) = (folder.form("a.pdf"), folder.form("b.pdf"));
+        folder.stopped(&a, "Mona");
+        let (ui, tabs, _) = folder.window(false, &[&b]);
+        assert!(find(ui.window(), "Get them back").is_some());
+        print(&ui, true);
+        assert!(asked(&ui) && find(ui.window(), "Get them back").is_none());
+        // Nothing is changed in this window, and the offered copy stays.
+        assert!(tabs.keep_for_shutdown(Duration::from_secs(60)));
+        assert_eq!(folder.copies().len(), 1);
+        ui.global::<PrintState>().invoke_close();
+        settle(ui.window());
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert_eq!(place(&ui).1, "Mona");
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+/// A file that comes back is printed with its changes, and only as its author allows.
+#[test]
+fn what_comes_back_is_printed_as_its_author_allows() {
+    on_ui_thread(|| {
+        let first_sheet = |tabs: &Rc<TabSet>| {
+            let session = tabs.session().unwrap();
+            let paper = Paper::new(&session.borrow(), 0);
+            let job = paper.build(&Setup::default(), &Cancel::default()).unwrap();
+            (paper.allowed(), job.paper_only, job.sheets[0])
+        };
+        for (print, copy) in [(false, true), (true, false)] {
+            let folder = Folder::new("print-rights");
+            let path = folder.0.join("a.pdf");
+            let allowed = Allowed {
+                print,
+                copy,
+                ..Allowed::default()
+            };
+            let bytes = sample_form::bytes(false, 0);
+            let mut edit = EditSession::open(bytes, Limits::attachment()).unwrap();
+            // It opens without a password.
+            let lock = Protection::new(&none(), &password(), allowed).unwrap();
+            edit.protect(Some(lock)).unwrap();
+            std::fs::write(&path, edit.save_bytes(SaveMode::Compact).unwrap()).unwrap();
+
+            let (ui, tabs, _) = folder.window(false, &[&path]);
+            let (_, _, (w, h)) = first_sheet(&tabs);
+            ui.invoke_organize_rotate(90);
+            settle(ui.window());
+            assert!(ui.get_dirty());
+            assert!(tabs.keep_for_shutdown(Duration::from_secs(60)));
+            tabs.stop_at_once();
+            ui.hide().unwrap();
+
+            let (ui, tabs, _) = folder.window(false, &[]);
+            click(ui.window(), "Get them back");
+            settle(ui.window());
+            let (may_print, paper_only, sheet) = first_sheet(&tabs);
+            assert_eq!(may_print, print);
+            let why = paper_only.unwrap().0;
+            assert_eq!(why.contains("author"), !copy, "{why}");
+            assert_eq!(sheet, (h, w));
+            tabs.finish();
+            ui.hide().unwrap();
+        }
     });
 }
 

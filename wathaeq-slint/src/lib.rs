@@ -40,6 +40,7 @@ mod smaller;
 mod tabs;
 mod waiting;
 mod writing;
+pub use close::is_closing;
 pub use data::data_folder;
 use exports::ExportFlightGuard;
 pub mod drives;

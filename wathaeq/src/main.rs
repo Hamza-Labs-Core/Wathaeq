@@ -69,7 +69,7 @@ use wathaeq_slint::update::{
 };
 use wathaeq_slint::drives::{self, InUse};
 use wathaeq_slint::{
-    after_update, save_target, window_with_tabs, ExportQuestion, ExportTarget, Session, TabSet, Tabs, ViewerWindow,
+    after_update, save_target, window_with_tabs, ExportQuestion, ExportTarget, Session, TabSet, ViewerWindow,
 };
 
 /// The name of the app, for the title of a message box.
@@ -2207,7 +2207,7 @@ fn show(win: &ViewerWindow, tabs: &Rc<TabSet>) -> ExitCode {
                 .upgrade()
                 .is_none_or(|tabs| tabs.keep_for_shutdown(left))
         },
-        |win| win.get_unsaved_open() || win.global::<Tabs>().get_saves_waiting() > 0,
+        wathaeq_slint::is_closing,
     );
     let ran = win.run();
     tabs.finish();
