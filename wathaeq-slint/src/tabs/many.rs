@@ -2,7 +2,7 @@
 //! Several files chosen at once. All their drives are asked together, so the window waits once.
 
 use super::disk::{self, SOON};
-use super::TabSet;
+use super::{TabSet, Wanted};
 use crate::files::{about, not_a_document};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -42,12 +42,18 @@ impl TabSet {
         }
         self.stop_waiting();
         let ask = self.ask.borrow().clone();
+        // One that is open and was read is not asked for again.
+        let is_new = |path: &Path| {
+            let tab = self.find(path, None);
+            tab.is_none_or(|i| self.waiting(i).is_some())
+        };
+        let paths: Vec<_> = paths.into_iter().map(|p| (is_new(&p), p)).collect();
+        let new = paths.iter().filter(|(new, _)| *new);
+        let mut answers = disk::start_all(&ask, new.map(|(_, p)| p.as_path())).into_iter();
         let asked: Vec<_> = paths
             .into_iter()
-            .map(|path| {
-                let tab = self.find(&path, None);
-                let read = tab.is_some_and(|i| self.waiting(i).is_none());
-                let answer = (!read).then(|| disk::start(&ask, &path));
+            .map(|(new, path)| {
+                let answer = if new { answers.next() } else { None };
                 (path, answer)
             })
             .collect();
@@ -71,21 +77,16 @@ impl TabSet {
                 None => slow.push((n + 1 == count, path, answer)),
             }
         }
-        // Showing a file takes both texts away.
+        // Showing a file takes it away.
         let said = failed.text();
         if !said.is_empty() {
             win.set_error_text(said.into());
         }
         for (last, path, answer) in slow {
-            if last {
-                self.say_opening(&path);
-            }
             let turn = if last { self.turn.get() } else { NOBODY };
-            let (set, failed) = (Rc::downgrade(self), failed.clone());
-            disk::later(answer, move |answer| {
-                Self::deliver(set, turn, answer, move |set, answer, chosen| {
-                    set.open_late(path, answer, chosen, &failed);
-                });
+            let (file, failed) = (path.clone(), failed.clone());
+            self.wait_for(&file, answer, turn, move |set, answer, wanted| {
+                set.open_late(path, answer, wanted == Wanted::Now, &failed);
             });
         }
     }
@@ -108,9 +109,12 @@ impl TabSet {
         if let Err(err) = opened {
             failed.add(&path, err, win.get_rtl());
             win.set_error_text(failed.text().into());
-        } else if !known.is_empty() && before == known && win.get_error_text().is_empty() {
+        } else if !known.is_empty()
+            && before.starts_with(known.as_str())
+            && win.get_error_text().is_empty()
+        {
             // This file took the text about the others away.
-            win.set_error_text(known.into());
+            win.set_error_text(before);
         }
     }
 }

@@ -28,6 +28,7 @@ import { RecentList } from "recent.slint";
 import { AttachmentEntry, AttachedPane } from "attached.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
+import { Waiting, WaitingBar } from "waiting.slint";
 import { RedactBar, RedactMark, RedactReport, Redacting } from "redact.slint";
 import { Bookmarks, OutlineEntry, OutlinePane } from "bookmarks.slint";
 import { Places, PageBox } from "places.slint";
@@ -1820,6 +1821,8 @@ export component WathaeqViewer inherits Rectangle {
                 }
             }
         }
+
+        if Waiting.text != "": WaitingBar { }
 
         // Error banner (when opening or rendering fails)
         if root.error-text != "": Rectangle {

@@ -37,6 +37,7 @@ mod shared;
 mod sign;
 mod smaller;
 mod tabs;
+mod waiting;
 mod writing;
 pub use data::data_folder;
 pub mod drives;
@@ -443,6 +444,10 @@ pub struct Session {
     late_save: Option<std::rc::Weak<save_as::LateSave>>,
     /// Adds files after their drive has answered, while a window shows it.
     take_in: Option<std::rc::Weak<adding::TakeIn>>,
+    /// Files that were chosen and are not here yet.
+    coming: adding::Coming,
+    /// The last change, when all it did was to add pages.
+    added: Option<adding::Added>,
     title: String,
     options: RenderOptions,
     paper: i32,
@@ -543,6 +548,8 @@ impl Session {
             save_place: None,
             late_save: None,
             take_in: None,
+            coming: adding::Coming::default(),
+            added: None,
             title,
             options: RenderOptions::default(),
             paper: 0,
@@ -595,7 +602,12 @@ impl Session {
             self.selection_anchor = None;
             return Ok(true);
         }
-        self.marked.pages_changed();
+        let added = self.added.take().filter(|added| added.revision == rev);
+        self.coming.pages_changed(added.as_ref());
+        match added {
+            Some(added) => self.marked.pages_added(added.at, added.count),
+            None => self.marked.pages_changed(),
+        }
         self.page_cache.clear();
         self.thumb_cache.clear();
         self.partial_pages.clear();
@@ -3988,14 +4000,19 @@ fn bind_session(
     let take_in: Rc<adding::TakeIn> = {
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
-        Rc::new(move |w: &ViewerWindow, adding: adding::Adding, read: adding::Read| {
-            if adding.at.is_some() && !writing::make_way(w) {
+        Rc::new(move |w: &ViewerWindow, adding: &adding::Adding, read: adding::Read| {
+            if adding.to.get() != adding::Target::MergeList && !adding::make_way(w) {
                 return;
             }
             let mut s = state.borrow_mut();
-            let res = read.and_then(|items| match adding.at {
-                Some(at) => s.insert_files(items, at).map(Some),
-                None => s.queue_files(items).map(|()| None),
+            let res = read.and_then(|items| match adding.to.get() {
+                adding::Target::Page(at) => {
+                    let at = at.min(s.edit.page_count());
+                    s.add_pages(at, adding.number, |s| s.insert_files(items, at))
+                        .map(Some)
+                }
+                adding::Target::MergeList => s.queue_files(items).map(|()| None),
+                adding::Target::Lost | adding::Target::Closed => Err(adding::pages_changed(w.get_rtl()).into()),
             });
             match res {
                 Ok(inserted) => {
@@ -4009,9 +4026,13 @@ fn bind_session(
                     }
                     w.set_error_text("".into());
                     if let Some(n) = inserted {
+                        let marked = s.has_marks_to_black_out();
                         refresh(w, &mut s);
-                        let rtl_now = w.get_rtl();
-                        w.set_status(crate::plural::format_inserted_pages(n, rtl_now).into());
+                        // Otherwise the window says that the marks are gone.
+                        if marked == s.has_marks_to_black_out() {
+                            let said = crate::plural::format_inserted_pages(n, w.get_rtl());
+                            w.set_status(said.into());
+                        }
                     } else {
                         sync_organizer_ui(w, &s);
                     }
@@ -4024,6 +4045,7 @@ fn bind_session(
         })
     };
     state.borrow_mut().take_in = Some(Rc::downgrade(&take_in));
+    waiting::bind(win);
     // Read the chosen files for a place in front of a page, or for the merge list (-1).
     let add_files = {
         let state = Rc::clone(&state);
@@ -4035,7 +4057,7 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) || paths.is_empty() {
                 return;
             }
-            if at >= 0 && !writing::make_way(&w) {
+            if at >= 0 && !adding::make_way(&w) {
                 return;
             }
             if let Err(err) = files::one_range(&paths, range, w.get_rtl()) {
@@ -4043,12 +4065,9 @@ fn bind_session(
                 w.set_error_text(err.into());
                 return;
             }
-            let adding = adding::Adding {
-                paths,
-                range: range.clone(),
-                at: usize::try_from(at).ok(),
-            };
-            adding::start(&w, &state, &installing, take_in.as_ref(), adding);
+            let to = usize::try_from(at).map_or(adding::Target::MergeList, adding::Target::Page);
+            let files = (paths, range.clone(), to);
+            adding::start(&w, &state, &installing, take_in.as_ref(), files);
         })
     };
     {
@@ -4120,14 +4139,18 @@ fn bind_session(
             }
             let mut s = state.borrow_mut();
             let at = s.edit.page_count();
-            let res = s.merge_queue_apply(at);
+            // After everything that was chosen for the same place.
+            let res = s.add_pages(at, u64::MAX, |s| s.merge_queue_apply(at));
             if let Some(w) = weak.upgrade() {
                 match res {
                     Ok(n) => {
                         w.set_error_text("".into());
+                        let marked = s.has_marks_to_black_out();
                         refresh(&w, &mut s);
-                        let rtl_now = w.get_rtl();
-                        w.set_status(crate::plural::format_merged_pages(n, rtl_now).into());
+                        if marked == s.has_marks_to_black_out() {
+                            let said = crate::plural::format_merged_pages(n, w.get_rtl());
+                            w.set_status(said.into());
+                        }
                     }
                     Err(err) => {
                         sync_organizer_ui(&w, &s);

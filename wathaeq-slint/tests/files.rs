@@ -18,8 +18,8 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::drives::silence;
 use wathaeq_slint::{
-    Attached, CloseQuestion, Comparing, DriveAnswer, Dropping, Markup, Protecting, RecentFiles, TabSet, Tabs,
-    ViewerWindow, Writing,
+    Attached, Bookmarks, CloseQuestion, Comparing, DriveAnswer, Dropping, Markup, Protecting,
+    RecentFiles, TabSet, Tabs, ViewerWindow, Waiting, Writing,
 };
 #[cfg(feature = "winit")]
 use wathaeq_slint::Typing;
@@ -306,6 +306,17 @@ fn files_dropped_on_a_comparison_end_it_and_open_as_tabs() {
     });
 }
 
+/// The line about files whose drive has not answered.
+fn waiting(ui: &ViewerWindow) -> String {
+    ui.global::<Waiting>().get_text().into()
+}
+
+/// Let the window go on for a while in which nothing may happen.
+fn pass(time: u64) {
+    let start = Instant::now();
+    wait_until("time", || start.elapsed() > Duration::from_millis(time));
+}
+
 /// Files whose names begin with "Slow" are on a drive that answers once this is set.
 fn slow_drive(tabs: &TabSet) -> Arc<AtomicBool> {
     let awake = Arc::<AtomicBool>::default();
@@ -344,7 +355,7 @@ fn several_files_of_a_slow_drive_hold_up_the_window_once() {
             assert!(start.elapsed() < Duration::from_millis(1500));
             assert_eq!(titles(&ui), ["Near.pdf"]);
             assert!(ui.get_error_text().contains("Broken.pdf"));
-            assert!(ui.get_status().contains("Slow7.pdf"));
+            assert!(waiting(&ui).contains('8'), "{}", waiting(&ui));
 
             awake.store(true, Ordering::SeqCst);
             wait_until("tabs", || titles(&ui).len() == 9);
@@ -353,7 +364,7 @@ fn several_files_of_a_slow_drive_hold_up_the_window_once() {
             assert_eq!(titles(&ui)[current], "Slow7.pdf");
             // The broken one is still named.
             assert!(ui.get_error_text().contains("Broken.pdf"));
-            assert_eq!(ui.get_status(), "");
+            assert_eq!(waiting(&ui), "");
         }
     });
 }
@@ -391,7 +402,7 @@ fn a_slow_file_does_not_show_over_a_question_that_was_asked_meanwhile() {
                 wait_until("tabs", || titles(&ui).len() == 1 + count);
                 assert!(asks(&ui, which), "{which}");
                 assert_eq!(ui.global::<Tabs>().get_current(), 0);
-                assert_eq!(ui.get_status(), "");
+                assert_eq!(waiting(&ui), "");
                 ask(&ui, which, false);
                 assert_eq!(words(&ui), ["near"]);
                 tabs.select(1);
@@ -439,7 +450,7 @@ fn files_of_a_slow_drive_go_between_the_pages_once_it_answers() {
             let start = Instant::now();
             tabs.drag(Drag::Dropped(slow.to_vec(), there));
             assert!(start.elapsed() < Duration::from_millis(1500));
-            assert!(ui.get_status().contains("a.pdf"));
+            assert!(waiting(&ui).contains("2 files"), "{}", waiting(&ui));
         };
         let undo = || {
             ui.invoke_organize_undo();
@@ -455,7 +466,7 @@ fn files_of_a_slow_drive_go_between_the_pages_once_it_answers() {
         wait_until("pages", || ui.get_pages() == 4);
         assert_eq!(words(&ui), all);
         assert_eq!(ui.get_error_text(), "");
-        assert!(!ui.get_status().contains("a.pdf"));
+        assert_eq!(waiting(&ui), "");
         undo();
 
         // A question has to be answered first.
@@ -463,24 +474,54 @@ fn files_of_a_slow_drive_go_between_the_pages_once_it_answers() {
         drop_slow();
         ui.global::<CloseQuestion>().set_open(true);
         drop(gone);
-        let start = Instant::now();
-        wait_until("time", || start.elapsed() > Duration::from_millis(900));
+        pass(600);
         assert_eq!(ui.get_pages(), 2);
+        assert!(waiting(&ui).contains("ready"));
         ui.global::<CloseQuestion>().set_open(false);
         wait_until("pages after the question", || ui.get_pages() == 4);
+        undo();
+
+        // Behind a comparison they wait too.
+        let gone = silence(&far);
+        drop_slow();
+        ui.global::<Comparing>().set_open(true);
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 2);
+        ui.global::<Comparing>().set_open(false);
+        wait_until("pages after the comparison", || ui.get_pages() == 4);
+        undo();
+
+        // Others come first, and the place moves along with its page.
+        let gone = silence(&far);
+        drop_slow();
+        tabs.add_files(vec![near.clone()], "", Some(0));
+        assert_eq!(ui.get_pages(), 3);
+        // The same place: what was chosen first stays first.
+        tabs.add_files(vec![near.clone()], "", Some(2));
+        // The same files again count once.
+        tabs.add_files(slow.to_vec(), "", Some(2));
+        assert!(waiting(&ui).contains("2 files"), "{}", waiting(&ui));
+        drop(gone);
+        wait_until("both", || ui.get_pages() == 6);
+        pass(300);
+        let both = ["near", "one", "first", "second", "near", "two"];
+        assert_eq!(words(&ui), both);
+        ui.invoke_organize_undo();
+        ui.invoke_organize_undo();
         undo();
 
         // The pages are others by now, so nobody knows where these would go.
         let gone = silence(&far);
         drop_slow();
         tabs.add_files(vec![near.clone()], "", Some(0));
-        assert_eq!(ui.get_pages(), 3);
+        ui.invoke_organize_undo();
+        assert_eq!(ui.get_pages(), 2);
         drop(gone);
         wait_until("line", || {
             ui.get_error_text().contains("the document changed")
         });
-        assert_eq!(words(&ui), ["near", "one", "two"]);
-        undo();
+        assert_eq!(words(&ui), ["one", "two"]);
 
         // The merge list takes them all the same.
         let gone = silence(&far);
@@ -497,7 +538,11 @@ fn files_of_a_slow_drive_go_between_the_pages_once_it_answers() {
         let gone = silence(&far);
         drop_slow();
         tabs.select(1);
+        // The line stays, whatever shows.
+        ui.set_status("Something else".into());
+        assert!(waiting(&ui).contains("2 files"));
         tabs.select(0);
+        assert!(waiting(&ui).contains("2 files"));
         drop(gone);
         wait_until("pages after coming back", || ui.get_pages() == 4);
         undo();
@@ -513,6 +558,134 @@ fn files_of_a_slow_drive_go_between_the_pages_once_it_answers() {
         assert_eq!(words(&ui), ["near"]);
         tabs.select(0);
         assert_eq!(words(&ui), ["one", "two"]);
+    });
+}
+
+#[test]
+fn a_wait_can_be_cancelled_and_comes_to_an_end() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let folder = Folder::new(if rtl { "end-ar" } else { "end" });
+            let far = folder.0.join("far");
+            std::fs::create_dir(&far).unwrap();
+            let slow = folder.pdf("far/a.pdf", &["slow"]);
+            let (ui, tabs) = grid(&folder, rtl, &["one", "two"]);
+
+            let gone = silence(&far);
+            tabs.add_files(vec![slow.clone()], "", Some(1));
+            settle(ui.window());
+            assert!(waiting(&ui).contains("a.pdf"));
+            click(ui.window(), if rtl { "إلغاء" } else { "Cancel" });
+            assert_eq!(waiting(&ui), "");
+            drop(gone);
+            pass(500);
+            assert_eq!((ui.get_pages(), ui.get_error_text()), (2, "".into()));
+
+            // The drive never answers. What it says later is not wanted any more.
+            let gone = silence(&far);
+            tabs.add_files(vec![slow.clone()], "", Some(1));
+            tabs.add_files(vec![slow.clone()], "", None);
+            wait_until("end of the wait", || waiting(&ui).is_empty());
+            let said = ui.get_error_text();
+            assert!(said.contains(if rtl { "لا يستجيب" } else { "does not answer" }), "{said}");
+            drop(gone);
+            pass(500);
+            assert_eq!(ui.get_pages(), 2);
+            assert_eq!(ui.get_merge_sources().row_count(), 0);
+            ui.set_error_text("".into());
+
+            // The same for a file that opens.
+            let awake = slow_drive(&tabs);
+            let file = folder.pdf("Slow.pdf", &["slow"]);
+            tabs.open(file.clone());
+            assert!(waiting(&ui).contains("Slow.pdf"));
+            ui.global::<Waiting>().invoke_cancel();
+            assert_eq!(waiting(&ui), "");
+            tabs.open(file);
+            wait_until("end of the second wait", || waiting(&ui).is_empty());
+            assert!(ui.get_error_text().contains("Slow.pdf"));
+            awake.store(true, Ordering::SeqCst);
+            pass(500);
+            assert_eq!(titles(&ui), ["Book.pdf"]);
+
+            // A document that is closed misses nothing.
+            ui.set_error_text("".into());
+            let gone = silence(&far);
+            tabs.add_files(vec![slow], "", Some(1));
+            tabs.close(0);
+            wait_until("closed document", || waiting(&ui).is_empty());
+            drop(gone);
+            pass(300);
+            assert_eq!(ui.get_error_text(), "");
+        }
+    });
+}
+
+#[test]
+fn pages_come_after_what_is_being_written() {
+    on_ui_thread(|| {
+        let folder = Folder::new("written");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = folder.pdf("far/a.pdf", &["slow"]);
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(folder.pdf("Book.pdf", &["one", "two"]));
+        ui.global::<Markup>().set_open(true);
+        settle(ui.window());
+
+        // Words on the page.
+        let gone = silence(&far);
+        tabs.add_files(vec![slow.clone()], "", Some(1));
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(0, 50., 100.);
+        typing.set_draft("Hal".into());
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 2);
+        assert!(typing.get_open() && typing.get_draft() == "Hal");
+        assert!(waiting(&ui).contains("ready"));
+        typing.set_draft("Half".into());
+        typing.invoke_finish(false);
+        wait_until("page after the words", || ui.get_pages() == 3);
+        assert_eq!(ui.get_error_text(), "");
+        ui.invoke_organize_undo();
+        settle(ui.window());
+
+        // The name of a title.
+        let gone = silence(&far);
+        tabs.add_files(vec![slow], "", Some(1));
+        let titles = ui.global::<Bookmarks>();
+        titles.invoke_add(0, 0.0);
+        titles.set_draft("Chap".into());
+        assert!(titles.get_editing() >= 0);
+        drop(gone);
+        pass(600);
+        assert_eq!(ui.get_pages(), 2);
+        assert!(titles.get_editing() >= 0 && titles.get_draft() == "Chap");
+        titles.set_draft("Chapter".into());
+        titles.invoke_settle(true);
+        wait_until("page after the name", || ui.get_pages() == 3);
+    });
+}
+
+#[test]
+fn a_tab_that_was_clicked_shows_after_the_comparison() {
+    on_ui_thread(|| {
+        let folder = Folder::new("clicked");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(folder.pdf("Near.pdf", &["near"]));
+        let awake = slow_drive(&tabs);
+        tabs.restore(vec![folder.pdf("Slow.pdf", &["slow"])], 0);
+        tabs.select(1);
+        assert!(waiting(&ui).contains("Slow.pdf"));
+        ui.global::<Comparing>().set_open(true);
+        awake.store(true, Ordering::SeqCst);
+        pass(600);
+        assert!(ui.global::<Comparing>().get_open());
+        assert_eq!(ui.global::<Tabs>().get_current(), 0);
+        ui.global::<Comparing>().set_open(false);
+        wait_until("tab", || ui.global::<Tabs>().get_current() == 1);
+        assert_eq!(words(&ui), ["slow"]);
     });
 }
 

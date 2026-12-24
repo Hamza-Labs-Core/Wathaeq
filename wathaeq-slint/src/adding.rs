@@ -5,44 +5,113 @@
 use crate::{
     drives,
     files::{about, asking},
-    tabs::{opening, SOON},
-    Comparing, MergeQueueItem, Session, ViewerWindow, Writing,
+    tabs::SOON,
+    waiting::{self, Answer, Wait},
+    Bookmarks, Forms, MergeQueueItem, Session, Typing, ViewerWindow, Writing,
 };
 use slint::{ComponentHandle, SharedString, Timer};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
+    mpsc::{self, RecvTimeoutError},
     Arc,
 };
 use std::time::Duration;
 use wathaeq_core::{Error, Limits};
 
+/// Where files go.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Target {
+    MergeList,
+    /// In front of this page.
+    Page(usize),
+    /// The pages changed, so the place is not known any more.
+    Lost,
+    /// The document was closed, so nothing is missing.
+    Closed,
+}
+
+/// Files that were chosen for a document and are not there yet.
 pub(crate) struct Adding {
     pub paths: Vec<PathBuf>,
     pub range: SharedString,
-    /// In front of this page, or on the merge list.
-    pub at: Option<usize>,
+    pub to: Cell<Target>,
+    /// Higher for files that were chosen later.
+    pub number: u64,
+}
+
+/// Pages that came into a document.
+pub(crate) struct Added {
+    /// The document right after that.
+    pub revision: u64,
+    pub at: usize,
+    pub count: usize,
+    pub number: u64,
+}
+
+/// What still comes into a document.
+#[derive(Default)]
+pub(crate) struct Coming {
+    all: Vec<Weak<Adding>>,
+    last: u64,
+}
+
+impl Coming {
+    fn iter(&self) -> impl Iterator<Item = Rc<Adding>> + '_ {
+        self.all.iter().filter_map(Weak::upgrade)
+    }
+
+    /// The same files that go to the same place count once.
+    fn add(&mut self, paths: Vec<PathBuf>, range: SharedString, to: Target) -> Option<Rc<Adding>> {
+        self.all.retain(|adding| adding.strong_count() > 0);
+        if self
+            .iter()
+            .any(|a| a.paths == paths && a.range == range && a.to.get() == to)
+        {
+            return None;
+        }
+        self.last += 1;
+        let adding = Rc::new(Adding {
+            paths,
+            range,
+            to: Cell::new(to),
+            number: self.last,
+        });
+        self.all.push(Rc::downgrade(&adding));
+        Some(adding)
+    }
+
+    /// The document goes, and its files with it.
+    pub(crate) fn close(&self) {
+        self.iter().for_each(|adding| adding.to.set(Target::Closed));
+    }
+
+    /// Each place moves along with its page. At the same place, files stay in the order in which
+    /// they were chosen, whichever drive answers first.
+    pub(crate) fn pages_changed(&self, added: Option<&Added>) {
+        for adding in self.iter() {
+            let Target::Page(at) = adding.to.get() else {
+                continue;
+            };
+            adding.to.set(match added {
+                None => Target::Lost,
+                Some(new) if at > new.at || at == new.at && adding.number > new.number => {
+                    Target::Page(at + new.count)
+                }
+                Some(_) => Target::Page(at),
+            });
+        }
+    }
 }
 
 pub(crate) type Read = Result<Vec<MergeQueueItem>, String>;
 /// Puts what was read in its place, in the window that shows the document.
-pub(crate) type TakeIn = dyn Fn(&ViewerWindow, Adding, Read);
+pub(crate) type TakeIn = dyn Fn(&ViewerWindow, &Adding, Read);
 
-struct Waiting {
-    win: slint::Weak<ViewerWindow>,
-    session: Weak<RefCell<Session>>,
-    installing: Arc<AtomicBool>,
-    /// The state of the document when the files were chosen.
-    revision: u64,
-    said: SharedString,
-    adding: Adding,
-}
-
-/// Read every file, or say which one cannot be read.
-fn read(paths: &[PathBuf], range: &str, limits: Limits) -> Read {
+/// Read every file, or say which one cannot be read. `reading` is true while a drive answers.
+fn read(paths: &[PathBuf], range: &str, limits: Limits, reading: &AtomicBool) -> Read {
     let said = |path: &Path, err: Error| match paths {
         [_] => err.to_string(),
         _ => about(path, err),
@@ -52,8 +121,10 @@ fn read(paths: &[PathBuf], range: &str, limits: Limits) -> Read {
     let mut total = 0_usize;
     let mut items = Vec::new();
     for path in paths {
+        reading.store(false, Ordering::SeqCst);
         // Reading the file says what is wrong with it.
         let _ = drives::at(path);
+        reading.store(true, Ordering::SeqCst);
         let item = MergeQueueItem::read(path, range, limits).map_err(|err| said(path, err))?;
         total = total.saturating_add(item.bytes.len());
         if total > most {
@@ -74,118 +145,195 @@ fn not_read(rtl: bool) -> Read {
     .into())
 }
 
+/// Said when the place is gone.
+pub(crate) fn pages_changed(rtl: bool) -> &'static str {
+    if rtl {
+        "لم يُضف شيء لأن المستند تغيّر قبل أن يستجيب القرص. أضف الملفات من جديد."
+    } else {
+        "Nothing was added, because the document changed before the drive answered. Add the files again."
+    }
+}
+
+/// Finish what is being typed on a page before others come. When that is not possible, the window
+/// says what is wrong with the words, and this says what became of the files.
+pub(crate) fn make_way(win: &ViewerWindow) -> bool {
+    let free = crate::writing::make_way(win);
+    if !free {
+        win.set_status(
+            if win.get_rtl() {
+                "لم تُضف الملفات. أنهِ النص الذي تكتبه على الصفحة أولًا."
+            } else {
+                "The files were not added. Finish the text on the page first."
+            }
+            .into(),
+        );
+    }
+    free
+}
+
 /// Read the files and hand them to `take_in`, at once when their drive answers soon.
 pub(crate) fn start(
     win: &ViewerWindow,
     state: &Rc<RefCell<Session>>,
     installing: &Arc<AtomicBool>,
     take_in: &TakeIn,
-    adding: Adding,
+    (paths, range, to): (Vec<PathBuf>, SharedString, Target),
 ) {
-    let (limits, revision) = {
-        let session = state.borrow();
-        (session.edit.limits(), session.edit.revision())
+    let (limits, adding) = {
+        let mut session = state.borrow_mut();
+        let limits = session.edit.limits();
+        (limits, session.coming.add(paths, range, to))
     };
-    let (tx, answer) = mpsc::channel();
+    // They are waited for already, and the window says so.
+    let Some(adding) = adding else { return };
+    let (tx, from) = mpsc::channel();
     let (paths, range) = (adding.paths.clone(), adding.range.to_string());
+    let reading = Arc::<AtomicBool>::default();
+    let sign = Arc::clone(&reading);
     // Without a thread nothing is sent, and then the files could not be read.
     let _ = std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(read(&paths, &range, limits));
+        let _ = tx.send(read(&paths, &range, limits, &sign));
     });
-    match answer.recv_timeout(SOON) {
-        Ok(read) => return take_in(win, adding, read),
-        Err(RecvTimeoutError::Disconnected) => {
-            return take_in(win, adding, not_read(win.get_rtl()));
-        }
+    let lost = not_read(win.get_rtl());
+    match from.recv_timeout(SOON) {
+        Ok(read) => return take_in(win, &adding, read),
+        Err(RecvTimeoutError::Disconnected) => return take_in(win, &adding, lost),
         Err(RecvTimeoutError::Timeout) => {}
     }
-    let first = adding.paths.first().map_or(Path::new(""), PathBuf::as_path);
-    let said = SharedString::from(opening(first, win.get_rtl()));
-    win.set_status(said.clone());
-    let waiting = Waiting {
-        win: win.as_weak(),
-        session: Rc::downgrade(state),
-        installing: Arc::clone(installing),
-        revision,
-        said,
-        adding,
+    let session = Rc::downgrade(state);
+    let closed = Rc::clone(&adding);
+    let installing = Arc::clone(installing);
+    let answer = Answer {
+        from,
+        lost,
+        reading,
     };
-    later(waiting, answer);
-}
-
-fn later(waiting: Waiting, answer: Receiver<Read>) {
-    Timer::single_shot(Duration::from_millis(50), move || {
-        let Some(win) = waiting.win.upgrade() else {
-            return;
-        };
-        match answer.try_recv() {
-            Ok(read) => came(waiting, read),
-            Err(TryRecvError::Empty) => later(waiting, answer),
-            Err(TryRecvError::Disconnected) => came(waiting, not_read(win.get_rtl())),
-        }
-    });
+    waiting::start(
+        win,
+        adding.paths.clone(),
+        answer,
+        move || closed.to.get() == Target::Closed,
+        move |wait, read| came(Rc::clone(wait), session, installing, adding, read),
+    );
 }
 
 enum Now {
     Add(Rc<TakeIn>),
-    /// Something has to be answered first.
+    /// Something else comes first.
     Wait,
-    /// The document does not show any more.
-    Gone,
-    /// Its pages can be others by now.
-    Changed,
+    Drop,
+    Refuse(&'static str),
 }
 
-fn now(win: &ViewerWindow, waiting: &Waiting) -> Now {
+/// Someone is writing something that would be cut off when the pages change.
+fn is_writing(win: &ViewerWindow) -> bool {
+    win.global::<Writing>().get_open()
+        || win.global::<Bookmarks>().get_editing() >= 0
+        || win.global::<Forms>().get_focused() >= 0
+        // The text of a comment.
+        || win.global::<Typing>().get_place() == 2
+}
+
+fn now(
+    win: &ViewerWindow,
+    session: &Weak<RefCell<Session>>,
+    installing: &AtomicBool,
+    to: Target,
+) -> Now {
     // An update that is being installed can fail, and then everything goes on.
-    if waiting.installing.load(Ordering::SeqCst) {
+    if installing.load(Ordering::SeqCst) {
         return Now::Wait;
     }
-    let Some(session) = waiting.session.upgrade() else {
-        return Now::Gone;
+    let Some(session) = session.upgrade() else {
+        return Now::Drop;
     };
     let session = session.borrow();
+    let rtl = win.get_rtl();
     // Only there while the document is showing.
     let Some(take_in) = session.take_in.as_ref().and_then(Weak::upgrade) else {
-        return Now::Gone;
+        return Now::Refuse(if rtl {
+            "لم يُضف شيء لأن المستند لم يعد معروضًا عندما استجاب القرص. ارجع إليه وأضف الملفات من جديد."
+        } else {
+            "Nothing was added, because the document was no longer showing when the drive answered. Go back to it and add the files again."
+        });
     };
-    // The merge list changes no page.
-    if waiting.adding.at.is_none() {
-        return Now::Add(take_in);
+    match to {
+        // It changes no page.
+        Target::MergeList => return Now::Add(take_in),
+        Target::Lost => return Now::Refuse(pages_changed(rtl)),
+        Target::Closed => return Now::Drop,
+        Target::Page(_) => {}
     }
-    if win.global::<Comparing>().get_open() {
-        return Now::Gone;
+    if session.has_marks_to_black_out() {
+        return Now::Refuse(if rtl {
+            "لم يُضف شيء لأن في المستند مواضع محددة للحجب. احجبها أو أزل تحديدها، ثم أضف الملفات من جديد."
+        } else {
+            "Nothing was added, because places are marked to black out. Black them out or clear the marks, then add the files again."
+        });
     }
-    if asking(win) {
+    if asking(win) || is_writing(win) {
         return Now::Wait;
-    }
-    // Nobody is interrupted in the middle of a word.
-    if session.edit.revision() != waiting.revision || win.global::<Writing>().get_open() {
-        return Now::Changed;
     }
     Now::Add(take_in)
 }
 
-/// The files were read after a while. They are added when the same document still shows and is as
-/// it was.
-fn came(waiting: Waiting, read: Read) {
-    let Some(win) = waiting.win.upgrade() else {
+/// The files were read after a while. They are added when the same document still shows and their
+/// place is known.
+fn came(
+    wait: Rc<Wait>,
+    session: Weak<RefCell<Session>>,
+    installing: Arc<AtomicBool>,
+    adding: Rc<Adding>,
+    read: Read,
+) {
+    let Some(win) = wait.window().filter(|_| !wait.is_over()) else {
         return;
     };
-    let now = now(&win, &waiting);
+    let now = now(&win, &session, &installing, adding.to.get());
     if let Now::Wait = now {
-        let again = move || came(waiting, read);
+        wait.hold();
+        let again = move || came(wait, session, installing, adding, read);
         return Timer::single_shot(Duration::from_millis(200), again);
     }
-    if win.get_status() == waiting.said {
-        win.set_status("".into());
+    wait.stop();
+    match now {
+        Now::Add(take_in) => take_in(&win, &adding, read),
+        Now::Refuse(why) => win.set_error_text(why.into()),
+        Now::Wait | Now::Drop => {}
     }
-    let said = match (now, win.get_rtl()) {
-        (Now::Add(take_in), _) => return take_in(&win, waiting.adding, read),
-        (Now::Changed, false) => "Nothing was added, because the document changed before the drive answered. Add the files again.",
-        (Now::Changed, true) => "لم يُضف شيء لأن المستند تغيّر قبل أن يستجيب القرص. أضف الملفات من جديد.",
-        (_, false) => "Nothing was added, because the document was no longer showing when the drive answered. Go back to it and add the files again.",
-        (_, true) => "لم يُضف شيء لأن المستند لم يعد معروضًا عندما استجاب القرص. ارجع إليه وأضف الملفات من جديد.",
-    };
-    win.set_error_text(said.into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_move_with_their_pages_and_files_keep_their_order() {
+        let mut coming = Coming::default();
+        let mut add = |name: &str, to| coming.add(vec![name.into()], "".into(), to);
+        let first = add("a.pdf", Target::Page(2)).unwrap();
+        assert!(add("a.pdf", Target::Page(2)).is_none(), "the same again");
+        let second = add("b.pdf", Target::Page(2)).unwrap();
+        let before = add("c.pdf", Target::Page(1)).unwrap();
+        let list = add("a.pdf", Target::MergeList).unwrap();
+        // The second one comes first, with three pages.
+        let new = Added {
+            revision: 0,
+            at: 2,
+            count: 3,
+            number: second.number,
+        };
+        coming.pages_changed(Some(&new));
+        assert!(first.to.get() == Target::Page(2) && before.to.get() == Target::Page(1));
+        let new = Added {
+            number: first.number,
+            count: 1,
+            ..new
+        };
+        second.to.set(Target::Page(2));
+        coming.pages_changed(Some(&new));
+        assert!(second.to.get() == Target::Page(3));
+        coming.pages_changed(None);
+        assert!(first.to.get() == Target::Lost && list.to.get() == Target::MergeList);
+    }
 }

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{Allowed, Document, EditSession, Limits, Protection, SaveMode};
+use wathaeq_slint::drives::silence;
 use wathaeq_slint::{Bookmarks, Markup, PartsWriter, Redacting, TabSet, ViewerWindow};
 
 /// Writes the copy beside the file, as the app does.
@@ -235,6 +236,57 @@ fn marks_leave_when_the_pages_change() {
             ui.get_error_text()
         );
         assert!(!folder.0.join("new.pdf").exists());
+    });
+}
+
+/// Marks that were made while a drive is waited for are not lost when it answers.
+#[test]
+fn marks_stay_when_pages_come_from_other_files() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let bytes = sample(rtl);
+            let name = if rtl { "marks-ar" } else { "marks" };
+            let (ui, tabs, folder) = window(name, rtl, &bytes);
+            let pages = ui.get_pages();
+            let red = ui.global::<Redacting>();
+            let far = folder.0.join("far");
+            std::fs::create_dir(&far).unwrap();
+            let other = far.join("other.pdf");
+            std::fs::write(&other, &bytes).unwrap();
+
+            let gone = silence(&far);
+            tabs.add_files(vec![other.clone()], "", Some(0));
+            ui.invoke_run_command("redact".into());
+            red.invoke_add_area(0, 10., 10., 60., 40.);
+            assert_eq!(red.get_count(), 1);
+            drop(gone);
+            wait_until("line", || {
+                let said = if rtl { "محددة للحجب" } else { "marked to black out" };
+                ui.get_error_text().contains(said)
+            });
+            assert_eq!((red.get_count(), ui.get_pages()), (1, pages));
+
+            // Files that come at once push the marks on with their page.
+            tabs.add_files(vec![other.clone(), other.clone()], "", Some(0));
+            settle(ui.window());
+            assert_eq!(ui.get_error_text(), "");
+            assert_eq!(ui.get_pages(), 3 * pages);
+            assert_eq!(red.get_count(), 1);
+            assert_eq!(red.invoke_boxes(0, 0).row_count(), 0);
+            assert_eq!(red.invoke_boxes(2 * pages, 0).row_count(), 1);
+            // And so does the merge list, whose pages come at the end.
+            tabs.add_files(vec![other], "", None);
+            ui.invoke_organize_merge_apply();
+            settle(ui.window());
+            assert_eq!(ui.get_pages(), 4 * pages);
+            assert_eq!(red.invoke_boxes(2 * pages, 0).row_count(), 1);
+            // Undo takes pages away, and the window says that the marks went too.
+            ui.invoke_organize_undo();
+            settle(ui.window());
+            assert_eq!(red.get_count(), 0);
+            let said = if rtl { "فأُزيلت" } else { "were removed" };
+            assert!(ui.get_status().contains(said), "{}", ui.get_status());
+        }
     });
 }
 

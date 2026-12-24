@@ -48,6 +48,17 @@ impl Marked {
         self.clear();
     }
 
+    /// `count` pages came in front of page `at`, and the others are as they were. The marks stay on
+    /// their pages.
+    pub(crate) fn pages_added(&mut self, at: usize, count: usize) {
+        for area in &mut self.areas {
+            if area.page >= at {
+                area.page += count;
+            }
+        }
+        self.forget_answer();
+    }
+
     fn clear(&mut self) {
         self.areas.clear();
         self.steps.clear();
@@ -103,6 +114,10 @@ impl Marked {
 }
 
 impl Session {
+    pub(crate) fn has_marks_to_black_out(&self) -> bool {
+        !self.marked.areas.is_empty()
+    }
+
     /// The places of some text on its page, as high as its letters. The same letters go when
     /// `quick`, but tails can look out of a mark.
     fn text_areas(&self, page: usize, parts: &[(usize, usize)], quick: bool) -> Vec<RedactArea> {
@@ -845,5 +860,18 @@ mod tests {
         marked.add(vec![area(1)]);
         marked.pages_changed();
         assert!(marked.dropped && marked.areas.is_empty());
+    }
+
+    #[test]
+    fn marks_stay_on_their_pages_when_others_come() {
+        let mut marked = Marked::default();
+        let on = |page| RedactArea { page, ..area(1) };
+        marked.add(vec![on(0)]);
+        marked.add(vec![on(1), on(2)]);
+        marked.pages_added(1, 3);
+        assert_eq!(marked.areas, [on(0), on(4), on(5)]);
+        assert!(!marked.dropped);
+        marked.undo();
+        assert_eq!(marked.areas, [on(0)]);
     }
 }

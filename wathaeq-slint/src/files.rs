@@ -2,6 +2,7 @@
 //! Files chosen in the dialog of the system or dropped on the window: opened as tabs, inserted
 //! between the pages, or put on the merge list.
 
+use super::adding::Added;
 use super::{
     parse_page_list_ordered, read_bounded_local_file, Attached, CloseQuestion, Comparing,
     Dropping, ExportQuestion, Markup, MergeQueueItem, Protecting, RecentFiles, Redacting, Session,
@@ -87,6 +88,26 @@ impl Session {
             self.record_contributing_path(path);
         }
         Ok(added)
+    }
+
+    /// Pages come into the document, so that whatever belongs to another page moves along with it.
+    /// The number is that of the files, see [`Added`].
+    pub(crate) fn add_pages<E>(
+        &mut self,
+        at: usize,
+        number: u64,
+        add: impl FnOnce(&mut Self) -> Result<usize, E>,
+    ) -> Result<usize, E> {
+        // Otherwise there is another change that does not show yet.
+        let known = self.edit.revision() == self.doc_revision;
+        let count = add(self)?;
+        self.added = known.then(|| Added {
+            revision: self.edit.revision(),
+            at,
+            count,
+            number,
+        });
+        Ok(count)
     }
 
     /// Insert files that were read, in this order in front of page `at`, all of them as one change
