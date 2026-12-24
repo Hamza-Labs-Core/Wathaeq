@@ -5,7 +5,7 @@ mod random_marks;
 
 use hayro_syntax::object::{Array, Dict, Object, Stream};
 use random_marks::{append, check, find, inside, pdf, stream, Came};
-use wathaeq_core::redact::{extras, Extras, PagePicture};
+use wathaeq_core::redact::{extras, text_marks, text_strips, Extras, PagePicture};
 use wathaeq_core::text::SourcePaint;
 use wathaeq_core::{
     Document, EditSession, Error, HeaderFooterConfig, Limits, OverlayLayer, Rect, RedactArea,
@@ -154,6 +154,97 @@ fn words_are_taken_out_and_the_rest_stays_where_it_was() {
         assert!(old, "{t} moved to {}", r.x);
     }
     assert!(has(&new.bytes, "0 g"), "a box in its place");
+}
+
+/// The marks over the `nth` line of a page.
+fn marked(bytes: &[u8], word: &str) -> (Vec<RedactArea>, Vec<RedactArea>) {
+    let doc = open(bytes);
+    let text = doc.page_text(0).unwrap();
+    let start = text.text.find(word).unwrap();
+    let lines = text.selection_rects(start..start + word.len());
+    let on = |rects: Vec<Rect>| -> Vec<RedactArea> {
+        let rects = rects.into_iter();
+        rects.map(|rect| RedactArea { page: 0, rect }).collect()
+    };
+    (
+        on(text_marks(&doc, 0, &lines)),
+        on(text_strips(&doc, 0, &lines)),
+    )
+}
+
+#[test]
+fn a_letter_goes_whole_when_only_its_tail_is_marked() {
+    let base = one_page("BT /F1 20 Tf 40 200 Td (gpqy kept) Tj ET", "", "", &[]);
+    // The letters stand on 100, and 4 of them are 48 wide.
+    let tails = RedactArea {
+        page: 0,
+        rect: Rect {
+            x: 40.,
+            y: 101.5,
+            w: 48.,
+            h: 8.,
+        },
+    };
+    let new = redact(&base, &[tails]);
+    assert_eq!(new.counts.letters, 4);
+    assert_eq!(text(&new.bytes, 0).trim(), "kept");
+    // Less than a hair of them is no mark on them.
+    let graze = RedactArea {
+        rect: Rect {
+            y: 104.5,
+            ..tails.rect
+        },
+        ..tails
+    };
+    assert_eq!(redact(&base, &[graze]).counts.letters, 0);
+}
+
+#[test]
+fn marks_over_words_are_as_high_as_the_letters_and_spare_the_next_line() {
+    let base = one_page(
+        "BT /F1 20 Tf 18 TL 40 200 Td (gjpqy) Tj T* (Tfdlb) Tj T* (gjpqy) Tj ET",
+        "",
+        "",
+        &[],
+    );
+    for (word, left) in [("gjpqy", "Tfdlb"), ("Tfdlb", "gjpqy")] {
+        let (marks, strips) = marked(&base, word);
+        assert_eq!((marks.len(), strips.len()), (1, 1));
+        let (mark, strip) = (marks[0].rect, strips[0].rect);
+        assert!(mark.y <= strip.y && mark.h > strip.h, "{mark:?} {strip:?}");
+        let new = redact(&base, &marks);
+        assert_eq!(new.counts.letters, 5);
+        let rest: String = places(&new.bytes, 0).into_iter().map(|p| p.0).collect();
+        assert_eq!(
+            rest,
+            if word == "gjpqy" {
+                "Tfdlbgjpqy"
+            } else {
+                "gjpqygjpqy"
+            }
+        );
+        assert!(rest.contains(left));
+    }
+    // A line drawn below the words stays when nothing of them reaches it.
+    let lined = one_page(
+        "BT /F1 20 Tf 40 200 Td (hello) Tj ET 0.5 w 30 195 m 200 195 l S",
+        "",
+        "",
+        &[],
+    );
+    let (marks, _) = marked(&lined, "hello");
+    assert!(marks[0].rect.y + marks[0].rect.h < 104.6);
+    let new = redact(&lined, &marks);
+    assert_eq!((new.counts.letters, new.counts.drawings), (5, 0));
+    // So does a link on the next line.
+    let linked = one_page(
+        "BT /F1 20 Tf 40 200 Td (hello) Tj ET",
+        "",
+        "/Annots [<< /Type /Annot /Subtype /Link /Rect [40 170 140 196] >>]",
+        &[],
+    );
+    let (marks, _) = marked(&linked, "hello");
+    assert_eq!(redact(&linked, &marks).counts.comments, 0);
 }
 
 #[test]

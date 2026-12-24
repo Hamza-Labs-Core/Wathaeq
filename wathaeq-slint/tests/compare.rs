@@ -171,6 +171,170 @@ fn changes_are_listed_marked_and_visited_with_keys() {
     });
 }
 
+/// A page with these drawing commands, and a small grey picture `/Im1` in these four shades.
+fn drawn(content: &str, shades: [u8; 4]) -> Vec<u8> {
+    let hex: String = shades.iter().map(|s| format!("{s:02X}")).collect();
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >>"
+            .to_string(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray \
+             /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{hex}>\nendstream",
+            hex.len() + 1
+        ),
+    ];
+    let mut out = String::from("%PDF-1.7\n");
+    let mut places = Vec::new();
+    for (n, object) in objects.iter().enumerate() {
+        places.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", n + 1));
+    }
+    let table = out.len();
+    out.push_str(&format!(
+        "xref\n0 {}\n0000000000 65535 f \n",
+        objects.len() + 1
+    ));
+    for place in places {
+        out.push_str(&format!("{place:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    out.into_bytes()
+}
+
+/// Lines of text, the first one at this height.
+fn lines(y: i32, lines: &[&str]) -> String {
+    let shown: String = lines.iter().map(|l| format!("({l}) Tj T* ")).collect();
+    format!("BT /F1 12 Tf 16 TL 72 {y} Td {shown}ET ")
+}
+
+const PHOTO: &str = "q 200 0 0 200 72 400 cm /Im1 Do Q ";
+const SHADES: [u8; 4] = [40, 90, 140, 190];
+
+/// The changes between two pages, and what is said about them.
+fn said(old: Vec<u8>, new: Vec<u8>) -> (Vec<CompareRow>, String) {
+    let folder = Folder::new("drawn");
+    let (old, new) = (folder.put("old.pdf", old), folder.put("new.pdf", new));
+    let (ui, _tabs) = compared(false, old, new);
+    assert_eq!(ui.global::<Comparing>().get_problem(), "");
+    let label = [
+        "No differences found.",
+        "No visible differences found. Small changes on scans can be missed.",
+        "The words are the same. On some pages, the place and look of the words were not compared.",
+        "Not everything could be compared.",
+    ];
+    let status = label.iter().find(|l| find(ui.window(), l).is_some());
+    let found = rows(&ui);
+    let _ = ui.hide();
+    (found, status.map_or(String::new(), |l| l.to_string()))
+}
+
+#[test]
+fn another_photo_or_drawing_beside_the_same_words_is_a_change() {
+    on_ui_thread(|| {
+        let words = ["The tenant pays for all of the water", "every month."];
+        let whole = ["The tenant pays for all of the water every month."];
+        // Another photo, and a line that is broken elsewhere.
+        let old = drawn(&(PHOTO.to_string() + &lines(700, &words)), SHADES);
+        let new = drawn(
+            &(PHOTO.to_string() + &lines(700, &whole)),
+            [190, 140, 90, 40],
+        );
+        let (found, _) = said(old.clone(), new);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].picture);
+
+        // A longer bar in a chart.
+        let bar = |wide: i32| format!("0.2 0.4 0.8 rg 72 600 {wide} 12 re f 0 g ");
+        let chart = |wide: i32| drawn(&(bar(wide) + &lines(700, &whole)), SHADES);
+        let (found, _) = said(chart(40), chart(90));
+        assert_eq!(found.len(), 1);
+        assert!(found[0].picture);
+
+        // The same words in a color that is hardly another one, also when they moved.
+        for new in [&whole[..], &words[..]] {
+            let grey = "0.12 g ".to_string() + &lines(700, new);
+            let (found, _) = said(drawn(&lines(700, &whole), SHADES), drawn(&grey, SHADES));
+            assert_eq!(found.len(), 1);
+            assert!(found[0].picture);
+        }
+
+        assert_eq!(
+            said(old.clone(), old),
+            (
+                Vec::new(),
+                "No visible differences found. Small changes on scans can be missed.".to_string()
+            )
+        );
+    });
+}
+
+fn other_page_numbers_are_named() {
+    let folder = Folder::new("numbers");
+    let [old, _] = folder.versions(false);
+    let (ui, _tabs) = compared(false, old.clone(), old);
+    let comparing = ui.global::<Comparing>();
+    assert!(!comparing.get_renumbered());
+    comparing.set_renumbered(true);
+    settle(ui.window());
+    assert!(find(
+        ui.window(),
+        "Only page numbers are different. Small changes on scans can be missed."
+    )
+    .is_some());
+    let _ = ui.hide();
+}
+
+#[test]
+fn only_what_was_compared_is_called_the_same() {
+    on_ui_thread(|| {
+        let whole = ["The tenant pays for all of the water every month."];
+        let words = ["The tenant pays for all of the water", "every month."];
+        let page = |content: String| drawn(&content, SHADES);
+        assert_eq!(
+            said(page(lines(700, &whole)), page(lines(700, &whole))).1,
+            "No differences found."
+        );
+        // The same words at another place.
+        let (found, status) = said(page(lines(700, &whole)), page(lines(700, &words)));
+        assert_eq!(found, []);
+        assert!(status.starts_with("The words are the same."), "{status}");
+
+        // Nobody takes another page number for a change, but it is said.
+        other_page_numbers_are_named();
+
+        // The words of a page changed, so its photo was not compared.
+        let folder = Folder::new("both");
+        let other = ["The tenant pays for all of the gas every month."];
+        let old = page(PHOTO.to_string() + &lines(700, &whole));
+        let new = page(PHOTO.to_string() + &lines(700, &other));
+        let (old, new) = (folder.put("old.pdf", old), folder.put("new.pdf", new));
+        let (ui, _tabs) = compared(false, old, new);
+        let comparing = ui.global::<Comparing>();
+        assert_eq!(rows(&ui).len(), 1);
+        assert_eq!(comparing.get_uncompared(), 1);
+        // Something can't be read, says the headline also beside the changes.
+        comparing.set_incomplete(true);
+        comparing.set_rows(Default::default());
+        settle(ui.window());
+        assert!(find(
+            ui.window(),
+            "Not everything could be compared. Some text or pictures can't be read, so changes may be missing. Pages whose pictures and drawings were not compared: 1."
+        )
+        .is_some());
+    });
+}
+
 #[test]
 fn a_file_compared_with_what_is_saved_of_it() {
     on_ui_thread(|| {
@@ -181,7 +345,7 @@ fn a_file_compared_with_what_is_saved_of_it() {
         assert_eq!(rows(&ui).len(), 0);
         assert!(find(
             ui.window(),
-            "No differences found. Pages without text were compared as pictures."
+            "No visible differences found. Small changes on scans can be missed."
         )
         .is_some());
 
@@ -267,6 +431,17 @@ fn screenshots() {
                 ui.set_dark(dark);
                 picture(&ui, &dir.join(format!("retina-{lang}-compare-{theme}.png")));
             }
+            // The note is there in full in a narrow window too.
+            let comparing = ui.global::<Comparing>();
+            comparing.set_incomplete(true);
+            comparing.set_uncompared(12);
+            let size = slint::LogicalSize::new(640., 480.).to_physical(2.);
+            ui.window().set_size(size);
+            settle(ui.window());
+            let shot = ui.window().take_snapshot().unwrap();
+            let png = wathaeq_core::encode_png(shot.width(), shot.height(), shot.as_bytes());
+            let file = dir.join(format!("detail-{lang}-compare-narrow.png"));
+            std::fs::write(file, png.unwrap()).unwrap();
             let _ = ui.hide();
         }
     });

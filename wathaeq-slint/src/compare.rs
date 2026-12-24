@@ -9,6 +9,7 @@ use super::{
 use slint::{ComponentHandle, Image, VecModel, Weak};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{
@@ -18,9 +19,11 @@ use std::sync::{
 };
 use wathaeq_core::compare::{pair_by_look, Part};
 use wathaeq_core::text::SourcePaint;
-use wathaeq_core::{Change, Comparer, Document, Error, Limits, PageText, Rect};
-use wathaeq_render::looks::{differences, Look};
-use wathaeq_render::{render_checked_with_cache, RenderCache, RenderOptions, Rendered};
+use wathaeq_core::{
+    Change, Comparer, Comparison, Document, Error, Limits, PageText, PaintShape, Rect,
+};
+use wathaeq_render::looks::{differences, Look, Place, Sheet, FINE, QUICK};
+use wathaeq_render::{render_checked_with_cache, RenderCache, RenderOptions};
 
 /// The drawn pages of one file.
 const CACHE: usize = 64 * 1024 * 1024;
@@ -29,7 +32,13 @@ const MOST_PIXELS: f32 = 8_000_000.0;
 /// More pages than this don't wait to be drawn. Those asked for last come first.
 const WAITING: usize = 16;
 /// How much of the work is reading the text. The rest is comparing pictures.
-const READING: f32 = 0.6;
+const READING: f32 = 0.4;
+/// What was drawn of so many pages is kept for the next ones.
+const TOGETHER: usize = 16;
+/// Drawings that are this close to each other are at the same place, in points.
+const NEAR: f32 = 0.5;
+/// The same for letters.
+const NEAR_LETTER: f32 = 0.1;
 
 /// The file chosen to compare with is 0, the one that was showing is 1.
 type Pair<T> = [T; 2];
@@ -40,7 +49,10 @@ enum Answer {
         bytes: Vec<u8>,
         wrong: bool,
     },
+    /// The other file can't be opened.
     Failed,
+    /// Both are open, but comparing them went wrong.
+    Broken,
     Progress(f32),
     Done(Box<Found>),
     Drawn(usize, RenderKey, Option<Pixels>),
@@ -49,8 +61,17 @@ enum Answer {
 struct Found {
     docs: Pair<Arc<Document>>,
     changes: Vec<Change>,
-    /// Pages without words.
+    /// Pages with scans or pictures that were compared by their look.
     pictures: usize,
+    /// Pages whose pictures and drawings were not compared, because their words are different or
+    /// they have no page to compare with.
+    uncompared: usize,
+    /// On some pages the same words are at other places, or belong to no page of the other file.
+    /// How they look was not compared.
+    moved: bool,
+    /// Some pages have another page number, which is not in `changes`.
+    renumbered: bool,
+    /// Something could not be read or drawn.
     incomplete: bool,
 }
 
@@ -196,7 +217,7 @@ impl Work {
         let tops = rects(doc, p, p.page).into_iter().map(|r| r.y);
         let y = tops.reduce(f32::min).or_else(|| {
             // Nothing is here in this file. Show the words beside it.
-            let glyphs = &doc.page_text(p.page).ok()?.glyphs;
+            let glyphs = &guarded(|| doc.page_text(p.page))?.ok()?.glyphs;
             let at = glyphs.partition_point(|g| g.byte_end < p.byte);
             Some(glyphs.get(at).or(glyphs.last())?.rect.y)
         });
@@ -244,9 +265,11 @@ impl Work {
 fn rects(doc: &Document, part: &Part, page: usize) -> Vec<Rect> {
     let areas = part.areas.iter().filter(|a| a.0 == page).map(|a| a.1);
     let mut out: Vec<Rect> = areas.collect();
-    let spots = part.spots.iter().filter(|s| s.page == page);
-    if let Ok(text) = doc.page_text(page) {
-        out.extend(spots.flat_map(|s| text.selection_rects(s.range.clone())));
+    let mut spots = part.spots.iter().filter(|s| s.page == page).peekable();
+    if spots.peek().is_some() {
+        if let Some(Ok(text)) = guarded(|| doc.page_text(page)) {
+            out.extend(spots.flat_map(|s| text.selection_rects(s.range.clone())));
+        }
     }
     out
 }
@@ -392,19 +415,23 @@ impl Desk {
                         ui.set_wrong(wrong);
                         ui.set_locked(true);
                     }
-                    Answer::Failed => {
+                    Answer::Failed | Answer::Broken => {
                         ui.set_busy(false);
                         ui.set_problem(
-                            if win.get_rtl() {
-                                "تعذّر فتح الملف الآخر."
-                            } else {
-                                "The other file can't be opened."
+                            match (answer, win.get_rtl()) {
+                                (Answer::Failed, true) => "تعذّر فتح الملف الآخر.",
+                                (Answer::Failed, false) => "The other file can't be opened.",
+                                (_, true) => "تعذّرت مقارنة هذين الملفين.",
+                                (_, false) => "These two files can't be compared.",
                             }
                             .into(),
                         );
                     }
                     Answer::Done(found) => {
                         ui.set_pictures(found.pictures as i32);
+                        ui.set_uncompared(found.uncompared as i32);
+                        ui.set_moved(found.moved);
+                        ui.set_renumbered(found.renumbered);
                         ui.set_incomplete(found.incomplete);
                         work.painter = paint(&found.docs, &work.post, &work.cancel);
                         work.changes = found.changes;
@@ -460,6 +487,9 @@ fn reset(win: &ViewerWindow, open: bool) {
     ui.set_old(CompareFile::default());
     ui.set_new(CompareFile::default());
     ui.set_pictures(0);
+    ui.set_uncompared(0);
+    ui.set_moved(false);
+    ui.set_renumbered(false);
     ui.set_incomplete(false);
     ui.set_open(open);
 }
@@ -517,13 +547,9 @@ fn run(work: &Work, open: impl FnOnce() -> Result<Arc<Document>, Answer> + Send 
     let started = std::thread::Builder::new()
         .name("wathaeq-compare".into())
         .spawn(move || {
-            let answer = match open() {
-                Ok(other) => compare([other, showing], &cancel, |part| {
-                    post.send(Answer::Progress(part));
-                })
-                .map(|found| Answer::Done(Box::new(found))),
-                Err(answer) => Some(answer),
-            };
+            let answer = answer(open, showing, &cancel, |part| {
+                post.send(Answer::Progress(part));
+            });
             if let Some(answer) = answer.filter(|_| !cancel.load(Ordering::Relaxed)) {
                 post.send(answer);
             }
@@ -531,6 +557,34 @@ fn run(work: &Work, open: impl FnOnce() -> Result<Arc<Document>, Answer> + Send 
     if let Err(err) = started {
         tracing::error!(%err, "cannot start comparing");
         work.post.send(Answer::Failed);
+    }
+}
+
+/// A file can hold something that no part of the program expects. `None` when `work` broke off.
+fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
+    let done = catch_unwind(AssertUnwindSafe(work));
+    if done.is_err() {
+        tracing::error!("comparing broke off");
+    }
+    done.ok()
+}
+
+/// What to say about the file that `open` gives and the one that is showing. There is always an
+/// answer, except when cancelled.
+fn answer(
+    open: impl FnOnce() -> Result<Arc<Document>, Answer>,
+    showing: Arc<Document>,
+    cancel: &AtomicBool,
+    progress: impl FnMut(f32),
+) -> Option<Answer> {
+    let other = match guarded(open) {
+        Some(Ok(other)) => other,
+        Some(Err(answer)) => return Some(answer),
+        None => return Some(Answer::Failed),
+    };
+    match guarded(|| compare([other, showing], cancel, progress)) {
+        Some(found) => found.map(|found| Answer::Done(Box::new(found))),
+        None => Some(Answer::Broken),
     }
 }
 
@@ -558,6 +612,311 @@ fn seen(doc: &Document, page: usize, text: &PageText) -> Option<PageText> {
     })
 }
 
+/// The paints of a page that are no letters.
+fn drawings(text: &PageText) -> Vec<&(Rect, SourcePaint)> {
+    let is_text = |p: &SourcePaint| matches!(p, SourcePaint::Text(_) | SourcePaint::Type3(_));
+    text.paints.iter().filter(|p| !is_text(&p.1)).collect()
+}
+
+/// A page has something whose look is not known without drawing it.
+fn has_picture(text: &PageText) -> bool {
+    let image = |p: &(Rect, SourcePaint)| matches!(p.1, SourcePaint::Image);
+    text.complex_paint || text.paints.iter().any(image)
+}
+
+fn is_near(a: &Rect, b: &Rect, by: f32) -> bool {
+    let near = |a: f32, b: f32| (a - b).abs() <= by;
+    near(a.x, b.x) && near(a.y, b.y) && near(a.x + a.w, b.x + b.w) && near(a.y + a.h, b.y + b.h)
+}
+
+fn same_shape(a: &PaintShape, b: &PaintShape) -> bool {
+    let near =
+        |(a, b): (&[f32; 2], &[f32; 2])| (a[0] - b[0]).abs() <= NEAR && (a[1] - b[1]).abs() <= NEAR;
+    let same_line =
+        |(a, b): (&Vec<[f32; 2]>, &Vec<[f32; 2]>)| a.len() == b.len() && a.iter().zip(b).all(near);
+    a.even_odd == b.even_odd
+        && a.contours.len() == b.contours.len()
+        && a.contours.iter().zip(&b.contours).all(same_line)
+        && a.clips.len() == b.clips.len()
+        && a.clips.iter().zip(&b.clips).all(|(a, b)| same_shape(a, b))
+}
+
+/// Lines, boxes and other drawings are the same on both pages.
+fn same_drawings(old: &PageText, new: &PageText) -> bool {
+    let (a, b) = (drawings(old), drawings(new));
+    let shape = |text: &PageText, n: u32| text.shapes.get(n as usize).cloned();
+    a.len() == b.len()
+        && a.into_iter().zip(b).all(|(a, b)| {
+            is_near(&a.0, &b.0, NEAR)
+                && match (a.1, b.1) {
+                    (SourcePaint::Fill(x), SourcePaint::Fill(y))
+                    | (SourcePaint::Thin(x), SourcePaint::Thin(y))
+                    | (SourcePaint::Rule(x), SourcePaint::Rule(y)) => x == y,
+                    (SourcePaint::Shape(x, m), SourcePaint::Shape(y, n)) => {
+                        let shapes = (shape(old, m), shape(new, n));
+                        x == y && matches!(shapes, (Some(a), Some(b)) if same_shape(&a, &b))
+                    }
+                    (SourcePaint::Image, SourcePaint::Image) => true,
+                    _ => false,
+                }
+        })
+}
+
+/// Where words have another color. Both pages have the same words.
+fn recolored(old: &PageText, new: &PageText) -> Pair<Vec<Rect>> {
+    let inks = |text: &PageText| -> Vec<(Rect, [u8; 3])> {
+        let paints = text.paints.iter();
+        paints
+            .filter_map(|(r, paint)| match paint {
+                SourcePaint::Text(c) | SourcePaint::Type3(c) => Some((*r, *c)),
+                _ => None,
+            })
+            .collect()
+    };
+    let (a, b) = (inks(old), inks(new));
+    if a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| is_near(&a.0, &b.0, NEAR)) {
+        let both = a.into_iter().zip(b).filter(|(a, b)| a.1 != b.1);
+        let (a, b) = both.map(|(a, b)| (a.0, b.0)).unzip();
+        return [a, b];
+    }
+    // The lines are broken elsewhere: colors that only one of the pages has.
+    let only = |a: &[(Rect, [u8; 3])], b: &[(Rect, [u8; 3])]| -> Vec<Rect> {
+        let there: HashSet<[u8; 3]> = b.iter().map(|i| i.1).collect();
+        let left = a.iter().filter(|i| !there.contains(&i.1));
+        left.map(|i| i.0).collect()
+    };
+    [only(&a, &b), only(&b, &a)]
+}
+
+/// What is compared, page by page.
+struct Looking<'a> {
+    docs: &'a Pair<Arc<Document>>,
+    found: &'a Comparison,
+}
+
+impl Looking<'_> {
+    fn text(&self, file: usize, page: usize) -> Option<&PageText> {
+        self.docs[file].page_text(page).ok()
+    }
+
+    /// The letters stand at the same places on both pages. Headers and footers don't count,
+    /// because the page numbers in them can be different.
+    fn same_places(&self, (a, b): (usize, usize)) -> bool {
+        let letters = |file: usize, page: usize| -> Option<Vec<Rect>> {
+            let text = self.text(file, page)?;
+            let running = self.found.running(file, page);
+            let counts = |start: usize, end: usize| {
+                !running.iter().any(|r| r.contains(&start))
+                    && text
+                        .text
+                        .get(start..end)
+                        .is_none_or(|t| !t.trim().is_empty())
+            };
+            let glyphs = text.glyphs.iter();
+            let glyphs = glyphs.filter(|g| counts(g.byte_start, g.byte_end));
+            Some(glyphs.map(|g| g.rect).collect())
+        };
+        match (letters(0, a), letters(1, b)) {
+            (Some(a), Some(b)) => {
+                a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| is_near(a, b, NEAR_LETTER))
+            }
+            _ => false,
+        }
+    }
+
+    /// Where headers and footers are that say something else on the two pages. Their words were
+    /// compared, and another page number is no change.
+    fn numbered(&self, pages: (usize, usize)) -> Vec<Rect> {
+        let lines = |file: usize, page: usize| -> Vec<(&str, Rect)> {
+            let Some(text) = self.text(file, page) else {
+                return Vec::new();
+            };
+            let lines = self.found.running(file, page).into_iter();
+            lines
+                .filter_map(|r| {
+                    let all = text.selection_rects(r.clone()).into_iter().reduce(joined)?;
+                    Some((text.text.get(r)?, all))
+                })
+                .collect()
+        };
+        let (old, new) = (lines(0, pages.0), lines(1, pages.1));
+        if old.len() != new.len() {
+            return old.into_iter().chain(new).map(|l| l.1).collect();
+        }
+        let mut out = Vec::new();
+        for ((a, r), (b, s)) in old.into_iter().zip(new) {
+            if a == b {
+                continue;
+            }
+            // A longer number moves the others of its line.
+            if (r.y - s.y).abs() < r.h.max(s.h) {
+                out.push(joined(r, s));
+            } else {
+                out.extend([r, s]);
+            }
+        }
+        out
+    }
+
+    fn size(&self, file: usize, page: usize) -> (f32, f32) {
+        let info = self.docs[file].page_info(page).ok();
+        info.map_or((0.0, 0.0), |i| (i.width, i.height))
+    }
+
+    /// The places that count, on a page of one of the files.
+    fn areas(&self, places: &[Place], file: usize, page: usize, but: &[Rect]) -> Vec<Rect> {
+        let (w, h) = self.size(file, page);
+        let areas = places.iter().map(|p| Rect {
+            x: p.x * w,
+            y: p.y * h,
+            w: p.w * w,
+            h: p.h * h,
+        });
+        areas
+            .filter(|a| !but.iter().any(|b| is_within(a, b)))
+            .collect()
+    }
+}
+
+fn is_within(a: &Rect, b: &Rect) -> bool {
+    // A little more than the letters is marked around them.
+    let more = 4.0;
+    a.x >= b.x - more
+        && a.y >= b.y - more
+        && a.x + a.w <= b.x + b.w + more
+        && a.y + a.h <= b.y + b.h + more
+}
+
+/// The box around both.
+fn joined(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect {
+        x,
+        y,
+        w: (a.x + a.w).max(b.x + b.w) - x,
+        h: (a.y + a.h).max(b.y + b.h) - y,
+    }
+}
+
+/// Pages to compare by their look, and what is not compared that way.
+#[derive(Default)]
+struct Plan {
+    /// With the scale to draw them at.
+    pairs: Vec<(Option<usize>, Option<usize>, f32)>,
+    pictures: usize,
+    uncompared: usize,
+    moved: bool,
+    /// Words with another color, on pages that belong together.
+    colored: HashMap<(usize, usize), Pair<Vec<Rect>>>,
+}
+
+impl Plan {
+    /// Decide about the pages that have words.
+    fn worded(&mut self, look: &Looking<'_>, pairs: &[(usize, usize)]) {
+        let changes = look.found.changes.iter();
+        let changed: HashSet<(usize, usize)> = changes
+            .flat_map(|c| [(0, &c.old), (1, &c.new)])
+            .flat_map(|(file, p)| p.spots.iter().map(move |s| (file, s.page)))
+            .collect();
+        for &(a, b) in pairs {
+            let (Some(old), Some(new)) = (look.text(0, a), look.text(1, b)) else {
+                continue;
+            };
+            let pictured = has_picture(old) || has_picture(new) || !same_drawings(old, new);
+            if changed.contains(&(0, a)) || changed.contains(&(1, b)) {
+                self.uncompared += usize::from(pictured);
+                continue;
+            }
+            let colored = recolored(old, new);
+            if colored.iter().any(|c| !c.is_empty()) {
+                self.colored.insert((a, b), colored);
+            }
+            if pictured {
+                self.pictures += 2;
+                self.pairs.push((Some(a), Some(b), FINE));
+            } else if look.same_places((a, b)) {
+                self.pairs.push((Some(a), Some(b), QUICK));
+            } else {
+                self.moved = true;
+            }
+        }
+        for file in [0, 1] {
+            let wordless = look.found.wordless.iter();
+            let wordless = wordless.flat_map(|w| if file == 0 { &w.old } else { &w.new });
+            let paired = pairs.iter().map(|p| if file == 0 { &p.0 } else { &p.1 });
+            let done: HashSet<usize> = wordless.chain(paired).copied().collect();
+            for page in (0..look.docs[file].page_count()).filter(|p| !done.contains(p)) {
+                let bare = |t: &PageText| !t.complex_paint && drawings(t).is_empty();
+                if look.text(file, page).is_none_or(bare) {
+                    self.moved = true;
+                } else {
+                    self.uncompared += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Which pages without words belong together, by a small picture of each. The last value says
+/// whether something of them could not be drawn. `None` when cancelled.
+#[allow(clippy::type_complexity)]
+fn pair_wordless(
+    docs: &Pair<Arc<Document>>,
+    found: &Comparison,
+    cancel: &AtomicBool,
+) -> Option<(Vec<(Option<usize>, Option<usize>)>, bool)> {
+    let mut pairs = Vec::new();
+    let mut incomplete = false;
+    for group in &found.wordless {
+        if group.old.is_empty() || group.new.is_empty() {
+            pairs.extend(group.old.iter().map(|p| (Some(*p), None)));
+            pairs.extend(group.new.iter().map(|p| (None, Some(*p))));
+            continue;
+        }
+        let mut looks = |file: usize, pages: &[usize]| {
+            let doc = &docs[file];
+            let mut out: HashMap<usize, Look> = HashMap::new();
+            let mut cache = RenderCache::new();
+            for (at, &page) in pages.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if at.is_multiple_of(TOGETHER) {
+                    cache = RenderCache::new();
+                }
+                let drawn = guarded(|| {
+                    let info = doc.page_info(page).ok()?;
+                    let scale = 160.0 / info.width.max(info.height).max(1.0);
+                    let options = RenderOptions::default();
+                    let drawn =
+                        render_checked_with_cache(doc, page, scale, options, cancel, &cache);
+                    drawn.ok().map(|picture| Look::of(&picture))
+                });
+                match drawn {
+                    Some(Some(look)) => {
+                        out.insert(page, look);
+                    }
+                    broken => {
+                        incomplete = true;
+                        if broken.is_none() {
+                            cache = RenderCache::new();
+                        }
+                    }
+                }
+            }
+            Some(out)
+        };
+        let (old, new) = (looks(0, &group.old)?, looks(1, &group.new)?);
+        pairs.extend(pair_by_look(group, cancel, |a, b| {
+            match (old.get(&a), new.get(&b)) {
+                (Some(a), Some(b)) => a.alike(b),
+                _ => 0.0,
+            }
+        })?);
+    }
+    Some((pairs, incomplete))
+}
+
 /// `None` when cancelled.
 fn compare(
     docs: Pair<Arc<Document>>,
@@ -572,15 +931,18 @@ fn compare(
     for (file, doc) in docs.iter().enumerate() {
         for page in 0..doc.page_count() {
             let empty = PageText::default();
-            let (text, bad) = match doc.page_text_cancellable(page, cancel) {
-                Ok(text) => (text, text.truncated || text.unknown_letters),
-                Err(_) => (&empty, true),
-            };
+            let found = guarded(|| {
+                let text = doc.page_text_cancellable(page, cancel).ok()?;
+                Some((text, seen(doc, page, text)))
+            });
+            let (text, shown) = found.flatten().unwrap_or_else(|| {
+                incomplete = true;
+                (&empty, None)
+            });
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            incomplete |= bad;
-            let shown = seen(doc, page, text);
+            incomplete |= text.truncated || text.unknown_letters;
             let text = shown.as_ref().unwrap_or(text);
             if file == 0 {
                 words.add_old(text);
@@ -597,106 +959,99 @@ fn compare(
     }
     let mut found = words.finish(cancel)?;
 
-    let caches = [RenderCache::new(), RenderCache::new()];
-    // A page as a picture, so many pixels on its longer side. It says whether all of it is there.
-    let mut draw = |file: usize, page: usize, pixels: f32| -> Option<Rendered> {
-        let doc = &docs[file];
-        let picture = doc.page_info(page).ok().and_then(|info| {
-            let scale = pixels / info.width.max(info.height).max(1.0);
-            let options = RenderOptions::default();
-            render_checked_with_cache(doc, page, scale, options, cancel, &caches[file]).ok()
-        });
-        incomplete |= picture.as_ref().is_none_or(|p| p.partial);
-        picture
+    let worded = found.pairs.clone();
+    let (wordless, bad) = pair_wordless(&docs, &found, cancel)?;
+    incomplete |= bad;
+    let both: Vec<(usize, usize)> = wordless.iter().filter_map(|p| p.0.zip(p.1)).collect();
+    found.pair_wordless(&both);
+    let mut plan = Plan {
+        pictures: wordless.iter().flat_map(|p| [p.0, p.1]).flatten().count(),
+        pairs: wordless.into_iter().map(|(a, b)| (a, b, FINE)).collect(),
+        ..Plan::default()
     };
-    let mut pairs = Vec::new();
-    let mut pictures = 0;
-    for group in &found.wordless {
-        pictures += group.old.len() + group.new.len();
-        if group.old.is_empty() || group.new.is_empty() {
-            pairs.extend(group.old.iter().map(|p| (Some(*p), None)));
-            pairs.extend(group.new.iter().map(|p| (None, Some(*p))));
-            continue;
-        }
-        let mut looks = |file: usize, pages: &[usize]| {
-            let mut out: HashMap<usize, Look> = HashMap::new();
-            for &page in pages {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                if let Some(picture) = draw(file, page, 160.0) {
-                    out.insert(page, Look::of(&picture));
-                }
-            }
-            Some(out)
-        };
-        let (old, new) = (looks(0, &group.old)?, looks(1, &group.new)?);
-        pairs.extend(pair_by_look(group, |a, b| {
-            match (old.get(&a), new.get(&b)) {
-                (Some(a), Some(b)) => a.alike(b),
-                _ => 0.0,
-            }
-        }));
-    }
-    // Pages with the same words can still have another picture.
-    for &(a, b) in &found.pairs {
-        if let (Ok(old), Ok(new)) = (docs[0].page_text(a), docs[1].page_text(b)) {
-            let picture = |text: &PageText| {
-                let mut paints = text.paints.iter();
-                paints.any(|p| matches!(p.1, SourcePaint::Image))
-            };
-            if old.text == new.text && (picture(old) || picture(new)) {
-                pairs.push((Some(a), Some(b)));
-            }
-        }
-    }
-    let count = pairs.len();
-    for (at, pair) in pairs.into_iter().enumerate() {
+    let look = Looking {
+        docs: &docs,
+        found: &found,
+    };
+    plan.worded(&look, &worded);
+
+    // What each pair gave, to be added when all are done.
+    let mut looks = Vec::new();
+    let mut caches = [RenderCache::new(), RenderCache::new()];
+    let count = plan.pairs.len();
+    for (at, &(old, new, scale)) in plan.pairs.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
         progress(READING + (1.0 - READING) * at as f32 / count as f32);
-        let size = |file: usize, page: usize| {
-            let info = docs[file].page_info(page).ok();
-            info.map_or((0.0, 0.0), |i| (i.width, i.height))
-        };
+        if at.is_multiple_of(TOGETHER) {
+            caches = [RenderCache::new(), RenderCache::new()];
+        }
         let whole = |file: usize, page: usize| {
-            let (w, h) = size(file, page);
+            let (w, h) = look.size(file, page);
             let all = Rect {
                 x: 0.0,
                 y: 0.0,
                 w,
                 h,
             };
-            Some((page, vec![all]))
+            (page, vec![all])
         };
-        match pair {
-            (Some(a), Some(b)) => {
-                let (Some(old), Some(new)) = (draw(0, a, 1000.0), draw(1, b, 1000.0)) else {
-                    continue;
-                };
-                let places = differences(&old, &new);
-                let on = |file: usize, page: usize| {
-                    let (w, h) = size(file, page);
-                    let areas = places.iter().map(|p| Rect {
-                        x: p.x * w,
-                        y: p.y * h,
-                        w: p.w * w,
-                        h: p.h * h,
-                    });
-                    Some((page, areas.collect()))
-                };
-                found.add_picture(on(0, a), on(1, b));
+        let (Some(a), Some(b)) = (old, new) else {
+            looks.push((old.map(|p| whole(0, p)), new.map(|p| whole(1, p))));
+            continue;
+        };
+        let seen = guarded(|| {
+            let mut old = Sheet::of(&docs[0], a, scale, cancel, &caches[0]).ok()?;
+            let mut new = Sheet::of(&docs[1], b, scale, cancel, &caches[1]).ok()?;
+            let places = differences(&mut old, &mut new, cancel)?;
+            Some((places, old.is_partial() || new.is_partial()))
+        });
+        if seen.is_none() {
+            caches = [RenderCache::new(), RenderCache::new()];
+        }
+        let Some((places, partial)) = seen.flatten() else {
+            incomplete = true;
+            continue;
+        };
+        incomplete |= partial;
+        if !places.is_empty() {
+            let but = look.numbered((a, b));
+            let colored = plan.colored.remove(&(a, b)).unwrap_or_default();
+            let mut areas = [
+                look.areas(&places, 0, a, &but),
+                look.areas(&places, 1, b, &but),
+            ];
+            for (areas, more) in areas.iter_mut().zip(colored) {
+                let new = more.into_iter();
+                let new = new.filter(|r| !areas.iter().any(|a| is_within(r, a)));
+                let new: Vec<Rect> = new.collect();
+                areas.extend(new);
             }
-            (Some(a), None) => found.add_picture(whole(0, a), None),
-            (None, Some(b)) => found.add_picture(None, whole(1, b)),
-            (None, None) => {}
+            let [old, new] = areas;
+            looks.push((Some((a, old)), Some((b, new))));
         }
     }
+    // Where nothing else is different, or nothing else was compared.
+    let mut colored: Vec<_> = plan.colored.drain().collect();
+    colored.sort_unstable_by_key(|c| c.0);
+    for ((a, b), [old, new]) in colored {
+        looks.push((Some((a, old)), Some((b, new))));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    for (old, new) in looks {
+        found.add_picture(old, new);
+    }
+    let renumbered = found.is_renumbered();
     Some(Found {
         changes: found.changes,
         docs: docs.clone(),
-        pictures,
+        pictures: plan.pictures,
+        uncompared: plan.uncompared,
+        moved: plan.moved,
+        renumbered,
         incomplete,
     })
 }
@@ -712,7 +1067,7 @@ fn paint(
     let started = std::thread::Builder::new()
         .name("wathaeq-compare-pages".into())
         .spawn(move || {
-            let caches = [RenderCache::new(), RenderCache::new()];
+            let mut caches = [RenderCache::new(), RenderCache::new()];
             let mut waiting: Vec<(usize, RenderKey)> = Vec::new();
             loop {
                 if waiting.is_empty() {
@@ -735,7 +1090,12 @@ fn paint(
                     invert_paper: key.invert_paper,
                     ..RenderOptions::default()
                 };
-                let page = paper::render(&docs[file], key, options, &cancel, &caches[file]);
+                let page =
+                    guarded(|| paper::render(&docs[file], key, options, &cancel, &caches[file]));
+                let Some(page) = page else {
+                    caches = [RenderCache::new(), RenderCache::new()];
+                    continue;
+                };
                 match page {
                     Ok((pixels, _)) => post.send(Answer::Drawn(file, key, Some(pixels))),
                     // Without an answer it is not asked for again, for it would fail again.
@@ -748,4 +1108,42 @@ fn paint(
         return None;
     }
     Some(to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Arc<Document> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/samples/agreement-en.pdf"
+        );
+        let bytes = std::fs::read(path).unwrap();
+        Arc::new(Document::open(bytes, Limits::attachment()).unwrap())
+    }
+
+    #[test]
+    fn a_file_that_breaks_the_program_still_gets_an_answer() {
+        let never = AtomicBool::new(false);
+        let said = answer(|| panic!("a broken file"), sample(), &never, |_| {});
+        assert!(matches!(said, Some(Answer::Failed)));
+        // Later on.
+        let said = answer(
+            || Ok(sample()),
+            sample(),
+            &never,
+            |_| panic!("broken later"),
+        );
+        assert!(matches!(said, Some(Answer::Broken)));
+        // And without a fault.
+        let said = answer(|| Ok(sample()), sample(), &never, |_| {});
+        let Some(Answer::Done(found)) = said else {
+            panic!("no answer");
+        };
+        assert!(found.changes.is_empty() && !found.incomplete);
+        assert!(found.uncompared == 0 && !found.moved);
+        let stop = AtomicBool::new(true);
+        assert!(answer(|| Ok(sample()), sample(), &stop, |_| {}).is_none());
+    }
 }

@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 mod threads;
 mod typed;
-pub use typed::{measure_text, untypable_letter, TEXT_SIZES};
+pub use typed::{fonts_read, measure_text, typed_text, untypable_letters, TEXT_SIZES};
 pub use threads::ReviewState;
 use threads::{taken_along, Decision, Link, Threads};
 
@@ -1424,7 +1424,9 @@ impl EditSession {
             return Err(Error::InvalidPdf("that comment no longer exists".into()));
         };
         let color = color.filter(|c| old.color != Some(*c));
-        let text = text.map(clean_text).filter(|t| *t != old.text);
+        // Typed text is refused when it is too long, never cut.
+        let clean = if old.size.is_some() { typed_text } else { clean_text };
+        let text = text.map(clean).filter(|t| *t != old.text);
         if color.is_none() && text.is_none() {
             return Ok(false);
         }

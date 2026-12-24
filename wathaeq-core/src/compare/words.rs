@@ -29,7 +29,7 @@ pub(super) struct PageWords {
 }
 
 /// A header or footer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Line {
     /// The same number means the same line, whatever the page number in it is.
     pub(super) key: u32,
@@ -37,6 +37,8 @@ pub(super) struct Line {
     pub(super) words: Range<usize>,
     pub(super) range: Range<usize>,
     pub(super) text: String,
+    /// The page numbers in it, and how far each is from the position of the page.
+    pub(super) numbers: Vec<(i64, i64)>,
 }
 
 /// Every word that was read, with a number.
@@ -77,7 +79,7 @@ impl Words {
                 continue;
             }
             let end = at + length(&text[at..]);
-            let name: String = text[at..end].nfkc().filter(|c| !unseen(*c)).collect();
+            let name = name(&text[at..end]);
             if !name.is_empty() {
                 let breaks = matches!(name.as_str(), "-" | "\u{2010}")
                     && !spaced
@@ -99,6 +101,33 @@ impl Words {
         }
         page
     }
+}
+
+/// A word without what makes no difference: the same letters in another form, or joined.
+fn name(word: &str) -> String {
+    let mut name = String::with_capacity(word.len());
+    let mut rest = word;
+    while let Some((at, c)) = rest.char_indices().find(|(_, c)| is_its_own(*c)) {
+        name.extend(rest[..at].nfkc());
+        name.push(c);
+        rest = &rest[at + c.len_utf8()..];
+    }
+    name.extend(rest.nfkc());
+    name.retain(|c| !unseen(c));
+    name
+}
+
+/// Raised, lowered and circled letters and numbers, and fractions, mean something else than the
+/// plain ones: 10² is not 102.
+fn is_its_own(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AA}' | '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{00BA}' | '\u{00BC}'..='\u{00BE}'
+            | '\u{02B0}'..='\u{02B8}' | '\u{02E0}'..='\u{02E4}' | '\u{1D2C}'..='\u{1D6A}'
+            | '\u{1D78}' | '\u{1D9B}'..='\u{1DBF}' | '\u{2070}'..='\u{209F}' | '\u{2120}'
+            | '\u{2122}' | '\u{2150}'..='\u{215F}' | '\u{2189}' | '\u{2460}'..='\u{24FF}'
+            | '\u{2C7C}' | '\u{2C7D}'
+    )
 }
 
 /// Signs without a shape of their own, and the stroke that only makes an Arabic word longer.
@@ -207,7 +236,7 @@ pub(super) fn running(
             }
         }
     }
-    let mut keys: [Vec<(String, bool)>; 2] = Default::default();
+    let mut keys: [Vec<(String, Vec<(i64, i64)>)>; 2] = Default::default();
     let mut on_pages: [HashMap<String, HashSet<usize>>; 2] = Default::default();
     for (side, edges) in edges.iter().enumerate() {
         let pages = [old.len(), new.len()][side] as i64;
@@ -219,13 +248,16 @@ pub(super) fn running(
                     .is_some_and(|s| n - e.page as i64 == *s)
                     || (counted.contains(&place) && n == e.page as i64 + 1)
             };
-            let numbered = e.numbers.iter().enumerate().any(|(i, n)| is_page(i, n.0));
+            let numbers = e.numbers.iter().enumerate();
+            let numbers = numbers.filter(|(i, n)| is_page(*i, n.0));
+            let numbers: Vec<(i64, i64)> =
+                numbers.map(|(_, (n, _))| (*n, n - e.page as i64)).collect();
             let mut key = e.pattern.clone();
             for (slot, (n, id)) in e.numbers.iter().enumerate() {
                 key.push('\u{1}');
                 if is_page(slot, *n) {
                     key.push('p');
-                } else if numbered && *n == pages {
+                } else if !numbers.is_empty() && *n == pages {
                     key.push('n');
                 } else {
                     key.push_str(words.name(*id));
@@ -235,14 +267,14 @@ pub(super) fn running(
                 .entry(key.clone())
                 .or_default()
                 .insert(e.page);
-            keys[side].push((key, numbered));
+            keys[side].push((key, numbers));
         }
     }
     let mut found = [vec![Vec::new(); old.len()], vec![Vec::new(); new.len()]];
     for (side, edges) in edges.iter().enumerate() {
         let pages = [old, new][side];
-        for (e, (key, numbered)) in edges.iter().zip(&keys[side]) {
-            let least = if *numbered { 2 } else { 3 };
+        for (e, (key, numbers)) in edges.iter().zip(&keys[side]) {
+            let least = if numbers.is_empty() { 3 } else { 2 };
             if !on_pages
                 .iter()
                 .any(|on| on.get(key).is_some_and(|p| p.len() >= least))
@@ -262,6 +294,7 @@ pub(super) fn running(
                 words: e.words.clone(),
                 range: all[0].range.start..all[all.len() - 1].range.end,
                 text,
+                numbers: numbers.clone(),
             });
         }
     }
