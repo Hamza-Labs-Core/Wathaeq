@@ -52,7 +52,7 @@ jobs:
                 pyobjc-framework-Quartz==13.1 pyobjc-framework-ApplicationServices==13.1
               "$RUNNER_TEMP/drag-python/bin/python" .github/drag/drag.py "target/release/wathaeq" "$RUNNER_TEMP/drag" ;;
             Linux)
-              sudo apt-get install -y xvfb openbox xdotool xinput x11-utils imagemagick dbus python3-pil python3-gi gir1.2-gtk-3.0 \
+              sudo apt-get install -y xvfb openbox xdotool imagemagick dbus python3-pil python3-gi gir1.2-gtk-3.0 \
                 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
               env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" bash -c '
                 openbox & sleep 2

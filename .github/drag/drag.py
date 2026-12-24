@@ -200,36 +200,8 @@ class Linux:
         self.run("type", "--delay", 30, text)
 
     def named(self, name):
-        if name != "F1":
-            self.run("key", name)
-            return
-        # What the X server hands out for this key, in case no window opens.
-        heard = subprocess.Popen(["stdbuf", "-oL", "xinput", "test-xi2", "--root"], stdout=subprocess.PIPE, text=True)
-        time.sleep(0.5)
-        self.run("key", name)
-        time.sleep(0.5)
-        heard.kill()
-        self.heard = heard.communicate()[0]
-
-    def why(self, before, shot, click):
-        """Is it the key or the window? The button in the title bar opens the same window."""
-        print("note: the key was", self.heard)
-        tree = subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True).stdout
-        print("note: the windows after the key are", tree)
-        self.move(636, 60)
-        self.button(True)
-        self.button(False)
-        time.sleep(3)
-        opened = different(before, shot("f5-help-button")) > 20000
-        print("note: the button", "opens it" if opened else "does not open it either")
-        if opened:
-            self.named("Escape")
-            time.sleep(1)
-        click()
-        self.press("f")
-        time.sleep(0.5)
-        self.write("ab")
-        time.sleep(0.5)
+        # By its name, xdotool sends F1 together with Alt.
+        self.run("key", 67 if name == "F1" else name)
 
     def shot(self, file):
         subprocess.run(["import", "-window", "root", str(file)], check=True)
@@ -351,10 +323,7 @@ def field(view, click, shot):
     before = shot("f4-before-help")
     view.named("F1")
     time.sleep(3)
-    opened = different(before, shot("f5-help")) > 20000
-    check("the help window opens", opened)
-    if not opened and sys.platform == "linux":
-        view.why(before, shot, click)
+    check("the help window opens", different(before, shot("f5-help")) > 20000)
     view.named("Escape")
     time.sleep(2)
     check("the help window closes", different(before, shot("f6-after-help")) < 5000)

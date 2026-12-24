@@ -389,6 +389,9 @@ export component ViewerWindow inherits Window {
     // Explicit geometry rather than a layout, so the viewer's own minimum sizes never
     // constrain the window. Ctrl+K opens the command field wherever focus is.
     keys := ChromeKeys {
+        // A click on an empty place must not take the keyboard from the viewer, which has the
+        // keys to save, find and undo.
+        focus-on-click: false;
         open-palette => { bar.open-palette(); }
 
         bar := TitleBar {
@@ -537,6 +540,7 @@ export component ViewerWindow inherits Window {
             width: root.width;
             height: max(0px, root.height - self.y);
             forward-focus: view;
+            focus-on-click: false;
             capture-key-pressed(e) => {
                 if CloseQuestion.open && e.text == Key.Escape {
                     CloseQuestion.answer(CloseAnswer.cancel);

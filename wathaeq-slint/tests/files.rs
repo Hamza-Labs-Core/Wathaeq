@@ -2,10 +2,13 @@
 //! Files chosen in the dialog of the system or dropped on the window.
 mod common;
 
-use common::{click, find, on_ui_thread, settle, type_text};
+use common::{click, find, key, on_ui_thread, settle, tap, type_text};
 use maktab_kit::drops::Drag;
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
+use slint::{
+    platform::{Key, WindowEvent},
+    ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString,
+};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
@@ -251,6 +254,36 @@ fn files_dropped_behind_a_question_are_left_alone() {
         tabs.drag(Drag::Dropped(vec![new], there));
         assert_eq!(words(&ui), ["one", "new", "two"]);
         assert!(ui.get_inline_edit_dirty());
+    });
+}
+
+/// After a drop people click on the window and go on with the keyboard.
+#[test]
+fn clicks_on_an_empty_place_leave_the_keys_to_the_viewer() {
+    on_ui_thread(|| {
+        let folder = Folder::new("clicks");
+        let (ui, tabs) = grid(&folder, false, &["one", "two"]);
+        let new = folder.pdf("new.pdf", &["new"]);
+        let control = SharedString::from(Key::Control);
+        for organize in [true, false] {
+            ui.set_organize_mode(organize);
+            ui.invoke_focus_viewer();
+            settle(ui.window());
+            for time in 0..4 {
+                tabs.add_files(vec![new.clone()], "", Some(1));
+                assert_eq!(ui.get_pages(), 3);
+                // Below the page cards, or below the small pages at the side.
+                tap(ui.window(), (210., 850.));
+                settle(ui.window());
+                let hold = WindowEvent::KeyPressed { text: control.clone() };
+                ui.window().dispatch_event(hold);
+                key(ui.window(), "z");
+                let let_go = WindowEvent::KeyReleased { text: control.clone() };
+                ui.window().dispatch_event(let_go);
+                settle(ui.window());
+                assert_eq!(ui.get_pages(), 2, "click {time}, organize: {organize}");
+            }
+        }
     });
 }
 
