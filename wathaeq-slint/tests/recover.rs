@@ -197,7 +197,7 @@ fn nothing_is_kept_after_undo_or_when_the_changes_are_not_wanted() {
         tabs.keep_now();
         wait_until("a copy", || folder.copies().len() == 1);
         while ui.get_can_undo() {
-            ui.invoke_undo();
+            ui.invoke_organize_undo();
             settle(ui.window());
         }
         assert!(!ui.get_dirty());
