@@ -21,7 +21,7 @@ slint-build = "=1.19.1"
 # When a copy of unsaved changes was made, in the time of this computer.
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 # The shared Maktab chrome. Desktop UI crates only: never in the wasm32 core and render crates.
-maktab-kit = { version = "0.9.29", git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", rev = "94698c5c4b86f2668132fab2fea7aec4b6bf1ebc", default-features = false }
+maktab-kit = { version = "0.9.29", git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", rev = "a43294ed2d2e831030e0dfb7f6681caac566bfdb", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"

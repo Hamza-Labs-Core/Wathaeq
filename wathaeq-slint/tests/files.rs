@@ -7,7 +7,7 @@ use maktab_kit::drops::Drag;
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
-use wathaeq_slint::{CloseQuestion, Dropping, Markup, Protecting, TabSet, Tabs, ViewerWindow};
+use wathaeq_slint::{CloseQuestion, Dropping, Markup, Protecting, RecentFiles, TabSet, Tabs, ViewerWindow};
 #[cfg(feature = "winit")]
 use wathaeq_slint::Typing;
 
@@ -238,6 +238,9 @@ fn files_dropped_behind_a_question_are_left_alone() {
         ui.global::<Protecting>().set_open(true);
         tabs.drag(Drag::Dropped(vec![new.clone()], there));
         ui.global::<Protecting>().set_open(false);
+        ui.global::<RecentFiles>().set_missing("Gone.pdf".into());
+        tabs.drag(Drag::Dropped(vec![new.clone()], there));
+        ui.global::<RecentFiles>().set_missing("".into());
         assert_eq!(words(&ui), ["one", "two"]);
         assert_eq!(titles(&ui), ["Book.pdf"]);
         // A path that nobody used is still not used after a drop.

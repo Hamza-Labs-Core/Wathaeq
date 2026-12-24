@@ -13,9 +13,11 @@ was where the pointer was.
 Before that, what is typed in a field must go on in it after the help window was open: the filter
 for the events of the window serves both.
 """
+import os
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from PIL import Image, ImageChops
@@ -33,6 +35,16 @@ def check(what, ok, detail=""):
     print(("ok    " if ok else "WRONG ") + what + (f": {detail}" if detail and not ok else ""), flush=True)
     if not ok:
         failures.append(what)
+        tell(what + (f": {detail}" if detail else ""))
+
+
+def tell(problem):
+    """Show the reason on the page of the run at once: the log comes when the whole job is over."""
+    lines = " ".join(problem.split())
+    print(f"::error title=Drag files on {sys.platform}::{lines}", flush=True)
+    if "GITHUB_STEP_SUMMARY" in os.environ:
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write(f"- Drag files on {sys.platform}: {lines}\n")
 
 
 class Windows:
@@ -467,6 +479,11 @@ def main():
           any(pages == [f"{name}1", "new", f"{name}2", f"{name}3"] for name, pages in saved.items()), str(saved))
 
 
-main()
+try:
+    main()
+except Exception as err:
+    traceback.print_exc()
+    failures.append("the check itself")
+    tell(f"{type(err).__name__}: {err}")
 if failures:
     sys.exit(f"{len(failures)} of the checks failed: " + "; ".join(failures))

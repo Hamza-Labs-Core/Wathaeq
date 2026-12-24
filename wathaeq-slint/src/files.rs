@@ -4,7 +4,7 @@
 
 use super::{
     parse_page_list_ordered, read_bounded_local_file, CloseQuestion, Dropping, ExportQuestion, Markup,
-    MergeQueueItem, Protecting, Redacting, Session, TabSet, ViewerWindow,
+    MergeQueueItem, Protecting, RecentFiles, Redacting, Session, TabSet, ViewerWindow,
 };
 use maktab_kit::drops::Drag;
 use slint::{ComponentHandle, LogicalPosition};
@@ -220,6 +220,7 @@ fn asking(win: &ViewerWindow) -> bool {
         || !win.global::<Redacting>().get_report().is_empty()
         || !win.global::<Markup>().get_question().is_empty()
         || win.global::<Protecting>().get_open()
+        || !win.global::<RecentFiles>().get_missing().is_empty()
         || win.get_password_started()
         || !win.get_pending_link_url().is_empty()
 }
