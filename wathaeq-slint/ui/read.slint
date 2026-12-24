@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MPL-2.0
+// The text of the pages in view, for screen readers, and their links.
+import { Tokens } from "@maktab-kit/kit.slint";
+
+// One line of a page, in page points of the turned page.
+export struct ReadLine {
+    text: string,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+}
+
+// The place of a link, in page points of the turned page.
+export struct ReadLink {
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+}
+
+export global ReadAloud {
+    // Counts up whenever the name or the lines of a page can have changed.
+    in-out property <int> version;
+    // What a page is called: its number, and whether its text can be read.
+    // Only a screen reader asks for this, and that is what starts the reading.
+    // With `fields`, form fields are elements of their own and not part of the lines.
+    pure callback name(page: int, rtl: bool, fields: bool, version: int) -> string;
+    // The lines of a page in reading order. None until a screen reader has asked for its name.
+    pure callback lines(page: int, fields: bool, version: int) -> [ReadLine];
+    // The links of a page that lead somewhere, what they are called, and following one.
+    pure callback links(page: int, version: int) -> [ReadLink];
+    pure callback link-name(page: int, link: int, rtl: bool, version: int) -> string;
+    callback open-link(page: int, link: int);
+
+    // The link that the keyboard is at. Counts up when that or the pages in view change.
+    in property <int> moves;
+    // Its place in the window.
+    in-out property <length> current-x;
+    in-out property <length> current-y;
+    in-out property <length> current-w;
+    in-out property <length> current-h;
+    pure callback any-links(moves: int, version: int) -> bool;
+    pure callback is-current(page: int, link: int, moves: int, version: int) -> bool;
+    // Empty when its page is no longer in view.
+    pure callback current-name(rtl: bool, moves: int, version: int) -> string;
+    // The next link in view, the one before (-1), or the one the keyboard was at (0). False at
+    // either end, where the keyboard goes on to the window.
+    callback go-link(by: int) -> bool;
+    callback press-link();
+}
+
+// A link on the page, for screen readers, with a frame while the keyboard is at it. The mouse
+// clicks the page itself.
+export component PageLink inherits Rectangle {
+    in property <string> name;
+    in property <bool> enabled: true;
+    in property <bool> current;
+    callback open();
+    // Scroll so that this link is in view.
+    callback reveal(length, length);
+
+    accessible-role: button;
+    accessible-label: root.name;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.open(); } }
+
+    private property <length> left: root.current ? root.absolute-position.x : 0px;
+    private property <length> top: root.current ? root.absolute-position.y : 0px;
+    function tell() {
+        if root.current {
+            ReadAloud.current-x = root.left;
+            ReadAloud.current-y = root.top;
+            ReadAloud.current-w = root.width;
+            ReadAloud.current-h = root.height;
+        }
+    }
+    function arrive() {
+        if root.current { root.reveal(root.absolute-position.y, root.height); }
+        root.tell();
+    }
+    // Coming into view again with its page is no reason to scroll.
+    init => { root.tell(); }
+    changed current => { root.arrive(); }
+    changed left => { root.tell(); }
+    changed top => { root.tell(); }
+
+    if root.current: Rectangle {
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: parent.height + 4px;
+        border-radius: 3px;
+        border-width: 2px;
+        border-color: Tokens.focus;
+    }
+}
+
+// Has the keyboard for a link and says its name.
+component LinkHolder inherits Rectangle {
+    in property <bool> rtl;
+    // Tab stops here.
+    in property <bool> stop;
+    out property <bool> held: keys.has-focus;
+    private property <string> name: ReadAloud.current-name(root.rtl, ReadAloud.moves, ReadAloud.version);
+    callback press();
+    callback next();
+    callback leave-back();
+    public function take() { keys.focus(); }
+
+    accessible-role: button;
+    accessible-label: root.held && root.name != "" ? root.name
+        : root.rtl ? "روابط الصفحات الظاهرة" : "Links on the pages in view";
+    accessible-action-default => { root.press(); }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: root.stop;
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation { ReadAloud.go-link(0); }
+        }
+        key-pressed(e) => {
+            if e.text == Key.Tab || e.text == Key.Backtab {
+                let back = e.text == Key.Backtab || e.modifiers.shift;
+                if ReadAloud.go-link(back ? -1 : 1) {
+                    root.next();
+                    return accept;
+                }
+                if back { root.leave-back(); }
+                return reject;
+            }
+            if e.text == Key.Return || e.text == " " {
+                if !e.repeat { root.press(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// The links of the pages in view for the keyboard. The links themselves disappear with their
+// pages, and the keyboard would go with them, so it stays here. There are two holders, because a
+// screen reader speaks when the keyboard comes to another element.
+export component LinkKeys inherits Rectangle {
+    in property <bool> rtl;
+    in property <bool> enabled;
+    out property <bool> held: one.held || two.held;
+    out property <bool> any: root.enabled && ReadAloud.any-links(ReadAloud.moves, ReadAloud.version);
+    callback press();
+    // To the link the keyboard was at, or the first one.
+    public function enter() -> bool {
+        if !root.any || !ReadAloud.go-link(0) { return false; }
+        one.take();
+        return true;
+    }
+
+    // What has no place in the window is not told to screen readers.
+    pure function across(held: bool, idle: bool) -> length {
+        return held ? clamp(ReadAloud.current-x - root.absolute-position.x, 0px, max(0px, root.width - 1px))
+            : idle ? 0px : -10px;
+    }
+    pure function down(held: bool) -> length {
+        return held ? clamp(ReadAloud.current-y - root.absolute-position.y, 0px, max(0px, root.height - 1px)) : 0px;
+    }
+
+    one := LinkHolder {
+        x: root.across(self.held, root.any && !two.held);
+        y: root.down(self.held);
+        width: self.held ? max(1px, ReadAloud.current-w) : 1px;
+        height: self.held ? max(1px, ReadAloud.current-h) : 1px;
+        rtl: root.rtl;
+        stop: root.any && !two.held;
+        press => { root.press(); }
+        next => { two.take(); }
+    }
+    two := LinkHolder {
+        x: root.across(self.held, false);
+        y: root.down(self.held);
+        width: self.held ? max(1px, ReadAloud.current-w) : 1px;
+        height: self.held ? max(1px, ReadAloud.current-h) : 1px;
+        rtl: root.rtl;
+        press => { root.press(); }
+        next => { one.take(); }
+        // Back from here would come to the first one.
+        leave-back => { one.take(); }
+    }
+}
