@@ -100,6 +100,12 @@ impl CloseGuard {
         show(&ui);
         let question = ui.global::<CloseQuestion>();
         question.set_warning(ui.invoke_save_warning());
+        let tabs = ui.global::<Tabs>();
+        if tabs.get_closing_tab() || !tabs.get_available() {
+            question.set_total(0);
+        } else {
+            question.invoke_count(tabs.invoke_left_to_ask());
+        }
         question.set_open(true);
     }
 
@@ -117,6 +123,7 @@ impl CloseGuard {
         tabs.set_closing_tab(false);
         match answer {
             CloseAnswer::Cancel => {
+                question.set_total(0);
                 tabs.invoke_stay();
                 ui.invoke_focus_viewer();
             }
@@ -145,6 +152,7 @@ impl CloseGuard {
                         request_close(&ui);
                     }
                 } else {
+                    question.set_total(0);
                     tabs.invoke_stay();
                     ui.invoke_focus_viewer();
                 }

@@ -221,6 +221,8 @@ impl TabSet {
         let s = Rc::clone(&set);
         ui.on_leaving(move || s.closing.set(true));
         let s = Rc::clone(&set);
+        ui.on_left_to_ask(move || s.left_to_ask(false));
+        let s = Rc::clone(&set);
         ui.on_drop_current(move || {
             if let Some(i) = s.current.get() {
                 s.remove(i);
@@ -481,6 +483,7 @@ impl TabSet {
             return;
         };
         win.global::<CloseQuestion>().set_open(false);
+        win.global::<CloseQuestion>().set_total(0);
         win.global::<Tabs>().set_closing_tab(false);
         self.asked_from.set(None);
         if self.closing.take() {
@@ -500,6 +503,21 @@ impl TabSet {
             .borrow()
             .iter()
             .position(|t| same_file(&t.path, path))
+    }
+
+    /// How many files the question still has to go through, with the one that is showing.
+    pub(crate) fn left_to_ask(&self, updating: bool) -> i32 {
+        let current = self.current.get();
+        let tabs = self.tabs.borrow();
+        let others = tabs.iter().enumerate().filter(|(i, tab)| {
+            let asks = if updating {
+                tab.asks_before_update()
+            } else {
+                tab.unsaved()
+            };
+            Some(*i) != current && asks
+        });
+        others.count() as i32 + 1
     }
 
     fn other_unsaved(&self) -> Option<usize> {

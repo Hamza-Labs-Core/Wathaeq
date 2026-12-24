@@ -14,6 +14,12 @@ export global CloseQuestion {
     in-out property <bool> unapplied;
     // What saving does to a signed or certified file.
     in property <string> warning;
+    // How many files are asked about one after another, and how many of them are left, with this
+    // one. No more than one: nothing is counted.
+    in-out property <int> total;
+    in-out property <int> left;
+    out property <string> place: root.total < 2 ? ""
+        : (root.total - root.left + 1) + (Tokens.rtl ? " من " : " of ") + root.total;
     callback answer(CloseAnswer);
     // Show the question about the file that is showing.
     callback ask();
@@ -36,7 +42,13 @@ export global CloseQuestion {
             ? (Tokens.rtl ? "هل تريد حفظ تغييراتك في «" + root.file + "» قبل الإغلاق؟"
                           : "Save your changes to “" + root.file + "” before closing?")
             : (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?"))
-        + (self.warning == "" ? "" : " " + self.warning);
+        + (self.warning == "" ? "" : " " + self.warning)
+        + (self.place == "" ? "" : " (" + self.place + ")");
+    // The next question is about the current file, and `left` files are to be asked about.
+    public function count(left: int) {
+        root.left = left;
+        root.total = max(root.total, left);
+    }
 }
 
 export component CloseBar inherits Rectangle {

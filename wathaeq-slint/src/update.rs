@@ -1046,7 +1046,7 @@ impl UpdateRuntime {
         if !changes && (let_go || !has_unapplied(&ui)) {
             // The other tabs come one at a time. The timer asks about the one that shows now.
             question.set_open(false);
-            match tabs.map_or(NextTab::None, |tabs| tabs.show_next_for_update()) {
+            match tabs.as_ref().map_or(NextTab::None, |tabs| tabs.show_next_for_update()) {
                 NextTab::None => self.agree_to_update(),
                 NextTab::Shown => {}
                 // The window says why. Other windows must not wait for an answer to nothing.
@@ -1059,6 +1059,11 @@ impl UpdateRuntime {
         question.set_updating(true);
         question.set_warning(ui.invoke_save_warning());
         question.set_unapplied(!changes);
+        if let Some(tabs) = &tabs {
+            if !question.get_open() {
+                question.invoke_count(tabs.left_to_ask(true));
+            }
+        }
         if !question.get_open() {
             question.set_open(true);
             crate::close::raise(&ui);
@@ -1175,6 +1180,7 @@ impl UpdateRuntime {
             question.set_open(false);
             question.set_updating(false);
             question.set_unapplied(false);
+            question.set_total(0);
         }
     }
 

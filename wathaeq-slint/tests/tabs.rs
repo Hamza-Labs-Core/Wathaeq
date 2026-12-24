@@ -186,6 +186,9 @@ fn closing_the_window_asks_about_every_changed_file() {
         ui.window().dispatch_event(WindowEvent::CloseRequested);
         settle(ui.window());
         assert_eq!(ui.get_doc_title(), "a.pdf");
+        let question = ui.global::<CloseQuestion>();
+        assert_eq!(question.get_place(), "1 of 2");
+        assert!(question.get_text().contains("(1 of 2)"));
         answer(&ui, CloseAnswer::Cancel);
         assert!(ui.window().is_visible());
         assert_eq!((filled(&ui).as_str(), titles(&ui).len()), ("Amal", 3));
@@ -198,6 +201,7 @@ fn closing_the_window_asks_about_every_changed_file() {
         });
         assert!(ui.window().is_visible());
         assert_eq!(ui.get_doc_title(), "b.pdf");
+        assert_eq!(ui.global::<CloseQuestion>().get_place(), "2 of 2");
         answer(&ui, CloseAnswer::Discard);
         wait_until("closed window", || !ui.window().is_visible());
         let saved = saved.borrow();
@@ -462,6 +466,34 @@ fn the_close_question_never_answers_for_another_tab() {
         let a = items(&ui).into_iter().find(|t| t.title == "a.pdf");
         assert!(a.is_some_and(|t| t.unsaved), "a.pdf lost its changes");
         assert!(saved.borrow().is_empty());
+        let _ = ui.hide();
+    });
+}
+
+/// The place of the tab changes while its question is open. The answer is still about its file.
+#[test]
+fn an_answer_reaches_its_own_file_after_a_tab_before_it_went() {
+    on_ui_thread(|| {
+        let folder = Folder::new("moved");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(folder.book("a.pdf"));
+        for (name, text) in [("b.pdf", "Basma"), ("c.pdf", "Celine")] {
+            tabs.open(folder.form(name));
+            settle(ui.window());
+            fill(&ui, text);
+        }
+        tabs.close(1);
+        settle(ui.window());
+        let question = ui.global::<CloseQuestion>();
+        assert!(question.get_text().contains("b.pdf"));
+        // One tab is asked about alone.
+        assert_eq!(question.get_place(), "");
+        tabs.close(0);
+        settle(ui.window());
+        assert!(question.get_open() && question.get_text().contains("b.pdf"));
+        answer(&ui, CloseAnswer::Discard);
+        assert_eq!(titles(&ui), ["c.pdf"]);
+        assert!(items(&ui)[0].unsaved);
         let _ = ui.hide();
     });
 }
