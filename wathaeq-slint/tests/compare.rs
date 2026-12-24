@@ -230,10 +230,9 @@ fn said(old: Vec<u8>, new: Vec<u8>) -> (Vec<CompareRow>, String) {
     assert_eq!(ui.global::<Comparing>().get_problem(), "");
     let label = [
         "No differences found.",
-        "No visible differences found. Small changes in pictures can be missed.",
+        "No visible differences found. Small changes on scans can be missed.",
         "The words are the same. On some pages, the place and look of the words were not compared.",
         "Not everything could be compared.",
-        "Not everything could be compared. Pages that are scans or pictures and were not compared: 1.",
     ];
     let status = label.iter().find(|l| find(ui.window(), l).is_some());
     let found = rows(&ui);
@@ -275,37 +274,9 @@ fn another_photo_or_drawing_beside_the_same_words_is_a_change() {
             said(old.clone(), old),
             (
                 Vec::new(),
-                "No visible differences found. Small changes in pictures can be missed."
-                    .to_string()
+                "No visible differences found. Small changes on scans can be missed.".to_string()
             )
         );
-    });
-}
-
-#[test]
-fn a_scan_is_the_same_or_it_was_not_compared() {
-    on_ui_thread(|| {
-        // A picture on the whole page, as a scanner makes it.
-        let sheet = "q 595 0 0 842 0 0 cm /Im1 Do Q ";
-        let typed = lines(700, &["The tenant pays for all of the water every month."]);
-        // Alone, and with its words behind it.
-        for content in [sheet.to_string(), format!("3 Tr {typed}{sheet}")] {
-            let old = drawn(&content, SHADES);
-            // Another scan of the same sheet, or of another one: nobody can tell.
-            let (found, status) = said(old.clone(), drawn(&content, [40, 90, 140, 191]));
-            assert_eq!(found, []);
-            assert!(status.ends_with("were not compared: 1."), "{status}");
-            let (found, status) = said(old.clone(), old);
-            assert_eq!(found, []);
-            assert!(
-                status.starts_with("No visible differences found."),
-                "{status}"
-            );
-        }
-        // On an empty page every picture is new.
-        let (found, _) = said(drawn("", SHADES), drawn(sheet, SHADES));
-        assert_eq!(found.len(), 1);
-        assert!(found[0].picture);
     });
 }
 
@@ -319,7 +290,7 @@ fn other_page_numbers_are_named() {
     settle(ui.window());
     assert!(find(
         ui.window(),
-        "Only page numbers are different. Small changes in pictures can be missed."
+        "Only page numbers are different. Small changes on scans can be missed."
     )
     .is_some());
     let _ = ui.hide();
@@ -375,7 +346,7 @@ fn a_file_compared_with_what_is_saved_of_it() {
         assert_eq!(rows(&ui).len(), 0);
         assert!(find(
             ui.window(),
-            "No visible differences found. Small changes in pictures can be missed."
+            "No visible differences found. Small changes on scans can be missed."
         )
         .is_some());
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Do two pages look the same, and where not? For pictures and drawings, which have no words to
-//! compare. What is drawn has to be at the same place on both pages. That is not so for two scans
-//! of one sheet, so of those only [`same`] can be asked.
+//! Do two pages look the same, and where not? For scans and drawings, which have no words to
+//! compare. The pages are lined up first, to a part of a pixel, so that the same scan a little
+//! further down is the same.
 
 use crate::{
     compute_region_page_dimensions, region_preflight, render_region, PreflightReport, RegionPx,
@@ -12,7 +12,7 @@ use wathaeq_core::{Document, Result};
 
 /// Side of the small picture that tells which pages belong together.
 const SMALL: usize = 32;
-/// For pictures: 200 pixels to the inch.
+/// For scans and pictures: 200 pixels to the inch. A line of a small digit is two pixels wide then.
 pub const FINE: f32 = 200.0 / 72.0;
 /// For pages where the letters stand at the same places in both files. It is four times as fast.
 pub const QUICK: f32 = 100.0 / 72.0;
@@ -22,16 +22,19 @@ const MOST_PIXELS: usize = 6_000_000;
 const CELL: usize = 4;
 /// So many squares beside and below each other are looked at together.
 const WINDOW: usize = 3;
-/// From here on, what is different in a window is a change.
+/// From here on, what is different in a window is a change. In trials the smallest change, one
+/// line of a digit of 8 points, came to 640, and the same scan moved or saved again to 45.
 const CHANGE: f32 = 160.0;
 /// The part of it that a square has when it is marked too.
 const SHARE: f32 = 10.0;
 /// So much between two pixels is noise.
 const NOISE: f32 = 8.0;
-/// Edges differ a little when a line is not quite at the same place: by this part of the step.
+/// Edges stay a little different after lining up: this part of the step at the edge.
 const EDGE: f32 = 0.25;
-/// Rows drawn around a strip, which its first and last rows are compared with.
-const MARGIN: usize = 8;
+/// A page can be moved so many pixels against the other one, which is 4 mm.
+const FARTHEST: usize = 32;
+/// Rows drawn around a strip, for pages that were moved.
+const MARGIN: usize = FARTHEST + 8;
 /// Rows that are compared at once.
 const ROWS: usize = 64;
 /// More places than this are shown as one.
@@ -130,6 +133,7 @@ impl<'a> Sheet<'a> {
                 bleed: 0,
             };
             let options = RenderOptions::default();
+            // Steps in an enlarged scan would be at other places on a page that was moved.
             render_region(
                 doc, page, scale, options, region, &report, cancel, cache, true,
             )
@@ -165,6 +169,13 @@ impl<'a> Sheet<'a> {
         self.strip = Some((top, drawn));
         Some(())
     }
+}
+
+/// Where the new page has what is at a place of the old one: so much further right and down.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Shift {
+    x: f32,
+    y: f32,
 }
 
 /// Rows of numbers, one for each pixel. The rows begin at `top` of the page.
@@ -235,27 +246,199 @@ impl Plane {
         }
     }
 
-    /// The lowest and the highest value around each pixel of the row `y`, with itself.
-    fn around(&self, y: isize) -> Vec<(f32, f32)> {
+    /// What is at the row `y` after `shift`, into `out`.
+    fn moved(&self, y: isize, shift: Shift, out: &mut Vec<f32>) {
+        let (down, right) = (shift.y.floor(), shift.x.floor());
+        let (fy, fx) = (shift.y - down, shift.x - right);
+        let (a, b) = (self.row(y + down as isize), self.row(y + down as isize + 1));
+        let last = self.wide as isize - 1;
+        out.clear();
+        out.extend((0..self.wide as isize).map(|x| {
+            let at = x + right as isize;
+            let (l, r) = (at.clamp(0, last) as usize, (at + 1).clamp(0, last) as usize);
+            let upper = a[l] * (1.0 - fx) + a[r] * fx;
+            let lower = b[l] * (1.0 - fx) + b[r] * fx;
+            upper * (1.0 - fy) + lower * fy
+        }));
+    }
+
+    /// The largest step between a pixel of the row `y` and those around it.
+    fn steps(&self, y: isize, out: &mut Vec<f32>) {
         let rows = [self.row(y - 1), self.row(y), self.row(y + 1)];
-        let both = |a: (f32, f32), b: (f32, f32)| (a.0.min(b.0), a.1.max(b.1));
-        let columns: Vec<(f32, f32)> = (0..self.wide)
-            .map(|x| rows.map(|r| (r[x], r[x])).into_iter().fold(NOTHING, both))
-            .collect();
-        (0..self.wide)
-            .map(|x| {
-                let beside = &columns[x.saturating_sub(1)..(x + 2).min(self.wide)];
-                beside.iter().copied().fold(NOTHING, both)
-            })
-            .collect()
+        let mut low = vec![f32::MAX; self.wide];
+        let mut high = vec![f32::MIN; self.wide];
+        for row in rows {
+            for (x, v) in row.iter().enumerate() {
+                low[x] = low[x].min(*v);
+                high[x] = high[x].max(*v);
+            }
+        }
+        out.clear();
+        out.extend((0..self.wide).map(|x| {
+            let around = x.saturating_sub(1)..(x + 2).min(self.wide);
+            let least = low[around.clone()].iter().copied().fold(f32::MAX, f32::min);
+            let most = high[around].iter().copied().fold(f32::MIN, f32::max);
+            most - least
+        }));
     }
 }
 
-/// No value yet.
-const NOTHING: (f32, f32) = (f32::MAX, f32::MIN);
-
 /// Blurred a little, so that a thin line does not depend on where the pixels are.
 const BLUR: f32 = 0.25;
+
+/// How far apart two pages are at `shift`, looking at some of the pixels. One that is very
+/// different counts no more than one that is a little different, because it was changed.
+fn apart(old: &Plane, new: &Plane, shift: Shift) -> f32 {
+    let mut moved = Vec::new();
+    let mut sum = 0.0;
+    for y in (0..old.rows()).step_by(3) {
+        let y = old.top + y as isize;
+        new.moved(y, shift, &mut moved);
+        for (a, b) in old.row(y).iter().zip(&moved).step_by(2) {
+            sum += (a - b).abs().min(24.0);
+        }
+    }
+    sum
+}
+
+/// How much two pages are moved against each other, from a strip of both.
+fn shift_between(old: &(usize, Rendered), new: &(usize, Rendered), wide: usize) -> Shift {
+    let rows = old.1.height.min(new.1.height) as usize;
+    let light = |strip: &(usize, Rendered)| {
+        Plane::of(strip, strip.0 as isize - 1, rows + 2, wide, 3).mixed(BLUR, BLUR)
+    };
+    let (a, b) = (light(old), light(new));
+    // How light each row and each column is, all together.
+    let sums = |p: &Plane| {
+        let mut columns = vec![0f64; wide];
+        let mut lines = Vec::with_capacity(p.rows());
+        for row in p.values.chunks_exact(wide) {
+            let mut sum = 0.0;
+            for (c, v) in columns.iter_mut().zip(row) {
+                *c += f64::from(*v);
+                sum += f64::from(*v);
+            }
+            lines.push(sum);
+        }
+        (columns, lines)
+    };
+    let ((ax, ay), (bx, by)) = (sums(&a), sums(&b));
+    let none = Shift::default();
+    let mut best = (apart(&a, &b, none), none);
+    if best.0 == 0.0 {
+        return none;
+    }
+    // Lines of text look much like the lines after them, so a few places are tried.
+    for y in best_steps(&ay, &by) {
+        for x in best_steps(&ax, &bx) {
+            let shift = Shift {
+                x: x as f32,
+                y: y as f32,
+            };
+            let far = apart(&a, &b, shift);
+            if far < best.0 {
+                best = (far, shift);
+            }
+        }
+    }
+    let fine = refined(&a, &b, best.1);
+    if apart(&a, &b, fine) < best.0 {
+        best.1 = fine;
+    }
+    let mut found = best.1;
+    // As good as a whole pixel.
+    for v in [&mut found.x, &mut found.y] {
+        if (*v - v.round()).abs() < 0.02 {
+            *v = v.round();
+        }
+    }
+    found
+}
+
+/// The steps at which two rows of numbers fit best, and none at all.
+fn best_steps(a: &[f64], b: &[f64]) -> Vec<isize> {
+    let count = a.len().min(b.len());
+    let most = FARTHEST.min(count / 4) as isize;
+    let far = |step: isize| {
+        let from = (-step).max(0) as usize;
+        let to = count - step.max(0) as usize;
+        let sum: f64 = (from..to)
+            .map(|i| (a[i] - b[(i as isize + step) as usize]).abs())
+            .sum();
+        sum / (to - from) as f64
+    };
+    let all: Vec<(f64, isize)> = (-most..=most).map(|step| (far(step), step)).collect();
+    // Only those that fit better than the steps beside them.
+    let mut found: Vec<(f64, isize)> = (0..all.len())
+        .filter(|&i| {
+            let beside = |j: usize| all.get(j).is_none_or(|b| all[i].0 <= b.0);
+            beside(i.wrapping_sub(1)) && beside(i + 1)
+        })
+        .map(|i| all[i])
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.truncate(4);
+    let mut steps: Vec<isize> = found.into_iter().map(|f| f.1).collect();
+    if !steps.contains(&0) {
+        steps.push(0);
+    }
+    steps
+}
+
+/// Follow the slopes of the picture to the place where the pages fit, at most one and a half
+/// pixels away.
+fn refined(old: &Plane, new: &Plane, start: Shift) -> Shift {
+    let mut at = start;
+    for _ in 0..4 {
+        let (mut xx, mut xy, mut yy, mut ex, mut ey) = (1f64, 0f64, 1f64, 0f64, 0f64);
+        let (mut above, mut here, mut below) = (Vec::new(), Vec::new(), Vec::new());
+        for y in (1..old.rows().saturating_sub(1)).step_by(2) {
+            let y = old.top + y as isize;
+            new.moved(y - 1, at, &mut above);
+            new.moved(y, at, &mut here);
+            new.moved(y + 1, at, &mut below);
+            let row = old.row(y);
+            let slopes = here.windows(3).zip(above.iter().zip(&below).skip(1));
+            for (light, (here, (above, below))) in row.iter().skip(1).zip(slopes) {
+                let off = f64::from(light - here[1]);
+                let gx = f64::from(here[2] - here[0]) / 2.0;
+                let gy = f64::from(below - above) / 2.0;
+                xx += gx * gx;
+                xy += gx * gy;
+                yy += gy * gy;
+                ex += gx * off;
+                ey += gy * off;
+            }
+        }
+        let size = xx * yy - xy * xy;
+        if size <= f64::EPSILON * xx * yy {
+            break;
+        }
+        let (dx, dy) = ((ex * yy - ey * xy) / size, (ey * xx - ex * xy) / size);
+        let near = |v: f32, by: f64, from: f32| (v + by as f32).clamp(from - 1.5, from + 1.5);
+        at = Shift {
+            x: near(at.x, dx, start.x),
+            y: near(at.y, dy, start.y),
+        };
+        if dx.abs() < 0.005 && dy.abs() < 0.005 {
+            break;
+        }
+    }
+    at
+}
+
+/// How much is drawn on a strip: the steps between pixels beside each other.
+fn ink(strip: &(usize, Rendered)) -> u64 {
+    let line = strip.1.width as usize * 4;
+    let rows = strip.1.rgba.chunks_exact(line.max(1)).step_by(4);
+    rows.map(|row| {
+        let greens = row.iter().skip(1).step_by(4);
+        let next = greens.clone().skip(1);
+        let steps = greens.zip(next).map(|(a, b)| u64::from(a.abs_diff(*b)));
+        steps.sum::<u64>()
+    })
+    .sum()
+}
 
 /// Nothing on the strip has a colour.
 fn is_grey(strip: &(usize, Rendered)) -> bool {
@@ -288,30 +471,58 @@ impl Cells {
         new: &(usize, Rendered),
         (w, h): (usize, usize),
         (top, end): (usize, usize),
+        shift: Shift,
         channels: usize,
     ) {
         let rows = end - top;
         let around = (top.saturating_sub(3), (end + 3).min(h));
-        if rows_of(old, around.0, around.1, w) == rows_of(new, around.0, around.1, w) {
+        let (a, b) = (
+            rows_of(old, around.0, around.1, w),
+            rows_of(new, around.0, around.1, w),
+        );
+        if shift == Shift::default() && a == b {
             return;
         }
         let mut worst = vec![0f32; rows * w];
-        let first = top as isize;
+        let (first, down) = (top as isize, shift.y.floor() as isize);
+        let part = |v: f32| {
+            let f = v - v.floor();
+            f * (1.0 - f) / 2.0
+        };
+        let (px, py) = (part(shift.x), part(shift.y));
+        // Beyond the other page there is nothing to compare with.
+        let inside = |at: f32, all: usize| at >= 0.0 && at <= (all - 1) as f32;
+        let (mut line, mut steps_a, mut steps_b) = (Vec::new(), Vec::new(), Vec::new());
         for channel in 0..channels {
-            let blurred =
-                |strip| Plane::of(strip, first - 2, rows + 4, w, channel).mixed(BLUR, BLUR);
-            let (a, b) = (blurred(old), blurred(new));
+            let mut a = Plane::of(old, first - 3, rows + 6, w, channel).mixed(BLUR, BLUR);
+            if px > 0.0 || py > 0.0 {
+                // Between two pixels the new page is a little softer. The old one is made as soft.
+                a = a.mixed(px, py);
+            }
+            let b = Plane::of(new, first - 2 + down, rows + 5, w, channel).mixed(BLUR, BLUR);
+            let mut moved = Plane {
+                wide: w,
+                top: first - 1,
+                values: Vec::with_capacity((rows + 2) * w),
+            };
+            for y in first - 1..=end as isize {
+                b.moved(y, shift, &mut line);
+                moved.values.extend_from_slice(&line);
+            }
             for at in 0..rows {
                 let y = first + at as isize;
-                let (near_a, near_b) = (a.around(y), b.around(y));
-                let (a, b) = (a.row(y), b.row(y));
+                if !inside(y as f32 + shift.y, h) {
+                    continue;
+                }
+                a.steps(y, &mut steps_a);
+                moved.steps(y, &mut steps_b);
+                let (a, b) = (a.row(y), moved.row(y));
                 for (x, worst) in worst[at * w..(at + 1) * w].iter_mut().enumerate() {
-                    // Letters are drawn at whole pixels, so one that moved by a hair can be a
-                    // pixel further. What is right beside it on the other page is the same.
-                    let beyond = |v: f32, (low, high): (f32, f32)| (low - v).max(v - high);
-                    let off = beyond(a[x], near_b[x]).max(beyond(b[x], near_a[x]));
-                    let step = (near_a[x].1 - near_a[x].0).max(near_b[x].1 - near_b[x].0);
-                    *worst = worst.max(off - step * EDGE - NOISE);
+                    let edge = steps_a[x].max(steps_b[x]) * EDGE;
+                    let off = (a[x] - b[x]).abs() - edge - NOISE;
+                    if off > *worst && inside(x as f32 + shift.x, w) {
+                        *worst = off;
+                    }
                 }
             }
         }
@@ -344,69 +555,11 @@ impl Cells {
     }
 }
 
-/// The rows to draw at once.
-fn strips(old: &Sheet<'_>, new: &Sheet<'_>, h: usize) -> Vec<(usize, usize)> {
-    let most = old.most.min(new.most) / old.width.max(new.width).max(1);
-    let tall = if old.height.max(new.height) <= most {
-        h.max(1)
-    } else {
-        most.saturating_sub(2 * MARGIN).max(ROWS)
-    };
-    let strips = (0..h).step_by(tall).map(|top| (top, (top + tall).min(h)));
-    strips.collect()
-}
-
-fn draw(old: &mut Sheet<'_>, new: &mut Sheet<'_>, (top, end): (usize, usize)) -> Option<()> {
-    let from = top.saturating_sub(MARGIN);
-    old.strip(from, (end + MARGIN).min(old.height) - from)?;
-    new.strip(from, (end + MARGIN).min(new.height) - from)
-}
-
-/// The middle of a pixel or a square, on a page that is 1 wide and 1 high.
-fn middle(at: usize, size: usize, all: usize) -> f32 {
-    (at as f32 + 0.5) * size as f32 / all as f32
-}
-
-/// Whether two pages are the same in every dot, but for the places that don't count. `None` when a
-/// page can't be drawn, or when `cancel` was set.
-pub fn same(
-    old: &mut Sheet<'_>,
-    new: &mut Sheet<'_>,
-    counts: impl Fn(f32, f32) -> bool,
-    cancel: &AtomicBool,
-) -> Option<bool> {
-    if (old.width, old.height) != (new.width, new.height) {
-        return Some(false);
-    }
-    let (w, h) = (old.width, old.height);
-    for strip in strips(old, new, h) {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        draw(old, new, strip)?;
-        let rows = |sheet| rows_of(sheet, strip.0, strip.1, w);
-        let (a, b) = (rows(old.strip.as_ref()?), rows(new.strip.as_ref()?));
-        for (y, (a, b)) in a.into_iter().zip(b).enumerate() {
-            if a == b {
-                continue;
-            }
-            let y = middle(strip.0 + y, 1, h);
-            let mut pixels = a.chunks(4).zip(b.chunks(4)).enumerate();
-            if pixels.any(|(x, (a, b))| a != b && counts(middle(x, 1, w), y)) {
-                return Some(false);
-            }
-        }
-    }
-    Some(true)
-}
-
-/// Where two pages look different, but for the places that don't count. Nothing when they look the
-/// same. A page of another shape is different as a whole. `None` when a page can't be drawn, or
-/// when `cancel` was set.
+/// Where two pages look different. Nothing when they look the same. A page of another shape is
+/// different as a whole. `None` when a page can't be drawn, or when `cancel` was set.
 pub fn differences(
     old: &mut Sheet<'_>,
     new: &mut Sheet<'_>,
-    counts: impl Fn(f32, f32) -> bool,
     cancel: &AtomicBool,
 ) -> Option<Vec<Place>> {
     let (w, h) = (old.width.min(new.width), old.height.min(new.height));
@@ -414,27 +567,59 @@ pub fn differences(
     if w < 8 || h < 8 || far(old.width, new.width) || far(old.height, new.height) {
         return Some(vec![WHOLE]);
     }
+    let most = old.most.min(new.most) / old.width.max(new.width);
+    let tall = if old.height.max(new.height) <= most {
+        h
+    } else {
+        most.saturating_sub(2 * MARGIN).max(ROWS)
+    };
+    let strips = (0..h).step_by(tall).map(|top| (top, (top + tall).min(h)));
+    let strips: Vec<(usize, usize)> = strips.collect();
+    let draw = |old: &mut Sheet<'_>, new: &mut Sheet<'_>, (top, end): (usize, usize)| {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let from = top.saturating_sub(MARGIN);
+        old.strip(from, (end + MARGIN).min(old.height) - from)?;
+        new.strip(from, (end + MARGIN).min(new.height) - from)
+    };
+    // The part with most on it says how the pages lie.
+    let mut best = (0, strips[0]);
+    if strips.len() > 1 {
+        for strip in &strips {
+            draw(old, new, *strip)?;
+            let much = ink(old.strip.as_ref()?).min(ink(new.strip.as_ref()?));
+            if much > best.0 {
+                best = (much, *strip);
+            }
+        }
+    }
+    draw(old, new, best.1)?;
+    let shift = shift_between(old.strip.as_ref()?, new.strip.as_ref()?, w);
+
     let (wide, high) = (w.div_ceil(CELL), h.div_ceil(CELL));
     let mut cells = Cells {
         wide,
         high,
         sums: vec![0.0; wide * high],
     };
-    for strip in strips(old, new, h) {
+    for strip in strips {
         draw(old, new, strip)?;
-        let (a, b) = (old.strip.as_ref()?, new.strip.as_ref()?);
-        let channels = if is_grey(a) && is_grey(b) { 1 } else { 3 };
+        let grey = is_grey(old.strip.as_ref()?) && is_grey(new.strip.as_ref()?);
+        let channels = if grey { 1 } else { 3 };
         for top in (strip.0..strip.1).step_by(ROWS) {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
             let rows = (top, (top + ROWS).min(strip.1));
-            cells.add(a, b, (w, h), rows, channels);
-        }
-    }
-    for (at, sum) in cells.sums.iter_mut().enumerate() {
-        if *sum > 0.0 && !counts(middle(at % wide, CELL, w), middle(at / wide, CELL, h)) {
-            *sum = 0.0;
+            cells.add(
+                old.strip.as_ref()?,
+                new.strip.as_ref()?,
+                (w, h),
+                rows,
+                shift,
+                channels,
+            );
         }
     }
     Some(places(cells.changed(), (wide, high), (w, h)))
@@ -529,18 +714,30 @@ mod tests {
     fn differences(old: &Rendered, new: &Rendered) -> Vec<Place> {
         let never = AtomicBool::new(false);
         let found = |most: usize| {
-            super::differences(
-                &mut sheet(old, most),
-                &mut sheet(new, most),
-                |_, _| true,
-                &never,
-            )
-            .unwrap()
+            super::differences(&mut sheet(old, most), &mut sheet(new, most), &never).unwrap()
         };
         let whole = found(MOST_PIXELS);
         // The same in strips.
         assert_eq!(whole.len(), found(401 * 300).len());
         whole
+    }
+
+    /// The page as another program would draw it, moved by a part of a pixel.
+    fn moved(page: &Rendered, x: f32, y: f32) -> Rendered {
+        let (w, h) = (page.width as usize, page.height as usize);
+        let mut out = page.clone();
+        for channel in 0..3 {
+            let strip = (0, page.clone());
+            let plane = Plane::of(&strip, 0, h, w, channel);
+            let mut line = Vec::new();
+            for row in 0..h {
+                plane.moved(row as isize, Shift { x: -x, y: -y }, &mut line);
+                for (at, v) in line.iter().enumerate() {
+                    out.rgba[(row * w + at) * 4 + channel] = v.round() as u8;
+                }
+            }
+        }
+        out
     }
 
     /// Lines of the size of small letters, all over the page.
@@ -562,64 +759,36 @@ mod tests {
     }
 
     #[test]
-    fn one_line_of_a_small_letter_counts() {
+    fn pages_are_lined_up_to_a_part_of_a_pixel() {
+        let a = page(400, 600, &written(400, 600));
+        for (x, y) in [(0.5, 0.5), (3.4, -2.6), (-7.0, 21.3)] {
+            let b = moved(&a, x, y);
+            let found = shift_between(&(0, a.clone()), &(0, b.clone()), 400);
+            let off = (found.x - x).abs().max((found.y - y).abs());
+            assert!(off < 0.1, "{found:?} for {x} {y}");
+            assert_eq!(differences(&a, &b), [], "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn one_line_of_a_small_letter_counts_also_on_a_moved_page() {
         let all = written(400, 600);
         let a = page(400, 600, &all);
         // A stroke, two pixels wide, is gone.
+        let less: Vec<_> = (all.iter().enumerate())
+            .filter(|(n, _)| *n != all.len() / 2)
+            .map(|(_, b)| *b)
+            .collect();
         let gone = all[all.len() / 2];
-        let less: Vec<_> = all.iter().filter(|b| **b != gone).copied().collect();
-        let b = page(400, 600, &less);
-        for found in [differences(&a, &b), differences(&b, &a)] {
-            assert_eq!(found.len(), 1);
-            let Place { x, y, w, h } = found[0];
-            let (cx, cy) = (gone.0 as f32 + 1.0, gone.1 as f32 + 1.0);
-            assert!(x * 400.0 <= cx && (x + w) * 400.0 >= cx);
-            assert!(y * 600.0 <= cy && (y + h) * 600.0 >= cy);
-        }
-    }
-
-    #[test]
-    fn a_line_of_letters_drawn_one_pixel_further_is_the_same() {
-        let all = written(400, 600);
-        let further = |b: &(u32, u32, u32, u32)| {
-            let by = u32::from((190..310).contains(&b.1));
-            (b.0, b.1 + by, b.2, b.3)
-        };
-        let moved: Vec<_> = all.iter().map(further).collect();
-        let (a, b) = (page(400, 600, &all), page(400, 600, &moved));
-        assert_eq!(differences(&a, &b), []);
-        assert_eq!(differences(&b, &a), []);
-    }
-
-    #[test]
-    fn some_places_do_not_count() {
-        let a = page(400, 600, &[(40, 40, 100, 20)]);
-        let b = page(400, 600, &[(40, 40, 100, 20), (200, 480, 40, 16)]);
-        let never = AtomicBool::new(false);
-        for most in [MOST_PIXELS, 401 * 300] {
-            let mut pair = (sheet(&a, most), sheet(&b, most));
-            for (from, equal) in [(1.0, false), (0.75, true)] {
-                let counts = |_: f32, y: f32| y < from;
-                let is = super::same(&mut pair.0, &mut pair.1, counts, &never);
-                assert_eq!(is, Some(equal));
-                let found = super::differences(&mut pair.0, &mut pair.1, counts, &never);
-                assert_eq!(found.unwrap().is_empty(), equal);
+        for (x, y) in [(0.0, 0.0), (0.4, 0.5), (3.4, -2.6)] {
+            let b = moved(&page(400, 600, &less), x, y);
+            for (found, x, y) in [(differences(&a, &b), 0.0, 0.0), (differences(&b, &a), x, y)] {
+                assert_eq!(found.len(), 1, "{x} {y}");
+                let place = found[0];
+                let (cx, cy) = (gone.0 as f32 + x + 1.0, gone.1 as f32 + y + 1.0);
+                assert!(place.x * 400.0 <= cx && (place.x + place.w) * 400.0 >= cx);
+                assert!(place.y * 600.0 <= cy && (place.y + place.h) * 600.0 >= cy);
             }
-            let is = super::same(
-                &mut sheet(&a, most),
-                &mut sheet(&a, most),
-                |_, _| true,
-                &never,
-            );
-            assert_eq!(is, Some(true));
-        }
-        // One dot is enough, and another shape is never the same.
-        let mut dot = a.clone();
-        dot.rgba[4 * 100_000] = 254;
-        for other in [dot, page(401, 600, &[(40, 40, 100, 20)])] {
-            let (mut x, mut y) = (sheet(&a, MOST_PIXELS), sheet(&other, MOST_PIXELS));
-            let is = super::same(&mut x, &mut y, |_, _| true, &never);
-            assert_eq!(is, Some(false));
         }
     }
 
@@ -663,14 +832,10 @@ mod tests {
         let never = AtomicBool::new(false);
         let mut broken = sheet(&a, MOST_PIXELS);
         broken.draw = Box::new(|_, _| None);
-        let all = |_: f32, _: f32| true;
-        let mut whole = sheet(&a, MOST_PIXELS);
-        assert!(super::differences(&mut whole, &mut broken, all, &never).is_none());
-        assert!(super::same(&mut whole, &mut broken, all, &never).is_none());
+        assert!(super::differences(&mut sheet(&a, MOST_PIXELS), &mut broken, &never).is_none());
         never.store(true, Ordering::Relaxed);
         let (mut x, mut y) = (sheet(&a, MOST_PIXELS), sheet(&a, MOST_PIXELS));
-        assert!(super::differences(&mut x, &mut y, all, &never).is_none());
-        assert!(super::same(&mut x, &mut y, all, &never).is_none());
+        assert!(super::differences(&mut x, &mut y, &never).is_none());
     }
 
     #[test]
