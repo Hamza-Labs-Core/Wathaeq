@@ -52,7 +52,7 @@ export component OutlinePane inherits Rectangle {
     // The keyboard goes back to the pages.
     callback done();
 
-    private property <length> row: 30px;
+    private property <length> line: 30px;
     private property <int> chosen: Bookmarks.chosen;
     private property <int> naming: Bookmarks.editing;
     private property <int> back: Bookmarks.back;
@@ -86,11 +86,11 @@ export component OutlinePane inherits Rectangle {
     // Scroll the title in this row into view.
     function show-row(at: int) {
         if at >= 0 {
-            let top = at * root.row;
+            let top = at * root.line;
             if top + list.content-y < 0px {
                 list.content-y = -top;
-            } else if top + root.row + list.content-y > list.height {
-                list.content-y = list.height - top - root.row;
+            } else if top + root.line + list.content-y > list.height {
+                list.content-y = list.height - top - root.line;
             }
         }
     }
@@ -189,7 +189,7 @@ export component OutlinePane inherits Rectangle {
                     property <bool> naming: Bookmarks.editing == entry.index;
                     property <length> indent: 8px + entry.depth * 12px;
                     property <length> toggle-space: entry.has-children ? 32px : 0px;
-                    height: root.row;
+                    height: root.line;
                     width: root.width - 4px;
                     background: self.picked ? Tokens.accent-soft : transparent;
                     accessible-role: button;
