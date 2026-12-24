@@ -478,6 +478,7 @@ impl Filler {
         }
         let ui = win.global::<Forms>();
         ui.set_menu(false);
+        ui.set_resumed(false);
         self.moving.set(true);
         let jump = {
             let mut s = self.desk.parts.state.borrow_mut();
@@ -732,8 +733,10 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
     ui.on_resume(move || {
         let place = f.left.get();
         let there = place.is_some_and(|p| f.desk.parts.state.borrow().field_at(p).is_some());
-        if there {
-            f.focus(place);
+        if there && f.focus(place) {
+            if let Some(win) = f.window() {
+                win.global::<Forms>().set_resumed(true);
+            }
         }
     });
     let f = Rc::clone(&filler);

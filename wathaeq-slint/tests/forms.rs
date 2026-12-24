@@ -527,11 +527,11 @@ fn a_question_about_a_web_address_gives_the_keys_back() {
             focus(&ui, w.name);
             type_text(ui.window(), "Sara");
             ask(&ui, Key::Escape);
-            press(&ui, Key::End);
-            type_text(ui.window(), " Ali");
+            // The next letters go on where the last ones ended, and replace nothing.
+            type_text(ui.window(), " AliB");
+            press(&ui, Key::LeftArrow);
             ask(&ui, Key::Return);
-            press(&ui, Key::End);
-            type_text(ui.window(), " B");
+            type_text(ui.window(), " ");
             ui.invoke_organize_save(false, false);
             let name = value(&read(saved.borrow().last().unwrap()), w.name);
             assert_eq!(name, "Sara Ali B");

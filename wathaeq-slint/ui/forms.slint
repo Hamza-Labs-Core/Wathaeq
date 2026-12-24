@@ -83,6 +83,10 @@ export global Forms {
     // Put the old text back and leave the field.
     callback revert();
     callback leave(int);
+    // Where the caret was in the text field that was left last, and whether it goes back there.
+    // Without that all text is selected, and the next letter would replace what was typed.
+    in-out property <int> caret;
+    in-out property <bool> resumed;
     // Go on with the text field that was left last.
     callback resume();
     callback toggle(int);
@@ -282,13 +286,21 @@ export component FormField inherits Rectangle {
                 changed again => { self.focus(); }
                 init => {
                     self.focus();
-                    self.select-all();
+                    if Forms.resumed {
+                        self.set-selection-offsets(Forms.caret, Forms.caret);
+                        Forms.resumed = false;
+                    } else {
+                        self.select-all();
+                    }
                     // It has the keys before anyone looks for a change.
                     Typing.note(3, true);
                 }
                 changed has-focus => {
                     Typing.note(3, self.has-focus);
-                    if !self.has-focus { Forms.leave(root.box.place); }
+                    if !self.has-focus {
+                        Forms.caret = self.cursor-position-byte-offset;
+                        Forms.leave(root.box.place);
+                    }
                 }
             }
             if tools > 0px: TouchArea {
