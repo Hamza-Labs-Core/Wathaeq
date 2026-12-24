@@ -79,6 +79,18 @@ fn a_new_sentence_is_one_change() {
     );
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].0, ChangeKind::Changed);
+
+    // The full stop belongs to the sentence that it ends, not to the one before.
+    let (short, long) = ("It is due. Bye.", "It is due. It is free. Bye.");
+    let more = "It is free.".to_string();
+    assert_eq!(
+        changes(&[short], &[long]),
+        [(ChangeKind::Added, String::new(), more.clone())]
+    );
+    assert_eq!(
+        changes(&[long], &[short]),
+        [(ChangeKind::Removed, more, String::new())]
+    );
 }
 
 #[test]

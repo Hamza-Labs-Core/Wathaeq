@@ -189,9 +189,15 @@ fn a_file_compared_with_what_is_saved_of_it() {
         ui.invoke_run_command("text".into());
         settle(ui.window());
         assert!(!comparing.get_open());
-        ui.global::<wathaeq_slint::Writing>()
-            .set_draft("Unsaved".into());
-        ui.global::<wathaeq_slint::Writing>().invoke_finish(true);
+        let typing = ui.global::<wathaeq_slint::Writing>();
+        typing.invoke_finish(true);
+        // Below everything on the page, because letters over each other are read as one word.
+        let page = session(false);
+        let text = page.base_document().page_text(0).unwrap().glyphs.clone();
+        let last = text.iter().map(|g| g.rect.y + g.rect.h).fold(0., f32::max);
+        typing.invoke_begin(0, 48., last + 12.);
+        typing.set_draft("Unsaved".into());
+        typing.invoke_finish(true);
         settle(ui.window());
         assert!(ui.get_dirty());
         tabs.compare(old);
