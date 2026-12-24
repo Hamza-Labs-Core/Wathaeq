@@ -367,6 +367,25 @@ fn middle(at: usize, size: usize, all: usize) -> f32 {
     (at as f32 + 0.5) * size as f32 / all as f32
 }
 
+/// Whether a dot of the rows that were drawn last is further apart than `most`, where it counts.
+fn has_other_dot(
+    old: &Sheet<'_>,
+    new: &Sheet<'_>,
+    (top, end): (usize, usize),
+    most: u8,
+    counts: impl Fn(f32, f32) -> bool,
+) -> Option<bool> {
+    let (w, h) = (old.width.min(new.width), old.height.min(new.height));
+    let rows = |strip| rows_of(strip, top, end, w);
+    let (a, b) = (rows(old.strip.as_ref()?), rows(new.strip.as_ref()?));
+    let is_other = |a: &[u8], b: &[u8]| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > most);
+    Some(a.into_iter().zip(b).enumerate().any(|(y, (a, b))| {
+        let y = middle(top + y, 1, h);
+        let mut dots = a.chunks(4).zip(b.chunks(4)).enumerate();
+        a != b && dots.any(|(x, (a, b))| is_other(a, b) && counts(middle(x, 1, w), y))
+    }))
+}
+
 /// Whether two pages are the same in every dot, but for the places that don't count. `None` when a
 /// page can't be drawn, or when `cancel` was set.
 pub fn same(
@@ -378,41 +397,44 @@ pub fn same(
     if (old.width, old.height) != (new.width, new.height) {
         return Some(false);
     }
-    let (w, h) = (old.width, old.height);
-    for strip in strips(old, new, h) {
+    for strip in strips(old, new, old.height) {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
         draw(old, new, strip)?;
-        let rows = |sheet| rows_of(sheet, strip.0, strip.1, w);
-        let (a, b) = (rows(old.strip.as_ref()?), rows(new.strip.as_ref()?));
-        for (y, (a, b)) in a.into_iter().zip(b).enumerate() {
-            if a == b {
-                continue;
-            }
-            let y = middle(strip.0 + y, 1, h);
-            let mut pixels = a.chunks(4).zip(b.chunks(4)).enumerate();
-            if pixels.any(|(x, (a, b))| a != b && counts(middle(x, 1, w), y)) {
-                return Some(false);
-            }
+        if has_other_dot(old, new, strip, 0, &counts)? {
+            return Some(false);
         }
     }
     Some(true)
 }
 
-/// Where two pages look different, but for the places that don't count. Nothing when they look the
-/// same. A page of another shape is different as a whole. `None` when a page can't be drawn, or
-/// when `cancel` was set.
+/// How two pages differ.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Difference {
+    /// What is certain. Nothing is here because of a line that is a pixel further.
+    pub places: Vec<Place>,
+    /// Some dot is not the same, whether or not it is in `places`.
+    pub any: bool,
+}
+
+/// Where two pages look different. Only places that count, by the first function, are listed. A
+/// dot that is not the same is noted where the second function says so. A page of another shape is
+/// different as a whole. `None` when a page can't be drawn, or when `cancel` was set.
 pub fn differences(
     old: &mut Sheet<'_>,
     new: &mut Sheet<'_>,
-    counts: impl Fn(f32, f32) -> bool,
+    listed: impl Fn(f32, f32) -> bool,
+    noted: impl Fn(f32, f32) -> bool,
     cancel: &AtomicBool,
-) -> Option<Vec<Place>> {
+) -> Option<Difference> {
     let (w, h) = (old.width.min(new.width), old.height.min(new.height));
     let far = |a: usize, b: usize| a.abs_diff(b) > 2 + a.max(b) / 100;
     if w < 8 || h < 8 || far(old.width, new.width) || far(old.height, new.height) {
-        return Some(vec![WHOLE]);
+        return Some(Difference {
+            places: vec![WHOLE],
+            any: true,
+        });
     }
     let (wide, high) = (w.div_ceil(CELL), h.div_ceil(CELL));
     let mut cells = Cells {
@@ -420,8 +442,10 @@ pub fn differences(
         high,
         sums: vec![0.0; wide * high],
     };
+    let mut any = false;
     for strip in strips(old, new, h) {
         draw(old, new, strip)?;
+        any = any || has_other_dot(old, new, strip, NOISE as u8, &noted)?;
         let (a, b) = (old.strip.as_ref()?, new.strip.as_ref()?);
         let channels = if is_grey(a) && is_grey(b) { 1 } else { 3 };
         for top in (strip.0..strip.1).step_by(ROWS) {
@@ -433,11 +457,13 @@ pub fn differences(
         }
     }
     for (at, sum) in cells.sums.iter_mut().enumerate() {
-        if *sum > 0.0 && !counts(middle(at % wide, CELL, w), middle(at / wide, CELL, h)) {
+        if *sum > 0.0 && !listed(middle(at % wide, CELL, w), middle(at / wide, CELL, h)) {
             *sum = 0.0;
         }
     }
-    Some(places(cells.changed(), (wide, high), (w, h)))
+    let places = places(cells.changed(), (wide, high), (w, h));
+    let any = any || !places.is_empty();
+    Some(Difference { places, any })
 }
 
 /// Squares that lie close to each other, as parts of the page.
@@ -526,17 +552,15 @@ mod tests {
         }
     }
 
-    fn differences(old: &Rendered, new: &Rendered) -> Vec<Place> {
+    fn noted(old: &Rendered, new: &Rendered, most: usize) -> Difference {
         let never = AtomicBool::new(false);
-        let found = |most: usize| {
-            super::differences(
-                &mut sheet(old, most),
-                &mut sheet(new, most),
-                |_, _| true,
-                &never,
-            )
-            .unwrap()
-        };
+        let all = |_: f32, _: f32| true;
+        let (mut old, mut new) = (sheet(old, most), sheet(new, most));
+        super::differences(&mut old, &mut new, all, all, &never).unwrap()
+    }
+
+    fn differences(old: &Rendered, new: &Rendered) -> Vec<Place> {
+        let found = |most: usize| noted(old, new, most).places;
         let whole = found(MOST_PIXELS);
         // The same in strips.
         assert_eq!(whole.len(), found(401 * 300).len());
@@ -589,6 +613,21 @@ mod tests {
         let (a, b) = (page(400, 600, &all), page(400, 600, &moved));
         assert_eq!(differences(&a, &b), []);
         assert_eq!(differences(&b, &a), []);
+        // But nobody says that the pages are the same.
+        assert!(noted(&a, &b, MOST_PIXELS).any && noted(&b, &a, 401 * 300).any);
+        assert!(!noted(&a, &a, MOST_PIXELS).any);
+    }
+
+    #[test]
+    fn a_pale_line_is_noted() {
+        let a = page(400, 600, &written(400, 600));
+        let mut b = a.clone();
+        for x in 50..350 {
+            b.rgba[(570 * 400 + x) * 4..][..3].fill(240);
+        }
+        for most in [MOST_PIXELS, 401 * 300] {
+            assert!(noted(&a, &b, most).any && noted(&b, &a, most).any);
+        }
     }
 
     #[test]
@@ -602,8 +641,8 @@ mod tests {
                 let counts = |_: f32, y: f32| y < from;
                 let is = super::same(&mut pair.0, &mut pair.1, counts, &never);
                 assert_eq!(is, Some(equal));
-                let found = super::differences(&mut pair.0, &mut pair.1, counts, &never);
-                assert_eq!(found.unwrap().is_empty(), equal);
+                let found = super::differences(&mut pair.0, &mut pair.1, counts, counts, &never);
+                assert_eq!(found.unwrap() == Difference::default(), equal);
             }
             let is = super::same(
                 &mut sheet(&a, most),
@@ -665,11 +704,11 @@ mod tests {
         broken.draw = Box::new(|_, _| None);
         let all = |_: f32, _: f32| true;
         let mut whole = sheet(&a, MOST_PIXELS);
-        assert!(super::differences(&mut whole, &mut broken, all, &never).is_none());
+        assert!(super::differences(&mut whole, &mut broken, all, all, &never).is_none());
         assert!(super::same(&mut whole, &mut broken, all, &never).is_none());
         never.store(true, Ordering::Relaxed);
         let (mut x, mut y) = (sheet(&a, MOST_PIXELS), sheet(&a, MOST_PIXELS));
-        assert!(super::differences(&mut x, &mut y, all, &never).is_none());
+        assert!(super::differences(&mut x, &mut y, all, all, &never).is_none());
         assert!(super::same(&mut x, &mut y, all, &never).is_none());
     }
 
