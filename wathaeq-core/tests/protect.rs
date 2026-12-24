@@ -92,15 +92,17 @@ fn a_file_with_only_limits_opens_without_a_password() {
         change: false,
         ..Allowed::default()
     };
-    edit.protect(Some(Protection::new("", &word(3), allowed).unwrap()))
-        .unwrap();
+    edit.protect(Some(
+        Protection::new(&String::new(), &word(3), allowed).unwrap(),
+    ))
+    .unwrap();
     let saved = edit.save_bytes(SaveMode::Compact).unwrap();
     assert!(open(&saved, None).is_ok());
 
     // What its author keeps back can't be lifted by giving it another password.
     let mut again = EditSession::open(saved, Limits::attachment()).unwrap();
     assert!(!again.can_protect());
-    let other = Protection::new(&word(4), "", Allowed::default()).unwrap();
+    let other = Protection::new(&word(4), &String::new(), Allowed::default()).unwrap();
     assert!(again.protect(Some(other)).is_err());
     assert!(again.protection().is_none());
 }
@@ -108,7 +110,7 @@ fn a_file_with_only_limits_opens_without_a_password() {
 #[test]
 fn a_file_with_a_password_gets_another_one() {
     let mut edit = EditSession::open(sample("ar"), Limits::attachment()).unwrap();
-    let lock = |n| Protection::new(&word(n), "", Allowed::default()).unwrap();
+    let lock = |n| Protection::new(&word(n), &String::new(), Allowed::default()).unwrap();
     edit.protect(Some(lock(1))).unwrap();
     let saved = edit.save_bytes(SaveMode::Compact).unwrap();
     let doc = open(&saved, Some(&word(1))).unwrap();
@@ -124,7 +126,7 @@ fn a_file_with_a_password_gets_another_one() {
         print: false,
         ..Allowed::default()
     };
-    let limits = Protection::new("", &word(6), allowed).unwrap();
+    let limits = Protection::new(&String::new(), &word(6), allowed).unwrap();
     again.protect(Some(limits)).unwrap();
     assert!(again.save_bytes(SaveMode::Compact).is_err());
     // Without one the question is still asked.
@@ -136,7 +138,7 @@ fn a_file_with_a_password_gets_another_one() {
 fn changes_are_in_the_locked_file_and_the_window_still_shows_them() {
     let mut edit = EditSession::open(sample("en"), Limits::attachment()).unwrap();
     edit.protect(Some(
-        Protection::new(&word(2), "", Allowed::default()).unwrap(),
+        Protection::new(&word(2), &String::new(), Allowed::default()).unwrap(),
     ))
     .unwrap();
     edit.rotate_pages(&[0], 90).unwrap();
@@ -168,9 +170,13 @@ fn changes_are_in_the_locked_file_and_the_window_still_shows_them() {
 #[test]
 fn a_password_typed_in_two_parts_is_the_same() {
     let mut edit = EditSession::open(sample("en"), Limits::attachment()).unwrap();
-    let whole = "\u{E9}".repeat(3);
-    let parts = "e\u{301}".repeat(3);
-    let lock = Protection::new(&parts, "", Allowed::default()).unwrap();
+    let typed = |codes: &[u32]| -> String {
+        let letters = codes.iter().filter_map(|c| char::from_u32(*c));
+        letters.collect::<String>().repeat(3)
+    };
+    let whole = typed(&[0xE9]);
+    let parts = typed(&[0x65, 0x301]);
+    let lock = Protection::new(&parts, &String::new(), Allowed::default()).unwrap();
     edit.protect(Some(lock)).unwrap();
     let saved = edit.save_bytes(SaveMode::Compact).unwrap();
     assert!(open(&saved, Some(&whole)).is_ok());
@@ -206,7 +212,7 @@ fn only_a_password_that_breaks_the_rule_for_mixed_writing_may_be_refused() {
     ] {
         assert!(may_be_refused(&refused), "{refused}");
         // It locks and opens a file all the same.
-        assert!(Protection::new(&refused, "", Allowed::default()).is_ok());
+        assert!(Protection::new(&refused, &String::new(), Allowed::default()).is_ok());
     }
 }
 
