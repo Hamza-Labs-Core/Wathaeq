@@ -8,7 +8,7 @@ use super::{
     page_rect_to_view, tabs::TabSet, ExportFlightGuard, Markup, RedactBox, Redacting, Session,
     ViewerWindow,
 };
-use slint::{ComponentHandle, Model, VecModel};
+use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
