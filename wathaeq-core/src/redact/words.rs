@@ -4,10 +4,12 @@
 
 use super::content::{lists_of, parse, Op};
 use super::drawn::all_on;
+use super::needed::{drawing, shown_content};
 use super::{Outcome, RedactError};
 use crate::document::Document;
 use crate::security::decode_pdf_string;
 use crate::writer::PdfVal;
+use crate::Error;
 use hayro_syntax::object::{Dict, MaybeRef, Name, Object, Stream, String as PdfString};
 use hayro_syntax::page::Resources;
 use std::collections::BTreeSet;
@@ -145,7 +147,7 @@ pub(super) fn on_page(doc: &Document, page: usize, drawings: &BTreeSet<u32>) -> 
             of_dict(&dict, 0, &mut out);
         }
     }
-    if let Ok(ops) = parse(raw.page_stream().unwrap_or_default(), limits) {
+    if let Ok(ops) = shown_content(raw, limits).and_then(|data| parse(&data, limits)) {
         out.extend(said(&ops, &lists, false).0);
     }
     for object in doc.raw_pdf().objects() {
@@ -155,7 +157,7 @@ pub(super) fn on_page(doc: &Document, page: usize, drawings: &BTreeSet<u32>) -> 
         }
         let own = s.dict().get::<Dict<'_>>(b"Resources").map(Resources::new);
         let lists = [own.as_ref().unwrap_or(raw.resources())];
-        let ops = s.decoded_data().ok().and_then(|d| parse(&d, limits).ok());
+        let ops = drawing(&s, limits).and_then(|data| parse(&data, limits));
         out.extend(
             ops.map(|ops| said(&ops, &lists, false).0)
                 .unwrap_or_default(),
@@ -184,8 +186,8 @@ pub(super) fn check(new: &Document, gone: &Words, marked: &BTreeSet<usize>) -> O
     let mut left = Words::new();
     let mut by_page: Vec<(usize, Words)> = Vec::new();
     for (i, raw) in new.raw_pdf().pages().iter().enumerate() {
-        let data = raw.page_stream().unwrap_or_default();
-        let (all, here) = match parse(data, limits) {
+        let ops = shown_content(raw, limits).and_then(|data| parse(&data, limits));
+        let (all, here) = match ops {
             Ok(ops) => said(&ops, &[raw.resources()], !marked.contains(&i)),
             // Nobody knows what it says.
             Err(_) => (gone.clone(), Words::new()),
@@ -204,8 +206,15 @@ pub(super) fn check(new: &Document, gone: &Words, marked: &BTreeSet<usize>) -> O
         if !is_drawing(&s) {
             continue;
         }
-        let ops = s.decoded_data().ok().and_then(|d| parse(&d, limits).ok());
-        let Some(ops) = ops else { continue };
+        let ops = match drawing(&s, limits).and_then(|data| parse(&data, limits)) {
+            Ok(ops) => ops,
+            Err(Error::BudgetExceeded(_)) => {
+                // It may say any of them, and nobody looked.
+                left.extend(gone.iter().cloned());
+                continue;
+            }
+            Err(_) => continue,
+        };
         let own = s.dict().get::<Dict<'_>>(b"Resources").map(Resources::new);
         let one = own.as_ref().map(|own| [own]);
         let lists = one.as_ref().map_or(&lists[..], |own| &own[..]);

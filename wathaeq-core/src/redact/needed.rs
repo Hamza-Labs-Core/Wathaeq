@@ -6,7 +6,10 @@ use super::content::{balanced, parse, reach, tables, Kind, Used};
 use super::drawn;
 use crate::document::Document;
 use crate::limits::Limits;
-use crate::preflight::{drawing_data, expansion_limit};
+use crate::preflight::{
+    decode_stream_bounded, drawing_data, expansion_limit, has_unresolved_filter_or_params,
+    is_external, StreamDecodeErr,
+};
 use crate::writer::{PdfBuilder, PdfCopier, PdfVal};
 use crate::{Error, Result};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Stream};
@@ -68,6 +71,52 @@ impl Names {
 fn decoded(drawing: &Stream<'_>, limits: Limits) -> Result<Vec<u8>> {
     let data = drawing_data(drawing, limits);
     data.ok_or_else(|| Error::InvalidPdf("a drawing cannot be read".into()))
+}
+
+/// What a stream consists of, or `None` for one that cannot be unpacked, which nothing shows. One
+/// that is too much for `limits` is an error, and so is one that is not read the same everywhere:
+/// taken for empty, it would stay in the file without anybody having looked at it.
+fn read(stream: &Stream<'_>, limits: Limits) -> Result<Option<Vec<u8>>> {
+    if is_external(stream.dict()) || has_unresolved_filter_or_params(stream.dict()) {
+        return Err(Error::InvalidPdf("a drawing in another file".into()));
+    }
+    let most = limits.max_total_decompressed_bytes;
+    match decode_stream_bounded(stream, limits, most, None, true, None) {
+        Ok((data, _)) => Ok(data),
+        Err(StreamDecodeErr::BudgetExceeded) => {
+            Err(Error::BudgetExceeded("a drawing is too large".into()))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// What a drawing consists of. The library that reads the file would unpack it without a limit.
+pub(super) fn drawing(stream: &Stream<'_>, limits: Limits) -> Result<Vec<u8>> {
+    let data = read(stream, limits)?;
+    data.ok_or_else(|| Error::InvalidPdf("a drawing cannot be read".into()))
+}
+
+/// The content of a page as it is shown: without the parts that cannot be read. One that is too
+/// much for `limits` is an error, which must not be taken for an empty page.
+pub(super) fn shown_content(page: &Page<'_>, limits: Limits) -> Result<Vec<u8>> {
+    let raw = page.raw();
+    if let Some(all) = raw.get::<Stream<'_>>(b"Contents") {
+        return Ok(read(&all, limits)?.unwrap_or_default());
+    }
+    let mut out = Vec::new();
+    let Some(parts) = raw.get::<Array<'_>>(b"Contents") else {
+        return Ok(out);
+    };
+    for part in parts.filter_iter::<Stream<'_>>() {
+        if let Some(part) = read(&part, limits)? {
+            out.extend(part);
+            out.push(b' ');
+        }
+        if out.len() > limits.max_stream_bytes {
+            return Err(Error::BudgetExceeded("a page is too large".into()));
+        }
+    }
+    Ok(out)
 }
 
 /// Whether every `q` has its `Q`, and none is without.

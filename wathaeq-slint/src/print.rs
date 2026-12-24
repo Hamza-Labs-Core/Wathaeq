@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use wathaeq_core::print::{
-    arrange, reads_rtl, write_sheets, Arrangement, Faces, NotPrinted, PaperDocument, Sheet,
-    SheetOptions,
+    arrange, enlargement, reads_rtl, write_pictures, write_sheets, Arrangement, Faces, NotPrinted,
+    PagePicture, PaperDocument, Sheet, SheetOptions,
 };
 use wathaeq_core::{format_page_label, read_page_labels, Document, PrintScale};
 use wathaeq_render::{render_checked, PartialReason, RenderOptions};
@@ -65,6 +65,8 @@ pub struct Paper {
     /// The authors of the file and of the pages put into it allow these.
     may_print: bool,
     may_copy: bool,
+    /// They allow printing in low quality only.
+    only_coarse: bool,
     /// The file has a protection that a PDF from here would not have.
     locked: bool,
     /// The user agreed to an open copy of it already.
@@ -85,6 +87,9 @@ pub struct Paper {
     /// Whether a page has a picture or a font that cannot be drawn, as far as
     /// it was looked at.
     undrawn: Mutex<BTreeMap<usize, bool>>,
+    /// The pages as pictures, where only low quality is allowed. Most choices leave them as they
+    /// are.
+    kept: Mutex<BTreeMap<usize, Arc<Coarse>>>,
 }
 
 impl Paper {
@@ -113,6 +118,7 @@ impl Paper {
         Self {
             may_print: rights.print,
             may_copy: rights.copy,
+            only_coarse: rights.only_coarse,
             locked: edit.requires_decrypt_consent() || edit.protection().is_some(),
             open_copy: false,
             named: OnceLock::new(),
@@ -121,6 +127,7 @@ impl Paper {
             too_large: Mutex::default(),
             only_too_large: AtomicBool::new(false),
             undrawn: Mutex::default(),
+            kept: Mutex::default(),
             marked: session.marked.pages(),
             title: title.unwrap_or_default().to_string_lossy().into_owned(),
             current: current.min(count.saturating_sub(1)),
@@ -317,6 +324,7 @@ impl Source for Paper {
         cancel.check()?;
         self.only_too_large.store(false, Ordering::SeqCst);
         let mut damaged = self.damaged();
+        let mut drawn = BTreeMap::new();
         // One damaged page does not keep the others from the paper.
         let (pdf, sheets, printed) = loop {
             let mut good = plan.pages.clone();
@@ -331,23 +339,39 @@ impl Source for Paper {
                 return Err(Error::Document("no page can be printed".into()));
             }
             let sheets = plan.sheets(&good);
-            match write_sheets(&paper, &sheets, scale, &self.title, rtl, &stop) {
-                Ok(pdf) => break (pdf, sheets, good),
-                Err(wathaeq_core::Error::Cancelled) => return Err(Error::Cancelled),
-                Err(error) => {
-                    let found = paper.damaged(&good, &stop).map_err(failed)?;
-                    if found.is_empty() {
-                        return Err(failed(error));
-                    }
-                    let large = found
-                        .iter()
-                        .filter(|page| paper.is_picture_too_large(**page));
-                    self.too_large().extend(large);
-                    damaged.extend(found);
-                    let mut known = self.damaged.lock().unwrap_or_else(PoisonError::into_inner);
-                    known.extend(&damaged);
+            // Also for a saved PDF, which would be as good as the file otherwise.
+            let found = if self.only_coarse {
+                let bad =
+                    self.draw_pages(&paper, &plan.sizes, &sheets, scale, &mut drawn, cancel)?;
+                if bad.is_empty() {
+                    let picture = |page: usize| drawn.get(&page).map(|one| &one.picture);
+                    let limits = self.doc.limits();
+                    let pdf = write_pictures(&sheets, &picture, scale, &self.title, rtl, limits)
+                        .map_err(failed)?;
+                    cancel.check()?;
+                    break (pdf, sheets, good);
                 }
-            }
+                bad
+            } else {
+                match write_sheets(&paper, &sheets, scale, &self.title, rtl, &stop) {
+                    Ok(pdf) => break (pdf, sheets, good),
+                    Err(wathaeq_core::Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(error) => {
+                        let found = paper.damaged(&good, &stop).map_err(failed)?;
+                        if found.is_empty() {
+                            return Err(failed(error));
+                        }
+                        found
+                    }
+                }
+            };
+            let large = found
+                .iter()
+                .filter(|page| paper.is_picture_too_large(**page));
+            self.too_large().extend(large);
+            damaged.extend(found);
+            let mut known = self.damaged.lock().unwrap_or_else(PoisonError::into_inner);
+            known.extend(&damaged);
         };
         let mut missing = plan.pages;
         missing.retain(|page| damaged.contains(page));
@@ -364,6 +388,12 @@ impl Source for Paper {
             notes.push((
                 "Only the current page is printed. What is typed in Pages does not count.".into(),
                 "تُطبع الصفحة الحالية فقط، ولا يُؤخذ بما هو مكتوب في «الصفحات».".into(),
+            ));
+        }
+        if self.only_coarse {
+            notes.push((
+                "The author allows printing only in low quality, so the pages are printed as pictures.".into(),
+                "لا يسمح صاحب هذا الملف بالطباعة إلا بجودة منخفضة، فتُطبع الصفحات كصور.".into(),
             ));
         }
         // Otherwise it is the reason not to save them.
@@ -406,7 +436,192 @@ impl Source for Paper {
     }
 }
 
+/// Dots for each point where only low quality is allowed: 150 for an inch, the most that other apps
+/// print then.
+const COARSE: f32 = 150. / 72.;
+/// A page that is enlarged gets more dots, but not more than these for that.
+const ENLARGED: f32 = 8_000_000.;
+/// Dots that are drawn at the same time. Each takes about eight bytes until the page is packed.
+const AT_ONCE: f64 = 32_000_000.;
+/// Bytes of the drawn pages that are kept for the next choice in the print window.
+const KEPT: usize = 256 << 20;
+
+/// A page as it is printed where only low quality is allowed.
+struct Coarse {
+    /// Dots for each point of the page that it was asked for with.
+    dots: f32,
+    picture: PagePicture,
+}
+
+/// Pages that were drawn. `None` for those that cannot be printed.
+type Drawn = Vec<(usize, Option<Arc<Coarse>>)>;
+
+impl Coarse {
+    fn is_for(&self, dots: f32) -> bool {
+        (self.dots - dots).abs() <= dots * 0.01
+    }
+}
+
+/// Dots for each point of a page of this size that is printed `scale` times as large.
+fn coarse_dots((w, h): (f32, f32), scale: f32) -> f32 {
+    let most = (ENLARGED / (w * h).max(1.)).sqrt();
+    (COARSE * scale).min(most).max(COARSE)
+}
+
+/// How many pages are drawn at the same time, if the largest has this many dots.
+fn workers(dots: f64) -> usize {
+    ((AT_ONCE / dots.max(1.)) as usize).clamp(1, 4)
+}
+
 impl Paper {
+    fn kept(&self) -> MutexGuard<'_, BTreeMap<usize, Arc<Coarse>>> {
+        let kept = self.kept.lock();
+        kept.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Draws each page on the `sheets`, unless `drawn` or an earlier choice has it, and tells which
+    /// cannot be printed. Each is drawn alone: a sheet of many could be over a limit that none of
+    /// them is over, and would stay white.
+    fn draw_pages(
+        &self,
+        paper: &PaperDocument,
+        sizes: &[(f32, f32)],
+        sheets: &[Sheet],
+        scale: PrintScale,
+        drawn: &mut BTreeMap<usize, Arc<Coarse>>,
+        cancel: &Cancel,
+    ) -> Result<Vec<usize>> {
+        let mut wanted: BTreeMap<usize, f32> = BTreeMap::new();
+        for &(page, room) in sheets.iter().flat_map(|sheet| &sheet.pages) {
+            let dots = coarse_dots(sizes[page], enlargement(sizes[page], room, scale));
+            let most = wanted.entry(page).or_insert(dots);
+            *most = most.max(dots);
+        }
+        drawn.retain(|page, one| wanted.get(page).is_some_and(|&dots| one.is_for(dots)));
+        for (page, one) in self.kept().iter() {
+            if wanted.get(page).is_some_and(|&dots| one.is_for(dots)) {
+                drawn.insert(*page, Arc::clone(one));
+            }
+        }
+        wanted.retain(|page, _| !drawn.contains_key(page));
+        let dots_of = |&(page, dots): &(usize, f32)| {
+            let (w, h) = sizes[page];
+            f64::from(w * dots) * f64::from(h * dots)
+        };
+        // Few large ones do not slow down the others.
+        let (small, large): (Vec<_>, Vec<_>) = wanted
+            .into_iter()
+            .partition(|page| workers(dots_of(page)) == 4);
+        let mut bad = Vec::new();
+        for pages in [small, large] {
+            for (page, one) in self.draw_some(paper, &pages, dots_of, cancel)? {
+                match one {
+                    Some(one) => {
+                        drawn.insert(page, one);
+                    }
+                    None => bad.push(page),
+                }
+            }
+        }
+        Ok(bad)
+    }
+
+    /// Draws these pages with so many dots for each point, several at the same time. `None` for
+    /// those that cannot be printed.
+    fn draw_some(
+        &self,
+        paper: &PaperDocument,
+        pages: &[(usize, f32)],
+        dots_of: impl Fn(&(usize, f32)) -> f64,
+        cancel: &Cancel,
+    ) -> Result<Drawn> {
+        let next = AtomicUsize::new(0);
+        let draw = || -> Result<Drawn> {
+            let mut done = Vec::new();
+            while let Some(&(page, dots)) = pages.get(next.fetch_add(1, Ordering::Relaxed)) {
+                cancel.check()?;
+                done.push((page, self.draw_page(paper, page, dots, cancel)?));
+            }
+            Ok(done)
+        };
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let most = workers(pages.iter().map(dots_of).fold(1., f64::max));
+        let done = std::thread::scope(|scope| {
+            let threads = cores.min(most).min(pages.len());
+            let threads: Vec<_> = (0..threads).map(|_| scope.spawn(draw)).collect();
+            let done = threads.into_iter().map(|thread| {
+                let lost = |_| Err(Error::Document("a page could not be drawn".into()));
+                thread.join().unwrap_or_else(lost)
+            });
+            // All have to end, also after one that failed.
+            done.collect::<Vec<_>>()
+        });
+        let mut all = Vec::new();
+        for done in done {
+            all.extend(done?);
+        }
+        Ok(all)
+    }
+
+    /// Draws one page and keeps it for the next choice. `None` if it cannot be printed.
+    fn draw_page(
+        &self,
+        paper: &PaperDocument,
+        page: usize,
+        dots: f32,
+        cancel: &Cancel,
+    ) -> Result<Option<Arc<Coarse>>> {
+        let drawn = paper
+            .alone(page, &|| cancel.is_cancelled())
+            .and_then(|doc| {
+                let info = doc.page_info(0)?;
+                let options = RenderOptions::default();
+                let drawn = render_checked(&doc, 0, dots, options, cancel.flag())?;
+                let picture = PagePicture {
+                    size: (info.width, info.height),
+                    width: drawn.width,
+                    height: drawn.height,
+                    jpeg: drawn.to_jpeg(85)?,
+                };
+                Ok((picture, drawn.reasons))
+            });
+        // One that was cut short says nothing about its page.
+        cancel.check()?;
+        let (picture, reasons) = match drawn {
+            Ok(drawn) => drawn,
+            Err(error) => {
+                tracing::warn!(%error, page, "a page could not be drawn for printing");
+                return Ok(None);
+            }
+        };
+        // Then nothing of the page is drawn, and it would be white paper.
+        let is_white = |reason: &PartialReason| {
+            matches!(
+                reason,
+                PartialReason::DecodeBudget
+                    | PartialReason::ImageTooLarge
+                    | PartialReason::OpBudget
+                    | PartialReason::XObjectDepth
+            )
+        };
+        if reasons.iter().any(is_white) {
+            return Ok(None);
+        }
+        if reasons.iter().any(lacks_content) {
+            // The closer look tells it, and the job waits for that.
+            let mut known = self.undrawn.lock().unwrap_or_else(PoisonError::into_inner);
+            known.insert(page, true);
+        }
+        let one = Arc::new(Coarse { dots, picture });
+        let mut kept = self.kept();
+        kept.remove(&page);
+        let size: usize = kept.values().map(|one| one.picture.jpeg.len()).sum();
+        if size + one.picture.jpeg.len() <= KEPT {
+            kept.insert(page, Arc::clone(&one));
+        }
+        Ok(Some(one))
+    }
+
     fn plan(&self, setup: &Setup) -> Result<Plan> {
         let pages = match self.what.get(setup.option("what")) {
             Some(What::Current) => vec![self.current],
@@ -519,13 +734,12 @@ fn lacks_something(paper: &PaperDocument, page: usize, cancel: &Cancel) -> bool 
 
 fn is_partial(doc: &Document, page: usize, cancel: &Cancel) -> bool {
     let small = render_checked(doc, page, 0.1, RenderOptions::default(), cancel.flag());
-    small.map_or(true, |small| {
-        // Comments without a look are counted already.
-        let counts = |reason: &PartialReason| {
-            reason.omits_content() && *reason != PartialReason::UnresolvedAnnotationAppearance
-        };
-        small.reasons.iter().any(counts)
-    })
+    small.map_or(true, |small| small.reasons.iter().any(lacks_content))
+}
+
+/// Whether something of the page is not drawn. Comments without a look are counted already.
+fn lacks_content(reason: &PartialReason) -> bool {
+    reason.omits_content() && *reason != PartialReason::UnresolvedAnnotationAppearance
 }
 
 /// What was marked here can still be read on the paper.
@@ -776,7 +990,53 @@ pub(crate) fn bind(win: &ViewerWindow, session: std::rc::Rc<std::cell::RefCell<S
 
 #[cfg(test)]
 mod tests {
-    use super::list;
+    use super::{coarse_dots, list, workers, Coarse, Paper, AT_ONCE, COARSE};
+    use crate::Session;
+    use maktab_kit::print::{setup::Scale, Cancel, Setup, Source};
+    use std::sync::Arc;
+    use wathaeq_core::Limits;
+
+    /// Another choice lays the pages in another way. It does not draw them again.
+    #[test]
+    fn pages_for_low_quality_are_drawn_once() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/samples/agreement-en.pdf"
+        );
+        let bytes = std::fs::read(path).unwrap();
+        let session = Session::open_with(bytes, None, Limits::standalone(), "A.pdf".into());
+        let mut paper = Paper::new(&session.unwrap(), 0);
+        paper.only_coarse = true;
+        let build = |setup: &Setup| -> Vec<Arc<Coarse>> {
+            paper.build(setup, &Cancel::default()).unwrap();
+            paper.kept().values().cloned().collect()
+        };
+        let first = build(&Setup::default());
+        assert!(!first.is_empty() && first.iter().all(|one| one.dots == COARSE));
+        let mut setup = Setup::default();
+        setup.options.insert("layout", 2);
+        setup.options.insert("order", 2);
+        let again = build(&setup);
+        assert_eq!(first.len(), again.len());
+        assert!(first.iter().zip(&again).all(|(a, b)| Arc::ptr_eq(a, b)));
+        // Twice as large needs more dots.
+        setup.scale = Scale::Percent(200);
+        let larger = build(&setup);
+        assert!(first
+            .iter()
+            .zip(&larger)
+            .all(|(a, b)| a.dots < b.dots && a.picture.width < b.picture.width));
+    }
+
+    #[test]
+    fn large_pages_are_drawn_one_after_the_other() {
+        assert_eq!([1., 2e6, 12e6, AT_ONCE, 1e12].map(workers), [4, 4, 2, 1, 1]);
+        // Smaller on paper is never coarser than the page itself, and larger has an end.
+        assert_eq!(coarse_dots((595., 842.), 0.3), COARSE);
+        assert_eq!(coarse_dots((9000., 9000.), 3.), COARSE);
+        assert!(coarse_dots((300., 300.), 2.) > COARSE * 1.9);
+        assert!(coarse_dots((595., 842.), 8.) < COARSE * 2.);
+    }
 
     #[test]
     fn page_numbers_in_a_row_are_one_range() {

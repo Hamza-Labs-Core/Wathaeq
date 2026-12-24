@@ -4,6 +4,7 @@
 mod random_marks;
 
 use hayro_syntax::object::{Array, Dict, Object, Stream};
+use hayro_syntax::Filter;
 use random_marks::{append, check, find, inside, pdf, stream, Came};
 use wathaeq_core::redact::{extras, text_marks, text_strips, Extras, PagePicture};
 use wathaeq_core::text::SourcePaint;
@@ -2413,5 +2414,366 @@ fn long_file(pages: usize, layer: bool) {
             pictures.len(),
             start.elapsed().as_millis()
         );
+    }
+}
+
+/// A few kilobytes that become two megabytes.
+fn heavy(dict: &str) -> String {
+    let small = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b' '; 2 << 20], 9);
+    let hex: String = small.iter().map(|b| format!("{b:02x}")).collect();
+    stream(
+        &format!("{dict} /Filter [/ASCIIHexDecode /FlateDecode]"),
+        &format!("{hex}>"),
+    )
+}
+
+/// The other way to write bytes as text. It takes less room, so what packs well still does.
+fn ascii85(data: &[u8]) -> String {
+    let mut out = String::new();
+    for part in data.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..part.len()].copy_from_slice(part);
+        let mut rest = u32::from_be_bytes(word);
+        let mut signs = [0u8; 5];
+        for sign in signs.iter_mut().rev() {
+            *sign = b'!' + (rest % 85) as u8;
+            rest /= 85;
+        }
+        out.extend(signs[..=part.len()].iter().map(|&sign| char::from(sign)));
+    }
+    out + "~>"
+}
+
+/// One page with a secret, and others with these entries. Their objects begin with number 6, and
+/// `more` follow them.
+fn beside(others: &[String], more: &[String]) -> Vec<u8> {
+    let kids: String = (0..others.len())
+        .map(|i| format!("{} 0 R ", i + 6))
+        .collect();
+    let mut objects = vec![
+        CATALOG.to_string(),
+        format!(
+            "<< /Type /Pages /Kids [3 0 R {kids}] /Count {} >>",
+            others.len() + 1
+        ),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .into(),
+        stream("", "BT /F1 10 Tf 40 200 Td (SECRET) Tj ET"),
+        FONT.into(),
+    ];
+    objects.extend(
+        others.iter().map(|other| {
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] {other} >>")
+        }),
+    );
+    objects.extend_from_slice(more);
+    pdf(&objects)
+}
+
+const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 9 9]";
+const DOT: &str = "/Type /XObject /Subtype /Image /Width 1 /Height 1";
+
+/// What can be too large in the lists of a page: what it is, the lists, the content that uses it,
+/// and the object itself, which has number 7.
+fn large_parts() -> Vec<(&'static str, &'static str, &'static str, String)> {
+    vec![
+        (
+            "a drawing",
+            "/Resources << /XObject << /Big 7 0 R >> >>",
+            "/Big Do",
+            heavy(FORM),
+        ),
+        (
+            "a drawing named like an attached file",
+            "/Resources << /XObject << /EF 7 0 R >> >>",
+            "/EF Do",
+            heavy(FORM),
+        ),
+        (
+            "a drawing that says it is in another file",
+            "/Resources << /XObject << /Big 7 0 R >> >>",
+            "/Big Do",
+            heavy(&format!("{FORM} /F (other.pdf)")),
+        ),
+        (
+            "a font that calls itself a picture",
+            "/Resources << /Font << /XObject << /Type /Font /Subtype /TrueType \
+             /BaseFont /Big /FontDescriptor << /Type /FontDescriptor /FontName /Big \
+             /Flags 4 /FontFile2 7 0 R >> >> >> >>",
+            "BT /XObject 9 Tf 40 100 Td (a) Tj ET",
+            heavy(DOT),
+        ),
+        (
+            "the table of a font",
+            "/Resources << /Font << /F2 << /Type /Font /Subtype /Type1 /BaseFont /Courier \
+             /ToUnicode 7 0 R >> >> >>",
+            "BT /F2 9 Tf 40 100 Td (a) Tj ET",
+            heavy(DOT),
+        ),
+    ]
+}
+
+fn is_too_large(came: Result<Redacted, RedactError>, what: &str) {
+    assert_eq!(came.err(), Some(RedactError::TooLarge), "{what}");
+}
+
+/// What is too large to be read is not taken for empty, on whatever page it is and whatever it
+/// says that it is.
+#[test]
+fn a_file_with_something_too_large_is_refused() {
+    let mut cases = vec![
+        ("contents", "/Contents 7 0 R".to_string(), vec![heavy("")]),
+        (
+            "the look of a comment",
+            "/Annots [<< /Type /Annot /Subtype /Stamp /Rect [9 9 50 50] \
+             /AP << /N << /On 7 0 R >> >> >>]"
+                .into(),
+            vec![heavy(DOT)],
+        ),
+    ];
+    for (what, lists, used, large) in large_parts() {
+        let page = format!("/Contents 8 0 R {lists}");
+        cases.push((what, page, vec![large, stream("", used)]));
+    }
+    for (what, page, more) in cases {
+        let base = beside(&[page], &more);
+        is_too_large(try_redact(&base, &[letters(0, 6, 91.0)]), what);
+        // The person cannot get past it by making the page a picture either.
+        let options = RedactOptions {
+            pictures: [0, 1].into(),
+            ..RedactOptions::default()
+        };
+        is_too_large(with(&base, &[letters(0, 6, 91.0)], &options), what);
+    }
+}
+
+/// The size of the largest stream in the file, unpacked. The reader does not unpack one that says it
+/// is in another file, so this does it with the bytes that are here. It fails for what it cannot
+/// unpack, and passes over nothing.
+fn largest_part(bytes: &[u8]) -> usize {
+    let mut most = 0;
+    for object in open(bytes).raw_pdf().objects() {
+        let Object::Stream(part) = object else {
+            continue;
+        };
+        let mut data = part.raw_data().into_owned();
+        for filter in part.filters() {
+            data = match filter {
+                Filter::AsciiHexDecode => {
+                    let digits = data.iter().filter_map(|&b| char::from(b).to_digit(16));
+                    let digits: Vec<u8> = digits.map(|digit| digit as u8).collect();
+                    let byte = |two: &[u8]| two[0] * 16 + two.get(1).unwrap_or(&0);
+                    digits.chunks(2).map(byte).collect()
+                }
+                Filter::FlateDecode => miniz_oxide::inflate::decompress_to_vec_zlib(&data).unwrap(),
+                _ => panic!("a stream that is packed in another way"),
+            };
+        }
+        most = most.max(data.len());
+    }
+    most
+}
+
+/// The same parts are no reason to refuse a file where no page uses them. Black-out never works on
+/// the file itself: it first writes a copy with only what the pages use, and everything that it
+/// reads and that is in the new file comes from there. So what is not read is not kept either, and
+/// nobody believes that something is gone that is still in the file.
+#[test]
+fn what_no_page_uses_is_left_out_and_not_refused() {
+    const MOST: usize = 1 << 20;
+    for (what, lists, _, large) in large_parts() {
+        for (page, more) in [
+            (lists.to_string(), vec![large.clone()]),
+            (
+                format!("/Contents 8 0 R {lists}"),
+                vec![large, stream("", "0 0 9 9 re f")],
+            ),
+        ] {
+            let base = beside(&[page], &more);
+            assert!(largest_part(&base) > MOST, "{what}: it is there before");
+            let new = try_redact(&base, &[letters(0, 6, 91.0)]);
+            let new = new.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert_eq!(new.counts.letters, 6, "{what}");
+            assert!(!has(&new.bytes, "SECRET"), "{what}");
+            let left = largest_part(&new.bytes);
+            assert!(left < MOST, "{what}: it is still there, {left}");
+        }
+    }
+}
+
+/// Black-out does not read them, or has other rules for them.
+#[test]
+fn attached_files_and_pictures_may_unpack_to_much() {
+    let attached = "/Annots [<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 30 30] \
+                    /FS << /Type /Filespec /F (name.txt) /EF << /F 7 0 R >> >> >>]";
+    let white = "/Type /XObject /Subtype /Image /Width 2048 /Height 1024 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray";
+    for (other, large) in [
+        (attached, heavy("/Type /EmbeddedFile")),
+        (
+            "/Contents 8 0 R /Resources << /XObject << /White 7 0 R >> >>",
+            heavy(white),
+        ),
+    ] {
+        let paint = stream("", "q 90 0 0 90 9 9 cm /White Do Q");
+        let base = beside(&[other.into()], &[large, paint]);
+        let new = redact(&base, &[letters(0, 6, 91.0)]);
+        assert_eq!(new.counts.letters, 6);
+        assert!(!has(&new.bytes, "SECRET"));
+    }
+}
+
+/// Many programs write the table that says where each letter is in the font in its full size. It is
+/// nearly all zeros, and packs like an attack.
+#[test]
+fn a_font_with_a_full_letter_table_is_no_reason_to_refuse() {
+    let mut table = vec![0u8; 131_072];
+    for (glyph, letter) in (0x20..0x7f_usize).chain(0x621..0x64b).enumerate() {
+        table[letter * 2 + 1] = glyph as u8 + 1;
+    }
+    let try_with = |table: &[u8]| {
+        let small = ascii85(&miniz_oxide::deflate::compress_to_vec_zlib(table, 9));
+        let most = Limits::standalone().max_stream_expansion_ratio;
+        assert!(small.len() * most < table.len(), "{}", small.len());
+        let page = "/Contents 10 0 R /Resources << /Font << /F2 7 0 R >> >>";
+        let more = [
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Mixed /Encoding /Identity-H \
+             /DescendantFonts [8 0 R] >>"
+                .into(),
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Mixed /CIDToGIDMap 9 0 R \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"
+                .into(),
+            stream("/Filter [/ASCII85Decode /FlateDecode]", &small),
+            // A font that no page uses would not be looked at.
+            stream("", "BT /F2 12 Tf 40 100 Td <0041> Tj ET"),
+        ];
+        try_redact(&beside(&[page.into()], &more), &[letters(0, 6, 91.0)])
+    };
+    let new = try_with(&table).unwrap();
+    assert_eq!(new.counts.letters, 6);
+    assert!(!has(&new.bytes, "SECRET"));
+    // No font needs more than that.
+    table.push(0);
+    is_too_large(try_with(&table), "one byte more");
+}
+
+/// The structure of a document names its pictures too, but not everything that it names is one.
+#[test]
+fn a_blank_scan_may_be_named_by_the_structure() {
+    let white = "/Type /XObject /Subtype /Image /Width 2048 /Height 1024 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray";
+    let base = |named: String| {
+        pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> /XObject << /White 8 0 R >> >> >>"
+                .into(),
+            stream(
+                "",
+                "q 90 0 0 90 9 9 cm /White Do Q BT /F1 10 Tf 40 200 Td (SECRET) Tj ET",
+            ),
+            FONT.into(),
+            "<< /Type /StructTreeRoot /K 7 0 R >>".into(),
+            "<< /Type /StructElem /S /Figure /P 6 0 R /Pg 3 0 R \
+             /K << /Type /OBJR /Obj 9 0 R >> >>"
+                .into(),
+            heavy(white),
+            named,
+        ])
+    };
+    let new = redact(&base(heavy(white)), &[letters(0, 6, 91.0)]);
+    assert_eq!(new.counts.letters, 6);
+    assert!(!has(&new.bytes, "SECRET"));
+    let came = try_redact(&base(heavy("/Type /Other")), &[letters(0, 6, 91.0)]);
+    is_too_large(came, "not a picture");
+}
+
+fn tight(bytes: &[u8], areas: &[RedactArea], limits: Limits) -> Result<Redacted, RedactError> {
+    let edit = EditSession::open(bytes.to_vec(), limits).unwrap();
+    edit.redact(areas, &RedactOptions::default(), None)
+}
+
+#[test]
+fn pages_that_share_a_large_part_have_a_limit_together() {
+    let limits = Limits {
+        max_stream_bytes: 600_000,
+        max_total_decompressed_bytes: 1_200_000,
+        ..Limits::standalone()
+    };
+    // It is not packed, so nothing is wrong with the part itself.
+    let part: String = (0..60).map(|i| format!("{i:>990} 0 m n\n")).collect();
+    let run = |pages: usize, times: usize| {
+        let at = 6 + pages;
+        let contents = format!("/Contents [{}]", format!("{at} 0 R ").repeat(times));
+        let base = beside(&vec![contents; pages], &[stream("", &part)]);
+        tight(&base, &[letters(0, 6, 91.0)], limits)
+    };
+    let new = run(3, 5).unwrap();
+    assert!(!has(&new.bytes, "SECRET"));
+    assert_eq!(run(40, 5).unwrap_err(), RedactError::TooLarge, "together");
+    assert_eq!(run(1, 20).unwrap_err(), RedactError::TooLarge, "one page");
+}
+
+/// Two bytes in the file take many more when they are read as a value.
+#[test]
+fn a_page_with_too_many_values_or_letters_is_refused() {
+    let limits = Limits {
+        max_ops_per_page: 1_000,
+        ..Limits::standalone()
+    };
+    let run = |values: usize, letters_on_it: usize| {
+        let content = format!(
+            "BT /F1 1 Tf [{}] TJ ({}) Tj ET",
+            "0 ".repeat(values),
+            "a".repeat(letters_on_it)
+        );
+        let other = "/Contents 7 0 R /Resources << /Font << /F1 5 0 R >> >>";
+        let base = beside(&[other.into()], &[stream("", &content)]);
+        tight(&base, &[letters(0, 6, 91.0)], limits)
+    };
+    assert!(run(3_000, 500).is_ok());
+    assert_eq!(run(9_000, 1).unwrap_err(), RedactError::TooLarge);
+    assert_eq!(run(1, 2_000).unwrap_err(), RedactError::TooLarge);
+}
+
+/// A drawing that something is taken out of is written anew for each page.
+#[test]
+fn copies_of_a_drawing_have_a_limit_together() {
+    let limits = Limits {
+        max_total_decompressed_bytes: 1_200_000,
+        ..Limits::standalone()
+    };
+    let shapes: String = (0..3_000)
+        .map(|i| format!("{} 10 1 1 re f\n", i % 300))
+        .collect();
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 400 300] \
+         /Resources << /Font << /F1 5 0 R >> >>",
+        &format!("{shapes}BT /F1 10 Tf 40 200 Td (HEADER) Tj ET"),
+    );
+    let run = |pages: usize| {
+        let at = 6 + pages;
+        let other = format!(
+            "/Contents {} 0 R /Resources << /XObject << /Top {at} 0 R >> >>",
+            at + 1
+        );
+        let more = [form.clone(), stream("", "/Top Do")];
+        let base = beside(&vec![other; pages], &more);
+        let areas: Vec<RedactArea> = (0..=pages)
+            .map(|page| RedactArea {
+                page,
+                ..letters(0, 6, 91.0)
+            })
+            .collect();
+        tight(&base, &areas, limits)
+    };
+    let new = run(3).unwrap();
+    assert_eq!(new.counts.letters, 24);
+    assert!(!has(&new.bytes, "HEADER"));
+    match run(40).unwrap_err() {
+        RedactError::Unreadable(pages) => assert!(pages.len() > 1 && !pages.contains(&1)),
+        other => panic!("{other}"),
     }
 }

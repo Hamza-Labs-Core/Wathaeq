@@ -71,4 +71,5 @@ A page with a part that Wathaeq cannot show does not become a picture, because t
 - On dark pages a black box has a lighter colour or a thin line around it, so that you can see it. That is only on the screen: in the file the box is black.
 - The new file is not signed, because its contents differ from what was signed.
 - If the file is encrypted, [give the new one a password](19-file-password.md), or turn on **Confirm saving an unencrypted Compact copy** first.
-- If the author of a file limits what may be done with it, Wathaeq does not black out anything in it.
+- Some files have parts that are small in the file and unpack to far more than any page needs. Wathaeq cannot read them safely, so it blacks out nothing in such a file, says so, and makes no new file.
+- If the author of a file limits what may be done with it, Wathaeq does not black out anything in it, unless you opened it with its [owner password](19-file-password.md#good-to-know).

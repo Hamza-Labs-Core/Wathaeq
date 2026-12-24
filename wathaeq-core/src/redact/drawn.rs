@@ -5,6 +5,7 @@
 
 use super::content::{parse, reach, tables, use_of, whole, Kind, Op, Table, Used};
 use super::layers::is_layer;
+use super::needed::{drawing, shown_content};
 use super::{print, Change, Outcome, RedactError};
 use crate::document::Document;
 use crate::limits::Limits;
@@ -181,7 +182,7 @@ impl Colours {
         let mut lines = false;
         for name in letters.keys() {
             let letter = letters.get::<Stream<'_>>(&name);
-            let Some(Ok(data)) = letter.as_ref().map(Stream::decoded_data) else {
+            let Some(Ok(data)) = letter.as_ref().map(|s| drawing(s, self.limits)) else {
                 lines = true;
                 continue;
             };
@@ -363,13 +364,9 @@ impl Drawn {
             drawn.colours = Colours::new(limits);
             // A drawing without lists of its own draws something else on each page.
             drawn.seen.retain(|(_, around)| around.is_none());
-            let read = drawn
-                .stream(
-                    page.page_stream().unwrap_or_default(),
-                    page.resources(),
-                    Some(ObjectIdentifier::new(0, 0)),
-                    0,
-                )
+            let around = Some(ObjectIdentifier::new(0, 0));
+            let read = shown_content(page, limits)
+                .and_then(|data| drawn.stream(&data, page.resources(), around, 0))
                 .and_then(|()| drawn.annotations(page.raw()));
             if read.is_err() {
                 drawn.unread.insert(i);
@@ -441,9 +438,7 @@ impl Drawn {
         if !self.seen.insert((id, around)) {
             return Ok(());
         }
-        let data = stream
-            .decoded_data()
-            .map_err(|_| Error::InvalidPdf("a drawing cannot be read".into()))?;
+        let data = drawing(stream, self.limits)?;
         match own.map(Resources::new) {
             Some(own) => self.stream(&data, &own, Some(id), depth + 1),
             None => self.stream(&data, outer, around, depth + 1),
@@ -563,8 +558,8 @@ pub(super) fn with_parts(
             Object::Stream(s) if of(Some(s.obj_id())) => {
                 let look = looks.contains(&s.obj_id().obj_number);
                 let empty = || {
-                    let ops = s.decoded_data().map(|data| parse(&data, limits));
-                    matches!(ops, Ok(Ok(ops)) if !ops.iter().any(Op::draws))
+                    let ops = drawing(&s, limits).and_then(|data| parse(&data, limits));
+                    matches!(ops, Ok(ops) if !ops.iter().any(Op::draws))
                 };
                 // Many empty fields look the same.
                 if look && empty() {
@@ -764,13 +759,14 @@ pub(super) fn tidy(
     // What cannot be read stays as it is, and the check at the end refuses it if that matters.
     for page in 0..now.page_count() {
         let (raw, (id, gen)) = change.page(page)?;
-        let data = raw.page_stream().unwrap_or_default();
+        let data = shown_content(raw, limits);
         let inherits = !above.is_empty() && !raw.raw().contains_key(b"Resources");
-        let (list, content) = match tidied(data, raw.resources(), &near, limits) {
-            Ok(Some(tidied)) => tidied,
-            _ if inherits => (whole(raw.resources(), limits)?, None),
-            _ => continue,
-        };
+        let (list, content) =
+            match data.and_then(|data| tidied(&data, raw.resources(), &near, limits)) {
+                Ok(Some(tidied)) => tidied,
+                _ if inherits => (whole(raw.resources(), limits)?, None),
+                _ => continue,
+            };
         let Some(mut dict) = change.dict(id, gen)? else {
             continue;
         };
@@ -796,7 +792,9 @@ pub(super) fn tidy(
                 let Some(res) = s.dict().get::<Dict<'_>>(b"Resources").map(Resources::new) else {
                     continue;
                 };
-                let Ok(data) = s.decoded_data() else { continue };
+                let Ok(data) = drawing(&s, limits) else {
+                    continue;
+                };
                 let Ok(Some((list, content))) = tidied(&data, &res, &near, limits) else {
                     continue;
                 };
@@ -897,7 +895,7 @@ fn dictionary(
         let mut names = Used::new();
         for key in letters.keys() {
             let letter = letters.get::<Stream<'_>>(&key);
-            let Some(Ok(data)) = letter.as_ref().map(Stream::decoded_data) else {
+            let Some(Ok(data)) = letter.as_ref().map(|s| drawing(s, limits)) else {
                 return Ok(None);
             };
             let Ok(more) = parse(&data, limits).and_then(|ops| used(&ops, &res, limits)) else {

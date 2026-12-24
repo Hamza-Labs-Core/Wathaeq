@@ -361,7 +361,7 @@ impl EditSession {
         if !encryption.encrypted {
             return None;
         }
-        let has = |bits: i32| encryption.permissions.is_none_or(|p| p & bits == bits);
+        let has = |bits: i32| encryption.binding().is_none_or(|p| p & bits == bits);
         let allowed = Allowed {
             print: has(4 | 2048),
             copy: has(16),

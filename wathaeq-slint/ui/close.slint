@@ -24,6 +24,8 @@ export global CloseQuestion {
     in-out property <bool> unread;
     // The question is over. What came meanwhile can show now.
     callback ended();
+    // Whether files are being written beside the window.
+    callback writing() -> bool;
     // What saving does to a signed or certified file.
     in property <string> warning;
     // How many files are asked about one after another, and how many of them are left, with this

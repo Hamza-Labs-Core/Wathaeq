@@ -41,7 +41,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Floor below which small compressed streams are not rejected for high expansion ratios.
-const EXPANSION_RATIO_FLOOR_BYTES: usize = 64 * 1024;
+/// It is the full size of a font's `/CIDToGIDMap` (two bytes for each of 65,536 letters). Common
+/// PDF writers always store all of it, nearly all zeros, so it packs far beyond any ratio.
+const EXPANSION_RATIO_FLOOR_BYTES: usize = 128 * 1024;
 
 /// Shared by the bounded decoder and the signature image encoder.
 pub(crate) fn expansion_limit(raw_len: usize, limits: Limits) -> usize {
@@ -1946,7 +1948,7 @@ pub(crate) fn has_unknown_filter(dict: &Dict<'_>) -> bool {
     inspect_stream_filters(dict).1 || lost(b"F") || lost(b"Filter")
 }
 
-fn has_unresolved_filter_or_params(dict: &Dict<'_>) -> bool {
+pub(crate) fn has_unresolved_filter_or_params(dict: &Dict<'_>) -> bool {
     for key in [b"F".as_slice(), b"Filter", b"DP", b"DecodeParms"] {
         if !dict.contains_key(key) {
             continue;
@@ -1978,6 +1980,13 @@ pub(crate) fn has_non_crypt_or_unresolved_filter(dict: &Dict<'_>) -> bool {
     }
     let (filters, has_unknown) = inspect_stream_filters(dict);
     has_unknown || filters.iter().any(|(f, _)| *f != Filter::Crypt)
+}
+
+/// Whether the dictionary says that the content is in another file. `hayro` reads the bytes that
+/// are here all the same, and without a limit.
+pub(crate) fn is_external(dict: &Dict<'_>) -> bool {
+    let file = dict.get::<Object<'_>>(b"F");
+    matches!(file, Some(Object::String(_) | Object::Dict(_)))
 }
 
 pub(crate) fn decode_stream_bounded(
@@ -2047,10 +2056,7 @@ fn decode_raw_bytes_bounded_inner(
         return Err(StreamDecodeErr::Cancelled);
     }
     // External streams (`/F` as string or dict) are blocked and never decoded.
-    if matches!(
-        dict.get::<Object<'_>>(b"F"),
-        Some(Object::String(_) | Object::Dict(_))
-    ) {
+    if is_external(dict) {
         return Ok((keep_output.then(Vec::new), 0));
     }
     if has_unresolved_filter_or_params(dict) {
@@ -3166,7 +3172,9 @@ mod preflight_unit_tests {
         );
 
         // 2. Multi-stream /Contents array exceeding combined expansion ratio.
-        let half = vec![b' '; 40 * 1024];
+        //    Each half alone stays below the floor.
+        let half = vec![b' '; 70 * 1024];
+        assert!(half.len() < EXPANSION_RATIO_FLOOR_BYTES);
         let half_z = miniz_oxide::deflate::compress_to_vec_zlib(&half, 6);
         let mut pdf2 = WPdf::new();
         pdf2.catalog(WRef::new(1)).pages(WRef::new(2));
@@ -3913,6 +3921,53 @@ mod preflight_unit_tests {
             rep_aux.violations.contains(&PreflightViolation::DecodeBudget),
             "repeated Form Do must re-charge auxiliary ICC bytes captured in FormSummary: {rep_aux:?}"
         );
+    }
+
+    /// The table that says where each letter is in the font has its full size however few letters
+    /// there are. Those of a page with English and Arabic pack to about a 300th.
+    #[test]
+    fn the_letter_table_of_a_font_may_have_its_full_size() {
+        let mut table = vec![0u8; 131_072];
+        for (glyph, letter) in (0x20..0x7f_usize).chain(0x621..0x64b).enumerate() {
+            table[letter * 2 + 1] = glyph as u8 + 1;
+        }
+        let violations = |table: &[u8]| {
+            let small = miniz_oxide::deflate::compress_to_vec_zlib(table, 6);
+            let limits = Limits::standalone();
+            assert!(small.len() * limits.max_stream_expansion_ratio < table.len());
+            let mut pdf = WPdf::new();
+            pdf.catalog(WRef::new(1)).pages(WRef::new(2));
+            pdf.pages(WRef::new(2)).kids([WRef::new(3)]).count(1);
+            {
+                let mut p = pdf.page(WRef::new(3));
+                p.media_box(WRect::new(0.0, 0.0, 200.0, 200.0));
+                p.parent(WRef::new(2));
+                p.contents(WRef::new(4));
+                p.resources().fonts().pair(WName(b"F0"), WRef::new(5));
+            }
+            pdf.stream(WRef::new(4), b"BT /F0 12 Tf <0041> Tj ET");
+            {
+                let mut f = pdf.indirect(WRef::new(5)).dict();
+                f.pair(WName(b"Type"), WName(b"Font"));
+                f.pair(WName(b"Subtype"), WName(b"Type0"));
+                f.pair(WName(b"Encoding"), WName(b"Identity-H"));
+                f.insert(WName(b"DescendantFonts")).array().item(WRef::new(6));
+            }
+            {
+                let mut d = pdf.indirect(WRef::new(6)).dict();
+                d.pair(WName(b"Type"), WName(b"Font"));
+                d.pair(WName(b"Subtype"), WName(b"CIDFontType2"));
+                d.pair(WName(b"CIDToGIDMap"), WRef::new(7));
+            }
+            pdf.stream(WRef::new(7), &small).filter(pdf_writer::Filter::FlateDecode);
+            let doc = Document::open(pdf.finish(), limits).unwrap();
+            let page = &doc.raw_pdf().pages()[0];
+            preflight_page(page, doc.limits(), None).unwrap().violations
+        };
+        assert!(violations(&table).is_empty());
+        // No font needs more.
+        table.push(0);
+        assert!(violations(&table).contains(&PreflightViolation::DecodeBudget));
     }
 
     #[test]

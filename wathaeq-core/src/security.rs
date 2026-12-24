@@ -62,6 +62,17 @@ pub struct EncryptionInfo {
     pub cipher: Option<String>,
     /// Raw permissions bitfield (`/P`), if present.
     pub permissions: Option<i32>,
+    /// The document was opened with the password of its owner, whom the permissions do not bind.
+    /// Only known for revision 5 and 6: `false` for the others says nothing.
+    pub opened_by_owner: bool,
+}
+
+impl EncryptionInfo {
+    /// The permissions that bind whoever opened the document, or `None` if everything is allowed.
+    pub fn binding(&self) -> Option<i32> {
+        self.permissions
+            .filter(|_| self.encrypted && !self.opened_by_owner)
+    }
 }
 
 /// Summary of a cryptographic signature field found in the document.
@@ -3957,7 +3968,41 @@ fn parse_encrypt_dict(dict: &Dict<'_>) -> EncryptionInfo {
         revision,
         cipher: Some(cipher),
         permissions,
+        opened_by_owner: false,
     }
+}
+
+/// Whether `password` is the one of the owner of this file. It is only asked after the file was
+/// opened with it, and what cannot be read says no.
+pub(crate) fn is_owner(pdf: &Pdf, raw_bytes: &[u8], password: &str) -> bool {
+    let entries = |dict: &Dict<'_>| {
+        let of = |key: &[u8]| Some(dict.get::<PdfString<'_>>(key)?.as_bytes().to_vec());
+        Some((dict.get::<i32>(b"R")?, of(b"O")?, of(b"U")?))
+    };
+    let ctx = ReaderContext::dummy();
+    let trailer = find_last_startxref_offset(raw_bytes)
+        .and_then(|offset| read_trailer_dict_at(raw_bytes, offset, &ctx));
+    let Some(trailer) = trailer else {
+        return false;
+    };
+    let found = match trailer.get_ref(b"Encrypt") {
+        // Read again as it is in the file: its strings are not encrypted, but would be taken for
+        // that.
+        Some(id) => {
+            let dict = pdf.xref().get::<Dict<'_>>(ObjectIdentifier::from(id));
+            dict.and_then(|dict| {
+                let raw = ReaderContext::dummy();
+                let dict = Reader::new(dict.data()).read_with_context::<Dict<'_>>(&raw)?;
+                entries(&dict)
+            })
+        }
+        None => trailer
+            .get::<Dict<'_>>(b"Encrypt")
+            .and_then(|dict| entries(&dict)),
+    };
+    found.is_some_and(|(revision, owner, user)| {
+        crate::protect::is_owner_password(password, revision, &owner, &user)
+    })
 }
 
 fn inspect_array_security(

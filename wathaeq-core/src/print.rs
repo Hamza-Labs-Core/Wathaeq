@@ -3,11 +3,12 @@
 //! or folded into a booklet. The pages stay text and shapes.
 use crate::export::{
     append_placed_form_ops, compute_booklet_spreads, finish_imposed_sheet,
-    page_to_form_xobject_opts, PrintScale,
+    page_to_form_xobject_opts, placed_scale, PrintScale,
 };
+use crate::image_io::{DecodedImage, ImageColor};
 pub use crate::paper::{may_print, NotPrinted, PaperDocument, Rights};
 use crate::writer::{PdfBuilder, PdfCopier, PdfVal};
-use crate::{Document, Error, Result};
+use crate::{Document, Error, Limits, Result};
 use std::collections::HashMap;
 
 /// Empty edge of a sheet that holds several pages, and between them, in points.
@@ -63,6 +64,12 @@ fn turned((w, h): (f32, f32), landscape: bool) -> (f32, f32) {
     } else {
         (w.min(h), w.max(h))
     }
+}
+
+/// How many times its own `size` a page is on paper, in this room of a sheet.
+pub fn enlargement(size: (f32, f32), room: [f32; 4], scale: PrintScale) -> f32 {
+    let [_, _, w, h] = room.map(f64::from);
+    placed_scale((size.0.into(), size.1.into()), (w, h), scale) as f32
 }
 
 /// Lays the `chosen` pages, whose sizes are in `sizes`, on sheets.
@@ -240,6 +247,113 @@ pub fn write_sheets(
         let id = finish_imposed_sheet(&mut builder, tree, w, h, ops.as_bytes(), names)?;
         kids.push(PdfVal::obj_ref(id));
     }
+    finish(&mut builder, (catalog, tree), kids, title, rtl)?;
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
+    builder.finish_compact(limits)
+}
+
+/// One page as a picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PagePicture {
+    /// Width and height of the page in points.
+    pub size: (f32, f32),
+    /// Pixels across.
+    pub width: u32,
+    /// Pixels down.
+    pub height: u32,
+    /// The picture as a JPEG file.
+    pub jpeg: Vec<u8>,
+}
+
+/// The same as [`write_sheets`] for pages that were drawn before: nothing but their pictures, each
+/// in the room of its page. It fails if a page has no picture, so none is left out in silence.
+pub fn write_pictures<'a>(
+    sheets: &[Sheet],
+    picture: &dyn Fn(usize) -> Option<&'a PagePicture>,
+    scale: PrintScale,
+    title: &str,
+    rtl: bool,
+    limits: Limits,
+) -> Result<Vec<u8>> {
+    if sheets.is_empty() {
+        return Err(Error::InvalidPdf("no page to print".into()));
+    }
+    let mut builder = PdfBuilder::new();
+    let catalog = builder.try_alloc_id()?;
+    let tree = builder.try_alloc_id()?;
+    let mut forms: HashMap<usize, (u32, (f32, f32))> = HashMap::new();
+    let mut kids = Vec::with_capacity(sheets.len());
+    for sheet in sheets {
+        let mut ops = String::new();
+        let mut names = Vec::new();
+        for (place, &(page, [x, y, w, h])) in sheet.pages.iter().enumerate() {
+            let (form, (width, height)) = match forms.get(&page) {
+                Some(&form) => form,
+                None => {
+                    let missing = || Error::InvalidPdf("a page was not drawn".into());
+                    let picture = picture(page).ok_or_else(missing)?;
+                    let form = (picture_form(&mut builder, picture, limits)?, picture.size);
+                    forms.insert(page, form);
+                    form
+                }
+            };
+            let name = format!("P{place}");
+            append_placed_form_ops(
+                &mut ops,
+                &name,
+                width.into(),
+                height.into(),
+                x.into(),
+                y.into(),
+                w.into(),
+                h.into(),
+                scale,
+            );
+            names.push((name.into_bytes(), PdfVal::obj_ref(form)));
+        }
+        let (w, h) = sheet.size;
+        let id = finish_imposed_sheet(&mut builder, tree, w, h, ops.as_bytes(), names)?;
+        kids.push(PdfVal::obj_ref(id));
+    }
+    finish(&mut builder, (catalog, tree), kids, title, rtl)?;
+    builder.finish_compact(limits)
+}
+
+/// A drawing with the size of the page and nothing but its picture.
+fn picture_form(builder: &mut PdfBuilder, page: &PagePicture, limits: Limits) -> Result<u32> {
+    let image = DecodedImage {
+        width: page.width,
+        height: page.height,
+        color: ImageColor::Rgb,
+        pixels: Vec::new(),
+        alpha: None,
+        raw_jpeg: Some(page.jpeg.clone()),
+    };
+    let image = PdfVal::obj_ref(builder.embed_image_with_limits(&image, limits)?);
+    let (w, h) = page.size;
+    let key = |name: &[u8], value| (name.to_vec(), value);
+    let images = PdfVal::Dict(vec![key(b"Im", image)]);
+    builder.try_add_object(PdfVal::Stream {
+        dict: vec![
+            key(b"Type", PdfVal::name(b"XObject")),
+            key(b"Subtype", PdfVal::name(b"Form")),
+            key(b"BBox", PdfVal::rect(0.0, 0.0, w.into(), h.into())),
+            key(b"Resources", PdfVal::Dict(vec![key(b"XObject", images)])),
+        ],
+        data: format!("q {w} 0 0 {h} 0 0 cm /Im Do Q\n").into_bytes(),
+    })
+}
+
+/// What a printed file has besides its pages.
+fn finish(
+    builder: &mut PdfBuilder,
+    (catalog, tree): (u32, u32),
+    kids: Vec<PdfVal>,
+    title: &str,
+    rtl: bool,
+) -> Result<()> {
     let key = |name: &[u8], value| (name.to_vec(), value);
     builder.set_object(
         tree,
@@ -264,10 +378,7 @@ pub fn write_sheets(
         key(b"Creator", PdfVal::text_str("Wathaeq")),
     ]))?;
     builder.set_info_id(Some(info));
-    if cancelled() {
-        return Err(Error::Cancelled);
-    }
-    builder.finish_compact(limits)
+    Ok(())
 }
 
 /// Whether the document is read from right to left: it says so, or most of

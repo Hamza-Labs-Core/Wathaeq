@@ -1893,7 +1893,7 @@ impl EditSession {
 
     fn is_restricted(&self, source: usize) -> bool {
         let encryption = &self.sources[source].security_report().encryption;
-        encryption.encrypted && !allows_everything(encryption.permissions)
+        !allows_everything(encryption.binding())
     }
 
     /// Lock every file saved from here on, or stop doing so. Undo leaves this alone.

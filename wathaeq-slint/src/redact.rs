@@ -828,6 +828,10 @@ fn refused(why: &RedactError) -> Said {
                 &format!("لا يمكن أن تصبح الصفحة {n} صورة أيضًا، لأن جزءًا منها يتعذر عرضه. لم يُنشأ أي ملف."),
             )
         }
+        RedactError::TooLarge => failed(
+            "This file has parts that unpack to more than Wathaeq can read safely, so nobody could be sure that everything marked is gone. Nothing was blacked out, and no file was made.",
+            "في هذا الملف أجزاء يزيد حجمها بعد فك ضغطها على ما يستطيع وثائق قراءته بأمان، فلا يمكن التأكد من حذف كل ما حُدد. لم يُحجب شيء، ولم يُنشأ أي ملف.",
+        ),
         RedactError::Unsure(page) => {
             let n = page + 1;
             failed(

@@ -9,8 +9,8 @@ use random_marks::{find, inside, pdf, stream};
 use std::sync::Arc;
 use wathaeq_core::print::{arrange, write_sheets, NotPrinted, PaperDocument, SheetOptions};
 use wathaeq_core::{
-    Allowed, Document, EditSession, Error, Limits, OverlayLayer, PrintScale, Protection, SaveMode,
-    WatermarkConfig, WatermarkContent,
+    Allowed, Document, EditNotice, EditSession, Error, Limits, OverlayLayer, PrintScale,
+    Protection, SaveMode, WatermarkConfig, WatermarkContent,
 };
 
 const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>";
@@ -152,6 +152,89 @@ fn a_change_does_not_lift_what_the_author_forbids() {
     });
     let edit = EditSession::open(kept, Limits::standalone()).unwrap();
     assert!(edit.may_print() && !edit.may_copy());
+}
+
+/// Who knows the password that sets the limits is not bound by them, wherever the pages go.
+#[test]
+fn the_owner_of_a_file_may_do_everything() {
+    let (user, owner): (String, String) = (('p'..='w').collect(), ('a'..='h').collect());
+    let forbidden = Allowed {
+        print: false,
+        copy: false,
+        change: false,
+        comment: false,
+    };
+    let mut edit = EditSession::open(layered("", ""), Limits::standalone()).unwrap();
+    let protection = Protection::new(&user, &owner, forbidden).unwrap();
+    edit.protect(Some(protection)).unwrap();
+    let bytes = edit.save_bytes(SaveMode::Compact).unwrap();
+    let with = |password: &str| {
+        EditSession::open_with_password(bytes.clone(), password, Limits::standalone()).unwrap()
+    };
+    let reader = with(&user);
+    assert!(!reader.may_print() && !reader.may_copy() && !reader.can_protect());
+    assert_eq!(reader.comment_notice(), EditNotice::Restricted);
+    let mut writer = with(&owner);
+    assert!(writer.may_print() && writer.may_copy() && writer.can_protect());
+    assert_eq!(writer.comment_notice(), EditNotice::Protected);
+    // A copy of unsaved changes opens with the password that opened the file, and allows as much.
+    let kept = |edit: &EditSession, password: &str| {
+        let lock = EditSession::lock_of(edit.base_document(), password);
+        lock.unwrap().allowed()
+    };
+    assert_eq!(kept(&reader, &user), forbidden);
+    assert_eq!(kept(&writer, &owner), Allowed::default());
+    writer.rotate_pages(&[0], 90).unwrap();
+    assert!(writer.may_print() && writer.may_copy());
+
+    let into_another = |password: &str| {
+        let doc = Document::open_with_password(bytes.clone(), password, Limits::standalone());
+        let mut free = EditSession::open(layered("", ""), Limits::standalone()).unwrap();
+        free.insert_from_document(1, Arc::new(doc.unwrap()), None)
+            .unwrap();
+        free.may_print()
+    };
+    assert!(into_another(&owner) && !into_another(&user));
+
+    // Without a password for opening, the file opens for everyone, with its limits.
+    let mut edit = EditSession::open(layered("", ""), Limits::standalone()).unwrap();
+    edit.protect(Some(lock(forbidden))).unwrap();
+    let bytes = edit.save_bytes(SaveMode::Compact).unwrap();
+    let anyone = EditSession::open(bytes.clone(), Limits::standalone()).unwrap();
+    assert!(!anyone.may_print());
+    let writer = EditSession::open_with_password(bytes, &owner, Limits::standalone()).unwrap();
+    assert!(writer.may_print() && writer.may_copy());
+}
+
+/// An author can allow printing, but not in the quality that a good copy needs.
+#[test]
+fn printing_can_be_allowed_in_low_quality_only() {
+    let mut edit = EditSession::open(layered("", ""), Limits::standalone()).unwrap();
+    assert!(!edit.rights().only_coarse);
+    edit.protect(Some(lock(Allowed {
+        print: false,
+        ..Allowed::default()
+    })))
+    .unwrap();
+    let mut bytes = edit.save_bytes(SaveMode::Compact).unwrap();
+    let banned = EditSession::open(bytes.clone(), Limits::standalone()).unwrap();
+    assert!(!banned.rights().print && !banned.rights().only_coarse);
+
+    // Wathaeq does not write such a file, so the bit for printing at all is set again.
+    let (before, after) = (b"/P -2056", b"/P -2052");
+    let at: Vec<usize> = (0..bytes.len() - before.len())
+        .filter(|&at| bytes[at..].starts_with(before))
+        .collect();
+    assert_eq!(at.len(), 1);
+    bytes[at[0]..][..after.len()].copy_from_slice(after);
+    let coarse = open(bytes);
+    let edit = EditSession::try_from_document(Arc::clone(&coarse), Vec::new()).unwrap();
+    assert!(edit.rights().print && edit.rights().only_coarse);
+
+    // A page from it brings that along.
+    let mut free = EditSession::open(layered("", ""), Limits::standalone()).unwrap();
+    free.insert_from_document(1, coarse, None).unwrap();
+    assert!(free.rights().print && free.rights().only_coarse);
 }
 
 #[test]

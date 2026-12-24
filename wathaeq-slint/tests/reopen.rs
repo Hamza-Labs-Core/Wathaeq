@@ -18,10 +18,12 @@ use maktab_kit::update::{
     reopen, AuthenticodePolicy, Lang, ReleaseAsset, StagedUpdate, TransferError, UpdateConfig,
     UpdateError,
 };
-use slint::{ComponentHandle, LogicalSize, Model};
+use slint::{platform::WindowEvent, ComponentHandle, LogicalSize, Model};
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     process::{Child, Stdio},
+    rc::{Rc, Weak},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -37,8 +39,17 @@ use wathaeq_slint::{
     window_after_update, window_editable_with_update_backend,
     window_locked_editable_with_update_backend, window_with_tabs_and_update_backend, CloseAnswer,
     CloseQuestion, ExportTarget, Forms, Markup, PageLayout, PageView, PrintState, Protecting,
-    Session, Tabs, ViewerWindow, Waiting,
+    Session, TabSet, Tabs, ViewerWindow, Waiting,
 };
+
+thread_local! {
+    /// The tabs of this window process.
+    static TABS: RefCell<Weak<TabSet>> = const { RefCell::new(Weak::new()) };
+}
+
+fn tabs() -> Rc<TabSet> {
+    TABS.with(|tabs| tabs.borrow().upgrade()).expect("a window with tabs")
+}
 
 /// What a window process should do: its part, its name, the test folder and the file it opens,
 /// one a line.
@@ -157,6 +168,7 @@ fn open(root: &Path, file: &str, config: UpdateConfig) -> ViewerWindow {
             window_with_tabs_and_update_backend(false, limits, sinks, |_| {}, config, true, backend);
         let (ui, tabs) = made.unwrap();
         file.split('|').for_each(|file| tabs.open(root.join(file)));
+        TABS.with(|all| all.replace(Rc::downgrade(&tabs)));
         return ui;
     }
     let path = root.join(file);
@@ -309,6 +321,12 @@ fn print(ui: &ViewerWindow, held: bool) {
     }
 }
 
+/// Where the test of this window process has its files.
+fn own_folder() -> PathBuf {
+    let part = std::env::var(PART).unwrap();
+    part.split('\n').nth(2).unwrap().into()
+}
+
 fn obey(ui: &ViewerWindow, order: &str) {
     let mut words = order.split(' ');
     let verb = words.next().unwrap();
@@ -402,6 +420,9 @@ fn obey(ui: &ViewerWindow, order: &str) {
             .global::<PrintState>()
             .invoke_write("copies".into(), "2".into()),
         "print-again" => press_button(ui.window(), "Print"),
+        "keep-copies" => tabs().keep_unsaved(&own_folder().join("unsaved")),
+        "session-ends" => assert!(tabs().keep_for_shutdown(Duration::from_secs(60))),
+        "close" => ui.window().dispatch_event(WindowEvent::CloseRequested),
         "print-close" => ui.global::<PrintState>().invoke_close(),
         "check" => ui.invoke_check_updates(),
         "update" => ui.invoke_install_update(),
@@ -607,6 +628,11 @@ impl App {
     }
 
     fn all_closed(&mut self) {
+        self.all_ended();
+        assert!(self.root.join("replaced").exists());
+    }
+
+    fn all_ended(&mut self) {
         for (name, mut child) in std::mem::take(&mut self.windows) {
             let end = Instant::now() + Duration::from_secs(60);
             let status = loop {
@@ -621,7 +647,6 @@ impl App {
             };
             assert!(status.success(), "{name}: {}", self.state(&name));
         }
-        assert!(self.root.join("replaced").exists());
     }
 
     fn all_open(&mut self) {
@@ -1015,6 +1040,45 @@ fn an_update_waits_until_the_window_of_a_held_job_closes() {
     assert!(!app.root.join("job-begun").exists());
     app.tell("a", "print-close");
     app.all_closed();
+}
+
+/// The end of the session changes nothing about the held job or the update that waits for it. Quit
+/// ends the update, and says once that nothing was printed.
+#[test]
+fn quit_and_the_end_of_the_session_while_an_update_waits_for_a_held_job() {
+    let Some(mut app) = app("held-quit") else {
+        return;
+    };
+    app.open("tabs", "عقد جديد.pdf|a.pdf");
+    app.until("tabs", &["tab=1 ", ENGLISH, "dirty=false"]);
+    app.tell("tabs", "keep-copies");
+    app.tell("tabs", "edit");
+    app.until("tabs", &["dirty=true"]);
+    app.tell("tabs", "check");
+    app.until("tabs", &["Available"]);
+    app.tell("tabs", "print-held");
+    app.until("tabs", &["printing=true", HELD]);
+    app.tell("tabs", "update");
+    let waits = ["printing=true", HELD, "notice=[An update is waiting"];
+    app.until("tabs", &waits);
+    app.tell("tabs", "session-ends");
+    // It asks this window ten times a second.
+    std::thread::sleep(Duration::from_secs(1));
+    app.all_open();
+    has(&[app.state("tabs")], &waits);
+    assert!(app.root.join("unsaved").read_dir().unwrap().next().is_some());
+
+    app.tell("tabs", "close");
+    app.until("tabs", &["printing=true", HELD, "notice=[Nothing was printed yet. Close again"]);
+    std::thread::sleep(Duration::from_millis(1300));
+    app.all_open();
+    app.tell("tabs", "close");
+    // Now it is about the changes, and not about the update.
+    app.until("tabs", &["printing=false", "asked=false", "question=[Save"]);
+    app.tell("tabs", "discard");
+    app.all_ended();
+    assert!(!app.root.join("replaced").exists());
+    assert!(!app.root.join("job-begun").exists());
 }
 
 /// Asked again, the held job is printed to its end. Only then the update goes on.

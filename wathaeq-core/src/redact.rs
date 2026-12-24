@@ -11,6 +11,7 @@
 //! A page that cannot be read well enough is refused, unless the person agrees that it becomes a
 //! picture: see [`RedactOptions::pictures`].
 
+mod bounds;
 pub(crate) mod calls;
 mod cff;
 mod content;
@@ -31,6 +32,7 @@ use crate::document::{Document, Rect};
 use crate::limits::Limits;
 use crate::marks::with_followers;
 use crate::pages::EditSession;
+use crate::preflight::{preflight_page, PreflightViolation};
 use crate::protect::Protection;
 use crate::writer::{
     checked_pdf_gen, convert_dict_preserving_refs, convert_maybe_ref_preserving,
@@ -44,6 +46,7 @@ use fonts::Loader;
 use hayro_interpret::kurbo::Rect as Area;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::xref::XRef;
+use needed::shown_content;
 use scrub::Keep;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -183,6 +186,9 @@ pub enum RedactError {
     Unreadable(Vec<usize>),
     /// A part of this page, from 0, cannot be drawn, so it cannot become a picture either.
     NotDrawn(usize),
+    /// Something in the file unpacks to more than the limits allow, or in a way that nobody can
+    /// foresee. It would have to be passed over, so nothing was done.
+    TooLarge,
     /// After removing, this page, from 0, was not what it should be.
     Unsure(usize),
     /// Any other reason.
@@ -204,6 +210,7 @@ impl fmt::Display for RedactError {
                 write!(f, "cannot read well enough: page {}", pages.join(", "))
             }
             Self::NotDrawn(p) => write!(f, "page {} cannot be drawn whole", p + 1),
+            Self::TooLarge => write!(f, "a part of the file is too large to be read safely"),
             Self::Unsure(p) => write!(f, "page {} did not come out right", p + 1),
             Self::Other(e) => e.fmt(f),
         }
@@ -246,8 +253,21 @@ impl EditSession {
             allow_decrypt: options.allow_decrypt,
         };
         let limits = self.limits();
-        let base = self.save_open(save)?;
+        let base = match self.save_open(save) {
+            Ok(base) => base,
+            Err(error) => {
+                // What is too large can also be in the way there, and then that is the reason.
+                if matches!(error, Error::InvalidPdf(_) | Error::BudgetExceeded(_)) {
+                    for source in self.active_source_indices() {
+                        bounds::check(&self.sources[source])?;
+                    }
+                }
+                return Err(error.into());
+            }
+        };
         let whole = Document::open(base.clone(), limits)?;
+        // Before anything is read: what cannot be read must not be taken for empty.
+        bounds::check(&whole)?;
         let flat: BTreeSet<usize> = options
             .pictures
             .iter()
@@ -405,6 +425,9 @@ fn read_letters(
     page: usize,
     areas: Option<&[Area]>,
 ) -> Option<Vec<content::Drawn>> {
+    if !can_be_looked_at(doc, page) {
+        return None;
+    }
     let pages = doc.raw_pdf().pages();
     let raw = pages.get(page)?;
     let all = Area::new(-1e7, -1e7, 1e7, 1e7);
@@ -413,14 +436,27 @@ fn read_letters(
         visible: areas.map_or(all, |_| shown_part(raw)),
         frames: Vec::new(),
         letters: Vec::new(),
+        most: doc.limits().max_ops_per_page,
+        full: false,
     };
-    look(
-        raw.xref(),
-        raw.page_stream().unwrap_or_default(),
-        raw.resources(),
-        &mut seen,
-    );
-    Some(seen.letters)
+    let data = shown_content(raw, doc.limits()).ok()?;
+    look(raw.xref(), &data, raw.resources(), &mut seen);
+    (!seen.full).then_some(seen.letters)
+}
+
+/// Whether a page can be drawn to look at it. A few drawings that show each other often are more
+/// than anybody can wait for. Finding out unpacks all that is on the page, so it is done once for
+/// each page of a document.
+fn can_be_looked_at(doc: &Document, page: usize) -> bool {
+    doc.can_look(page, || {
+        let limits = doc.limits();
+        let raw = doc.raw_pdf().pages().get(page);
+        raw.and_then(|raw| preflight_page(raw, limits, None).ok())
+            .is_some_and(|report| {
+                report.total_ops <= limits.max_ops_per_page
+                    && !report.violations.contains(&PreflightViolation::XObjectDepth)
+            })
+    })
 }
 
 /// Whether it is the same letter in the same place.
@@ -518,6 +554,8 @@ struct Change<'a> {
     layers: Option<layers::Layers>,
     counts: Counts,
     names: usize,
+    /// How large the drawings are that were written anew.
+    written: usize,
 }
 
 impl<'a> Change<'a> {
@@ -540,6 +578,7 @@ impl<'a> Change<'a> {
             layers: None,
             counts: Counts::default(),
             names: 0,
+            written: 0,
         })
     }
 
@@ -581,12 +620,13 @@ impl<'a> Change<'a> {
 
     fn erase_page(&mut self, page: usize, areas: &[Area], fonts: &mut Loader<'a>) -> Outcome<()> {
         let (raw, (id, gen)) = self.page(page)?;
-        let report = crate::preflight::preflight_page(raw, self.limits, None)?;
+        let report = preflight_page(raw, self.limits, None)?;
         if report.has_text_violation() {
             return Err(RedactError::Unreadable(vec![page]));
         }
         let refused: HashSet<u32> = report.refused_images.iter().map(|i| i.obj_number).collect();
-        let data = raw.page_stream().unwrap_or_default();
+        let data = shown_content(raw, self.limits)
+            .map_err(|_| RedactError::Unreadable(vec![page]))?;
         let res = raw.resources();
         let mut eraser = Eraser {
             xref: raw.xref(),
@@ -602,10 +642,11 @@ impl<'a> Change<'a> {
             paints: BTreeMap::new(),
             refused: &refused,
             names: self.names,
+            written: &mut self.written,
             line: None,
             fonts,
         };
-        let changed = eraser.erase(data, res, &State::default(), 0)?;
+        let changed = eraser.erase(&data, res, &State::default(), 0)?;
         let resources = match &changed {
             Some(changed) => Some(eraser.resources(res, changed)?),
             None => None,
@@ -617,7 +658,7 @@ impl<'a> Change<'a> {
         let mut content = b"q\n".to_vec();
         match changed {
             Some(changed) => content.extend(changed.content),
-            None => content.extend(balanced(data, self.limits)?),
+            None => content.extend(balanced(&data, self.limits)?),
         }
         content.extend_from_slice(b"\nQ\nq 0 g\n");
         // Each on its own: as one shape, the whole part between them counts as painted.
@@ -991,5 +1032,27 @@ impl<'a> Change<'a> {
             ids: self.info.ids.as_ref(),
         }
         .write_exact(&self.updates)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_be_looked_at;
+    use crate::{Document, Limits};
+    use pdf_writer::{Pdf, Rect, Ref};
+
+    #[test]
+    fn a_page_is_checked_only_once() {
+        let [catalog, tree, page] = [1, 2, 3].map(Ref::new);
+        let mut pdf = Pdf::new();
+        pdf.catalog(catalog).pages(tree);
+        pdf.pages(tree).kids([page]).count(1);
+        pdf.page(page)
+            .parent(tree)
+            .media_box(Rect::new(0.0, 0.0, 200.0, 200.0));
+        let doc = Document::open(pdf.finish(), Limits::standalone()).unwrap();
+        assert!(can_be_looked_at(&doc, 0));
+        assert!(doc.can_look(0, || panic!("it is known already")));
+        assert!(!can_be_looked_at(&doc, 1), "there is no such page");
     }
 }

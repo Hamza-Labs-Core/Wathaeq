@@ -9,8 +9,8 @@ use crate::outline::{
 };
 use crate::search::{find_matches_bounded, SearchMatch};
 use crate::security::{
-    decode_pdf_string_bounded, scan_security, verify_xref_prev_chain, LinkTarget, SecurityReport,
-    XrefChainOutcome,
+    decode_pdf_string_bounded, is_owner, scan_security, verify_xref_prev_chain, LinkTarget,
+    SecurityReport, XrefChainOutcome,
 };
 use crate::stand_in::StandIns;
 use crate::text::{extract_page_text, PageText};
@@ -114,6 +114,8 @@ pub struct Document {
     more_embedded_files: bool,
     text_cache: Vec<OnceLock<PageText>>,
     links_cache: Vec<OnceLock<Vec<PageLink>>>,
+    /// Whether black-out can look at each page, once it is known.
+    looks: Vec<OnceLock<bool>>,
     pub(crate) stand_ins: StandIns,
     truncated: bool,
 }
@@ -255,6 +257,8 @@ impl Document {
             )));
         }
         security.embedded_files = embedded_files.len();
+        security.encryption.opened_by_owner = security.encryption.encrypted
+            && password.is_some_and(|p| is_owner(&pdf, pdf.data().as_ref(), p));
         if truncated_pages
             || dests_truncated
             || ef_truncated
@@ -293,6 +297,7 @@ impl Document {
 
         let text_cache = (0..exposed_count).map(|_| OnceLock::new()).collect();
         let links_cache = (0..exposed_count).map(|_| OnceLock::new()).collect();
+        let looks = (0..exposed_count).map(|_| OnceLock::new()).collect();
 
         tracing::info!(
             pages = exposed_count,
@@ -318,9 +323,15 @@ impl Document {
             more_embedded_files: ef_truncated,
             text_cache,
             links_cache,
+            looks,
             stand_ins: StandIns::new(exposed_count),
             truncated,
         })
+    }
+
+    /// What `look` found out about the page. It is asked only once.
+    pub(crate) fn can_look(&self, page: usize, look: impl FnOnce() -> bool) -> bool {
+        self.looks.get(page).is_some_and(|known| *known.get_or_init(look))
     }
 
     /// Underlying `hayro_syntax::Pdf` for `wathaeq-render`.

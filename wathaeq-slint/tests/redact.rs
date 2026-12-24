@@ -1104,15 +1104,21 @@ const FRAME: &str = "0 0 1 rg BT /F1 20 Tf 7 Tr 40 200 Td (SECRET kept) Tj ET 0 
 
 /// A page with such content, an outline, and an attached file. Nobody can read font F2.
 fn unclear(content: &str) -> Vec<u8> {
-    let objects = [
+    unclear_with(content, "", &[])
+}
+
+/// The same with more in the page, and more objects from number 10 on.
+fn unclear_with(content: &str, page: &str, more: &[String]) -> Vec<u8> {
+    let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R \
          /Names << /EmbeddedFiles << /Names [(a) 7 0 R] >> >> /AcroForm << /Fields [9 0 R] >> >>"
             .to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources \
-         << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Courier >> \
-         /F2 << /Type /Font /Subtype /Type0 /BaseFont /None >> >> >> >>"
-            .into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources \
+             << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Courier >> \
+             /F2 << /Type /Font /Subtype /Type0 /BaseFont /None >> >> >> {page} >>"
+        ),
         format!(
             "<< /Length {} >>\nstream\n{content}\nendstream",
             content.len()
@@ -1123,6 +1129,7 @@ fn unclear(content: &str) -> Vec<u8> {
         "<< /Type /EmbeddedFile /Length 6 >>\nstream\nSECRET\nendstream".into(),
         "<< /FT /Tx /T (none) /V (SECRET) >>".into(),
     ];
+    objects.extend_from_slice(more);
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut table = String::from("0000000000 65535 f \n");
     for (i, body) in objects.iter().enumerate() {
@@ -1231,6 +1238,37 @@ fn a_page_that_cannot_be_shown_whole_does_not_become_a_picture() {
         assert!(said.contains("can't be shown"), "{said}");
         assert!(!folder.0.join("new.pdf").exists());
         assert_eq!(red.get_count(), 1, "the marks stay");
+    });
+}
+
+/// The page itself looks fine, so only the message can say why there is no new file.
+#[test]
+fn a_file_with_something_too_large_is_refused_with_a_reason() {
+    on_ui_thread(|| {
+        let small = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b' '; 2 << 20], 9);
+        let hex: String = small.iter().map(|b| format!("{b:02x}")).collect();
+        let large = format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] \
+             /Filter [/ASCIIHexDecode /FlateDecode] /Length {} >>\nstream\n{hex}>\nendstream",
+            hex.len() + 1
+        );
+        let look = "/Annots [<< /Type /Annot /Subtype /Stamp /Rect [300 20 350 60] \
+                    /AP << /D 10 0 R >> >>]";
+        let bytes = unclear_with("BT /F1 20 Tf 40 200 Td (SECRET kept) Tj ET", look, &[large]);
+        for (rtl, reason) in [(false, "can read safely"), (true, "قراءته بأمان")] {
+            let (ui, _tabs, folder) = window("too-large", rtl, &bytes);
+            let red = ui.global::<Redacting>();
+            ui.invoke_run_command("redact".into());
+            red.invoke_add_area(0, 35., 85., 80., 110.);
+            red.invoke_apply();
+            finish(&ui);
+            let said = ui.get_error_text();
+            assert!(said.contains(reason), "{said}");
+            assert_eq!(red.get_question(), "", "a picture would not help");
+            assert!(!folder.0.join("new.pdf").exists());
+            assert_eq!(red.get_count(), 1, "the marks stay");
+            let _ = ui.hide();
+        }
     });
 }
 

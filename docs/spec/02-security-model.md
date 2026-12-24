@@ -32,13 +32,24 @@ Every untrusted document passes through `wathaeq_core::Limits`. Two default prof
 | **Object / dictionary / array nesting depth** | `64` | `128` | Reject malformed deep nesting |
 | **XObject / Form recursion depth** | `16` | `32` | Stop recursion, mark `Rendered::partial = true` |
 | **Single stream decompressed size** | `32 MiB` | `128 MiB` | Reject stream, set `partial = true`. A picture may be larger: as many bytes as its width, height and depth need, up to `4` bytes for each pixel of the image limit below (`160 MB` / `288 MB`), and always within the total for its page |
-| **Stream expansion ratio** | `100×` (above `64 KiB` floor) | `200×` (above `64 KiB` floor) | Reject zip-bomb stream. The ratio does not limit what the pixels of a picture need, since a blank scan packs about `1000×` |
+| **Stream expansion ratio** | `100×` (above `128 KiB` floor) | `200×` (above `128 KiB` floor) | Reject zip-bomb stream. The floor is the full size of the letter table of a font (`/CIDToGIDMap`, `131,072` bytes), which is nearly all zeros in many files. The ratio does not limit what the pixels of a picture need, since a blank scan packs about `1000×` |
 | **Total decompressed stream budget (open)** | `128 MiB` | `512 MiB` | Evict/bound memory |
 | **Single decoded image dimensions** | `40,000,000` px (covers 600-DPI A4/Letter scans) | `72,000,000` px (covers 600-DPI A3 and 300-DPI A1 scans) | Reject oversized reachable image + `Rendered::partial = true` |
 | **Rendered page/tile pixel cap** | `16,000,000` px | `32,000,000` px | Cap/tile scale |
 | **Drawing ops per page** | `250,000` ops / `64,000` glyphs | `1,000,000` ops / `250,000` glyphs | Stop drawing page, set `Rendered::partial = true` |
 | **Text extraction per page** | `256 KiB` UTF-8 | `2 MiB` UTF-8 | Truncate page text cleanly, flag `truncated` |
 | **Font parsing / embedded fonts** | Never register attachment fonts into OS/process global font cache; per-document scoped & memory-capped (`32 MiB`) | Same — strictly document-scoped | Fallback to bundled OFL fonts |
+
+### Black-out refuses instead of skipping
+Rendering may leave out what is over a limit and say so. Black-out may not: a part that nobody could read would stay in the new file while the person believes that it is gone. So before anything is removed, `redact/bounds.rs` walks everything that can be reached from the catalog. It returns `RedactError::TooLarge`, and no file is written, when
+- a stream that black-out reads is over the stream, ratio or total limits above, whatever the stream says that it is. Only what is named as a picture and also says so follows the rules for pictures. Attached files, XML metadata and private data of other apps are not read.
+- a stream says that its content is in another file, or has a filter that cannot be resolved.
+- one page has more content than the limit of a stream, or all pages or all streams together have more than the total limit plus `20×` the size of the file.
+- a page or drawing has more letters than the limit of drawing ops, or more than `8×` as many values.
+
+This is measured on the copy that black-out writes first and then works on, not on the original. That copy has only what the pages use from their lists, so an unused drawing or font is neither read nor in the new file, however large it is. When the content of a page cannot be read, all of its lists are copied and measured.
+
+Every later read has the same limits, and a page that is over them then is refused as unreadable.
 
 ### Partial-Render Transparency (`Rendered::partial`)
 Matching `Nosos`:
