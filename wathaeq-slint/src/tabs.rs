@@ -40,6 +40,8 @@ struct Open {
     state: Rc<RefCell<Session>>,
     save: Save,
     export: ExportPageSink,
+    /// The file that a save goes to, or lies beside.
+    place: Rc<RefCell<PathBuf>>,
 }
 
 enum Held {
