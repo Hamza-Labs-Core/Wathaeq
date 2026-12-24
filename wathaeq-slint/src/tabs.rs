@@ -10,9 +10,11 @@ use super::{
         restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
     },
     CloseQuestion, Comparing, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, Recover,
-    Redacting, SaveSink, Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
+    Redacting, SaveSink, Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, Waiting,
+    PAGE_CACHE_BYTES,
 };
-use disk::{offline, Answer, Ask, SOON};
+use crate::waiting::{self, Wait};
+use disk::{offline, Answer, Ask};
 use recover::{Kept, Recovery};
 use crate::exports::Exports;
 use slint::{ComponentHandle, VecModel, Weak};
@@ -27,9 +29,10 @@ use std::time::{Duration, Instant};
 use wathaeq_core::{Error, Limits};
 
 mod disk;
+mod many;
 mod recover;
 
-pub(crate) use disk::opening;
+pub(crate) use disk::SOON;
 #[cfg(feature = "test-probe")]
 pub use disk::Answer as DriveAnswer;
 
@@ -178,8 +181,18 @@ pub struct TabSet {
     ask: RefCell<Ask>,
     /// Goes up when a file is chosen: what a drive says about an earlier one is late.
     turn: Cell<u64>,
-    /// What the status bar says about the file a drive is asked for.
-    said: RefCell<slint::SharedString>,
+    /// The wait for the file of a tab that was clicked.
+    choosing: RefCell<Option<Rc<Wait>>>,
+}
+
+/// Whether a file shows once its drive has answered.
+#[derive(Clone, Copy, PartialEq)]
+enum Wanted {
+    Now,
+    /// After what the window asks, or compares, since the file was chosen.
+    Later,
+    /// Another file was chosen meanwhile.
+    No,
 }
 
 /// Called with a file and its one name, if its drive could say it.
@@ -210,9 +223,10 @@ impl TabSet {
             comparing: Desk::bind(win, limits),
             ask: RefCell::new(Arc::new(disk::ask)),
             turn: Cell::new(0),
-            said: RefCell::default(),
+            choosing: RefCell::default(),
         });
         *set.binding.tabs.borrow_mut() = Rc::downgrade(&set);
+        waiting::bind(win);
         let ui = win.global::<Tabs>();
         ui.set_available(true);
         ui.set_items(Rc::clone(&set.items).into());
@@ -326,48 +340,69 @@ impl TabSet {
         disk::wait(&answer, SOON)?.real
     }
 
-    /// Another file is chosen, so nobody waits for the last one any more.
+    /// Another file is chosen, so nobody waits for the last one any more. One that is not in a tab
+    /// yet still gets its own.
     fn stop_waiting(&self) {
         self.turn.set(self.turn.get() + 1);
-        let said = self.said.take();
-        if let Some(win) = self.weak.upgrade() {
-            if !said.is_empty() && win.get_status() == said {
-                win.set_status("".into());
-            }
+        if let Some(wait) = self.choosing.take() {
+            wait.stop();
         }
     }
 
     /// Call `then` once the drive has answered for this file, and say whether the user still
-    /// waits for it. They do until another file is chosen.
+    /// waits for it. They do until another file is chosen. `tab` is true when the file has a tab
+    /// already.
     fn when_answered(
         self: &Rc<Self>,
         path: &Path,
-        then: impl FnOnce(&Rc<Self>, Answer, bool) + 'static,
+        tab: bool,
+        then: impl FnOnce(&Rc<Self>, Answer, Wanted) + 'static,
     ) {
         self.stop_waiting();
         let turn = self.turn.get();
         let answer = disk::start(&self.ask.borrow(), path);
         if let Some(answer) = disk::wait(&answer, SOON) {
-            return then(self, answer, true);
+            return then(self, answer, Wanted::Now);
         }
-        if let Some(win) = self.weak.upgrade() {
-            let text = slint::SharedString::from(opening(path, win.get_rtl()));
-            win.set_status(text.clone());
-            self.said.replace(text);
+        let wait = self.wait_for(path, (answer, Arc::default()), turn, then);
+        if tab {
+            self.choosing.replace(wait);
         }
+    }
+
+    /// Go on beside the window until the drive answers.
+    fn wait_for(
+        self: &Rc<Self>,
+        path: &Path,
+        (answer, progress): disk::Asked,
+        turn: u64,
+        then: impl FnOnce(&Rc<Self>, Answer, Wanted) + 'static,
+    ) -> Option<Rc<Wait>> {
+        let win = self.weak.upgrade()?;
         let set = Rc::downgrade(self);
-        disk::later(answer, move |answer| Self::deliver(set, turn, answer, then));
+        let answer = waiting::Answer {
+            from: answer,
+            lost: Answer::default(),
+            progress,
+        };
+        let paths = vec![path.to_path_buf()];
+        Some(waiting::start(&win, paths, answer, || false, move |wait, answer| {
+            wait.stop();
+            Self::deliver(set, turn, answer, then);
+        }))
     }
 
     /// The answer of a slow drive. While an update is being installed it waits: the update can
-    /// fail, and then the file still opens.
+    /// fail, and then the file still opens. Behind a question, a comparison or a password that is
+    /// being typed a new file does not show, because that would be lost.
     fn deliver(
         set: std::rc::Weak<Self>,
         turn: u64,
         answer: Answer,
-        then: impl FnOnce(&Rc<Self>, Answer, bool) + 'static,
+        then: impl FnOnce(&Rc<Self>, Answer, Wanted) + 'static,
     ) {
-        let Some(this) = set.upgrade().filter(|set| set.weak.upgrade().is_some()) else {
+        let Some(this) = set.upgrade() else { return };
+        let Some(win) = this.weak.upgrade() else {
             return;
         };
         if this.installing() {
@@ -379,7 +414,12 @@ impl TabSet {
         if chosen {
             this.stop_waiting();
         }
-        then(&this, answer, chosen);
+        let wanted = match chosen {
+            false => Wanted::No,
+            true if crate::files::asking(&win) => Wanted::Later,
+            true => Wanted::Now,
+        };
+        then(&this, answer, wanted);
     }
 
     /// Whether to open the same files the next time. A window started with one file of its own
@@ -431,7 +471,8 @@ impl TabSet {
             return self.show_again(i, &path);
         }
         let asked = path.clone();
-        self.when_answered(&asked, move |set, answer, chosen| {
+        self.when_answered(&asked, false, move |set, answer, wanted| {
+            let chosen = wanted == Wanted::Now;
             let opened = if chosen {
                 set.open_found(path.clone(), answer)
             } else {
@@ -474,7 +515,16 @@ impl TabSet {
 
     fn open_found(self: &Rc<Self>, path: PathBuf, answer: Answer) -> Result<(), String> {
         if let Some(i) = self.find(&path, answer.real.as_deref()) {
-            self.show_again(i, &path);
+            if self.waiting(i).is_none() {
+                self.show_again(i, &path);
+                return Ok(());
+            }
+            // Its drive was asked already.
+            let real = answer.real.clone();
+            let i = self.wake_or(i, answer)?;
+            self.say_opened(&path, real.as_deref());
+            self.binding.opened_by_hand(&path);
+            self.choose(i);
             return Ok(());
         }
         let held = answer.problem.map_or_else(|| self.load(&path), Err)?;
@@ -879,16 +929,38 @@ impl TabSet {
             self.stop_waiting();
             return self.choose(i);
         };
-        self.when_answered(&path.clone(), move |set, answer, chosen| {
-            if !chosen {
-                return;
-            }
-            // The tabs can have moved since.
-            let at = (0..set.tabs.borrow().len()).find(|n| set.waiting(*n).as_ref() == Some(&path));
-            if let Some(i) = at.and_then(|at| set.wake(at, answer)) {
-                set.choose(i);
-            }
+        self.when_answered(&path.clone(), true, move |set, answer, wanted| match wanted {
+            Wanted::No => {}
+            Wanted::Now => set.show_waiting(&path, answer),
+            Wanted::Later => set.show_when_free(set.turn.get(), path, answer),
         });
+    }
+
+    /// Show the tab of a file whose drive answered, after the questions and the comparison that
+    /// came meanwhile.
+    fn show_when_free(self: &Rc<Self>, turn: u64, path: PathBuf, answer: Answer) {
+        let Some(win) = self.weak.upgrade().filter(|_| self.turn.get() == turn) else {
+            return;
+        };
+        if self.installing() || crate::files::asking(&win) {
+            let set = Rc::downgrade(self);
+            let again = move || {
+                if let Some(set) = set.upgrade() {
+                    set.show_when_free(turn, path, answer);
+                }
+            };
+            return slint::Timer::single_shot(Duration::from_millis(200), again);
+        }
+        self.show_waiting(&path, answer);
+    }
+
+    /// Show the tab of a file that was not read yet.
+    fn show_waiting(self: &Rc<Self>, path: &Path, answer: Answer) {
+        // The tabs can have moved since.
+        let at = (0..self.tabs.borrow().len()).find(|n| self.waiting(*n).as_deref() == Some(path));
+        if let Some(i) = at.and_then(|at| self.wake(at, answer)) {
+            self.choose(i);
+        }
     }
 
     fn choose(self: &Rc<Self>, i: usize) {
@@ -908,6 +980,20 @@ impl TabSet {
     /// has the file then: it can be open in another one, under another name.
     fn wake(&self, i: usize, answer: Answer) -> Option<usize> {
         let path = self.waiting(i)?;
+        match self.wake_or(i, answer) {
+            Ok(i) => Some(i),
+            Err(err) => {
+                self.say_problem(format!("\u{2068}{}\u{2069}: {err}", name(&path)));
+                None
+            }
+        }
+    }
+
+    /// The same, with the reason when the file cannot be read.
+    fn wake_or(&self, i: usize, answer: Answer) -> Result<usize, String> {
+        let Some(path) = self.waiting(i) else {
+            return Ok(i);
+        };
         let twin = answer.real.as_ref().and_then(|real| {
             let tabs = self.tabs.borrow();
             tabs.iter().position(|t| t.real.as_ref() == Some(real))
@@ -915,14 +1001,14 @@ impl TabSet {
         if let Some(twin) = twin {
             self.drop_waiting(i);
             self.refresh();
-            return Some(if twin > i { twin - 1 } else { twin });
+            return Ok(if twin > i { twin - 1 } else { twin });
         }
         match answer.problem.map_or_else(|| self.load(&path), Err) {
             Ok(held) => {
                 let tab = &mut self.tabs.borrow_mut()[i];
                 tab.held = held;
                 tab.real = answer.real;
-                Some(i)
+                Ok(i)
             }
             Err(err) => {
                 // A drive can be connected again, and then the tab opens.
@@ -930,8 +1016,7 @@ impl TabSet {
                     self.drop_waiting(i);
                 }
                 self.refresh();
-                self.say_problem(format!("\u{2068}{}\u{2069}: {err}", name(&path)));
-                None
+                Err(err)
             }
         }
     }
@@ -1176,6 +1261,9 @@ impl TabSet {
             self.stop_waiting();
         }
         self.forget_copy(&gone);
+        if let Held::Open(open) = &gone.held {
+            open.state.borrow().coming.close();
+        }
         match self.current.get() {
             Some(c) if c == i => {
                 self.current.set(None);
@@ -1293,6 +1381,7 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     // While the window still belongs to the last file: a drag there must not end in the next.
     win.invoke_drag_stop();
     win.invoke_forget_place();
+    win.global::<Waiting>().set_held(false);
     win.global::<Comparing>().invoke_close();
     win.set_error_text("".into());
     win.set_status("".into());

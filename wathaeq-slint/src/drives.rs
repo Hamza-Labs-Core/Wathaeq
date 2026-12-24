@@ -342,6 +342,41 @@ pub fn fail(folder: &Path, how: ErrorKind) -> Gone {
 }
 
 #[cfg(feature = "test-probe")]
+static STUCK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The drive of a folder stops in the middle of every file as long as this is there.
+#[cfg(feature = "test-probe")]
+pub struct Stuck(PathBuf);
+
+/// Let a folder stand in for a drive that hands out the beginning of a file and then says nothing.
+#[cfg(feature = "test-probe")]
+pub fn stick(folder: &Path) -> Stuck {
+    let mut stuck = STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+    stuck.push(folder.to_path_buf());
+    Stuck(folder.to_path_buf())
+}
+
+#[cfg(feature = "test-probe")]
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        let mut stuck = STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+        stuck.retain(|folder| *folder != self.0);
+    }
+}
+
+/// Wait as long as the drive of this file is stuck.
+#[cfg(feature = "test-probe")]
+pub(crate) fn hold(path: &Path) {
+    let is_stuck = || {
+        let stuck = STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+        stuck.iter().any(|folder| path.starts_with(folder))
+    };
+    while is_stuck() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(feature = "test-probe")]
 impl Drop for Gone {
     fn drop(&mut self) {
         let mut gone = GONE.lock().unwrap_or_else(PoisonError::into_inner);

@@ -215,6 +215,12 @@ impl Marked {
         }
     }
 
+    /// Whether these are the pages of the document that was shown, in the same order.
+    pub(crate) fn has_pages(&self, places: &[PagePlace]) -> bool {
+        let ids = |places: &[PagePlace]| places.iter().map(PagePlace::id).collect::<Vec<_>>();
+        ids(&self.places) == ids(places)
+    }
+
     fn clear(&mut self) {
         self.areas.clear();
         self.steps.clear();
@@ -361,6 +367,10 @@ fn keeps_print(
 }
 
 impl Session {
+    pub(crate) fn has_marks_to_black_out(&self) -> bool {
+        !self.marked.areas.is_empty()
+    }
+
     /// The places of some text on its page, as high as its letters. The same letters go when
     /// `quick`, but tails can look out of a mark.
     fn text_areas(&self, page: usize, parts: &[(usize, usize)], quick: bool) -> Vec<RedactArea> {

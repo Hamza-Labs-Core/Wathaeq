@@ -2,15 +2,16 @@
 //! Asks a drive about a file without holding up the window. A network drive that is gone can take
 //! half a minute to say so, and nothing else happens in the window as long as it is waited for.
 
-use crate::drives;
+use crate::{drives, waiting::Progress};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use wathaeq_core::Error;
 
 /// How long the window waits before it goes on without an answer.
-pub(super) const SOON: Duration = Duration::from_millis(250);
+pub(crate) const SOON: Duration = Duration::from_millis(250);
 
 /// What a drive said about a file.
 #[derive(Clone, Debug, Default)]
@@ -42,16 +43,6 @@ pub(super) fn ask(path: &Path) -> Answer {
     }
 }
 
-/// Said while a drive is asked for this file.
-pub(crate) fn opening(path: &Path, rtl: bool) -> String {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    if rtl {
-        format!("يجري فتح \u{2068}{name}\u{2069}. قد يحتاج القرص إلى بعض الوقت.")
-    } else {
-        format!("Opening \u{2068}{name}\u{2069}. The drive can take a while.")
-    }
-}
-
 /// Ask beside the window. Nothing is sent when no thread could start.
 pub(super) fn start(ask: &Ask, path: &Path) -> Receiver<Answer> {
     let (tx, rx) = mpsc::channel();
@@ -62,6 +53,45 @@ pub(super) fn start(ask: &Ask, path: &Path) -> Receiver<Answer> {
     rx
 }
 
+/// So many files of one drive are asked for at the same time.
+const TOGETHER: usize = 4;
+
+/// The answer about one of several files, and what is heard of its drive meanwhile.
+pub(super) type Asked = (Receiver<Answer>, Arc<Progress>);
+
+/// The same for several files. A drive that says nothing holds up none of the others.
+pub(super) fn start_all<'a>(ask: &Ask, paths: impl Iterator<Item = &'a Path>) -> Vec<Asked> {
+    type Jobs = VecDeque<(PathBuf, Sender<Answer>)>;
+    let mut answers = Vec::new();
+    let mut drives: HashMap<Option<String>, (Jobs, Arc<Progress>)> = HashMap::new();
+    for path in paths {
+        let (tx, rx) = mpsc::channel();
+        let (jobs, progress) = drives.entry(crate::waiting::drive(path)).or_default();
+        jobs.push_back((path.to_path_buf(), tx));
+        answers.push((rx, Arc::clone(progress)));
+    }
+    for (jobs, progress) in drives.into_values() {
+        let workers = jobs.len().min(TOGETHER);
+        let jobs = Arc::new(Mutex::new(jobs));
+        for _ in 0..workers {
+            let (ask, jobs) = (Arc::clone(ask), Arc::clone(&jobs));
+            let progress = Arc::clone(&progress);
+            let _ = std::thread::Builder::new().spawn(move || loop {
+                let next = jobs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front();
+                let Some((path, tx)) = next else { return };
+                let answer = ask(&path);
+                // The drive works, so the files whose turn comes later have their full time.
+                progress.step();
+                let _ = tx.send(answer);
+            });
+        }
+    }
+    answers
+}
+
 /// The answer, if it comes in this time.
 pub(super) fn wait(answer: &Receiver<Answer>, time: Duration) -> Option<Answer> {
     match answer.recv_timeout(time) {
@@ -70,15 +100,6 @@ pub(super) fn wait(answer: &Receiver<Answer>, time: Duration) -> Option<Answer> 
         // It could not be asked: reading the file says what is wrong.
         Err(RecvTimeoutError::Disconnected) => Some(Answer::default()),
     }
-}
-
-/// Call `then` on this thread once the answer is there.
-pub(super) fn later(answer: Receiver<Answer>, then: impl FnOnce(Answer) + 'static) {
-    slint::Timer::single_shot(Duration::from_millis(50), move || match answer.try_recv() {
-        Ok(answer) => then(answer),
-        Err(TryRecvError::Empty) => later(answer, then),
-        Err(TryRecvError::Disconnected) => then(Answer::default()),
-    });
 }
 
 /// Whether the drive, share or mount of a file that cannot be read is itself missing.

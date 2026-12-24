@@ -18,6 +18,17 @@ A page range works for one PDF file at a time. If one of several files cannot be
 1. Drag one or more files from a folder onto the page cards. A line shows where the pages will go. Near the upper or lower edge, the cards scroll.
 2. Let go.
 
+If the drive of the files is slow, a line above the page says **Waiting for…**, and you can go on. **Cancel** stops it. This is also true for files that you choose with a button.
+
+- The pages are added once the drive answers. If you are writing on the page, filling in a field, naming a title, comparing files or have a question to answer, they come after that. They also wait until you put down the tool for highlights, notes or black-out marks, and until you let go of the mouse button on a page or in the page grid.
+- If you add other files meanwhile, each file still goes where you put it.
+- The pages you selected in the grid stay selected.
+- An update waits until the files are added or you click **Cancel**. If you close the window with unsaved changes, the question tells you that files are still to come.
+- If you moved or deleted pages, undid such a change, went to another file, or marked places to black out, nothing is added, and a line tells you why. The merge queue takes the files even if you changed the document.
+- If the drive does not answer for about 10 seconds, a line says so, and nothing is added.
+
+Places that you marked to black out stay on their pages when files are added at once.
+
 Dragging files does not work on Linux with Wayland. Use **Choose Files to Insert** there.
 
 ## Merge files in order

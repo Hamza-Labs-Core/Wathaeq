@@ -5,7 +5,7 @@ mod common;
 use common::{click, find, on_ui_thread, picture, sample_book, sample_form, settle, wait_until};
 use slint::{
     platform::{Key, WindowEvent},
-    ComponentHandle, Model,
+    ComponentHandle, Model, SharedString,
 };
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
     after_update, drives::silence, save_target, update::saved_as,
     window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, DriveAnswer, ExportQuestion,
-    ExportTarget, Forms, Markup, Splitting, TabItem, TabSet, Tabs, ViewerWindow,
+    ExportTarget, Forms, Markup, Splitting, TabItem, TabSet, Tabs, ViewerWindow, Waiting,
 };
 
 struct Folder(PathBuf);
@@ -341,6 +341,11 @@ fn a_failed_update_keeps_the_files_for_the_next_time() {
     });
 }
 
+/// The line about the files whose drive has not answered.
+fn waiting(ui: &ViewerWindow) -> SharedString {
+    ui.global::<Waiting>().get_text()
+}
+
 /// Drives that answer, except for the file `slow` as long as the flag is not set.
 fn drives(tabs: &TabSet, slow: PathBuf) -> (Arc<AtomicBool>, Arc<Mutex<Vec<PathBuf>>>) {
     let (awake, asked) = (Arc::<AtomicBool>::default(), Arc::<Mutex<Vec<_>>>::default());
@@ -400,10 +405,10 @@ fn a_drive_that_is_slow_does_not_hold_up_the_window() {
 
             // Who chooses another file meanwhile stays there.
             tabs.select(0);
-            assert!(ui.get_status().contains("book.pdf"));
+            assert!(waiting(&ui).contains("book.pdf"));
             assert_eq!(current(), 1);
             tabs.select(1);
-            assert_eq!(ui.get_status(), "");
+            assert_eq!(waiting(&ui), "");
             tabs.select(0);
             awake.store(true, Ordering::SeqCst);
             wait_until("answer of the drive", || current() == 0);
@@ -415,7 +420,7 @@ fn a_drive_that_is_slow_does_not_hold_up_the_window() {
             let (ui, tabs, _, _) = common::tabbed(rtl);
             let (awake, _) = drives(&tabs, book.clone());
             tabs.open(book.clone());
-            assert!(ui.get_status().contains("book.pdf"));
+            assert!(waiting(&ui).contains("book.pdf"));
             tabs.open(form.clone());
             assert_eq!(titles(&ui), ["form.pdf"]);
             awake.store(true, Ordering::SeqCst);
@@ -431,7 +436,7 @@ fn a_drive_that_is_slow_does_not_hold_up_the_window() {
             let (awake, _) = drives(&tabs, book.clone());
             tabs.restore(vec![book.clone()], 0);
             assert_eq!(ui.global::<Tabs>().get_current(), -1);
-            assert!(ui.get_status().contains("book.pdf"));
+            assert!(waiting(&ui).contains("book.pdf"));
             awake.store(true, Ordering::SeqCst);
             wait_until("file", || ui.global::<Tabs>().get_current() == 0);
             assert_eq!(ui.get_error_text(), "");

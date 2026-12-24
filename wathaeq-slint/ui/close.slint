@@ -17,6 +17,8 @@ export global CloseQuestion {
     // What is left out: places marked to black out, and other things.
     in property <bool> marks;
     in property <bool> others;
+    // It was just answered, and the next one can still come.
+    in-out property <bool> settling;
     // The question is over. What came meanwhile can show now.
     callback ended();
     // What saving does to a signed or certified file.

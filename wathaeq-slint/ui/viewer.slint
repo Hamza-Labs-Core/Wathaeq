@@ -28,6 +28,7 @@ import { RecentList } from "recent.slint";
 import { AttachmentEntry, AttachedPane } from "attached.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
+import { Waiting, WaitingBar } from "waiting.slint";
 import { RedactBar, RedactMark, RedactReport, Redacting } from "redact.slint";
 import { Bookmarks, OutlineEntry, OutlinePane } from "bookmarks.slint";
 import { Places, PageBox } from "places.slint";
@@ -871,6 +872,14 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    // Whether this place of the window is in the page grid.
+    public pure function in-grid(x: length, y: length) -> bool {
+        let across = x - area.absolute-position.x - (root.rtl ? root.inspector-w : 0px);
+        let down = y - area.absolute-position.y;
+        return root.organize-mode && !Comparing.open && across >= 0 && across <= area.width - root.inspector-w
+            && down >= 0 && down <= area.height;
+    }
+
     // The left button is down on a page, to select, to mark or to click.
     private property <bool> dragging: false;
     // The mouse holds it. `follow` watches the pointer then, because the page can scroll away.
@@ -942,6 +951,8 @@ export component WathaeqViewer inherits Rectangle {
         keys.focus();
         Forms.menu = false;
         root.dragging = true;
+        // The page keeps its number until then.
+        Waiting.held = true;
         root.drag-moved = false;
         root.drag-page = page;
         root.drag-rotation = root.rotation;
@@ -1030,6 +1041,7 @@ export component WathaeqViewer inherits Rectangle {
     public function drag-cancel() -> bool {
         let clear = root.dragging && root.marking && !root.boxing
             && Markup.tool != 4 && Markup.tool != 6;
+        if root.dragging { Waiting.held = false; }
         root.dragging = false;
         root.held = false;
         root.handing = false;
@@ -1110,7 +1122,8 @@ export component WathaeqViewer inherits Rectangle {
         let wide = area.width - root.inspector-w;
         let count = root.organizer-cards.length;
         Dropping.page = -1;
-        if root.organize-mode && count > 0 && across >= 0 && across <= wide && down >= 0 && down <= area.height {
+        // The pages behind two files that are compared cannot be seen.
+        if root.organize-mode && !Comparing.open && count > 0 && across >= 0 && across <= wide && down >= 0 && down <= area.height {
             let start = root.rtl ? wide - across : across;
             let row = clamp(floor((down - root.grid-y - 48px) / (root.card-h + 24px)), 0,
                 ceil(count / root.grid-cols) - 1);
@@ -2097,6 +2110,8 @@ export component WathaeqViewer inherits Rectangle {
             }
         }
 
+        if Waiting.text != "": WaitingBar { }
+
         // Error banner (when opening or rendering fails)
         if root.error-text != "": Rectangle {
             background: Tokens.err-bg;
@@ -2850,6 +2865,7 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
                             pointer-event(e) => {
+                                Waiting.pointer(e.button, e.kind);
                                 if root.update-installing { return; }
                                 if e.kind == PointerEventKind.down {
                                     self.dragging = false;
@@ -2976,7 +2992,7 @@ export component WathaeqViewer inherits Rectangle {
                 }
             }
 
-            if Dropping.over: DropNote {
+            if Dropping.over && !Comparing.open: DropNote {
                 x: root.rtl ? root.inspector-w : 0px;
                 y: 0px;
                 width: parent.width - root.inspector-w;
@@ -4004,5 +4020,9 @@ export component WathaeqViewer inherits Rectangle {
         paper: PageView.force ? -PageView.active : PageView.active;
         dpr: root.dpr;
         done => { keys.focus(); }
+    }
+    if Comparing.open && Dropping.over: DropNote {
+        width: 100%;
+        height: 100%;
     }
 }

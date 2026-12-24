@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{Allowed, Document, EditSession, Limits, Protection, SaveMode};
+use wathaeq_slint::drives::silence;
 use wathaeq_slint::{
     Bookmarks, CloseAnswer, CloseQuestion, Forms, Markup, Numbering, PartsWriter, Redacting,
     TabSet, Tabs, ViewerWindow,
@@ -244,6 +245,152 @@ fn marks_stay_when_something_is_added_and_leave_with_their_page() {
             ui.get_error_text()
         );
         assert!(!folder.0.join("new.pdf").exists());
+    });
+}
+
+/// Press on the first page, let the drive answer, and let go.
+#[test]
+fn what_the_pointer_began_ends_on_its_own_page() {
+    on_ui_thread(|| {
+        for tool in [5, 1, 4] {
+            let (ui, tabs, folder) = window("held", false, &sample_form::after(false, 0, 1));
+            let marks = ui.global::<Markup>();
+            let red = ui.global::<Redacting>();
+            let far = folder.0.join("far");
+            std::fs::create_dir(&far).unwrap();
+            let other = far.join("other.pdf");
+            std::fs::write(&other, sample(false)).unwrap();
+            let more = open(sample(false)).page_count() as i32;
+            if tool == 5 {
+                ui.invoke_run_command("redact".into());
+            } else {
+                marks.set_open(true);
+                marks.set_tool(tool);
+            }
+            settle(ui.window());
+
+            let gone = silence(&far);
+            tabs.add_files(vec![other], "", Some(0));
+            // The first page is empty and higher than the window.
+            let button = PointerEventButton::Left;
+            let at = |x, y| LogicalPosition::new(x, y);
+            let send = |event| ui.window().dispatch_event(event);
+            let position = at(700., 500.);
+            send(WindowEvent::PointerMoved { position });
+            send(WindowEvent::PointerPressed { position, button });
+            send(WindowEvent::PointerMoved {
+                position: at(760., 540.),
+            });
+            drop(gone);
+            let start = std::time::Instant::now();
+            wait_until("a while", || start.elapsed().as_millis() > 600);
+            assert_eq!(ui.get_pages(), 2, "{tool}");
+            assert_eq!(ui.get_error_text(), "", "{tool}");
+            let position = at(800., 580.);
+            send(WindowEvent::PointerMoved { position });
+            send(WindowEvent::PointerReleased { position, button });
+            if tool == 5 {
+                assert_eq!(red.get_count(), 1);
+                assert_eq!(red.invoke_boxes(0, 0).row_count(), 1);
+                wait_until("line", || {
+                    ui.get_error_text().contains("marked to black out")
+                });
+                assert_eq!((red.get_count(), ui.get_pages()), (1, 2));
+                assert_eq!(red.invoke_boxes(0, 0).row_count(), 1);
+            } else {
+                settle(ui.window());
+                let pages = || -> Vec<i32> { marks.get_cards().iter().map(|c| c.page).collect() };
+                assert_eq!(pages(), [0], "{tool}");
+                assert_eq!(ui.get_pages(), 2, "{tool}");
+                if tool == 1 {
+                    // The pen is put down.
+                    marks.set_tool(0);
+                    wait_until("pages", || ui.get_pages() == 2 + more);
+                    settle(ui.window());
+                    // The new page brings two comments of its own.
+                    assert_eq!(pages(), [0, 0, more]);
+                }
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
+fn a_picture_in_front_of_a_mark_pushes_it_on() {
+    on_ui_thread(|| {
+        let (ui, tabs, folder) = marked("picture", false);
+        let red = ui.global::<Redacting>();
+        let picture = folder.0.join("a.jpg");
+        std::fs::write(&picture, include_bytes!("library.jpg")).unwrap();
+        tabs.add_files(vec![picture], "", Some(1));
+        settle(ui.window());
+        assert_eq!((ui.get_pages(), red.get_count(), red.get_lost()), (3, 3, 0));
+        let on = [0, 1, 2].map(|page| red.invoke_boxes(page, 0).row_count());
+        assert_eq!(on, [1, 0, 2]);
+        // Later changes that move nothing leave them there.
+        ui.global::<Markup>().invoke_place_note(0, 120., 100.);
+        settle(ui.window());
+        let on = [0, 1, 2].map(|page| red.invoke_boxes(page, 0).row_count());
+        assert_eq!((on, red.get_lost()), ([1, 0, 2], 0));
+    });
+}
+
+/// Marks that were made while a drive is waited for are not lost when it answers.
+#[test]
+fn marks_stay_when_pages_come_from_other_files() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let bytes = sample(rtl);
+            let name = if rtl { "marks-ar" } else { "marks" };
+            let (ui, tabs, folder) = window(name, rtl, &bytes);
+            let pages = ui.get_pages();
+            let red = ui.global::<Redacting>();
+            let far = folder.0.join("far");
+            std::fs::create_dir(&far).unwrap();
+            let other = far.join("other.pdf");
+            std::fs::write(&other, &bytes).unwrap();
+
+            let gone = silence(&far);
+            tabs.add_files(vec![other.clone()], "", Some(0));
+            ui.invoke_run_command("redact".into());
+            red.invoke_add_area(0, 10., 10., 60., 40.);
+            assert_eq!(red.get_count(), 1);
+            drop(gone);
+            wait_until("line", || {
+                let said = if rtl {
+                    "محددة للحجب"
+                } else {
+                    "marked to black out"
+                };
+                ui.get_error_text().contains(said)
+            });
+            assert_eq!((red.get_count(), ui.get_pages()), (1, pages));
+
+            // Files that come at once push the marks on with their page.
+            tabs.add_files(vec![other.clone(), other.clone()], "", Some(0));
+            settle(ui.window());
+            assert_eq!(ui.get_error_text(), "");
+            assert_eq!(ui.get_pages(), 3 * pages);
+            assert_eq!(red.get_count(), 1);
+            assert_eq!(red.invoke_boxes(0, 0).row_count(), 0);
+            assert_eq!(red.invoke_boxes(2 * pages, 0).row_count(), 1);
+            // And so does the merge list, whose pages come at the end.
+            tabs.add_files(vec![other], "", None);
+            ui.invoke_organize_merge_apply();
+            settle(ui.window());
+            assert_eq!(ui.get_pages(), 4 * pages);
+            assert_eq!(red.invoke_boxes(2 * pages, 0).row_count(), 1);
+            // Undo takes them away, and the mark stays on its page.
+            for left in [3 * pages, pages] {
+                ui.invoke_organize_undo();
+                settle(ui.window());
+                assert_eq!(ui.get_pages(), left);
+                assert_eq!((red.get_count(), red.get_lost()), (1, 0));
+                assert_eq!(red.invoke_boxes(left - pages, 0).row_count(), 1);
+            }
+            let _ = ui.hide();
+        }
     });
 }
 

@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+mod adding;
 mod attached;
 mod bookmarks;
 mod close;
@@ -37,6 +38,7 @@ mod shared;
 mod sign;
 mod smaller;
 mod tabs;
+mod waiting;
 mod writing;
 pub use data::data_folder;
 use exports::ExportFlightGuard;
@@ -443,6 +445,12 @@ pub struct Session {
     save_place: Option<Rc<RefCell<PathBuf>>>,
     /// Saves it after its drive has answered, while a window shows it.
     late_save: Option<std::rc::Weak<save_as::LateSave>>,
+    /// Adds files after their drive has answered, while a window shows it.
+    take_in: Option<std::rc::Weak<adding::TakeIn>>,
+    /// Files that were chosen and are not here yet.
+    coming: adding::Coming,
+    /// The last change, when all it did was to add pages.
+    added: Option<adding::Added>,
     title: String,
     options: RenderOptions,
     paper: i32,
@@ -544,6 +552,9 @@ impl Session {
             contributing_paths: Vec::new(),
             save_place: None,
             late_save: None,
+            take_in: None,
+            coming: adding::Coming::default(),
+            added: None,
             title,
             options: RenderOptions::default(),
             paper: 0,
@@ -595,6 +606,12 @@ impl Session {
             self.selection = None;
             self.selection_anchor = None;
             return Ok(true);
+        }
+        let places = self.edit.page_places();
+        let added = self.added.take().filter(|added| added.revision == rev);
+        // Something printed over the pages moves none of them.
+        if added.is_some() || !self.marked.has_pages(&places) {
+            self.coming.pages_changed(added.as_ref());
         }
         self.marked.follow(&self.edit, &old_doc, &self.doc);
         self.page_cache.clear();
@@ -1155,34 +1172,14 @@ impl Session {
         self.edit.remove_overlays(false)
     }
 
-    /// Undo the last organizer edit, clamping selected page indices safely.
+    /// Undo the last organizer edit. The selected pages stay selected wherever they are then.
     pub fn organize_undo(&mut self) -> bool {
-        let changed = self.edit.undo();
-        if changed {
-            let max = self.edit.page_count();
-            self.selected_pages.retain(|&p| p < max);
-            if let Some(a) = self.organizer_anchor {
-                if a >= max {
-                    self.organizer_anchor = None;
-                }
-            }
-        }
-        changed
+        self.keep_selected(|s| s.edit.undo())
     }
 
-    /// Redo the last undone organizer edit, clamping selected page indices safely.
+    /// Redo the last undone organizer edit. The selected pages stay selected here too.
     pub fn organize_redo(&mut self) -> bool {
-        let changed = self.edit.redo();
-        if changed {
-            let max = self.edit.page_count();
-            self.selected_pages.retain(|&p| p < max);
-            if let Some(a) = self.organizer_anchor {
-                if a >= max {
-                    self.organizer_anchor = None;
-                }
-            }
-        }
-        changed
+        self.keep_selected(|s| s.edit.redo())
     }
 
     /// Materialize current edited document bytes (`SaveMode::Incremental` or `SaveMode::Compact`).
@@ -3982,10 +3979,55 @@ fn bind_session(
             }
         });
     }
-    // Insert the chosen files in front of a page, or put them on the merge list (-1).
-    let add_files = {
+    // Put files that were read in front of a page, or on the merge list.
+    let take_in: Rc<adding::TakeIn> = {
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
+        Rc::new(move |w: &ViewerWindow, adding: &adding::Adding, read: adding::Read| {
+            if adding.to.get() != adding::Target::MergeList && !adding::make_way(w) {
+                return;
+            }
+            let mut s = state.borrow_mut();
+            let res = read.and_then(|items| match adding.to.get() {
+                adding::Target::Page(at) => {
+                    let at = at.min(s.edit.page_count());
+                    s.add_pages(at, adding.number, |s| s.insert_files(items, at))
+                        .map(Some)
+                }
+                adding::Target::MergeList => s.queue_files(items).map(|()| None),
+                adding::Target::Lost | adding::Target::Closed => Err(adding::pages_changed(w.get_rtl()).into()),
+            });
+            match res {
+                Ok(inserted) => {
+                    // Dropped files have nothing to do with what is typed in the fields.
+                    let (typed, pages) = (w.get_insert_source_path(), w.get_insert_page_range());
+                    let name = typed.trim();
+                    if adding.range == pages
+                        && (name.is_empty() || adding.paths == [PathBuf::from(name)])
+                    {
+                        w.invoke_mark_insert_inline_applied(typed, pages);
+                    }
+                    w.set_error_text("".into());
+                    if let Some(n) = inserted {
+                        refresh(w, &mut s);
+                        let said = crate::plural::format_inserted_pages(n, w.get_rtl());
+                        w.set_status(said.into());
+                    } else {
+                        sync_organizer_ui(w, &s);
+                    }
+                }
+                Err(err) => {
+                    sync_organizer_ui(w, &s);
+                    w.set_error_text(err.into());
+                }
+            }
+        })
+    };
+    state.borrow_mut().take_in = Some(Rc::downgrade(&take_in));
+    waiting::bind(win);
+    // Read the chosen files for a place in front of a page, or for the merge list (-1).
+    let add_files = {
+        let state = Rc::clone(&state);
         let weak = win.as_weak();
         let installing = Arc::clone(&installing_flag);
         Rc::new(move |range: &slint::SharedString, at: i32| {
@@ -3994,36 +4036,17 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) || paths.is_empty() {
                 return;
             }
-            if at >= 0 && !writing::make_way(&w) {
+            if at >= 0 && !adding::make_way(&w) {
                 return;
             }
-            let mut s = state.borrow_mut();
-            let rtl_now = w.get_rtl();
-            let res = match usize::try_from(at) {
-                Ok(at) => s.insert_files(&paths, range, at, rtl_now).map(Some),
-                Err(_) => s.queue_files(&paths, range, rtl_now).map(|()| None),
-            };
-            match res {
-                Ok(inserted) => {
-                    // Dropped files have nothing to do with what is typed in the fields.
-                    let (typed, pages) = (w.get_insert_source_path(), w.get_insert_page_range());
-                    let name = typed.trim();
-                    if *range == pages && (name.is_empty() || paths == [PathBuf::from(name)]) {
-                        w.invoke_mark_insert_inline_applied(typed, pages);
-                    }
-                    w.set_error_text("".into());
-                    if let Some(n) = inserted {
-                        refresh(&w, &mut s);
-                        w.set_status(crate::plural::format_inserted_pages(n, rtl_now).into());
-                    } else {
-                        sync_organizer_ui(&w, &s);
-                    }
-                }
-                Err(err) => {
-                    sync_organizer_ui(&w, &s);
-                    w.set_error_text(err.into());
-                }
+            if let Err(err) = files::one_range(&paths, range, w.get_rtl()) {
+                sync_organizer_ui(&w, &state.borrow());
+                w.set_error_text(err.into());
+                return;
             }
+            let to = usize::try_from(at).map_or(adding::Target::MergeList, adding::Target::Page);
+            let files = (paths, range.clone(), to);
+            adding::start(&w, &state, &installing, take_in.as_ref(), files);
         })
     };
     {
@@ -4095,14 +4118,18 @@ fn bind_session(
             }
             let mut s = state.borrow_mut();
             let at = s.edit.page_count();
-            let res = s.merge_queue_apply(at);
+            // After everything that was chosen for the same place.
+            let res = s.add_pages(at, u64::MAX, |s| s.merge_queue_apply(at));
             if let Some(w) = weak.upgrade() {
                 match res {
                     Ok(n) => {
                         w.set_error_text("".into());
+                        let marked = s.has_marks_to_black_out();
                         refresh(&w, &mut s);
-                        let rtl_now = w.get_rtl();
-                        w.set_status(crate::plural::format_merged_pages(n, rtl_now).into());
+                        if marked == s.has_marks_to_black_out() {
+                            let said = crate::plural::format_merged_pages(n, w.get_rtl());
+                            w.set_status(said.into());
+                        }
                     }
                     Err(err) => {
                         sync_organizer_ui(&w, &s);
@@ -4607,7 +4634,17 @@ fn bind_session(
 }
 
 fn read_bounded_local_file(path: &std::path::Path, limits: Limits) -> Result<Vec<u8>> {
+    read_in_steps(path, limits, || {})
+}
+
+/// The same, and call `arrived` whenever the drive has answered.
+fn read_in_steps(
+    path: &std::path::Path,
+    limits: Limits,
+    mut arrived: impl FnMut(),
+) -> Result<Vec<u8>> {
     use std::io::Read;
+    const STEP: u64 = 256 * 1024;
     let file = std::fs::File::open(path)
         .map_err(|e| Error::InvalidPdf(format!("failed to open source file: {e}")))?;
     if let Ok(meta) = file.metadata() {
@@ -4620,9 +4657,18 @@ fn read_bounded_local_file(path: &std::path::Path, limits: Limits) -> Result<Vec
     }
     let mut buf = Vec::new();
     let max_read = (limits.max_input_bytes as u64).saturating_add(1);
-    file.take(max_read)
+    arrived();
+    let mut file = file.take(max_read);
+    while (&mut file)
+        .take(STEP)
         .read_to_end(&mut buf)
-        .map_err(|e| Error::InvalidPdf(format!("failed to read source file: {e}")))?;
+        .map_err(|e| Error::InvalidPdf(format!("failed to read source file: {e}")))?
+        > 0
+    {
+        arrived();
+        #[cfg(feature = "test-probe")]
+        drives::hold(path);
+    }
     if buf.len() > limits.max_input_bytes {
         return Err(Error::InputTooLarge {
             actual: buf.len(),

@@ -929,6 +929,8 @@ struct UpdateRuntime {
     /// Typed words that don't fit their field when the question opened. Closing drops them.
     stuck: Cell<bool>,
     asked: RefCell<Option<Asked>>,
+    /// The person was shown that the update waits for the files of this window.
+    shown: Cell<bool>,
     asked_timer: slint::Timer,
     startup_timer: RefCell<Option<slint::Timer>>,
     recheck_timer: RefCell<Option<slint::Timer>>,
@@ -982,6 +984,7 @@ impl UpdateRuntime {
         match request {
             Request::Prepare(answer) => {
                 *self.asked.borrow_mut() = Some(Asked(answer));
+                self.shown.set(false);
                 self.consider();
                 if self.asked.borrow().is_some() {
                     let weak = Rc::downgrade(self);
@@ -1024,6 +1027,13 @@ impl UpdateRuntime {
             .is_ok_and(|state| state.active_exports.busy());
         // So is a save that waits for its drive.
         if exporting || ui.global::<Tabs>().get_saves_waiting() > 0 {
+            return;
+        }
+        if crate::waiting::holds_update(&ui) {
+            // The update can have been started in another window.
+            if !self.shown.replace(true) {
+                crate::close::raise(&ui);
+            }
             return;
         }
         let tabs = self.tabs();
@@ -2162,6 +2172,7 @@ pub(crate) fn bind_window_updater_with_spawner(
         kept: RefCell::new(None),
         stuck: Cell::new(false),
         asked: RefCell::new(None),
+        shown: Cell::new(false),
         asked_timer: slint::Timer::default(),
         startup_timer: RefCell::new(None),
         recheck_timer: RefCell::new(None),
