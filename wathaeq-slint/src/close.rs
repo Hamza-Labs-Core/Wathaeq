@@ -13,8 +13,10 @@ fn has_changes(ui: &ViewerWindow) -> bool {
     ui.get_dirty() || ui.global::<Tabs>().invoke_others_unsaved()
 }
 
-/// The question must not end up under a menu or in a minimized window.
+/// The question must not end up under a menu or in a minimized window. A drag on the pages ends
+/// here: its button is let go over the question.
 fn show(ui: &ViewerWindow) {
+    ui.invoke_drag_stop();
     close_popups(ui.window());
     if ui.window().is_minimized() {
         ui.window().set_minimized(false);

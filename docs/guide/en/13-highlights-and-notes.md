@@ -9,7 +9,7 @@ Click **Comments** in the toolbar. A bar with the tools appears over the page, a
 
 The text can go over several pages, up to 100 at once. **Undo** then takes all of these marks back together.
 
-With no text selected, the tool stays on: drag over text to mark it, or drag over a picture or a scan to mark an area. Press <kbd>Esc</kbd> to put the tool away.
+With no text selected, the tool stays on: drag over text to mark it, or drag over a picture or a scan to mark an area. The pages scroll with the mouse wheel and at the edges while you drag, and an area stays on its page. Press <kbd>Esc</kbd> to put the tool away.
 
 ## Add a note
 

@@ -1344,6 +1344,8 @@ fn missing(files: &[(PathBuf, String)]) -> Vec<bool> {
 
 /// Take away what belongs to the last file, and go to the place kept for the next one.
 fn clear(win: &ViewerWindow, view: Option<View>) {
+    // While the window still belongs to the last file: a drag there must not end in the next.
+    win.invoke_drag_stop();
     win.invoke_forget_place();
     win.global::<Waiting>().set_held(false);
     win.global::<Comparing>().invoke_close();

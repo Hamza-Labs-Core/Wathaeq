@@ -162,6 +162,10 @@ export component ViewerWindow inherits Window {
         view.come-back(page, offset, sideways, invert);
     }
     public function forget-place() { view.forget-place(); }
+    // End a drag on the pages without marking anything. `stop` lets go of a selection that was
+    // about to be marked, and `cancel` says whether there is one.
+    public function drag-cancel() -> bool { return view.drag-cancel(); }
+    public function drag-stop() { view.drag-stop(); }
 
     // Whether this place of the window is in the page grid, in logical pixels.
     public pure function in-grid(x: float, y: float) -> bool {

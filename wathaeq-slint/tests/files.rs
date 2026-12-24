@@ -867,7 +867,7 @@ fn pages_wait_as_long_as_the_left_button_is_down_and_no_longer() {
             settle(ui.window());
         }
 
-        // Another button changes nothing about the left one.
+        // Another button ends what the left one began on a page, so nothing is in the way then.
         ui.set_organize_mode(false);
         settle(ui.window());
         let held = || ui.global::<Waiting>().get_held();
@@ -883,12 +883,13 @@ fn pages_wait_as_long_as_the_left_button_is_down_and_no_longer() {
         let gone = late();
         pointer.go(at);
         pointer.button(at, false, true);
+        assert!(held());
         pointer.button(at, true, true);
-        pointer.button(at, true, false);
+        assert!(!held());
         drop(gone);
-        stays(30);
+        wait_until("page after the other button", || ui.get_pages() == 31);
+        pointer.button(at, true, false);
         pointer.button(at, false, false);
-        wait_until("page after the left button", || ui.get_pages() == 31);
         ui.invoke_organize_undo();
         settle(ui.window());
 
