@@ -109,11 +109,14 @@ fn looks_like_negative_number(s: &str) -> bool {
         .is_some_and(|c| c.is_ascii_digit() || c == '.')
 }
 
-fn path_occupied(candidate: &Path) -> bool {
-    !matches!(
-        std::fs::symlink_metadata(candidate),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound
-    )
+/// Whether something has this name. An error when the drive can't say, which would be the same for
+/// every other name.
+fn path_occupied(candidate: &Path) -> std::io::Result<bool> {
+    match drives::at(candidate) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 fn resolve_output_dir(
@@ -186,7 +189,7 @@ fn resolve_safe_edited_output_path_in_dir(
     };
 
     let first = parent.join(format!("{stem}-edited.pdf"));
-    if !collides(&first) && !path_occupied(&first) {
+    if !collides(&first) && !path_occupied(&first).unwrap() {
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&first, managed, rtl)?;
         }
@@ -195,7 +198,7 @@ fn resolve_safe_edited_output_path_in_dir(
     let start_idx = if redirected { 1usize } else { 2usize };
     for n in start_idx..=10_000 {
         let candidate = parent.join(format!("{stem}-edited-{n}.pdf"));
-        if !collides(&candidate) && !path_occupied(&candidate) {
+        if !collides(&candidate) && !path_occupied(&candidate).unwrap() {
             if let Some(managed) = install_dir {
                 validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
             }
@@ -217,7 +220,15 @@ fn publish_safe_edited_pdf_in_dir(
     rtl: bool,
     pdf_bytes: &[u8],
 ) -> Result<(PathBuf, bool), String> {
-    edited_copy::check_drive(base_path, edited_copy::Chosen::ByItself, rtl)?;
+    // A copy of a file from the program folder goes to another folder.
+    let elsewhere = install_dir.is_some_and(|managed| base_path.starts_with(managed));
+    if !elsewhere {
+        edited_copy::check_drive(base_path, edited_copy::Chosen::ByItself, rtl)?;
+    }
+    let failed = |path: &Path, err: &std::io::Error| {
+        edited_copy::failure(path, err, edited_copy::Chosen::ByItself, rtl)
+    };
+    let taken = |path: &Path| path_occupied(path).map_err(|err| failed(path, &err));
     let stem = base_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -233,11 +244,11 @@ fn publish_safe_edited_pdf_in_dir(
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&first, managed, rtl)?;
         }
-        if !path_occupied(&first) {
+        if !taken(&first)? {
             match edited_copy::create_new(&first, pdf_bytes) {
                 Ok(()) => return Ok((first, redirected)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(edited_copy::failure(&first, &e, edited_copy::Chosen::ByItself, rtl)),
+                Err(e) => return Err(failed(&first, &e)),
             }
         }
     }
@@ -245,7 +256,7 @@ fn publish_safe_edited_pdf_in_dir(
     let start_idx = if redirected { 1usize } else { 2usize };
     for n in start_idx..=10_000 {
         let candidate = parent.join(format!("{stem}-edited-{n}.pdf"));
-        if collides(&candidate) || path_occupied(&candidate) {
+        if collides(&candidate) || taken(&candidate)? {
             continue;
         }
         if let Some(managed) = install_dir {
@@ -254,7 +265,7 @@ fn publish_safe_edited_pdf_in_dir(
         match edited_copy::create_new(&candidate, pdf_bytes) {
             Ok(()) => return Ok((candidate, redirected)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(edited_copy::failure(&candidate, &e, edited_copy::Chosen::ByItself, rtl)),
+            Err(e) => return Err(failed(&candidate, &e)),
         }
     }
     Err("Refusing to overwrite any existing or contributing file".to_string())
@@ -316,7 +327,7 @@ fn resolve_safe_export_page_path_in_dir(
     };
 
     let first = parent.join(format!("{stem}-page-{:04}.{ext}", page + 1));
-    if !collides(&first) && (!redirected || !path_occupied(&first)) {
+    if !collides(&first) && (!redirected || !path_occupied(&first).unwrap()) {
         if let Some(managed) = install_dir {
             validate_output_path_outside_install_dir(&first, managed, rtl)?;
         }
@@ -325,7 +336,7 @@ fn resolve_safe_export_page_path_in_dir(
     let start_idx = if redirected { 1usize } else { 2usize };
     for n in start_idx..=10_000 {
         let candidate = parent.join(format!("{stem}-page-{:04}-{n}.{ext}", page + 1));
-        if !collides(&candidate) && !path_occupied(&candidate) {
+        if !collides(&candidate) && !path_occupied(&candidate).unwrap() {
             if let Some(managed) = install_dir {
                 validate_output_path_outside_install_dir(&candidate, managed, rtl)?;
             }
@@ -352,7 +363,7 @@ fn count_taken_page_images(
         return 0;
     }
     pages
-        .filter(|page| path_occupied(&parent.join(format!("{stem}-page-{:04}.{ext}", page + 1))))
+        .filter(|page| path_occupied(&parent.join(format!("{stem}-page-{:04}.{ext}", page + 1))).unwrap_or(false))
         .count() as i32
 }
 
@@ -384,6 +395,9 @@ fn publish_safe_export_page_in_dir(
     replace: bool,
     img_bytes: &[u8],
 ) -> Result<(PathBuf, bool), String> {
+    let taken = |path: &Path| {
+        path_occupied(path).map_err(|e| format!("Export failed ({:?})", e.kind()))
+    };
     let stem = base_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -404,7 +418,7 @@ fn publish_safe_export_page_in_dir(
                 .map_err(|e| format!("Export failed ({:?})", e.kind()))?;
             return Ok((first, false));
         }
-        if !path_occupied(&first) {
+        if !taken(&first)? {
             match edited_copy::create_new(&first, img_bytes) {
                 Ok(()) => return Ok((first, redirected)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -416,7 +430,7 @@ fn publish_safe_export_page_in_dir(
     let start_idx = if redirected { 1usize } else { 2usize };
     for n in start_idx..=10_000 {
         let candidate = parent.join(format!("{stem}-page-{:04}-{n}.{ext}", page + 1));
-        if collides(&candidate) || path_occupied(&candidate) {
+        if collides(&candidate) || taken(&candidate)? {
             continue;
         }
         if let Some(managed) = install_dir {

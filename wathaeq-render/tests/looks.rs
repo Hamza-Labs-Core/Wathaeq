@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Two files with a scan: only the same scan is the same.
+//! A small change is seen on a page with letters, and only the same scan is the same.
 
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str};
 use std::sync::atomic::AtomicBool;
 use wathaeq_core::{encode_jpeg, Document, Limits};
-use wathaeq_render::looks::{same, Sheet, FINE};
+use wathaeq_render::looks::{differences, same, Sheet, FINE, QUICK};
 use wathaeq_render::{render_checked, RenderCache, RenderOptions};
 
 const WIDE: f32 = 300.0;
@@ -78,5 +78,61 @@ fn a_scan_is_the_same_only_when_every_dot_is() {
     // A digit, and the same scan saved again with less quality.
     for other in [scan("Total 1360", 85), scan("Total 1350", 60)] {
         assert!(!is_same(&old, &other) && !is_same(&other, &old));
+    }
+}
+
+/// A bill with this total, as text.
+fn typed(size: f32, total: &str) -> Document {
+    let mut c = Content::new();
+    c.begin_text();
+    c.set_font(Name(b"F1"), size);
+    c.set_leading(size * 1.5);
+    c.next_line(30.0, HIGH - 30.0);
+    for line in [
+        "Bill for the work in March",
+        total,
+        "Please pay within 30 days",
+    ] {
+        c.show(Str(line.as_bytes()));
+        c.next_line_using_leading();
+    }
+    c.end_text();
+    page(c.finish().to_vec(), None)
+}
+
+#[test]
+fn a_changed_digit_is_always_noted() {
+    let never = AtomicBool::new(false);
+    let all = |_: f32, _: f32| true;
+    let totals = [
+        ("Total 1350", "Total 1850"),
+        ("Total 1250", "Total 1260"),
+        ("Total 1260", "Total 1280"),
+        ("Total 1300", "Total 1380"),
+    ];
+    for size in [8.0, 10.0, 12.0] {
+        for scale in [QUICK, FINE] {
+            for (a, b) in totals {
+                let pages = [typed(size, a), typed(size, b)];
+                let found = |i: usize, j: usize| {
+                    let caches = [RenderCache::new(), RenderCache::new()];
+                    let mut old = Sheet::of(&pages[i], 0, scale, &never, &caches[0]).unwrap();
+                    let mut new = Sheet::of(&pages[j], 0, scale, &never, &caches[1]).unwrap();
+                    differences(&mut old, &mut new, all, all, &never).unwrap()
+                };
+                for (i, j) in [(0, 1), (1, 0)] {
+                    let found = found(i, j);
+                    assert!(found.any, "{size} {scale} {a} {b}");
+                    // On the line with the total, when it is listed.
+                    let line = 30.0 + size * 1.5;
+                    for place in &found.places {
+                        let (top, end) = (place.y * HIGH, (place.y + place.h) * HIGH);
+                        assert!(top < line && end > line - size && end - top < size * 2.0);
+                    }
+                }
+                let same = found(0, 0);
+                assert!(!same.any && same.places.is_empty());
+            }
+        }
     }
 }

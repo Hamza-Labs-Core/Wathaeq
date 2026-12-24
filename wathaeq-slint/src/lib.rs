@@ -430,6 +430,8 @@ pub struct Session {
     organizer_anchor: Option<usize>,
     merge_queue: Vec<MergeQueueItem>,
     contributing_paths: Vec<PathBuf>,
+    /// The file that a save goes to, or lies beside.
+    save_place: Option<Rc<RefCell<PathBuf>>>,
     title: String,
     options: RenderOptions,
     paper: i32,
@@ -526,6 +528,7 @@ impl Session {
             organizer_anchor: None,
             merge_queue: Vec::new(),
             contributing_paths: Vec::new(),
+            save_place: None,
             title,
             options: RenderOptions::default(),
             paper: 0,

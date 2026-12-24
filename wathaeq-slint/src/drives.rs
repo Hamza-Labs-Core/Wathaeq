@@ -4,6 +4,7 @@
 //! each file when it opens and remembered, for its drive can be gone by the time of the save.
 
 use std::collections::HashMap;
+use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -36,6 +37,8 @@ struct Entry {
     known: Option<Identity>,
     /// Since when the drive has not answered.
     asked: Option<Instant>,
+    /// Why neither the file nor its folder could be reached the last time.
+    failed: Option<ErrorKind>,
 }
 
 #[derive(Default)]
@@ -107,12 +110,40 @@ fn name_of(path: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Ask the drive and wait for it as long as it takes. `None` when it can't say.
-fn look(path: &Path) -> Option<Identity> {
+/// Whether there is something at `path`, a link too.
+pub fn at(path: &Path) -> Result<std::fs::Metadata> {
     #[cfg(feature = "test-probe")]
-    while is_silent(path) {
-        std::thread::sleep(Duration::from_millis(5));
+    trouble(path)?;
+    path.symlink_metadata()
+}
+
+/// The file is there, or at least its folder.
+fn reach(path: &Path) -> Result<()> {
+    #[cfg(feature = "test-probe")]
+    trouble(path)?;
+    match path.metadata() {
+        // The folder counts for a file that is not there, or that only its name keeps closed.
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ) =>
+        {
+            let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+            folder.unwrap_or(Path::new(".")).metadata().map(drop)
+        }
+        found => found.map(drop),
     }
+}
+
+/// Ask the drive and wait for it as long as it takes. `None` when it can't say which file it is.
+fn look(path: &Path) -> Result<Option<Identity>> {
+    // One question is enough for a drive that is gone: each can take a while.
+    reach(path)?;
+    Ok(identity(path))
+}
+
+fn identity(path: &Path) -> Option<Identity> {
     let id = id_of(path);
     let real = name_of(path).or_else(|| {
         // Some drives don't tell the one name of a file. Then it is the first name it was seen by.
@@ -135,10 +166,11 @@ fn look(path: &Path) -> Option<Identity> {
 }
 
 /// Keep what a drive said. What it said before stays when it can't say now.
-fn keep(path: &Path, said: Option<&Identity>) {
+fn keep(path: &Path, said: Option<&Identity>, failed: Option<ErrorKind>) {
     let mut files = files();
     let entry = files.entry(path.to_path_buf()).or_default();
     entry.asked = None;
+    entry.failed = failed;
     if let Some(said) = said {
         entry.known = Some(said.clone());
     }
@@ -150,7 +182,9 @@ fn keep(path: &Path, said: Option<&Identity>) {
 /// unless the drive has just answered.
 pub(crate) fn ask_and_wait(path: &Path) -> Option<Identity> {
     let said = look(path);
-    keep(path, said.as_ref());
+    let failed = said.as_ref().err().map(Error::kind);
+    let said = said.ok().flatten();
+    keep(path, said.as_ref(), failed);
     said
 }
 
@@ -168,7 +202,7 @@ pub(crate) fn ask(path: &Path) {
         ask_and_wait(&asked);
     });
     if started.is_err() {
-        keep(path, None);
+        keep(path, None, None);
     }
 }
 
@@ -189,16 +223,40 @@ fn wait(path: &Path, time: Duration) -> bool {
     }
 }
 
-/// Whether the drive of this file says anything in this time, also that the file is not there.
-pub fn answers(path: &Path, time: Duration) -> bool {
+/// Whether the file or its folder can be reached, and otherwise why not. A drive that says nothing
+/// in this time has timed out.
+pub fn check(path: &Path, time: Duration) -> std::result::Result<(), ErrorKind> {
     ask(path);
-    wait(path, time)
+    if !wait(path, time) {
+        return Err(ErrorKind::TimedOut);
+    }
+    match files().get(path).and_then(|entry| entry.failed) {
+        Some(kind) => Err(kind),
+        None => Ok(()),
+    }
+}
+
+/// Whether the file or its folder can be reached in this time.
+pub fn answers(path: &Path, time: Duration) -> bool {
+    check(path, time).is_ok()
+}
+
+/// The drive has not answered soon, and it is not given up yet.
+pub(crate) fn keeps_waiting(path: &Path) -> bool {
+    ask(path);
+    !wait(path, SOON) && is_waited_for(path)
+}
+
+/// The same, without waiting or asking again.
+pub(crate) fn is_waited_for(path: &Path) -> bool {
+    let asked = files().get(path).and_then(|entry| entry.asked);
+    asked.is_some_and(|since| since.elapsed() < PATIENT)
 }
 
 /// Whether both paths lead to the same file. Waits for their drives.
 pub fn is_same_file(a: &Path, b: &Path) -> bool {
     let of = |path: &Path| {
-        look(path).unwrap_or_else(|| Identity {
+        look(path).ok().flatten().unwrap_or_else(|| Identity {
             real: whole(path),
             id: None,
         })
@@ -233,7 +291,7 @@ impl InUse {
             real: whole(target),
             id: None,
         };
-        let real = look(target);
+        let real = look(target).ok().flatten();
         self.0
             .iter()
             .any(|file| file.is(&named) || real.as_ref().is_some_and(|real| file.is(real)))
@@ -241,31 +299,53 @@ impl InUse {
 }
 
 #[cfg(feature = "test-probe")]
-static SILENT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static GONE: Mutex<Vec<(PathBuf, Option<ErrorKind>)>> = Mutex::new(Vec::new());
 
+/// Do as a drive that is gone, for a path on one.
 #[cfg(feature = "test-probe")]
-fn is_silent(path: &Path) -> bool {
-    let silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner);
-    silent.iter().any(|folder| path.starts_with(folder))
+fn trouble(path: &Path) -> Result<()> {
+    loop {
+        let gone = GONE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let how = gone
+            .into_iter()
+            .find(|(folder, _)| path.starts_with(folder));
+        let Some((_, how)) = how else { return Ok(()) };
+        if let Some(kind) = how {
+            std::thread::sleep(Duration::from_millis(50));
+            return Err(kind.into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
-/// The drive of a folder says nothing as long as this is there.
+/// The drive of a folder is gone as long as this is there.
 #[cfg(feature = "test-probe")]
-pub struct Silence(PathBuf);
+pub struct Gone(PathBuf);
 
-/// Let a folder stand in for a drive that is gone.
 #[cfg(feature = "test-probe")]
-pub fn silence(folder: &Path) -> Silence {
-    let mut silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner);
-    silent.push(folder.to_path_buf());
-    Silence(folder.to_path_buf())
+fn lose(folder: &Path, how: Option<ErrorKind>) -> Gone {
+    let mut gone = GONE.lock().unwrap_or_else(PoisonError::into_inner);
+    gone.push((folder.to_path_buf(), how));
+    Gone(folder.to_path_buf())
+}
+
+/// Let a folder stand in for a drive that says nothing.
+#[cfg(feature = "test-probe")]
+pub fn silence(folder: &Path) -> Gone {
+    lose(folder, None)
+}
+
+/// Let a folder stand in for a drive that answers everything with this error, after a while.
+#[cfg(feature = "test-probe")]
+pub fn fail(folder: &Path, how: ErrorKind) -> Gone {
+    lose(folder, Some(how))
 }
 
 #[cfg(feature = "test-probe")]
-impl Drop for Silence {
+impl Drop for Gone {
     fn drop(&mut self) {
-        let mut silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner);
-        silent.retain(|folder| *folder != self.0);
+        let mut gone = GONE.lock().unwrap_or_else(PoisonError::into_inner);
+        gone.retain(|(folder, _)| *folder != self.0);
     }
 }
 
@@ -296,10 +376,14 @@ mod tests {
         assert!(used.has(&folder.join("inside").join("..").join("new.pdf")));
         assert!(!used.has(&file));
         // Without an answer now, the earlier one stays.
-        keep(&file, None);
+        keep(&file, None, Some(ErrorKind::TimedOut));
         assert!(files()
             .get(&file)
             .is_some_and(|entry| entry.known.is_some()));
+        // The folder is enough, but nothing without it.
+        assert!(answers(&new, PATIENT));
+        let nowhere = folder.join("none").join("a.pdf");
+        assert_eq!(check(&nowhere, PATIENT), Err(ErrorKind::NotFound));
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

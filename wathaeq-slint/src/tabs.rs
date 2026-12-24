@@ -744,11 +744,14 @@ impl TabSet {
         }
     }
 
-    fn held(&self, path: &Path, session: Session) -> Held {
+    fn held(&self, path: &Path, mut session: Session) -> Held {
+        let place = Rc::new(RefCell::new(path.to_path_buf()));
+        session.save_place = Some(Rc::clone(&place));
         let rtl = self.weak.upgrade().is_some_and(|w| w.get_rtl());
         let (save, export) = (self.make_sinks)(path.to_path_buf(), rtl);
         Held::Open(Open {
             state: Rc::new(RefCell::new(session)),
+            place,
             save: Rc::from(save),
             export,
         })
@@ -1002,6 +1005,9 @@ impl TabSet {
                 if save_target().is_some() || tab.saved.as_ref() == Some(&tab.path) {
                     tab.path = file.clone();
                     tab.real = real;
+                }
+                if let Held::Open(open) = &tab.held {
+                    open.place.replace(file.clone());
                 }
                 tab.saved = Some(file);
             }
