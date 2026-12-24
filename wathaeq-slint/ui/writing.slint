@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MPL-2.0
+// Text typed straight onto a page: the field it is written in, and what the bar offers for it.
+import { Tokens, IconButton, Field } from "@maktab-kit/kit.slint";
+import { Places } from "places.slint";
+import { Typing } from "typing.slint";
+
+// How much room the words need, in page points.
+export struct WritingRoom {
+    w: float,
+    h: float,
+    // They read from right to left, so the box grows to the left.
+    right: bool,
+}
+
+export global Writing {
+    // Words are being written on a page.
+    in-out property <bool> open: false;
+    in property <int> page: -1;
+    // Where the text begins in the view, in page points: its top, and its left or right edge.
+    in property <float> left;
+    in property <float> right;
+    in property <float> top;
+    in-out property <string> draft;
+    // Height of the letters in points, and position in `inks`.
+    in-out property <float> size: 14;
+    in-out property <int> ink: 0;
+    // Black, blue, red and green, and how they look on a dark page.
+    out property <[color]> inks: [#1b1b1f, #1f3fa8, #b3261e, #1e6b34];
+    out property <[color]> night-inks: [#ececf0, #8fb0ff, #ffa8a0, #8fd6a3];
+
+    pure callback room(string, float) -> WritingRoom;
+    // Begin at a place of the view. Beside the page (-1), it is at the start of the line.
+    callback begin(int, float, float);
+    // Change the words of the selected text.
+    callback edit();
+    // Put the words on the page. True when that was asked for with the keyboard.
+    callback finish(bool);
+    // The words could not go onto the page when they were finished with the keyboard, and which
+    // words that were.
+    in property <bool> unwritten;
+    in property <string> refused;
+    // Close the field without them. What was on the page stays as it was.
+    callback leave();
+    // The view was turned from this rotation.
+    callback turned(int);
+    // The size or colour was chosen, also for the selected text.
+    callback restyle();
+
+    public pure function ink-name(i: int, rtl: bool) -> string {
+        return i == 0 ? (rtl ? "أسود" : "Black")
+            : i == 1 ? (rtl ? "أزرق" : "Blue")
+            : i == 2 ? (rtl ? "أحمر" : "Red")
+            : (rtl ? "أخضر" : "Green");
+    }
+    // One step larger or smaller.
+    public function resize(up: bool) {
+        let step = self.size < 24 || (self.size == 24 && !up) ? 1 : self.size < 48 || (self.size == 48 && !up) ? 2 : 6;
+        self.size = max(4, min(144, round(self.size) + (up ? step : -step)));
+        self.restyle();
+    }
+}
+
+export component TypeField inherits Rectangle {
+    in property <bool> rtl;
+    in property <bool> enabled: true;
+    // The page is shown dark.
+    in property <bool> night;
+    in property <float> scale;
+    // Height of the page.
+    in property <length> tall;
+    callback done();
+
+    private property <length> unit: root.scale * 1px;
+    private property <WritingRoom> room: Writing.room(Writing.draft, Writing.size);
+
+    // A little more than needed, so that a line is not broken here before it is on the page.
+    width: (root.room.w + Writing.size * 0.6) * root.unit;
+    height: max(root.room.h * root.unit, input.preferred-height + 4 * root.unit);
+    x: root.room.right ? Writing.right * root.unit - root.width : Writing.left * root.unit;
+    // Up a little when it would leave the page, as the text does later.
+    y: max(0px, min(Writing.top * root.unit, root.tall - root.height));
+    background: root.night ? #39393c : #ffffff;
+    border-width: 1px;
+    border-color: Tokens.focus;
+
+    // A click beside the words but inside the box stays here.
+    TouchArea {
+        mouse-cursor: text;
+        clicked => { input.focus(); }
+    }
+    input := Field {
+        x: 2 * root.unit;
+        y: 2 * root.unit;
+        width: root.width - 4 * root.unit;
+        single-line: false;
+        wrap: word-wrap;
+        text <=> Writing.draft;
+        font-family: "Alexandria";
+        font-size: Writing.size * root.unit;
+        color: root.night ? Writing.night-inks[Writing.ink] : Writing.inks[Writing.ink];
+        horizontal-alignment: root.room.right ? right : left;
+        vertical-alignment: top;
+        enabled: root.enabled;
+        accessible-role: text-input;
+        accessible-label: root.rtl ? "نص على الصفحة" : "Text on the page";
+        init => {
+            self.focus();
+            // Words that are changed go on at their end. This is past any text.
+            self.set-selection-offsets(1000000, 1000000);
+        }
+        // It is still open after a question about a web address when a letter can't be written.
+        private property <int> again: Typing.again;
+        changed again => { if Typing.wanted == 14 { self.focus(); } }
+        changed has-focus => {
+            Typing.note(14, self.has-focus);
+            if !self.has-focus && Writing.open {
+                Writing.finish(false);
+                // Another program is in front now, for example.
+                if !Writing.open && Places.unheld() { root.done(); }
+            }
+        }
+        key-pressed(e) => {
+            if e.text == Key.Escape && Writing.unwritten && Writing.refused == Writing.draft {
+                if !e.repeat {
+                    // They may fit now, in another size for example.
+                    Writing.finish(true);
+                    if Writing.open && Writing.unwritten { Writing.leave(); }
+                    if !Writing.open { root.done(); }
+                }
+                return accept;
+            }
+            if e.text == Key.Escape || (e.text == Key.Return && e.modifiers.control) {
+                Writing.finish(true);
+                if !Writing.open { root.done(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+}

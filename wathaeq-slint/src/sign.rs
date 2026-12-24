@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::{atomic::AtomicBool, Arc, LazyLock};
 use wathaeq_core::{
     stroke_commands, writer::write_atomic, Document, EditNotice, Error, Limits, MarkId, MarkKind,
-    Rect, Result, SignPicture,
+    Quad, Rect, Result, SignPicture,
 };
 use wathaeq_render::{render_checked, RenderOptions};
 
@@ -64,19 +64,7 @@ impl Session {
             w,
             h,
         };
-        // Upright in the turned view: the corners in the order they are seen.
-        let corners = self.doc.display_quad(page, rect)?;
-        let order = match self.options.rotation % 360 {
-            90 => [2, 0, 3, 1],
-            180 => [3, 2, 1, 0],
-            270 => [1, 3, 0, 2],
-            _ => [0, 1, 2, 3],
-        };
-        let mut quad = corners;
-        for (to, from) in order.into_iter().enumerate() {
-            quad[to * 2] = corners[from * 2];
-            quad[to * 2 + 1] = corners[from * 2 + 1];
-        }
+        let quad = upright(self.doc.display_quad(page, rect)?, self.options.rotation);
         let id = self
             .edit
             .add_signature(page, quad, art, author.trim(), &pdf_date())?;
@@ -84,16 +72,19 @@ impl Session {
         Ok(id)
     }
 
-    /// Move a signature to a box of the turned view.
+    /// Move a signature or typed text to a box of the turned view.
     pub fn move_signature(&mut self, id: MarkId, to: Rect) -> Result<bool> {
-        let Some(page) = self
+        let Some((page, typed)) = self
             .comments()
             .iter()
             .find(|m| m.id == id)
-            .map(|m| m.page)
+            .map(|m| (m.page, m.size.is_some()))
         else {
             return Ok(false);
         };
+        if typed {
+            return self.move_text(id, to);
+        }
         let rect = self.page_rect(page, (to.x, to.y), (to.x + to.w, to.y + to.h))?;
         if rect.w < 1.0 || rect.h < 1.0 {
             return Ok(false);
@@ -105,14 +96,30 @@ impl Session {
     /// Page and box in the turned view of the selected comment, when it can be moved.
     pub fn selected_signature(&self) -> Option<(usize, Rect)> {
         let mark = self.selected_mark()?;
-        if !mark.can_move || mark.kind != MarkKind::Signature {
+        if !mark.can_move || (mark.kind != MarkKind::Signature && mark.size.is_none()) {
             return None;
         }
         Some((mark.page, *self.view_rects(mark).first()?))
     }
 }
 
-/// Show where the selected signature lies.
+/// The corners of a box in the order in which they are seen when the view is turned.
+pub(crate) fn upright(corners: Quad, rotation: u16) -> Quad {
+    let order = match rotation % 360 {
+        90 => [2, 0, 3, 1],
+        180 => [3, 2, 1, 0],
+        270 => [1, 3, 0, 2],
+        _ => [0, 1, 2, 3],
+    };
+    let mut quad = corners;
+    for (to, from) in order.into_iter().enumerate() {
+        quad[to * 2] = corners[from * 2];
+        quad[to * 2 + 1] = corners[from * 2 + 1];
+    }
+    quad
+}
+
+/// Show where the selected signature or typed text lies.
 pub(crate) fn sync(win: &ViewerWindow, session: &Session) {
     let ui = win.global::<Signing>();
     match session.selected_signature() {

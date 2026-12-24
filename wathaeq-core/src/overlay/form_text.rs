@@ -12,6 +12,7 @@ use crate::writer::{PdfBuilder, PdfVal};
 use harfrust::ShaperData;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use unicode_bidi::Level;
 
@@ -79,6 +80,118 @@ pub(super) fn can_write(font: &[u8], text: &str, rtl: bool) -> Result<bool> {
         || parsed.shape_and_reorder(text, rtl).is_ok())
 }
 
+thread_local! {
+    static READ: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Called whenever a whole font is read, which takes long.
+pub(super) fn count_reading() {
+    READ.with(|n| n.set(n.get() + 1));
+}
+
+/// How often this thread has read a whole font.
+pub(crate) fn fonts_read() -> usize {
+    READ.with(Cell::get)
+}
+
+/// Width of one line in ems. Fails when the font lacks a letter.
+fn width_in(font: &[u8], parsed: &ParsedTtf, data: Option<&ShaperData>, text: &str) -> Result<f64> {
+    if let Some(line) = placed(font, data, text, false) {
+        return Ok(line.width / 1000.0);
+    }
+    let shaped = parsed.shape_and_reorder(text, false)?;
+    Ok(shaped
+        .iter()
+        .filter(|(_, logical)| !logical.starts_with(is_arabic_transparent))
+        .map(|&(gid, _)| f64::from(parsed.glyph_width_1000(gid)))
+        .sum::<f64>()
+        / 1000.0)
+}
+
+/// A font that only measures. It is never made ready for a file, so it can be asked often.
+pub(crate) struct Ruler<'a> {
+    font: &'a [u8],
+    parsed: ParsedTtf,
+    data: Option<ShaperData>,
+}
+
+impl<'a> Ruler<'a> {
+    pub(crate) fn new(font: &'a [u8]) -> Result<Self> {
+        count_reading();
+        Ok(Self {
+            font,
+            parsed: ParsedTtf::parse(font)?,
+            data: FontRef::new(font).ok().map(|f| ShaperData::new(&f)),
+        })
+    }
+
+    /// The same as [`TextFont::width`].
+    pub(crate) fn width(&self, text: &str) -> Result<f64> {
+        width_in(self.font, &self.parsed, self.data.as_ref(), text)
+    }
+
+    /// The letters of `text` that the font lacks, each once, as they come.
+    pub(crate) fn lacking(&self, text: &str) -> Vec<char> {
+        let whole = |line: &str| line.is_empty() || self.width(line).is_ok();
+        if text.split('\n').all(whole) {
+            return Vec::new();
+        }
+        let mut asked = BTreeSet::new();
+        text.chars()
+            .filter(|c| *c != '\n' && !matches!(c, ' '..='~') && asked.insert(*c))
+            .filter(|c| self.width(c.encode_utf8(&mut [0; 4])).is_err())
+            .collect()
+    }
+}
+
+/// Break text into lines no wider than `limit`, measured by `width`.
+pub(crate) fn wrap_words(
+    text: &str,
+    limit: f64,
+    mut width: impl FnMut(&str) -> Result<f64>,
+) -> Result<Vec<String>> {
+    let space = width(" ")?;
+    let mut out = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        let mut used = 0.0;
+        for (i, word) in paragraph.split(' ').enumerate() {
+            let mut wide = width(word)?;
+            if i > 0 {
+                if used + space + wide <= limit {
+                    line.push(' ');
+                    used += space;
+                } else {
+                    out.push(std::mem::take(&mut line));
+                    used = 0.0;
+                }
+            }
+            if wide > limit {
+                // Longer than a whole line: cut between letters.
+                let mut piece = String::new();
+                for c in word.chars() {
+                    piece.push(c);
+                    if width(&piece)? > limit && piece.chars().count() > 1 {
+                        piece.pop();
+                        line.push_str(&piece);
+                        out.push(std::mem::take(&mut line));
+                        piece.clear();
+                        piece.push(c);
+                    }
+                }
+                wide = width(&piece)?;
+                line.push_str(&piece);
+                used = wide;
+                continue;
+            }
+            line.push_str(word);
+            used += wide;
+        }
+        out.push(line);
+    }
+    Ok(out)
+}
+
 impl TextFont {
     pub(crate) fn new(builder: &mut PdfBuilder, font: &[u8]) -> Result<Self> {
         let mut face = Self::numbered(builder, font, &mut 0)?;
@@ -119,16 +232,12 @@ impl TextFont {
 
     /// Width of one line in ems. Fails when the font lacks a letter.
     pub(crate) fn width(&self, text: &str) -> Result<f64> {
-        if let Some(line) = placed(&self.entry.raw_bytes, self.data.as_ref(), text, false) {
-            return Ok(line.width / 1000.0);
-        }
-        let shaped = self.entry.parsed.shape_and_reorder(text, false)?;
-        Ok(shaped
-            .iter()
-            .filter(|(_, logical)| !logical.starts_with(is_arabic_transparent))
-            .map(|&(gid, _)| f64::from(self.entry.parsed.glyph_width_1000(gid)))
-            .sum::<f64>()
-            / 1000.0)
+        width_in(
+            &self.entry.raw_bytes,
+            &self.entry.parsed,
+            self.data.as_ref(),
+            text,
+        )
     }
 
     /// The code of a shape that stands for `text`. The same shape can stand for different

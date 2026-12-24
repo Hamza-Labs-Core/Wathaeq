@@ -534,6 +534,7 @@ impl EditSession {
                 date: date.into(),
             },
             art: None,
+            typed: None,
             answers: Some(to.mark),
             state,
         });
