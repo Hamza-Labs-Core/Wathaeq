@@ -209,7 +209,7 @@ impl Writer {
         // For apps that draw the text anew when it is changed there.
         d.dict_set(
             b"DA",
-            PdfVal::String(format!("{color} /Helv {size} Tf").into_bytes()),
+            PdfVal::Str(format!("{color} /Helv {size} Tf").into_bytes()),
         );
         d.dict_set(b"Q", PdfVal::Int(if rtl { 2 } else { 0 }));
         d.dict_set(b"Contents", PdfVal::text_str(&mark.text));
