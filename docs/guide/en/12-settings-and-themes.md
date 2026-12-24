@@ -29,7 +29,9 @@ In the dark theme, pages open on a dark page.
 1. For a white page, click **White page** in the title bar, or press <kbd>Ctrl+Shift+9</kbd>. The button changes to **Dark page**.
 2. To choose the shade, click **Page view** next to it. Choose **White**, **Graphite**, **Slate** or **Warm charcoal**. Click **Apply to all pages** to use the dark page on scans and photo pages too.
 
-The same choice is in Settings, for all Maktab apps that use the shared Settings. Only **Apply to all pages** is for this window. Some pages with gradients or transparency stay white.
+The same choice is in Settings, for all Maktab apps that use the shared Settings. Only **Apply to all pages** is for this window. Some pages with gradients, transparency or very detailed drawings stay white.
+
+Light areas on the page turn dark, also when the whole page has a light colour of its own. Dark areas keep their colour where light text lies on them, or shapes that could not be told from them otherwise, with a thin line around them where they would hardly show. A medium colour with text on it, such as blue or red, gets darker, so that the text can be read. Highlights stay bright, but a tall light band across the whole page turns dark like the paper. Most QR codes and barcodes keep their real colours, so a phone can read them from the screen. If a code turned dark, click **White page**. A page that is a photo, a scan or a colour gradient keeps its real look.
 
 The dark page is for the screen only. Your files do not change.
 

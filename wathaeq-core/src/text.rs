@@ -5,6 +5,7 @@
 
 use crate::document::Rect;
 use crate::limits::Limits;
+use crate::paint_shape::{move_all, PaintShape};
 use crate::security::decode_pdf_string_bounded;
 use hayro_interpret::font::{
     FontData, Glyph, GlyphId, GlyphRun, PositionedGlyph, StandardFont,
@@ -14,13 +15,14 @@ use hayro_interpret::hayro_syntax::object::{Dict, String as PdfString};
 use hayro_interpret::hayro_syntax::page::{Page, Rotation};
 use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect as KurboRect, Shape};
 use hayro_interpret::{
-    interpret_page, BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, Image,
-    ImageDrawProps, InterpreterCache, InterpreterSettings, RenderContent, SoftMask,
+    interpret_page, BlendMode, CacheKey, ClipPath, Context, Device, DrawMode, DrawProps, FillRule,
+    Image, ImageDrawProps, InterpreterCache, InterpreterSettings, RenderContent, SoftMask,
 };
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 use unicode_normalization::UnicodeNormalization;
 
@@ -54,9 +56,27 @@ pub struct Caret {
 pub enum SourcePaint {
     Text([u8; 3]),
     Type3([u8; 3]),
+    /// An upright rectangle.
     Fill([u8; 3]),
+    /// Any other filled shape, with its number in `PageText::shapes`.
+    Shape([u8; 3], u32),
+    /// A filled shape that is hardly more than a line.
+    Thin([u8; 3]),
+    /// A line, or the outline of a shape.
     Rule([u8; 3]),
     Image,
+}
+
+/// More points than this on one page are not kept. The shapes after that count as lines.
+const MOST_POINTS: usize = 100_000;
+
+/// Looking at more points than this for the highlights of one page takes too long.
+const MOST_LOOKED: usize = 50_000_000;
+
+/// What limits the drawing: its bounds, and its outline when that is no upright rectangle.
+struct Frame {
+    bounds: KurboRect,
+    outline: Option<Arc<PaintShape>>,
 }
 
 /// Extracted logical text and per-glyph visual geometry for one PDF page.
@@ -64,6 +84,8 @@ pub enum SourcePaint {
 pub struct PageText {
     /// Bounded paint records for reading mode, in visual page coordinates.
     pub paints: Vec<(Rect, SourcePaint)>,
+    /// The filled shapes that are no upright rectangles.
+    pub shapes: Vec<Arc<PaintShape>>,
     pub complex_paint: bool,
     /// Logical UTF-8 text of the page.
     pub text: String,
@@ -487,6 +509,10 @@ pub(crate) fn extract_page_text(
 
     let mut device = TextExtractorDevice {
         paints: Vec::new(),
+        shapes: Vec::new(),
+        points: 0,
+        looked: 0,
+        frames: Vec::new(),
         complex_paint: false,
         clusters: Vec::new(),
         collected_bytes: 0,
@@ -541,6 +567,15 @@ pub(crate) fn extract_page_text(
     for (r, _) in &mut result.paints {
         *r = apply_page_rotation(base_w, base_h, page.rotation(), *r);
     }
+    result.shapes = device.shapes;
+    if !matches!(page.rotation(), Rotation::None) {
+        let place = |[x, y]: [f32; 2]| {
+            let (w, h) = (0., 0.);
+            let r = apply_page_rotation(base_w, base_h, page.rotation(), Rect { x, y, w, h });
+            [r.x, r.y]
+        };
+        move_all(&mut result.shapes, &place);
+    }
     result.complex_paint = device.complex_paint;
     result.unknown_letters = device.unknown_letters;
     result.guessed_letters = device.guessed_letters;
@@ -549,6 +584,11 @@ pub(crate) fn extract_page_text(
 
 struct TextExtractorDevice<'c> {
     paints: Vec<(Rect, SourcePaint)>,
+    shapes: Vec<Arc<PaintShape>>,
+    points: usize,
+    /// Points looked at to find what lies beneath highlights.
+    looked: usize,
+    frames: Vec<Frame>,
     complex_paint: bool,
     clusters: Vec<RawCluster>,
     collected_bytes: usize,
@@ -3748,32 +3788,106 @@ impl TextExtractorDevice<'_> {
             w: area.width() as f32,
             h: area.height() as f32,
         };
-        // Over a picture or another fill the colours mix. Leave such pages as they are.
-        let mixes = self.paints.iter().any(|(t, paint)| {
-            let coloured = match paint {
-                SourcePaint::Image => true,
-                SourcePaint::Fill(c) => *c != [255; 3],
-                _ => false,
+        // Over another fill the colours mix, so each of them gets a part of the band. Over a
+        // picture nobody can say what comes out. Leave such pages as they are.
+        let mut parts = Vec::new();
+        let mut looked = self.looked + self.paints.len();
+        for (i, (t, paint)) in self.paints.iter().enumerate() {
+            if looked > MOST_LOOKED {
+                self.looked = looked;
+                return false;
+            }
+            let (x, y) = (t.x.max(area.x), t.y.max(area.y));
+            let (w, h) = (
+                (t.x + t.w).min(area.x + area.w) - x,
+                (t.y + t.h).min(area.y + area.h) - y,
+            );
+            if w <= 0. || h <= 0. {
+                continue;
+            }
+            let c = match *paint {
+                SourcePaint::Image => return false,
+                SourcePaint::Fill(c) => c,
+                SourcePaint::Shape(c, n) => {
+                    let xs = [area.x + 0.1, area.x + area.w - 0.1];
+                    let ys = [area.y + 0.1, area.y + area.h - 0.1];
+                    let shape = &self.shapes[n as usize];
+                    let mut has = |x, y| shape.contains_counted(x, y, &mut looked);
+                    if !xs.iter().all(|x| ys.iter().all(|y| has(*x, *y))) {
+                        continue;
+                    }
+                    c
+                }
+                _ => continue,
             };
-            coloured
-                && t.x < area.x + area.w
-                && area.x < t.x + t.w
-                && t.y < area.y + area.h
-                && area.y < t.y + t.h
-        });
-        if mixes {
+            let mix = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
+            let c = [mix(c[0], r), mix(c[1], g), mix(c[2], b)];
+            parts.push((i, (Rect { x, y, w, h }, SourcePaint::Fill(c))));
+        }
+        self.looked = looked;
+        if self.paints.len() + parts.len() >= 8192 {
             return false;
         }
         let under = self.paints.iter().position(|(t, paint)| {
             matches!(paint, SourcePaint::Text(_) | SourcePaint::Type3(_))
                 && area.contains(t.x + t.w / 2., t.y + t.h / 2.)
         });
-        let at = under.unwrap_or(self.paints.len());
+        let first = parts.first().map(|(i, _)| *i);
+        let at = under.into_iter().chain(first).min();
+        // From the last one, so that the places before it stay right.
+        for (i, part) in parts.into_iter().rev() {
+            self.paints.insert(i + 1, part);
+        }
+        let at = at.unwrap_or(self.paints.len());
         self.paints.insert(at, (area, SourcePaint::Fill([r, g, b])));
         true
     }
 
-    fn shape(&mut self, bounds: KurboRect, props: DrawProps<'_>, mode: &DrawMode, rectangle: bool) {
+    /// Keeps the outline of a filled shape, if there is room for it.
+    fn outline(&mut self, path: &BezPath, rule: FillRule) -> Option<PaintShape> {
+        let most = MOST_POINTS.saturating_sub(self.points);
+        let shape = PaintShape::new(path, rule == FillRule::EvenOdd, most)?;
+        self.points += shape.points();
+        Some(shape)
+    }
+
+    /// Records something filled as far as the frames around it leave it.
+    fn fill(&mut self, path: &BezPath, rule: FillRule, rgb: [u8; 3]) {
+        let bounds = path.bounding_box();
+        let frame = self.frames.last().map_or(bounds, |f| f.bounds);
+        let r = bounds.intersect(frame);
+        let area = Rect {
+            x: r.x0 as f32,
+            y: r.y0 as f32,
+            w: r.width() as f32,
+            h: r.height() as f32,
+        };
+        if area.w.min(area.h) <= 2. {
+            // Also nothing at all: a frame without room, or a line that was filled.
+            if r.width() > 0. || r.height() > 0. {
+                self.record(area, SourcePaint::Thin(rgb));
+            }
+            return;
+        }
+        // Without its outline nobody can say what lies on it.
+        let Some(mut shape) = self.outline(path, rule) else {
+            self.complex_paint = true;
+            self.record(area, SourcePaint::Rule(rgb));
+            return;
+        };
+        let outlines = self.frames.iter().filter_map(|f| f.outline.as_ref());
+        shape.clips = outlines.cloned().collect();
+        if shape.is_one_box() && shape.clips.is_empty() {
+            self.record(area, SourcePaint::Fill(rgb));
+            return;
+        }
+        let number = self.shapes.len() as u32;
+        self.shapes.push(shape.into());
+        self.record(area, SourcePaint::Shape(rgb, number));
+    }
+
+    fn shape(&mut self, path: &BezPath, props: DrawProps<'_>, mode: &DrawMode, rectangle: bool) {
+        let bounds = path.bounding_box();
         if !self.check_budget() || matches!(mode, DrawMode::Invisible) {
             return;
         }
@@ -3781,6 +3895,10 @@ impl TextExtractorDevice<'_> {
             return;
         }
         if let Some(rgb) = self.solid(&props) {
+            if let DrawMode::Fill(rule) = mode {
+                self.fill(&(props.transform * path.clone()), *rule, rgb);
+                return;
+            }
             let r = props.transform.transform_rect_bbox(bounds);
             let area = Rect {
                 x: r.x0 as f32,
@@ -3788,27 +3906,28 @@ impl TextExtractorDevice<'_> {
                 w: r.width() as f32,
                 h: r.height() as f32,
             };
-            let fill = rectangle && matches!(mode, DrawMode::Fill(_)) && area.w.min(area.h) > 2.;
-            self.record(
-                area,
-                if fill {
-                    SourcePaint::Fill(rgb)
-                } else {
-                    SourcePaint::Rule(rgb)
-                },
-            );
+            self.record(area, SourcePaint::Rule(rgb));
         }
     }
 }
 
 impl Device<'_> for TextExtractorDevice<'_> {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, mode: &DrawMode) {
-        self.shape(path.bounding_box(), props, mode, false);
+        self.shape(path, props, mode, false);
     }
     fn draw_rect(&mut self, rect: &KurboRect, props: DrawProps<'_>, mode: &DrawMode) {
-        self.shape(*rect, props, mode, true);
+        self.shape(&rect.to_path(0.1), props, mode, true);
     }
-    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_clip_path(&mut self, clip: &ClipPath) {
+        let mut bounds = clip.path.bounding_box();
+        if let Some(around) = self.frames.last() {
+            bounds = bounds.intersect(around.bounds);
+        }
+        let outline = self.outline(&clip.path, clip.fill);
+        self.complex_paint |= outline.is_none();
+        let outline = outline.filter(|o| !o.is_one_box()).map(Arc::new);
+        self.frames.push(Frame { bounds, outline });
+    }
     fn push_transparency_group(
         &mut self,
         opacity: f32,
@@ -3820,7 +3939,9 @@ impl Device<'_> for TextExtractorDevice<'_> {
         self.complex_paint |=
             opacity != 1. || mask.is_some() || !matches!(blend, BlendMode::Normal) || knockout;
     }
-    fn pop_clip(&mut self) {}
+    fn pop_clip(&mut self) {
+        self.frames.pop();
+    }
     fn pop_transparency_group(&mut self) {}
     fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
         // The interpreter's transform maps image pixels, not the PDF unit square.
