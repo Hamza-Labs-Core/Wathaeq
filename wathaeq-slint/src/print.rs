@@ -260,6 +260,10 @@ fn told(outcome: &Outcome, arabic: bool) -> Option<String> {
         (Outcome::None, _) => return None,
         (Outcome::Printed, false) => "Sent to the printer.".into(),
         (Outcome::Printed, true) => "أُرسل المستند إلى الطابعة.".into(),
+        (Outcome::Stopped, false) => {
+            "Printing stopped. Some pages may already have been printed.".into()
+        }
+        (Outcome::Stopped, true) => "توقفت الطباعة. ربما طُبعت بعض الصفحات.".into(),
         (Outcome::Saved(path), false) => format!("Saved as {}", name(path)),
         (Outcome::Saved(path), true) => format!("حُفظ باسم \u{2068}{}\u{2069}", name(path)),
     })
