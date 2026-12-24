@@ -63,9 +63,11 @@ pub(crate) fn left_out_changed(ui: &ViewerWindow) {
     }
 }
 
-/// Nothing else may come up now: the window asks whether to close, or is closed.
+/// Nothing else may come up now: the window asks whether to close, prints, or is closed.
 pub(crate) fn holds(ui: &ViewerWindow) -> bool {
-    ui.global::<CloseQuestion>().get_open() || !ui.window().is_visible()
+    ui.global::<CloseQuestion>().get_open()
+        || ui.global::<crate::PrintState>().get_open()
+        || !ui.window().is_visible()
 }
 
 /// The same, or the question was just answered. The next one, or the end of the window, comes at once.
@@ -238,6 +240,13 @@ impl CloseGuard {
         if self.discard.take() && (agreed || !self.exports.busy()) {
             return CloseRequestResponse::HideWindow;
         }
+        // A job on its way to the printer: the print window asks first. So does
+        // the window that asks where to save the PDF.
+        if crate::print_window::hold_close(&ui) || crate::print_window::busy(&ui) {
+            return CloseRequestResponse::KeepWindowShown;
+        }
+        // The question must not end up under the print window.
+        crate::print_window::dismiss(&ui);
         if ui.global::<Tabs>().get_saves_waiting() > 0 {
             show(&ui);
             save_as::stay_open(&ui);

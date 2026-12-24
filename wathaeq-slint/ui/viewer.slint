@@ -368,6 +368,8 @@ export component WathaeqViewer inherits Rectangle {
     // Extend the selection to a point off the page: pixels from its corner, the scale, the gap.
     callback select-far(int, float, float, float, float);
     callback copy();
+    // Only the standalone app prints.
+    callback print();
     callback find(string, bool) -> int;
     callback activate(int, float, float);
     callback rotate-changed(int);
@@ -746,7 +748,8 @@ export component WathaeqViewer inherits Rectangle {
                 return;
             }
         }
-        if id == "find" { query.focus(); }
+        if id == "print" { root.request-print(); }
+        else if id == "find" { query.focus(); }
         else if id == "find-next" { root.search(false); }
         else if id == "find-previous" { root.search(true); }
         else if id == "copy" { root.copy(); }
@@ -856,6 +859,12 @@ export component WathaeqViewer inherits Rectangle {
         let idx = root.find(query.text, back);
         if idx >= 0 {
             root.travel(idx, root.match-y, true);
+        }
+    }
+
+    function request-print() {
+        if root.standalone && root.pages > 0 && !root.password-required && !root.update-installing {
+            root.print();
         }
     }
 
@@ -1240,6 +1249,10 @@ export component WathaeqViewer inherits Rectangle {
                 query.focus();
                 return accept;
             }
+            if root.standalone && e.modifiers.control && (e.text == "p" || e.text == "P" || e.text == "ح") {
+                root.request-print();
+                return accept;
+            }
             if e.modifiers.control && e.modifiers.shift {
                 if e.text == "h" || e.text == "H" || e.text == "ا" || e.text == "أ" {
                     root.mark(1);
@@ -1463,7 +1476,7 @@ export component WathaeqViewer inherits Rectangle {
                         enabled: !root.update-installing && root.pages > 0;
                         clicked => { root.save-as(); }
                     }
-                    if Comparing.available && root.width >= 1000px: IconButton {
+                    if Comparing.available && root.width >= 1040px: IconButton {
                         icon: CompareIcons.compare;
                         text: root.rtl ? "مقارنة بملف آخر" : "Compare with another file";
                         enabled: !root.update-installing && root.pages > 0;
@@ -1722,6 +1735,13 @@ export component WathaeqViewer inherits Rectangle {
                             : (root.security-state == 1 ? root.accent-amber : root.accent-green);
                         text: root.security-text;
                         clicked => { root.security-popover-open = !root.security-popover-open; }
+                    }
+
+                    if root.standalone: IconButton {
+                        icon: MailIcons.print;
+                        text: root.rtl ? "طباعة" : "Print";
+                        enabled: root.pages > 0 && !root.password-required && !root.update-installing;
+                        clicked => { root.request-print(); }
                     }
 
                     if Markup.available && !root.organize-mode && root.pages > 0 && root.width >= 900px: HighlightButton {

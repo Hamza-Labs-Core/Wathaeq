@@ -87,7 +87,8 @@ impl Limits {
             max_stream_bytes: 128 * 1024 * 1024,
             max_stream_expansion_ratio: 200,
             max_total_decompressed_bytes: 512 * 1024 * 1024,
-            max_image_pixels: 67_108_864,
+            // A3 at 600 dpi and A1 at 300 dpi have less than 70 million.
+            max_image_pixels: 72_000_000,
             max_ops_per_page: 1_000_000,
             max_page_text_bytes: 2 * 1024 * 1024,
             max_page_glyphs: 250_000,

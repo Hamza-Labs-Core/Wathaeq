@@ -120,3 +120,36 @@ Wathaeq only saves these files. It never opens or runs them.
 - **All files at once.** Together they can take up to 1 GB. If they are larger, Wathaeq says so and saves nothing, and you can save them one by one. **Stop** ends the work. The files already saved stay.
 - **Files that are not listed.** If a PDF has very many attached files, a line above the list says that there are more. A file marked **Not inside this PDF** is only named there, so Wathaeq cannot save it.
 - **Names.** Characters that a file name cannot have are replaced, and those that hide the real ending are left out. When you save all files, none of them replaces a file that exists: `list.csv` becomes `list-2.csv`.
+
+## Print
+
+1. Press <kbd>Ctrl+P</kbd>, click **Print**, or run **Print or save as PDF…** from the command field.
+2. Look at the pages. They are the pages that will come out, with the changes you made.
+3. Choose the printer, copies, pages, paper, scale, sides and color. **Pages per side** puts 2, 4, 6, 9 or 16 pages on one side of the paper. You can also print a booklet. An Arabic document is bound on the right. Wathaeq knows it by its text, so for a scan without text set **Reading order** to **Right to left**.
+4. Click **Print**, or click **Save as PDF** to save the pages as you see them there.
+
+A PDF saved from the print window has the pages only, without links, bookmarks, form fields, attached files or signatures. To keep those, use [Save](10-save.md).
+
+The window tells you what is not on the pages:
+
+- **Hidden layers** are not printed, and what is on them is not in the saved PDF. A layer or a watermark that is only for the screen stays on the screen, and one that is only for print is printed. Some files decide with a formula (`/VE`) when something is shown. Wathaeq does not calculate it, so what depends only on such a formula is printed. Look at the preview first.
+- **Comments and form fields** that their file does not mean for paper are not printed. The window says how many.
+- **Damaged pages** are left out, and the others are printed. The window names them.
+- **Pages with a very large picture** are left out too, and the window says so. A picture can have up to 72 million pixels. An A3 page scanned at 600 dpi and an A1 page at 300 dpi fit. For a larger one, scan it again at a lower resolution.
+- **Pictures and fonts that cannot be drawn** can be missing or look different. Wathaeq looks for them once the preview shows, and the window names their pages as it finds them.
+- **Parts that you marked but did not black out yet** can still be read. [Black them out](20-black-out.md) first. If you closed the black-out bar, the window tells you. The pages cannot be saved as a PDF.
+- **A protected file** is printed as it is. Its saved PDF would be open to everyone, so you have to turn on **PDF without protection** first. If the author does not allow copying, the pages can only be printed.
+- **Parts that another app marked to be blacked out** can still be read. Such pages can be printed, but not saved as a PDF.
+
+If you click **Print** or **Save as PDF** before all pages are checked, Wathaeq first finishes the check, for up to ten seconds. If it finds something, or if the time is not enough, the window tells you so and nothing is printed or saved yet. Click again to go on anyway.
+
+Limits of printing:
+
+- The window counts pages from the first one. In **Pages**, type these numbers, not page labels such as iv or A-3.
+- A PDF has its margins on the page, so there is no choice of margins.
+- A page that is cropped is printed cropped, but the text outside the crop stays in the saved PDF. To take it out, [black it out](20-black-out.md).
+- On Windows, each page goes to the printer as a picture of up to 600 dots per inch.
+- On macOS and Linux, a print job uses one paper size: that of the first page, or the usual paper of the printer if it does not have that size. A larger page becomes smaller to fit.
+- A PDF saved from the print window has no accessibility tags. A screen reader can read its words, but does not learn what is a heading, a list or a table.
+
+A document that does not allow printing is not printed.

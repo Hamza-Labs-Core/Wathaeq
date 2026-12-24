@@ -19,7 +19,8 @@ use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::drives::{silence, stick};
 use wathaeq_slint::{
     Attached, Bookmarks, CloseAnswer, CloseQuestion, Comparing, DriveAnswer, Dropping, Forms,
-    Markup, Protecting, RecentFiles, TabSet, Tabs, Typing, ViewerWindow, Waiting, Writing,
+    Markup, PrintState, Protecting, RecentFiles, TabSet, Tabs, Typing, ViewerWindow, Waiting,
+    Writing,
 };
 
 struct Folder(PathBuf);
@@ -249,6 +250,9 @@ fn files_dropped_behind_a_question_are_left_alone() {
         ui.global::<Protecting>().set_open(true);
         tabs.drag(Drag::Dropped(vec![new.clone()], there));
         ui.global::<Protecting>().set_open(false);
+        ui.global::<PrintState>().set_open(true);
+        tabs.drag(Drag::Dropped(vec![new.clone()], there));
+        ui.global::<PrintState>().set_open(false);
         ui.global::<RecentFiles>().set_missing("Gone.pdf".into());
         tabs.drag(Drag::Dropped(vec![new.clone()], there));
         ui.global::<RecentFiles>().set_missing("".into());

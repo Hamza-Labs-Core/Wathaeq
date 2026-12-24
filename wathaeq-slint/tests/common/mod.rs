@@ -5,7 +5,11 @@
 pub mod sample_book;
 pub mod sample_form;
 
-use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
+use i_slint_core::{
+    accessibility::AccessibleStringProperty,
+    items::{AccessibleRole, ItemRc},
+    window::WindowInner,
+};
 use maktab_kit::update::{StagedUpdate, TransferError, UpdateConfig};
 use slint::{
     platform::{PointerEventButton, WindowEvent},
@@ -190,13 +194,39 @@ pub fn window_of(session: Session, rtl: bool) -> (ViewerWindow, Saved) {
 }
 
 pub fn find(window: &slint::Window, label: &str) -> Option<(f32, f32)> {
+    find_where(window, label, |_| true)
+}
+
+/// Click a box to tick, also when a button has the same name.
+pub fn tick(window: &slint::Window, label: &str) {
+    let at = find_where(window, label, |role| role == AccessibleRole::Checkbox)
+        .unwrap_or_else(|| panic!("no box labelled {label:?}"));
+    tap(window, at);
+}
+
+/// Click a button, also when a heading or a group has the same name.
+pub fn press_button(window: &slint::Window, label: &str) {
+    let at = find_where(window, label, |role| role == AccessibleRole::Button)
+        .unwrap_or_else(|| panic!("no button labelled {label:?}"));
+    tap(window, at);
+}
+
+/// For this long after a job was held back the print window takes no click: one that was on its
+/// way is no answer to what it says. The Kit waits 0.7 seconds.
+pub const READING: Duration = Duration::from_secs(1);
+
+fn find_where(
+    window: &slint::Window,
+    label: &str,
+    wanted: impl Fn(AccessibleRole) -> bool,
+) -> Option<(f32, f32)> {
     let inner = WindowInner::from_pub(window);
     let visit = |root: ItemRc| {
         root.visit_descendants(|item| {
             let named = item
                 .accessible_string_property(AccessibleStringProperty::Label)
                 .is_some_and(|s| s == label);
-            if named && item.is_visible() {
+            if named && item.is_visible() && wanted(item.accessible_role()) {
                 let at = item.geometry().center();
                 let middle = item.map_to_native_window(at);
                 ControlFlow::Break((middle.x, middle.y))

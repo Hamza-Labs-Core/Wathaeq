@@ -115,6 +115,7 @@ const READER: &[(&str, &str)] = &[
     ("Previous match", "النتيجة السابقة"),
     ("Next match", "النتيجة التالية"),
     ("Protected · No scripts", "Protected · No scripts"),
+    ("Print", "طباعة"),
     ("Copy", "نسخ"),
     ("Night paper contrast", "ورق ليلي"),
     ("About Wathaeq", "حول وثائق"),

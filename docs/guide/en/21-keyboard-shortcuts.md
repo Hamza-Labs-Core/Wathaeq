@@ -84,6 +84,7 @@ In notes, form fields with several lines and text typed on a page, <kbd>Home</kb
 | <kbd>Ctrl+Tab</kbd>, <kbd>Ctrl+Shift+Tab</kbd> | Next open file, or the one before |
 | <kbd>Ctrl+W</kbd> | Close this file |
 | <kbd>Ctrl+K</kbd> | Open the command field |
+| <kbd>Ctrl+P</kbd> | Print or save as PDF |
 | <kbd>↑</kbd>, <kbd>↓</kbd> then <kbd>Enter</kbd> | Choose and run a command |
 | <kbd>Esc</kbd> | Close the command field |
 | <kbd>F1</kbd> | Open help |

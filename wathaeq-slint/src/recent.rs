@@ -101,6 +101,11 @@ struct List {
 }
 
 impl List {
+    fn is_printing(&self) -> bool {
+        let win = self.win.upgrade();
+        win.is_some_and(|win| win.global::<crate::PrintState>().get_open())
+    }
+
     fn paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
         (0..).map_while(|row| self.shown.path(row))
     }
@@ -167,6 +172,10 @@ impl List {
     }
 
     fn open(self: &Rc<Self>, row: i32) {
+        // The document rests behind the print window.
+        if self.is_printing() {
+            return;
+        }
         let Some(path) = self.shown.path(row) else {
             return;
         };
@@ -226,6 +235,9 @@ impl List {
         query: &str,
         first: i32,
     ) -> ModelRc<PaletteItem> {
+        if self.is_printing() {
+            return base.clone();
+        }
         let mut rows: Vec<PaletteItem> = base.iter().collect();
         for ((id, row), path) in (first..).zip(self.shown.rows()).zip(self.paths()) {
             let folder = path.parent().unwrap_or(Path::new("")).to_string_lossy();
