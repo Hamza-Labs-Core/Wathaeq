@@ -4108,7 +4108,12 @@ fn is_blank(glyph: &Glyph<'_>, two_byte: bool) -> bool {
         return false;
     };
     let space = !two_byte && matches!(glyph.char_code(), 0x09 | 0x0A | 0x0D | 0x20);
-    // A letter that is missing from the font shows nothing either, but it was meant to be read.
+    // A letter that is missing from the font shows nothing either, but it was meant to be read. So
+    // was one in a two-byte font that is not in the file: the stand-in font, the only kind without
+    // data here, has other letters in other places.
+    if two_byte && outline.font_data().is_none() {
+        return false;
+    }
     (space || outline.glyph_id() != GlyphId::NOTDEF) && outline.outline().elements().is_empty()
 }
 

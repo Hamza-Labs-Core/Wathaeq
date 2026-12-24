@@ -36,7 +36,7 @@ SEEN = {
         "Supplier signature", "Buyer signature",
     ],
     "ar": [
-        "مؤسسة مدار العينة", "عقد توريد أجهزة مخبرية", "المورد", "المشتري", "مركز روافد المجهر للأبحاث",
+        "مؤسسة مدار العينة", "عقد توريد أجهزة مختبرية", "المورد", "المشتري", "مركز روافد المجهر للأبحاث",
         "نطاق التوريد", "يلتزم المورد بتركيب الأجهزة التالية ومعايرتها في مختبر المشتري",
         "خلال عشرة أيام عمل من توقيع العقد.", "الصنف", "سعر الوحدة", "مجهر ضوئي ثنائي العدسة",
         "جهاز طرد مركزي", "ميزان تحليلي رقمي", "إجمالي العقد شامل التركيب والمعايرة", "الدفع",
@@ -338,8 +338,10 @@ def written(app, file, out):
     text = out / (file.stem + ".txt")
     subprocess.run([str(app), "export-text", "-o", str(text), str(file)], check=True, timeout=60)
     lines = text.read_text("utf-8-sig").replace("\f", "\n").split("\n")
-    lines = [line.strip() for line in lines if line.strip()]
-    return [line for line in lines if plain(line) not in map(plain, COMMENT.values())]
+    # The comment can share a row with a line of the page.
+    for comment in COMMENT.values():
+        lines = [line.replace(comment, "") for line in lines]
+    return [line.strip() for line in lines if line.strip()]
 
 
 def compare(name, lang, elements, page, wanted, view):
@@ -357,6 +359,9 @@ def compare(name, lang, elements, page, wanted, view):
     under = [view.at(e["place"][0] + e["place"][2] / 2, e["place"][1] + e["place"][3] / 2) for e in lines]
     same = sum(a == b for a, b in zip(under, read))
     print(f"note: {same} of {len(read)} lines are also found by pointing at them")
+    for a, b in zip(under, read):
+        if a != b:
+            print(f"      {b!r} is under {a!r}")
     print(f"note: {sum(e['heading'] for e in lines)} lines are headings")
     return lines
 
@@ -379,15 +384,18 @@ def nvda(view, app, folder, out, name, lang, lines):
     try:
         time.sleep(12)
         view.focus(app)
-        place = lines[0]["place"]
+        # Where the first line is now.
+        place = pages(view.walk(view.window(app)))[1][2][0]["place"]
         view.user.SetCursorPos(int(place[0] + place[2] / 2), int(place[1] + place[3] / 2))
         time.sleep(1)
         before = len(spoken(log))
-        insert, shift, right = 0x2D, 0x10, 0x27
+        insert, shift, left, right = 0x2D, 0x10, 0x25, 0x27
         view.keys(insert, shift, ord("N"))
         time.sleep(1)
-        for _ in lines[1:]:
-            view.keys(insert, shift, right)
+        # Under the pointer NVDA can pick a line nearby, so go back to before the page first.
+        back = len(lines) + 1
+        for key in [left] * back + [right] * (back + len(lines)):
+            view.keys(insert, shift, key)
             time.sleep(0.4)
         time.sleep(1)
         said = spoken(log)[before:]
@@ -400,6 +408,10 @@ def nvda(view, app, folder, out, name, lang, lines):
     print(f"--- {name}: NVDA said")
     for s in said:
         print("   ", s)
+    # Forward from the page itself. Its last mention is where the way back turned.
+    page = next((n for n in reversed(range(len(said))) if PAGE.match(said[n])), None)
+    check(f"{name}: NVDA says the page", page is not None)
+    said = said[page or 0:]
     lost = missing_in_order([plain(e["name"]) for e in lines], plain(" ".join(said)))
     check(f"{name}: NVDA says every line in order", lost is None, f"not said in order: {lost}")
 

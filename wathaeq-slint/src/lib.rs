@@ -1447,7 +1447,7 @@ impl Session {
             self.matches_capped = capped;
             self.active_match = None;
         }
-        self.step_match(query, backward, rtl)
+        self.step_match(backward, rtl)
     }
 
     /// Apply search results produced on a background worker and step to the requested match.
@@ -1459,23 +1459,16 @@ impl Session {
         backward: bool,
         rtl: bool,
     ) -> (i32, f32, String) {
-        self.last_query = query.clone();
+        self.last_query = query;
         self.matches = matches;
         self.matches_capped = capped;
         self.active_match = None;
-        self.step_match(&query, backward, rtl)
+        self.step_match(backward, rtl)
     }
 
-    fn step_match(&mut self, query: &str, backward: bool, rtl: bool) -> (i32, f32, String) {
+    fn step_match(&mut self, backward: bool, rtl: bool) -> (i32, f32, String) {
         if self.matches.is_empty() {
-            let msg = if query.trim().is_empty() {
-                String::new()
-            } else if rtl {
-                "لا توجد نتائج".to_string()
-            } else {
-                "No matches".to_string()
-            };
-            return (-1, 0.0, msg);
+            return (-1, 0.0, self.format_search_status(rtl));
         }
 
         let len = self.matches.len();
