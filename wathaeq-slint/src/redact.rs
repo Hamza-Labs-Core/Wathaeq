@@ -411,6 +411,13 @@ fn refused(why: &RedactError) -> Said {
             "Some pages need your answer first. No file was made.",
             "بعض الصفحات تحتاج إلى جوابك أولًا. لم يُنشأ أي ملف.",
         ),
+        RedactError::NotDrawn(page) => {
+            let n = page + 1;
+            failed(
+                &format!("Page {n} can't become a picture either, because a part of it can't be shown. No file was made."),
+                &format!("لا يمكن أن تصبح الصفحة {n} صورة أيضًا، لأن جزءًا منها يتعذر عرضه. لم يُنشأ أي ملف."),
+            )
+        }
         RedactError::Unsure(page) => {
             let n = page + 1;
             failed(

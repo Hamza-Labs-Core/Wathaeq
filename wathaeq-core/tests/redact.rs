@@ -1063,7 +1063,7 @@ fn a_page_that_cannot_be_read_becomes_a_picture_if_the_person_agrees() {
     let edit = EditSession::open(base, Limits::standalone()).unwrap();
     assert_eq!(
         edit.redact(&marked, &agreed, None).unwrap_err(),
-        RedactError::Unsure(0)
+        RedactError::NotDrawn(0)
     );
 }
 

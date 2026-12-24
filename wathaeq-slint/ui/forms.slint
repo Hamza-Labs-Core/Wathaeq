@@ -280,7 +280,12 @@ export component FormField inherits Rectangle {
                 }
                 private property <int> again: Forms.again;
                 changed again => { self.focus(); }
-                init => { self.focus(); self.select-all(); }
+                init => {
+                    self.focus();
+                    self.select-all();
+                    // It has the keys before anyone looks for a change.
+                    Typing.note(3, true);
+                }
                 changed has-focus => {
                     Typing.note(3, self.has-focus);
                     if !self.has-focus { Forms.leave(root.box.place); }

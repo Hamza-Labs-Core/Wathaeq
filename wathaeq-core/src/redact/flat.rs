@@ -48,7 +48,7 @@ impl Change<'_> {
             .min(self.limits.max_image_pixels as f64);
         // A little less, because sides are rounded up.
         let scale = FINE.min((most * 0.99 / (w * h)).sqrt());
-        let picture = draw(self.doc, page, scale).ok_or(unsure.clone())?;
+        let picture = draw(self.doc, page, scale).ok_or(RedactError::NotDrawn(page))?;
         let (across, down) = (picture.width as usize, picture.height as usize);
         let mut rgba = picture.rgba;
         if across == 0 || down == 0 || rgba.len() != across * down * 4 {

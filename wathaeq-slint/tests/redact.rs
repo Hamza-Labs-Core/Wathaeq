@@ -289,14 +289,17 @@ fn screenshots() {
             let _ = ui.hide();
 
             // The question about a page that cannot be read well enough.
-            let (ui, _tabs, _folder) = window("shots-unclear", rtl, &unclear());
+            let (ui, _tabs, _folder) = window("shots-unclear", rtl, &unclear(FRAME));
             let red = ui.global::<Redacting>();
             ui.invoke_run_command("redact".into());
             red.invoke_add_area(0, 35., 85., 80., 110.);
             for step in ["choices", "picture"] {
                 for (theme, dark) in [("dark", true), ("light", false)] {
                     ui.set_dark(dark);
-                    picture(&ui, &dir.join(format!("retina-{lang}-black-out-{step}-{theme}.png")));
+                    picture(
+                        &ui,
+                        &dir.join(format!("retina-{lang}-black-out-{step}-{theme}.png")),
+                    );
                 }
                 if step == "choices" {
                     red.invoke_apply();
@@ -308,16 +311,19 @@ fn screenshots() {
     });
 }
 
-/// A page whose font cannot be read, an outline, and an attached file.
-fn unclear() -> Vec<u8> {
-    let content = "BT /F2 10 Tf 40 200 Td <8182> Tj ET";
+/// Text that is the frame of a surface, so no letter can go alone. All of it can be drawn.
+const FRAME: &str = "0 0 1 rg BT /F1 20 Tf 7 Tr 40 200 Td (SECRET kept) Tj ET 0 0 400 300 re f";
+
+/// A page with such content, an outline, and an attached file. Nobody can read font F2.
+fn unclear(content: &str) -> Vec<u8> {
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R \
          /Names << /EmbeddedFiles << /Names [(a) 7 0 R] >> >> >>"
             .to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources \
-         << /Font << /F2 << /Type /Font /Subtype /Type0 /BaseFont /None >> >> >> >>"
+         << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Courier >> \
+         /F2 << /Type /Font /Subtype /Type0 /BaseFont /None >> >> >> >>"
             .into(),
         format!(
             "<< /Length {} >>\nstream\n{content}\nendstream",
@@ -353,7 +359,7 @@ fn what_is_left_out_is_said_before_and_a_picture_needs_a_yes() {
     on_ui_thread(|| {
         for rtl in [false, true] {
             let say = |en: &'static str, ar: &'static str| if rtl { ar } else { en };
-            let (ui, _tabs, folder) = window("unclear", rtl, &unclear());
+            let (ui, _tabs, folder) = window("unclear", rtl, &unclear(FRAME));
             let red = ui.global::<Redacting>();
             let new = folder.0.join("new.pdf");
             ui.invoke_run_command("redact".into());
@@ -411,5 +417,25 @@ fn what_is_left_out_is_said_before_and_a_picture_needs_a_yes() {
             }
             let _ = ui.hide();
         }
+    });
+}
+
+#[test]
+fn a_page_that_cannot_be_shown_whole_does_not_become_a_picture() {
+    on_ui_thread(|| {
+        let bytes = unclear("BT /F2 10 Tf 40 200 Td <8182> Tj ET");
+        let (ui, _tabs, folder) = window("undrawn", false, &bytes);
+        let red = ui.global::<Redacting>();
+        ui.invoke_run_command("redact".into());
+        red.invoke_add_area(0, 35., 85., 80., 110.);
+        red.invoke_apply();
+        finish(&ui);
+        assert_eq!(red.get_question(), "1");
+        red.invoke_answer(true);
+        finish(&ui);
+        let said = ui.get_error_text();
+        assert!(said.contains("can't be shown"), "{said}");
+        assert!(!folder.0.join("new.pdf").exists());
+        assert_eq!(red.get_count(), 1, "the marks stay");
     });
 }

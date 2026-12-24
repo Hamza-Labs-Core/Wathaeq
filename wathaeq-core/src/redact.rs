@@ -158,6 +158,8 @@ pub enum RedactError {
     /// The contents of these pages, from 0, cannot be read well enough to be sure. They can
     /// become pictures instead: see [`RedactOptions::pictures`].
     Unreadable(Vec<usize>),
+    /// A part of this page, from 0, cannot be drawn, so it cannot become a picture either.
+    NotDrawn(usize),
     /// After removing, this page, from 0, was not what it should be.
     Unsure(usize),
     /// Any other reason.
@@ -178,6 +180,7 @@ impl fmt::Display for RedactError {
                 let pages: Vec<_> = pages.iter().map(|p| (p + 1).to_string()).collect();
                 write!(f, "cannot read well enough: page {}", pages.join(", "))
             }
+            Self::NotDrawn(p) => write!(f, "page {} cannot be drawn whole", p + 1),
             Self::Unsure(p) => write!(f, "page {} did not come out right", p + 1),
             Self::Other(e) => e.fmt(f),
         }
@@ -262,7 +265,7 @@ impl EditSession {
         for &page in &flat {
             let boxes: Vec<RedactArea> = areas.iter().filter(|a| a.page == page).copied().collect();
             let marked = marked.get(&page).map_or(&[][..], Vec::as_slice);
-            let draw = draw.ok_or(RedactError::Unsure(page))?;
+            let draw = draw.ok_or(RedactError::NotDrawn(page))?;
             change.flatten(page, &boxes, marked, draw)?;
             change.counts.flat_pages += 1;
         }

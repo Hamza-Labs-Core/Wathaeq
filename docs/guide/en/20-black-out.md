@@ -43,6 +43,8 @@ Wathaeq does not search them for what you marked, so it leaves them out. If your
 
 The bar names the page and offers **Save This Page as a Picture**. The page then becomes one picture with the black boxes in it, and nothing else of the old page stays. It looks the same, but its text can no longer be selected or searched, and its links and form fields are gone. Click **Cancel** to go back to your marks. No file is made then.
 
+A page with a part that Wathaeq cannot show does not become a picture, because that part would be missing.
+
 ## What to check yourself
 
 - A page that has no mark stays as it is, also when the same words are on it.

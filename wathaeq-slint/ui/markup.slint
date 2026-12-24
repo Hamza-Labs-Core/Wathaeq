@@ -578,7 +578,12 @@ export component CommentsPanel inherits Rectangle {
                 placeholder-text: Markup.replying
                     ? (root.rtl ? "اكتب ردًّا" : "Write a reply") : (root.rtl ? "اكتب تعليقًا" : "Write a comment");
                 private property <int> asked: Markup.focus-editor;
-                init => { if Markup.focus-editor > 0 { self.focus(); } }
+                init => {
+                    if Markup.focus-editor > 0 {
+                        self.focus();
+                        Typing.note(2, true);
+                    }
+                }
                 key-pressed(e) => {
                     if Markup.replying && e.text == Key.Escape {
                         Markup.leave-reply();
