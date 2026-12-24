@@ -5,13 +5,14 @@ exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.38"
+version = "0.1.39"
 edition = "2021"
 rust-version = "1.95"
 license = "MPL-2.0"
 
 [workspace.dependencies]
 hayro = "0.10.0"
+hayro-font = "0.6.0"
 hayro-interpret = "0.10.0"
 hayro-syntax = "0.10.0"
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

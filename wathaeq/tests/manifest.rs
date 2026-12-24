@@ -56,6 +56,8 @@ fn the_licenses_of_bundled_parts_are_shipped() {
         "The above copyright notice and this permission notice shall be included",
         "The Alexandria Project Authors",
         "Aref Ruqaa",
+        // Drawn into the frames of windows on Linux by a library.
+        "Copyright (c) 2009-2011, Understanding Limited",
         "SIL OPEN FONT LICENSE",
         "PDFium Authors",
     ] {

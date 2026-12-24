@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MPL-2.0
+// Marking what is to be taken out of a copy of the file for good. This file cannot use `Markup`,
+// whose bar has a button for it.
+import {
+    Tokens, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind,
+    AppIcons, EditIcons,
+} from "@maktab-kit/kit.slint";
+import { Across, Answers, TickLine } from "across.slint";
+
+export struct RedactBox {
+    id: int,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+}
+
+export global Redacting {
+    // There is a place for the new files.
+    in property <bool> available: false;
+    in property <bool> open: false;
+    // The new file is being made.
+    in property <bool> busy: false;
+    // How many places are marked.
+    in property <int> count: 0;
+    in property <bool> signed: false;
+    in property <int> version;
+    // The file has these, and they are left out of the new file unless kept.
+    in property <bool> has-outline: false;
+    in property <bool> has-attachments: false;
+    in property <bool> has-hidden: false;
+    in-out property <bool> keep-outline: false;
+    in-out property <bool> keep-attachments: false;
+    in-out property <bool> keep-hidden: false;
+    // The numbers of the pages that cannot be read well enough, while the bar asks whether they
+    // may become pictures.
+    in property <string> question;
+    in property <bool> question-many: false;
+    // What came of it, to be read before the new file is given away.
+    in-out property <string> report;
+
+    pure callback boxes(int, int) -> [RedactBox];
+    // Open the bar, and mark the selected text or the search result that is showing.
+    callback start();
+    // The marks stay for the next time.
+    callback close();
+    // Mark what is selected, or pick the pen up and put it down.
+    callback mark();
+    callback mark-found();
+    // The text a drag selected.
+    callback add-dragged();
+    callback add-area(int, float, float, float, float);
+    callback remove(int);
+    callback undo();
+    callback clear();
+    callback apply();
+    // The answer to the question.
+    callback answer(bool);
+    // The new file is written, or not.
+    callback finished();
+}
+
+export global RedactIcons {
+    out property <IconShape> black-out: { path: "M3.5 4.5 H16.5 M3.5 15.5 H16.5 M3 7.75 H17 V12.25 H3 Z M3 9.25 H17 M3 10.75 H17" };
+    out property <IconShape> found: { path: "M8.5 3 A5.5 5.5 0 1 1 8.49 3 Z M12.5 12.5 L17 17 M6 8.5 H11 M6 9.75 H11" };
+}
+
+component Words inherits Text {
+    horizontal-stretch: 1;
+    color: Tokens.ink;
+    font-size: 12px;
+    wrap: word-wrap;
+    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    vertical-alignment: center;
+    accessible-role: text;
+}
+
+component Note inherits Words {
+    color: Tokens.ink-muted;
+    font-size: 11px;
+}
+
+export component RedactBar inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <bool> marking;
+    callback done();
+
+    private property <bool> ready: root.enabled && !Redacting.busy;
+    // Before the new file is made, with something to make it of.
+    private property <bool> choosing: !Redacting.busy && Redacting.count > 0 && Redacting.question == "";
+
+    background: Tokens.base;
+    accessible-role: groupbox;
+    accessible-label: Tokens.rtl ? "حجب نهائي" : "Black out for good";
+
+    VerticalLayout {
+        padding: 8px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        Across {
+            spacing: 4px;
+            alignment: start;
+            pen := IconButton {
+                icon: RedactIcons.black-out;
+                text: Tokens.rtl ? "تحديد ما يُحجب" : "Mark what to black out";
+                checked: root.marking;
+                enabled: root.ready;
+                clicked => { Redacting.mark(); }
+            }
+            IconButton {
+                icon: RedactIcons.found;
+                text: Tokens.rtl ? "تحديد كل نتائج البحث" : "Mark every search result";
+                enabled: root.ready;
+                clicked => { Redacting.mark-found(); }
+            }
+            IconButton {
+                icon: EditIcons.undo;
+                directional: true;
+                text: Tokens.rtl ? "إزالة آخر تحديد" : "Remove the last mark";
+                enabled: root.ready && Redacting.count > 0;
+                clicked => { Redacting.undo(); }
+            }
+            IconButton {
+                icon: EditIcons.delete;
+                text: Tokens.rtl ? "إزالة كل التحديدات" : "Remove all marks";
+                enabled: root.ready && Redacting.count > 0;
+                clicked => { Redacting.clear(); }
+            }
+            Rectangle { width: 4px; }
+            IconLabelButton {
+                icon: AppIcons.save;
+                label: Tokens.rtl ? "حجب وحفظ نسخة" : "Black Out and Save a Copy";
+                primary: true;
+                enabled: root.ready && Redacting.count > 0 && Redacting.question == "";
+                clicked => { Redacting.apply(); }
+            }
+            IconButton {
+                icon: AppIcons.close;
+                text: Tokens.rtl ? "إغلاق" : "Close";
+                clicked => {
+                    Redacting.close();
+                    root.done();
+                }
+            }
+        }
+        Words {
+            text: Redacting.busy
+                ? (Tokens.rtl ? "يجري إنشاء الملف الجديد وفحصه…" : "Making the new file and checking it…")
+                : Redacting.count == 0
+                ? (Tokens.rtl
+                    ? "اسحب فوق النص أو فوق أي جزء من الصفحة لتحديد ما يُحجب."
+                    : "Drag over text, or over any part of a page, to mark what to black out.")
+                : Tokens.rtl
+                ? "عدد التحديدات: " + Redacting.count
+                    + ". يُحذف ما تحتها نهائيًا من ملف جديد، ويبقى هذا الملف كما هو."
+                    + (Redacting.signed ? " لن يكون الملف الجديد موقّعًا." : "")
+                : "Marks: " + Redacting.count
+                    + ". What is under them is removed for good from a new file. This file stays as it is."
+                    + (Redacting.signed ? " The new file won't be signed." : "");
+        }
+        if Redacting.question != "" && !Redacting.busy: Words {
+            text: Redacting.question-many
+                ? (Tokens.rtl
+                    ? "تتعذر قراءة هذه الصفحات بما يكفي للتأكد من حذف كل ما يجب حذفه: " + Redacting.question + ". يمكن أن تصبح صورًا فيها المربعات السوداء. عندها لا يمكن تحديد نص هذه الصفحات ولا البحث فيه، وتزول روابطها وحقول نماذجها."
+                    : "These pages can't be read well enough to be sure that everything that has to go is removed: " + Redacting.question + ". They can become pictures with the black boxes in them. The text on those pages can then no longer be selected or searched, and their links and form fields are gone.")
+                : Tokens.rtl
+                ? "تتعذر قراءة الصفحة " + Redacting.question + " بما يكفي للتأكد من حذف كل ما يجب حذفه. يمكن أن تصبح صورة فيها المربعات السوداء. عندها لا يمكن تحديد نص هذه الصفحة ولا البحث فيه، وتزول روابطها وحقول نماذجها."
+                : "Page " + Redacting.question + " can't be read well enough to be sure that everything that has to go is removed. It can become a picture with the black boxes in it. The text on that page can then no longer be selected or searched, and its links and form fields are gone.";
+        }
+        if Redacting.question != "" && !Redacting.busy: Across {
+            alignment: start;
+            Answers {
+                label: Redacting.question-many
+                    ? (Tokens.rtl ? "حفظ هذه الصفحات كصور" : "Save These Pages as Pictures")
+                    : (Tokens.rtl ? "حفظ هذه الصفحة كصورة" : "Save This Page as a Picture");
+                yes => { Redacting.answer(true); }
+                no => { Redacting.answer(false); }
+            }
+        }
+        if root.choosing && (Redacting.has-outline || Redacting.has-attachments || Redacting.has-hidden): Words {
+            text: Tokens.rtl
+                ? "في هذا الملف أيضًا أجزاء لا يُبحث فيها عمّا حددته. لا تدخل في الملف الجديد إلا إذا اخترت إبقاءها:"
+                : "This file also has parts that aren't searched for what you marked. The new file leaves them out unless you keep them:";
+        }
+        if root.choosing && Redacting.has-outline: TickLine {
+            text: Tokens.rtl ? "إبقاء الفهرس" : "Keep the outline";
+            checked <=> Redacting.keep-outline;
+        }
+        if root.choosing && Redacting.has-attachments: TickLine {
+            text: Tokens.rtl ? "إبقاء الملفات المرفقة" : "Keep the attached files";
+            checked <=> Redacting.keep-attachments;
+        }
+        if root.choosing && Redacting.has-hidden: TickLine {
+            text: Tokens.rtl ? "إبقاء الطبقات والحقول والتعليقات المخفية" : "Keep hidden layers, form fields and comments";
+            checked <=> Redacting.keep-hidden;
+        }
+        if root.choosing: Note {
+            text: Tokens.rtl
+                ? "ما قد يبقى دليلًا: طول المربع الأسود قريب من طول النص المحذوف، وكذلك المسافات بين الكلمات في سطر ممدود إلى الهامشين. وتبقى المساحات والخطوط التي تمتد خارج التحديد تحت مربعه. ولا يُبحث في الصفحات التي لا تحديد فيها، ولا في أسماء الطبقات وحقول النماذج وأرقام الصفحات."
+                : "What can still give a hint: a black box is about as long as the removed text, and so are the spaces between words in a line spread to both edges. Surfaces and lines that go on beyond a mark stay under its box. Pages without marks aren't searched, and neither are the names of layers, form fields and page numbers.";
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Tokens.border-card;
+    }
+}
+
+component LeaveReport inherits VerticalLayout {
+    callback clicked();
+    alignment: center;
+    IconButton {
+        icon: AppIcons.close;
+        text: Tokens.rtl ? "إغلاق" : "Close";
+        clicked => { root.clicked(); }
+    }
+}
+component ReportSign inherits VerticalLayout {
+    alignment: center;
+    StateIcon {
+        state: StateKind.custom;
+        icon: AppIcons.info;
+        color: Tokens.focus;
+        text: Tokens.rtl ? "ما حُجب" : "What was blacked out";
+    }
+}
+
+// What was taken out, on top of the new file.
+export component RedactReport inherits Rectangle {
+    callback done();
+
+    background: Tokens.focus.with-alpha(Tokens.dark ? 0.14 : 0.1);
+    border-width: 1px;
+    border-color: Tokens.border-card;
+    accessible-role: groupbox;
+    accessible-label: Redacting.report;
+
+    HorizontalLayout {
+        padding: 6px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        // Only a plain row knows the height of wrapped text, so both ends are written twice.
+        if Tokens.rtl: LeaveReport { clicked => { root.leave(); } }
+        if !Tokens.rtl: ReportSign { }
+        Words { text: Redacting.report; }
+        if Tokens.rtl: ReportSign { }
+        if !Tokens.rtl: LeaveReport { clicked => { root.leave(); } }
+    }
+
+    function leave() {
+        Redacting.report = "";
+        root.done();
+    }
+}
+
+// A marked place on the page. A click takes the mark away.
+export component RedactMark inherits Rectangle {
+    in property <int> page;
+    in property <bool> enabled: true;
+    callback remove();
+
+    background: #00000099;
+    border-width: focus.has-focus ? 3px : 2px;
+    border-color: focus.has-focus ? Tokens.focus : #e5484d;
+
+    accessible-role: button;
+    accessible-label: Tokens.rtl
+        ? "تحديد للحجب في صفحة " + (root.page + 1) + ". اضغط لإزالته."
+        : "Marked to black out on page " + (root.page + 1) + ". Press to remove the mark.";
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.remove(); } }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return || e.text == Key.Delete || e.text == Key.Backspace {
+                root.remove();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.remove(); }
+    }
+    if area.has-hover && root.height >= 10px && root.width >= 10px: Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(16px, root.height, root.width);
+        height: self.width;
+        icon: AppIcons.close;
+        color: #ffffff;
+    }
+}
