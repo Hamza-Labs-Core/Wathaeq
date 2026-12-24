@@ -309,19 +309,24 @@ fn the_button_and_every_field_are_reached_in_a_small_window() {
         settle(ui.window());
         let save = find(ui.window(), "Save with a password").unwrap();
         assert!(save.1 < 410., "{save:?}");
-        // Password, its repeat, four ticks, then the password that lifts the limits.
+        let tab = |times: usize| {
+            for _ in 0..times {
+                settle(ui.window());
+                key(ui.window(), Key::Tab);
+            }
+        };
+        // Password, its repeat, four ticks, then the password that lifts the limits. After a
+        // field with something in it comes its eye.
         type_text(ui.window(), &word(1));
-        key(ui.window(), Key::Tab);
+        tab(2);
         type_text(ui.window(), &word(1));
-        for _ in 0..5 {
-            key(ui.window(), Key::Tab);
-            settle(ui.window());
-        }
+        tab(6);
+        settle(ui.window());
         type_text(ui.window(), &word(4));
         assert_eq!(panel.get_owner(), word(4).as_str());
         let field = find(ui.window(), "Password to lift the limits").unwrap();
         assert!(field.1 < save.1 && field.1 > 60., "{field:?} {save:?}");
-        key(ui.window(), Key::Tab);
+        tab(2);
         type_text(ui.window(), &word(4));
         click(ui.window(), "Save with a password");
         settle(ui.window());

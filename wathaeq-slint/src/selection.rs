@@ -56,7 +56,7 @@ impl Span {
                 continue;
             };
             let mut first = true;
-            for range in self.shown(doc, page, &text) {
+            for range in self.shown(doc, page, text) {
                 if std::mem::take(&mut first) && !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 }
@@ -151,7 +151,7 @@ impl Session {
         };
         self.doc
             .page_text(page)
-            .is_ok_and(|text| !all.shown(&self.doc, page, &text).is_empty())
+            .is_ok_and(|text| !all.shown(&self.doc, page, text).is_empty())
     }
 
     /// Select the text of every page. No page is read for it.
