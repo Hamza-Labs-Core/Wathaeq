@@ -3,7 +3,7 @@
 //! again the next time, kept only when the person asks for that.
 
 use crate::{path_occupied, signing::own_file};
-use slint::{ComponentHandle, Weak};
+use slint::{ComponentHandle, SharedString, Weak};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wathaeq_core::write_atomic;
@@ -27,8 +27,33 @@ fn pick(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
         .pick_files();
     let tabs = Rc::clone(tabs);
     let _ = slint::spawn_local(async move {
-        for file in dialog.await.unwrap_or_default() {
-            tabs.open(file.path().to_path_buf());
+        let files = dialog.await.unwrap_or_default();
+        tabs.open_all(files.iter().map(|f| f.path().to_path_buf()).collect());
+    });
+}
+
+/// Ask for files to insert in front of page `at`, or for the merge list (-1).
+fn pick_pages(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>, range: SharedString, at: i32) {
+    let (Some(win), Some(document)) = (weak.upgrade(), tabs.path()) else {
+        return;
+    };
+    let (title, kind) = if win.get_rtl() {
+        ("اختيار ملفات لإضافتها", "ملفات PDF وصور")
+    } else {
+        ("Choose files to add", "PDF files and pictures")
+    };
+    let dialog = rfd::AsyncFileDialog::new()
+        .set_parent(&win.window().window_handle())
+        .set_title(title)
+        .add_filter(kind, &["pdf", "png", "jpg", "jpeg", "webp", "tif", "tiff"])
+        .pick_files();
+    let tabs = Rc::clone(tabs);
+    let _ = slint::spawn_local(async move {
+        let files = dialog.await.unwrap_or_default();
+        // Not every system keeps the window still while its dialog is open.
+        if tabs.path().is_some_and(|now| now == document) {
+            let files = files.iter().map(|file| file.path().to_path_buf());
+            tabs.add_files(files.collect(), &range, usize::try_from(at).ok());
         }
     });
 }
@@ -120,6 +145,9 @@ pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
     ui_compare.set_available(true);
     let (w, t) = (weak.clone(), Rc::clone(tabs));
     ui_compare.on_pick(move || pick_to_compare(&w, &t));
+    let (w, t) = (weak.clone(), Rc::clone(tabs));
+    ui.on_pick_pages(move |range, at| pick_pages(&w, &t, range, at));
+    tabs.take_drops();
     let tabs = Rc::clone(tabs);
     ui.on_pick(move || pick(&weak, &tabs));
 }

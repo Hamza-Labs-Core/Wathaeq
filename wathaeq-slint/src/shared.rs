@@ -3,6 +3,8 @@
 //! dark page are one choice for all of them, and the help window with the guide of `docs/guide`.
 
 use crate::{ViewerWindow, APP};
+#[cfg(feature = "winit")]
+use maktab_kit::drops::{Drag, Listener};
 use maktab_kit::settings::{self, Look};
 use maktab_kit::shared::{Choices, Language, Theme};
 use slint::ComponentHandle;
@@ -65,6 +67,36 @@ pub(crate) fn hand_over(dark: bool, rtl: bool) {
     });
 }
 
+/// Take the events of the native window. Slint keeps one filter for them, and a second one replaces
+/// the first. So this is the only place that sets it, and always with all of [`window_event`].
+#[cfg(feature = "winit")]
+pub(crate) fn listen(win: &ViewerWindow, dragged: impl FnMut(&ViewerWindow, Drag) + 'static) {
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+    let drops = Listener::new(win, dragged);
+    let weak = win.as_weak();
+    win.window().on_winit_window_event(move |_, event| {
+        if let Some(win) = weak.upgrade() {
+            window_event(&win, &drops, event);
+        }
+        EventResult::Propagate
+    });
+}
+
+/// What Wathaeq does with an event of the native window.
+#[cfg(feature = "winit")]
+#[doc(hidden)]
+pub fn window_event(
+    win: &ViewerWindow,
+    drops: &Listener,
+    event: &slint::winit_030::winit::event::WindowEvent,
+) {
+    // Known before the fields lose the keys to the help window.
+    if let slint::winit_030::winit::event::WindowEvent::Focused(active) = event {
+        win.global::<crate::Typing>().set_active(*active);
+    }
+    drops.hear(event);
+}
+
 /// Give a window the shared Settings and help. From here on it follows the shared choices.
 pub(crate) fn install(win: &ViewerWindow) {
     start();
@@ -76,17 +108,7 @@ pub(crate) fn install(win: &ViewerWindow) {
         },
     }
     #[cfg(feature = "winit")]
-    {
-        use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
-        let weak = win.as_weak();
-        // Known before the fields lose the keys to the help window.
-        win.window().on_winit_window_event(move |_, event| {
-            if let (WindowEvent::Focused(active), Some(win)) = (event, weak.upgrade()) {
-                win.global::<crate::Typing>().set_active(*active);
-            }
-            EventResult::Propagate
-        });
-    }
+    listen(win, |_, _| {});
     let weak = win.as_weak();
     maktab_kit::install_help! {
         ui: *win, app: APP, types: crate, guide: &GUIDE,

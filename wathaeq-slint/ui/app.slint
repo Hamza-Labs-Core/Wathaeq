@@ -26,6 +26,7 @@ import { PageLayout } from "layout.slint";
 import { ReadAloud, ReadLine, ReadLink } from "read.slint";
 import { Tabs, TabItem, TabStrip } from "tabs.slint";
 import { Numbering, Splitting } from "parts.slint";
+import { Dropping } from "drop.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import { RecoverBar, Recover, RecoverAnswer } from "recover.slint";
 import { RecentGone, GoneQuestion } from "recent.slint";
@@ -39,7 +40,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace }
 // The Settings and help windows of the Kit, and what fills them.
 export { CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
@@ -161,6 +162,10 @@ export component ViewerWindow inherits Window {
     public function forget-place() { view.forget-place(); }
 
     // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
+    // Files are dragged over this place in the window, in logical pixels.
+    public function drag-over(x: float, y: float) {
+        view.drag-over(x * 1px, y * 1px);
+    }
     public function mark-insert-inline-applied(path: string, range: string) {
         view.mark-insert-inline-applied(path, range);
     }
@@ -281,6 +286,7 @@ export component ViewerWindow inherits Window {
     in-out property <bool> single-page-mode <=> view.single-page-mode;
     in-out property <bool> sidebar-open <=> view.sidebar-open;
     in-out property <bool> password-required <=> view.password-required;
+    out property <bool> password-started: view.password-started;
     in property <string> password-error <=> view.password-error;
     in-out property <string> pending-link-url <=> view.pending-link-url;
     in property <string> pending-link-host <=> view.pending-link-host;
@@ -354,6 +360,7 @@ export component ViewerWindow inherits Window {
     callback organize-insert-blank <=> view.organize-insert-blank;
     callback organize-insert-from-file <=> view.organize-insert-from-file;
     callback organize-merge-add <=> view.organize-merge-add;
+    callback organize-add-files <=> view.organize-add-files;
     callback organize-merge-move <=> view.organize-merge-move;
     callback organize-merge-remove <=> view.organize-merge-remove;
     callback organize-merge-apply <=> view.organize-merge-apply;
@@ -383,6 +390,9 @@ export component ViewerWindow inherits Window {
     // Explicit geometry rather than a layout, so the viewer's own minimum sizes never
     // constrain the window. Ctrl+K opens the command field wherever focus is.
     keys := ChromeKeys {
+        // A click on an empty place must not take the keyboard from the viewer, which has the
+        // keys to save, find and undo.
+        focus-on-click: false;
         open-palette => { bar.open-palette(); }
 
         bar := TitleBar {
@@ -531,6 +541,7 @@ export component ViewerWindow inherits Window {
             width: root.width;
             height: max(0px, root.height - self.y);
             forward-focus: view;
+            focus-on-click: false;
             capture-key-pressed(e) => {
                 if CloseQuestion.open && e.text == Key.Escape {
                     CloseQuestion.answer(CloseAnswer.cancel);
@@ -561,6 +572,7 @@ export component ViewerWindow inherits Window {
                 standalone: true;
                 can-open: Tabs.available;
                 open-file => { Tabs.pick(); }
+                choose-files(range, at) => { Tabs.pick-pages(range, at); }
                 can-save-as: Tabs.can-save-as && root.can-save;
                 save-as => { Tabs.save-as(); }
                 width: 100%;
