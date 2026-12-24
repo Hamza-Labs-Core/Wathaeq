@@ -2832,8 +2832,18 @@ impl EditSession {
 
     pub(crate) fn save_locked(
         &self,
+        options: SaveOptions,
+        protection: Option<&Protection>,
+    ) -> Result<Vec<u8>> {
+        self.save_changed(options, protection, &mut |_| Ok(()))
+    }
+
+    /// Save after `change` had a look at everything a compact save writes.
+    pub(crate) fn save_changed(
+        &self,
         mut options: SaveOptions,
         protection: Option<&Protection>,
+        change: &mut dyn FnMut(&mut PdfBuilder) -> Result<()>,
     ) -> Result<Vec<u8>> {
         if protection.is_some() {
             options.mode = SaveMode::Compact;
@@ -2900,11 +2910,12 @@ impl EditSession {
                     return Ok(bytes);
                 }
             }
-            return view.save_locked(options, protection);
+            return view.save_changed(options, protection, change);
         }
         match options.mode {
             SaveMode::Compact => {
-                let builder = self.build_whole()?;
+                let mut builder = self.build_whole()?;
+                change(&mut builder)?;
                 match protection {
                     Some(protection) => builder.finish_protected(protection, self.limits),
                     None => builder.finish_compact(self.limits),

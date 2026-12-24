@@ -48,6 +48,12 @@ impl PartsWriter for BesideSource {
         })
     }
 
+    fn smaller(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        first_free(source, "smaller.pdf", |path| {
+            edited_copy::create_new(path, bytes)
+        })
+    }
+
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf> {
         first_free(source, "parts", |path| std::fs::create_dir(path))
     }
@@ -90,6 +96,14 @@ mod tests {
         {
             let bytes = [n as u8];
             assert_eq!(writer.redacted(&source, &bytes).unwrap(), dir.join(name));
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes);
+        }
+        for (n, name) in ["عقد 2-smaller.pdf", "عقد 2-smaller-2.pdf"]
+            .iter()
+            .enumerate()
+        {
+            let bytes = [n as u8];
+            assert_eq!(writer.smaller(&source, &bytes).unwrap(), dir.join(name));
             assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes);
         }
 

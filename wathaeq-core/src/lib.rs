@@ -43,12 +43,14 @@ pub mod search;
 pub mod sign_picture;
 pub mod security;
 mod shaping;
+mod shrink;
 pub mod signature;
 mod stand_in;
 pub mod text;
 pub mod writer;
 
 pub use shaping::ARABIC_FONT;
+pub use shrink::Smaller;
 pub use bookmarks::BookmarkMove;
 pub use compare::{Change, ChangeKind, Comparer, Comparison};
 pub use document::{Document, Metadata, PageInfo, PageLink, Rect};

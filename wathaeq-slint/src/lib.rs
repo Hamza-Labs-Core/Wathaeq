@@ -32,6 +32,7 @@ mod save_as;
 mod selection;
 mod shared;
 mod sign;
+mod smaller;
 mod tabs;
 mod writing;
 pub use data::data_folder;
@@ -2112,6 +2113,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
+    (
+        "smaller",
+        "Make a smaller copy",
+        "إنشاء نسخة أصغر",
+        "",
+        false,
+    ),
     ("save-mode", "Compact save", "حفظ مضغوط", "", true),
     (
         "rotate-pages-cw",
@@ -2226,7 +2234,7 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 9] = [
+const TAB_COMMANDS: [&str; 10] = [
     "open",
     "close-tab",
     "next-tab",
@@ -2234,6 +2242,7 @@ const TAB_COMMANDS: [&str; 9] = [
     "reopen-tabs",
     "save-as",
     "split",
+    "smaller",
     "redact",
     "compare",
 ];
@@ -4647,6 +4656,7 @@ fn sync_organizer_ui(win: &ViewerWindow, session: &Session) {
     win.set_merge_sources(Rc::new(VecModel::from(merge_labels)).into());
     win.set_dirty(session.edit.is_dirty());
     win.set_doc_encrypted(session.edit.requires_decrypt_consent());
+    smaller::sync(win, session);
     win.set_can_undo(session.edit.can_undo());
     win.set_can_redo(session.edit.can_redo());
     TabSet::changed(win);

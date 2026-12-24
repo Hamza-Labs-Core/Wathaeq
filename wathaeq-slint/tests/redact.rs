@@ -25,6 +25,9 @@ impl PartsWriter for Beside {
         std::fs::write(&path, bytes)?;
         Ok(path)
     }
+    fn smaller(&self, source: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Ok(source.into())
+    }
     fn folder(&self, _: &Path) -> std::io::Result<PathBuf> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
