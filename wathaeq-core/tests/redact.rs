@@ -1837,7 +1837,10 @@ fn a_drawing_that_is_hidden_on_one_page_and_shown_on_another_is_refused() {
                 .to_string(),
             "<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 2 >>".into(),
             page(4, "6 0 R"),
-            stream("", "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET"),
+            stream(
+                "",
+                "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET q 1 0 0 1 0 -100 cm /Fm1 Do Q",
+            ),
             FONT.into(),
             "<< /Type /OCG /Name (One) >>".into(),
             "<< /Type /OCG /Name (Two) >>".into(),
@@ -1854,7 +1857,7 @@ fn a_drawing_that_is_hidden_on_one_page_and_shown_on_another_is_refused() {
     assert!(text(&shown, 1).contains("INNER"));
     assert_eq!(
         try_redact(&shown, &marked).unwrap_err(),
-        RedactError::Unreadable(vec![1])
+        RedactError::Unreadable(vec![0, 1])
     );
     // Hidden wherever it is drawn.
     let new = redact(&base("6 0 R"), &marked);
