@@ -3,6 +3,7 @@
 mod common;
 
 use common::{click, key, on_ui_thread, picture, sample_book, settle, type_text};
+use i_slint_core::window::WindowInner;
 use slint::{
     platform::{Key, WindowEvent},
     ComponentHandle, SharedString,
@@ -31,6 +32,20 @@ fn press(ui: &ViewerWindow, with: Key, text: impl Into<SharedString>) {
     key(window, text);
     window.dispatch_event(WindowEvent::KeyReleased { text: with });
     settle(window);
+}
+
+/// What has the keyboard, for the message of a test that fails.
+fn keyboard(ui: &ViewerWindow) -> String {
+    let window = WindowInner::from_pub(ui.window());
+    let holder = window.focus_item.borrow().upgrade();
+    format!(
+        "with {:?}, a text field has it: {}, window active: {}, popups: {}, page typed: {}",
+        holder.map(|item| item.accessible_role()),
+        window.text_input_focused(),
+        window.active(),
+        window.active_popups().len(),
+        ui.global::<Places>().get_typing(),
+    )
 }
 
 /// Type a page into the toolbar. True when the pages went there.
@@ -96,17 +111,25 @@ fn the_pages_have_the_keyboard_when_the_field_closes_by_itself() {
                 .dispatch_event(WindowEvent::WindowActiveChanged(active));
             settle(ui.window());
         }
-        assert!(!ui.global::<Places>().get_typing());
+        let state = keyboard(&ui);
+        assert!(!ui.global::<Places>().get_typing(), "{state}");
         key(ui.window(), Key::End);
         settle(ui.window());
-        assert_eq!(ui.get_current_page(), 6);
+        assert_eq!(ui.get_current_page(), 6, "{state}");
         // Something else took the keyboard, and keeps it.
         run(&ui, "go-to-page");
         run(&ui, "find");
-        assert!(!ui.global::<Places>().get_typing());
-        key(ui.window(), Key::Home);
+        let state = keyboard(&ui);
+        assert!(!ui.global::<Places>().get_typing(), "{state}");
+        // Home and End say nothing here: on macOS they go through the pages from a field too.
+        assert!(
+            WindowInner::from_pub(ui.window()).text_input_focused(),
+            "{state}"
+        );
+        // The pages would go to the one before.
+        key(ui.window(), Key::PageUp);
         settle(ui.window());
-        assert_eq!(ui.get_current_page(), 6);
+        assert_eq!(ui.get_current_page(), 6, "{state}");
         ui.hide().unwrap();
     });
 }

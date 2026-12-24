@@ -582,6 +582,61 @@ fn screenshots() {
     }
 }
 
+/// Many small shapes within one frame that has very many corners.
+#[cfg(feature = "test-probe")]
+fn crowded(shapes: usize, corners: usize) -> Vec<u8> {
+    let mut c = Content::new();
+    c.save_state();
+    for i in 0..corners {
+        let angle = i as f32 / corners as f32 * std::f32::consts::TAU;
+        let far = 295. + (i % 2) as f32;
+        let (x, y) = (306. + far * angle.cos(), 396. + far * angle.sin());
+        if i == 0 {
+            c.move_to(x, y);
+        } else {
+            c.line_to(x, y);
+        }
+    }
+    c.close_path().clip_nonzero().end_path();
+    for i in 0..shapes {
+        let (x, y) = (110. + (i * 7 % 380) as f32, 210. + (i * 13 % 370) as f32);
+        c.set_fill_rgb(0.05, 0.36, 0.4)
+            .move_to(x, y)
+            .line_to(x + 14., y)
+            .line_to(x + 7., y + 12.)
+            .close_path()
+            .fill_nonzero();
+    }
+    c.restore_state();
+    let mut pdf = Pdf::new();
+    let [root, pages, page, stream] = [1, 2, 3, 4].map(Ref::new);
+    pdf.catalog(root).pages(pages);
+    pdf.pages(pages).kids([page]).count(1);
+    pdf.page(page)
+        .parent(pages)
+        .media_box(Rect::new(0., 0., 612., 792.))
+        .contents(stream);
+    pdf.stream(stream, &c.finish());
+    pdf.finish()
+}
+
+/// The colours of such a page come within a moment, or it stays white.
+#[cfg(feature = "test-probe")]
+#[test]
+#[ignore = "release benchmark run separately from the website snapshots"]
+fn cold_raster_timing_of_a_crowded_page() {
+    for (shapes, corners, dark) in [(1500, 1000, true), (6000, 20_000, false)] {
+        let mut doc = Session::open(crowded(shapes, corners)).unwrap();
+        doc.set_reading_paper(1);
+        let page = doc.raster_sync(0, 1., false).unwrap();
+        let [render, _, map] = wathaeq_slint::last_raster_stages();
+        println!("{shapes} shapes in a frame of {corners} corners: render {render:?}, map {map:?}");
+        let corner = page.to_rgba8().unwrap().as_bytes()[..3].to_vec();
+        assert_eq!(corner != [255; 3], dark, "{shapes}: {corner:?}");
+        assert!(map < Duration::from_millis(1500), "{shapes}: {map:?}");
+    }
+}
+
 #[cfg(feature = "test-probe")]
 #[test]
 fn cached_repaints_skip_mapping() {

@@ -31,7 +31,7 @@ In the dark theme, pages open on a dark page.
 
 The same choice is in Settings, for all Maktab apps that use the shared Settings. Only **Apply to all pages** is for this window. Some pages with gradients or transparency stay white.
 
-Light areas on the page turn dark, also when the whole page has a light colour of its own. Dark areas with light text on them stay as they are, with a thin line around them where they would hardly show, and highlights stay bright. QR codes and barcodes keep their real colours, so a phone can read them from the screen. A page that is a photo, a scan or a colour gradient keeps its real look.
+Light areas on the page turn dark, also when the whole page has a light colour of its own. Dark areas with light text on them keep their colour, with a thin line around them where they would hardly show. A medium colour with text on it, such as blue or red, gets darker, so that the text can be read. Highlights stay bright, but a tall light band across the whole page turns dark like the paper. Most QR codes and barcodes keep their real colours, so a phone can read them from the screen. If a code turned dark, click **White page**. A page that is a photo, a scan or a colour gradient keeps its real look.
 
 The dark page is for the screen only. Your files do not change.
 
