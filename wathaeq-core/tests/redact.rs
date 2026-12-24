@@ -2470,68 +2470,107 @@ fn beside(others: &[String], more: &[String]) -> Vec<u8> {
     pdf(&objects)
 }
 
-/// What is too large to be read is not taken for empty, on whatever page it is and whatever it
-/// says that it is.
-#[test]
-fn a_file_with_something_too_large_is_refused() {
-    const PICTURE: &str = "/Type /XObject /Subtype /Image /Width 1 /Height 1";
-    const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 9 9]";
-    let page = |entries: &str| entries.to_string();
-    let elsewhere = heavy(&format!("{FORM} /F (other.pdf)"));
-    let cases = [
-        ("contents", page("/Contents 7 0 R"), heavy("")),
+const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 9 9]";
+const DOT: &str = "/Type /XObject /Subtype /Image /Width 1 /Height 1";
+
+/// What can be too large in the lists of a page: what it is, the lists, the content that uses it,
+/// and the object itself, which has number 7.
+fn large_parts() -> Vec<(&'static str, &'static str, &'static str, String)> {
+    vec![
         (
             "a drawing",
-            page("/Resources << /XObject << /Big 7 0 R >> >>"),
+            "/Resources << /XObject << /Big 7 0 R >> >>",
+            "/Big Do",
             heavy(FORM),
         ),
         (
             "a drawing named like an attached file",
-            page("/Resources << /XObject << /EF 7 0 R >> >>"),
+            "/Resources << /XObject << /EF 7 0 R >> >>",
+            "/EF Do",
             heavy(FORM),
         ),
         (
             "a drawing that says it is in another file",
-            page("/Resources << /XObject << /Big 7 0 R >> >>"),
-            elsewhere,
-        ),
-        (
-            "the look of a comment",
-            page(
-                "/Annots [<< /Type /Annot /Subtype /Stamp /Rect [9 9 50 50] \
-                 /AP << /N << /On 7 0 R >> >> >>]",
-            ),
-            heavy(PICTURE),
+            "/Resources << /XObject << /Big 7 0 R >> >>",
+            "/Big Do",
+            heavy(&format!("{FORM} /F (other.pdf)")),
         ),
         (
             "a font that calls itself a picture",
-            page(
-                "/Resources << /Font << /XObject << /Type /Font /Subtype /TrueType \
-                 /BaseFont /Big /FontDescriptor << /Type /FontDescriptor /FontName /Big \
-                 /Flags 4 /FontFile2 7 0 R >> >> >> >>",
-            ),
-            heavy(PICTURE),
+            "/Resources << /Font << /XObject << /Type /Font /Subtype /TrueType \
+             /BaseFont /Big /FontDescriptor << /Type /FontDescriptor /FontName /Big \
+             /Flags 4 /FontFile2 7 0 R >> >> >> >>",
+            "BT /XObject 9 Tf 40 100 Td (a) Tj ET",
+            heavy(DOT),
         ),
         (
             "the table of a font",
-            page(
-                "/Resources << /Font << /F2 << /Type /Font /Subtype /Type1 /BaseFont /Courier \
-                 /ToUnicode 7 0 R >> >> >>",
-            ),
-            heavy(PICTURE),
+            "/Resources << /Font << /F2 << /Type /Font /Subtype /Type1 /BaseFont /Courier \
+             /ToUnicode 7 0 R >> >> >>",
+            "BT /F2 9 Tf 40 100 Td (a) Tj ET",
+            heavy(DOT),
+        ),
+    ]
+}
+
+fn is_too_large(came: Result<Redacted, RedactError>, what: &str) {
+    assert_eq!(came.err(), Some(RedactError::TooLarge), "{what}");
+}
+
+/// What is too large to be read is not taken for empty, on whatever page it is and whatever it
+/// says that it is.
+#[test]
+fn a_file_with_something_too_large_is_refused() {
+    let mut cases = vec![
+        ("contents", "/Contents 7 0 R".to_string(), vec![heavy("")]),
+        (
+            "the look of a comment",
+            "/Annots [<< /Type /Annot /Subtype /Stamp /Rect [9 9 50 50] \
+             /AP << /N << /On 7 0 R >> >> >>]"
+                .into(),
+            vec![heavy(DOT)],
         ),
     ];
-    for (what, other, large) in cases {
-        let base = beside(&[other], &[large]);
-        let came = try_redact(&base, &[letters(0, 6, 91.0)]);
-        assert_eq!(came.unwrap_err(), RedactError::TooLarge, "{what}");
+    for (what, lists, used, large) in large_parts() {
+        let page = format!("/Contents 8 0 R {lists}");
+        cases.push((what, page, vec![large, stream("", used)]));
+    }
+    for (what, page, more) in cases {
+        let base = beside(&[page], &more);
+        is_too_large(try_redact(&base, &[letters(0, 6, 91.0)]), what);
         // The person cannot get past it by making the page a picture either.
         let options = RedactOptions {
             pictures: [0, 1].into(),
             ..RedactOptions::default()
         };
-        let came = with(&base, &[letters(0, 6, 91.0)], &options);
-        assert_eq!(came.unwrap_err(), RedactError::TooLarge, "{what}");
+        is_too_large(with(&base, &[letters(0, 6, 91.0)], &options), what);
+    }
+}
+
+/// The same parts are no reason to refuse a file where no page uses them. Black-out never works on
+/// the file itself: it first writes a copy with only what the pages use, and everything that it
+/// reads and that is in the new file comes from there. So what is not read is not kept either, and
+/// nobody believes that something is gone that is still in the file.
+#[test]
+fn what_no_page_uses_is_left_out_and_not_refused() {
+    const MOST: usize = 1 << 20;
+    for (what, lists, _, large) in large_parts() {
+        for (page, more) in [
+            (lists.to_string(), vec![large.clone()]),
+            (
+                format!("/Contents 8 0 R {lists}"),
+                vec![large, stream("", "0 0 9 9 re f")],
+            ),
+        ] {
+            let base = beside(&[page], &more);
+            assert!(inside(&base).len() > MOST, "{what}: it is there before");
+            let new = try_redact(&base, &[letters(0, 6, 91.0)]);
+            let new = new.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert_eq!(new.counts.letters, 6, "{what}");
+            assert!(!has(&new.bytes, "SECRET"), "{what}");
+            // All that is in the new file, unpacked.
+            assert!(inside(&new.bytes).len() < MOST, "{what}: it is still there");
+        }
     }
 }
 
@@ -2569,7 +2608,7 @@ fn a_font_with_a_full_letter_table_is_no_reason_to_refuse() {
         let small = ascii85(&miniz_oxide::deflate::compress_to_vec_zlib(table, 9));
         let most = Limits::standalone().max_stream_expansion_ratio;
         assert!(small.len() * most < table.len(), "{}", small.len());
-        let page = "/Resources << /Font << /F2 7 0 R >> >>";
+        let page = "/Contents 10 0 R /Resources << /Font << /F2 7 0 R >> >>";
         let more = [
             "<< /Type /Font /Subtype /Type0 /BaseFont /Mixed /Encoding /Identity-H \
              /DescendantFonts [8 0 R] >>"
@@ -2578,6 +2617,8 @@ fn a_font_with_a_full_letter_table_is_no_reason_to_refuse() {
              /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"
                 .into(),
             stream("/Filter [/ASCII85Decode /FlateDecode]", &small),
+            // A font that no page uses would not be looked at.
+            stream("", "BT /F2 12 Tf 40 100 Td <0041> Tj ET"),
         ];
         try_redact(&beside(&[page.into()], &more), &[letters(0, 6, 91.0)])
     };
@@ -2586,7 +2627,7 @@ fn a_font_with_a_full_letter_table_is_no_reason_to_refuse() {
     assert!(!has(&new.bytes, "SECRET"));
     // No font needs more than that.
     table.push(0);
-    assert_eq!(try_with(&table).unwrap_err(), RedactError::TooLarge);
+    is_too_large(try_with(&table), "one byte more");
 }
 
 /// The structure of a document names its pictures too, but not everything that it names is one.
@@ -2618,7 +2659,7 @@ fn a_blank_scan_may_be_named_by_the_structure() {
     assert_eq!(new.counts.letters, 6);
     assert!(!has(&new.bytes, "SECRET"));
     let came = try_redact(&base(heavy("/Type /Other")), &[letters(0, 6, 91.0)]);
-    assert_eq!(came.unwrap_err(), RedactError::TooLarge);
+    is_too_large(came, "not a picture");
 }
 
 fn tight(bytes: &[u8], areas: &[RedactArea], limits: Limits) -> Result<Redacted, RedactError> {

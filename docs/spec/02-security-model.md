@@ -47,6 +47,8 @@ Rendering may leave out what is over a limit and say so. Black-out may not: a pa
 - one page has more content than the limit of a stream, or all pages or all streams together have more than the total limit plus `20×` the size of the file.
 - a page or drawing has more letters than the limit of drawing ops, or more than `8×` as many values.
 
+This is measured on the copy that black-out writes first and then works on, not on the original. That copy has only what the pages use from their lists, so an unused drawing or font is neither read nor in the new file, however large it is. When the content of a page cannot be read, all of its lists are copied and measured.
+
 Every later read has the same limits, and a page that is over them then is refused as unreadable.
 
 ### Partial-Render Transparency (`Rendered::partial`)
