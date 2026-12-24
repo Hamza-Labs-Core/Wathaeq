@@ -256,6 +256,99 @@ fn turning_the_view_puts_the_words_on_the_page_or_keeps_the_field_in_its_place()
 }
 
 #[test]
+fn a_page_with_words_that_cannot_be_typed_yet_is_not_taken_away() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        ui.invoke_organize_insert_blank();
+        settle(ui.window());
+        let pages = ui.get_pages();
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(pages - 1, 100., 100.);
+        typing.set_draft("Kept 漢".into());
+        ui.invoke_organize_delete_page(pages - 1);
+        settle(ui.window());
+        assert_eq!(ui.get_pages(), pages);
+        assert!(typing.get_open() && typing.get_page() < ui.get_pages());
+        ui.invoke_organize_delete_page(0);
+        assert_eq!(ui.get_pages(), pages);
+        typing.set_draft("Kept".into());
+        ui.invoke_organize_save(false, false);
+        assert!(!typing.get_open() && saved.borrow().len() == 1);
+    });
+}
+
+#[test]
+fn no_command_changes_the_pages_under_words_that_cannot_be_typed_yet() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        let before = ui.get_pages();
+        ui.invoke_organize_insert_blank();
+        settle(ui.window());
+        let pages = ui.get_pages();
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(0, 100., 100.);
+        typing.set_draft("Kept 漢".into());
+        type Command = (&'static str, fn(&ViewerWindow));
+        let commands: [Command; 15] = [
+            ("rotate", |ui| ui.invoke_organize_rotate(90)),
+            ("rotate one", |ui| ui.invoke_organize_rotate_page(0, 90)),
+            ("move", |ui| ui.invoke_organize_move(1)),
+            ("move back", |ui| ui.invoke_organize_move(-1)),
+            ("drag", |ui| ui.invoke_organize_drag_move(0, 1)),
+            ("delete", |ui| ui.invoke_organize_delete()),
+            ("delete one", |ui| ui.invoke_organize_delete_page(0)),
+            ("insert", |ui| ui.invoke_organize_insert_blank()),
+            ("insert a file", |ui| {
+                let sample = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../docs/samples/agreement-en.pdf"
+                );
+                ui.invoke_organize_insert_from_file(sample.into(), "".into(), 0);
+            }),
+            ("merge", |ui| ui.invoke_organize_merge_apply()),
+            ("crop", |ui| ui.invoke_organize_crop_margins(10.)),
+            ("crop to a box", |ui| {
+                ui.invoke_organize_crop_rect(10., 10., 10., 10.)
+            }),
+            ("undo", |ui| ui.invoke_organize_undo()),
+            ("redo", |ui| ui.invoke_organize_redo()),
+            ("organize", |ui| ui.invoke_run_command("organize".into())),
+        ];
+        for (name, command) in commands {
+            ui.set_error_text("".into());
+            command(&ui);
+            settle(ui.window());
+            assert!(ui.get_error_text().contains("漢"), "{name}");
+            assert_eq!(ui.get_pages(), pages, "{name}");
+            assert!(typing.get_open() && typing.get_page() == 0, "{name}");
+            assert_eq!(typing.get_draft(), "Kept 漢", "{name}");
+            assert!(find(ui.window(), FIELD).is_some(), "{name}");
+        }
+
+        // The first Escape says why, the second one leaves the words out.
+        ui.set_error_text("".into());
+        key(ui.window(), Key::Escape);
+        assert!(typing.get_open());
+        assert!(ui
+            .get_error_text()
+            .ends_with("Press Esc again to leave without it."));
+        // Other words are tried again.
+        type_text(ui.window(), "漢");
+        key(ui.window(), Key::Escape);
+        assert!(typing.get_open());
+        key(ui.window(), Key::Escape);
+        settle(ui.window());
+        assert!(!typing.get_open() && ui.get_error_text().is_empty());
+
+        // None of the commands did anything: the blank page is the only change.
+        ui.invoke_organize_undo();
+        settle(ui.window());
+        assert_eq!(ui.get_pages(), before);
+        assert!(!ui.get_dirty() && saved.borrow().is_empty());
+    });
+}
+
+#[test]
 fn blacking_out_begins_after_the_typed_words_are_on_the_page() {
     on_ui_thread(|| {
         let folder = std::env::temp_dir().join(format!("wathaeq-type-{}", std::process::id()));
