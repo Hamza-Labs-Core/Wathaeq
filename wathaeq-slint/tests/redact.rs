@@ -623,13 +623,16 @@ fn removed_marks_are_said_once_more_before_the_file_is_made() {
 #[test]
 fn marks_on_a_header_go_when_the_header_moves() {
     on_ui_thread(|| {
-        let bytes = sample(false);
+        // Nothing is printed in the corner that the header moves to. Letters on top of others are
+        // read mixed up, and then no search finds the header.
+        let bytes = sample_form::after(false, 0, 1);
         let (ui, _tabs, folder) = window("header", false, &bytes);
         let red = ui.global::<Redacting>();
         let numbers = ui.global::<Numbering>();
         let find_all = || {
             ui.set_status("".into());
             search(&ui, "Smith");
+            assert!(ui.get_status().contains('2'), "{}", ui.get_status());
             red.invoke_mark_found();
             settle(ui.window());
         };
@@ -658,8 +661,10 @@ fn marks_on_a_header_go_when_the_header_moves() {
         red.invoke_answer_lost(true);
         finish(&ui);
         let new = open(std::fs::read(folder.0.join("new.pdf")).unwrap());
-        let text = &new.page_text(0).unwrap().text;
-        assert!(text.contains("Client") && !text.contains("Smith"), "{text}");
+        for page in [0, 1] {
+            let text = &new.page_text(page).unwrap().text;
+            assert!(text.contains("Client") && !text.contains("Smith"), "{text}");
+        }
         let _ = ui.hide();
     });
 }
