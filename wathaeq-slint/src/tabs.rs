@@ -394,6 +394,22 @@ impl TabSet {
 
     /// Open a file in a tab of its own, or show the tab it is already open in.
     pub fn open(self: &Rc<Self>, path: PathBuf) {
+        self.open_or(path, |win, path, err, chosen| {
+            let err = crate::files::not_a_document(path, err, win.get_rtl());
+            // Another file shows by now.
+            let named = || crate::files::about(path, &err);
+            let said = if chosen { err.clone() } else { named() };
+            win.set_error_text(said.into());
+        });
+    }
+
+    /// The same, and `failed` hears why a file cannot be read and whether the user still waits
+    /// for it.
+    pub(crate) fn open_or(
+        self: &Rc<Self>,
+        path: PathBuf,
+        failed: impl FnOnce(&ViewerWindow, &Path, String, bool) + 'static,
+    ) {
         if self.free_window().is_none() {
             return;
         }
@@ -403,12 +419,12 @@ impl TabSet {
         let asked = path.clone();
         self.when_answered(&asked, move |set, answer, chosen| {
             let opened = if chosen {
-                set.open_found(path, answer)
+                set.open_found(path.clone(), answer)
             } else {
-                set.add_late(path, answer)
+                set.add_late(path.clone(), answer)
             };
             if let (Err(err), Some(win)) = (opened, set.weak.upgrade()) {
-                win.set_error_text(err.into());
+                failed(&win, &path, err, chosen);
             }
         });
     }
@@ -431,7 +447,7 @@ impl TabSet {
     /// read once it is chosen.
     fn add_late(&self, path: PathBuf, answer: Answer) -> Result<(), String> {
         if let Some(problem) = answer.problem {
-            return Err(format!("\u{2068}{}\u{2069}: {problem}", name(&path)));
+            return Err(problem);
         }
         self.say_opened(&path, answer.real.as_deref());
         self.binding.opened_by_hand(&path);

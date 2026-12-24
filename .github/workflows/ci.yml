@@ -32,7 +32,40 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -j 4
+      # Another program offers real files, and the pointer of the system drags them over the window.
+      - name: Drag files from another program onto the window
+        timeout-minutes: 10
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          # The log of the job comes when all of it is over, this one with the pictures.
+          mkdir -p "$RUNNER_TEMP/drag"
+          exec > >(tee "$RUNNER_TEMP/drag/log.txt") 2>&1
+          case "$RUNNER_OS" in
+            Windows)
+              python -m pip install -q pillow==13.0.0
+              python .github/drag/drag.py "target/release/wathaeq.exe" "$RUNNER_TEMP/drag" ;;
+            macOS)
+              python3 -m venv "$RUNNER_TEMP/drag-python"
+              "$RUNNER_TEMP/drag-python/bin/pip" install -q pillow==13.0.0 pyobjc-framework-Cocoa==13.1 \
+                pyobjc-framework-Quartz==13.1 pyobjc-framework-ApplicationServices==13.1
+              "$RUNNER_TEMP/drag-python/bin/python" .github/drag/drag.py "target/release/wathaeq" "$RUNNER_TEMP/drag" ;;
+            Linux)
+              sudo apt-get install -y xvfb openbox xdotool imagemagick dbus python3-pil python3-gi gir1.2-gtk-3.0 \
+                libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+              env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" bash -c '
+                openbox & sleep 2
+                /usr/bin/python3 .github/drag/drag.py "target/release/wathaeq" "$RUNNER_TEMP/drag"' ;;
+          esac
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: drag-${{ runner.os }}
+          path: ${{ runner.temp }}/drag
+          if-no-files-found: warn
       - run: cargo test --release --locked -j 4 --no-fail-fast
+        if: ${{ !cancelled() }}
       - name: Compare cold white and Graphite renders
         if: ${{ !cancelled() }}
         env:
@@ -176,7 +209,7 @@ jobs:
       # The same check as in the release, with the Kit of release.yml.
       - name: Every library in the app has its license text
         if: ${{ !cancelled() }}
-        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.30
+        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.32
         with:
           package: wathaeq
           title: Wathaeq
