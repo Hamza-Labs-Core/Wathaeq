@@ -25,7 +25,7 @@ pub(super) fn write(font: &str, letters: &[Drawn], cid: bool) -> Option<Vec<u8>>
     if last == 0 || last == u16::MAX {
         return None;
     }
-    let mut programs = vec![vec![number(0.0)?, vec![14]].concat()];
+    let mut programs = vec![[number(0.0)?, vec![14]].concat()];
     for letter in letters {
         programs.push(program(letter)?);
     }
@@ -159,7 +159,7 @@ fn integer(out: &mut Vec<u8>, value: i32) {
 /// A number in the program of a letter.
 fn number(value: f64) -> Option<Vec<u8>> {
     let fixed = (value * 65536.0).round();
-    if !(fixed.abs() < 2_147_483_000.0) {
+    if fixed.is_nan() || fixed.abs() >= 2_147_483_000.0 {
         return None;
     }
     let fixed = fixed as i32;

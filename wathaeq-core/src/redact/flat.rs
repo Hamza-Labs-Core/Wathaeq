@@ -54,7 +54,7 @@ impl Change<'_> {
         if across == 0 || down == 0 || rgba.len() != across * down * 4 {
             return Err(unsure);
         }
-        for dot in rgba.chunks_exact_mut(4) {
+        for dot in rgba.as_chunks_mut::<4>().0 {
             let over = u32::from(dot[3]);
             for c in &mut dot[..3] {
                 *c = ((u32::from(*c) * over + 255 * (255 - over)) / 255) as u8;
@@ -72,14 +72,19 @@ impl Change<'_> {
             let y0 = to(f64::from(r.y).floor(), h, down).floor() as usize;
             let y1 = to(f64::from(r.y + r.h).ceil(), h, down).ceil() as usize;
             for y in y0..y1 {
-                for dot in rgba[(y * across + x0) * 4..(y * across + x1) * 4].chunks_exact_mut(4) {
+                for dot in rgba[(y * across + x0) * 4..(y * across + x1) * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                {
                     dot[..3].fill(0);
                 }
             }
         }
         let jpeg = encode_jpeg(picture.width, picture.height, &rgba, 90)?;
         let pixels: Vec<u8> = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         // Plain text and lines are small enough without any loss.
