@@ -18,8 +18,8 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::drives::{silence, stick};
 use wathaeq_slint::{
-    Attached, Bookmarks, CloseQuestion, Comparing, DriveAnswer, Dropping, Forms, Markup,
-    Protecting, RecentFiles, TabSet, Tabs, Typing, ViewerWindow, Waiting, Writing,
+    Attached, Bookmarks, CloseAnswer, CloseQuestion, Comparing, DriveAnswer, Dropping, Forms,
+    Markup, Protecting, RecentFiles, TabSet, Tabs, Typing, ViewerWindow, Waiting, Writing,
 };
 
 struct Folder(PathBuf);
@@ -736,6 +736,12 @@ fn a_selected_page_stays_selected_when_others_come() {
         ui.invoke_organize_undo();
         settle(ui.window());
         assert_eq!(selected(&ui), [1]);
+        ui.invoke_organize_redo();
+        settle(ui.window());
+        assert_eq!((ui.get_pages(), selected(&ui)), (4, vec![2]));
+        ui.invoke_organize_undo();
+        settle(ui.window());
+        assert_eq!(selected(&ui), [1]);
         // Files that come at once do the same.
         tabs.add_files(vec![slow.clone()], "", Some(0));
         settle(ui.window());
@@ -760,6 +766,185 @@ fn a_selected_page_stays_selected_when_others_come() {
         ui.window()
             .dispatch_event(WindowEvent::PointerReleased { position, button });
         wait_until("page after the drag", || ui.get_pages() == 4);
+    });
+}
+
+/// The native events of the pointer, which reach the window before anything in it.
+#[cfg(feature = "winit")]
+struct Pointer<'a>(&'a ViewerWindow, maktab_kit::drops::Listener);
+
+#[cfg(feature = "winit")]
+impl<'a> Pointer<'a> {
+    fn new(ui: &'a ViewerWindow) -> Self {
+        Self(ui, maktab_kit::drops::Listener::new(ui, |_, _| {}))
+    }
+
+    fn hear(&self, event: slint::winit_030::winit::event::WindowEvent) {
+        wathaeq_slint::window_event(self.0, &self.1, &event);
+    }
+
+    fn go(&self, position: LogicalPosition) {
+        use slint::winit_030::winit::{dpi, event};
+        let to = dpi::LogicalPosition::new(position.x, position.y);
+        self.hear(event::WindowEvent::CursorMoved {
+            device_id: event::DeviceId::dummy(),
+            position: to.to_physical(f64::from(self.0.window().scale_factor())),
+        });
+        let moved = WindowEvent::PointerMoved { position };
+        self.0.window().dispatch_event(moved);
+    }
+
+    fn button(&self, position: LogicalPosition, right: bool, down: bool) {
+        use slint::platform::PointerEventButton;
+        use slint::winit_030::winit::event;
+        self.hear(event::WindowEvent::MouseInput {
+            device_id: event::DeviceId::dummy(),
+            state: if down {
+                event::ElementState::Pressed
+            } else {
+                event::ElementState::Released
+            },
+            button: if right {
+                event::MouseButton::Right
+            } else {
+                event::MouseButton::Left
+            },
+        });
+        let button = if right {
+            PointerEventButton::Right
+        } else {
+            PointerEventButton::Left
+        };
+        self.0.window().dispatch_event(if down {
+            WindowEvent::PointerPressed { position, button }
+        } else {
+            WindowEvent::PointerReleased { position, button }
+        });
+    }
+}
+
+#[cfg(feature = "winit")]
+#[test]
+fn pages_wait_as_long_as_the_left_button_is_down_and_no_longer() {
+    on_ui_thread(|| {
+        let folder = Folder::new("button");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = folder.pdf("far/a.pdf", &["slow"]);
+        let (ui, tabs) = grid(&folder, false, &["page"; 30]);
+        let pointer = Pointer::new(&ui);
+        let late = || {
+            let gone = silence(&far);
+            tabs.add_files(vec![slow.clone()], "", Some(0));
+            gone
+        };
+        let stays = |pages: i32| {
+            pass(600);
+            assert_eq!(ui.get_pages(), pages);
+            assert!(waiting(&ui).contains("ready"));
+        };
+
+        // On the buttons of a card, which are not part of the card itself.
+        for name in ["Rotate page 2 90° CW", "Select page 2"] {
+            let (x, y) = find(ui.window(), name).unwrap();
+            let at = LogicalPosition::new(x, y);
+            let gone = late();
+            pointer.go(at);
+            pointer.button(at, false, true);
+            drop(gone);
+            stays(30);
+            // Away from the button, so that nothing is clicked.
+            let gap = before(&ui, 2);
+            pointer.go(gap);
+            pointer.button(gap, false, false);
+            wait_until("page after the button", || ui.get_pages() == 31);
+            assert_eq!(ui.get_error_text(), "");
+            ui.invoke_organize_undo();
+            settle(ui.window());
+        }
+
+        // Another button changes nothing about the left one.
+        ui.set_organize_mode(false);
+        settle(ui.window());
+        let held = || ui.global::<Waiting>().get_held();
+        let mut places = (0..20).map(|i| LogicalPosition::new(750., 250. + 20. * i as f32));
+        let on_page = places.find(|at| {
+            pointer.button(*at, false, true);
+            let on_page = held();
+            pointer.button(*at, false, false);
+            on_page
+        });
+        let at = on_page.unwrap();
+        assert!(!held());
+        let gone = late();
+        pointer.go(at);
+        pointer.button(at, false, true);
+        pointer.button(at, true, true);
+        pointer.button(at, true, false);
+        drop(gone);
+        stays(30);
+        pointer.button(at, false, false);
+        wait_until("page after the left button", || ui.get_pages() == 31);
+        ui.invoke_organize_undo();
+        settle(ui.window());
+
+        // The pressed page is far away when the button goes up.
+        ui.set_scroll_y(0.);
+        settle(ui.window());
+        pointer.button(at, false, true);
+        assert!(held());
+        let gone = late();
+        ui.set_scroll_y(-9000.);
+        settle(ui.window());
+        drop(gone);
+        stays(30);
+        pointer.button(at, false, false);
+        wait_until("page after the scroll", || ui.get_pages() == 31);
+        ui.invoke_organize_undo();
+        settle(ui.window());
+
+        // Or its card is deleted.
+        ui.set_organize_mode(true);
+        settle(ui.window());
+        let gap = before(&ui, 1);
+        let card = LogicalPosition::new(gap.x + 94., gap.y + 60.);
+        pointer.go(card);
+        pointer.button(card, false, true);
+        ui.invoke_organize_delete_page(0);
+        settle(ui.window());
+        pointer.button(card, false, false);
+        drop(late());
+        wait_until("page after the deleted one", || ui.get_pages() == 30);
+    });
+}
+
+#[test]
+fn closing_with_files_on_the_way_says_that_they_will_be_missing() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let folder = Folder::new(if rtl { "leave-ar" } else { "leave" });
+            let far = folder.0.join("far");
+            std::fs::create_dir(&far).unwrap();
+            let slow = folder.pdf("far/a.pdf", &["slow"]);
+            let (ui, tabs) = grid(&folder, rtl, &["one", "two"]);
+            ui.invoke_organize_rotate_page(0, 90);
+            let line = if rtl { "قيد الانتظار" } else { "still to come" };
+            let question = ui.global::<CloseQuestion>();
+            let ask = || {
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                settle(ui.window());
+                assert!(question.get_open());
+                question.get_text().contains(line)
+            };
+            assert!(!ask());
+            question.invoke_answer(CloseAnswer::Cancel);
+            let gone = silence(&far);
+            tabs.add_files(vec![slow], "", Some(0));
+            assert!(ask());
+            question.invoke_answer(CloseAnswer::Cancel);
+            ui.global::<Waiting>().invoke_cancel();
+            drop(gone);
+        }
     });
 }
 

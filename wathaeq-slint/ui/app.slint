@@ -164,6 +164,10 @@ export component ViewerWindow inherits Window {
     public function forget-place() { view.forget-place(); }
 
     // Mark inline organizer fields clean ONLY after the corresponding Rust callback succeeds.
+    // Whether this place of the window is in the page grid, in logical pixels.
+    public pure function in-grid(x: float, y: float) -> bool {
+        return view.in-grid(x * 1px, y * 1px);
+    }
     // Files are dragged over this place in the window, in logical pixels.
     public function drag-over(x: float, y: float) {
         view.drag-over(x * 1px, y * 1px);

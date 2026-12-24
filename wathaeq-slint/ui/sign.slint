@@ -330,11 +330,7 @@ component Corner inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.across == root.down ? nwse-resize : nesw-resize;
         pointer-event(e) => {
-            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
-                Waiting.held = true;
-            } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
-                Waiting.held = false;
-            }
+            Waiting.pointer(e.button, e.kind);
             if e.button == PointerEventButton.left {
                 if e.kind == PointerEventKind.down { root.start(); }
                 else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel { root.drop(); }
@@ -507,11 +503,7 @@ export component SignFrame inherits Rectangle {
                 enabled: root.enabled;
                 mouse-cursor: move;
                 pointer-event(e) => {
-                    if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
-                        Waiting.held = true;
-                    } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
-                        Waiting.held = false;
-                    }
+                    Waiting.pointer(e.button, e.kind);
                     if e.button == PointerEventButton.left {
                         if e.kind == PointerEventKind.down {
                             keys.focus();

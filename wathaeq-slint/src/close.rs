@@ -104,7 +104,18 @@ impl CloseGuard {
         };
         show(&ui);
         let question = ui.global::<CloseQuestion>();
-        question.set_warning(ui.invoke_save_warning());
+        let mut warning = ui.invoke_save_warning();
+        if !ui.global::<Tabs>().get_closing_tab() && crate::waiting::has_files(&ui) {
+            if !warning.is_empty() {
+                warning.push_str(" ");
+            }
+            warning.push_str(if ui.get_rtl() {
+                "ولن تُضاف الملفات التي ما زالت قيد الانتظار."
+            } else {
+                "Files that are still to come will not be added."
+            });
+        }
+        question.set_warning(warning);
         question.set_open(true);
     }
 

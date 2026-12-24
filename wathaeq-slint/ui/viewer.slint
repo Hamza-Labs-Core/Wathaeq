@@ -839,6 +839,14 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    // Whether this place of the window is in the page grid.
+    public pure function in-grid(x: length, y: length) -> bool {
+        let across = x - area.absolute-position.x - (root.rtl ? root.inspector-w : 0px);
+        let down = y - area.absolute-position.y;
+        return root.organize-mode && !Comparing.open && across >= 0 && across <= area.width - root.inspector-w
+            && down >= 0 && down <= area.height;
+    }
+
     // Files are dragged over this place in the window. In the page grid they go between two pages,
     // and near its upper and lower edge it scrolls.
     public function drag-over(x: length, y: length) {
@@ -1979,11 +1987,7 @@ export component WathaeqViewer inherits Rectangle {
                             property <length> down-x: 0px;
                             property <length> down-y: 0px;
                             pointer-event(e) => {
-                                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
-                                    Waiting.held = true;
-                                } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
-                                    Waiting.held = false;
-                                }
+                                Waiting.pointer(e.button, e.kind);
                                 if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
                                     keys.focus();
                                     Forms.menu = false;
@@ -2581,11 +2585,7 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
                             pointer-event(e) => {
-                                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
-                                    Waiting.held = true;
-                                } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
-                                    Waiting.held = false;
-                                }
+                                Waiting.pointer(e.button, e.kind);
                                 if root.update-installing { return; }
                                 if e.kind == PointerEventKind.down {
                                     self.dragging = false;

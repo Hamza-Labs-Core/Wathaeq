@@ -7,6 +7,7 @@ Open several PDF files in one window. Each one has a tab under the title bar.
 - Click **Open a file** in the toolbar or at the end of the tabs, or press <kbd>Ctrl+O</kbd>. You can choose several files at once.
 - A file that is already open is shown, not opened a second time.
 - A network drive can take a while to answer. A line above the page then says **Waiting for…**, and you can go on reading the other files. **Cancel** stops it. After about 10 seconds without an answer, Wathaeq gives up and says so. If you started a comparison, were typing a password or had a question to answer when it responds, the file gets a tab but does not show by itself.
+- Once the drive answers, Wathaeq reads the file. Until a large file on a slow drive is read, the window does not react.
 
 A PDF that you double-click in its folder opens in a window of its own.
 

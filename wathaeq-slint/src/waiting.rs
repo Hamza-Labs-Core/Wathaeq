@@ -30,6 +30,9 @@ pub(crate) struct Wait {
     until: Cell<Instant>,
     /// How often the drive had been heard of the last time.
     heard: Cell<u64>,
+    /// Its time was over and no answer was there. After the computer slept, the time of all waits is
+    /// over at once, though some answers have come.
+    late: Cell<bool>,
     state: Cell<State>,
 }
 
@@ -79,6 +82,7 @@ pub(crate) fn start<T: 'static>(
         paths,
         until: Cell::new(Instant::now() + drives::PATIENT),
         heard: Cell::new(0),
+        late: Cell::new(false),
         state: Cell::new(State::Waiting),
     });
     ALL.with_borrow_mut(|all| all.push(Rc::clone(&wait)));
@@ -110,8 +114,10 @@ fn poll<T: 'static>(
                 let working = answer.progress.working.load(Ordering::SeqCst);
                 if wait.heard.replace(steps) != steps || working {
                     wait.until.set(Instant::now() + drives::PATIENT);
+                    wait.late.set(false);
                 }
-                if wait.until.get() <= Instant::now() {
+                // Looked for once more, and the other waits look too meanwhile.
+                if wait.until.get() <= Instant::now() && wait.late.replace(true) {
                     give_up(&win);
                 } else {
                     poll(wait, answer, unwanted, then);
@@ -160,11 +166,15 @@ fn of(win: &ViewerWindow, state: State) -> Vec<Rc<Wait>> {
     ALL.with_borrow(|all| all.iter().filter(here).cloned().collect())
 }
 
+/// Whether files are still to come in this window.
+pub(crate) fn has_files(win: &ViewerWindow) -> bool {
+    let states = [State::Waiting, State::Ready];
+    states.iter().any(|state| !of(win, *state).is_empty())
+}
+
 /// Whether an update has to wait. It would close the window, and the files would be missing.
 pub(crate) fn holds_update(win: &ViewerWindow) -> bool {
-    let waits = [State::Waiting, State::Ready]
-        .iter()
-        .any(|state| !of(win, *state).is_empty());
+    let waits = has_files(win);
     if waits {
         win.set_status(
             if win.get_rtl() {
@@ -268,7 +278,7 @@ fn show(win: &ViewerWindow) {
 fn give_up(win: &ViewerWindow) {
     let now = Instant::now();
     let mut late = of(win, State::Waiting);
-    late.retain(|wait| wait.until.get() <= now);
+    late.retain(|wait| wait.late.get() && wait.until.get() <= now);
     late.iter().for_each(|wait| wait.stop());
     let said = match (&paths(&late)[..], win.get_rtl()) {
         ([], _) => return,

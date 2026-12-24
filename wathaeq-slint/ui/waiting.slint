@@ -6,8 +6,21 @@ import { Across } from "across.slint";
 export global Waiting {
     // Which files are waited for, or nothing.
     in property <string> text;
-    // The pointer is held down on a page or on its picture in the grid. No pages come in between.
+    // The pointer is held down on a page or in the grid. No pages come in between.
     in-out property <bool> held: false;
+    // Where the pointer was seen last in the window.
+    in-out property <float> pointer-x;
+    in-out property <float> pointer-y;
+    // The pointer does something on a page. Other buttons do not end what the left one began. When
+    // the page is scrolled away meanwhile, only the window hears of the end.
+    public function pointer(button: PointerEventButton, kind: PointerEventKind) {
+        if button == PointerEventButton.left && kind == PointerEventKind.down {
+            self.held = true;
+        } else if kind == PointerEventKind.cancel
+            || (button == PointerEventButton.left && kind == PointerEventKind.up) {
+            self.held = false;
+        }
+    }
     callback cancel();
 }
 
