@@ -2924,7 +2924,6 @@ dependencies = [
  "flate2",
  "getrandom 0.3.4",
  "libc",
- "rfd",
  "semver",
  "serde",
  "serde_json",
