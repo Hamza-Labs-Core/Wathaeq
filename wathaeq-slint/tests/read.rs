@@ -490,7 +490,9 @@ fn the_view_stays_where_it_is_when_the_page_of_a_link_returns() {
             settle(ui.window());
             ui.get_scroll_y()
         };
+        // From the first page to the third.
         let down = || {
+            assert_eq!(ui.get_current_page(), 1);
             let second = press(Key::PageDown);
             assert!(press(Key::PageDown) < second && second < top);
             assert_eq!(ui.get_current_page(), 3);
@@ -505,6 +507,9 @@ fn the_view_stays_where_it_is_when_the_page_of_a_link_returns() {
         settle(ui.window());
         settle(ui.window());
         assert!((ui.get_scroll_y() + 1300.).abs() < 1., "{}", ui.get_scroll_y());
+        // Most of what is seen is the second page, so that is the current one.
+        assert_eq!(ui.get_current_page(), 2);
+        assert!((press(Key::Home) - top).abs() < 1., "{}", ui.get_scroll_y());
 
         let second = down();
         assert!((press(Key::PageUp) - second).abs() < 1., "{}", ui.get_scroll_y());
