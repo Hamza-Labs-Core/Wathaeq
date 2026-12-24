@@ -1005,6 +1005,10 @@ fn a_name_printed_over_other_text_is_marked_and_its_page_is_named() {
         search(&ui, "Smith");
         red.invoke_mark_found();
         assert_eq!(red.get_count(), 5);
+        red.invoke_undo();
+        assert_eq!(red.get_count(), 0, "one press takes them all back");
+        red.invoke_mark_found();
+        assert_eq!(red.get_count(), 5);
         assert_eq!(red.get_over().pages, "2; 4");
         // The pages are looked at again when they change.
         ui.invoke_organize_apply_watermark("Draft".into(), 0.4, 45, false, false);
@@ -1022,9 +1026,18 @@ fn a_name_printed_over_other_text_is_marked_and_its_page_is_named() {
         search(&ui, "Smith");
         ui.invoke_organize_undo();
         wait_until("two pages", || red.get_over().pages == "2; 4");
-        assert_eq!(red.get_count(), 5);
-        red.invoke_undo();
-        assert_eq!(red.get_count(), 0, "one press takes them all back");
+        // The watermark lay over the names in the lower line, so their marks could be for it. They
+        // went with it, and the bar says so.
+        assert_eq!((red.get_count(), red.get_lost()), (2, 3));
+        settle(ui.window());
+        let said = "Marks removed after a change to the pages: 3";
+        assert!(text_starting(ui.window(), said).is_some());
+        search(&ui, "Smith");
+        red.invoke_mark_found();
+        for (page, names) in [1, 2, 1, 1].into_iter().enumerate() {
+            let marks = red.invoke_boxes(page as i32, 0).row_count();
+            assert!(marks >= names, "page {page}: {marks}");
+        }
         let _ = ui.hide();
 
         let first = (10., 40., 200., "It was signed by Jane");
