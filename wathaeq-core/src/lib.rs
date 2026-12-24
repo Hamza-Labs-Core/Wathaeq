@@ -26,6 +26,8 @@ pub mod marks;
 pub mod outline;
 pub mod overlay;
 mod page_text;
+mod paint_shape;
+pub use paint_shape::{bounds as paint_bounds, PaintShape};
 pub mod pages;
 pub mod parts;
 mod png_rows;

@@ -70,6 +70,8 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
             .transform([180., 0., 0., 120., 60., 260.])
             .x_object(Name(b"Room"))
             .restore_state();
+    } else if kind == "figures" {
+        figures(&mut c);
     } else if kind == "chart" {
         c.set_fill_rgb(0.10, 0.23, 0.36)
             .begin_text()
@@ -187,6 +189,103 @@ fn sample(kind: &str, scan: &[u8]) -> Vec<u8> {
     }
     pdf.stream(stream, &c.finish());
     pdf.finish()
+}
+
+/// A QR code with `https://example.org/library`, 29 modules a side, a bit for each.
+const CODE: [u32; 29] = [
+    0x1fc1977f, 0x10447641, 0x1759ac5d, 0x1744f65d, 0x1757445d, 0x105a8741, 0x1fd5557f, 0x000b0800,
+    0x095dc4b4, 0x04bc4c7f, 0x11f64c85, 0x1a00aebb, 0x14c6ca29, 0x07bf6857, 0x0f7db5d1, 0x0c1451a8,
+    0x184e3283, 0x132a04f5, 0x00f3692d, 0x0307b810, 0x1cdd4bf9, 0x001b6715, 0x1fcdab51, 0x10416f1a,
+    0x175d87f3, 0x174f1822, 0x174c9f8f, 0x105c49eb, 0x1fcb295a,
+];
+
+/// A chart with a legend, a table with a dark header, rounded buttons and a QR code.
+fn figures(c: &mut Content) {
+    type Colour = [f32; 3];
+    const NAVY: Colour = [0.08, 0.2, 0.42];
+    const TEAL: Colour = [0.05, 0.36, 0.4];
+    const ORANGE: Colour = [0.9, 0.5, 0.12];
+    const INK: Colour = [0.12, 0.17, 0.22];
+    const WHITE: Colour = [1.; 3];
+    let fill = |c: &mut Content, [r, g, b]: Colour, [x, y, w, h]: [f32; 4]| {
+        c.set_fill_rgb(r, g, b).rect(x, y, w, h).fill_nonzero();
+    };
+    let word = |c: &mut Content, [r, g, b]: Colour, x: f32, y: f32, size: f32, text: &str| {
+        c.set_fill_rgb(r, g, b)
+            .begin_text()
+            .set_font(Name(b"F1"), size)
+            .next_line(x, y)
+            .show(Str(text.as_bytes()))
+            .end_text();
+    };
+    word(c, NAVY, 60., 700., 27., "Library figures");
+    for (i, (month, loans, visits)) in [
+        ("January", 96., 132.),
+        ("February", 118., 140.),
+        ("March", 150., 171.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 60. + 110. * i as f32;
+        fill(c, NAVY, [x, 470., 38., loans]);
+        fill(c, ORANGE, [x + 42., 470., 38., visits]);
+        // Only one of the two colours has numbers on it.
+        word(c, WHITE, x + 9., 478., 12., &format!("{loans}"));
+        word(c, INK, x, 452., 12., month);
+    }
+    for (y, colour, text) in [(610., NAVY, "Loans"), (588., ORANGE, "Visits")] {
+        fill(c, colour, [430., y, 12., 12.]);
+        word(c, INK, 450., y + 1., 13., text);
+    }
+    // The first cell of the header has no text.
+    for (x, w, text) in [
+        (60., 150., ""),
+        (210., 170., "Opening hours"),
+        (380., 170., "Phone"),
+    ] {
+        fill(c, TEAL, [x, 392., w, 28.]);
+        word(c, WHITE, x + 10., 401., 13., text);
+    }
+    for (y, shade, row) in [
+        (364., [1.; 3], ["Main branch", "9 to 21", "555 0100"]),
+        (336., [0.93, 0.95, 0.96], ["Harbour", "10 to 18", "555 0101"]),
+        (308., [1.; 3], ["Old town", "12 to 20", "555 0102"]),
+    ] {
+        fill(c, shade, [60., y, 490., 28.]);
+        for (x, text) in [70., 220., 390.].into_iter().zip(row) {
+            word(c, INK, x, y + 9., 13., text);
+        }
+    }
+    for (x, [r, g, b], text) in [
+        (60., TEAL, "Renew"),
+        (180., [0.2, 0.45, 0.85], "Reserve"),
+        (300., [0.85, 0.2, 0.2], "Return"),
+    ] {
+        let (y, w, h, round) = (232., 104., 34., 12.);
+        let near = round * 0.45;
+        c.set_fill_rgb(r, g, b)
+            .move_to(x + round, y)
+            .line_to(x + w - round, y)
+            .cubic_to(x + w - near, y, x + w, y + near, x + w, y + round)
+            .line_to(x + w, y + h - round)
+            .cubic_to(x + w, y + h - near, x + w - near, y + h, x + w - round, y + h)
+            .line_to(x + round, y + h)
+            .cubic_to(x + near, y + h, x, y + h - near, x, y + h - round)
+            .line_to(x, y + round)
+            .cubic_to(x, y + near, x + near, y, x + round, y)
+            .close_path()
+            .fill_nonzero();
+        word(c, WHITE, x + 24., y + 12., 14., text);
+    }
+    let size = 4.;
+    for (row, bits) in CODE.iter().enumerate() {
+        for column in (0..29).filter(|i| bits >> (28 - i) & 1 == 1) {
+            let (x, y) = (60. + size * column as f32, 186. - size * row as f32);
+            fill(c, [0.; 3], [x, y, size, size]);
+        }
+    }
+    word(c, INK, 210., 130., 13., "Scan this code for the catalogue.");
 }
 
 #[test]
@@ -455,6 +554,7 @@ fn screenshots() {
             ("scan", false),
             ("designed", false),
             ("band", true),
+            ("figures", true),
         ]
         .into_iter()
         .enumerate()
