@@ -143,7 +143,7 @@ pub(super) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
     let ui = win.global::<Places>();
     if ui.get_typing() {
         ui.set_typing(false);
-        win.invoke_focus_pages();
+        win.invoke_focus_viewer();
     }
     let weak = win.as_weak();
     ui.on_unheld(move || weak.upgrade().is_some_and(|win| unheld(&win)));
