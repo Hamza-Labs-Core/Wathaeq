@@ -137,6 +137,11 @@ fn is_dark(fill: Rgb) -> bool {
     contrast(WHITE, fill) >= 4.5
 }
 
+/// White, or hardly to be told from it.
+fn is_light(fill: Rgb) -> bool {
+    contrast(WHITE, fill) < 1.6
+}
+
 /// For text whose own colour cannot be read on this fill: lighter, but only as much as it takes,
 /// so that a link still looks like one.
 fn ink_on(p: Paper, rgb: Rgb, fill: Rgb) -> Rgb {
@@ -455,6 +460,64 @@ fn colours(p: Paper, text: &PageText, layers: &mut [Layer], cancel: &AtomicBool)
             holds[j] |= alike(rgb_of(layers[i].paint), rgb_of(layers[j].paint));
         }
     }
+    // Letters drawn as shapes, arrows and little drawings.
+    let marks: Vec<bool> = layers
+        .iter()
+        .zip(&holds_text)
+        .map(|(l, holds_text)| {
+            let SourcePaint::Shape(_, n) = l.paint else {
+                return false;
+            };
+            let s = &text.shapes[n as usize];
+            !holds_text && !s.boxes && (s.grain() < 5. || !s.plain && l.rect.w.min(l.rect.h) <= 40.)
+        })
+        .collect();
+    // What lies directly on a dark fill that is no paper itself.
+    let mut on_panel = Vec::new();
+    for (i, l) in layers.iter().enumerate() {
+        if let (SourcePaint::Fill(_) | SourcePaint::Shape(..), Some(j)) = (l.paint, under[i]) {
+            let (rgb, below) = (rgb_of(l.paint), rgb_of(layers[j].paint));
+            if !marks[i] && is_dark(below) && !alike(rgb, below) {
+                on_panel.push((i, rgb, below));
+            }
+        }
+    }
+    // A bar with a label and its colour in the legend look the same, so the colour decides.
+    let mut cards = HashSet::new();
+    for &(i, rgb, _) in &on_panel {
+        let Rect { w, h, .. } = layers[i].rect;
+        if is_light(rgb) && holds[i] && (holds_text[i] || w * h > 2500.) {
+            cards.insert(rgb);
+        }
+    }
+    // A dark panel gets lighter to be seen. It stays dark where a colour on it would vanish. Its
+    // colour then counts as one with text, which can do the same to a panel under it.
+    let pairs: HashSet<_> = on_panel
+        .iter()
+        .map(|&(i, rgb, below)| (layers[i].paper, rgb, below))
+        .collect();
+    // More panels in panels than this are no document.
+    for _ in 0..4 {
+        let mut again = false;
+        for &(paper, rgb, below) in &pairs {
+            if texted.contains(&below) {
+                continue;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            let mapped = if paper {
+                page_fill(p, rgb)
+            } else {
+                mapped_fill(p, rgb, texted.contains(&rgb))
+            };
+            let seen = contrast(mapped, mapped_fill(p, below, false));
+            again |= seen < relative(rgb, below).min(3.) && texted.insert(below);
+        }
+        if !again {
+            break;
+        }
+    }
     // It lies on a dark panel and looks as it does in the file.
     let mut kept = vec![false; layers.len()];
     for i in 0..layers.len() {
@@ -463,7 +526,7 @@ fn colours(p: Paper, text: &PageText, layers: &mut [Layer], cancel: &AtomicBool)
         let (below, ground) = under[i].map_or((WHITE, p.page), |j| {
             (rgb_of(layers[j].paint), layers[j].mapped)
         });
-        let shape = match l.paint {
+        match l.paint {
             SourcePaint::Text(_)
             | SourcePaint::Type3(_)
             | SourcePaint::Rule(_)
@@ -472,21 +535,17 @@ fn colours(p: Paper, text: &PageText, layers: &mut [Layer], cancel: &AtomicBool)
                 continue;
             }
             SourcePaint::Image => continue,
-            SourcePaint::Fill(_) => None,
-            SourcePaint::Shape(_, n) => Some(&text.shapes[n as usize]),
-        };
-        let Rect { w, h, .. } = l.rect;
-        // Letters drawn as shapes, arrows and little drawings.
-        let mark = !holds_text[i]
-            && shape.is_some_and(|s| !s.boxes && (s.grain() < 5. || !s.plain && w.min(h) <= 40.));
-        let light = contrast(WHITE, rgb) < 1.6;
+            SourcePaint::Fill(_) | SourcePaint::Shape(..) => {}
+        }
+        let mark = marks[i];
+        let light = is_light(rgb);
         let on_dark = is_dark(below) && is_dark(ground);
-        let on_kept = under[i].is_some_and(|j| kept[j])
-            && (alike(rgb, below) || light && contrast(WHITE, below) < 1.6);
+        let on_kept =
+            under[i].is_some_and(|j| kept[j]) && (alike(rgb, below) || light && is_light(below));
         // A sign on a button, or a bar on a dark panel, and what lies on them.
         kept[i] = !l.paper
             && (on_kept
-                || light && on_dark && (!holds[i] || !holds_text[i] && w * h <= 2500.)
+                || light && on_dark && (mark || !cards.contains(&rgb))
                 || !light && on_dark && !holds_text[i] && !mark && {
                     let mapped = mapped_fill(p, rgb, texted.contains(&rgb));
                     contrast(mapped, ground) < relative(rgb, below).min(3.)
@@ -508,7 +567,7 @@ fn colours(p: Paper, text: &PageText, layers: &mut [Layer], cancel: &AtomicBool)
             mapped_fill(p, rgb, texted.contains(&rgb))
         };
         // What could be told from its ground in the file, and hardly can on the dark page.
-        layers[i].outlined = !l.paper
+        layers[i].outlined = (!l.paper || is_dark(below))
             && !mark
             && relative(rgb, below) >= 3.
             && contrast(layers[i].mapped, ground) < 2.9;
@@ -1433,6 +1492,65 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn colours_on_a_dark_panel_without_text_can_be_seen() {
+        for (panel, thing) in [
+            (NAVY, "0.24 0.63 0.35 rg"),
+            (NAVY, "0.27 0.51 0.86 rg"),
+            (NAVY, "0.59 0.59 0.59 rg"),
+            ("0 0 0 rg", "0.43 0.43 0.43 rg"),
+        ] {
+            let page = format!("{panel} 0 60 200 140 re f {thing} 120 65 60 60 re f");
+            let (source, dark) = shown(&page);
+            let real = contrast(at(&source, 105, 150), at(&source, 80, 60));
+            for (_, output) in dark {
+                let (thing_now, ground) = (at(&output, 105, 150), at(&output, 80, 60));
+                let seen = contrast(thing_now, ground);
+                assert!(seen >= real.min(3.) - 0.01, "{thing}: {ground:?} {seen}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_form_box_drawn_as_black_with_white_inside_stays_dark() {
+        let page = "0 0 0 rg 20 100 120 60 re f 1 1 1 rg 22 102 116 56 re f";
+        for (p, output) in shown(page).1 {
+            assert!(contrast(at(&output, 70, 100), p.page) < 1.5);
+            // Its border can be seen.
+            assert!(contrast(at(&output, 70, 20), p.page) >= 2.9);
+        }
+    }
+
+    #[test]
+    fn light_things_in_one_colour_look_the_same_on_a_dark_panel() {
+        // A white bar with a label on it, and white in the legend.
+        let page = format!(
+            "{NAVY} 0 5 200 150 re f 1 1 1 rg 20 30 20 20 re f 25 60 150 80 re f \
+             0 0 0 rg BT /F1 40 Tf 30 80 Td (HILL) Tj ET \
+             1 1 1 rg BT /F1 20 Tf 60 30 Td (HILL) Tj ET"
+        );
+        let (source, dark) = shown(&page);
+        assert_eq!(
+            [(65, 100), (160, 30)].map(|(r, c)| at(&source, r, c)),
+            [WHITE; 2]
+        );
+        for (_, output) in dark {
+            assert_eq!(at(&output, 65, 100), at(&output, 160, 30));
+        }
+    }
+
+    #[test]
+    fn a_white_band_on_a_dark_header_has_a_line() {
+        let page = format!(
+            "{NAVY} 0 100 200 100 re f 1 1 1 rg 0 110 200 50 re f \
+             BT /F1 20 Tf 60 172 Td (HILL) Tj ET 0 0 0 rg BT /F1 20 Tf 60 125 Td (HILL) Tj ET"
+        );
+        for (p, output) in shown(&page).1 {
+            assert_eq!(at(&output, 89, 20), p.edge);
+            assert!(contrast(at(&output, 60, 20), p.page) < 1.5);
         }
     }
 
