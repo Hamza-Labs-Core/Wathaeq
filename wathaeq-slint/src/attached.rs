@@ -78,6 +78,7 @@ struct Look {
     name: String,
     risk: Option<Risk>,
     misleading: bool,
+    other_content: bool,
 }
 
 impl Look {
@@ -87,11 +88,12 @@ impl Look {
             name: file.name.clone(),
             risk: file.risk,
             misleading: file.misleading,
+            other_content: file.other_content,
         }
     }
 
     fn asks(&self) -> bool {
-        self.risk.is_some() || self.misleading
+        self.risk.is_some() || self.misleading || self.other_content
     }
 
     fn kind(&self, rtl: bool) -> String {
@@ -124,6 +126,10 @@ impl Look {
             ),
             None => {
                 return match self.name.rsplit_once('.') {
+                    Some((_, end)) if self.other_content && rtl => {
+                        format!("ليس ملف \u{2066}.{end}\u{2069} في الحقيقة")
+                    }
+                    Some((_, end)) if self.other_content => format!("not really a .{end} file"),
                     Some((_, end)) if rtl => format!("ملف من نوع \u{2066}.{end}\u{2069}"),
                     Some((_, end)) => format!("a .{end} file"),
                     None if rtl => "ملف بلا نوع".into(),
@@ -136,7 +142,7 @@ impl Look {
 
     fn question(&self, rtl: bool) -> String {
         let kind = self.kind(rtl);
-        match (self.misleading, rtl) {
+        match (self.misleading && !self.other_content, rtl) {
             (true, false) => format!(
                 "The name looks like another kind of file, but this is {kind}. Save it only if you trust where this PDF came from."
             ),
@@ -449,6 +455,7 @@ impl Saver {
                             name: listed.name.clone(),
                             risk: listed.risk,
                             misleading: listed.misleading,
+                            other_content: false,
                         },
                     }
                 })
@@ -493,6 +500,7 @@ impl Saver {
                             name: look.name.clone(),
                             risk: look.risk,
                             misleading: look.misleading,
+                            other_content: look.other_content,
                         })
                         .collect();
                     self.ask(&shown, true, Waiting::All(from, looks));
@@ -650,6 +658,7 @@ mod tests {
             name: name.into(),
             risk,
             misleading,
+            other_content: false,
         }
     }
 
@@ -664,6 +673,13 @@ mod tests {
             .starts_with("This is an Office file with macros"));
         let text = look("a.pdf.txt", None, true);
         assert!(text.question(false).contains("this is a .txt file"));
+        let mut other = look("a.docx.pdf", None, false);
+        assert!(!other.asks());
+        other.other_content = true;
+        assert!(other.asks());
+        assert!(other
+            .question(false)
+            .starts_with("This is not really a .pdf file."));
     }
 
     #[test]

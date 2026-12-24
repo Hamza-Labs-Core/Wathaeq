@@ -137,6 +137,9 @@ fn names_and_contents_tell_what_can_run() {
             (&turned, "", Some(&program)),
             ("(photo.jpg)", "", Some(&program)),
             ("(report.pdf.txt)", "", Some(b"hello")),
+            ("(report.docx.pdf)", "", Some(b"%PDF-1.7 and so on")),
+            ("(report.docx.pdf)", "", Some(b"something else")),
+            ("(report.pdf.xyz)", "", Some(&program)),
         ]),
         Limits::attachment(),
     )
@@ -154,6 +157,13 @@ fn names_and_contents_tell_what_can_run() {
     assert!(!list[2].potentially_executable);
     let photo = read(&doc, 2).unwrap();
     assert!(photo.risk == Some(Risk::Program) && photo.misleading);
-    let double = read(&doc, 3).unwrap();
-    assert!(double.risk.is_none() && double.misleading && list[3].potentially_executable);
+    // Two endings are fine when the last one is harmless and true.
+    for i in [3, 4] {
+        let double = read(&doc, i).unwrap();
+        assert!(double.risk.is_none() && !double.misleading && !double.other_content);
+        assert!(!list[i].potentially_executable);
+    }
+    assert!(read(&doc, 5).unwrap().other_content);
+    let unknown = read(&doc, 6).unwrap();
+    assert!(unknown.risk == Some(Risk::Program) && unknown.misleading);
 }

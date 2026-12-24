@@ -188,7 +188,7 @@ fn risk_of_name(name: &str) -> Option<Risk> {
     .map(|(_, risk)| *risk)
 }
 
-/// `report.pdf.exe`, and `report.pdf.txt` too: people see the first ending and miss the last.
+/// `report.pdf.exe`: people see the first ending and miss the last.
 fn has_two_endings(name: &str) -> bool {
     let mut parts = name.rsplit('.').map(|part| part.trim().to_lowercase());
     let (Some(last), Some(before), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
@@ -297,6 +297,9 @@ fn clean_name(raw: &str) -> (String, bool) {
             .trim_end_matches(['.', ' '])
             .to_string(),
     };
+    // Windows leaves these out, so the ending before them counts without being the last thing seen.
+    let seen = last.trim_start().chars().rev().find(|c| !is_invisible(*c));
+    hidden |= seen.is_some_and(|c| c == '.' || is_space(c)) && name.contains('.');
     if name.is_empty() {
         name = "file".into();
     }
@@ -316,9 +319,11 @@ pub(crate) struct Named {
 
 pub(crate) fn named(raw: &str) -> Named {
     let (name, hidden) = clean_name(raw);
+    let risk = risk_of_name(&name);
     Named {
-        risk: risk_of_name(&name),
-        misleading: hidden || has_two_endings(&name),
+        risk,
+        // `report.docx.pdf` is what printing to a PDF makes.
+        misleading: hidden || risk.is_some() && has_two_endings(&name),
         name,
     }
 }
@@ -375,6 +380,31 @@ fn risk_of_bytes(bytes: &[u8]) -> Option<Risk> {
     has_macros.then_some(Risk::Macros)
 }
 
+/// Whether the bytes can be what the last ending says. What this does not know is taken as true.
+fn fits_ending(name: &str, bytes: &[u8]) -> bool {
+    let at = |from: usize, what: &[u8]| bytes.get(from..).is_some_and(|b| b.starts_with(what));
+    let old_office = at(0, b"\xD0\xCF\x11\xE0");
+    match ending(name).unwrap_or_default().as_str() {
+        "pdf" => has(&bytes[..bytes.len().min(1024)], b"%PDF-"),
+        // With a password they are kept like the old ones.
+        "docx" | "xlsx" | "pptx" => at(0, b"PK") || old_office,
+        "odt" | "ods" | "odp" | "zip" => at(0, b"PK"),
+        "doc" => old_office || at(0, b"{\\rtf"),
+        "xls" | "ppt" | "msg" => old_office,
+        "rtf" => at(0, b"{\\rtf"),
+        "jpg" | "jpeg" => at(0, b"\xFF\xD8\xFF"),
+        "png" => at(0, b"\x89PNG"),
+        "gif" => at(0, b"GIF8"),
+        "bmp" => at(0, b"BM"),
+        "tif" | "tiff" => at(0, b"II") || at(0, b"MM"),
+        "webp" | "wav" | "avi" => at(0, b"RIFF"),
+        "txt" | "csv" | "md" | "eml" => {
+            at(0, b"\xFF\xFE") || at(0, b"\xFE\xFF") || !bytes.contains(&0)
+        }
+        _ => true,
+    }
+}
+
 /// An attached file, read out of the PDF.
 pub struct AttachedFile {
     /// What it was called in the PDF, made safe to save.
@@ -383,6 +413,8 @@ pub struct AttachedFile {
     pub risk: Option<Risk>,
     /// The name looks like that of another kind of file.
     pub misleading: bool,
+    /// The name has two endings, and the bytes are not what the last one says.
+    pub other_content: bool,
     /// The bytes are fewer than the PDF says, or not those that were packed.
     pub damaged: bool,
 }
@@ -450,6 +482,7 @@ impl Document {
             .and_then(|size| usize::try_from(size).ok());
         let inside = risk_of_bytes(&bytes);
         Ok(AttachedFile {
+            other_content: has_two_endings(&file.name) && !fits_ending(&file.name, &bytes),
             name: file.name.clone(),
             risk: file.risk.or(inside),
             misleading: file.misleading || file.risk.is_none() && inside.is_some(),
@@ -506,9 +539,12 @@ mod tests {
         assert!(turned.misleading && turned.risk == Some(Risk::Program));
         assert!(hides(&format!("photo.jpg{}.scr", " ".repeat(60))));
         assert!(hides(&format!("photo{}.txt", "\u{2800}".repeat(60))));
-        assert!(hides("invoice.pdf.exe") && hides("invoice.PDF .js") && hides("list.csv.txt"));
+        assert!(hides("invoice.pdf.exe") && hides("invoice.PDF .js"));
+        assert!(hides("setup.exe.") && hides("notes.txt ") && hides("notes.txt \u{200F}"));
         for honest in [
             "report.pdf",
+            "report.docx.pdf",
+            "list.csv.txt",
             "archive.tar.gz",
             "v1.2.pdf",
             "scan.pdf.2",
@@ -518,6 +554,22 @@ mod tests {
             "two  spaces.txt",
         ] {
             assert!(!hides(honest), "{honest}");
+        }
+    }
+
+    #[test]
+    fn contents_are_compared_with_the_last_ending() {
+        for (name, bytes, fits) in [
+            ("a.docx.pdf", "%PDF-1.7", true),
+            ("a.docx.PDF", "\n%PDF-1.7", true),
+            ("a.docx.pdf", "PK\x03\x04", false),
+            ("a.pdf.docx", "PK\x03\x04", true),
+            ("a.pdf.txt", "hello", true),
+            ("a.pdf.txt", "\0\x01", false),
+            ("a.pdf.jpg", "GIF89a", false),
+            ("a.pdf.sig", "anything", true),
+        ] {
+            assert_eq!(fits_ending(name, bytes.as_bytes()), fits, "{name}");
         }
     }
 

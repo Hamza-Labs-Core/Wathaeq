@@ -243,6 +243,7 @@ fn all_files_are_saved_with_or_without_those_that_can_run() {
             ("list.csv", "a,b"),
             ("setup.exe", "MZ"),
             ("bill.pdf.txt", "hello"),
+            ("bill.docx.pdf", "no PDF"),
             ("list.csv", "c,d"),
         ];
         let own = Opened::new("all", false, &files, Shelf::default());
@@ -250,25 +251,25 @@ fn all_files_are_saved_with_or_without_those_that_can_run() {
         let text = own.ui.global::<Attached>().get_text();
         assert!(
             text.starts_with(
-                "\u{2068}setup.exe\u{2069}, a program\n\u{2068}bill.pdf.txt\u{2069}, a .txt file\n"
+                "\u{2068}setup.exe\u{2069}, a program\n\u{2068}bill.docx.pdf\u{2069}, not really a .pdf file\n"
             ),
             "{text}"
         );
         own.click("Save only the others");
         assert_eq!(own.shelf.asked(), ["folder"]);
-        assert_eq!(own.shelf.names(), ["list.csv", "list.csv"]);
+        assert_eq!(own.shelf.names(), ["list.csv", "bill.pdf.txt", "list.csv"]);
         assert_eq!(
             own.ui.get_status(),
-            "Saved 2 files in \u{2068}chosen\u{2069}."
+            "Saved 3 files in \u{2068}chosen\u{2069}."
         );
 
         own.click("Save All Files");
         own.click("Save all");
-        assert_eq!(own.shelf.names().len(), 6);
+        assert_eq!(own.shelf.names().len(), 8);
 
         own.click("Save All Files");
         own.click("Cancel");
-        assert_eq!(own.shelf.names().len(), 6);
+        assert_eq!(own.shelf.names().len(), 8);
     });
 }
 
