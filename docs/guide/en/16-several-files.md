@@ -50,7 +50,7 @@ Changes that you have not saved count too. To see them, compare the file with it
 
 Wathaeq compares the words, not the page they are on. A new page or a longer paragraph does not turn everything after it into a change.
 
-- A page that is a scan or a picture is only called the same when both files have exactly the same picture. Otherwise the line at the top counts it as not compared, so look at it yourself. Two scans of one sheet are never exactly the same. A page number or a header typed on such a page is compared as text.
+- A page that is a scan or a picture is only called the same when both files have exactly the same picture. Otherwise the line at the top counts it as not compared, so look at it yourself. Two scans of one sheet are never exactly the same. A page number or a header typed on such a page is compared as text. Where a page number changed, the picture under its digits is not compared.
 - Pages with drawings and no text are compared by their look.
 - When every word of a page is the same, its pictures and drawings are compared too. When some words changed, they are not. A line at the top then says on how many pages that is so. Very small changes in a picture can be missed.
 - A very small difference is not marked, such as another font with nearly the same letters, or a thin pale line. A line at the top then says on how many pages that is so.

@@ -757,8 +757,8 @@ fn failure(err: &Error, rtl: bool) -> String {
     }
 }
 
-/// Saves the document `(compact, allow decrypt)`.
-pub(crate) type Saver = Rc<dyn Fn(&ViewerWindow, bool, bool)>;
+/// Saves the document `(compact, allow decrypt)`. False when nothing was written.
+pub(crate) type Saver = Rc<dyn Fn(&ViewerWindow, bool, bool) -> bool>;
 
 pub(crate) struct Parts {
     pub state: Rc<RefCell<Session>>,
@@ -938,12 +938,16 @@ impl Desk {
                     decrypt,
                     target,
                     told: self.breaks_signature(compact),
+                    number: 0,
                 };
                 return save_as::wait(win, state, later);
             }
-            save_as::replace_waiting(win, state, target.is_some());
         }
-        with_target(target, || (self.parts.save)(win, compact, decrypt));
+        let chosen = target.is_some();
+        // One that fails leaves what waits as it is.
+        if with_target(target, || (self.parts.save)(win, compact, decrypt)) {
+            save_as::drop_older(win, state, chosen, u64::MAX);
+        }
     }
 
     /// The same after the wait.
@@ -968,9 +972,12 @@ impl Desk {
             self.request_now(Action::Save(later.compact, later.decrypt, target));
             return;
         }
-        with_target(target, || {
+        let chosen = target.is_some();
+        if with_target(target, || {
             (self.parts.save)(win, later.compact, later.decrypt)
-        });
+        }) {
+            save_as::drop_older(win, &self.parts.state, chosen, later.number);
+        }
     }
 
     fn run(&self, win: &ViewerWindow, action: Action) -> bool {
