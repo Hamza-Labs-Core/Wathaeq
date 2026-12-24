@@ -915,6 +915,20 @@ fn pages_wait_as_long_as_the_left_button_is_down_and_no_longer() {
         pointer.button(card, false, false);
         drop(late());
         wait_until("page after the deleted one", || ui.get_pages() == 30);
+
+        // The button goes up in another window, and this one never hears of it.
+        use slint::winit_030::winit::event::WindowEvent as Native;
+        pointer.go(card);
+        pointer.button(card, false, true);
+        let gone = late();
+        pointer.hear(Native::Focused(false));
+        pointer.go(gap);
+        drop(gone);
+        stays(30);
+        pointer.hear(Native::Focused(true));
+        assert!(held());
+        pointer.go(card);
+        wait_until("page after the focus", || ui.get_pages() == 31);
     });
 }
 

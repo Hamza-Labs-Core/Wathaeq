@@ -104,16 +104,31 @@ pub fn window_event(
     };
     match event {
         // Known before the fields lose the keys to the help window.
-        WindowEvent::Focused(active) => win.global::<crate::Typing>().set_active(*active),
-        WindowEvent::CursorMoved { position, .. } => moved(position),
+        WindowEvent::Focused(active) => {
+            win.global::<crate::Typing>().set_active(*active);
+            if !active && waiting.get_held() {
+                waiting.set_left(true);
+            }
+        }
+        WindowEvent::CursorMoved { position, .. } => {
+            moved(position);
+            // Whoever comes back has let go of the button elsewhere.
+            if waiting.get_left() && win.global::<crate::Typing>().get_active() {
+                waiting.set_left(false);
+                waiting.set_held(false);
+            }
+        }
         WindowEvent::MouseInput {
             state,
             button: MouseButton::Left,
             ..
-        } => match state {
-            ElementState::Pressed => pressed(),
-            ElementState::Released => waiting.set_held(false),
-        },
+        } => {
+            waiting.set_left(false);
+            match state {
+                ElementState::Pressed => pressed(),
+                ElementState::Released => waiting.set_held(false),
+            }
+        }
         WindowEvent::Touch(touch) => match touch.phase {
             TouchPhase::Started => {
                 moved(&touch.location);

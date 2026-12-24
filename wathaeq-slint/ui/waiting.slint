@@ -8,6 +8,8 @@ export global Waiting {
     in property <string> text;
     // The pointer is held down on a page or in the grid. No pages come in between.
     in-out property <bool> held: false;
+    // The window lost the focus meanwhile, and then it may never hear of the end.
+    in-out property <bool> left;
     // Where the pointer was seen last in the window.
     in-out property <float> pointer-x;
     in-out property <float> pointer-y;
