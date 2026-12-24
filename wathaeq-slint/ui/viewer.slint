@@ -3966,47 +3966,51 @@ export component WathaeqViewer inherits Rectangle {
             }
         }
 
-        // Bottom Status Bar (26px)
+        // Bottom Status Bar (26px, or as many lines as what it says needs)
         Rectangle {
             height: 1px;
             background: root.border-hairline;
         }
-        Rectangle {
-            height: 26px;
+        status-bar := Rectangle {
+            height: max(26px, status-words.preferred-height + 10px);
             background: root.bg-toolbar;
 
-            Across {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: parent.height;
-                padding-left: 12px;
-                padding-right: 12px;
-                alignment: space-between;
+            status-words := Text {
+                x: Tokens.rtl ? status-side.width + 24px : 12px;
+                y: (status-bar.height - self.height) / 2;
+                width: max(1px, status-bar.width - status-side.width - 36px);
+                height: self.preferred-height;
+                text: root.status != "" ? root.status : root.footer-meta;
+                font-size: 11px;
+                color: root.ink-secondary;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                vertical-alignment: center;
+                wrap: root.status != "" ? word-wrap : no-wrap;
+                overflow: root.status != "" ? clip : elide;
+            }
 
-                Text {
-                    text: root.status != "" ? root.status : root.footer-meta;
-                    font-size: 11px;
-                    color: root.ink-secondary;
-                    vertical-alignment: center;
+            status-side := Across {
+                x: Tokens.rtl ? 12px : status-bar.width - self.width - 12px;
+                y: (status-bar.height - self.height) / 2;
+                // Fixed, with room for any zoom: the height of the bar must not follow the zoom,
+                // because a zoom that fits the whole page follows the height.
+                width: 72px;
+                height: 26px;
+                alignment: end;
+                spacing: 6px;
+                // The safe mode is a state: an icon with a tooltip. The zoom is content.
+                if !Markup.available: StateIcon {
+                    cross-axis-self-alignment: center;
+                    state: StateKind.custom;
+                    icon: StateIcons.read-only;
+                    color: root.ink-muted;
+                    text: root.rtl ? "وثائق · قراءة آمنة" : "Wathaeq · Read-only safe mode";
                 }
-
-                Across {
-                    spacing: 6px;
-                    // The safe mode is a state: an icon with a tooltip. The zoom is content.
-                    if !Markup.available: StateIcon {
-                        cross-axis-self-alignment: center;
-                        state: StateKind.custom;
-                        icon: StateIcons.read-only;
-                        color: root.ink-muted;
-                        text: root.rtl ? "وثائق · قراءة آمنة" : "Wathaeq · Read-only safe mode";
-                    }
-                    Text {
-                        text: Math.round(root.scale * 100) + "%";
-                        font-size: 11px;
-                        color: root.ink-muted;
-                        vertical-alignment: center;
-                    }
+                Text {
+                    text: Math.round(root.scale * 100) + "%";
+                    font-size: 11px;
+                    color: root.ink-muted;
+                    vertical-alignment: center;
                 }
             }
         }

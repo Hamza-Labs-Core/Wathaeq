@@ -364,8 +364,13 @@ impl CloseGuard {
                     ui.invoke_save_answered(ui.get_save_compact(), ui.get_allow_decrypt_save());
                 // Saving clears the changes only once the file is on disk. Until then the
                 // window stays, with the reason shown.
-                if saved && !ui.get_dirty() {
+                let saved = saved && !ui.get_dirty();
+                if saved {
                     ui.global::<Typing>().set_place(0);
+                }
+                // It also stays once when there is something to read about the new file. The
+                // changes are saved, so the next request asks nothing about them.
+                if saved && !question.get_unread() {
                     if one_tab {
                         // Asks about what saving left out, if there is anything.
                         tabs.invoke_close(tabs.get_current());

@@ -1078,7 +1078,7 @@ impl TabSet {
             let set = Rc::downgrade(self);
             let bound = bind_session(
                 &win,
-                state,
+                Rc::clone(&state),
                 win.get_rtl(),
                 Some(Box::new(move |bytes, compact, inputs| {
                     let Some(set) = set.upgrade() else {
@@ -1101,6 +1101,11 @@ impl TabSet {
             let back = self.tabs.borrow_mut()[i].back.take();
             if let Some(back) = back {
                 restore_place(&win, &back);
+            }
+            // Another tab may have come before the user could read it.
+            let session = state.borrow();
+            if let Some(unread) = session.unread.as_ref().filter(|_| !session.edit.is_dirty()) {
+                win.set_status(unread.into());
             }
         }
         let problem = self.problem.take();
