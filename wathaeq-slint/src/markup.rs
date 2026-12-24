@@ -4,7 +4,7 @@
 
 use super::{
     page_rect_to_view,
-    save_as::{take_chosen, with_target, SaveTarget},
+    save_as::{self, take_chosen, with_target, LateSave, Later, SaveTarget},
     selection::{Span, MOST_PAGES},
     view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session, Signing,
     ViewerWindow,
@@ -757,8 +757,8 @@ fn failure(err: &Error, rtl: bool) -> String {
     }
 }
 
-/// Saves the document `(compact, allow decrypt)`.
-pub(crate) type Saver = Rc<dyn Fn(&ViewerWindow, bool, bool)>;
+/// Saves the document `(compact, allow decrypt)`. False when nothing was written.
+pub(crate) type Saver = Rc<dyn Fn(&ViewerWindow, bool, bool) -> bool>;
 
 pub(crate) struct Parts {
     pub state: Rc<RefCell<Session>>,
@@ -912,6 +912,74 @@ impl Desk {
         self.run(&win, action)
     }
 
+    /// The pages, or the way the file is written, break the signature of a file.
+    fn breaks_signature(&self, compact: bool) -> bool {
+        let s = self.parts.state.borrow();
+        let compact = compact || s.edit.protection().is_some();
+        let notice = s.edit.save_notice(compact);
+        matches!(notice, EditNotice::Signed | EditNotice::Certified(_))
+            && s.edit.is_dirty()
+            && (compact || !s.edit.pages_untouched())
+    }
+
+    /// Write the file, once its drive answers. Everything is asked and finished by now, so that
+    /// the answer disturbs nobody.
+    fn save(&self, win: &ViewerWindow, compact: bool, decrypt: bool, target: Option<SaveTarget>) {
+        let state = &self.parts.state;
+        let place = match &target {
+            Some(target) => Some(target.path.clone()),
+            None => state.borrow().save_place.as_ref().map(|p| p.borrow().clone()),
+        };
+        if let Some(path) = place {
+            if super::drives::keeps_waiting(&path) {
+                let later = Later {
+                    path,
+                    compact,
+                    decrypt,
+                    target,
+                    told: self.breaks_signature(compact),
+                    number: 0,
+                };
+                return save_as::wait(win, state, later);
+            }
+        }
+        let chosen = target.is_some();
+        // One that fails leaves what waits as it is.
+        if with_target(target, || (self.parts.save)(win, compact, decrypt)) {
+            save_as::drop_older(win, state, chosen, u64::MAX);
+        }
+    }
+
+    /// The same after the wait.
+    fn save_late(&self, win: &ViewerWindow, later: Later) {
+        let target = later.target;
+        match &target {
+            Some(target) => {
+                if !save_as::is_free(win, target) {
+                    return;
+                }
+            }
+            None => {
+                // It was saved as another file meanwhile.
+                let place = self.parts.state.borrow().save_place.clone();
+                if place.is_none_or(|place| *place.borrow() != later.path) {
+                    return;
+                }
+            }
+        }
+        if !later.told && self.breaks_signature(later.compact) {
+            // Because of a change that came during the wait.
+            self.request_now(Action::Save(later.compact, later.decrypt, target));
+            return;
+        }
+        let chosen = target.is_some();
+        if with_target(target, || {
+            (self.parts.save)(win, later.compact, later.decrypt)
+        }) {
+            save_as::drop_older(win, &self.parts.state, chosen, later.number);
+        }
+    }
+
     fn run(&self, win: &ViewerWindow, action: Action) -> bool {
         if matches!(action, Action::Fill(..) | Action::ClearForm) {
             return super::forms::run(self, win, &action);
@@ -941,7 +1009,7 @@ impl Desk {
             [c.red(), c.green(), c.blue()]
         };
         if let Action::Save(compact, decrypt, target) = action {
-            with_target(target, || (self.parts.save)(win, compact, decrypt));
+            self.save(win, compact, decrypt, target);
             return true;
         }
         let mut s = self.parts.state.borrow_mut();
@@ -1344,7 +1412,15 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     super::sign::bind(win, &desk);
     super::writing::bind(win, &desk);
     let f = Rc::clone(&filler);
+    let late = {
+        let d = Rc::clone(&desk);
+        let late: Rc<LateSave> = Rc::new(move |win: &ViewerWindow, later| d.save_late(win, later));
+        desk.parts.state.borrow_mut().late_save = Some(Rc::downgrade(&late));
+        late
+    };
     win.on_organize_save(move |compact, decrypt| {
+        // Only this keeps it, so it is gone once another file shows.
+        let _late = &late;
         if let Some(win) = d.weak.upgrade() {
             super::bookmarks::settle(&win);
         }
@@ -1381,6 +1457,16 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         let Some(win) = d.weak.upgrade() else {
             return false;
         };
+        let place = d.parts.state.borrow().save_place.clone();
+        if place.is_some_and(|place| super::drives::keeps_waiting(&place.borrow())) {
+            let said = if win.get_rtl() {
+                "لم يستجب القرص بعد، فلم يُحفظ شيء. حاول بعد قليل، أو استخدم «حفظ باسم»."
+            } else {
+                "The drive has not answered yet, so nothing was saved. Try again in a moment, or use Save As."
+            };
+            win.set_error_text(said.into());
+            return false;
+        }
         super::bookmarks::settle(&win);
         if !super::writing::settle(&d) {
             return false;

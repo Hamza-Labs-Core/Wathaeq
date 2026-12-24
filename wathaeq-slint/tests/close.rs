@@ -209,12 +209,21 @@ fn close(ui: &ViewerWindow) {
 fn asking(ui: &ViewerWindow) -> bool {
     let open = ui.global::<CloseQuestion>().get_open();
     let text = if ui.get_rtl() {
-        "هل تريد حفظ تغييراتك قبل الإغلاق؟"
+        "أتريد حفظ التغييرات قبل الإغلاق؟"
     } else {
         "Save your changes before closing?"
     };
     assert_eq!(find(ui.window(), text).is_some(), open);
     open
+}
+
+/// The question does not take the pointer at first, so that a double-click answers nothing.
+fn wait_for_the_pointer() {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(700) {
+        pump();
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn gone(ui: &ViewerWindow) {
@@ -260,6 +269,46 @@ fn quitting_asks_like_the_close_button() {
     });
 }
 
+/// Saving leaves out a watermark that is typed and not applied, so a bar asks.
+#[test]
+fn text_that_is_not_applied_is_asked_about() {
+    on_ui_thread(|| {
+        for (rtl, back, on) in [
+            (false, "Go back", "Close anyway"),
+            (true, "العودة إلى المستند", "الإغلاق على أي حال"),
+        ] {
+            let (ui, disk) = window(rtl);
+            ui.set_watermark_text("Draft 7".into());
+            let question = ui.global::<CloseQuestion>();
+            for answer in [back, on] {
+                close(&ui);
+                assert!(question.get_open() && question.get_unapplied());
+                assert!(!question.get_updating() && !ui.get_unsaved_open());
+                assert!(ui.window().is_visible());
+                pump();
+                click(ui.window(), answer);
+                pump();
+                assert!(!question.get_open());
+                assert_eq!(ui.get_watermark_text(), "Draft 7");
+            }
+            gone(&ui);
+
+            // Changed behind the bar: the changes have the question that offers to save.
+            let (ui, _) = window(rtl);
+            ui.set_watermark_text("Draft 7".into());
+            close(&ui);
+            ui.invoke_organize_insert_blank();
+            pump();
+            click(ui.window(), on);
+            wait_until("question", || ui.get_unsaved_open());
+            assert!(ui.window().is_visible());
+            key(ui.window(), Key::Escape);
+            let _ = ui.hide();
+            assert!(disk.files.borrow().is_empty());
+        }
+    });
+}
+
 #[test]
 fn save_writes_the_changes_then_closes() {
     on_ui_thread(|| {
@@ -272,6 +321,17 @@ fn save_writes_the_changes_then_closes() {
             // The title bar has a Save of its own, so the answer goes through the keyboard,
             // where the question's Save has the focus.
             assert!(find(ui.window(), answer).is_some());
+            // A key that is held down answers nothing.
+            for text in [Key::Return, Key::Space].map(SharedString::from) {
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyPressRepeated { text });
+            }
+            assert!(asking(&ui) && disk.files.borrow().is_empty());
+            // Keep editing is in the middle, in reading order.
+            let middle = if rtl { "متابعة التحرير" } else { "Keep editing" };
+            let last = if rtl { "تجاهل التغييرات" } else { "Discard changes" };
+            let x = |label| find(ui.window(), label).unwrap().0;
+            assert_eq!(x(middle) < x(last), !rtl);
             key(ui.window(), Key::Return);
             gone(&ui);
             let files = disk.files.borrow();
@@ -283,13 +343,18 @@ fn save_writes_the_changes_then_closes() {
 }
 
 #[test]
-fn dont_save_closes_without_writing() {
+fn discard_closes_without_writing() {
     on_ui_thread(|| {
-        for (rtl, answer) in [(false, "Don't save"), (true, "عدم الحفظ")] {
+        for (rtl, answer) in [(false, "Discard changes"), (true, "تجاهل التغييرات")] {
             let (ui, disk) = window(rtl);
             ui.invoke_organize_insert_blank();
             close(&ui);
             assert!(asking(&ui));
+            // The second click of a double-click.
+            click(ui.window(), answer);
+            pump();
+            assert!(asking(&ui) && ui.window().is_visible());
+            wait_for_the_pointer();
             click(ui.window(), answer);
             gone(&ui);
             assert!(disk.files.borrow().is_empty());
@@ -298,9 +363,9 @@ fn dont_save_closes_without_writing() {
 }
 
 #[test]
-fn cancel_keeps_the_window_and_the_changes() {
+fn keep_editing_keeps_the_window_and_the_changes() {
     on_ui_thread(|| {
-        for (rtl, answer) in [(false, "Cancel"), (true, "إلغاء")] {
+        for (rtl, answer) in [(false, "Keep editing"), (true, "متابعة التحرير")] {
             let (ui, disk) = window(rtl);
             ui.invoke_organize_insert_blank();
             let pages = ui.get_pages();
@@ -313,6 +378,7 @@ fn cancel_keeps_the_window_and_the_changes() {
                 if with_key {
                     key(ui.window(), Key::Escape);
                 } else {
+                    wait_for_the_pointer();
                     click(ui.window(), answer);
                 }
                 pump();
@@ -331,6 +397,33 @@ fn cancel_keeps_the_window_and_the_changes() {
             assert_eq!(disk.files.borrow().len(), 1);
             ui.hide().unwrap();
         }
+    });
+}
+
+/// The window can close while a menu is open, with Alt+F4 or from the taskbar.
+#[test]
+fn an_open_menu_closes_before_the_question_comes() {
+    on_ui_thread(|| {
+        let (ui, disk) = window(false);
+        let window = ui.window();
+        let menus = || WindowInner::from_pub(window).active_popups().iter().count();
+        ui.invoke_organize_insert_blank();
+        ui.invoke_show_palette();
+        pump();
+        assert_eq!(menus(), 1);
+        close(&ui);
+        assert!(asking(&ui));
+        assert_eq!(menus(), 0, "the menu is over the question");
+        key(window, Key::Escape);
+        pump();
+        assert!(!asking(&ui) && window.is_visible());
+        // The keyboard is back in the document.
+        let text = SharedString::from(Key::Control);
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        key(window, "s");
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+        assert_eq!(disk.files.borrow().len(), 1);
+        ui.hide().unwrap();
     });
 }
 
@@ -378,6 +471,26 @@ fn the_question_goes_away_when_nothing_is_left_to_save() {
         assert!(ui.window().is_visible());
         close(&ui);
         assert!(!ui.window().is_visible());
+    });
+}
+
+#[test]
+fn the_language_can_change_while_the_question_is_open() {
+    on_ui_thread(|| {
+        let (ui, disk) = window(false);
+        ui.invoke_organize_insert_blank();
+        close(&ui);
+        assert!(asking(&ui));
+        ui.set_rtl(true);
+        pump();
+        assert!(asking(&ui));
+        // The keyboard is still in the question, and on Keep editing now.
+        key(ui.window(), Key::Tab);
+        key(ui.window(), Key::Return);
+        pump();
+        assert!(!asking(&ui) && ui.window().is_visible());
+        assert!(ui.get_dirty() && disk.files.borrow().is_empty());
+        ui.hide().unwrap();
     });
 }
 

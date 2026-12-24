@@ -427,6 +427,8 @@ pub fn open(win: &ViewerWindow, session: &Session, desktop: Desktop) {
                 win.set_status(told.into());
             }
             win.invoke_focus_viewer();
+            // What waited behind the window shows now, unless it is closing.
+            win.global::<crate::CloseQuestion>().invoke_ended();
         }),
         printers: (desktop.printers)(),
     };
@@ -457,7 +459,10 @@ pub(crate) fn bind(win: &ViewerWindow, session: std::rc::Rc<std::cell::RefCell<S
     let weak = win.as_weak();
     win.on_print(move || {
         let Some(win) = weak.upgrade() else { return };
-        if win.get_update_installing() || win.global::<crate::PrintState>().get_open() {
+        if win.get_update_installing()
+            || win.global::<crate::PrintState>().get_open()
+            || crate::files::waits_for_answer(&win)
+        {
             return;
         }
         // What is still being typed belongs on the paper too, unless it cannot

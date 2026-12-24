@@ -3,12 +3,13 @@
 //! between the pages, or put on the merge list.
 
 use super::{
-    parse_page_list_ordered, read_bounded_local_file, CloseQuestion, Comparing, Dropping,
+    parse_page_list_ordered, read_bounded_local_file, Attached, CloseQuestion, Comparing, Dropping,
     ExportQuestion, Markup, MergeQueueItem, PrintState, Protecting, RecentFiles, Redacting,
     Session, TabSet, ViewerWindow,
 };
 use maktab_kit::drops::Drag;
 use slint::{ComponentHandle, LogicalPosition};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -41,7 +42,7 @@ impl MergeQueueItem {
 }
 
 /// What went wrong with one of several files. The name can be in another direction.
-fn about(path: &Path, err: impl std::fmt::Display) -> String {
+pub(crate) fn about(path: &Path, err: impl std::fmt::Display) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     format!("\u{2068}{}\u{2069}: {err}", name.to_string_lossy())
 }
@@ -159,14 +160,19 @@ impl TabSet {
         if let [path] = &paths[..] {
             return self.open(path.clone());
         }
-        let mut failed = Vec::new();
+        let failed = Rc::new(RefCell::new(Vec::new()));
         for path in paths {
-            if let Err(err) = self.open_one(&path) {
-                failed.push(about(&path, err));
-            }
+            let failed = Rc::clone(&failed);
+            // Some drives answer only after the last file.
+            self.open_or(path, move |win, path, err, _| {
+                let err = not_a_document(path, err, win.get_rtl());
+                failed.borrow_mut().push(about(path, err));
+                win.set_error_text(failed.borrow().join("\n").into());
+            });
         }
-        if let Some(win) = self.window().filter(|_| !failed.is_empty()) {
-            win.set_error_text(failed.join("\n").into());
+        // Showing a file takes the text away.
+        if let Some(win) = self.window().filter(|_| !failed.borrow().is_empty()) {
+            win.set_error_text(failed.borrow().join("\n").into());
         }
     }
 
@@ -213,16 +219,22 @@ impl TabSet {
     }
 }
 
-/// A question or a report waits for an answer, the document is being printed, or someone is typing a password, which is gone when
-/// another file shows.
-fn asking(win: &ViewerWindow) -> bool {
+/// A question or a report waits for an answer.
+pub(crate) fn waits_for_answer(win: &ViewerWindow) -> bool {
     win.global::<CloseQuestion>().get_open()
-        || win.global::<PrintState>().get_open()
         || win.global::<ExportQuestion>().get_open()
         || !win.global::<Redacting>().get_report().is_empty()
         || !win.global::<Markup>().get_question().is_empty()
-        || win.global::<Protecting>().get_open()
         || !win.global::<RecentFiles>().get_missing().is_empty()
+        || !win.global::<Attached>().get_title().is_empty()
+}
+
+/// The same, or the document is being printed, or someone is typing a password, which is gone when
+/// another file shows.
+fn asking(win: &ViewerWindow) -> bool {
+    waits_for_answer(win)
+        || win.global::<PrintState>().get_open()
+        || win.global::<Protecting>().get_open()
         || win.get_password_started()
         // The pages behind two files that are compared cannot be seen.
         || win.global::<Comparing>().get_open()

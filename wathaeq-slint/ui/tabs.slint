@@ -33,6 +33,8 @@ export global Tabs {
 
     // Closing one tab waits for the answer about its unsaved changes.
     in-out property <bool> closing-tab: false;
+    // So many saves wait for their drives. Nothing closes until they are done.
+    in-out property <int> saves-waiting: 0;
     // Whether another tab has unsaved changes.
     pure callback others-unsaved() -> bool;
     // Show another tab with unsaved changes, because the window is closing.
@@ -40,6 +42,8 @@ export global Tabs {
     // The window asks about a file because it is closing: what goes from here on still comes back
     // the next time.
     callback leaving();
+    // How many files are left to ask about, with the current one.
+    callback left-to-ask() -> int;
     // Close the current tab without asking.
     callback drop-current();
     // The window stays open after all.

@@ -11,7 +11,7 @@
 
 use crate::{
     tabs::NextTab, CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, TabSet, Tabs,
-    UpdatePhase, ViewerWindow,
+    Typing, UpdatePhase, ViewerWindow,
 };
 use maktab_kit::update::{
     awake, clock, decode_hex, default_install_dir,
@@ -21,7 +21,7 @@ use maktab_kit::update::{
     TransferError, UpdateConfig, UpdateError, Updater, RECHECK_TICK,
 };
 pub use maktab_kit::update::{path_is_inside_dir, scan_install_dir_safety, InstallDirSafety};
-use slint::{CloseRequestResponse, ComponentHandle, Model};
+use slint::{CloseRequestResponse, ComponentHandle};
 use std::{
     cell::{Cell, RefCell},
     fs::{self, OpenOptions},
@@ -897,8 +897,7 @@ impl UpdateState {
 
 /// Queued files or typed text that saving the document would leave out.
 fn has_unapplied(ui: &ViewerWindow) -> bool {
-    ui.get_inline_edit_dirty()
-        || ui.get_merge_sources().row_count() > 0
+    crate::close::has_left_out(ui)
         // Letters still being composed are in no property yet.
         || ui.get_organize_mode() && ui.get_inline_editor_focused()
 }
@@ -1023,8 +1022,12 @@ impl UpdateRuntime {
             .state
             .lock()
             .is_ok_and(|state| state.active_exports.load(Ordering::Acquire) != 0);
-        // So is a job on its way to the printer, or a PDF to its file.
-        if exporting || crate::print_window::busy(&ui) {
+        // So is a save that waits for its drive, a job on its way to the printer, or a PDF to its
+        // file.
+        if exporting
+            || ui.global::<Tabs>().get_saves_waiting() > 0
+            || crate::print_window::busy(&ui)
+        {
             return;
         }
         // An idle print window makes room for the question.
@@ -1049,7 +1052,7 @@ impl UpdateRuntime {
         if !changes && (let_go || !has_unapplied(&ui)) {
             // The other tabs come one at a time. The timer asks about the one that shows now.
             question.set_open(false);
-            match tabs.map_or(NextTab::None, |tabs| tabs.show_next_for_update()) {
+            match tabs.as_ref().map_or(NextTab::None, |tabs| tabs.show_next_for_update()) {
                 NextTab::None => self.agree_to_update(),
                 NextTab::Shown => {}
                 // The window says why. Other windows must not wait for an answer to nothing.
@@ -1059,12 +1062,20 @@ impl UpdateRuntime {
         }
         // The answer is about the update, also when closing the tab had asked before.
         ui.global::<Tabs>().set_closing_tab(false);
+        let asks = !question.get_open() || !question.get_updating();
         question.set_updating(true);
         question.set_warning(ui.invoke_save_warning());
         question.set_unapplied(!changes);
-        if !question.get_open() {
-            question.set_open(true);
+        crate::close::name_left_out(&ui);
+        if let Some(tabs) = &tabs {
+            if asks {
+                question.invoke_count(tabs.left_to_ask(true));
+            }
+        }
+        if asks {
+            // Menus close first, and give the keyboard back before the question takes it.
             crate::close::raise(&ui);
+            question.invoke_show();
         }
     }
 
@@ -1079,6 +1090,8 @@ impl UpdateRuntime {
         match answer {
             CloseAnswer::Discard => match self.tabs() {
                 Some(tabs) => {
+                    // The field that was typed in is of the file that is let go.
+                    ui.global::<Typing>().set_place(0);
                     ui.global::<CloseQuestion>().set_open(false);
                     tabs.let_go();
                     self.consider();
@@ -1089,7 +1102,7 @@ impl UpdateRuntime {
                 self.refuse_update();
                 // Leaving a field would drop letters that are still being composed.
                 if !ui.get_inline_editor_focused() {
-                    ui.invoke_focus_viewer();
+                    ui.invoke_give_keys_back();
                 }
             }
             CloseAnswer::Save => {
@@ -1100,8 +1113,9 @@ impl UpdateRuntime {
                 if !saved || ui.get_dirty() {
                     // Not saved. The window stays, with the reason shown.
                     self.refuse_update();
-                    ui.invoke_focus_viewer();
+                    ui.invoke_give_keys_back();
                 } else {
+                    ui.global::<Typing>().set_place(0);
                     self.consider();
                 }
             }
@@ -1178,6 +1192,7 @@ impl UpdateRuntime {
             question.set_open(false);
             question.set_updating(false);
             question.set_unapplied(false);
+            question.set_total(0);
         }
     }
 
@@ -2084,9 +2099,9 @@ pub(crate) fn bind_window_updater_with_spawner(
     setup: UpdaterSetup,
     spawner: WorkerSpawner,
 ) -> WindowUpdaterBinding {
-    let close_guard = crate::close::CloseGuard::bind(ui);
     let installing_flag = Arc::new(AtomicBool::new(false));
     let active_exports = Arc::new(AtomicUsize::new(0));
+    let close_guard = crate::close::CloseGuard::bind(ui, Arc::clone(&active_exports));
 
     let (config, installed, active_doc_path, backend): (
         UpdateConfig,

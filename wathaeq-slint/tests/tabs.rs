@@ -3,16 +3,20 @@
 mod common;
 
 use common::{click, find, on_ui_thread, picture, sample_book, sample_form, settle, wait_until};
-use slint::{platform::WindowEvent, ComponentHandle, Model};
+use slint::{
+    platform::{Key, WindowEvent},
+    ComponentHandle, Model,
+};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
-    after_update, save_target, update::saved_as, window_with_tabs_and_update_backend, CloseAnswer,
-    CloseQuestion, ExportQuestion, ExportTarget, Forms, Markup, Splitting, TabItem, TabSet, Tabs,
-    ViewerWindow,
+    after_update, drives::silence, save_target, update::saved_as,
+    window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, DriveAnswer, ExportQuestion,
+    ExportTarget, Forms, Markup, Splitting, TabItem, TabSet, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -186,6 +190,9 @@ fn closing_the_window_asks_about_every_changed_file() {
         ui.window().dispatch_event(WindowEvent::CloseRequested);
         settle(ui.window());
         assert_eq!(ui.get_doc_title(), "a.pdf");
+        let question = ui.global::<CloseQuestion>();
+        assert_eq!((question.get_number(), question.get_total()), (1, 2));
+        assert!(find(ui.window(), "1 of 2").is_some());
         answer(&ui, CloseAnswer::Cancel);
         assert!(ui.window().is_visible());
         assert_eq!((filled(&ui).as_str(), titles(&ui).len()), ("Amal", 3));
@@ -198,6 +205,8 @@ fn closing_the_window_asks_about_every_changed_file() {
         });
         assert!(ui.window().is_visible());
         assert_eq!(ui.get_doc_title(), "b.pdf");
+        settle(ui.window());
+        assert!(find(ui.window(), "2 of 2").is_some());
         answer(&ui, CloseAnswer::Discard);
         wait_until("closed window", || !ui.window().is_visible());
         let saved = saved.borrow();
@@ -225,6 +234,8 @@ fn a_changed_tab_asks_before_it_closes() {
         click(ui.window(), "Close a.pdf");
         settle(ui.window());
         assert_eq!(ui.get_doc_title(), "a.pdf");
+        let asked = ui.get_close_question();
+        assert!(asked.contains("before closing the tab?"), "{asked}");
         answer(&ui, CloseAnswer::Cancel);
         assert_eq!(titles(&ui), ["a.pdf", "b.pdf"]);
         tabs.close(0);
@@ -326,6 +337,353 @@ fn a_failed_update_keeps_the_files_for_the_next_time() {
         settle(ui.window());
         assert_eq!(titles(&ui), ["form.pdf"]);
         assert!(kept.borrow().is_none());
+        let _ = ui.hide();
+    });
+}
+
+/// Drives that answer, except for the file `slow` as long as the flag is not set.
+fn drives(tabs: &TabSet, slow: PathBuf) -> (Arc<AtomicBool>, Arc<Mutex<Vec<PathBuf>>>) {
+    let (awake, asked) = (Arc::<AtomicBool>::default(), Arc::<Mutex<Vec<_>>>::default());
+    let (flag, list) = (Arc::clone(&awake), Arc::clone(&asked));
+    tabs.set_drives(move |path| {
+        list.lock().unwrap().push(path.to_path_buf());
+        while path == slow && !flag.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        DriveAnswer {
+            real: path.canonicalize().ok(),
+            ..DriveAnswer::default()
+        }
+    });
+    (awake, asked)
+}
+
+#[test]
+fn a_new_file_opens_while_the_drive_of_an_open_one_is_gone() {
+    on_ui_thread(|| {
+        let folder = Folder::new("gone-drive");
+        let (book, form) = (folder.book("book.pdf"), folder.form("form.pdf"));
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(book.clone());
+        let (_, asked) = drives(&tabs, book.clone());
+        tabs.open(form.clone());
+        settle(ui.window());
+        assert_eq!(titles(&ui), ["book.pdf", "form.pdf"]);
+        assert_eq!(ui.global::<Tabs>().get_current(), 1);
+        // The tab that is open already shows, and so does the other one.
+        tabs.open(book);
+        assert_eq!(ui.global::<Tabs>().get_current(), 0);
+        std::fs::create_dir(folder.0.join("inside")).unwrap();
+        tabs.open(folder.0.join("inside").join("..").join("form.pdf"));
+        assert_eq!(ui.global::<Tabs>().get_current(), 1);
+        assert_eq!(titles(&ui).len(), 2);
+        let asked = asked.lock().unwrap();
+        assert!(asked.iter().all(|path| path.ends_with("form.pdf")), "{asked:?}");
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_drive_that_is_slow_does_not_hold_up_the_window() {
+    on_ui_thread(|| {
+        let folder = Folder::new("slow-drive");
+        let (book, form) = (folder.book("book.pdf"), folder.form("form.pdf"));
+        for rtl in [false, true] {
+            let (ui, tabs, _, _) = common::tabbed(rtl);
+            let current = || ui.global::<Tabs>().get_current();
+            let (awake, _) = drives(&tabs, book.clone());
+            tabs.restore(vec![book.clone(), form.clone()], 0);
+            settle(ui.window());
+            assert_eq!(titles(&ui), ["book.pdf", "form.pdf"]);
+            assert_eq!(current(), 1);
+            assert!(ui.get_error_text().contains("book.pdf"));
+
+            // Who chooses another file meanwhile stays there.
+            tabs.select(0);
+            assert!(ui.get_status().contains("book.pdf"));
+            assert_eq!(current(), 1);
+            tabs.select(1);
+            assert_eq!(ui.get_status(), "");
+            tabs.select(0);
+            awake.store(true, Ordering::SeqCst);
+            wait_until("answer of the drive", || current() == 0);
+            assert_eq!((ui.get_status(), ui.get_error_text()), ("".into(), "".into()));
+            assert!(ui.get_pages() > 0);
+            let _ = ui.hide();
+
+            // Of files that are chosen together none is lost, and the last one shows.
+            let (ui, tabs, _, _) = common::tabbed(rtl);
+            let (awake, _) = drives(&tabs, book.clone());
+            tabs.open(book.clone());
+            assert!(ui.get_status().contains("book.pdf"));
+            tabs.open(form.clone());
+            assert_eq!(titles(&ui), ["form.pdf"]);
+            awake.store(true, Ordering::SeqCst);
+            wait_until("tab", || items(&ui).len() == 2);
+            assert_eq!(ui.global::<Tabs>().get_current(), 0);
+            tabs.select(1);
+            assert_eq!(ui.global::<Tabs>().get_current(), 1);
+            assert!(ui.get_error_text().is_empty() && ui.get_pages() > 0);
+            let _ = ui.hide();
+
+            // Alone in the window, it shows as soon as the drive answers.
+            let (ui, tabs, _, _) = common::tabbed(rtl);
+            let (awake, _) = drives(&tabs, book.clone());
+            tabs.restore(vec![book.clone()], 0);
+            assert_eq!(ui.global::<Tabs>().get_current(), -1);
+            assert!(ui.get_status().contains("book.pdf"));
+            awake.store(true, Ordering::SeqCst);
+            wait_until("file", || ui.global::<Tabs>().get_current() == 0);
+            assert_eq!(ui.get_error_text(), "");
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
+fn changes_of_a_file_on_a_lost_drive_can_be_saved_elsewhere() {
+    on_ui_thread(|| {
+        let folder = Folder::new("lost-drive");
+        let (ui, tabs, kept_out) = saving(Limits::attachment());
+        let (lost, other) = (folder.form("far/a.pdf"), folder.book("b.pdf"));
+        tabs.open(other.clone());
+        tabs.open(lost.clone());
+        settle(ui.window());
+        let _gone = silence(&folder.0.join("far"));
+        fill(&ui, "Amal");
+        let start = std::time::Instant::now();
+        let safe = folder.0.join("safe.pdf");
+        tabs.save_as(&lost, safe.clone());
+        settle(ui.window());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(ui.get_error_text(), "");
+        assert_eq!(name_in(&std::fs::read(&safe).unwrap()), "Amal");
+        assert_eq!(*kept_out.borrow(), [other]);
+        assert_eq!(titles(&ui), ["b.pdf", "safe.pdf"]);
+        let _ = ui.hide();
+    });
+}
+
+/// The window goes on while a save waits, and saves once the drive answers or is given up.
+#[test]
+fn a_save_waits_for_its_drive_beside_the_window() {
+    on_ui_thread(|| {
+        let folder = Folder::new("slow-save");
+        let (ui, tabs, _) = saving(Limits::attachment());
+        let (slow, other) = (folder.form("far/a.pdf"), folder.book("b.pdf"));
+        tabs.open(other);
+        tabs.open(slow.clone());
+        settle(ui.window());
+        let soon = std::time::Duration::from_millis(900);
+
+        // A plain save, on a drive that wakes up.
+        let gone = silence(&folder.0.join("far"));
+        fill(&ui, "Amal");
+        let start = std::time::Instant::now();
+        ui.invoke_organize_save(false, false);
+        assert!(start.elapsed() < soon);
+        let made = folder.0.join("far").join("a.edited.pdf");
+        assert!(ui.get_status().contains("has not answered yet"));
+        assert!(ui.get_dirty() && !made.exists());
+        drop(gone);
+        wait_until("saved file", || !ui.get_dirty());
+        assert_eq!(name_in(&std::fs::read(&made).unwrap()), "Amal");
+        assert_eq!(ui.get_error_text(), "");
+
+        // Save As, to a drive that wakes up.
+        let gone = silence(&folder.0.join("far"));
+        let chosen = folder.0.join("far").join("c.pdf");
+        let start = std::time::Instant::now();
+        tabs.save_as(&slow, chosen.clone());
+        assert!(start.elapsed() < soon && !chosen.exists());
+        drop(gone);
+        wait_until("chosen file", || chosen.exists());
+        assert_eq!(titles(&ui), ["b.pdf", "c.pdf"]);
+
+        // Another file shows for a while.
+        std::fs::remove_file(&chosen).unwrap();
+        let gone = silence(&folder.0.join("far"));
+        ui.invoke_organize_save(false, false);
+        tabs.select(0);
+        tabs.select(1);
+        drop(gone);
+        wait_until("file after coming back", || chosen.exists());
+        assert_eq!(ui.get_error_text(), "");
+
+        // It still shows when the drive answers. Neither of the two is saved.
+        std::fs::remove_file(&chosen).unwrap();
+        let gone = silence(&folder.0.join("far"));
+        ui.invoke_organize_save(false, false);
+        tabs.select(0);
+        drop(gone);
+        wait_until("line", || ui.get_error_text().contains("Nothing was saved"));
+        assert!(!chosen.exists() && !folder.0.join("b.edited.pdf").exists());
+
+        // Closing does not wait either: the window stays, and says why.
+        tabs.select(1);
+        settle(ui.window());
+        let gone = silence(&folder.0.join("far"));
+        let start = std::time::Instant::now();
+        assert!(!ui.invoke_save_answered(false, false));
+        assert!(start.elapsed() < soon);
+        assert!(ui.get_error_text().contains("has not answered yet"));
+        drop(gone);
+        wait_until("save", || ui.invoke_save_answered(false, false));
+        assert!(chosen.exists());
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn nothing_closes_while_a_save_waits_for_its_drive() {
+    on_ui_thread(|| {
+        let folder = Folder::new("close-save");
+        let (ui, tabs, _) = saving(Limits::attachment());
+        let near = folder.form("a.pdf");
+        std::fs::create_dir(folder.0.join("far")).unwrap();
+        tabs.open(near.clone());
+        settle(ui.window());
+
+        // Nothing was changed, so closing would ask nothing.
+        let gone = silence(&folder.0.join("far"));
+        let chosen = folder.0.join("far").join("c.pdf");
+        tabs.save_as(&near, chosen.clone());
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(ui.window().is_visible());
+        assert!(ui.get_error_text().contains("nothing was closed"));
+        ui.set_error_text("".into());
+        tabs.close(0);
+        assert_eq!(titles(&ui).len(), 1);
+        assert!(ui.get_error_text().contains("nothing was closed"));
+        drop(gone);
+        wait_until("chosen file", || chosen.exists());
+        assert_eq!(ui.get_error_text(), "");
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        wait_until("closed window", || !ui.window().is_visible());
+    });
+}
+
+#[test]
+fn typing_goes_on_when_the_drive_answers() {
+    on_ui_thread(|| {
+        let folder = Folder::new("type-save");
+        let (ui, tabs, _) = saving(Limits::attachment());
+        tabs.open(folder.form("far/a.pdf"));
+        settle(ui.window());
+        fill(&ui, "Amal");
+        let gone = silence(&folder.0.join("far"));
+        ui.invoke_organize_save(false, false);
+        fill(&ui, "Basma");
+        let draft = ui.global::<Forms>().get_draft();
+        assert!(draft.contains("Basma"));
+        drop(gone);
+        let made = folder.0.join("far").join("a.edited.pdf");
+        wait_until("saved file", || made.exists());
+        // What was typed at the time of the save is in the file, and the rest is still there.
+        assert_eq!(name_in(&std::fs::read(&made).unwrap()), "Amal");
+        assert_eq!(ui.global::<Forms>().get_draft(), draft);
+        assert!(!ui.get_dirty());
+        assert!(!ui.invoke_finish_typing());
+        assert!(ui.get_dirty());
+        assert_eq!(filled(&ui), draft.as_str());
+
+        // A change that was finished before the drive answered is in the file.
+        let gone = silence(&folder.0.join("far"));
+        ui.invoke_organize_save(false, false);
+        fill(&ui, "Dana");
+        assert!(!ui.invoke_finish_typing());
+        let now = filled(&ui);
+        drop(gone);
+        wait_until("second save", || !ui.get_dirty());
+        assert_eq!(name_in(&std::fs::read(&made).unwrap()), now);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_chosen_file_that_waits_is_neither_replaced_nor_saved_twice() {
+    on_ui_thread(|| {
+        let folder = Folder::new("twice");
+        let (ui, tabs, _) = saving(Limits::attachment());
+        let (a, b) = (folder.form("a.pdf"), folder.book("b.pdf"));
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        tabs.open(b.clone());
+        tabs.open(a.clone());
+        settle(ui.window());
+
+        // A file that came during the wait.
+        let gone = silence(&far);
+        let there = far.join("there.pdf");
+        tabs.save_as(&a, there.clone());
+        std::fs::write(&there, b"keep").unwrap();
+        drop(gone);
+        wait_until("line", || ui.get_error_text().contains("not replaced"));
+        assert_eq!(std::fs::read(&there).unwrap(), b"keep");
+        ui.set_error_text("".into());
+
+        // Two files to the same name: the second one hears why not.
+        let gone = silence(&far);
+        let same = far.join("same.pdf");
+        tabs.save_as(&a, same.clone());
+        tabs.select(0);
+        tabs.save_as(&b, same.clone());
+        assert!(ui.get_error_text().contains("Choose another name"));
+        ui.set_error_text("".into());
+        tabs.select(1);
+
+        // Another name chosen for the first one: only that is made.
+        let other = folder.0.join("other.pdf");
+        tabs.save_as(&a, other.clone());
+        assert!(other.exists());
+        assert_eq!(titles(&ui), ["b.pdf", "other.pdf"]);
+        assert_eq!(ui.global::<Tabs>().get_saves_waiting(), 0);
+        drop(gone);
+        let start = std::time::Instant::now();
+        wait_until("end of the wait", || start.elapsed().as_millis() > 300);
+        assert!(!same.exists());
+        assert_eq!(ui.get_error_text(), "");
+
+        // A second choice that fails leaves the first one waiting.
+        let gone = silence(&far);
+        let first = far.join("first.pdf");
+        tabs.save_as(&other, first.clone());
+        tabs.save_as(&other, folder.0.join("none").join("c.pdf"));
+        assert_eq!(ui.get_error_text(), "Save failed");
+        assert_eq!(ui.global::<Tabs>().get_saves_waiting(), 1);
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(ui.window().is_visible());
+        drop(gone);
+        wait_until("first choice", || first.exists());
+        assert_eq!(titles(&ui), ["b.pdf", "first.pdf"]);
+
+        // Of two that wait, the tab is the last one.
+        let gone = silence(&far);
+        let last = far.join("last.pdf");
+        tabs.save_as(&first, far.join("before.pdf"));
+        tabs.save_as(&first, last.clone());
+        drop(gone);
+        wait_until("both", || ui.global::<Tabs>().get_saves_waiting() == 0);
+        assert!(last.exists());
+        assert_eq!(titles(&ui), ["b.pdf", "last.pdf"]);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_file_of_the_last_time_that_is_open_by_another_name_shows_once() {
+    on_ui_thread(|| {
+        let folder = Folder::new("two-names");
+        let (book, form) = (folder.book("book.pdf"), folder.form("form.pdf"));
+        std::fs::create_dir(folder.0.join("inside")).unwrap();
+        let other = folder.0.join("inside").join("..").join("book.pdf");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.restore(vec![book, form, other], 0);
+        settle(ui.window());
+        tabs.select(1);
+        tabs.select(2);
+        assert_eq!(titles(&ui), ["book.pdf", "form.pdf"]);
+        assert_eq!(ui.global::<Tabs>().get_current(), 0);
         let _ = ui.hide();
     });
 }
@@ -464,6 +822,73 @@ fn the_close_question_never_answers_for_another_tab() {
     });
 }
 
+/// Closes the first tab, whose changes are not saved, and looks at the question.
+fn ask_about(ui: &ViewerWindow, tabs: &Rc<TabSet>, asked: &str) {
+    tabs.close(0);
+    settle(ui.window());
+    assert!(ui.get_unsaved_open());
+    assert!(find(ui.window(), asked).is_some(), "no question {asked:?}");
+}
+
+/// Keep editing goes back to what was typed in, also when the value there is refused.
+#[test]
+fn the_question_names_the_file_and_gives_the_keys_back() {
+    on_ui_thread(|| {
+        let folder = Folder::new("names");
+        let long = format!("{}2026.pdf", "a very long name of a contract ".repeat(3));
+        for name in [long.as_str(), "عقد 2026 (final).pdf"] {
+            let (ui, tabs, saved, _) = common::tabbed(false);
+            tabs.open(folder.form(name));
+            settle(ui.window());
+            fill(&ui, "Ama");
+            settle(ui.window());
+            let short = maktab_kit::names::short(name);
+            assert!(short.ends_with(".pdf"));
+            let asked =
+                format!("Save changes to “\u{2068}{short}\u{2069}” before closing the tab?");
+            ask_about(&ui, &tabs, &asked);
+            common::key(ui.window(), Key::Escape);
+            settle(ui.window());
+            assert!(!ui.get_unsaved_open() && titles(&ui).len() == 1);
+            common::type_text(ui.window(), "l");
+            ask_about(&ui, &tabs, &asked);
+            common::key(ui.window(), Key::Return);
+            settle(ui.window());
+            assert!(titles(&ui).is_empty());
+            assert_eq!(name_in(&saved.borrow()[0].1), "Amal");
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// The place of the tab changes while its question is open. The answer is still about its file.
+#[test]
+fn an_answer_reaches_its_own_file_after_a_tab_before_it_went() {
+    on_ui_thread(|| {
+        let folder = Folder::new("moved");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(folder.book("a.pdf"));
+        for (name, text) in [("b.pdf", "Basma"), ("c.pdf", "Celine")] {
+            tabs.open(folder.form(name));
+            settle(ui.window());
+            fill(&ui, text);
+        }
+        tabs.close(1);
+        settle(ui.window());
+        let question = ui.global::<CloseQuestion>();
+        assert!(ui.get_close_question().contains("b.pdf"));
+        // One tab is asked about alone.
+        assert_eq!(question.get_total(), 0);
+        tabs.close(0);
+        settle(ui.window());
+        assert!(question.get_open() && ui.get_close_question().contains("b.pdf"));
+        answer(&ui, CloseAnswer::Discard);
+        assert_eq!(titles(&ui), ["c.pdf"]);
+        assert!(items(&ui)[0].unsaved);
+        let _ = ui.hide();
+    });
+}
+
 #[test]
 fn a_file_closed_without_saving_still_comes_back() {
     on_ui_thread(|| {
@@ -481,6 +906,48 @@ fn a_file_closed_without_saving_still_comes_back() {
         answer(&ui, CloseAnswer::Discard);
         wait_until("closed window", || !ui.window().is_visible());
         assert_eq!(kept.borrow().as_ref().unwrap().0, [book, form]);
+    });
+}
+
+/// Files in the merge queue are not in the document yet, and saving leaves them out.
+#[test]
+fn a_merge_queue_is_asked_about_before_it_goes() {
+    on_ui_thread(|| {
+        let folder = Folder::new("queue");
+        let (ui, tabs, saved, _) = common::tabbed(false);
+        let more = folder.book("more.pdf");
+        tabs.open(folder.book("a.pdf"));
+        settle(ui.window());
+        tabs.add_files(vec![more], "", None);
+        assert_eq!(ui.get_merge_sources().row_count(), 1);
+        tabs.open(folder.book("b.pdf"));
+        settle(ui.window());
+        let question = ui.global::<CloseQuestion>();
+
+        // The tab alone, and then the window.
+        for tab in [true, false] {
+            if tab {
+                tabs.close(0);
+            } else {
+                tabs.select(1);
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+            }
+            settle(ui.window());
+            assert_eq!(ui.get_doc_title(), "a.pdf");
+            assert!(question.get_open() && question.get_unapplied());
+            assert_eq!(
+                ui.get_close_question(),
+                "Some files or text are not in the document yet. Close anyway?"
+            );
+            answer(&ui, CloseAnswer::Cancel);
+            assert_eq!(titles(&ui), ["a.pdf", "b.pdf"]);
+            assert_eq!(ui.get_merge_sources().row_count(), 1);
+        }
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        answer(&ui, CloseAnswer::Discard);
+        wait_until("closed window", || !ui.window().is_visible());
+        assert!(saved.borrow().is_empty());
     });
 }
 
@@ -521,11 +988,8 @@ fn closing_the_window_takes_over_the_question_of_a_tab() {
         settle(ui.window());
         let question = ui.global::<CloseQuestion>();
         assert!(question.get_open() && ui.global::<Tabs>().get_closing_tab());
-        assert!(
-            question.get_text().contains("form.pdf"),
-            "{}",
-            question.get_text()
-        );
+        let asked = ui.get_close_question();
+        assert!(asked.contains("form.pdf"), "{asked}");
 
         ui.window().dispatch_event(WindowEvent::CloseRequested);
         settle(ui.window());

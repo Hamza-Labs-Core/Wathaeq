@@ -1845,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "guide-build"
-version = "0.1.53"
+version = "0.1.55"
 dependencies = [
  "maktab-kit",
 ]
@@ -2983,8 +2983,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.34"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.34#e507da2fd2fb3accd3d04cc819cf6faab8e08e3f"
+version = "0.9.36"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=264383d47be66e639f955f9f56bdac90aba500d5#264383d47be66e639f955f9f56bdac90aba500d5"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -3011,8 +3011,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-print"
-version = "0.9.34"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.34#e507da2fd2fb3accd3d04cc819cf6faab8e08e3f"
+version = "0.9.36"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=264383d47be66e639f955f9f56bdac90aba500d5#264383d47be66e639f955f9f56bdac90aba500d5"
 dependencies = [
  "hayro",
  "hayro-write",
@@ -5768,7 +5768,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.53"
+version = "0.1.55"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -5778,11 +5778,12 @@ dependencies = [
  "wathaeq-core",
  "wathaeq-render",
  "wathaeq-slint",
+ "xattr",
 ]
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.53"
+version = "0.1.55"
 dependencies = [
  "aes",
  "cbc",
@@ -5806,7 +5807,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.53"
+version = "0.1.55"
 dependencies = [
  "hayro",
  "image",
@@ -5817,7 +5818,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.53"
+version = "0.1.55"
 dependencies = [
  "arboard",
  "chrono",
@@ -5826,12 +5827,14 @@ dependencies = [
  "i-slint-backend-testing",
  "i-slint-core",
  "maktab-kit",
+ "miniz_oxide 0.8.9",
  "pdf-writer 0.16.0",
  "slint",
  "slint-build",
  "tracing",
  "wathaeq-core",
  "wathaeq-render",
+ "winapi-util",
 ]
 
 [[package]]
@@ -6164,6 +6167,15 @@ dependencies = [
  "naga-types",
  "raw-window-handle",
  "static_assertions",
+]
+
+[[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

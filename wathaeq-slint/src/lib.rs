@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+mod attached;
 mod bookmarks;
 mod close;
 mod compare;
@@ -33,19 +34,24 @@ mod save_as;
 mod selection;
 mod shared;
 mod sign;
+mod smaller;
 mod tabs;
 mod writing;
 pub use data::data_folder;
+pub mod drives;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
 pub mod print;
+pub use attached::{AttachedStore, Chosen, NotStored};
 pub use parts::PartsWriter;
 pub use save_as::{save_target, SaveTarget};
 #[cfg(feature = "winit")]
 #[doc(hidden)]
 pub use shared::window_event;
 pub use shared::{in_arabic, start_settings};
+#[cfg(feature = "test-probe")]
+pub use tabs::DriveAnswer;
 pub use tabs::TabSet;
 pub mod update;
 
@@ -432,6 +438,10 @@ pub struct Session {
     /// Files that were chosen or dropped, on their way into the pages or the merge list.
     chosen: Vec<PathBuf>,
     contributing_paths: Vec<PathBuf>,
+    /// The file that a save goes to, or lies beside.
+    save_place: Option<Rc<RefCell<PathBuf>>>,
+    /// Saves it after its drive has answered, while a window shows it.
+    late_save: Option<std::rc::Weak<save_as::LateSave>>,
     title: String,
     options: RenderOptions,
     paper: i32,
@@ -508,12 +518,14 @@ impl Session {
         session.edit = edit;
         session.lock = lock;
         session.sync_live_document()?;
+        session.marked = redact::Marked::on(&session.edit);
         Ok(session)
     }
 
     fn from_document(doc: Arc<Document>, bytes: Vec<u8>, filename: String) -> Self {
         let edit = EditSession::from_document(Arc::clone(&doc), bytes);
         let doc_revision = edit.revision();
+        let marked = redact::Marked::on(&edit);
         let title = doc
             .metadata()
             .title
@@ -529,6 +541,8 @@ impl Session {
             merge_queue: Vec::new(),
             chosen: Vec::new(),
             contributing_paths: Vec::new(),
+            save_place: None,
+            late_save: None,
             title,
             options: RenderOptions::default(),
             paper: 0,
@@ -548,7 +562,7 @@ impl Session {
             collapsed_outline: HashSet::new(),
             markup: markup::MarkState::default(),
             forms: forms::FormState::default(),
-            marked: redact::Marked::default(),
+            marked,
             lock: None,
             only_titles: false,
         };
@@ -568,7 +582,7 @@ impl Session {
         }
         let new_doc = self.edit.live_document()?;
         let new_count = new_doc.page_count();
-        self.doc = new_doc;
+        let old_doc = std::mem::replace(&mut self.doc, new_doc);
         self.doc_revision = rev;
         let only_comments = self.note_live_change();
         if only_titles {
@@ -581,7 +595,7 @@ impl Session {
             self.selection_anchor = None;
             return Ok(true);
         }
-        self.marked.pages_changed();
+        self.marked.follow(&self.edit, &old_doc, &self.doc);
         self.page_cache.clear();
         self.thumb_cache.clear();
         self.partial_pages.clear();
@@ -833,6 +847,7 @@ impl Session {
     /// Record an imported source filesystem path for save-target collision protection.
     pub fn record_contributing_path(&mut self, path: PathBuf) {
         if !self.contributing_paths.iter().any(|p| p == &path) {
+            drives::ask(&path);
             self.contributing_paths.push(path);
         }
     }
@@ -2126,6 +2141,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
+    (
+        "smaller",
+        "Make a smaller copy",
+        "إنشاء نسخة أصغر",
+        "",
+        false,
+    ),
     ("save-mode", "Compact save", "حفظ مضغوط", "", true),
     (
         "rotate-pages-cw",
@@ -2240,7 +2262,7 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 9] = [
+const TAB_COMMANDS: [&str; 10] = [
     "open",
     "close-tab",
     "next-tab",
@@ -2248,6 +2270,7 @@ const TAB_COMMANDS: [&str; 9] = [
     "reopen-tabs",
     "save-as",
     "split",
+    "smaller",
     "redact",
     "compare",
 ];
@@ -2950,21 +2973,9 @@ fn bind_session(
 
     win.set_outline(Rc::new(VecModel::from(session.visible_outline())).into());
 
-    let att_entries: Vec<AttachmentEntry> = session
-        .document()
-        .embedded_files()
-        .iter()
-        .map(|f| AttachmentEntry {
-            name: f.name.clone().into(),
-            detail: f
-                .size_bytes
-                .map(|b| format!("{b} B"))
-                .unwrap_or_else(|| "—".to_string())
-                .into(),
-            warning: f.potentially_executable,
-        })
-        .collect();
-    win.set_attachments(Rc::new(VecModel::from(att_entries)).into());
+    win.set_attachments(attached::entries(session.edit.base_document()));
+    win.global::<Attached>()
+        .set_more(session.edit.base_document().has_more_embedded_files());
 
     let sig_entries: Vec<SignatureEntry> = session
         .document()
@@ -4357,6 +4368,7 @@ fn bind_session(
             } else {
                 SaveMode::Incremental
             };
+            let mut done = false;
             if let Some(sink) = &save_sink {
                 update::take_saved_as();
                 let mut s = state.borrow_mut();
@@ -4370,6 +4382,7 @@ fn bind_session(
                     Ok(msg) => {
                         // Clear dirty ONLY after durable persistence succeeds!
                         s.mark_saved();
+                        done = true;
                         // The tab is the file from Save As, and goes along when a later save had
                         // to take another name.
                         let tabs = updater_binding.tabs.borrow().upgrade();
@@ -4394,6 +4407,7 @@ fn bind_session(
                 }
             }
             w.invoke_save_requested(compact);
+            done
         })
     };
     layout::bind(win, &state);
@@ -4642,6 +4656,7 @@ fn sync_organizer_ui(win: &ViewerWindow, session: &Session) {
     win.set_merge_sources(Rc::new(VecModel::from(merge_labels)).into());
     win.set_dirty(session.edit.is_dirty());
     win.set_doc_encrypted(session.edit.requires_decrypt_consent());
+    smaller::sync(win, session);
     win.set_can_undo(session.edit.can_undo());
     win.set_can_redo(session.edit.can_redo());
     TabSet::changed(win);

@@ -1441,7 +1441,7 @@ pub(crate) fn remap_outline(
 // ============================================================================
 
 /// Source specification for a single page inside an `EditSession`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PageOrigin {
     /// Original page from an open `Document` in `EditSession::sources[source_idx]`.
     SourcePage {
@@ -1494,7 +1494,7 @@ pub(crate) fn ensure_not_truncated(doc: &Document, op: &str) -> Result<()> {
 }
 
 /// Logical state of one page in the editable document.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PageSlot {
     /// Stable monotonic slot identity preserved across reorder/insert/delete/replace/undo/redo
     /// so explicitly selected overlays stay bound to their intended pages.
@@ -1506,6 +1506,25 @@ pub(crate) struct PageSlot {
     pub crop_override: Option<PdfBox>,
     /// Stable origin index in the base document (if derived from base page `i`) for bookmark remapping.
     pub base_page_index: Option<usize>,
+}
+
+/// Which page this is and how it lies. Equal places have the same content in the same spots, the
+/// same edges and the same rotation, whatever was printed over the page or added to it as comments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PagePlace {
+    slot: PageSlot,
+    /// What makes the content smaller, to leave room for a header, a footer or both.
+    shrunk: Vec<Shrunk>,
+}
+
+/// Header, footer, margin and font size.
+type Shrunk = (bool, bool, f32, f32);
+
+impl PagePlace {
+    /// The number of [`EditSession::page_id`].
+    pub fn id(&self) -> u64 {
+        self.slot.slot_id
+    }
 }
 
 /// Overlay layer descriptor attached to an `EditSession` (rendered as non-destructive Form XObjects).
@@ -1943,6 +1962,41 @@ impl EditSession {
     /// A number that stays with this page when pages are moved, added or deleted.
     pub fn page_id(&self, page: usize) -> Option<u64> {
         self.current.pages.get(page).map(|slot| slot.slot_id)
+    }
+
+    /// Every page as it lies now, to tell later which of them are still the same.
+    pub fn page_places(&self) -> Vec<PagePlace> {
+        let mut places: Vec<PagePlace> = self
+            .current
+            .pages
+            .iter()
+            .map(|slot| PagePlace {
+                slot: slot.clone(),
+                shrunk: Vec::new(),
+            })
+            .collect();
+        for layer in &self.current.overlays {
+            let OverlayLayer::HeaderFooter(cfg) = layer else {
+                continue;
+            };
+            let any = |texts: [&String; 3]| texts.iter().any(|t| !t.trim().is_empty());
+            let header = any([&cfg.header_left, &cfg.header_center, &cfg.header_right]);
+            let footer = any([&cfg.footer_left, &cfg.footer_center, &cfg.footer_right]);
+            if !cfg.shrink_to_avoid_overlap || !(header || footer) {
+                continue;
+            }
+            let shrunk = (header, footer, cfg.margin_y, cfg.font_size);
+            let on: Vec<usize> = match &cfg.pages {
+                Some(pages) => pages.clone(),
+                None => (0..places.len()).collect(),
+            };
+            for page in on {
+                if let Some(place) = places.get_mut(page) {
+                    place.shrunk.push(shrunk);
+                }
+            }
+        }
+        places
     }
 
     /// Where the page with this id is now.
@@ -2832,8 +2886,18 @@ impl EditSession {
 
     pub(crate) fn save_locked(
         &self,
+        options: SaveOptions,
+        protection: Option<&Protection>,
+    ) -> Result<Vec<u8>> {
+        self.save_changed(options, protection, &mut |_| Ok(()))
+    }
+
+    /// Save after `change` had a look at everything a compact save writes.
+    pub(crate) fn save_changed(
+        &self,
         mut options: SaveOptions,
         protection: Option<&Protection>,
+        change: &mut dyn FnMut(&mut PdfBuilder) -> Result<()>,
     ) -> Result<Vec<u8>> {
         if protection.is_some() {
             options.mode = SaveMode::Compact;
@@ -2900,11 +2964,12 @@ impl EditSession {
                     return Ok(bytes);
                 }
             }
-            return view.save_locked(options, protection);
+            return view.save_changed(options, protection, change);
         }
         match options.mode {
             SaveMode::Compact => {
-                let builder = self.build_whole()?;
+                let mut builder = self.build_whole()?;
+                change(&mut builder)?;
                 match protection {
                     Some(protection) => builder.finish_protected(protection, self.limits),
                     None => builder.finish_compact(self.limits),

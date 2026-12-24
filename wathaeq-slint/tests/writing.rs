@@ -45,6 +45,9 @@ impl PartsWriter for Nowhere {
     fn redacted(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+    fn smaller(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     fn folder(&self, _: &Path) -> std::io::Result<PathBuf> {
         Err(std::io::ErrorKind::Unsupported.into())
     }

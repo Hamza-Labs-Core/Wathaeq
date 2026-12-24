@@ -25,6 +25,8 @@ From then on the tab shows the new file, and **Save** updates it. The file you o
 
 If another program changed the new file in the meantime, **Save** leaves it alone and writes a new one, with `-edited` added to the name. The tab then shows that name.
 
+If the network drive of a file does not answer, a line in the status bar says that saving waits for it. You can go on working meanwhile, and changes that you make until the drive answers may be saved too. If another file is showing when the drive answers, nothing is saved, and a line tells you so. The window stays open while a save waits, and an update waits too. If the drive has still not answered after about 10 seconds, nothing is saved either. Your changes stay in the window, and **Save As** can bring them to another place. Files on other drives are saved as usual.
+
 If the file cannot be written, a line says why, for example that you cannot write in this folder. Nothing is saved then, and your changes stay in the window.
 
 ## Two ways to save
@@ -56,17 +58,27 @@ Otherwise **Save** shows an error, in English, until you agree to a copy without
 
 ## Close the file
 
-With unsaved changes, a bar asks **Save your changes to “name.pdf” before closing?** with the name of your file.
+With unsaved changes, Wathaeq asks **Save changes to “name.pdf” before closing?** with the name of your file.
 
 - **Save** saves the document, then closes the window. If the save does not work, the window stays open and shows the reason.
-- **Don't save** closes the window without your changes.
-- **Cancel**, or <kbd>Esc</kbd>, keeps the window open.
+- **Keep editing**, or <kbd>Esc</kbd>, keeps the window open.
+- **Discard changes** closes the window without saving.
+
+When you close a tab with unsaved changes, the same question asks about its file. Only the tab closes.
+
+When you close a window with several files, the question comes for each changed file in turn. A file that you answered with **Discard changes** is closed at once. It stays closed if you choose **Keep editing** for a later file.
+
+Saving leaves out files that still wait in the merge queue, and text that you typed and did not apply, such as a watermark. A bar then says **Some files or text are not in the document yet. Close anyway?** Click **Go back** to add them, or **Close anyway**.
+
+The bar also asks when you marked places to black out and did not make the new file: **What you marked to black out is not blacked out yet. Close anyway?** The marks go when you close the file. See [Black out for good](20-black-out.md).
+
+While Wathaeq still writes files, such as a smaller copy or all attached files, the window stays open and a line says so. Wait until it is done, or close again to stop it. Files that are finished stay.
 
 On a Mac, <kbd>Cmd+Q</kbd> asks the same question. Quitting from the Dock, or shutting down the Mac, does not ask: save first.
 
 ## If Wathaeq stops before you save
 
-A few seconds after a change, Wathaeq keeps a copy of the document with your changes on your computer. When you save, undo the changes or choose **Don't save**, the copy is deleted.
+A few seconds after a change, Wathaeq keeps a copy of the document with your changes on your computer. When you save, undo the changes or choose **Discard changes**, the copy is deleted.
 
 If Wathaeq or the computer stops first, a bar asks the next time you open Wathaeq: **The last changes to “name.pdf” were not saved. There is a copy from 14:32. Get them back?** The time is when the copy was made.
 

@@ -23,7 +23,7 @@ fn first_free(
             (Some((what, end)), n) => format!("{stem}-{what}-{n}.{end}"),
             (None, n) => format!("{stem}-{what}-{n}"),
         });
-        if path_occupied(&path) {
+        if path_occupied(&path)? {
             continue;
         }
         match make(&path) {
@@ -44,6 +44,12 @@ impl PartsWriter for BesideSource {
 
     fn redacted(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
         first_free(source, "redacted.pdf", |path| {
+            edited_copy::create_new(path, bytes)
+        })
+    }
+
+    fn smaller(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        first_free(source, "smaller.pdf", |path| {
             edited_copy::create_new(path, bytes)
         })
     }
@@ -90,6 +96,14 @@ mod tests {
         {
             let bytes = [n as u8];
             assert_eq!(writer.redacted(&source, &bytes).unwrap(), dir.join(name));
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes);
+        }
+        for (n, name) in ["عقد 2-smaller.pdf", "عقد 2-smaller-2.pdf"]
+            .iter()
+            .enumerate()
+        {
+            let bytes = [n as u8];
+            assert_eq!(writer.smaller(&source, &bytes).unwrap(), dir.join(name));
             assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes);
         }
 
