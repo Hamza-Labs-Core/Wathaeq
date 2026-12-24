@@ -15,10 +15,11 @@
 use crate::error::{Error, Result};
 use crate::image_io::{DecodedImage, ImageColor};
 use crate::limits::Limits;
+use crate::needs::{Names, Needs, TABLES};
 use crate::security::{inspect_base_xref, BaseXrefInfo};
 use hayro_syntax::object::{
-    Array as HArray, Dict as HDict, MaybeRef, Object as HObject, ObjectIdentifier,
-    Stream as HStream,
+    Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
+    Stream as HStream, String as HString,
 };
 use hayro_syntax::page::Rotation;
 use hayro_syntax::xref::XRef;
@@ -231,6 +232,16 @@ impl PdfVal {
     }
 }
 
+/// A new file, and whether all of it is known.
+#[derive(Debug, Clone)]
+pub struct Written {
+    /// The file.
+    pub bytes: Vec<u8>,
+    /// Something in it could not be read to its end. Its pictures, fonts and drawings were all
+    /// kept, so some of them can be from other pages, deleted ones too.
+    pub unclear: bool,
+}
+
 /// In-memory PDF object builder supporting lossless imports, GC compaction, and incremental updates.
 pub struct PdfBuilder {
     objects: BTreeMap<u32, PdfVal>,
@@ -240,6 +251,7 @@ pub struct PdfBuilder {
     catalog_id: u32,
     info_id: Option<u32>,
     version: (u8, u8),
+    unclear: bool,
 }
 
 impl Default for PdfBuilder {
@@ -263,6 +275,7 @@ impl PdfBuilder {
             catalog_id: 0,
             info_id: None,
             version: (1, 7),
+            unclear: false,
         }
     }
 
@@ -287,6 +300,7 @@ impl PdfBuilder {
             catalog_id: 0,
             info_id: None,
             version: (1, 7),
+            unclear: false,
         })
     }
 
@@ -302,7 +316,13 @@ impl PdfBuilder {
             catalog_id: 0,
             info_id: None,
             version: (1, 7),
+            unclear: false,
         }
+    }
+
+    /// See [`Written::unclear`].
+    pub(crate) fn is_unclear(&self) -> bool {
+        self.unclear
     }
 
     pub(crate) fn version(&self) -> (u8, u8) {
@@ -752,6 +772,31 @@ pub struct PdfCopier<'a> {
     pruned: HashSet<ObjectIdentifier>,
     duplicated_annots: Vec<(u32, u32)>,
     copied_count: usize,
+    needs: Needs,
+    /// Some pages are left out, so nothing that stands for the whole document may come along.
+    partial: bool,
+    /// The structure for screen readers stays behind.
+    no_structure: bool,
+    /// The form fields that come along, once that is known.
+    fields: Option<HashSet<ObjectIdentifier>>,
+    /// The fonts that the text of form fields names, once somebody asked.
+    typed_with: Option<HashSet<Vec<u8>>>,
+}
+
+/// A page or a part of the page tree. Those that are taken along have their numbers before
+/// anything names them, so any other one was deleted earlier or is left out now.
+fn is_lost_page(obj: &HObject<'_>) -> bool {
+    let HObject::Dict(dict) = obj else {
+        return false;
+    };
+    match dict.get::<HName<'_>>(b"Type").as_deref() {
+        Some(kind) => matches!(kind, b"Page" | b"Pages"),
+        None => {
+            dict.contains_key(b"Contents")
+                && dict.contains_key(b"Parent")
+                && (dict.contains_key(b"MediaBox") || dict.contains_key(b"Resources"))
+        }
+    }
 }
 
 impl<'a> PdfCopier<'a> {
@@ -764,7 +809,244 @@ impl<'a> PdfCopier<'a> {
             pruned: HashSet::new(),
             duplicated_annots: Vec::new(),
             copied_count: 0,
+            needs: Needs::new(limits.clamped()),
+            partial: false,
+            no_structure: false,
+            fields: None,
+            typed_with: None,
         }
+    }
+
+    /// Some pages of the document are left out.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.partial
+    }
+
+    /// Leave out all pages but `pages`, all annotations but `annots`, and what belongs only to
+    /// them: form fields without a place on a page that stays, and the values of the whole form
+    /// that some forms keep a second time. The pages that stay must have their numbers already.
+    pub(crate) fn leave_rest(
+        &mut self,
+        pages: &HashSet<usize>,
+        annots: &HashMap<ObjectIdentifier, u32>,
+        structure: bool,
+    ) {
+        self.no_structure = !structure;
+        let mut taken = HashSet::new();
+        for (index, page) in self.pdf.pages().iter().enumerate() {
+            let id = page.raw().obj_id();
+            if pages.contains(&index) {
+                taken.extend(id);
+            } else {
+                self.partial = true;
+                if let Some(id) = id {
+                    self.mark_pruned(id);
+                }
+            }
+            let list = page.raw().get::<HArray<'_>>(b"Annots");
+            for annot in list.iter().flat_map(HArray::raw_iter) {
+                let id = annot.as_obj_ref().map(ObjectIdentifier::from);
+                if let Some(id) = id.filter(|id| !annots.contains_key(id)) {
+                    self.partial = true;
+                    self.mark_pruned(id);
+                }
+            }
+        }
+        let xref = self.pdf.xref();
+        let form = xref
+            .get::<HDict<'_>>(xref.root_id())
+            .and_then(|root| root.get::<HDict<'_>>(b"AcroForm"));
+        let Some(list) = form.and_then(|form| form.get::<HArray<'_>>(b"Fields")) else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        for field in list.raw_iter().filter_map(|f| f.as_obj_ref()) {
+            self.field_stays(field.into(), annots, &taken, &mut seen, 0);
+        }
+        seen.retain(|id| !self.pruned.contains(id));
+        self.fields = Some(seen);
+    }
+
+    fn field_stays(
+        &mut self,
+        id: ObjectIdentifier,
+        annots: &HashMap<ObjectIdentifier, u32>,
+        pages: &HashSet<ObjectIdentifier>,
+        seen: &mut HashSet<ObjectIdentifier>,
+        depth: usize,
+    ) -> bool {
+        if depth > self.limits.max_depth || !seen.insert(id) {
+            return true;
+        }
+        let Some(field) = self.pdf.xref().get::<HDict<'_>>(id) else {
+            return false;
+        };
+        let page = field.get_ref(b"P").map(ObjectIdentifier::from);
+        let mut stays = annots.contains_key(&id)
+            || !self.is_pruned(id) && page.is_some_and(|page| pages.contains(&page));
+        let kids = field.get::<HArray<'_>>(b"Kids");
+        for kid in kids.iter().flat_map(HArray::raw_iter) {
+            if let Some(kid) = kid.as_obj_ref() {
+                stays |= self.field_stays(kid.into(), annots, pages, seen, depth + 1);
+            }
+        }
+        if !stays && self.partial {
+            self.mark_pruned(id);
+        }
+        stays
+    }
+
+    /// `list` without what is not among `names`, or `None` when it can be copied as it is.
+    /// Without `names` nobody knows what is used, so all of it stays.
+    fn only_used(
+        &mut self,
+        list: &HDict<'_>,
+        names: Option<Names>,
+        dst: &mut PdfBuilder,
+        depth: usize,
+    ) -> Result<Option<PdfVal>> {
+        let table_of = |key: &[u8]| TABLES.into_iter().find(|table| *table == key);
+        let Some(names) = names else {
+            dst.unclear |= list.keys().any(|key| {
+                table_of(&key).is_some()
+                    && list.get::<HDict<'_>>(&key).is_some_and(|d| !d.is_empty())
+            });
+            return Ok(None);
+        };
+        let keeps = |table: &'static [u8], name: &[u8]| {
+            // These stand for the plain colours without being named.
+            let plain = table == b"ColorSpace" && name.starts_with(b"Default");
+            plain || names.contains(&(table, name.to_vec()))
+        };
+        let whole = list.keys().all(|key| match table_of(&key) {
+            Some(table) => list
+                .get::<HDict<'_>>(table)
+                .is_none_or(|entries| entries.keys().all(|name| keeps(table, &name))),
+            None => key.as_ref() == b"ProcSet",
+        });
+        if whole {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for (key, val) in list.entries() {
+            let Some(table) = table_of(&key) else {
+                if key.as_ref() == b"ProcSet" {
+                    let val = self.convert_maybe_ref(val, dst, depth + 1)?;
+                    out.push((key.as_ref().to_vec(), val));
+                }
+                continue;
+            };
+            let Some(entries) = list.get::<HDict<'_>>(table) else {
+                continue;
+            };
+            let mut kept = Vec::new();
+            for (name, val) in entries.entries().filter(|(name, _)| keeps(table, name)) {
+                let val = self.convert_maybe_ref(val, dst, depth + 1)?;
+                kept.push((name.as_ref().to_vec(), val));
+            }
+            if !kept.is_empty() {
+                out.push((table.to_vec(), PdfVal::Dict(kept)));
+            }
+        }
+        Ok(Some(PdfVal::Dict(out)))
+    }
+
+    /// The list of a page, its own or the one it inherits, with only what the page uses. `annots`
+    /// says whether what lies on top of the page comes along.
+    pub(crate) fn page_list(
+        &mut self,
+        page: &HDict<'_>,
+        annots: bool,
+        dst: &mut PdfBuilder,
+    ) -> Result<PdfVal> {
+        let xref = self.pdf.xref();
+        let own = page.get::<HDict<'_>>(b"Resources");
+        let raw = match own {
+            Some(_) => page.get_raw::<HObject<'_>>(b"Resources"),
+            None => find_inherited_entry(xref, page, b"Resources", self.limits.max_depth),
+        };
+        let list = own.or_else(|| match &raw {
+            Some(MaybeRef::Ref(r)) => xref.get::<HDict<'_>>((*r).into()),
+            Some(MaybeRef::NotRef(HObject::Dict(d))) => Some(d.clone()),
+            _ => None,
+        });
+        let (Some(list), Some(raw)) = (list, raw) else {
+            return Ok(PdfVal::Dict(Vec::new()));
+        };
+        let names = self.needs.page(page, &list, annots);
+        match self.only_used(&list, names, dst, 1)? {
+            Some(list) => Ok(list),
+            None => self.convert_maybe_ref(raw, dst, 1),
+        }
+    }
+
+    /// The list that the text of form fields uses. Text needs its fonts and colours only. When
+    /// pages share it, it has their fonts too.
+    fn form_list(
+        &mut self,
+        list: &HDict<'_>,
+        dst: &mut PdfBuilder,
+        depth: usize,
+    ) -> Result<PdfVal> {
+        let fonts = list.get::<HDict<'_>>(b"Font");
+        let ids = [list.obj_id(), fonts.as_ref().and_then(HDict::obj_id)];
+        let shared = self.pdf.pages().iter().any(|page| {
+            let xref = self.pdf.xref();
+            let theirs = page.raw().get_ref(b"Resources").or_else(|| {
+                find_inherited_entry(xref, page.raw(), b"Resources", self.limits.max_depth)
+                    .and_then(|r| r.as_obj_ref())
+            });
+            let theirs = theirs.map(ObjectIdentifier::from);
+            let same = |a: Option<ObjectIdentifier>, b: Option<ObjectIdentifier>| {
+                a.is_some() && a == b
+            };
+            same(ids[0], theirs) || same(ids[1], page.resources().fonts.obj_id())
+        });
+        let mut out = Vec::new();
+        for (key, val) in list.entries() {
+            let key = key.as_ref();
+            if TABLES.contains(&key) && !matches!(key, b"Font" | b"ColorSpace") {
+                continue;
+            }
+            let val = match &fonts {
+                Some(fonts) if shared && key == b"Font" => {
+                    let named = self.typed_with().clone();
+                    let mut kept = Vec::new();
+                    for (name, font) in fonts.entries().filter(|(n, _)| named.contains(n.as_ref()))
+                    {
+                        let font = self.convert_maybe_ref(font, dst, depth + 1)?;
+                        kept.push((name.as_ref().to_vec(), font));
+                    }
+                    PdfVal::Dict(kept)
+                }
+                _ => self.convert_maybe_ref(val, dst, depth + 1)?,
+            };
+            out.push((key.to_vec(), val));
+        }
+        Ok(PdfVal::Dict(out))
+    }
+
+    fn typed_with(&mut self) -> &HashSet<Vec<u8>> {
+        let pdf = self.pdf;
+        self.typed_with.get_or_insert_with(|| {
+            // What forms use for text and for ticks when nothing else is said.
+            let mut fonts: HashSet<Vec<u8>> = [b"Helv".to_vec(), b"ZaDb".to_vec()].into();
+            for object in pdf.objects() {
+                let HObject::Dict(dict) = object else {
+                    continue;
+                };
+                if let Some(look) = dict.get::<HString<'_>>(b"DA") {
+                    // `/Name size Tf`
+                    let parts = look.as_bytes().split(|b| *b == b'/').skip(1);
+                    let names = parts.filter_map(|part| {
+                        let end = |b: &u8| b.is_ascii_whitespace() || b"/[]()<>".contains(b);
+                        part.split(end).next()
+                    });
+                    fonts.extend(names.map(<[u8]>::to_vec));
+                }
+            }
+            fonts
+        })
     }
 
     /// Drain `(canonical_annot_id, duplicate_annot_id)` pairs created when a source page
@@ -858,8 +1140,8 @@ impl<'a> PdfCopier<'a> {
 
         let xref = self.pdf.xref();
         let val = match xref.get::<HObject<'_>>(src_id) {
-            Some(obj) => self.convert_object(&obj, dst, depth + 1)?,
-            None => PdfVal::Null,
+            Some(obj) if !is_lost_page(&obj) => self.convert_object(&obj, dst, depth + 1)?,
+            _ => PdfVal::Null,
         };
         dst.set_object(new_id, val);
         Ok(new_id)
@@ -958,7 +1240,44 @@ impl<'a> PdfCopier<'a> {
             if skip_keys.contains(&k) {
                 continue;
             }
-            let converted = self.convert_maybe_ref(val, dst, depth + 1)?;
+            let list = match k {
+                b"XFA" if self.partial && dict.contains_key(b"Fields") => continue,
+                b"SD" if self.no_structure => continue,
+                b"CO" if self.fields.is_some() && dict.contains_key(b"Fields") => {
+                    // The order of calculations names fields too, also some that are gone.
+                    let order = dict.get::<HArray<'_>>(k);
+                    let mut kept = Vec::new();
+                    for field in order.iter().flat_map(HArray::raw_iter) {
+                        let id = field.as_obj_ref().map(ObjectIdentifier::from);
+                        let known = |id| self.fields.as_ref().is_some_and(|f| f.contains(&id));
+                        if id.is_some_and(known) {
+                            kept.push(self.convert_maybe_ref(field, dst, depth + 1)?);
+                        }
+                    }
+                    Some(PdfVal::Array(kept))
+                }
+                b"DR" => match dict.get::<HDict<'_>>(k) {
+                    Some(list) => Some(self.form_list(&list, dst, depth + 1)?),
+                    None => None,
+                },
+                b"Resources" => match dict.get::<HDict<'_>>(k) {
+                    Some(list) if dict.contains_key(b"CharProcs") => {
+                        let names = self.needs.letters(dict, &list);
+                        self.only_used(&list, names, dst, depth + 1)?
+                    }
+                    // A page that is kept as a template.
+                    Some(list) if dict.contains_key(b"Contents") => {
+                        let names = self.needs.page(dict, &list, true);
+                        self.only_used(&list, names, dst, depth + 1)?
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let converted = match list {
+                Some(list) => list,
+                None => self.convert_maybe_ref(val, dst, depth + 1)?,
+            };
             entries.push((k.to_vec(), converted));
         }
         Ok(PdfVal::Dict(entries))
@@ -972,7 +1291,21 @@ impl<'a> PdfCopier<'a> {
         dst: &mut PdfBuilder,
         depth: usize,
     ) -> Result<PdfVal> {
-        let dict_val = self.convert_dict(stream.dict(), dst, depth + 1, &[b"Length"])?;
+        let list = match stream.dict().get::<HDict<'_>>(b"Resources") {
+            Some(list) => {
+                let names = self.needs.drawing(stream, &list);
+                self.only_used(&list, names, dst, depth + 1)?
+            }
+            None => None,
+        };
+        let skip: &[&[u8]] = match list {
+            Some(_) => &[b"Length", b"Resources"],
+            None => &[b"Length"],
+        };
+        let mut dict_val = self.convert_dict(stream.dict(), dst, depth + 1, skip)?;
+        if let Some(list) = list {
+            dict_val.dict_set(b"Resources", list);
+        }
         let PdfVal::Dict(dict) = dict_val else {
             unreachable!()
         };
@@ -985,8 +1318,8 @@ impl<'a> PdfCopier<'a> {
 
     /// Losslessly import a single page `page_idx` from `self.pdf` into `dst` under `new_parent_id`.
     ///
-    /// Materializes inherited `/MediaBox`, `/CropBox`, `/Rotate`, and `/Resources` onto the
-    /// copied page dictionary so the page is 100% self-contained in its new parent tree, and
+    /// Materializes inherited `/MediaBox`, `/CropBox`, `/Rotate`, and what the page uses from
+    /// `/Resources` onto the copied page dictionary so the page is 100% self-contained in its new parent tree, and
     /// omits `/Parent` (setting `/Parent new_parent_id`) so unrelated pages from the source tree
     /// are never dragged in.
     pub fn import_page(
@@ -1027,7 +1360,11 @@ impl<'a> PdfCopier<'a> {
         // Copy all page dictionary keys except `/Parent` and `/Annots`.
         // `/Annots` is handled explicitly so `/P` back-pointers point to `page_id` and
         // preallocated widget IDs stay shared with `/AcroForm /Fields`.
-        let mut page_val = self.convert_dict(raw_dict, dst, 0, &[b"Parent", b"Annots"])?;
+        // `/Resources` gets only what this page uses: many files have one list for all pages.
+        let skip: [&[u8]; 3] = [b"Parent", b"Annots", b"Resources"];
+        let mut page_val = self.convert_dict(raw_dict, dst, 0, &skip)?;
+        let list = self.page_list(raw_dict, copy_annots, dst)?;
+        page_val.dict_set(b"Resources", list);
         page_val.dict_set(b"Type", PdfVal::name(b"Page"));
         page_val.dict_set(b"Parent", PdfVal::obj_ref(new_parent_id));
 
@@ -1067,21 +1404,6 @@ impl<'a> PdfCopier<'a> {
             };
             if rot != 0 {
                 page_val.dict_set(b"Rotate", PdfVal::Int(rot));
-            }
-        }
-
-        // Materialize inherited `/Resources` by walking `/Parent` if not present directly on page dict.
-        if page_val.dict_get(b"Resources").is_none() {
-            if let Some(inherited_res) = find_inherited_entry(
-                self.pdf.xref(),
-                raw_dict,
-                b"Resources",
-                self.limits.max_depth,
-            ) {
-                let res_val = self.convert_maybe_ref(inherited_res, dst, 1)?;
-                page_val.dict_set(b"Resources", res_val);
-            } else {
-                page_val.dict_set(b"Resources", PdfVal::Dict(Vec::new()));
             }
         }
 

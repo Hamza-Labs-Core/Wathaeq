@@ -37,6 +37,8 @@ mod png_rows;
 pub mod preflight;
 mod protect;
 mod reading;
+mod left_out;
+mod needs;
 pub mod redact;
 mod recovery;
 pub use recovery::RecoveryCopy;
@@ -83,7 +85,8 @@ pub use overlay::{
     WatermarkConfig, WatermarkContent,
 };
 pub use pages::{
-    extract_pages, format_page_label, invert_selection, merge_sources, page_boxes,
+    extract_pages, extract_pages_checked, format_page_label, invert_selection, merge_sources,
+    merge_sources_checked, page_boxes,
     parse_page_list_ordered, parse_page_selection, read_page_labels, select_all, select_even,
     select_odd, split_by_bookmarks, split_by_ranges, split_by_size, split_every_n, to_arabic_indic,
     AtomicInsertSource, BookmarkSpec, CropSpec, EditSession, EditablePageSummary, MergeInput,
@@ -110,4 +113,4 @@ pub use writer::{
     write_atomic, write_atomic_create_new, write_atomic_create_new_with, write_atomic_stream,
     write_atomic_with,
 };
-pub use writer::{PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions};
+pub use writer::{PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions, Written};

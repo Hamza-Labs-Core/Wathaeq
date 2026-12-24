@@ -1662,16 +1662,8 @@ fn page_to_form_xobject_opts(
         raw_stream_bytes
     };
 
-    // Copy page `/Resources` (including inherited resources from ancestor `/Pages` nodes).
-    let mut res_val = if let Some(raw_res) = raw_page.raw().get_raw::<HObject<'_>>(b"Resources") {
-        copier.convert_maybe_ref(raw_res, builder, 1)?
-    } else if let Some(inh) =
-        find_inherited_entry(doc.raw_pdf().xref(), raw_page.raw(), b"Resources", limits.max_depth)
-    {
-        copier.convert_maybe_ref(inh, builder, 1)?
-    } else {
-        PdfVal::Dict(Vec::new())
-    };
+    // What the page uses from `/Resources` (its own or inherited from ancestor `/Pages` nodes).
+    let mut res_val = copier.page_list(raw_page.raw(), include_annotations, builder)?;
     // If `/Resources` was an indirect reference, resolve a direct mutable dict so annotation
     // appearance XObjects can be registered without mutating a shared dict.
     if let PdfVal::Ref(res_id, _) = res_val {
