@@ -3869,7 +3869,9 @@ impl TextExtractorDevice<'_> {
             }
             return;
         }
+        // Without its outline nobody can say what lies on it.
         let Some(mut shape) = self.outline(path, rule) else {
+            self.complex_paint = true;
             self.record(area, SourcePaint::Rule(rgb));
             return;
         };
@@ -3922,6 +3924,7 @@ impl Device<'_> for TextExtractorDevice<'_> {
             bounds = bounds.intersect(around.bounds);
         }
         let outline = self.outline(&clip.path, clip.fill);
+        self.complex_paint |= outline.is_none();
         let outline = outline.filter(|o| !o.is_one_box()).map(Arc::new);
         self.frames.push(Frame { bounds, outline });
     }
