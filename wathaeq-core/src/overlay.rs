@@ -4232,12 +4232,20 @@ pub fn strip_wathaeq_overlays_checked(
     );
 
     let mut catalog = if let Some(base_cat) = xref.get::<HDict<'_>>(xref.root_id()) {
-        copier.convert_dict(&base_cat, &mut builder, 0, &[b"Pages"])?
+        copier.convert_dict(&base_cat, &mut builder, 0, &[b"Pages", b"Outlines"])?
     } else {
         PdfVal::Dict(Vec::new())
     };
     catalog.dict_set(b"Type", PdfVal::name(b"Catalog"));
     catalog.dict_set(b"Pages", PdfVal::obj_ref(pages_id));
+    crate::pages::rebuild_outline(
+        doc,
+        &page_ids,
+        &mut copier,
+        &mut builder,
+        &mut catalog,
+        limits,
+    )?;
 
     // Also identify any Wathaeq OCGs matching `kind_filter` inside `/Catalog /OCProperties`
     // and prune ONLY those OCGs while preserving all unrelated document OCGs!

@@ -4727,6 +4727,30 @@ fn clean_dests_tree(
     Ok(min_key.zip(max_key))
 }
 
+/// Write the bookmarks of `doc` anew for a file with all of its pages, which are `page_ids` there.
+/// Those of pages that the file no longer shows stay behind.
+pub(crate) fn rebuild_outline(
+    doc: &Document,
+    page_ids: &[u32],
+    copier: &mut PdfCopier<'_>,
+    builder: &mut PdfBuilder,
+    catalog: &mut PdfVal,
+    limits: Limits,
+) -> Result<()> {
+    let mut by_id = HashMap::new();
+    let mut by_index = HashMap::new();
+    for (index, (page, &new)) in doc.raw_pdf().pages().iter().zip(page_ids).enumerate() {
+        by_index.insert(index, (new, 0));
+        by_id.extend(page.raw().obj_id().map(|old| (old, (new, 0))));
+    }
+    let into = Some((&mut *copier, &mut *builder));
+    let forest = extract_remapped_outline_forest(doc, &by_id, &by_index, true, into, limits)?;
+    if let Some(id) = write_outline_forest(builder, &forest)? {
+        catalog.dict_set(b"Outlines", PdfVal::obj_ref(id));
+    }
+    Ok(())
+}
+
 /// Take out of the form, and of the places that links go to, what was on pages that are gone.
 /// A form without fields stays, unless pages are missing (`partial`).
 pub(crate) fn drop_lost(
@@ -5352,16 +5376,12 @@ pub(crate) fn apply_overlays_compact_preserving(
     let count = doc.page_count();
     let mut page_ids = Vec::with_capacity(count);
     let mut preallocated_annots: HashMap<ObjectIdentifier, u32> = HashMap::new();
-    let mut src_id_to_dst: HashMap<ObjectIdentifier, (u32, u16)> = HashMap::new();
-    let mut old_idx_to_dst: HashMap<usize, (u32, u16)> = HashMap::new();
 
     for p in 0..count {
         let pid = builder.try_alloc_id()?;
         page_ids.push(pid);
-        old_idx_to_dst.insert(p, (pid, 0));
         let raw_page = &pdf.pages()[p];
         if let Some(oid) = raw_page.raw().obj_id() {
-            src_id_to_dst.insert(oid, (pid, 0));
             copier.seed_mapping(oid, pid);
         }
         if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
@@ -5409,17 +5429,7 @@ pub(crate) fn apply_overlays_compact_preserving(
     catalog.dict_set(b"Type", PdfVal::name(b"Catalog"));
     catalog.dict_set(b"Pages", PdfVal::obj_ref(pages_id));
 
-    let outline_forest = extract_remapped_outline_forest(
-        doc,
-        &src_id_to_dst,
-        &old_idx_to_dst,
-        true,
-        Some((&mut copier, &mut builder)),
-        limits,
-    )?;
-    if let Some(outlines_id) = write_outline_forest(&mut builder, &outline_forest)? {
-        catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
-    }
+    rebuild_outline(doc, &page_ids, &mut copier, &mut builder, &mut catalog, limits)?;
 
     if !created_ocgs.is_empty() {
         let existing_ocp = catalog.dict_remove(b"OCProperties");

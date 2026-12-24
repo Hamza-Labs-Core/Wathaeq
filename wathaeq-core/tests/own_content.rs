@@ -626,6 +626,52 @@ fn what_the_document_says_about_other_pages_stays_behind() {
 }
 
 #[test]
+fn bookmarks_of_a_page_deleted_before_stay_behind() {
+    let mut book = Book::new(false);
+    book.deleted = true;
+    book.catalog = "/Outlines 16 0 R /Dests << /gone [5 0 R /Fit] /here [3 0 R /Fit] >>";
+    book.more = [
+        "<< /Type /Outlines /First 17 0 R /Last 22 0 R /Count 6 >>",
+        "<< /Title (TITLE-OF-FIRST) /Parent 16 0 R /Next 18 0 R /Dest [3 0 R /Fit] >>",
+        "<< /Title (PART-OF-BOTH) /Parent 16 0 R /Prev 17 0 R /Next 21 0 R /First 19 0 R \
+         /Last 20 0 R /Count 2 >>",
+        "<< /Title (TITLE-OF-SECOND) /Parent 18 0 R /Next 20 0 R /Dest [5 0 R /Fit] >>",
+        "<< /Title (NAMED-FIRST) /Parent 18 0 R /Prev 19 0 R /Dest /here >>",
+        "<< /Title (NAMED-SECOND) /Parent 16 0 R /Prev 18 0 R /Next 22 0 R \
+         /A << /S /GoTo /D /gone >> >>",
+        "<< /Title (WEB-PAGE) /Parent 16 0 R /Prev 21 0 R \
+         /A << /S /URI /URI (https://example.com/) >> >>",
+    ]
+    .map(String::from)
+    .to_vec();
+    let old = book.file();
+    let doc = open(&old);
+    let numbers = BatesConfig::default();
+    let numbered = apply_bates_batch(&[(&doc, "a.pdf")], &numbers, Limits::standalone());
+    for (what, new) in [
+        ("compact", save(&session(&old), SaveMode::Compact)),
+        (
+            "without overlays",
+            strip_wathaeq_overlays(&doc, None).unwrap(),
+        ),
+        ("numbered", numbered.unwrap().0.remove(0)),
+    ] {
+        for text in ["TITLE-OF-SECOND", "NAMED-SECOND"] {
+            assert!(!holds(&new, text), "{what}: {text}");
+        }
+        for text in [
+            "TITLE-OF-FIRST",
+            "PART-OF-BOTH",
+            "NAMED-FIRST",
+            "WEB-PAGE",
+            "https://example.com/",
+        ] {
+            assert!(holds(&new, text), "{what}: {text} is missing");
+        }
+    }
+}
+
+#[test]
 fn lists_of_patterns_letters_and_comments_count_too() {
     for inherited in [false, true] {
         let mut book = Book::new(inherited);
