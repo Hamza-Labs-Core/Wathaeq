@@ -11,6 +11,9 @@ export global Recover {
     // The files, one after the other.
     in property <string> names;
     in property <int> count;
+    // Where the file is, for one file. Several have it beside their names.
+    in property <string> folder;
+    private property <string> place: self.folder == "" ? "" : Tokens.rtl ? " المجلد: \{self.folder}." : " Folder: \{self.folder}.";
     // When the copy was made, for one file.
     in property <string> when;
     // Changes after the copy are missing in it, or in one of several.
@@ -19,15 +22,15 @@ export global Recover {
     in-out property <bool> sure;
     out property <string> text: self.sure ? self.delete-text : self.count == 1 ? self.one-text : self.many-text;
     private property <string> delete-text: Tokens.rtl
-        ? "هل تريد حذف التغييرات غير المحفوظة نهائيًا؟ \{self.names}"
-        : "Delete the unsaved changes for good? \{self.names}";
+        ? "هل تريد حذف التغييرات غير المحفوظة نهائيًا؟ \{self.names}\{self.place}"
+        : "Delete the unsaved changes for good? \{self.names}\{self.place}";
     private property <string> one-text: Tokens.rtl
         ? (self.late
-            ? "لم تُحفظ آخر التغييرات في «\{self.names}». توجد نسخة من \u{2068}\{self.when}\u{2069} دون ما بعدها. هل تريد استعادتها؟"
-            : "لم تُحفظ آخر التغييرات في «\{self.names}». توجد نسخة من \u{2068}\{self.when}\u{2069}. هل تريد استعادتها؟")
+            ? "لم تُحفظ آخر التغييرات في «\{self.names}». توجد نسخة من \u{2068}\{self.when}\u{2069} دون ما بعدها.\{self.place} هل تريد استعادتها؟"
+            : "لم تُحفظ آخر التغييرات في «\{self.names}». توجد نسخة من \u{2068}\{self.when}\u{2069}.\{self.place} هل تريد استعادتها؟")
         : (self.late
-            ? "The last changes to “\{self.names}” were not saved. There is a copy from \{self.when}, without the later ones. Get them back?"
-            : "The last changes to “\{self.names}” were not saved. There is a copy from \{self.when}. Get them back?");
+            ? "The last changes to “\{self.names}” were not saved. There is a copy from \{self.when}, without the later ones.\{self.place} Get them back?"
+            : "The last changes to “\{self.names}” were not saved. There is a copy from \{self.when}.\{self.place} Get them back?");
     private property <string> many-text: Tokens.rtl
         ? (self.late
             ? "لم تُحفظ آخر التغييرات في عدة ملفات (\{self.count}). توجد نسخ منها، وينقص بعضها آخر التغييرات. هل تريد استعادتها؟"

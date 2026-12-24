@@ -92,7 +92,9 @@ If Wathaeq or the computer stops first, a bar asks the next time you open Wathae
 - **Don't keep them** deletes the copies. The bar names the files first, and you confirm with **Delete them** or go **Back**.
 - **Later**, or <kbd>Esc</kbd> while the bar has the keyboard, keeps them and asks again the next time.
 
-Wathaeq also makes the copy at once when the computer shuts down or restarts, or when you sign out. If Wathaeq stops in another way, the changes of the last few seconds can be missing, and so can words that you were still typing. The larger the file, the less often it is copied: one of 500 MB about every two minutes. The copy of a file with a password opens only with that password.
+Wathaeq also makes the copy at once when the computer shuts down or restarts, or when you sign out. The computer does not wait long, so with a very large file the last changes can be missing. On Linux it depends on the desktop: some close apps without telling them first, and then the last changes can be missing too. If Wathaeq stops in another way, the changes of the last few seconds can be missing, and so can words that you were still typing. The larger the file, the less often it is copied: one of 500 MB about every two minutes. The copy of a file with a password opens only with that password.
+
+The copy holds only changes that are in the document. It does not hold files that wait in the merge list, a watermark that you typed but did not apply, or places that you marked to black out but did not black out yet.
 
 If Wathaeq can't keep a copy, for example because the disk is full, it tries again. If that fails too, a line says so. Save the file then.
 

@@ -472,6 +472,8 @@ pub struct Session {
     partial_pages: HashMap<usize, bool>,
     collapsed_outline: HashSet<usize>,
     markup: markup::MarkState,
+    /// Changes that wait for the answer to a question, in the order they were asked for.
+    pending: Rc<RefCell<Vec<markup::Action>>>,
     forms: forms::FormState,
     marked: redact::Marked,
     /// Locks copies of unsaved changes as the file is locked.
@@ -554,6 +556,7 @@ impl Session {
             contributing_paths: Vec::new(),
             save_place: None,
             late_save: None,
+            pending: Rc::default(),
             unread: None,
             take_in: None,
             coming: adding::Coming::default(),

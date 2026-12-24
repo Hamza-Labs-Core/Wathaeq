@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wathaeq_core::{Allowed, EditSession, Error, Limits, Protection, SaveMode};
 use wathaeq_slint::{
-    CloseAnswer, CloseQuestion, Forms, Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
+    CloseAnswer, CloseQuestion, Forms, Markup, Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -140,6 +140,8 @@ fn unsaved_changes_come_back_in_place_of_the_same_file() {
             assert!(asked(&ui));
             let text = ui.global::<Recover>().get_text();
             assert!(text.contains("عقد.pdf"), "{text}");
+            let place = folder.0.to_str().unwrap();
+            assert!(text.contains(if rtl { "المجلد: " } else { "Folder: " }) && text.contains(place));
             click(ui.window(), back);
             settle(ui.window());
             assert!(!asked(&ui));
@@ -210,6 +212,123 @@ fn the_end_of_the_session_keeps_what_is_typed_now() {
         names.sort();
         assert_eq!(names[0], "Mona");
         assert!(names[1].contains("Sami"), "{}", names[1]);
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+/// The first change to a signed file waits for an answer that nobody gives any more.
+#[test]
+fn the_end_of_the_session_keeps_what_waits_for_an_answer() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("waiting");
+        let path = folder.0.join("a.pdf");
+        std::fs::write(&path, sample_form::bytes(false, 1)).unwrap();
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        let half_typed = |text: &str| {
+            ui.global::<Forms>().invoke_focus(place(&ui).0);
+            settle(ui.window());
+            type_text(ui.window(), text);
+            assert!(tabs.keep_for_shutdown(long));
+            settle(ui.window());
+            // The question and the document stay as they are.
+            assert!(!ui.global::<Markup>().get_question().is_empty());
+            assert!(!ui.get_dirty() && !ui.get_can_undo());
+            assert_eq!(folder.copies().len(), 1);
+        };
+        // The shutdown was called off, and the person does not want the change.
+        half_typed("Mona");
+        ui.global::<Markup>().invoke_answer(0);
+        settle(ui.window());
+        assert_eq!(place(&ui).1, "");
+        wait_until("end of the copy", || folder.copies().is_empty());
+
+        half_typed("Sami");
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+        let (ui, tabs, _) = folder.window(false, &[]);
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert_eq!(place(&ui).1, "Sami");
+        assert!(ui.get_dirty());
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn the_end_of_the_session_says_when_a_copy_is_missing() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("missing");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        fill(&ui, "Mona");
+        // The time is over. The copy is made all the same, if the app lives long enough.
+        assert!(!tabs.keep_for_shutdown(std::time::Duration::ZERO));
+        wait_until("a copy", || folder.copies().len() == 1);
+        assert!(tabs.keep_for_shutdown(long));
+
+        // The copy cannot be written.
+        let own = std::fs::read_dir(folder.unsaved()).unwrap().flatten();
+        let own = own.map(|f| f.path()).find(|p| p.is_dir()).unwrap();
+        std::fs::remove_dir_all(&own).unwrap();
+        fill(&ui, "Sami");
+        assert!(!tabs.keep_for_shutdown(long));
+        std::fs::create_dir(&own).unwrap();
+        assert!(tabs.keep_for_shutdown(long));
+        assert_eq!(folder.copies().len(), 1);
+        ui.invoke_organize_undo();
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn the_end_of_the_session_keeps_a_locked_file_locked() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("locked-end");
+        let path = folder.0.join("a.pdf");
+        let word = password();
+        let mut edit = EditSession::open(sample_form::bytes(false, 0), Limits::attachment()).unwrap();
+        let lock = Protection::new(&word, &none(), Allowed::default()).unwrap();
+        edit.protect(Some(lock)).unwrap();
+        std::fs::write(&path, edit.save_bytes(SaveMode::Compact).unwrap()).unwrap();
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        // Nothing can be unsaved before it is open.
+        assert!(tabs.keep_for_shutdown(long));
+        ui.invoke_unlock_password(word.as_str().into());
+        settle(ui.window());
+        ui.invoke_organize_rotate(90);
+        settle(ui.window());
+        assert!(tabs.keep_for_shutdown(long));
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+        let copy = std::fs::read(&folder.copies()[0]).unwrap();
+        let opened = EditSession::from_recovery(&copy, None, Limits::attachment());
+        assert!(matches!(opened, Err(Error::PasswordRequired)));
+        assert!(EditSession::from_recovery(&copy, Some(&word), Limits::attachment()).is_ok());
+    });
+}
+
+#[test]
+fn files_with_one_name_are_told_apart_by_their_folders() {
+    on_ui_thread(|| {
+        let folder = Folder::new("one-name");
+        let files = ["one", "two"].map(|name| {
+            std::fs::create_dir(folder.0.join(name)).unwrap();
+            folder.form(&format!("{name}/a.pdf"))
+        });
+        folder.all_stopped(&[&files[0], &files[1]], "Mona");
+        let (ui, tabs, _) = folder.window(false, &[]);
+        click(ui.window(), "Don't keep them");
+        settle(ui.window());
+        let text = ui.global::<Recover>().get_text();
+        for name in ["one", "two"] {
+            assert!(text.contains(folder.0.join(name).to_str().unwrap()), "{text}");
+        }
         tabs.finish();
         ui.hide().unwrap();
     });

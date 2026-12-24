@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wathaeq_core::{
-    EditNotice, Error, FieldId, FieldValue, Mark, MarkId, MarkKind, NewMark, Quad, Rect, Result,
+    EditNotice, EditSession, Error, FieldId, FieldValue, Mark, MarkId, MarkKind, NewMark, Quad, Rect, Result,
     ReviewState, SignPicture, NOTE_SIZE,
 };
 
@@ -178,6 +178,42 @@ impl Session {
     pub fn select_comment(&mut self, id: Option<MarkId>) {
         self.stop_reply();
         self.markup.selected = id;
+    }
+
+    /// What waits for an answer and would change the document.
+    pub(crate) fn waiting(&self) -> Vec<Action> {
+        let pending = self.pending.borrow();
+        let changes = |a: &&Action| !matches!(a, Action::Save(..) | Action::Write(..) | Action::Rewrite(..));
+        pending.iter().filter(changes).cloned().collect()
+    }
+
+    /// The document as its copy keeps it, in case the app stops: with the words that wait for
+    /// the answer to a question. This document stays as it is, and so does the question. Also
+    /// whether all of them are in there.
+    pub(crate) fn with_waiting(&mut self, author: &str) -> (EditSession, bool) {
+        let mut copy = self.edit.snapshot();
+        let mut whole = true;
+        for action in self.waiting() {
+            let date = pdf_date();
+            whole &= match &action {
+                Action::Fill(id, value) => {
+                    let filled = copy.fill_field(*id, value.clone(), super::forms::font());
+                    matches!(filled, Ok(Ok(_)))
+                }
+                Action::ClearForm => copy.clear_form(super::forms::font()).is_ok(),
+                Action::Text(id, text) => copy.edit_mark(*id, None, Some(text), &date).is_ok(),
+                Action::Recolor(id, color) => copy.edit_mark(*id, Some(*color), None, &date).is_ok(),
+                Action::Reply(to, text) => copy.add_reply(*to, text, author.trim(), &date).is_ok(),
+                Action::State(id, state) => {
+                    copy.set_review_state(*id, *state, author.trim(), &date).is_ok()
+                }
+                Action::Remove(id) => copy.delete_mark(*id).is_ok(),
+                Action::Type(..) | Action::Retype(..) => self.write_into(&mut copy, &action, author),
+                // One click, and nothing that was typed. It is made from what is selected.
+                _ => false,
+            };
+        }
+        (copy, whole)
     }
 
     /// Leave the reply that is being written.
@@ -770,8 +806,6 @@ pub(crate) struct Parts {
 pub(crate) struct Desk {
     pub(crate) parts: Parts,
     pub(crate) weak: slint::Weak<ViewerWindow>,
-    /// What waits for the answer, in the order it was asked for.
-    pending: RefCell<Vec<Action>>,
     asked: Cell<Asked>,
     /// The person was told that filling in drops Adobe's copy of the form.
     told_copy: Cell<bool>,
@@ -784,7 +818,8 @@ pub(crate) struct Desk {
 impl Desk {
     /// Keep `action` until the open question is answered.
     fn wait(&self, action: Action) {
-        let mut pending = self.pending.borrow_mut();
+        let pending = self.pending();
+        let mut pending = pending.borrow_mut();
         let known = pending.iter().rposition(|old| match (old, &action) {
             (Action::Text(old, _), Action::Text(new, _)) => old == new,
             // Still the same words in the editor.
@@ -800,6 +835,20 @@ impl Desk {
         match known.filter(|i| cleared.is_none_or(|c| *i >= c)) {
             Some(i) => pending[i] = action,
             None => pending.push(action),
+        }
+        drop(pending);
+        self.edited();
+    }
+
+    /// What waits for the answer, in the order it was asked for.
+    fn pending(&self) -> Rc<RefCell<Vec<Action>>> {
+        Rc::clone(&self.parts.state.borrow().pending)
+    }
+
+    /// The copy in case the app stops holds what waits, too.
+    fn edited(&self) {
+        if let Some(win) = self.weak.upgrade() {
+            win.global::<super::Recover>().invoke_edited();
         }
     }
 
@@ -844,7 +893,7 @@ impl Desk {
             return false;
         }
         // The question already open covers this too, and a save must not overtake it.
-        if !self.pending.borrow().is_empty() {
+        if !self.pending().borrow().is_empty() {
             self.wait(action);
             return true;
         }
@@ -1121,17 +1170,20 @@ impl Desk {
     /// The same. False when typed text could not take the words: they are only in the field or
     /// the editor then.
     fn keep(&self) -> bool {
+        self.keep_all().0
+    }
+
+    /// The same, and whether the document has all of the words, or gets them after a question.
+    fn keep_all(&self) -> (bool, bool) {
         let typed = super::writing::finish(self, false);
         let Some(win) = self.weak.upgrade() else {
-            return typed;
+            return (typed, typed);
         };
         let draft = win.global::<Markup>().get_draft().to_string();
         let replying = self.parts.state.borrow().markup.replying;
         if let Some(to) = replying {
-            if !draft.trim().is_empty() {
-                self.request_now(Action::Reply(to, draft));
-            }
-            return typed;
+            let done = draft.trim().is_empty() || self.request_now(Action::Reply(to, draft));
+            return (typed, typed && done);
         }
         let changed = {
             let s = self.parts.state.borrow();
@@ -1144,10 +1196,10 @@ impl Desk {
             })
         };
         let Some((id, on_page)) = changed else {
-            return typed;
+            return (typed, typed);
         };
         let done = self.request_now(Action::Text(id, draft));
-        typed && (done || !on_page)
+        (typed && (done || !on_page), typed && done)
     }
 
     fn id_at(&self, row: i32) -> Option<MarkId> {
@@ -1182,7 +1234,6 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     let desk = Rc::new(Desk {
         parts,
         weak: win.as_weak(),
-        pending: RefCell::new(Vec::new()),
         asked: Cell::default(),
         told_copy: Cell::new(false),
         told: Cell::new(false),
@@ -1367,7 +1418,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     ui.on_answer(move |answer| {
         let Some(win) = d.weak.upgrade() else { return };
         win.global::<Markup>().set_question("".into());
-        let waiting = d.pending.take();
+        let waiting = d.pending().take();
         let asked = d.asked.take();
         if answer == 0 {
             // Put the old words back, or the same question returns.
@@ -1376,6 +1427,8 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
             s.markup.edited = None;
             sync(&win, &mut s);
             super::forms::put_back(&win, &mut s);
+            drop(s);
+            d.edited();
             return;
         }
         match asked {
@@ -1396,6 +1449,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
                 d.request_now(action)
             };
         }
+        d.edited();
     });
     let d = Rc::clone(&desk);
     win.on_refresh_comments(move || {
@@ -1435,7 +1489,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
             super::bookmarks::settle(&win);
         }
         let typed = super::writing::settle(&d);
-        let kept = d.keep();
+        let (_, kept) = d.keep_all();
         !f.commit() || !typed || !kept
     });
     let d = Rc::clone(&desk);
@@ -1475,7 +1529,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
             return false;
         }
         // A change that waits for an answer is not in the file yet.
-        if !filler.settle() || !d.pending.borrow().is_empty() {
+        if !filler.settle() || !d.pending().borrow().is_empty() {
             return false;
         }
         (d.parts.save)(&win, compact, decrypt);
