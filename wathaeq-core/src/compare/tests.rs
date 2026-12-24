@@ -486,6 +486,12 @@ fn page_numbers_are_known_by_their_place_or_their_words() {
     assert_eq!(numbers(&|i| format!("{}", i + 1041)), None);
     assert_eq!(numbers(&|i| format!("{} / 2026", i + 1041)), None);
     assert_eq!(numbers(&|i| format!("Invoice {}", i + 1)), None);
+    assert_eq!(numbers(&|i| format!("P-{}", i + 1041)), None);
+    assert_eq!(numbers(&|i| format!("P-{}", i + 1)), None);
+    assert_eq!(numbers(&|i| format!("Certificate No. {}", i + 1)), None);
+    assert_eq!(numbers(&|i| format!("Contract {}", i + 1)), None);
+    assert_eq!(numbers(&|i| format!("عرض سعر {}", i + 1)), None);
+    assert_eq!(numbers(&|i| format!("شهادة رقم {}", i + 1)), None);
     assert_eq!(numbers(&|i| format!("فاتورة رقم {}", i + 1)), None);
 
     // The number of all pages goes with it, and another number beside it does not.

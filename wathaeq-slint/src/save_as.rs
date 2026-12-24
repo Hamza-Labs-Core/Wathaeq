@@ -28,7 +28,6 @@ thread_local! {
 }
 
 struct Waiting {
-    number: u64,
     session: Weak<RefCell<Session>>,
     later: Later,
 }
@@ -43,6 +42,8 @@ pub(crate) struct Later {
     pub target: Option<SaveTarget>,
     /// The person was told that this save breaks a signature.
     pub told: bool,
+    /// A later save has a higher one. Given when the wait begins.
+    pub number: u64,
 }
 
 /// Runs such a save in the window that shows the file.
@@ -53,16 +54,27 @@ fn count(win: &ViewerWindow, by: i32) {
     tabs.set_saves_waiting(tabs.get_saves_waiting() + by);
 }
 
-/// A new save of this file makes one that still waits needless. Only a plain save does not stand
-/// for one to a chosen file.
-pub(crate) fn replace_waiting(win: &ViewerWindow, state: &Rc<RefCell<Session>>, chosen: bool) {
-    let mine = Rc::downgrade(state);
+fn drop_waiting(win: &ViewerWindow, needless: impl Fn(&Waiting) -> bool) {
     let gone = WAITING.with_borrow_mut(|all| {
         let before = all.len();
-        all.retain(|w| !w.session.ptr_eq(&mine) || (w.later.target.is_some() && !chosen));
+        all.retain(|w| !needless(w));
         before - all.len()
     });
     count(win, -(gone as i32));
+}
+
+/// The save with this number wrote the file, so the ones before it that still wait are needless.
+/// Only a plain save does not stand for one to a `chosen` file.
+pub(crate) fn drop_older(
+    win: &ViewerWindow,
+    state: &Rc<RefCell<Session>>,
+    chosen: bool,
+    number: u64,
+) {
+    let mine = Rc::downgrade(state);
+    drop_waiting(win, |w| {
+        w.session.ptr_eq(&mine) && w.later.number < number && (chosen || w.later.target.is_none())
+    });
 }
 
 pub(crate) fn waits(state: &Rc<RefCell<Session>>) -> bool {
@@ -94,7 +106,7 @@ pub(crate) fn stay_open(win: &ViewerWindow) {
 }
 
 /// Save once the drive answers, or say so when it is given up. The window goes on until then.
-pub(crate) fn wait(win: &ViewerWindow, state: &Rc<RefCell<Session>>, later: Later) {
+pub(crate) fn wait(win: &ViewerWindow, state: &Rc<RefCell<Session>>, mut later: Later) {
     let session = Rc::downgrade(state);
     let chosen = later.target.is_some();
     let taken = WAITING.with_borrow(|all| {
@@ -110,14 +122,16 @@ pub(crate) fn wait(win: &ViewerWindow, state: &Rc<RefCell<Session>>, later: Late
         win.set_error_text(said.into());
         return;
     }
-    replace_waiting(win, state, chosen);
+    // Once is enough for the same file. One to another file goes on, because this one can fail.
+    drop_waiting(win, |w| {
+        w.session.ptr_eq(&session)
+            && w.later.path == later.path
+            && (chosen || w.later.target.is_none())
+    });
     let number = LAST.get() + 1;
     LAST.set(number);
-    let one = Waiting {
-        number,
-        session,
-        later,
-    };
+    later.number = number;
+    let one = Waiting { session, later };
     WAITING.with_borrow_mut(|all| all.push(one));
     count(win, 1);
     win.set_status(waiting_line(win));
@@ -126,7 +140,7 @@ pub(crate) fn wait(win: &ViewerWindow, state: &Rc<RefCell<Session>>, later: Late
 
 fn poll(win: slint::Weak<ViewerWindow>, number: u64) {
     Timer::single_shot(Duration::from_millis(50), move || {
-        let at = |all: &Vec<Waiting>| all.iter().position(|w| w.number == number);
+        let at = |all: &Vec<Waiting>| all.iter().position(|w| w.later.number == number);
         let path = WAITING.with_borrow(|all| at(all).map(|i| all[i].later.path.clone()));
         let ui = win.upgrade();
         if ui.is_some() && path.as_ref().is_some_and(|p| drives::is_waited_for(p)) {

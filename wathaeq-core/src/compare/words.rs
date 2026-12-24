@@ -239,6 +239,10 @@ const COUNTED: &[&str] = &[
     "voucher",
     "ref",
     "reference",
+    "certificate",
+    "contract",
+    "permit",
+    "quotation",
     "فاتورة",
     "الفاتورة",
     "إيصال",
@@ -248,17 +252,30 @@ const COUNTED: &[&str] = &[
     "الطلب",
     "قضية",
     "القضية",
+    "شهادة",
+    "الشهادة",
+    "عقد",
+    "العقد",
+    "تصريح",
+    "التصريح",
+    // As in "عرض سعر".
+    "سعر",
+    "السعر",
 ];
 const OF: &[&str] = &["of", "/", "من", "von", "de", "di", "sur", "van"];
 
 fn before(names: &[&str]) -> Before {
     let mut found = Before::Unknown;
+    let mut hyphen = false;
     for name in names.iter().rev() {
         let name = name.to_lowercase();
         let is = |all: &[&str]| all.contains(&name.as_str());
         if is(PAGE) {
-            return Before::Page;
+            // "P-1041" is a number of something else.
+            let is_code = hyphen && name.chars().count() == 1;
+            return if is_code { Before::Other } else { Before::Page };
         }
+        hyphen |= matches!(name.as_str(), "-" | "\u{2010}" | "\u{2011}" | "\u{2013}");
         if is(NUMBER) {
             found = Before::Other;
         } else if is(COUNTED) {
