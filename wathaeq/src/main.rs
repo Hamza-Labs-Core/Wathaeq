@@ -47,10 +47,10 @@ use std::sync::{Arc, Mutex};
 use wathaeq_core::logging::{default_log_dir, init_file_logging};
 use wathaeq_core::{
     classify_link, export_text_to_writer, extract_embedded_images, extract_pages_checked,
-    impose_for_print, merge_sources_checked, parse_page_list_ordered, parse_page_selection,
+    impose_for_print_checked, merge_sources_checked, parse_page_list_ordered, parse_page_selection,
     sanitize_external_url,
     split_by_bookmarks, split_by_ranges, split_by_size, split_every_n,
-    strip_wathaeq_overlays_with_options, write_atomic,
+    strip_wathaeq_overlays_checked, write_atomic,
     write_atomic_stream, BatesConfig, CropSpec,
     Document, EditSession, Error, HeaderFooterConfig, ImageFormat, Limits, LinkClass, MergeInput,
     NUpLayout, OverlayKind, OverlayLayer, OverlayPlacement, PageLabelRange, PageLabelStyle,
@@ -1652,8 +1652,10 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
             let doc = Document::open_with_password(bytes, &password, limits)
                 .map_err(|e| e.to_string())?;
             check_doc_rewrite_allowed(&doc, allow_decrypt)?;
-            let out_bytes = strip_wathaeq_overlays_with_options(&doc, kind, allow_decrypt)
-                .map_err(|e| e.to_string())?;
+            let out_bytes = noted(
+                strip_wathaeq_overlays_checked(&doc, kind, allow_decrypt)
+                    .map_err(|e| e.to_string())?,
+            );
             write_pdf_safely(&inputs, &out_path, &out_bytes)?;
             Ok("Stripped Wathaeq overlays".to_string())
         }
@@ -1874,7 +1876,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 ),
                 None => None,
             };
-            let out_bytes = impose_for_print(
+            let new = impose_for_print_checked(
                 &doc,
                 pages.as_deref(),
                 PrintOptions {
@@ -1890,6 +1892,7 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                 },
             )
             .map_err(|e| e.to_string())?;
+            let out_bytes = noted(new);
             write_pdf_safely(&inputs, &out_path, &out_bytes)?;
             Ok(if booklet {
                 "Generated saddle-stitch booklet PDF".to_string()

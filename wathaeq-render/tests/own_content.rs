@@ -20,7 +20,7 @@ const CONTENT: &str = "/OC /L1 BDC EMC /DeviceRGB cs 1 0 0 sc 10 10 30 30 re f\n
     q 40 0 0 40 80 90 cm /Photo Do Q\n\
     q 1 0 0 1 130 90 cm /Outer Do Q\n\
     BT /Text 14 Tf 10 170 Td (Shared) Tj /Drawn 14 Tf (aa) Tj ET\n\
-    q 20 0 0 20 100 150 cm BI /W 2 /H 1 /BPC 8 /CS /Own ID \x01\x7f EI Q\n\
+    q 20 0 0 20 100 150 cm BI /W 2 /H 1 /BPC 8 /CS /Inline ID \x01\x7f EI Q\n\
     q /WithFont gs BT 130 150 Td (Set) Tj ET Q";
 
 fn stream(entries: &str, data: &str) -> String {
@@ -52,11 +52,12 @@ fn book(inherited: bool) -> Vec<u8> {
         stream("", CONTENT),
         page(6, ""),
         stream("", "BT /Text 20 Tf 10 100 Td (Second) Tj ET /Other Do"),
-        "<< /ColorSpace << /Own 8 0 R /Unused 9 0 R >> \
+        "<< /ColorSpace << /Own 8 0 R /Unused 9 0 R /Soft 25 0 R /Inline 26 0 R >> \
          /Pattern << /Tiles 10 0 R /Blend 11 0 R >> \
          /ExtGState << /Half << /ca 0.5 >> /Mask 12 0 R /WithFont << /Font [16 0 R 14] >> >> \
          /Shading << /Fade 13 0 R >> \
-         /XObject << /Photo 14 0 R /Outer 15 0 R /Inner 17 0 R /Other 18 0 R /Dot 19 0 R >> \
+         /XObject << /Photo 14 0 R /Outer 15 0 R /Inner 17 0 R /Other 18 0 R /Dot 19 0 R \
+         /Letter 27 0 R >> \
          /Font << /Text 16 0 R /Drawn 22 0 R >> \
          /Properties << /L1 << /Kind /Plain >> >> >>"
             .into(),
@@ -87,7 +88,7 @@ fn book(inherited: bool) -> Vec<u8> {
             .into(),
         stream(
             &format!("{form} /Group << /S /Transparency /CS /DeviceGray >>"),
-            "/Own cs 0.4 sc 120 50 30 30 re f",
+            "/Soft cs 0.4 sc 120 50 30 30 re f",
         ),
         "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FirstChar 97 /LastChar 97 \
          /Widths [1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 24 0 R >> \
@@ -97,7 +98,13 @@ fn book(inherited: bool) -> Vec<u8> {
             "/Type /XObject /Subtype /Form /BBox [0 0 40 40] /Resources 7 0 R",
             "/Own cs 0.7 sc 0 0 40 40 re f",
         ),
-        stream("", "1000 0 d0 q 800 0 0 800 0 0 cm /Dot Do Q"),
+        stream("", "1000 0 d0 q 800 0 0 800 0 0 cm /Letter Do Q"),
+        format!("[/Separation /Mask /DeviceRGB << {ramp} /C0 [1 1 1] /C1 [0 0.9 0] >>]"),
+        format!("[/Separation /Small /DeviceRGB << {ramp} /C0 [1 1 0] /C1 [0 0.9 0.9] >>]"),
+        stream(
+            &format!("{picture} /ColorSpace /DeviceGray"),
+            "\x20\x60\x10\x70",
+        ),
     ];
     file(&objects)
 }
@@ -161,7 +168,21 @@ fn pages_look_the_same_with_only_what_they_use() {
         }
         // Every kind of thing in the list really is drawn.
         for name in [
-            "/Own", "/Tiles", "/Blend", "/Mask", "/Fade", "/Photo", "/Inner", "/Drawn",
+            "/Own",
+            "/Soft",
+            "/Inline",
+            "/Tiles",
+            "/Blend",
+            "/Half",
+            "/Mask",
+            "/WithFont",
+            "/Fade",
+            "/Photo",
+            "/Inner",
+            "/Dot",
+            "/Letter",
+            "/Text",
+            "/Drawn",
         ] {
             let mut other = String::from_utf8(old.clone()).unwrap();
             let start = other.find("<< /ColorSpace <<").unwrap();

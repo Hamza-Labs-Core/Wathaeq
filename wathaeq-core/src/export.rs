@@ -9,7 +9,7 @@ use crate::image_io::{encode_png, ImageFormat};
 use crate::limits::Limits;
 use crate::pages::PageSize;
 use crate::preflight::{decode_stream_bounded, preflight_page, StreamDecodeErr};
-use crate::writer::{find_inherited_entry, PdfBuilder, PdfCopier, PdfVal};
+use crate::writer::{find_inherited_entry, PdfBuilder, PdfCopier, PdfVal, Written};
 use hayro_syntax::object::stream::ImageDecodeParams;
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
@@ -1388,6 +1388,16 @@ pub fn impose_for_print(
     pages: Option<&[usize]>,
     opts: PrintOptions,
 ) -> Result<Vec<u8>> {
+    impose_for_print_checked(doc, pages, opts).map(|new| new.bytes)
+}
+
+/// [`impose_for_print`], and whether something on the pages could not be read to its end, so that
+/// the new file may hold content of other pages.
+pub fn impose_for_print_checked(
+    doc: &Document,
+    pages: Option<&[usize]>,
+    opts: PrintOptions,
+) -> Result<Written> {
     let limits = doc.limits();
     let total = doc.page_count();
     let selected: Vec<usize> = match pages {
@@ -1541,7 +1551,10 @@ pub fn impose_for_print(
     crate::layers::keep(&mut builder, &mut catalog, None, limits.max_depth)?;
     builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
-    builder.finish_compact(limits)
+    Ok(Written {
+        bytes: builder.finish_compact(limits)?,
+        unclear: builder.is_unclear(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -795,19 +795,33 @@ pub struct PdfCopier<'a> {
     layers: Option<HashMap<ObjectIdentifier, Layer>>,
 }
 
-/// A page or a part of the page tree. Those that are taken along have their numbers before
-/// anything names them, so any other one was deleted earlier or is left out now.
-fn is_lost_page(obj: &HObject<'_>) -> bool {
+/// A page, a part of the page tree, or the catalog, which leads to everything. Those that are taken
+/// along have their numbers before anything names them, so any other one was deleted earlier or is
+/// left out now.
+fn is_left_behind(obj: &HObject<'_>) -> bool {
     let HObject::Dict(dict) = obj else {
         return false;
     };
     match dict.get::<HName<'_>>(b"Type").as_deref() {
-        Some(kind) => matches!(kind, b"Page" | b"Pages"),
+        Some(kind) => matches!(kind, b"Page" | b"Pages" | b"Catalog"),
         None => {
             dict.contains_key(b"Contents")
                 && dict.contains_key(b"Parent")
                 && (dict.contains_key(b"MediaBox") || dict.contains_key(b"Resources"))
         }
+    }
+}
+
+/// Whether anything written inside `obj` itself is a dictionary that `is` says yes to.
+fn inside(obj: &HObject<'_>, depth: usize, is: &mut dyn FnMut(&HDict<'_>) -> bool) -> bool {
+    let mut each = |item: MaybeRef<HObject<'_>>| match item {
+        MaybeRef::NotRef(item) if depth < 16 => inside(&item, depth + 1, is),
+        _ => false,
+    };
+    match obj {
+        HObject::Array(items) => items.raw_iter().any(each),
+        HObject::Dict(dict) => dict.entries().any(|(_, item)| each(item)) || is(dict),
+        _ => false,
     }
 }
 
@@ -833,6 +847,46 @@ impl<'a> PdfCopier<'a> {
     /// Some pages of the document are left out.
     pub(crate) fn is_partial(&self) -> bool {
         self.partial
+    }
+
+    /// Pages were deleted in an earlier save that kept them in the file: a form field or a part of
+    /// the document for one recipient still names one that the file does not show.
+    pub(crate) fn look_for_lost(&mut self) {
+        let xref = self.pdf.xref();
+        let catalog = xref.get::<HDict<'_>>(xref.root_id());
+        let asks = [b"AcroForm".as_slice(), b"DPartRoot"];
+        if self.partial || !catalog.is_some_and(|c| asks.iter().any(|key| c.contains_key(key))) {
+            return;
+        }
+        let shown: HashSet<ObjectIdentifier> =
+            self.pdf.pages().iter().filter_map(|page| page.raw().obj_id()).collect();
+        let is_field = |d: &HDict<'_>| {
+            d.get::<HName<'_>>(b"Subtype").as_deref() == Some(b"Widget".as_slice())
+        };
+        let is_page = |d: &HDict<'_>| {
+            d.get::<HName<'_>>(b"Type").as_deref() == Some(b"Page".as_slice())
+        };
+        let names_lost = |d: &HDict<'_>, key: &[u8]| {
+            let id = d.get_ref(key).map(ObjectIdentifier::from);
+            id.is_some_and(|id| {
+                !shown.contains(&id) && xref.get::<HDict<'_>>(id).is_some_and(|d| is_page(&d))
+            })
+        };
+        self.partial = self.pdf.objects().into_iter().any(|object| {
+            let HObject::Dict(dict) = &object else {
+                return false;
+            };
+            if is_page(dict) && dict.obj_id().is_some_and(|id| !shown.contains(&id)) {
+                let annots = dict.get::<HArray<'_>>(b"Annots");
+                return annots
+                    .iter()
+                    .flat_map(|a| a.filter_iter::<HDict<'_>>())
+                    .any(|annot| is_field(&annot));
+            }
+            is_field(dict) && names_lost(dict, b"P")
+                || names_lost(dict, b"Start")
+                || names_lost(dict, b"End")
+        });
     }
 
     /// Leave out all pages but `pages`, all annotations but `annots`, and what belongs only to
@@ -865,6 +919,7 @@ impl<'a> PdfCopier<'a> {
                 }
             }
         }
+        self.look_for_lost();
         let xref = self.pdf.xref();
         let form = xref
             .get::<HDict<'_>>(xref.root_id())
@@ -1045,18 +1100,20 @@ impl<'a> PdfCopier<'a> {
             // What forms use for text and for ticks when nothing else is said.
             let mut fonts: HashSet<Vec<u8>> = [b"Helv".to_vec(), b"ZaDb".to_vec()].into();
             for object in pdf.objects() {
-                let HObject::Dict(dict) = object else {
-                    continue;
-                };
-                if let Some(look) = dict.get::<HString<'_>>(b"DA") {
-                    // `/Name size Tf`
-                    let parts = look.as_bytes().split(|b| *b == b'/').skip(1);
-                    let names = parts.filter_map(|part| {
-                        let end = |b: &u8| b.is_ascii_whitespace() || b"/[]()<>".contains(b);
-                        part.split(end).next()
-                    });
-                    fonts.extend(names.map(<[u8]>::to_vec));
-                }
+                // Fields and the form itself can be written inside a page or the catalog.
+                inside(&object, 0, &mut |dict| {
+                    if let Some(look) = dict.get::<HString<'_>>(b"DA") {
+                        // `/Name size Tf`
+                        let parts = look.as_bytes().split(|b| *b == b'/').skip(1);
+                        let names = parts.filter_map(|part| {
+                            let end = |b: &u8| b.is_ascii_whitespace() || b"/[]()<>".contains(b);
+                            let name = part.split(end).next()?;
+                            Some(HName::new_escaped(name)?.to_vec())
+                        });
+                        fonts.extend(names);
+                    }
+                    false
+                });
             }
             fonts
         })
@@ -1089,11 +1146,12 @@ impl<'a> PdfCopier<'a> {
         self.pruned.contains(&src_id)
     }
 
-    /// Mark every `/Pages` tree node reachable from the source catalog or page `/Parent` chains
-    /// as pruned so importing catalog entries (`/AcroForm`, `/Dests`, `/Names`) or links can never
-    /// drag the original page tree back into the compacted graph.
+    /// Mark the source catalog, which a signature can name, and every `/Pages` tree node reachable
+    /// from it or from page `/Parent` chains as pruned so importing catalog entries (`/AcroForm`,
+    /// `/Dests`, `/Names`) or links can never drag the original page tree back into the compacted graph.
     pub fn mark_source_pages_tree_pruned(&mut self) {
         let xref = self.pdf.xref();
+        self.mark_pruned(xref.root_id());
         if let Some(cat) = xref.get::<HDict<'_>>(xref.root_id()) {
             if let Some(pages_ref) = cat.get_ref(b"Pages") {
                 self.mark_pruned(pages_ref.into());
@@ -1157,7 +1215,7 @@ impl<'a> PdfCopier<'a> {
             dst.layers.insert(new_id, layer.clone());
         }
         let val = match xref.get::<HObject<'_>>(src_id) {
-            Some(obj) if !is_lost_page(&obj) => self.convert_object(&obj, dst, depth + 1)?,
+            Some(obj) if !is_left_behind(&obj) => self.convert_object(&obj, dst, depth + 1)?,
             _ => PdfVal::Null,
         };
         dst.set_object(new_id, val);
@@ -1378,7 +1436,11 @@ impl<'a> PdfCopier<'a> {
         // `/Annots` is handled explicitly so `/P` back-pointers point to `page_id` and
         // preallocated widget IDs stay shared with `/AcroForm /Fields`.
         // `/Resources` gets only what this page uses: many files have one list for all pages.
-        let skip: [&[u8]; 3] = [b"Parent", b"Annots", b"Resources"];
+        let mut skip: Vec<&[u8]> = vec![b"Parent", b"Annots", b"Resources"];
+        if self.partial || self.no_structure {
+            // It leads to what the file notes about each recipient.
+            skip.push(b"DPart");
+        }
         let mut page_val = self.convert_dict(raw_dict, dst, 0, &skip)?;
         let list = self.page_list(raw_dict, copy_annots, dst)?;
         page_val.dict_set(b"Resources", list);

@@ -5,10 +5,11 @@ use std::fmt::Write as _;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use wathaeq_core::{
-    apply_bates_batch, extract_pages, extract_pages_checked, impose_for_print, merge_sources,
-    split_document, split_every_n, strip_wathaeq_overlays, BatesConfig, Document, EditSession,
-    Limits, MergeInput, OverlayLayer, PageSize, PrintOptions, Rect, RedactArea, RedactOptions,
-    SaveMode, SaveOptions, SplitBy, WatermarkConfig, WatermarkContent,
+    apply_bates_batch, extract_pages, extract_pages_checked, impose_for_print,
+    impose_for_print_checked, merge_sources, split_document, split_every_n, strip_wathaeq_overlays,
+    strip_wathaeq_overlays_checked, BatesConfig, Document, EditSession, Limits, MergeInput,
+    OverlayLayer, PageSize, PrintOptions, Rect, RedactArea, RedactOptions, SaveMode, SaveOptions,
+    SplitBy, WatermarkConfig, WatermarkContent,
 };
 
 /// What only the second page draws. Every picture here has 16 bytes.
@@ -16,9 +17,6 @@ const SECOND: &str = "SECRET-OF-PAGE-2";
 /// What the first page draws: itself, in a drawing without a list, and in one with the list of
 /// all pages.
 const FIRST: [&str; 3] = ["PICTURE-1-ITSELF", "PICTURE-1-INSIDE", "PICTURE-1-LISTED"];
-
-const LIST: &str = "<< /Font << /F1 8 0 R /F2 14 0 R >> /XObject << /Im1 9 0 R /Im2 10 0 R \
-                    /Fm1 11 0 R /Fm2 12 0 R /Im3 13 0 R /Im4 15 0 R >> >>";
 
 fn stream(entries: &str, data: &str) -> String {
     format!(
@@ -35,10 +33,16 @@ fn picture(data: &str) -> String {
     )
 }
 
-/// Two pages. `catalog`, `first` and `second` are more entries, `extra` more content of the
-/// first page and `more` more objects, from number 16.
+/// Two pages. `catalog`, `first` and `second` are more entries, `fonts`, `pictures` and `tables` more
+/// of the list of all pages, `extra` more content of the first page and `more` more objects, from
+/// number 16.
 struct Book {
     inherited: bool,
+    /// The second page is still in the file, but not among its pages.
+    deleted: bool,
+    fonts: &'static str,
+    pictures: &'static str,
+    tables: &'static str,
     catalog: &'static str,
     first: &'static str,
     second: &'static str,
@@ -50,6 +54,10 @@ impl Book {
     fn new(inherited: bool) -> Self {
         Self {
             inherited,
+            deleted: false,
+            fonts: "",
+            pictures: "",
+            tables: "",
             catalog: "",
             first: "",
             second: "",
@@ -73,7 +81,11 @@ impl Book {
         };
         let mut objects = vec![
             format!("<< /Type /Catalog /Pages 2 0 R {} >>", self.catalog),
-            format!("<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 {tree} >>"),
+            if self.deleted {
+                format!("<< /Type /Pages /Kids [3 0 R] /Count 1 {tree} >>")
+            } else {
+                format!("<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 {tree} >>")
+            },
             page(self.first, 4),
             stream(
                 "",
@@ -91,7 +103,11 @@ impl Book {
                 "",
                 "BT /F1 12 Tf 20 180 Td (Leaf 2) Tj ET\nq 50 0 0 50 20 20 cm /Im2 Do Q",
             ),
-            LIST.into(),
+            format!(
+                "<< /Font << /F1 8 0 R /F2 14 0 R {} >> /XObject << /Im1 9 0 R /Im2 10 0 R \
+                 /Fm1 11 0 R /Fm2 12 0 R /Im3 13 0 R /Im4 15 0 R {} >> {} >>",
+                self.fonts, self.pictures, self.tables
+            ),
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
             picture(FIRST[0]),
             picture(SECOND),
@@ -174,6 +190,42 @@ fn without_second(bytes: &[u8]) -> Vec<u8> {
     let mut edit = session(bytes);
     edit.delete_pages(&[1]).unwrap();
     save(&edit, SaveMode::Compact)
+}
+
+/// New files with the first page and without the second one, made in every way.
+fn every_way(old: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    let doc = Arc::new(open(old));
+    let mut out = vec![("extracted", extract_pages(&doc, &[0]).unwrap())];
+    for by in [SplitBy::Pages(1), SplitBy::Size(1), SplitBy::Bookmarks] {
+        let mut parts = Vec::new();
+        split_document(&doc, &by, |_, bytes, _| {
+            parts.push(bytes);
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+        // Not every file has bookmarks.
+        if parts.len() == 2 {
+            out.push(("a part", parts.remove(0)));
+        }
+    }
+    let input = MergeInput::Pdf {
+        doc: &doc,
+        pages: Some(&[0]),
+        bookmark_title: String::new(),
+    };
+    let merged = merge_sources(&[input], Limits::standalone()).unwrap();
+    out.push(("merged", merged));
+    let mut edit = blank();
+    edit.insert_from_document(1, doc.clone(), Some(&[0]))
+        .unwrap();
+    out.push(("inserted", save(&edit, SaveMode::Compact)));
+    out.push(("inserted at the end", save(&edit, SaveMode::Incremental)));
+    let mut edit = session(old);
+    edit.delete_pages(&[1]).unwrap();
+    out.push(("deleted", save(&edit, SaveMode::Compact)));
+    let kept = session(&save(&edit, SaveMode::Incremental));
+    out.push(("deleted before", save(&kept, SaveMode::Compact)));
+    out
 }
 
 fn has_only_first(bytes: &[u8], what: &str) {
@@ -320,6 +372,11 @@ fn nothing_is_left_out_of_a_page_that_cannot_be_read() {
     assert!(new.unclear);
     assert!(holds(&new.bytes, SECOND), "nobody knows what it uses");
     assert!(!extract_pages_checked(&doc, &[1]).unwrap().unclear);
+    let sheet =
+        |page| impose_for_print_checked(&doc, Some(&[page]), PrintOptions::default()).unwrap();
+    assert!(sheet(0).unclear && !sheet(1).unclear);
+    let stripped = strip_wathaeq_overlays_checked(&doc, None, false);
+    assert!(stripped.unwrap().unclear);
 
     let mut edit = session(&old);
     edit.delete_pages(&[1]).unwrap();
@@ -333,57 +390,223 @@ fn nothing_is_left_out_of_a_page_that_cannot_be_read() {
     assert_eq!(open(&new.bytes).page_count(), 1);
 }
 
-/// A field on each page, one that is on both, and all values a second time.
-fn form(inherited: bool) -> Vec<u8> {
+/// Fields of one page and of both, a group of buttons, and all values a second time.
+fn form(inherited: bool) -> Book {
     let mut book = Book::new(inherited);
-    book.catalog = "/AcroForm << /Fields [16 0 R 17 0 R 18 0 R] /XFA 21 0 R /CO [16 0 R 17 0 R] \
-                    /DA (/F1 9 Tf) /DR 7 0 R >>";
-    book.first = "/Annots [16 0 R 19 0 R]";
-    book.second = "/Annots [17 0 R 20 0 R]";
+    book.catalog = "/AcroForm << /Fields [16 0 R 17 0 R 18 0 R 24 0 R] /XFA 21 0 R \
+                    /CO [16 0 R 17 0 R 23 0 R] /DA (/F1 9 Tf) /DR 7 0 R >>";
+    book.first = "/Annots [16 0 R 19 0 R 25 0 R]";
+    book.second = "/Annots [22 0 R 20 0 R 26 0 R]";
     let place = "/Type /Annot /Subtype /Widget /Rect [100 100 180 120]";
     book.more = vec![
         format!("<< {place} /P 3 0 R /FT /Tx /T (one) /V (VALUE-ON-FIRST) >>"),
-        format!("<< {place} /P 5 0 R /FT /Tx /T (two) /V (VALUE-ON-SECOND) >>"),
+        "<< /FT /Tx /T (two) /V (VALUE-ON-SECOND) /Kids [22 0 R] >>".into(),
         "<< /FT /Tx /T (both) /V (VALUE-ON-BOTH) /Kids [19 0 R 20 0 R] >>".into(),
         format!("<< {place} /P 3 0 R /Parent 18 0 R >>"),
         format!("<< {place} /P 5 0 R /Parent 18 0 R >>"),
         stream("", "<xdp>VALUES-OF-THE-WHOLE-FORM</xdp>"),
+        format!("<< {place} /P 5 0 R /Parent 17 0 R >>"),
+        // Only the order of calculations names it.
+        "<< /FT /Tx /T (none) /V (VALUE-OF-NO-PAGE) >>".into(),
+        "<< /FT /Btn /Ff 32768 /T (group) /V /CHOICE-ON-FIRST /Kids [25 0 R 26 0 R] >>".into(),
+        format!(
+            "<< {place} /P 3 0 R /Parent 24 0 R /AS /CHOICE-ON-FIRST \
+             /AP << /N << /CHOICE-ON-FIRST 11 0 R /Off 11 0 R >> >> >>"
+        ),
+        format!(
+            "<< {place} /P 5 0 R /Parent 24 0 R /AS /Off \
+             /AP << /N << /CHOICE-ON-SECOND 11 0 R /Off 11 0 R >> >> >>"
+        ),
     ];
-    book.file()
+    book
+}
+
+fn has_only_first_values(new: &[u8], what: &str) {
+    for other in [
+        SECOND,
+        "VALUE-ON-SECOND",
+        "VALUES-OF-THE-WHOLE-FORM",
+        "VALUE-OF-NO-PAGE",
+        "CHOICE-ON-SECOND",
+        "Courier",
+    ] {
+        assert!(!holds(new, other), "{what}: {other}");
+    }
+    for own in ["VALUE-ON-FIRST", "VALUE-ON-BOTH", "CHOICE-ON-FIRST"] {
+        assert!(holds(new, own), "{what}: {own} is missing");
+    }
 }
 
 #[test]
 fn a_form_leaves_the_values_of_other_pages_behind() {
     for inherited in [false, true] {
-        let old = form(inherited);
-        let doc = open(&old);
-        let both = extract_pages(&doc, &[0, 1]).unwrap();
-        let all = ["VALUE-ON-FIRST", "VALUE-ON-SECOND", "VALUE-ON-BOTH"];
-        assert!(all.iter().all(|value| holds(&both, value)));
+        let mut book = form(inherited);
+        let old = book.file();
+        let both = extract_pages(&open(&old), &[0, 1]).unwrap();
+        for value in ["VALUE-ON-SECOND", "CHOICE-ON-SECOND"] {
+            assert!(holds(&both, value), "{value}");
+        }
+        for (what, new) in every_way(&old) {
+            has_only_first_values(&new, what);
+        }
+        // Earlier versions left the second copy of the values when they deleted a page.
+        book.deleted = true;
+        let new = save(&session(&book.file()), SaveMode::Compact);
+        has_only_first_values(&new, "deleted by an earlier version");
+    }
+}
 
-        let mut edit = session(&old);
-        edit.delete_pages(&[1]).unwrap();
-        let kept = save(&edit, SaveMode::Incremental);
-        let merged = merge_sources(
-            &[MergeInput::Pdf {
-                doc: &doc,
-                pages: Some(&[0]),
-                bookmark_title: String::new(),
-            }],
-            Limits::standalone(),
-        );
-        for (what, new) in [
-            ("extracted", extract_pages(&doc, &[0]).unwrap()),
-            ("deleted", save(&edit, SaveMode::Compact)),
-            ("deleted before", save(&session(&kept), SaveMode::Compact)),
-            ("merged", merged.unwrap()),
-        ] {
-            assert!(!holds(&new, SECOND), "{what}");
-            assert!(!holds(&new, "VALUE-ON-SECOND"), "{what}");
-            assert!(!holds(&new, "VALUES-OF-THE-WHOLE-FORM"), "{what}");
-            assert!(holds(&new, "VALUE-ON-FIRST"), "{what}");
-            assert!(holds(&new, "VALUE-ON-BOTH"), "{what}");
-            assert!(!holds(&new, "Courier"), "{what}: a font of no field");
+#[test]
+fn a_form_keeps_the_font_that_it_types_with() {
+    let form = "/AcroForm << /Fields [16 0 R] /DR 7 0 R >>";
+    let page = "/Annots [16 0 R]";
+    for (catalog, first) in [
+        (
+            "/AcroForm << /Fields [16 0 R] /DR 7 0 R /DA (/F2 9 Tf) >>",
+            page,
+        ),
+        (
+            "/AcroForm << /Fields [16 0 R] /DR 7 0 R /DA (/F#32 9 Tf) >>",
+            page,
+        ),
+        (
+            form,
+            "/Annots [16 0 R << /Type /Annot /Subtype /Widget /FT /Tx /T (two) \
+             /Rect [100 150 180 170] /DA (0 g /F2 9 Tf) >>]",
+        ),
+    ] {
+        let mut book = Book::new(false);
+        (book.catalog, book.first) = (catalog, first);
+        book.more = vec![
+            "<< /Type /Annot /Subtype /Widget /Rect [100 100 180 120] /P 3 0 R \
+                          /FT /Tx /T (one) /V (VALUE) >>"
+                .into(),
+        ];
+        let new = extract_pages(&open(&book.file()), &[0]).unwrap();
+        assert!(holds(&new, "Courier"), "{catalog} {first}");
+        assert!(!holds(&new, SECOND));
+    }
+    let mut book = Book::new(false);
+    (book.catalog, book.first) = (form, page);
+    book.more = vec![
+        "<< /Type /Annot /Subtype /Widget /Rect [100 100 180 120] /P 3 0 R /FT /Tx \
+                      /T (one) >>"
+            .into(),
+    ];
+    let new = extract_pages(&open(&book.file()), &[0]).unwrap();
+    assert!(!holds(&new, "Courier"), "no field names it");
+}
+
+/// What is said about the second page, or about all of them.
+const SAID: [&str; 9] = [
+    "TITLE-OF-SECOND",
+    "PART-OF-SECOND",
+    "DESCRIBES-SECOND",
+    "HEADING-OF-ALL",
+    "SECOND-RECIPIENT",
+    "RECIPIENTS-OF-ALL",
+    "NOTES-ON-ALL-PAGES",
+    "RIGHTS-ON-ALL-PAGES",
+    "THREAD-OF-SECOND",
+];
+
+#[test]
+fn what_the_document_says_about_other_pages_stays_behind() {
+    let mut book = Book::new(false);
+    book.catalog = "/Outlines 16 0 R /AcroForm << /Fields [20 0 R] /SigFlags 3 >> \
+                    /StructTreeRoot 22 0 R /DPartRoot 26 0 R /Perms << /UR3 28 0 R >> \
+                    /PieceInfo << /App << /Private (NOTES-ON-ALL-PAGES) >> >> \
+                    /Threads [29 0 R 31 0 R]";
+    book.first = "/Annots [20 0 R] /DPart 32 0 R /B [34 0 R]";
+    book.second = "/DPart 33 0 R /B [30 0 R 35 0 R]";
+    let texts = [
+        "<< /Type /Outlines /First 17 0 R /Last 18 0 R /Count 3 >>",
+        "<< /Title (TITLE-OF-FIRST) /Parent 16 0 R /Next 18 0 R /Dest [3 0 R /Fit] >>",
+        "<< /Title (PART-OF-SECOND) /Parent 16 0 R /Prev 17 0 R /First 19 0 R /Last 19 0 R \
+         /Count 1 >>",
+        "<< /Title (TITLE-OF-SECOND) /Parent 18 0 R /Dest [5 0 R /Fit] >>",
+        // A signature for some fields names the catalog of its time.
+        "<< /Type /Annot /Subtype /Widget /Rect [100 100 180 120] /P 3 0 R /FT /Sig \
+         /T (signed) /V 21 0 R >>",
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Name (SIGNER) \
+         /ByteRange [0 0 0 0] /Contents <00> /Reference [<< /Type /SigRef \
+         /TransformMethod /FieldMDP /Data 1 0 R /TransformParams << /Type /TransformParams \
+         /V /1.2 /Action /Include /Fields [(signed)] >> >>] >>",
+        "<< /Type /StructTreeRoot /K 23 0 R >>",
+        "<< /S /Document /P 22 0 R /K [24 0 R 25 0 R] /T (HEADING-OF-ALL) >>",
+        "<< /S /Figure /P 23 0 R /Pg 3 0 R /K 0 /Alt (DESCRIBES-FIRST) >>",
+        "<< /S /Figure /P 23 0 R /Pg 5 0 R /K 0 /Alt (DESCRIBES-SECOND) >>",
+        "<< /Type /DPartRoot /DPartRootNode 27 0 R >>",
+        "<< /Type /DPart /Parent 26 0 R /DParts [[32 0 R 33 0 R]] \
+         /DPM << /Name (RECIPIENTS-OF-ALL) >> >>",
+        "<< /Type /Sig /Name (RIGHTS-ON-ALL-PAGES) >>",
+        "<< /Type /Thread /I << /Title (THREAD-OF-SECOND) >> /F 30 0 R >>",
+        "<< /Type /Bead /T 29 0 R /N 30 0 R /V 30 0 R /P 5 0 R /R [0 0 9 9] >>",
+        "<< /Type /Thread /I << /Title (THREAD-OF-BOTH) >> /F 34 0 R >>",
+        "<< /Type /DPart /Parent 27 0 R /Start 3 0 R /End 3 0 R \
+         /DPM << /Name (FIRST-RECIPIENT) >> >>",
+        "<< /Type /DPart /Parent 27 0 R /Start 5 0 R /End 5 0 R \
+         /DPM << /Name (SECOND-RECIPIENT) >> >>",
+        "<< /Type /Bead /T 31 0 R /N 35 0 R /V 35 0 R /P 3 0 R /R [0 0 9 9] >>",
+        "<< /Type /Bead /N 34 0 R /V 34 0 R /P 5 0 R /R [0 0 9 9] >>",
+    ];
+    book.more = texts.map(String::from).to_vec();
+    let old = book.file();
+    let whole = save(&session(&old), SaveMode::Compact);
+    for text in SAID {
+        assert!(holds(&whole, text), "nothing was deleted: {text}");
+    }
+    let mut split_at_titles = 0;
+    split_document(&open(&old), &SplitBy::Bookmarks, |_, _, _| {
+        split_at_titles += 1;
+        std::ops::ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(split_at_titles, 2);
+    for (what, new) in every_way(&old) {
+        has_only_first(&new, what);
+        for text in SAID {
+            assert!(!holds(&new, text), "{what}: {text}");
+        }
+        assert!(holds(&new, "SIGNER"), "{what}: the field came along");
+    }
+}
+
+#[test]
+fn lists_of_patterns_letters_and_comments_count_too() {
+    for inherited in [false, true] {
+        let mut book = Book::new(inherited);
+        book.fonts = "/F3 17 0 R";
+        book.pictures = "/Im5 22 0 R";
+        book.tables =
+            "/ColorSpace << /DefaultGray [/Separation /DEFAULT-COLOUR /DeviceGray 18 0 R] \
+                       /Mine [/Separation /UNUSED-COLOUR /DeviceGray 18 0 R] >> \
+                       /Pattern << /P1 16 0 R >>";
+        book.first = "/Annots [20 0 R]";
+        book.extra = "/Pattern cs /P1 scn 0 0 9 9 re f BT /F3 9 Tf 100 5 Td (a) Tj ET";
+        book.more = vec![
+            stream(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] \
+                 /XStep 9 /YStep 9 /Resources 7 0 R",
+                "/Im1 Do",
+            ),
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FirstChar 97 /LastChar 97 \
+             /Widths [1] /FontMatrix [1 0 0 1 0 0] /CharProcs << /a 19 0 R >> /Resources 7 0 R \
+             /Encoding << /Type /Encoding /Differences [97 /a] >> >>"
+                .into(),
+            "<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [1] /C1 [0] >>".into(),
+            stream("", "1 0 d0 /Im1 Do"),
+            "<< /Type /Annot /Subtype /Stamp /Rect [150 5 190 45] /P 3 0 R /AP << /N 21 0 R >> >>"
+                .into(),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", "/Im5 Do"),
+            picture("PICTURE-1-ON-TOP"),
+        ];
+        for (what, new) in every_way(&book.file()) {
+            has_only_first(&new, what);
+            assert!(!holds(&new, "UNUSED-COLOUR"), "{what}");
+            for own in ["DEFAULT-COLOUR", "PICTURE-1-ON-TOP", "Type3"] {
+                assert!(holds(&new, own), "{what}: {own} is missing");
+            }
         }
     }
 }

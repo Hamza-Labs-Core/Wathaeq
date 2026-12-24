@@ -16,8 +16,15 @@ pub(crate) fn clean(
 ) {
     if partial {
         // They stand for the file as it was: rights and seals over all of it, where its pages
-        // were copied from, and a form that is drawn from its second copy of the values.
-        for key in [b"Perms".as_slice(), b"SpiderInfo", b"NeedsRendering"] {
+        // were copied from, what is noted about each recipient, notes of other apps, and a form
+        // that is drawn from its second copy of the values.
+        for key in [
+            b"Perms".as_slice(),
+            b"SpiderInfo",
+            b"DPartRoot",
+            b"PieceInfo",
+            b"NeedsRendering",
+        ] {
             catalog.dict_remove(key);
         }
         let names = catalog.dict_get(b"Names").cloned();
@@ -95,7 +102,7 @@ struct Tree<'a> {
 
 /// Texts that stand for all that is in an element.
 fn without_texts(element: &mut PdfVal) {
-    for key in [b"ActualText".as_slice(), b"Alt", b"E"] {
+    for key in [b"ActualText".as_slice(), b"Alt", b"E", b"T"] {
         element.dict_remove(key);
     }
 }

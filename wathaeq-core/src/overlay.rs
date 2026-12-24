@@ -25,7 +25,7 @@ use crate::limits::Limits;
 use crate::shaping::{is_mark as is_arabic_transparent, reverse_rtl_clusters, ARABIC_FONT};
 use crate::pages::{apply_overlays_compact_preserving, to_arabic_indic, OverlayLayer};
 use crate::writer::{
-    convert_maybe_ref_preserving, inspect_pdf_base_xref, PdfBuilder, PdfCopier, PdfVal,
+    convert_maybe_ref_preserving, inspect_pdf_base_xref, PdfBuilder, PdfCopier, PdfVal, Written,
 };
 use hayro_syntax::object::{
     Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
@@ -3720,6 +3720,7 @@ pub(crate) fn apply_overlays_to_builder(
                             });
                         }
                         let mut wm_copier = PdfCopier::new(wm_doc.raw_pdf(), limits);
+                        wm_copier.mark_source_pages_tree_pruned();
                         let (fid, fw, fh) = crate::export::page_to_form_xobject(
                             &wm_doc,
                             *page_index,
@@ -4163,6 +4164,16 @@ pub fn strip_wathaeq_overlays_with_options(
     kind_filter: Option<OverlayKind>,
     allow_decrypt: bool,
 ) -> Result<Vec<u8>> {
+    strip_wathaeq_overlays_checked(doc, kind_filter, allow_decrypt).map(|new| new.bytes)
+}
+
+/// [`strip_wathaeq_overlays_with_options`], and whether something in the file could not be read to
+/// its end, so that it may hold content of deleted pages.
+pub fn strip_wathaeq_overlays_checked(
+    doc: &Document,
+    kind_filter: Option<OverlayKind>,
+    allow_decrypt: bool,
+) -> Result<Written> {
     crate::pages::ensure_not_truncated(doc, "strip overlays")?;
     if !allow_decrypt && doc.security_report().encryption.encrypted {
         return Err(Error::EncryptionUnsupported(
@@ -4179,6 +4190,8 @@ pub fn strip_wathaeq_overlays_with_options(
     let pages_id = builder.try_alloc_id()?;
     let mut copier = PdfCopier::new(pdf, limits);
     copier.mark_source_pages_tree_pruned();
+    copier.seed_mapping(xref.root_id(), catalog_id);
+    copier.look_for_lost();
 
     let count = doc.page_count();
     let mut page_ids = Vec::with_capacity(count);
@@ -4224,7 +4237,8 @@ pub fn strip_wathaeq_overlays_with_options(
         }
     }
     let there: HashSet<u32> = page_ids.iter().copied().collect();
-    crate::left_out::clean(&mut builder, &mut catalog, &there, false, limits.max_depth);
+    let partial = copier.is_partial();
+    crate::left_out::clean(&mut builder, &mut catalog, &there, partial, limits.max_depth);
 
     builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
@@ -4239,7 +4253,10 @@ pub fn strip_wathaeq_overlays_with_options(
         }
     }
 
-    builder.finish_compact(limits)
+    Ok(Written {
+        bytes: builder.finish_compact(limits)?,
+        unclear: builder.is_unclear(),
+    })
 }
 
 fn strip_page_overlays(

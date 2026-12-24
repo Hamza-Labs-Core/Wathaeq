@@ -1314,7 +1314,17 @@ fn remapped_outline_forest(
             let flags = dict.get::<i64>(b"F").map(PdfVal::Int);
             let closed = dict.get::<i64>(b"Count").is_some_and(|c| c < 0);
 
+            // A title over nothing but titles of pages that are gone.
+            let had_some = dict
+                .get_ref(b"First")
+                .is_some_and(|r| xref.get::<HDict<'_>>(r.into()).is_some());
+            let all_gone = had_some
+                && children.is_empty()
+                && depth + 1 < limits.max_depth
+                && *total_seen < limits.max_outline_items;
+
             match outcome {
+                LinkOutcome::Container if all_gone => {}
                 LinkOutcome::Container => {
                     out.push(OutlineTreeNode {
                         id: Some(cur),
@@ -3010,6 +3020,7 @@ impl EditSession {
 
         let base_pdf = self.sources[0].raw_pdf();
         let base_xref = base_pdf.xref();
+        copiers[0].seed_mapping(base_xref.root_id(), catalog_id);
 
         // Phase 1: Preallocate target page IDs and seed surviving pages + indirect annotations
         // across EVERY contributing source BEFORE importing any page dictionaries so both
@@ -5315,6 +5326,8 @@ pub(crate) fn apply_overlays_compact_preserving(
     let pages_id = builder.try_alloc_id()?;
     let mut copier = PdfCopier::new(pdf, limits);
     copier.mark_source_pages_tree_pruned();
+    copier.seed_mapping(xref.root_id(), catalog_id);
+    copier.look_for_lost();
 
     let count = doc.page_count();
     let mut page_ids = Vec::with_capacity(count);
@@ -5398,7 +5411,8 @@ pub(crate) fn apply_overlays_compact_preserving(
         catalog.dict_set(b"OCProperties", merged_ocp);
     }
     let there: HashSet<u32> = page_ids.iter().copied().collect();
-    crate::left_out::clean(&mut builder, &mut catalog, &there, false, limits.max_depth);
+    let partial = copier.is_partial();
+    crate::left_out::clean(&mut builder, &mut catalog, &there, partial, limits.max_depth);
 
     builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
@@ -5445,6 +5459,7 @@ pub fn extract_pages_checked(doc: &Document, selected: &[usize]) -> Result<Writt
     let src_pdf = doc.raw_pdf();
     let mut copier = PdfCopier::new(src_pdf, limits);
     copier.mark_source_pages_tree_pruned();
+    copier.seed_mapping(src_pdf.xref().root_id(), catalog_id);
 
     let mut page_ids = Vec::with_capacity(selected.len());
     let mut preallocated_annots: HashMap<ObjectIdentifier, u32> = HashMap::new();
