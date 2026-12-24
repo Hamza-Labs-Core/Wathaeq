@@ -63,3 +63,19 @@ With unsaved changes, a bar asks **Save your changes to “name.pdf” before cl
 - **Cancel**, or <kbd>Esc</kbd>, keeps the window open.
 
 On a Mac, <kbd>Cmd+Q</kbd> asks the same question. Quitting from the Dock, or shutting down the Mac, does not ask: save first.
+
+## If Wathaeq stops before you save
+
+A few seconds after a change, Wathaeq keeps a copy of the document with your changes on your computer. When you save, undo the changes or choose **Don't save**, the copy is deleted.
+
+If Wathaeq or the computer stops first, a bar asks the next time you open Wathaeq: **The last changes to “name.pdf” were not saved. There is a copy from 14:32. Get them back?** The time is when the copy was made.
+
+- **Get them back** opens the document with your changes in a tab. Save it to keep them. The steps before that can't be undone any more.
+- **Don't keep them** deletes the copies. The bar names the files first, and you confirm with **Delete them** or go **Back**.
+- **Later**, or <kbd>Esc</kbd> while the bar has the keyboard, keeps them and asks again the next time.
+
+The changes of the last few seconds can be missing, and so can words that you were still typing. The larger the file, the less often it is copied: one of 500 MB about every two minutes. The copy of a file with a password opens only with that password.
+
+If Wathaeq can't keep a copy, for example because the disk is full, it tries again. If that fails too, a line says so. Save the file then.
+
+A copy that can't be read, such as one from another version of Wathaeq, is offered once. It is not deleted.

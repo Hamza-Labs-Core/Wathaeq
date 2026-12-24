@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MPL-2.0
+// Asked once at the start, when the app stopped the last time before changes were saved.
+
+import { Tokens, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
+import { Across } from "across.slint";
+
+export enum RecoverAnswer { get-back, drop, later }
+
+export global Recover {
+    in-out property <bool> open;
+    // The files, one after the other.
+    in property <string> names;
+    in property <int> count;
+    // When the copy was made, for one file.
+    in property <string> when;
+    // Changes after the copy are missing in it, or in one of several.
+    in property <bool> late;
+    // Before the copies are deleted, the bar asks whether to do that.
+    in-out property <bool> sure;
+    out property <string> text: self.sure ? self.delete-text : self.count == 1 ? self.one-text : self.many-text;
+    private property <string> delete-text: Tokens.rtl
+        ? "هل تريد حذف التغييرات غير المحفوظة نهائيًا؟ \{self.names}"
+        : "Delete the unsaved changes for good? \{self.names}";
+    private property <string> one-text: Tokens.rtl
+        ? (self.late
+            ? "لم تُحفظ آخر التغييرات في «\{self.names}». توجد نسخة من \u{2068}\{self.when}\u{2069} دون ما بعدها. هل تريد استعادتها؟"
+            : "لم تُحفظ آخر التغييرات في «\{self.names}». توجد نسخة من \u{2068}\{self.when}\u{2069}. هل تريد استعادتها؟")
+        : (self.late
+            ? "The last changes to “\{self.names}” were not saved. There is a copy from \{self.when}, without the later ones. Get them back?"
+            : "The last changes to “\{self.names}” were not saved. There is a copy from \{self.when}. Get them back?");
+    private property <string> many-text: Tokens.rtl
+        ? (self.late
+            ? "لم تُحفظ آخر التغييرات في عدة ملفات (\{self.count}). توجد نسخ منها، وينقص بعضها آخر التغييرات. هل تريد استعادتها؟"
+            : "لم تُحفظ آخر التغييرات في عدة ملفات (\{self.count}). هل تريد استعادتها؟")
+        : (self.late
+            ? "The last changes to \{self.count} files were not saved. There are copies, some without the latest changes. Get them back?"
+            : "The last changes to \{self.count} files were not saved. Get them back?");
+    callback answer(RecoverAnswer);
+    // The file that is showing was changed, saved or undone.
+    callback edited();
+}
+
+export component RecoverBar inherits Rectangle {
+    // Someone is typing in a field: taking the focus would drop letters not yet accepted.
+    in property <bool> typing;
+    in property <bool> enabled: true;
+
+    // The room that the buttons take. They are only there while the bar is.
+    private property <length> taken;
+
+    // As many lines as the names of the files need.
+    height: Recover.open ? max(42px, words.preferred-height + 16px) : 0px;
+    clip: true;
+    background: Tokens.warn-bg;
+    border-width: 1px;
+    border-color: Tokens.warn-border;
+    sign := StateIcon {
+        x: Tokens.rtl ? root.width - self.width - 12px : 12px;
+        y: (root.height - self.height) / 2;
+        visible: Recover.open;
+        state: StateKind.warning;
+        text: Recover.text;
+        size: 16px;
+    }
+    words := Text {
+        x: Tokens.rtl ? root.taken + 20px : 36px;
+        y: (root.height - self.height) / 2;
+        width: max(1px, root.width - root.taken - 56px);
+        height: self.preferred-height;
+        visible: Recover.open;
+        text: Recover.text;
+        color: Tokens.ink;
+        font-size: 12.5px;
+        font-weight: 500;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    if Recover.open: FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        accessible-role: groupbox;
+        accessible-label: Recover.text;
+        // Before the button, which would only close its own tooltip.
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                if Recover.sure {
+                    Recover.sure = false;
+                } else {
+                    Recover.answer(RecoverAnswer.later);
+                }
+                return accept;
+            }
+            return reject;
+        }
+        Across {
+            x: Tokens.rtl ? 12px : parent.width - self.width - 12px;
+            width: self.preferred-width;
+            height: 100%;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            init => { root.taken = self.preferred-width; }
+            changed preferred-width => { root.taken = self.preferred-width; }
+            if !Recover.sure: IconLabelButton {
+                init => { if !root.typing { self.focus-button(); } }
+                primary: true;
+                enabled: root.enabled;
+                icon: EditIcons.undo;
+                directional: true;
+                label: Tokens.rtl ? "استعادة" : "Get them back";
+                clicked => { Recover.answer(RecoverAnswer.get-back); }
+            }
+            if !Recover.sure: IconLabelButton {
+                enabled: root.enabled;
+                icon: EditIcons.delete;
+                label: Tokens.rtl ? "عدم الاحتفاظ بها" : "Don't keep them";
+                clicked => { Recover.sure = true; }
+            }
+            if Recover.sure: IconLabelButton {
+                init => { if !root.typing { self.focus-button(); } }
+                primary: true;
+                icon: EditIcons.undo;
+                directional: true;
+                label: Tokens.rtl ? "رجوع" : "Back";
+                clicked => { Recover.sure = false; }
+            }
+            if Recover.sure: IconLabelButton {
+                enabled: root.enabled;
+                icon: EditIcons.delete;
+                label: Tokens.rtl ? "حذفها" : "Delete them";
+                clicked => { Recover.answer(RecoverAnswer.drop); }
+            }
+            if !Recover.sure: IconButton {
+                icon: AppIcons.close;
+                text: Tokens.rtl ? "لاحقًا" : "Later";
+                clicked => { Recover.answer(RecoverAnswer.later); }
+            }
+        }
+    }
+}
