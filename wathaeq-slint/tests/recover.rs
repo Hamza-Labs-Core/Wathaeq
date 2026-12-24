@@ -9,7 +9,7 @@ use common::{
 use slint::{ComponentHandle, Model};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use wathaeq_core::{Allowed, Document, EditSession, Error, Limits, Protection, SaveMode};
+use wathaeq_core::{Allowed, EditSession, Error, Limits, Protection, SaveMode};
 use wathaeq_slint::{CloseAnswer, CloseQuestion, Forms, Recover, TabSet, Tabs, ViewerWindow};
 
 struct Folder(PathBuf);
@@ -47,7 +47,7 @@ impl Folder {
         let all = list(&self.unsaved()).into_iter();
         let files = all.filter(|p| p.is_dir()).flat_map(|p| list(&p));
         files
-            .filter(|p| p.extension().is_some_and(|e| e == "pdf"))
+            .filter(|p| p.extension().is_some_and(|e| e == "unsaved"))
             .collect()
     }
 
@@ -233,12 +233,15 @@ fn the_copy_of_a_locked_file_asks_for_its_password() {
         let (ui, tabs, _) = folder.window(false, &[&path]);
         ui.invoke_unlock_password(word.as_str().into());
         settle(ui.window());
-        fill(&ui, "Mona");
+        // Comments and forms of a locked file stay as they are, but its pages can be turned.
+        ui.invoke_organize_rotate(90);
+        settle(ui.window());
+        assert!(ui.get_dirty());
         tabs.keep_now();
         tabs.stop_at_once();
         ui.hide().unwrap();
         let copy = std::fs::read(&folder.copies()[0]).unwrap();
-        let opened = Document::open(copy, Limits::attachment());
+        let opened = EditSession::from_recovery(&copy, None, Limits::attachment());
         assert!(matches!(opened, Err(Error::PasswordRequired)));
 
         // Closed without the password, it is still there the next time.
@@ -252,7 +255,8 @@ fn the_copy_of_a_locked_file_asks_for_its_password() {
                 ui.invoke_unlock_password(word.as_str().into());
                 settle(ui.window());
                 assert!(ui.get_dirty());
-                assert_eq!(place(&ui).1, "Mona");
+                let card = ui.get_organizer_cards().row_data(0).unwrap();
+                assert_eq!(card.rotation, 90);
             }
             tabs.close(0);
             settle(ui.window());

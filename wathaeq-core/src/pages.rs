@@ -1533,17 +1533,17 @@ pub struct EditablePageSummary {
 pub struct EditSession {
     pub(crate) sources: Vec<Arc<Document>>,
     pub(crate) base_bytes: Vec<u8>,
-    images: Vec<Arc<crate::image_io::DecodedImage>>,
+    pub(crate) images: Vec<Arc<crate::image_io::DecodedImage>>,
     pub(crate) limits: Limits,
     pub(crate) current: DocumentPatch,
     undo_stack: Vec<DocumentPatch>,
     redo_stack: Vec<DocumentPatch>,
     /// Next unique monotonic `PageSlot::slot_id`.
-    next_slot_id: u64,
+    pub(crate) next_slot_id: u64,
     /// Unique monotonic revision ID of the current state (never reused after undo + branch).
-    revision: u64,
+    pub(crate) revision: u64,
     /// Next unique revision ID to allocate on any new edit.
-    next_revision: u64,
+    pub(crate) next_revision: u64,
     /// Revision ID of the last persisted state (`is_dirty()` compares `revision != saved_revision`).
     pub(crate) saved_revision: u64,
     /// Stack of revision IDs matching `undo_stack` and `redo_stack`.

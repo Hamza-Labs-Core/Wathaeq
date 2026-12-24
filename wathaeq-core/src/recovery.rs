@@ -1,71 +1,290 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Copies of unsaved changes, for the next start after a crash.
+//!
+//! A copy is not a PDF. It holds the files the document is made of as they were opened, and the
+//! changes beside them, so there is one also when saving would refuse the document. Only the
+//! same [`VERSION`] reads it.
 
 use crate::document::Document;
 use crate::error::{Error, Result};
-use crate::overlay::WatermarkContent;
-use crate::pages::{EditSession, OverlayLayer};
+use crate::image_io::{DecodedImage, ImageColor};
+use crate::limits::Limits;
+use crate::overlay::{
+    BatesConfig, BatesPosition, HeaderFooterConfig, OverlayPlacement, WatermarkConfig,
+    WatermarkContent,
+};
+use crate::pack::{pack_slice, Pack, Reader};
+use crate::pages::{
+    DocumentPatch, EditSession, OverlayLayer, PageLabelRange, PageLabelStyle, PageLabelsPatch,
+    PageOrigin, PageSlot, PdfBox,
+};
 use crate::protect::{Allowed, Protection};
-use crate::writer::{SaveMode, SaveOptions};
+use crate::sign_picture::SignPicture;
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::sync::Arc;
+
+const HEAD: &[u8] = b"wathaeq-unsaved ";
+/// To be raised with every change to what is packed.
+const VERSION: u32 = 1;
+
+packed!(struct PdfBox { x0, y0, x1, y1 });
+packed!(enum PageOrigin {
+    0: SourcePage { source_idx: source, page_idx: page },
+    1: Blank { width: width, height: height },
+    2: Image { image_idx: image, page_width: width, page_height: height, margin: margin },
+    3: Replaced { visual_source_idx: source, visual_page_idx: page, annot_source: annots },
+});
+packed!(struct PageSlot { slot_id, origin, rotation_delta, crop_override, base_page_index });
+packed!(enum PageLabelStyle {
+    0: Decimal {}, 1: UpperRoman {}, 2: LowerRoman {}, 3: UpperAlpha {}, 4: LowerAlpha {},
+    5: ArabicIndic {}, 6: None {},
+});
+packed!(struct PageLabelRange { start_page, style, prefix, start_num });
+packed!(enum PageLabelsPatch {
+    0: Unchanged { 0: ranges },
+    1: Replace { 0: ranges },
+    2: Remove {},
+});
+packed!(struct HeaderFooterConfig {
+    header_left, header_center, header_right, footer_left, footer_center, footer_right, rtl,
+    font_size, color, margin_x, margin_y, pages, start_page_num, filename, date_ymd,
+    shrink_to_avoid_overlap, font_bytes,
+});
+packed!(enum OverlayPlacement { 0: Above {}, 1: Behind {} });
+packed!(enum WatermarkContent {
+    0: Text { text: text, font_size: size, color: color },
+    1: Image { bytes: bytes },
+    2: PdfPage { bytes: bytes, page_index: page },
+    3: Svg { bytes: bytes },
+});
+packed!(struct WatermarkConfig {
+    content, angle_deg, opacity, scale, tile, placement, pages, show_on_screen, show_on_print,
+    font_bytes,
+});
+packed!(enum BatesPosition {
+    0: TopLeft {}, 1: TopCenter {}, 2: TopRight {}, 3: BottomLeft {}, 4: BottomCenter {},
+    5: BottomRight {},
+});
+packed!(struct BatesConfig {
+    prefix, suffix, start_number, digits, position, font_size, color, margin, pages, font_bytes,
+});
+packed!(enum OverlayLayer {
+    0: HeaderFooter { 0: config },
+    1: Watermark { 0: config },
+    2: Bates { 0: config },
+});
+packed!(struct DocumentPatch {
+    pages, page_labels, overlays, overlay_slot_targets, added_bookmarks, structural_edit, marks,
+});
+packed!(enum ImageColor { 0: Gray {}, 1: Rgb {}, 2: Cmyk {} });
+packed!(struct DecodedImage { width, height, color, pixels, alpha, raw_jpeg });
+packed!(enum SignPicture {
+    0: Drawn { strokes: strokes, width: width, ink: ink },
+    1: Typed { text: text, font: font, ink: ink },
+    2: Image { file: file, image: image, turn: turn },
+});
 
 impl EditSession {
     /// The document as it is now, without the steps to undo. Cheap enough to make while someone
-    /// works, and then written on another thread.
+    /// works, and then packed on another thread.
     pub fn snapshot(&self) -> Self {
         let mut copy = self.with_marks(Arc::clone(&self.current.marks));
         copy.protection.clone_from(&self.protection);
         copy
     }
 
-    /// What is open here was never saved by the person, as after a crash.
-    pub fn mark_unsaved(&mut self) {
-        self.saved_revision = u64::MAX;
-    }
-
-    /// The bytes of a copy kept in case the app stops. It is locked whenever the document is:
-    /// with `lock`, which comes from [`EditSession::lock_of`], or with the passwords chosen for
-    /// the saved file. An error means that no copy may be kept.
+    /// The bytes of a copy kept in case the app stops. Whatever the document is, it is in there;
+    /// saving is not tried. It is locked whenever the document is: with `lock`, which comes from
+    /// [`EditSession::lock_of`], or with the passwords chosen for the saved file. An error means
+    /// that a password is missing, and that no copy may be kept without it.
     pub fn recovery_bytes(&self, lock: Option<&Protection>) -> Result<Vec<u8>> {
-        let base_locked = is_locked(&self.sources[0]);
-        if !base_locked || self.protection().is_some() {
-            let mode = if base_locked {
-                SaveMode::Compact
-            } else {
-                SaveMode::Incremental
-            };
-            // Refuses to write anything that was locked without a password for opening.
-            return self.save_bytes(mode);
-        }
         let refused = |why: &str| Error::EncryptionUnsupported(why.into());
-        let lock = lock.ok_or_else(|| refused("no copy without the password of the file"))?;
-        if self.others_locked()? {
-            // One password cannot stand for the other.
-            return Err(refused("pages of another locked file are in this one"));
-        }
-        let options = SaveOptions {
-            mode: SaveMode::Compact,
-            allow_decrypt: true,
+        let lock = if is_locked(&self.sources[0]) {
+            Some(lock.ok_or_else(|| refused("no copy without the password of the file"))?)
+        } else {
+            self.protection()
         };
-        self.save_locked(options, Some(lock))
+
+        let mut plain = Vec::with_capacity(self.base_bytes.len() + 4096);
+        // A file whose pages were taken out again is not needed, but the others are counted.
+        let mut needed = self.active_source_indices();
+        needed.extend(self.current.marks.sources());
+        self.sources.len().pack(&mut plain);
+        for (i, doc) in self.sources.iter().enumerate() {
+            let needed = needed.contains(&i);
+            needed.pack(&mut plain);
+            if i == 0 {
+                pack_slice(&self.base_bytes, &mut plain);
+            } else if needed {
+                let bytes: &[u8] = doc.raw_pdf().data().as_ref();
+                if is_locked(doc)
+                    && Document::open(bytes.to_vec(), raised(self.limits, bytes)).is_err()
+                {
+                    // Its password is not known here, and could not be kept.
+                    return Err(refused("pages of another locked file are in this one"));
+                }
+                pack_slice(bytes, &mut plain);
+            }
+        }
+        let shown = |i: usize| {
+            let mut pages = self.current.pages.iter();
+            pages.any(|p| matches!(p.origin, PageOrigin::Image { image_idx, .. } if image_idx == i))
+        };
+        self.images.len().pack(&mut plain);
+        for (i, image) in self.images.iter().enumerate() {
+            shown(i).then(|| Arc::clone(image)).pack(&mut plain);
+        }
+        self.current.pack(&mut plain);
+        self.next_slot_id.pack(&mut plain);
+        self.next_mark_id.pack(&mut plain);
+        self.repaired.pack(&mut plain);
+        self.protection.pack(&mut plain);
+
+        let mut body = vec![u8::from(lock.is_some())];
+        match lock {
+            Some(lock) => body.extend(lock.seal(&plain)?),
+            None => body.append(&mut plain),
+        }
+        let mut out = HEAD.to_vec();
+        VERSION.pack(&mut out);
+        out.extend(Sha256::digest(&body));
+        out.append(&mut body);
+        Ok(out)
     }
 
-    /// Whether pages or watermarks here come from a locked file other than the first one.
-    fn others_locked(&self) -> Result<bool> {
-        let mut sources = self.active_source_indices().into_iter();
-        if sources.any(|idx| idx != 0 && is_locked(&self.sources[idx])) {
-            return Ok(true);
+    /// The document of [`EditSession::recovery_bytes`], with changes that are not saved.
+    /// [`Error::PasswordRequired`] when it needs another `password`.
+    pub fn from_recovery(copy: &[u8], password: Option<&str>, limits: Limits) -> Result<Self> {
+        let broken = || Error::InvalidPdf("this copy of unsaved changes is damaged".into());
+        let rest = copy.strip_prefix(HEAD).ok_or_else(broken)?;
+        let (version, rest) = rest.split_at_checked(4).ok_or_else(broken)?;
+        if version != VERSION.to_le_bytes() {
+            return Err(Error::InvalidPdf(
+                "another version of the app made this copy of unsaved changes".into(),
+            ));
         }
-        for layer in self.overlays() {
-            if let OverlayLayer::Watermark(mark) = layer {
-                if let WatermarkContent::PdfPage { bytes, .. } = &mark.content {
-                    if is_locked(&Document::open(bytes.clone(), self.limits)?) {
-                        return Ok(true);
-                    }
+        let (sum, body) = rest.split_at_checked(32).ok_or_else(broken)?;
+        if Sha256::digest(body).as_slice() != sum {
+            return Err(broken());
+        }
+        let plain = match body.split_first() {
+            Some((0, plain)) => Cow::Borrowed(plain),
+            Some((1, sealed)) => {
+                let plain = Protection::unseal(sealed, password.unwrap_or_default());
+                Cow::Owned(plain.ok_or(Error::PasswordRequired)?)
+            }
+            _ => return Err(broken()),
+        };
+        Self::unpack_session(&mut Reader::new(&plain), password, limits)?.ok_or_else(broken)
+    }
+
+    fn unpack_session(
+        from: &mut Reader<'_>,
+        password: Option<&str>,
+        limits: Limits,
+    ) -> Result<Option<Self>> {
+        // Leave with `None` when something is missing.
+        macro_rules! next {
+            ($value:expr) => {
+                match $value {
+                    Some(value) => value,
+                    None => return Ok(None),
+                }
+            };
+        }
+        let mut session: Option<Self> = None;
+        let mut missing = Vec::new();
+        for i in 0..next!(usize::unpack(from)) {
+            let needed = next!(bool::unpack(from));
+            match &mut session {
+                None => {
+                    let bytes: Vec<u8> = next!(Pack::unpack(from));
+                    let limits = raised(limits, &bytes);
+                    let doc = match Document::open(bytes.clone(), limits) {
+                        Err(Error::PasswordRequired) => {
+                            Document::open_with(bytes.clone(), password, limits)?
+                        }
+                        opened => opened?,
+                    };
+                    session = Some(Self::try_from_document(Arc::new(doc), bytes)?);
+                }
+                Some(session) if needed => {
+                    let bytes: Vec<u8> = next!(Pack::unpack(from));
+                    let limits = raised(limits, &bytes);
+                    session
+                        .sources
+                        .push(Arc::new(Document::open(bytes, limits)?));
+                }
+                Some(session) => {
+                    // Only its place counts.
+                    missing.push(i);
+                    let base = Arc::clone(&session.sources[0]);
+                    session.sources.push(base);
                 }
             }
         }
-        Ok(false)
+        let mut session = next!(session);
+        let images: Vec<Option<Arc<DecodedImage>>> = next!(Pack::unpack(from));
+        session.current = next!(Pack::unpack(from));
+        session.next_slot_id = next!(Pack::unpack(from));
+        session.next_mark_id = next!(Pack::unpack(from));
+        session.repaired = next!(Pack::unpack(from));
+        session.protection = next!(Pack::unpack(from));
+        if !from.is_empty() {
+            return Ok(None);
+        }
+        // Everything the changes speak of must be there.
+        let has = |source: usize, page: usize| {
+            !missing.contains(&source)
+                && session
+                    .sources
+                    .get(source)
+                    .is_some_and(|d| page < d.page_count())
+        };
+        let whole = session.current.pages.iter().all(|slot| match slot.origin {
+            PageOrigin::SourcePage {
+                source_idx,
+                page_idx,
+            } => has(source_idx, page_idx),
+            PageOrigin::Blank { .. } => true,
+            PageOrigin::Image { image_idx, .. } => {
+                images.get(image_idx).is_some_and(Option::is_some)
+            }
+            PageOrigin::Replaced {
+                visual_source_idx,
+                visual_page_idx,
+                annot_source,
+            } => {
+                has(visual_source_idx, visual_page_idx)
+                    && annot_source.is_none_or(|(source, page)| has(source, page))
+            }
+        }) && session
+            .current
+            .marks
+            .sources()
+            .into_iter()
+            .all(|source| has(source, 0));
+        if !whole {
+            return Ok(None);
+        }
+        let none = Arc::new(DecodedImage {
+            width: 1,
+            height: 1,
+            color: ImageColor::Gray,
+            pixels: vec![255],
+            alpha: None,
+            raw_jpeg: None,
+        });
+        let images = images
+            .into_iter()
+            .map(|i| i.unwrap_or_else(|| Arc::clone(&none)));
+        session.images = images.collect();
+        session.revision = 1;
+        session.next_revision = 2;
+        // Never saved by the person, whatever they undo.
+        session.saved_revision = u64::MAX;
+        Ok(Some(session))
     }
 
     /// A lock like the one of `doc`: it opens with `password`, which opened `doc`, and allows no
@@ -83,6 +302,14 @@ impl EditSession {
             comment: has(32 | 256),
         };
         Protection::with_unknown_owner(password, allowed)
+    }
+}
+
+/// A file that was made larger here, or came with other limits, opens again.
+fn raised(limits: Limits, bytes: &[u8]) -> Limits {
+    Limits {
+        max_input_bytes: limits.max_input_bytes.max(bytes.len()),
+        ..limits
     }
 }
 

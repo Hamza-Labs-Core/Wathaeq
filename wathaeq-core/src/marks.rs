@@ -229,7 +229,7 @@ impl Marks {
         self.added.is_empty() && self.changed.is_empty()
     }
 
-    fn sources(&self) -> BTreeSet<usize> {
+    pub(crate) fn sources(&self) -> BTreeSet<usize> {
         self.added
             .iter()
             .map(|a| a.source)
@@ -238,6 +238,19 @@ impl Marks {
             .collect()
     }
 }
+
+packed!(enum MarkKind {
+    0: Highlight {}, 1: Underline {}, 2: StrikeOut {}, 3: Note {}, 4: TextBox {}, 5: Signature {},
+    6: Other {},
+});
+packed!(enum MarkRef { 0: Existing { 0: index }, 1: New { 0: id } });
+packed!(struct NewMark { kind, quads, color, text, author, date });
+packed!(enum ReviewState {
+    0: None {}, 1: Accepted {}, 2: Rejected {}, 3: Cancelled {}, 4: Completed {},
+});
+packed!(struct Added { id, source, page, mark, art, answers, state });
+packed!(struct Change { quad, color, text, date, deleted });
+packed!(struct Marks { added, changed, entries });
 
 /// An annotation read from a source page.
 struct Existing {

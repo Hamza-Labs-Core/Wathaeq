@@ -472,6 +472,23 @@ impl Session {
         Ok(session)
     }
 
+    /// Open a copy of unsaved changes, which is not a PDF.
+    fn from_copy(
+        copy: &[u8],
+        password: Option<&str>,
+        limits: Limits,
+        filename: String,
+    ) -> Result<Self> {
+        let edit = EditSession::from_recovery(copy, password, limits)?;
+        let base = Arc::clone(edit.base_document());
+        let lock = EditSession::lock_of(&base, password.unwrap_or_default());
+        let mut session = Self::from_document(base, Vec::new(), filename);
+        session.edit = edit;
+        session.lock = lock;
+        session.sync_live_document()?;
+        Ok(session)
+    }
+
     fn from_document(doc: Arc<Document>, bytes: Vec<u8>, filename: String) -> Self {
         let edit = EditSession::from_document(Arc::clone(&doc), bytes);
         let doc_revision = edit.revision();

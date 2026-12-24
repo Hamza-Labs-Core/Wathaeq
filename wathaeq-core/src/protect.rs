@@ -10,8 +10,9 @@ use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::writer::{write_indirect_object, PdfBuilder, PdfVal, RealFormat};
 use aes::cipher::{
-    block_padding::{NoPadding, Pkcs7},
-    Block, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
+    block_padding::{NoPadding, Padding, Pkcs7},
+    consts::U16,
+    Block, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
 };
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::fmt;
@@ -258,6 +259,43 @@ impl Protection {
         );
         Ok(out)
     }
+}
+
+packed!(struct Allowed { print, copy, change, comment });
+packed!(struct Protection {
+    key, user, user_key, owner, owner_key, perms, allowed, asks_to_open,
+});
+
+/// Bytes in `/U`, and in `/UE`.
+const USER: usize = 48;
+const USER_KEY: usize = 32;
+
+impl Protection {
+    /// `data` encrypted as in a file. It opens with the password for opening.
+    pub(crate) fn seal(&self, data: &[u8]) -> Result<Vec<u8>> {
+        Ok([self.user.as_slice(), &self.user_key, &self.encrypt(data)?].concat())
+    }
+
+    /// What [`Protection::seal`] got, or `None` if `password` is another one.
+    pub(crate) fn unseal(sealed: &[u8], password: &str) -> Option<Vec<u8>> {
+        let password = prepare(password).ok()?;
+        let (user, rest) = sealed.split_at_checked(USER)?;
+        let (user_key, data) = rest.split_at_checked(USER_KEY)?;
+        let (check, salts) = user.split_at(32);
+        if hash(&password, &salts[..8], &[]) != check {
+            return None;
+        }
+        let wrap = hash(&password, &salts[8..], &[]);
+        let key = decrypt::<NoPadding>(&wrap, &[0; 16], user_key)?;
+        let (iv, data) = data.split_at_checked(16)?;
+        decrypt::<Pkcs7>(key.as_slice().try_into().ok()?, iv.try_into().ok()?, data)
+    }
+}
+
+fn decrypt<P: Padding<U16>>(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+    cbc::Decryptor::<aes::Aes256>::new(key.into(), iv.into())
+        .decrypt_padded_vec_mut::<P>(data)
+        .ok()
 }
 
 fn drop_crypt_filter(dict: &mut Vec<(Vec<u8>, PdfVal)>) {

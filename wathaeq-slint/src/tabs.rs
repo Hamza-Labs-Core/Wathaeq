@@ -741,19 +741,28 @@ impl TabSet {
         let (Some(win), Some(i)) = (self.free_window(), self.current.get()) else {
             return;
         };
-        let (bytes, path) = match &self.tabs.borrow()[i] {
+        let (opened, path) = match &self.tabs.borrow()[i] {
             Tab {
                 held: Held::Locked(bytes),
                 path,
+                back_unsaved,
                 ..
-            } => (bytes.clone(), path.clone()),
+            } => {
+                let title = name(path);
+                let opened = if *back_unsaved {
+                    Session::from_copy(bytes, Some(password), self.limits, title)
+                } else {
+                    Session::open_with_password(bytes.clone(), password, self.limits, title)
+                };
+                (opened, path.clone())
+            }
             _ => return,
         };
-        match Session::open_with_password(bytes, password, self.limits, name(&path)) {
-            Ok(mut session) => {
+        match opened {
+            Ok(session) => {
                 let back = std::mem::take(&mut self.tabs.borrow_mut()[i].back_unsaved);
                 if back {
-                    self.came_back(i, &mut session);
+                    self.came_back(i, &session);
                 }
                 let held = self.held(&path, session);
                 self.tabs.borrow_mut()[i].held = held;

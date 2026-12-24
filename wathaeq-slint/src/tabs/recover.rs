@@ -6,7 +6,7 @@
 //! a change and goes as soon as the changes are saved or not wanted any more.
 
 use super::{Held, Tab, TabSet};
-use crate::{read_bounded_local_file, Recover, RecoverAnswer, Session, ViewerWindow};
+use crate::{Recover, RecoverAnswer, Session, ViewerWindow};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
@@ -92,7 +92,7 @@ fn hold(folder: &Path) -> io::Result<File> {
 }
 
 fn copy_of(folder: &Path, number: u64) -> PathBuf {
-    folder.join(format!("{number}.pdf"))
+    folder.join(format!("{number}.unsaved"))
 }
 
 /// The file a copy belongs to is written beside it.
@@ -230,7 +230,7 @@ fn lost_in(all: &Path) -> Vec<Lost> {
         let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
         for copy in fs::read_dir(&folder).into_iter().flatten().flatten() {
             let copy = copy.path();
-            if copy.extension().is_some_and(|e| e == "pdf") {
+            if copy.extension().is_some_and(|e| e == "unsaved") {
                 let source = fs::read_to_string(source_of(&copy)).unwrap_or_default();
                 let source = match source.is_empty() {
                     true => PathBuf::from("Document.pdf"),
@@ -379,11 +379,10 @@ impl TabSet {
 
     /// Put a copy in a tab that says it is unsaved, in place of the same file without changes.
     fn open_copy(self: &Rc<Self>, copy: &Path, source: &Path) -> Result<usize, String> {
-        let bytes = read_bounded_local_file(copy, self.limits).map_err(|e| e.to_string())?;
-        let opened = Session::open_with_limits(bytes.clone(), self.limits, super::name(source));
+        let bytes = fs::read(copy).map_err(|e| e.to_string())?;
+        let opened = Session::from_copy(&bytes, None, self.limits, super::name(source));
         let (held, state) = match opened {
-            Ok(mut session) => {
-                session.edit.mark_unsaved();
+            Ok(session) => {
                 let state = state(&session);
                 (self.held(source, session), state)
             }
@@ -493,8 +492,7 @@ impl TabSet {
     }
 
     /// A copy got its password, so its tab is one with unsaved changes from here on.
-    pub(super) fn came_back(&self, i: usize, session: &mut Session) {
-        session.edit.mark_unsaved();
+    pub(super) fn came_back(&self, i: usize, session: &Session) {
         if let Some(kept) = &mut self.tabs.borrow_mut()[i].kept {
             kept.state = state(session);
         }
