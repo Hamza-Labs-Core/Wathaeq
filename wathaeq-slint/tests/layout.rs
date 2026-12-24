@@ -269,10 +269,7 @@ fn a_long_line_at_the_bottom_is_shown_whole() {
                 one.width > at.width() && all.height > one.height,
                 "{one:?} {all:?}"
             );
-            assert!(
-                all.width <= at.width() + 1. && all.height <= at.height() + 1.,
-                "{all:?} {at:?}"
-            );
+            assert!(all.height <= at.height(), "{all:?} {at:?}");
             assert!(at.min_x() >= 0. && at.max_x() <= width, "{at:?}");
             assert!(at.min_y() >= 0. && at.max_y() <= height, "{at:?}");
             let (_, zoom) = lowest(&ui, |l| l.ends_with('%'));
@@ -296,6 +293,31 @@ fn a_long_line_at_the_bottom_is_shown_whole() {
                 seen.push(zoom);
             }
             assert!(seen[0] == seen[3] && seen[0] != seen[2], "{seen:?}");
+            // The width of a text counts the space where a line ends, which may hang over the edge
+            // and shows nothing. So measure each line, with and without it.
+            let width_of = |part: &str| {
+                ui.set_status(part.into());
+                size(None, TextWrap::NoWrap).width
+            };
+            let mut lines = vec![String::new()];
+            for word in line.split_inclusive(' ') {
+                let last = lines.last_mut().unwrap();
+                let longer = format!("{last}{word}");
+                if last.is_empty() || width_of(longer.trim_end()) <= at.width() {
+                    *last = longer;
+                } else {
+                    lines.push(word.into());
+                }
+            }
+            let widest = lines.iter().map(|l| width_of(l)).fold(0., f32::max);
+            assert!(
+                (widest - all.width).abs() < 0.5,
+                "{widest} {all:?} {lines:?}"
+            );
+            for line in &lines {
+                let shown = width_of(line.trim_end());
+                assert!(shown <= at.width(), "{shown} {at:?} {line:?}");
+            }
             // A short one takes the usual height again.
             ui.set_status("Saved".into());
             settle(ui.window());
