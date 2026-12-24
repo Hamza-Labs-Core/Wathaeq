@@ -9,7 +9,6 @@ use super::{
 };
 use maktab_kit::drops::Drag;
 use slint::{ComponentHandle, LogicalPosition};
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -62,7 +61,7 @@ pub(crate) fn not_a_document(path: &Path, err: String, rtl: bool) -> String {
     .to_string()
 }
 
-fn one_range(paths: &[PathBuf], range: &str, rtl: bool) -> Result<(), String> {
+pub(crate) fn one_range(paths: &[PathBuf], range: &str, rtl: bool) -> Result<(), String> {
     if paths.len() < 2 || range.trim().is_empty() {
         return Ok(());
     }
@@ -75,9 +74,8 @@ fn one_range(paths: &[PathBuf], range: &str, rtl: bool) -> Result<(), String> {
 }
 
 impl Session {
-    /// Insert a PDF, or the pages of `range` from it, or a picture in front of page `at`.
-    fn insert_file(&mut self, path: &Path, range: &str, at: usize) -> Result<usize, Error> {
-        let item = MergeQueueItem::read(path, range, self.edit.limits())?;
+    /// Insert a PDF, or the chosen pages of it, or a picture in front of page `at`.
+    fn insert_file(&mut self, item: MergeQueueItem, at: usize) -> Result<usize, Error> {
         let bytes = item.bytes.to_vec();
         let added = if bytes.starts_with(b"%PDF-") {
             self.organize_insert_pdf_bytes(bytes, None, item.pages.as_deref(), at)?
@@ -85,56 +83,51 @@ impl Session {
             self.organize_insert_image_bytes(&bytes, at)?;
             1
         };
-        self.record_contributing_path(path.to_path_buf());
+        if let Some(path) = item.source_path {
+            self.record_contributing_path(path);
+        }
         Ok(added)
     }
 
-    /// Insert files in this order in front of page `at`, all of them as one change or none.
+    /// Insert files that were read, in this order in front of page `at`, all of them as one change
+    /// or none.
     pub(crate) fn insert_files(
         &mut self,
-        paths: &[PathBuf],
-        range: &str,
+        mut items: Vec<MergeQueueItem>,
         at: usize,
-        rtl: bool,
     ) -> Result<usize, String> {
-        one_range(paths, range, rtl)?;
         let at = at.min(self.edit.page_count());
-        if let [path] = paths {
-            return self.insert_file(path, range, at).map_err(|e| e.to_string());
+        if items.len() == 1 {
+            let item = items.remove(0);
+            return self.insert_file(item, at).map_err(|e| e.to_string());
         }
         // The list has the checks for several files. What is on it already stays as it is.
         let list = std::mem::take(&mut self.merge_queue);
         let done = self
-            .add_to_list(paths, range)
+            .add_to_list(items)
             .and_then(|()| self.merge_queue_apply(at).map_err(|e| self.blame(&e)));
         self.merge_queue = list;
         done
     }
 
-    /// Put files on the merge list in this order, all of them or none.
-    pub(crate) fn queue_files(
-        &mut self,
-        paths: &[PathBuf],
-        range: &str,
-        rtl: bool,
-    ) -> Result<(), String> {
-        one_range(paths, range, rtl)?;
+    /// Put files that were read on the merge list in this order, all of them or none.
+    pub(crate) fn queue_files(&mut self, items: Vec<MergeQueueItem>) -> Result<(), String> {
         let before = self.merge_queue.len();
-        let done = self.add_to_list(paths, range);
+        let done = self.add_to_list(items);
         if done.is_err() {
             self.merge_queue.truncate(before);
         }
         done
     }
 
-    fn add_to_list(&mut self, paths: &[PathBuf], range: &str) -> Result<(), String> {
-        let limits = self.edit.limits();
-        for path in paths {
-            MergeQueueItem::read(path, range, limits)
-                .and_then(|item| self.merge_queue_add(item))
-                .map_err(|err| match paths {
-                    [_] => err.to_string(),
-                    _ => about(path, err),
+    fn add_to_list(&mut self, items: Vec<MergeQueueItem>) -> Result<(), String> {
+        let many = items.len() > 1;
+        for item in items {
+            let path = item.source_path.clone();
+            self.merge_queue_add(item)
+                .map_err(|err| match path.filter(|_| many) {
+                    Some(path) => about(&path, err),
+                    None => err.to_string(),
                 })?;
         }
         Ok(())
@@ -155,27 +148,6 @@ impl Session {
 }
 
 impl TabSet {
-    /// Open files in tabs of their own, in this order, and say which ones cannot be read.
-    pub fn open_all(self: &Rc<Self>, paths: Vec<PathBuf>) {
-        if let [path] = &paths[..] {
-            return self.open(path.clone());
-        }
-        let failed = Rc::new(RefCell::new(Vec::new()));
-        for path in paths {
-            let failed = Rc::clone(&failed);
-            // Some drives answer only after the last file.
-            self.open_or(path, move |win, path, err, _| {
-                let err = not_a_document(path, err, win.get_rtl());
-                failed.borrow_mut().push(about(path, err));
-                win.set_error_text(failed.borrow().join("\n").into());
-            });
-        }
-        // Showing a file takes the text away.
-        if let Some(win) = self.window().filter(|_| !failed.borrow().is_empty()) {
-            win.set_error_text(failed.borrow().join("\n").into());
-        }
-    }
-
     /// Insert files in the document that is showing, in front of page `at`, or put them on its
     /// merge list.
     pub fn add_files(&self, paths: Vec<PathBuf>, range: &str, at: Option<usize>) {
@@ -199,7 +171,7 @@ impl TabSet {
     pub fn drag(self: &Rc<Self>, drag: Drag) {
         let Some(win) = self.window() else { return };
         // Nothing changes while an update is being installed, or behind a question.
-        let closed = self.installing() || asking(&win);
+        let closed = self.installing() || question(&win);
         let ui = win.global::<Dropping>();
         match drag {
             Drag::Over(at) if !closed => over(&win, at),
@@ -209,6 +181,13 @@ impl TabSet {
                 ui.set_over(false);
                 if closed {
                     return;
+                }
+                // Opening files ends a comparison, also before a slow drive answers. The window then
+                // shows what it says about them.
+                let comparing = win.global::<Comparing>();
+                if comparing.get_open() {
+                    comparing.invoke_close();
+                    win.invoke_focus_viewer();
                 }
                 match usize::try_from(ui.get_page()) {
                     Ok(page) => self.add_files(paths, "", Some(page)),
@@ -221,7 +200,7 @@ impl TabSet {
 
 /// A question or a report waits for an answer, or someone is typing a password, which is gone when
 /// another file shows.
-fn asking(win: &ViewerWindow) -> bool {
+fn question(win: &ViewerWindow) -> bool {
     win.global::<CloseQuestion>().get_open()
         || win.global::<ExportQuestion>().get_open()
         || !win.global::<Redacting>().get_report().is_empty()
@@ -230,9 +209,14 @@ fn asking(win: &ViewerWindow) -> bool {
         || !win.global::<RecentFiles>().get_missing().is_empty()
         || !win.global::<Attached>().get_title().is_empty()
         || win.get_password_started()
-        // The pages behind two files that are compared cannot be seen.
-        || win.global::<Comparing>().get_open()
+        // The file to compare with needs its password.
+        || win.global::<Comparing>().get_locked()
         || !win.get_pending_link_url().is_empty()
+}
+
+/// The same, or two files are compared, which ends when another file shows.
+pub(crate) fn asking(win: &ViewerWindow) -> bool {
+    question(win) || win.global::<Comparing>().get_open()
 }
 
 fn over(win: &ViewerWindow, at: Option<LogicalPosition>) {
@@ -241,7 +225,8 @@ fn over(win: &ViewerWindow, at: Option<LogicalPosition>) {
         Some(at) => win.invoke_drag_over(at.x, at.y),
         // The system does not say where: in front of the selected page, as the button does.
         None => {
-            let organize = win.get_organize_mode();
+            // The pages behind two files that are compared cannot be seen.
+            let organize = win.get_organize_mode() && !win.global::<Comparing>().get_open();
             ui.set_page(if organize { win.get_preview_page_index() } else { -1 });
             ui.set_at_end(false);
         }

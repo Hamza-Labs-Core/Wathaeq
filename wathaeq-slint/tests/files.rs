@@ -2,17 +2,23 @@
 //! Files chosen in the dialog of the system or dropped on the window.
 mod common;
 
-use common::{click, find, key, on_ui_thread, settle, tap, type_text};
+use common::{click, find, key, on_ui_thread, settle, tap, type_text, wait_until};
 use maktab_kit::drops::Drag;
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 use slint::{
     platform::{Key, WindowEvent},
     ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString,
 };
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use wathaeq_core::{EditSession, Limits};
+use wathaeq_slint::drives::silence;
 use wathaeq_slint::{
-    Attached, CloseQuestion, Comparing, Dropping, Markup, Protecting, RecentFiles, TabSet, Tabs,
+    Attached, CloseQuestion, Comparing, DriveAnswer, Dropping, Markup, Protecting, RecentFiles, TabSet, Tabs,
     ViewerWindow, Writing,
 };
 #[cfg(feature = "winit")]
@@ -251,8 +257,12 @@ fn files_dropped_behind_a_question_are_left_alone() {
         ui.global::<Attached>().set_title("setup.exe".into());
         tabs.drag(Drag::Dropped(vec![new.clone()], there));
         ui.global::<Attached>().set_title("".into());
+        // The other file of a comparison needs its password.
         ui.global::<Comparing>().set_open(true);
+        ui.global::<Comparing>().set_locked(true);
         tabs.drag(Drag::Dropped(vec![new.clone()], there));
+        assert!(ui.global::<Comparing>().get_open());
+        ui.global::<Comparing>().set_locked(false);
         ui.global::<Comparing>().set_open(false);
         assert_eq!(words(&ui), ["one", "two"]);
         assert_eq!(titles(&ui), ["Book.pdf"]);
@@ -261,6 +271,248 @@ fn files_dropped_behind_a_question_are_left_alone() {
         tabs.drag(Drag::Dropped(vec![new], there));
         assert_eq!(words(&ui), ["one", "new", "two"]);
         assert!(ui.get_inline_edit_dirty());
+    });
+}
+
+#[test]
+fn files_dropped_on_a_comparison_end_it_and_open_as_tabs() {
+    on_ui_thread(|| {
+        let folder = Folder::new("comparison");
+        let (ui, tabs) = grid(&folder, false, &["one", "two"]);
+        let new = folder.pdf("new.pdf", &["new"]);
+        let there = Some(before(&ui, 2));
+        let comparing = ui.global::<Comparing>();
+        comparing.set_open(true);
+        settle(ui.window());
+        // The pages behind it take no files.
+        for at in [there, None] {
+            tabs.drag(Drag::Over(at));
+            settle(ui.window());
+            assert_eq!(ui.global::<Dropping>().get_page(), -1);
+            assert!(find(ui.window(), "Drop the files to open them").is_some());
+        }
+        tabs.drag(Drag::Dropped(vec![new], there));
+        assert!(!comparing.get_open());
+        assert_eq!(titles(&ui), ["Book.pdf", "new.pdf"]);
+        assert_eq!(words(&ui), ["new"]);
+        // What is wrong with a file can be seen, and so can the file that shows already.
+        comparing.set_open(true);
+        tabs.drag(Drag::Dropped(vec![folder.file("Bad.pdf", b"nothing")], there));
+        assert!(!comparing.get_open() && !ui.get_error_text().is_empty());
+        comparing.set_open(true);
+        tabs.drag(Drag::Dropped(vec![folder.0.join("new.pdf")], there));
+        assert!(!comparing.get_open());
+        assert_eq!(titles(&ui).len(), 2);
+    });
+}
+
+/// Files whose names begin with "Slow" are on a drive that answers once this is set.
+fn slow_drive(tabs: &TabSet) -> Arc<AtomicBool> {
+    let awake = Arc::<AtomicBool>::default();
+    let flag = Arc::clone(&awake);
+    tabs.set_drives(move |path| {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        while name.starts_with("Slow") && !flag.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        DriveAnswer {
+            real: path.canonicalize().ok(),
+            ..DriveAnswer::default()
+        }
+    });
+    awake
+}
+
+#[test]
+fn several_files_of_a_slow_drive_hold_up_the_window_once() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let folder = Folder::new(if rtl { "slow-ar" } else { "slow" });
+            let (ui, tabs, _, _) = common::tabbed(rtl);
+            let awake = slow_drive(&tabs);
+            let slow: Vec<_> = (0..8)
+                .map(|i| folder.pdf(&format!("Slow{i}.pdf"), &["slow"]))
+                .collect();
+            let mut files = vec![
+                folder.pdf("Near.pdf", &["near"]),
+                folder.file("Broken.pdf", b"not a document"),
+            ];
+            files.extend(slow);
+            let start = Instant::now();
+            tabs.drag(Drag::Dropped(files, None));
+            // One after the other they would take two seconds.
+            assert!(start.elapsed() < Duration::from_millis(1500));
+            assert_eq!(titles(&ui), ["Near.pdf"]);
+            assert!(ui.get_error_text().contains("Broken.pdf"));
+            assert!(ui.get_status().contains("Slow7.pdf"));
+
+            awake.store(true, Ordering::SeqCst);
+            wait_until("tabs", || titles(&ui).len() == 9);
+            wait_until("last file", || words(&ui) == ["slow"]);
+            let current = ui.global::<Tabs>().get_current() as usize;
+            assert_eq!(titles(&ui)[current], "Slow7.pdf");
+            // The broken one is still named.
+            assert!(ui.get_error_text().contains("Broken.pdf"));
+            assert_eq!(ui.get_status(), "");
+        }
+    });
+}
+
+#[test]
+fn a_slow_file_does_not_show_over_a_question_that_was_asked_meanwhile() {
+    on_ui_thread(|| {
+        let folder = Folder::new("meanwhile");
+        let slow = [
+            folder.pdf("Slow1.pdf", &["slow"]),
+            folder.pdf("Slow2.pdf", &["slow"]),
+        ];
+        let ask = |ui: &ViewerWindow, which: usize, on: bool| match which {
+            0 => ui.global::<Comparing>().set_open(on),
+            1 => ui.global::<CloseQuestion>().set_open(on),
+            _ => {
+                let title = if on { "setup.exe" } else { "" };
+                ui.global::<Attached>().set_title(title.into());
+            }
+        };
+        let asks = |ui: &ViewerWindow, which: usize| match which {
+            0 => ui.global::<Comparing>().get_open(),
+            1 => ui.global::<CloseQuestion>().get_open(),
+            _ => !ui.global::<Attached>().get_title().is_empty(),
+        };
+        for which in 0..3 {
+            // Chosen alone, and with others.
+            for count in 1..=2 {
+                let (ui, tabs, _, _) = common::tabbed(false);
+                tabs.open(folder.pdf("Near.pdf", &["near"]));
+                let awake = slow_drive(&tabs);
+                tabs.open_all(slow[..count].to_vec());
+                ask(&ui, which, true);
+                awake.store(true, Ordering::SeqCst);
+                wait_until("tabs", || titles(&ui).len() == 1 + count);
+                assert!(asks(&ui, which), "{which}");
+                assert_eq!(ui.global::<Tabs>().get_current(), 0);
+                assert_eq!(ui.get_status(), "");
+                ask(&ui, which, false);
+                assert_eq!(words(&ui), ["near"]);
+                tabs.select(1);
+                wait_until("file", || words(&ui) == ["slow"]);
+                assert_eq!(ui.get_error_text(), "");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_slow_file_does_not_take_a_password_that_is_being_typed() {
+    on_ui_thread(|| {
+        let folder = Folder::new("slow-password");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        let awake = slow_drive(&tabs);
+        tabs.open(folder.pdf("Slow.pdf", &["slow"]));
+        ui.set_password_required(true);
+        settle(ui.window());
+        click(ui.window(), "Password");
+        type_text(ui.window(), "ab");
+        settle(ui.window());
+        awake.store(true, Ordering::SeqCst);
+        wait_until("tab", || titles(&ui) == ["Slow.pdf"]);
+        assert!(ui.get_password_started());
+        assert_eq!(ui.global::<Tabs>().get_current(), -1);
+    });
+}
+
+#[test]
+fn files_of_a_slow_drive_go_between_the_pages_once_it_answers() {
+    on_ui_thread(|| {
+        let folder = Folder::new("slow-pages");
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        let slow = [
+            folder.pdf("far/a.pdf", &["first"]),
+            folder.pdf("far/b.pdf", &["second"]),
+        ];
+        let near = folder.pdf("near.pdf", &["near"]);
+        let (ui, tabs) = grid(&folder, false, &["one", "two"]);
+        let there = Some(before(&ui, 2));
+        let drop_slow = || {
+            settle(ui.window());
+            let start = Instant::now();
+            tabs.drag(Drag::Dropped(slow.to_vec(), there));
+            assert!(start.elapsed() < Duration::from_millis(1500));
+            assert!(ui.get_status().contains("a.pdf"));
+        };
+        let undo = || {
+            ui.invoke_organize_undo();
+            settle(ui.window());
+            assert_eq!(words(&ui), ["one", "two"]);
+        };
+        let all = ["one", "first", "second", "two"];
+
+        let gone = silence(&far);
+        drop_slow();
+        assert_eq!(ui.get_pages(), 2);
+        drop(gone);
+        wait_until("pages", || ui.get_pages() == 4);
+        assert_eq!(words(&ui), all);
+        assert_eq!(ui.get_error_text(), "");
+        assert!(!ui.get_status().contains("a.pdf"));
+        undo();
+
+        // A question has to be answered first.
+        let gone = silence(&far);
+        drop_slow();
+        ui.global::<CloseQuestion>().set_open(true);
+        drop(gone);
+        let start = Instant::now();
+        wait_until("time", || start.elapsed() > Duration::from_millis(900));
+        assert_eq!(ui.get_pages(), 2);
+        ui.global::<CloseQuestion>().set_open(false);
+        wait_until("pages after the question", || ui.get_pages() == 4);
+        undo();
+
+        // The pages are others by now, so nobody knows where these would go.
+        let gone = silence(&far);
+        drop_slow();
+        tabs.add_files(vec![near.clone()], "", Some(0));
+        assert_eq!(ui.get_pages(), 3);
+        drop(gone);
+        wait_until("line", || {
+            ui.get_error_text().contains("the document changed")
+        });
+        assert_eq!(words(&ui), ["near", "one", "two"]);
+        undo();
+
+        // The merge list takes them all the same.
+        let gone = silence(&far);
+        tabs.add_files(slow.to_vec(), "", None);
+        tabs.add_files(vec![near.clone()], "", Some(0));
+        drop(gone);
+        wait_until("list", || ui.get_merge_sources().row_count() == 2);
+        assert_eq!(ui.get_error_text(), "");
+        undo();
+
+        // The same document shows again.
+        tabs.open(near);
+        tabs.select(0);
+        let gone = silence(&far);
+        drop_slow();
+        tabs.select(1);
+        tabs.select(0);
+        drop(gone);
+        wait_until("pages after coming back", || ui.get_pages() == 4);
+        undo();
+
+        // Another one shows.
+        let gone = silence(&far);
+        drop_slow();
+        tabs.select(1);
+        drop(gone);
+        wait_until("line about the other file", || {
+            ui.get_error_text().contains("no longer showing")
+        });
+        assert_eq!(words(&ui), ["near"]);
+        tabs.select(0);
+        assert_eq!(words(&ui), ["one", "two"]);
     });
 }
 

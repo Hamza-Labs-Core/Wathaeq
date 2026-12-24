@@ -6,7 +6,7 @@ Open several PDF files in one window. Each one has a tab under the title bar.
 
 - Click **Open a file** in the toolbar or at the end of the tabs, or press <kbd>Ctrl+O</kbd>. You can choose several files at once.
 - A file that is already open is shown, not opened a second time.
-- A network drive can take a while to answer. Wathaeq says so below the page, and you can go on reading the other files.
+- A network drive can take a while to answer. Wathaeq says so below the page, and you can go on reading the other files. If you started a comparison, were typing a password or had a question to answer when it responds, the file gets a tab but does not show by itself.
 
 A PDF that you double-click in its folder opens in a window of its own.
 
@@ -45,6 +45,7 @@ The old file is on one side and the new one on the other. What was added is gree
 - <kbd>PgDn</kbd> and <kbd>PgUp</kbd> move both files.
 - **Swap old and new** turns it round.
 - <kbd>Esc</kbd> closes the comparison. It does not change either file.
+- Files that you drop on the comparison open as tabs, and the comparison closes.
 
 Changes that you have not saved count too. To see them, compare the file with itself: the old side is what is saved.
 

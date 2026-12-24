@@ -12,7 +12,7 @@ use super::{
     CloseQuestion, Comparing, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, Recover,
     Redacting, SaveSink, Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
 };
-use disk::{offline, Answer, Ask, SOON};
+use disk::{offline, Answer, Ask};
 use recover::{Kept, Recovery};
 use slint::{ComponentHandle, VecModel, Weak};
 use std::cell::{Cell, RefCell};
@@ -26,9 +26,10 @@ use std::time::{Duration, Instant};
 use wathaeq_core::{Error, Limits};
 
 mod disk;
+mod many;
 mod recover;
 
-pub(crate) use disk::opening;
+pub(crate) use disk::{opening, SOON};
 #[cfg(feature = "test-probe")]
 pub use disk::Answer as DriveAnswer;
 
@@ -336,24 +337,30 @@ impl TabSet {
         if let Some(answer) = disk::wait(&answer, SOON) {
             return then(self, answer, true);
         }
+        self.say_opening(path);
+        let set = Rc::downgrade(self);
+        disk::later(answer, move |answer| Self::deliver(set, turn, answer, then));
+    }
+
+    fn say_opening(&self, path: &Path) {
         if let Some(win) = self.weak.upgrade() {
             let text = slint::SharedString::from(opening(path, win.get_rtl()));
             win.set_status(text.clone());
             self.said.replace(text);
         }
-        let set = Rc::downgrade(self);
-        disk::later(answer, move |answer| Self::deliver(set, turn, answer, then));
     }
 
     /// The answer of a slow drive. While an update is being installed it waits: the update can
-    /// fail, and then the file still opens.
+    /// fail, and then the file still opens. Behind a question, a comparison or a password that is
+    /// being typed the file does not show, because that would be lost.
     fn deliver(
         set: std::rc::Weak<Self>,
         turn: u64,
         answer: Answer,
         then: impl FnOnce(&Rc<Self>, Answer, bool) + 'static,
     ) {
-        let Some(this) = set.upgrade().filter(|set| set.weak.upgrade().is_some()) else {
+        let Some(this) = set.upgrade() else { return };
+        let Some(win) = this.weak.upgrade() else {
             return;
         };
         if this.installing() {
@@ -365,7 +372,7 @@ impl TabSet {
         if chosen {
             this.stop_waiting();
         }
-        then(&this, answer, chosen);
+        then(&this, answer, chosen && !crate::files::asking(&win));
     }
 
     /// Whether to open the same files the next time. A window started with one file of its own
@@ -460,7 +467,16 @@ impl TabSet {
 
     fn open_found(self: &Rc<Self>, path: PathBuf, answer: Answer) -> Result<(), String> {
         if let Some(i) = self.find(&path, answer.real.as_deref()) {
-            self.show_again(i, &path);
+            if self.waiting(i).is_none() {
+                self.show_again(i, &path);
+                return Ok(());
+            }
+            // Its drive was asked already.
+            let real = answer.real.clone();
+            let i = self.wake_or(i, answer)?;
+            self.say_opened(&path, real.as_deref());
+            self.binding.opened_by_hand(&path);
+            self.choose(i);
             return Ok(());
         }
         let held = answer.problem.map_or_else(|| self.load(&path), Err)?;
@@ -877,6 +893,20 @@ impl TabSet {
     /// has the file then: it can be open in another one, under another name.
     fn wake(&self, i: usize, answer: Answer) -> Option<usize> {
         let path = self.waiting(i)?;
+        match self.wake_or(i, answer) {
+            Ok(i) => Some(i),
+            Err(err) => {
+                self.say_problem(format!("\u{2068}{}\u{2069}: {err}", name(&path)));
+                None
+            }
+        }
+    }
+
+    /// The same, with the reason when the file cannot be read.
+    fn wake_or(&self, i: usize, answer: Answer) -> Result<usize, String> {
+        let Some(path) = self.waiting(i) else {
+            return Ok(i);
+        };
         let twin = answer.real.as_ref().and_then(|real| {
             let tabs = self.tabs.borrow();
             tabs.iter().position(|t| t.real.as_ref() == Some(real))
@@ -884,14 +914,14 @@ impl TabSet {
         if let Some(twin) = twin {
             self.drop_waiting(i);
             self.refresh();
-            return Some(if twin > i { twin - 1 } else { twin });
+            return Ok(if twin > i { twin - 1 } else { twin });
         }
         match answer.problem.map_or_else(|| self.load(&path), Err) {
             Ok(held) => {
                 let tab = &mut self.tabs.borrow_mut()[i];
                 tab.held = held;
                 tab.real = answer.real;
-                Some(i)
+                Ok(i)
             }
             Err(err) => {
                 // A drive can be connected again, and then the tab opens.
@@ -899,8 +929,7 @@ impl TabSet {
                     self.drop_waiting(i);
                 }
                 self.refresh();
-                self.say_problem(format!("\u{2068}{}\u{2069}: {err}", name(&path)));
-                None
+                Err(err)
             }
         }
     }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use wathaeq_core::Error;
 
 /// How long the window waits before it goes on without an answer.
-pub(super) const SOON: Duration = Duration::from_millis(250);
+pub(crate) const SOON: Duration = Duration::from_millis(250);
 
 /// What a drive said about a file.
 #[derive(Clone, Debug, Default)]

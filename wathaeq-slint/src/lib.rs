@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+mod adding;
 mod attached;
 mod bookmarks;
 mod close;
@@ -440,6 +441,8 @@ pub struct Session {
     save_place: Option<Rc<RefCell<PathBuf>>>,
     /// Saves it after its drive has answered, while a window shows it.
     late_save: Option<std::rc::Weak<save_as::LateSave>>,
+    /// Adds files after their drive has answered, while a window shows it.
+    take_in: Option<std::rc::Weak<adding::TakeIn>>,
     title: String,
     options: RenderOptions,
     paper: i32,
@@ -539,6 +542,7 @@ impl Session {
             contributing_paths: Vec::new(),
             save_place: None,
             late_save: None,
+            take_in: None,
             title,
             options: RenderOptions::default(),
             paper: 0,
@@ -3980,10 +3984,49 @@ fn bind_session(
             }
         });
     }
-    // Insert the chosen files in front of a page, or put them on the merge list (-1).
-    let add_files = {
+    // Put files that were read in front of a page, or on the merge list.
+    let take_in: Rc<adding::TakeIn> = {
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh_reader);
+        Rc::new(move |w: &ViewerWindow, adding: adding::Adding, read: adding::Read| {
+            if adding.at.is_some() && !writing::make_way(w) {
+                return;
+            }
+            let mut s = state.borrow_mut();
+            let res = read.and_then(|items| match adding.at {
+                Some(at) => s.insert_files(items, at).map(Some),
+                None => s.queue_files(items).map(|()| None),
+            });
+            match res {
+                Ok(inserted) => {
+                    // Dropped files have nothing to do with what is typed in the fields.
+                    let (typed, pages) = (w.get_insert_source_path(), w.get_insert_page_range());
+                    let name = typed.trim();
+                    if adding.range == pages
+                        && (name.is_empty() || adding.paths == [PathBuf::from(name)])
+                    {
+                        w.invoke_mark_insert_inline_applied(typed, pages);
+                    }
+                    w.set_error_text("".into());
+                    if let Some(n) = inserted {
+                        refresh(w, &mut s);
+                        let rtl_now = w.get_rtl();
+                        w.set_status(crate::plural::format_inserted_pages(n, rtl_now).into());
+                    } else {
+                        sync_organizer_ui(w, &s);
+                    }
+                }
+                Err(err) => {
+                    sync_organizer_ui(w, &s);
+                    w.set_error_text(err.into());
+                }
+            }
+        })
+    };
+    state.borrow_mut().take_in = Some(Rc::downgrade(&take_in));
+    // Read the chosen files for a place in front of a page, or for the merge list (-1).
+    let add_files = {
+        let state = Rc::clone(&state);
         let weak = win.as_weak();
         let installing = Arc::clone(&installing_flag);
         Rc::new(move |range: &slint::SharedString, at: i32| {
@@ -3995,33 +4038,17 @@ fn bind_session(
             if at >= 0 && !writing::make_way(&w) {
                 return;
             }
-            let mut s = state.borrow_mut();
-            let rtl_now = w.get_rtl();
-            let res = match usize::try_from(at) {
-                Ok(at) => s.insert_files(&paths, range, at, rtl_now).map(Some),
-                Err(_) => s.queue_files(&paths, range, rtl_now).map(|()| None),
-            };
-            match res {
-                Ok(inserted) => {
-                    // Dropped files have nothing to do with what is typed in the fields.
-                    let (typed, pages) = (w.get_insert_source_path(), w.get_insert_page_range());
-                    let name = typed.trim();
-                    if *range == pages && (name.is_empty() || paths == [PathBuf::from(name)]) {
-                        w.invoke_mark_insert_inline_applied(typed, pages);
-                    }
-                    w.set_error_text("".into());
-                    if let Some(n) = inserted {
-                        refresh(&w, &mut s);
-                        w.set_status(crate::plural::format_inserted_pages(n, rtl_now).into());
-                    } else {
-                        sync_organizer_ui(&w, &s);
-                    }
-                }
-                Err(err) => {
-                    sync_organizer_ui(&w, &s);
-                    w.set_error_text(err.into());
-                }
+            if let Err(err) = files::one_range(&paths, range, w.get_rtl()) {
+                sync_organizer_ui(&w, &state.borrow());
+                w.set_error_text(err.into());
+                return;
             }
+            let adding = adding::Adding {
+                paths,
+                range: range.clone(),
+                at: usize::try_from(at).ok(),
+            };
+            adding::start(&w, &state, &installing, take_in.as_ref(), adding);
         })
     };
     {
