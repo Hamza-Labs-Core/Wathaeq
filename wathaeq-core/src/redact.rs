@@ -8,8 +8,14 @@
 //! written anew, so no earlier version of it stays inside.
 //! Before it is given back, the pages are read again: nothing may be left in an area, and what
 //! was beside it must still be where it was.
+//! A page that cannot be read well enough is refused, unless the person agrees that it becomes a
+//! picture: see [`RedactOptions::pictures`].
 
+mod cff;
 mod content;
+mod edge;
+mod flat;
+mod fonts;
 mod scrub;
 mod tidy;
 
@@ -24,9 +30,12 @@ use crate::writer::{
 };
 use crate::Error;
 use content::{balanced, look, overlap, packed, tidied, Eraser, Seen, State};
+pub use flat::{DrawPage, PagePicture};
+use fonts::Loader;
 use hayro_interpret::kurbo::Rect as Area;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::xref::XRef;
+use scrub::Keep;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -64,6 +73,69 @@ pub struct Counts {
     pub outside: usize,
     /// Surfaces and lines that run through a marked area and stay as they are.
     pub through: usize,
+    /// Attached files.
+    pub attachments: usize,
+    /// Pages that became a picture.
+    pub flat_pages: usize,
+}
+
+/// What the person decides before anything is removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RedactOptions {
+    /// Keep the outline. It is not searched, and headings in it can repeat what was marked.
+    pub keep_outline: bool,
+    /// Keep the attached files. They are not searched.
+    pub keep_attachments: bool,
+    /// Pages, from 0, that may become a picture because [`RedactError::Unreadable`] named them.
+    pub pictures: BTreeSet<usize>,
+    /// The new file of a locked one may be without a password.
+    pub allow_decrypt: bool,
+}
+
+/// What a file has besides its pages that is left out unless [`RedactOptions`] keeps it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Extras {
+    /// It has an outline.
+    pub outline: bool,
+    /// It has attached files.
+    pub attachments: bool,
+}
+
+/// Looks for what [`Extras`] lists.
+pub fn extras(doc: &Document) -> Extras {
+    let catalog = doc
+        .raw_pdf()
+        .xref()
+        .get::<Dict<'_>>(doc.raw_pdf().xref().root_id());
+    let outline = catalog
+        .and_then(|c| c.get::<Dict<'_>>(b"Outlines"))
+        .is_some_and(|o| o.contains_key(b"First"));
+    let attachments = doc
+        .raw_pdf()
+        .objects()
+        .into_iter()
+        .any(|o| holds_file(&o, 0));
+    Extras {
+        outline,
+        attachments,
+    }
+}
+
+fn holds_file(object: &Object<'_>, depth: usize) -> bool {
+    let direct = |item: MaybeRef<Object<'_>>| match item {
+        MaybeRef::NotRef(o) => depth < 16 && holds_file(&o, depth + 1),
+        MaybeRef::Ref(_) => false,
+    };
+    let dict = |d: &Dict<'_>| {
+        d.get::<Dict<'_>>(b"EF").is_some() && (d.contains_key(b"F") || d.contains_key(b"UF"))
+            || d.entries().any(|(_, v)| direct(v))
+    };
+    match object {
+        Object::Dict(d) => dict(d),
+        Object::Stream(s) => dict(s.dict()),
+        Object::Array(a) => a.raw_iter().any(direct),
+        _ => false,
+    }
 }
 
 /// A document without what was marked.
@@ -83,8 +155,9 @@ pub struct Redacted {
 pub enum RedactError {
     /// Nothing was marked.
     Nothing,
-    /// The contents of this page, from 0, cannot be read well enough to be sure.
-    Unreadable(usize),
+    /// The contents of these pages, from 0, cannot be read well enough to be sure. They can
+    /// become pictures instead: see [`RedactOptions::pictures`].
+    Unreadable(Vec<usize>),
     /// After removing, this page, from 0, was not what it should be.
     Unsure(usize),
     /// Any other reason.
@@ -101,7 +174,10 @@ impl fmt::Display for RedactError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Nothing => write!(f, "nothing is marked"),
-            Self::Unreadable(p) => write!(f, "page {} cannot be read well enough", p + 1),
+            Self::Unreadable(pages) => {
+                let pages: Vec<_> = pages.iter().map(|p| (p + 1).to_string()).collect();
+                write!(f, "cannot read well enough: page {}", pages.join(", "))
+            }
             Self::Unsure(p) => write!(f, "page {} did not come out right", p + 1),
             Self::Other(e) => e.fmt(f),
         }
@@ -119,26 +195,32 @@ pub fn redact(
     doc: Arc<Document>,
     areas: &[RedactArea],
     protection: Option<Protection>,
-    allow_decrypt: bool,
+    options: &RedactOptions,
+    draw: Option<&DrawPage<'_>>,
 ) -> Outcome<Redacted> {
     let mut edit = EditSession::try_from_document(doc, Vec::new())?;
     edit.protect(protection)?;
-    edit.redact(areas, allow_decrypt)
+    edit.redact(areas, options, draw)
 }
 
 impl EditSession {
     /// A new file of the document as it is now, without what is in `areas`. This session and its
-    /// file stay as they are.
-    pub fn redact(&self, areas: &[RedactArea], allow_decrypt: bool) -> Outcome<Redacted> {
+    /// file stay as they are. `draw` is only needed for pages that become pictures.
+    pub fn redact(
+        &self,
+        areas: &[RedactArea],
+        options: &RedactOptions,
+        draw: Option<&DrawPage<'_>>,
+    ) -> Outcome<Redacted> {
         if areas.is_empty() {
             return Err(RedactError::Nothing);
         }
-        let options = SaveOptions {
+        let save = SaveOptions {
             mode: SaveMode::Compact,
-            allow_decrypt,
+            allow_decrypt: options.allow_decrypt,
         };
         let limits = self.limits();
-        let base = self.save_open(options)?;
+        let base = self.save_open(save)?;
         let doc = Document::open(base.clone(), limits)?;
         let mut marked: BTreeMap<usize, Vec<Area>> = BTreeMap::new();
         for area in areas {
@@ -157,24 +239,70 @@ impl EditSession {
         }
 
         let mut change = Change::new(&doc, &base)?;
-        for (&page, areas) in &marked {
-            change.erase_page(page, areas)?;
+        let flat: BTreeSet<usize> = options
+            .pictures
+            .iter()
+            .copied()
+            .filter(|p| *p < doc.page_count())
+            .collect();
+        let mut fonts = Loader::new();
+        // All pages that need an answer are named at once.
+        let mut bad: BTreeSet<usize> = BTreeSet::new();
+        for (&page, areas) in marked.iter().filter(|(p, _)| !flat.contains(p)) {
+            let before = change.counts;
+            match change.erase_page(page, areas, &mut fonts) {
+                Err(RedactError::Unreadable(_) | RedactError::Other(Error::BudgetExceeded(_))) => {
+                    bad.insert(page);
+                    change.counts = before;
+                    change.empty_page(page)?;
+                }
+                other => other?,
+            }
         }
-        change.tidy_other_pages(&marked)?;
-        change.leave_out()?;
+        for &page in &flat {
+            let boxes: Vec<RedactArea> = areas.iter().filter(|a| a.page == page).copied().collect();
+            let marked = marked.get(&page).map_or(&[][..], Vec::as_slice);
+            let draw = draw.ok_or(RedactError::Unsure(page))?;
+            change.flatten(page, &boxes, marked, draw)?;
+            change.counts.flat_pages += 1;
+        }
+        let touched: BTreeSet<usize> = marked.keys().chain(&flat).copied().collect();
+        change.tidy_other_pages(&touched)?;
+        change.leave_out(Keep {
+            outline: options.keep_outline,
+            attachments: options.keep_attachments,
+        })?;
         let removed = change.prints();
         let counts = change.counts;
         let bytes = change.write()?;
 
         // Written anew, so that the version before the change is not in the file.
         let changed = Document::open(bytes.clone(), limits)?;
-        let bytes = EditSession::try_from_document(changed.into(), bytes)?.save_open(options)?;
+        let cleaned = fonts::clean(&doc, &changed, &bytes, &touched, &flat)?;
+        bad.extend(cleaned.failed);
+        if !bad.is_empty() {
+            return Err(RedactError::Unreadable(bad.into_iter().collect()));
+        }
+        let (changed, bytes) = match cleaned.bytes {
+            Some(bytes) => (Document::open(bytes.clone(), limits)?, bytes),
+            None => (changed, bytes),
+        };
+        let bytes = EditSession::try_from_document(changed.into(), bytes)?.save_open(save)?;
         let new = Document::open(bytes.clone(), limits)?;
         if new.page_count() != doc.page_count() {
             return Err(RedactError::Unsure(0));
         }
-        for (&page, areas) in &marked {
-            check_page(&doc, &new, page, areas)?;
+        for &page in cleaned.pages.union(&touched) {
+            if flat.contains(&page) {
+                if !flat::is_flat(&new, page) {
+                    return Err(RedactError::Unsure(page));
+                }
+            } else if !check_page(&doc, &new, page, marked.get(&page).map(Vec::as_slice)) {
+                bad.insert(page);
+            }
+        }
+        if !bad.is_empty() {
+            return Err(RedactError::Unreadable(bad.into_iter().collect()));
         }
         let elsewhere = !removed.is_empty()
             && new
@@ -186,7 +314,7 @@ impl EditSession {
             Some(protection) => {
                 let mut edit = EditSession::try_from_document(new.into(), bytes)?;
                 edit.protect(Some(protection.clone()))?;
-                edit.save_bytes_with_options(options)?
+                edit.save_bytes_with_options(save)?
             }
             None => bytes,
         };
@@ -198,14 +326,16 @@ impl EditSession {
     }
 }
 
-fn check_page(old: &Document, new: &Document, page: usize, areas: &[Area]) -> Outcome<()> {
-    let unsure = RedactError::Unsure(page);
+/// Whether a page has all letters it should have, where they were, and no other. `None` when
+/// nothing was marked on it.
+fn check_page(old: &Document, new: &Document, page: usize, areas: Option<&[Area]>) -> bool {
     let read = |doc: &Document| {
         let pages = doc.raw_pdf().pages();
         let raw = pages.get(page)?;
+        let all = Area::new(-1e7, -1e7, 1e7, 1e7);
         let mut seen = Seen {
-            areas,
-            visible: shown_part(raw),
+            areas: areas.unwrap_or_default(),
+            visible: areas.map_or(all, |_| shown_part(raw)),
             letters: Vec::new(),
         };
         look(
@@ -217,21 +347,25 @@ fn check_page(old: &Document, new: &Document, page: usize, areas: &[Area]) -> Ou
         Some(seen.letters)
     };
     let (Some(before), Some(after)) = (read(old), read(new)) else {
-        return Err(unsure);
+        return false;
     };
-    let kept: Vec<_> = before.iter().filter(|l| !l.3).collect();
-    let same = kept.len() == after.len()
+    let kept: Vec<_> = before.iter().filter(|l| !l.gone).collect();
+    kept.len() == after.len()
         && kept.iter().zip(&after).all(|(a, b)| {
             // What follows a gap moves to a whole point.
-            let near = 0.55 + a.2.abs() * 0.01;
-            let moved = a.1 - b.1;
-            a.0 == b.0 && moved.x.abs() <= near && moved.y.abs() <= near
-        });
-    if same {
-        Ok(())
-    } else {
-        Err(unsure)
-    }
+            let near = 0.55 + a.size.abs() * 0.01;
+            let moved = a.at - b.at;
+            let shape = [
+                a.ink.x0 - b.ink.x0,
+                a.ink.y0 - b.ink.y0,
+                a.ink.x1 - b.ink.x1,
+                a.ink.y1 - b.ink.y1,
+            ];
+            a.text == b.text
+                && moved.x.abs() <= near
+                && moved.y.abs() <= near
+                && shape.iter().all(|d| d.abs() < 1.5)
+        })
 }
 
 /// The part of the page that is shown.
@@ -346,16 +480,16 @@ impl<'a> Change<'a> {
             .raw_pdf()
             .pages()
             .get(page)
-            .ok_or(RedactError::Unreadable(page))?;
-        let id = raw.raw().obj_id().ok_or(RedactError::Unreadable(page))?;
+            .ok_or(RedactError::Unsure(page))?;
+        let id = raw.raw().obj_id().ok_or(RedactError::Unsure(page))?;
         Ok((raw, (id.obj_number, checked_pdf_gen(id.gen_number)?)))
     }
 
-    fn erase_page(&mut self, page: usize, areas: &[Area]) -> Outcome<()> {
+    fn erase_page(&mut self, page: usize, areas: &[Area], fonts: &mut Loader<'a>) -> Outcome<()> {
         let (raw, (id, gen)) = self.page(page)?;
         let report = crate::preflight::preflight_page(raw, self.limits, None)?;
         if report.has_text_violation() {
-            return Err(RedactError::Unreadable(page));
+            return Err(RedactError::Unreadable(vec![page]));
         }
         let refused: HashSet<u32> = report.refused_images.iter().map(|i| i.obj_number).collect();
         let data = raw.page_stream().unwrap_or_default();
@@ -373,6 +507,7 @@ impl<'a> Change<'a> {
             refused: &refused,
             names: self.names,
             line: None,
+            fonts,
         };
         let changed = eraser.erase(data, res, &State::default(), 0)?;
         let resources = match &changed {
@@ -401,13 +536,20 @@ impl<'a> Change<'a> {
         if let Some(resources) = resources {
             dict.dict_set(b"Resources", resources);
         }
-        self.erase_annotations(page, areas, &mut dict)?;
+        self.erase_annotations(page, areas, &mut dict, false)?;
         self.put(id, gen, dict);
         Ok(())
     }
 
-    /// Comments, links and fields that reach into an area go whole, with their replies.
-    fn erase_annotations(&mut self, page: usize, areas: &[Area], dict: &mut PdfVal) -> Outcome<()> {
+    /// Comments, links and fields that reach into an area go whole, with their replies. With
+    /// `all` the others leave the page as well, but a value that has a box elsewhere stays.
+    fn erase_annotations(
+        &mut self,
+        page: usize,
+        areas: &[Area],
+        dict: &mut PdfVal,
+        all: bool,
+    ) -> Outcome<()> {
         let (raw, _) = self.page(page)?;
         let Some(annots) = raw.raw().get::<Array<'_>>(b"Annots") else {
             return Ok(());
@@ -441,16 +583,20 @@ impl<'a> Change<'a> {
                 widget,
             ));
         }
-        if hit.is_empty() {
+        if hit.is_empty() && !all {
             return Ok(());
         }
-        let all = with_followers(self.doc, page, &hit);
+        let gone = with_followers(self.doc, page, &hit);
         let mut kept = Vec::new();
         let mut fields = Vec::new();
         let mut owners = BTreeSet::new();
         for (index, (val, widget)) in items.into_iter().enumerate() {
-            if !all.contains(&index) {
-                kept.push(val);
+            if !gone.contains(&index) {
+                match val {
+                    PdfVal::Ref(n, g) if all && widget => fields.push((n, g)),
+                    PdfVal::Ref(n, g) if all => self.put(n, g, PdfVal::Null),
+                    _ => kept.push(val),
+                }
                 continue;
             }
             if outside.contains(&index) {
@@ -599,7 +745,7 @@ impl<'a> Change<'a> {
     }
 
     /// What is not on the pages: see [`scrub`].
-    fn leave_out(&mut self) -> Outcome<()> {
+    fn leave_out(&mut self, keep: Keep) -> Outcome<()> {
         // Some forms keep all values a second time, in a form of their own.
         if let Some((at, mut form)) = self.form()? {
             if form.dict_remove(b"XFA").is_some() {
@@ -613,14 +759,14 @@ impl<'a> Change<'a> {
                 Some(PdfVal::Ref(n, g)) => self.dict(*n, *g)?,
                 other => other.cloned(),
             };
-            scrub::catalog(&mut dict, names);
+            scrub::catalog(&mut dict, names, keep);
             self.put(root.obj_number, gen, dict);
         }
         if let Some(info) = self.info.info_ref {
             let gen = checked_pdf_gen(info.gen_number)?;
             self.put(info.obj_number, gen, PdfVal::Dict(Vec::new()));
         }
-        let places = scrub::Places::read(self.xref(), self.limits)?;
+        let places = scrub::Places::read(self.xref(), keep, self.limits)?;
         let ids: Vec<(u32, u16)> = self.info.obj_gens.iter().map(|(n, g)| (*n, *g)).collect();
         for (id, gen) in ids {
             let mut val = match self.updates.get(&id) {
@@ -628,7 +774,7 @@ impl<'a> Change<'a> {
                 None => {
                     let at = ObjectIdentifier::new(id, i32::from(gen));
                     match self.xref().get::<Object<'_>>(at) {
-                        Some(o @ (Object::Dict(_) | Object::Array(_))) => {
+                        Some(o @ (Object::Dict(_) | Object::Array(_) | Object::Stream(_))) => {
                             let depth = self.limits.max_depth;
                             convert_maybe_ref_preserving(MaybeRef::NotRef(o), 0, depth)?
                         }
@@ -636,7 +782,8 @@ impl<'a> Change<'a> {
                     }
                 }
             };
-            if scrub::is_script(&val) {
+            self.counts.attachments += usize::from(!keep.attachments) * scrub::files(&val);
+            if scrub::is_script(&val) || !keep.attachments && scrub::is_attached_file(&val) {
                 self.put(id, gen, PdfVal::Null);
             } else if scrub::scrub(&mut val, &places) {
                 self.put(id, gen, val);
@@ -696,13 +843,13 @@ impl<'a> Change<'a> {
 
     /// Pages often share one list of pictures. A page that lists a removed one without showing it
     /// would keep it in the file.
-    fn tidy_other_pages(&mut self, marked: &BTreeMap<usize, Vec<Area>>) -> Outcome<()> {
+    fn tidy_other_pages(&mut self, changed: &BTreeSet<usize>) -> Outcome<()> {
         let gone: BTreeSet<u32> = self.removed.union(&self.unused).copied().collect();
         if gone.is_empty() {
             return Ok(());
         }
         for page in 0..self.doc.page_count() {
-            if marked.contains_key(&page) {
+            if changed.contains(&page) {
                 continue;
             }
             let (raw, (id, gen)) = self.page(page)?;
@@ -717,6 +864,15 @@ impl<'a> Change<'a> {
             }
         }
         Ok(())
+    }
+
+    /// A dictionary that can be an object of its own.
+    fn resolved(&self, val: Option<&PdfVal>) -> Outcome<Option<PdfVal>> {
+        match val {
+            Some(PdfVal::Ref(n, g)) => self.dict(*n, *g),
+            Some(val @ PdfVal::Dict(_)) => Ok(Some(val.clone())),
+            _ => Ok(None),
+        }
     }
 
     /// What the removed pictures and drawings look like in the file.

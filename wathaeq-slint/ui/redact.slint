@@ -5,7 +5,7 @@ import {
     Tokens, Icon, IconShape, IconButton, IconLabelButton, StateIcon, StateKind,
     AppIcons, EditIcons,
 } from "@maktab-kit/kit.slint";
-import { Across } from "across.slint";
+import { Across, Answers, TickLine } from "across.slint";
 
 export struct RedactBox {
     id: int,
@@ -25,6 +25,15 @@ export global Redacting {
     in property <int> count: 0;
     in property <bool> signed: false;
     in property <int> version;
+    // The file has these, and they are left out of the new file unless kept.
+    in property <bool> has-outline: false;
+    in property <bool> has-attachments: false;
+    in-out property <bool> keep-outline: false;
+    in-out property <bool> keep-attachments: false;
+    // The numbers of the pages that cannot be read well enough, while the bar asks whether they
+    // may become pictures.
+    in property <string> question;
+    in property <bool> question-many: false;
     // What came of it, to be read before the new file is given away.
     in-out property <string> report;
 
@@ -43,6 +52,8 @@ export global Redacting {
     callback undo();
     callback clear();
     callback apply();
+    // The answer to the question.
+    callback answer(bool);
     // The new file is written, or not.
     callback finished();
 }
@@ -62,12 +73,19 @@ component Words inherits Text {
     accessible-role: text;
 }
 
+component Note inherits Words {
+    color: Tokens.ink-muted;
+    font-size: 11px;
+}
+
 export component RedactBar inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> marking;
     callback done();
 
     private property <bool> ready: root.enabled && !Redacting.busy;
+    // Before the new file is made, with something to make it of.
+    private property <bool> choosing: !Redacting.busy && Redacting.count > 0 && Redacting.question == "";
 
     background: Tokens.base;
     accessible-role: groupbox;
@@ -112,7 +130,7 @@ export component RedactBar inherits Rectangle {
                 icon: AppIcons.save;
                 label: Tokens.rtl ? "حجب وحفظ نسخة" : "Black Out and Save a Copy";
                 primary: true;
-                enabled: root.ready && Redacting.count > 0;
+                enabled: root.ready && Redacting.count > 0 && Redacting.question == "";
                 clicked => { Redacting.apply(); }
             }
             IconButton {
@@ -138,6 +156,51 @@ export component RedactBar inherits Rectangle {
                 : "Marks: " + Redacting.count
                     + ". What is under them is removed for good from a new file. This file stays as it is."
                     + (Redacting.signed ? " The new file won't be signed." : "");
+        }
+        if Redacting.question != "" && !Redacting.busy: Words {
+            text: Redacting.question-many
+                ? (Tokens.rtl
+                    ? "تتعذر قراءة هذه الصفحات بما يكفي للتأكد من حذف كل ما يجب حذفه: " + Redacting.question + ". يمكن أن تصبح صورًا فيها المربعات السوداء. عندها لا يمكن تحديد نص هذه الصفحات ولا البحث فيه، وتزول روابطها وحقول نماذجها."
+                    : "These pages can't be read well enough to be sure that everything that has to go is removed: " + Redacting.question + ". They can become pictures with the black boxes in them. The text on those pages can then no longer be selected or searched, and their links and form fields are gone.")
+                : Tokens.rtl
+                ? "تتعذر قراءة الصفحة " + Redacting.question + " بما يكفي للتأكد من حذف كل ما يجب حذفه. يمكن أن تصبح صورة فيها المربعات السوداء. عندها لا يمكن تحديد نص هذه الصفحة ولا البحث فيه، وتزول روابطها وحقول نماذجها."
+                : "Page " + Redacting.question + " can't be read well enough to be sure that everything that has to go is removed. It can become a picture with the black boxes in it. The text on that page can then no longer be selected or searched, and its links and form fields are gone.";
+        }
+        if Redacting.question != "" && !Redacting.busy: Across {
+            alignment: start;
+            Answers {
+                label: Redacting.question-many
+                    ? (Tokens.rtl ? "حفظ هذه الصفحات كصور" : "Save These Pages as Pictures")
+                    : (Tokens.rtl ? "حفظ هذه الصفحة كصورة" : "Save This Page as a Picture");
+                yes => { Redacting.answer(true); }
+                no => { Redacting.answer(false); }
+            }
+        }
+        if root.choosing && (Redacting.has-outline || Redacting.has-attachments): Words {
+            text: Redacting.has-outline && Redacting.has-attachments
+                ? (Tokens.rtl
+                    ? "لا يُبحث في الفهرس ولا في الملفات المرفقة عمّا حددته، لذلك لا تدخل في الملف الجديد إلا إذا اخترت إبقاءها."
+                    : "The outline and the attached files aren't searched for what you marked, so the new file doesn't have them unless you keep them.")
+                : Redacting.has-outline
+                ? (Tokens.rtl
+                    ? "لا يُبحث في الفهرس عمّا حددته، لذلك لا يدخل في الملف الجديد إلا إذا اخترت إبقاءه."
+                    : "The outline isn't searched for what you marked, so the new file doesn't have it unless you keep it.")
+                : (Tokens.rtl
+                    ? "لا يُبحث في الملفات المرفقة عمّا حددته، لذلك لا تدخل في الملف الجديد إلا إذا اخترت إبقاءها."
+                    : "The attached files aren't searched for what you marked, so the new file doesn't have them unless you keep them.");
+        }
+        if root.choosing && Redacting.has-outline: TickLine {
+            text: Tokens.rtl ? "إبقاء الفهرس" : "Keep the outline";
+            checked <=> Redacting.keep-outline;
+        }
+        if root.choosing && Redacting.has-attachments: TickLine {
+            text: Tokens.rtl ? "إبقاء الملفات المرفقة" : "Keep the attached files";
+            checked <=> Redacting.keep-attachments;
+        }
+        if root.choosing: Note {
+            text: Tokens.rtl
+                ? "ما قد يبقى دليلًا: طول المربع الأسود قريب من طول النص المحذوف، وكذلك المسافات بين الكلمات في سطر ممدود إلى الهامشين. وتبقى المساحات والخطوط التي تمتد خارج التحديد تحت مربعه. ولا يُبحث في الصفحات التي لا تحديد فيها، ولا في أسماء الطبقات وأسماء أرقام الصفحات."
+                : "What can still give a hint: a black box is about as long as the removed text, and so are the spaces between words in a line spread to both edges. Surfaces and lines that go on beyond a mark stay under its box. Pages without marks, names of layers and names of page numbers aren't searched.";
         }
     }
     Rectangle {

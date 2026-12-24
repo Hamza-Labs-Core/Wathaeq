@@ -2,10 +2,11 @@
 //! What was marked is gone from the file, not only covered, and nothing else is.
 
 use hayro_syntax::object::{Array, Dict, Object, Stream};
+use wathaeq_core::redact::{extras, Extras, PagePicture};
 use wathaeq_core::text::SourcePaint;
 use wathaeq_core::{
     Document, EditSession, Error, HeaderFooterConfig, Limits, OverlayLayer, Rect, RedactArea,
-    RedactError, Redacted,
+    RedactError, RedactOptions, Redacted,
 };
 
 /// A small PDF from object bodies 1.., with a classic xref table.
@@ -81,10 +82,30 @@ fn redact(bytes: &[u8], areas: &[RedactArea]) -> Redacted {
 }
 
 fn try_redact(bytes: &[u8], areas: &[RedactArea]) -> Result<Redacted, RedactError> {
+    with(bytes, areas, &RedactOptions::default())
+}
+
+fn with(
+    bytes: &[u8],
+    areas: &[RedactArea],
+    options: &RedactOptions,
+) -> Result<Redacted, RedactError> {
     let edit = EditSession::open(bytes.to_vec(), Limits::standalone()).unwrap();
-    let new = edit.redact(areas, false)?;
+    let new = edit.redact(areas, options, Some(&white))?;
     assert!(!edit.is_dirty(), "the open document stays as it was");
     Ok(new)
+}
+
+/// Draws every page as empty paper.
+fn white(doc: &Document, page: usize, scale: f64) -> Option<PagePicture> {
+    let info = doc.page_info(page).ok()?;
+    let side = |v: f32| (f64::from(v) * scale).ceil() as u32;
+    let (width, height) = (side(info.width), side(info.height));
+    Some(PagePicture {
+        width,
+        height,
+        rgba: vec![255; width as usize * height as usize * 4],
+    })
 }
 
 fn open(bytes: &[u8]) -> Document {
@@ -492,7 +513,9 @@ fn arabic_text_is_taken_out() {
             h: 90.0,
         },
     };
-    let new = edit.redact(&[area], false).unwrap();
+    let new = edit
+        .redact(&[area], &RedactOptions::default(), None)
+        .unwrap();
     assert!(new.counts.letters >= 10);
     // The page number at the bottom was not marked.
     assert_eq!(text(&new.bytes, 0).trim(), "body\n1 / 1");
@@ -510,7 +533,7 @@ fn what_cannot_be_read_is_refused_and_changes_nothing() {
     );
     assert_eq!(
         try_redact(&base, &[letters(0, 6, 91.0)]).unwrap_err(),
-        RedactError::Unreadable(0)
+        RedactError::Unreadable(vec![0])
     );
     assert_eq!(try_redact(&base, &[]).unwrap_err(), RedactError::Nothing);
     let beyond = RedactArea {
@@ -854,4 +877,321 @@ fn arabic_text_of_the_file_itself_is_taken_out() {
     // The words around it are still in order.
     let line = page.text[..start].rsplit('\n').next().unwrap().trim();
     assert!(after.contains(line), "{line:?} in {after}");
+}
+
+#[test]
+fn outline_and_private_data_of_other_pages_do_not_repeat_it() {
+    let base = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .into(),
+        stream("", "BT /F1 10 Tf 40 200 Td (SECRET) Tj ET"),
+        FONT.into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> \
+         /PieceInfo << /App << /Private (SECRET) >> >> >>"
+            .into(),
+        "<< /Type /Outlines /First 8 0 R /Last 8 0 R /Count 1 >>".into(),
+        "<< /Title (SECRET) /Parent 7 0 R /Dest [3 0 R /Fit] >>".into(),
+    ]);
+    let new = redact(&base, &[letters(0, 6, 91.0)]);
+    assert!(!has(&new.bytes, "SECRET"));
+}
+
+#[test]
+fn the_hidden_half_of_a_cropped_picture_goes() {
+    let image = stream(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ColorSpace /DeviceGray \
+         /BitsPerComponent 8",
+        "ABCDWXYZ",
+    );
+    let base = one_page(
+        "q 80 0 0 10 60 200 cm /Im Do Q",
+        "/XObject << /Im 6 0 R >>",
+        "/CropBox [0 0 100 300]",
+        &[image],
+    );
+    let new = redact(&base, &[area(55.0, 85.0, 45.0, 20.0)]);
+    assert!(!has(&new.bytes, "WXYZ"));
+}
+
+#[test]
+fn a_shape_made_by_a_clip_does_not_stay() {
+    let base = one_page(
+        "q 50 180 m 60 260 150 260 160 180 c h W n 0 0 1 rg 20 100 360 190 re f Q",
+        "",
+        "",
+        &[],
+    );
+    match try_redact(&base, &[area(40.0, 70.0, 80.0, 40.0)]) {
+        Ok(new) => assert!(!has(&new.bytes, "150 260 160 180 c")),
+        Err(e) => assert_eq!(e, RedactError::Unreadable(vec![0])),
+    }
+}
+
+#[test]
+fn a_tall_type3_letter_is_found_by_what_it_draws() {
+    let base = one_page(
+        "BT /T3 1 Tf 40 200 Td (a) Tj ET",
+        "/Font << /T3 << /Type /Font /Subtype /Type3 /FontBBox [0 0 40 40] \
+         /FontMatrix [1 0 0 1 0 0] /CharProcs << /a 6 0 R >> /Resources << >> \
+         /Encoding << /Type /Encoding /Differences [97 /a] >> \
+         /FirstChar 97 /LastChar 97 /Widths [40] >> >>",
+        "",
+        &[stream("", "40 0 0 0 40 40 d1 0 0 40 40 re f")],
+    );
+    match try_redact(&base, &[area(35.0, 65.0, 60.0, 20.0)]) {
+        Ok(new) => assert_eq!(new.counts.letters, 1),
+        Err(e) => assert_eq!(e, RedactError::Unreadable(vec![0])),
+    }
+}
+
+#[test]
+fn half_read_text_is_refused() {
+    let base = one_page(
+        "BT /F2 10 Tf 40 200 Td [(ab) <8182>] TJ ET",
+        "/Font << /F2 << /Type /Font /Subtype /Type0 /BaseFont /None >> >>",
+        "",
+        &[],
+    );
+    assert_eq!(
+        try_redact(&base, &[letters(3, 6, 91.0)]).unwrap_err(),
+        RedactError::Unreadable(vec![0])
+    );
+}
+
+#[test]
+fn attached_files_go_from_every_page_unless_they_are_kept() {
+    let base = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 10 0 R \
+         /Names << /EmbeddedFiles << /Names [(a) 9 0 R] >> >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .into(),
+        stream("", "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET"),
+        FONT.into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> \
+         /Annots [7 0 R 12 0 R] >>"
+            .into(),
+        "<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 30 30] /Contents (CLIP) /FS 9 0 R >>"
+            .into(),
+        stream("/Type /EmbeddedFile", "SECRET"),
+        "<< /Type /Filespec /F (name.txt) /EF << /F 8 0 R >> >>".into(),
+        "<< /Type /Outlines /First 11 0 R /Last 11 0 R /Count 1 >>".into(),
+        "<< /Title (HEADING) /Parent 10 0 R /Dest [3 0 R /Fit] >>".into(),
+        "<< /Type /Annot /Subtype /Text /Rect [50 10 70 30] /Contents (NOTE) >>".into(),
+    ]);
+    let all = Extras {
+        outline: true,
+        attachments: true,
+    };
+    assert_eq!(extras(&open(&base)), all);
+    let marked = [letters(0, 6, 91.0)];
+    let new = redact(&base, &marked);
+    for word in ["SECRET", "name.txt", "CLIP", "HEADING"] {
+        assert!(!has(&new.bytes, word), "{word}");
+    }
+    assert!(has(&new.bytes, "NOTE"), "another comment stays");
+    assert!(new.counts.attachments > 0);
+    assert_eq!(extras(&open(&new.bytes)), Extras::default());
+
+    let keep = RedactOptions {
+        keep_outline: true,
+        keep_attachments: true,
+        ..RedactOptions::default()
+    };
+    let new = with(&base, &marked, &keep).unwrap();
+    for word in ["SECRET", "name.txt", "CLIP", "HEADING"] {
+        assert!(has(&new.bytes, word), "{word}");
+    }
+    assert_eq!(new.counts.attachments, 0);
+    assert_eq!(extras(&open(&new.bytes)), all);
+}
+
+#[test]
+fn a_page_that_cannot_be_read_becomes_a_picture_if_the_person_agrees() {
+    let base = one_page(
+        "BT /F2 10 Tf 40 200 Td [(ab) <8182>] TJ ET",
+        "/Font << /F2 << /Type /Font /Subtype /Type0 /BaseFont /None >> >>",
+        "/CropBox [20 20 380 260] /Annots [6 0 R]",
+        &["<< /Type /Annot /Subtype /Link /Rect [300 40 380 60] /Contents (LINK) >>".into()],
+    );
+    let marked = [area(20.0, 51.0, 36.0, 12.0)];
+    assert_eq!(
+        try_redact(&base, &marked).unwrap_err(),
+        RedactError::Unreadable(vec![0])
+    );
+    let agreed = RedactOptions {
+        pictures: [0].into(),
+        ..RedactOptions::default()
+    };
+    let new = with(&base, &marked, &agreed).unwrap();
+    assert_eq!(new.counts.flat_pages, 1);
+    for word in ["LINK", "/None", "(ab)", "/Font"] {
+        assert!(!has(&new.bytes, word), "{word}");
+    }
+    let doc = open(&new.bytes);
+    assert_eq!(doc.page_text(0).unwrap().text, "");
+    let info = doc.page_info(0).unwrap();
+    assert_eq!((info.width, info.height), (360.0, 240.0));
+    // 300 dots for an inch, black where it was marked and nowhere else.
+    let objects = doc.raw_pdf().objects();
+    let picture = objects
+        .into_iter()
+        .find_map(|o| match o {
+            Object::Stream(s) if s.dict().contains_key(b"Width") => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    let wide = picture.dict().get::<usize>(b"Width").unwrap();
+    assert_eq!(wide, 1500);
+    let pixels = picture.decoded_data().unwrap();
+    let dots = pixels.len() / wide / picture.dict().get::<usize>(b"Height").unwrap();
+    let at = |x: f32, y: f32| {
+        let scale = 300.0 / 72.0;
+        pixels[((y * scale) as usize * wide + (x * scale) as usize) * dots]
+    };
+    assert_eq!(
+        (at(38.0, 57.0), at(100.0, 57.0), at(38.0, 90.0)),
+        (0, 255, 255)
+    );
+
+    // Without someone to draw it, there is no such page.
+    let edit = EditSession::open(base, Limits::standalone()).unwrap();
+    assert_eq!(
+        edit.redact(&marked, &agreed, None).unwrap_err(),
+        RedactError::Unsure(0)
+    );
+}
+
+#[test]
+fn a_shape_over_the_edge_of_the_page_loses_what_is_beyond() {
+    let base = one_page(
+        "0 0 1 rg 50 100 237 20 re f BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET",
+        "",
+        "/CropBox [0 0 100 300]",
+        &[],
+    );
+    let new = redact(&base, &[letters(0, 6, 91.0)]);
+    let content = content(&new.bytes);
+    assert!(!content.contains("237"), "{content}");
+    assert!(content.contains("0 0 1 rg"), "{content}");
+}
+
+/// What the fonts of a file say about their letters.
+fn font_facts(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let doc = open(bytes);
+    let mut facts = Vec::new();
+    for object in doc.raw_pdf().objects() {
+        let Object::Dict(d) = object else { continue };
+        for key in [
+            b"ToUnicode".as_slice(),
+            b"FontFile",
+            b"FontFile2",
+            b"FontFile3",
+        ] {
+            if let Some(s) = d.get::<Stream<'_>>(key) {
+                facts.push(s.decoded_data().unwrap().to_vec());
+            }
+        }
+        for key in [b"W".as_slice(), b"Widths", b"FirstChar", b"LastChar"] {
+            if d.contains_key(b"BaseFont") {
+                if let Some(o) = d.get::<Object<'_>>(key) {
+                    facts.push(format!("{o:?}").into_bytes());
+                }
+            }
+        }
+    }
+    facts.sort();
+    facts
+}
+
+#[test]
+fn the_fonts_do_not_tell_which_letters_were_taken_out() {
+    // The app puts only the letters of the text into the font.
+    let make = |word: &str| {
+        let mut edit = EditSession::open(
+            one_page("BT /F1 10 Tf 40 100 Td (body) Tj ET", "", "", &[]),
+            Limits::standalone(),
+        )
+        .unwrap();
+        edit.add_overlay(OverlayLayer::HeaderFooter(HeaderFooterConfig {
+            header_center: format!("مدينة {word} هنا"),
+            ..HeaderFooterConfig::default()
+        }))
+        .unwrap();
+        edit.save_bytes(wathaeq_core::SaveMode::Compact).unwrap()
+    };
+    let without = |word: &str| {
+        let base = make(word);
+        let doc = open(&base);
+        let page = doc.page_text(0).unwrap();
+        let start = page.text.find(word).unwrap();
+        let areas: Vec<RedactArea> = page
+            .selection_rects(start..start + word.len())
+            .into_iter()
+            .map(|r| area(r.x, r.y + 0.1 * r.h, r.w, 0.8 * r.h))
+            .collect();
+        let new = redact(&base, &areas);
+        let after = text(&new.bytes, 0);
+        assert!(!after.contains(word), "{after}");
+        assert!(after.contains("مدينة") && after.contains("هنا"), "{after}");
+        (font_facts(&base), font_facts(&new.bytes))
+    };
+    let (one, two) = (without("سر"), without("غظ"));
+    assert_ne!(one.0, two.0, "the fonts did tell it before");
+    assert!(!one.1.is_empty());
+    assert!(one.1 == two.1, "{} and {} facts", one.1.len(), two.1.len());
+}
+
+#[test]
+fn a_font_that_another_page_uses_too_keeps_only_its_letters() {
+    let names = stream(
+        "",
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+         1 begincodespacerange <00> <FF> endcodespacerange\n\
+         3 beginbfchar <41> <0041> <42> <0042> <43> <0043> endbfchar\n\
+         endcmap end end",
+    );
+    let page = |content: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {content} 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+        )
+    };
+    let base = pdf(&[
+        CATALOG.to_string(),
+        "<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 >>".into(),
+        page(4),
+        stream("", "BT /F1 10 Tf 40 200 Td (AB) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /FirstChar 65 /LastChar 67 \
+         /Widths [600 600.25 600] /ToUnicode 6 0 R \
+         /Encoding << /Type /Encoding /Differences [65 /A /B /C] >> >>"
+            .into(),
+        names,
+        page(8),
+        stream("", "BT /F1 10 Tf 40 200 Td (CA) Tj ET"),
+    ]);
+    assert_eq!(text(&base, 1).trim(), "CA");
+    let new = redact(&base, &[area(46.5, 91.0, 5.0, 12.0)]);
+    assert_eq!(text(&new.bytes, 0).trim(), "A");
+    assert_eq!(text(&new.bytes, 1).trim(), "CA");
+    for word in ["600.25", "<42>", "<0042>"] {
+        assert!(!has(&new.bytes, word), "{word}");
+    }
+    let doc = open(&new.bytes);
+    for object in doc.raw_pdf().objects() {
+        if let Object::Dict(d) = object {
+            if let Some(list) = d.get::<Array<'_>>(b"Differences") {
+                let names: Vec<_> = list
+                    .iter::<hayro_syntax::object::Name<'_>>()
+                    .map(|n| n.to_vec())
+                    .collect();
+                assert!(!names.contains(&b"B".to_vec()), "{names:?}");
+            }
+        }
+    }
 }

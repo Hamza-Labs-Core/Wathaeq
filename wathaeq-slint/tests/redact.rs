@@ -287,6 +287,129 @@ fn screenshots() {
                 }
             }
             let _ = ui.hide();
+
+            // The question about a page that cannot be read well enough.
+            let (ui, _tabs, _folder) = window("shots-unclear", rtl, &unclear());
+            let red = ui.global::<Redacting>();
+            ui.invoke_run_command("redact".into());
+            red.invoke_add_area(0, 35., 85., 80., 110.);
+            for step in ["choices", "picture"] {
+                for (theme, dark) in [("dark", true), ("light", false)] {
+                    ui.set_dark(dark);
+                    picture(&ui, &dir.join(format!("retina-{lang}-black-out-{step}-{theme}.png")));
+                }
+                if step == "choices" {
+                    red.invoke_apply();
+                    finish(&ui);
+                }
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// A page whose font cannot be read, an outline, and an attached file.
+fn unclear() -> Vec<u8> {
+    let content = "BT /F2 10 Tf 40 200 Td <8182> Tj ET";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R \
+         /Names << /EmbeddedFiles << /Names [(a) 7 0 R] >> >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Resources \
+         << /Font << /F2 << /Type /Font /Subtype /Type0 /BaseFont /None >> >> >> >>"
+            .into(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+        "<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>".into(),
+        "<< /Title (HEADING) /Parent 5 0 R /Dest [3 0 R /Fit] >>".into(),
+        "<< /Type /Filespec /F (name.txt) /EF << /F 8 0 R >> >>".into(),
+        "<< /Type /EmbeddedFile /Length 6 >>\nstream\nSECRET\nendstream".into(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut table = String::from("0000000000 65535 f \n");
+    for (i, body) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+    }
+    let at = out.len();
+    let size = objects.len() + 1;
+    out.extend(
+        format!("xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n")
+            .bytes(),
+    );
+    out
+}
+
+/// Something on the screen by what a screen reader calls it.
+fn named(ui: &ViewerWindow, label: &str) -> Option<i_slint_backend_testing::ElementHandle> {
+    i_slint_backend_testing::ElementHandle::find_by_accessible_label(ui, label).next()
+}
+
+#[test]
+fn what_is_left_out_is_said_before_and_a_picture_needs_a_yes() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let say = |en: &'static str, ar: &'static str| if rtl { ar } else { en };
+            let (ui, _tabs, folder) = window("unclear", rtl, &unclear());
+            let red = ui.global::<Redacting>();
+            let new = folder.0.join("new.pdf");
+            ui.invoke_run_command("redact".into());
+            settle(ui.window());
+            let outline = say("Keep the outline", "إبقاء الفهرس");
+            let attached = say("Keep the attached files", "إبقاء الملفات المرفقة");
+            assert!(named(&ui, outline).is_none(), "nothing is marked yet");
+            red.invoke_add_area(0, 35., 85., 80., 110.);
+            settle(ui.window());
+            for label in [outline, attached] {
+                let tick = named(&ui, label).unwrap();
+                assert_eq!(tick.accessible_checked(), Some(false), "{label}");
+            }
+            named(&ui, outline)
+                .unwrap()
+                .invoke_accessible_default_action();
+            assert!(red.get_keep_outline() && !red.get_keep_attachments());
+
+            // The page cannot be read, so the bar asks, and no file is made.
+            red.invoke_apply();
+            finish(&ui);
+            assert_eq!(red.get_question(), "1");
+            assert!(!new.exists() && ui.get_error_text().is_empty());
+            let yes = say("Save This Page as a Picture", "حفظ هذه الصفحة كصورة");
+            assert!(named(&ui, yes).is_some());
+            named(&ui, say("Cancel", "إلغاء"))
+                .unwrap()
+                .invoke_accessible_default_action();
+            settle(ui.window());
+            assert_eq!(red.get_question(), "");
+            assert!(!new.exists() && red.get_count() == 1);
+
+            // Another mark takes the question away, since it was about other marks.
+            red.invoke_apply();
+            finish(&ui);
+            red.invoke_add_area(0, 200., 85., 280., 110.);
+            assert_eq!(red.get_question(), "");
+            red.invoke_apply();
+            finish(&ui);
+            settle(ui.window());
+            // It has the keyboard.
+            key(ui.window(), Key::Return);
+            finish(&ui);
+            let doc = open(std::fs::read(&new).unwrap());
+            assert_eq!(text(&doc), "");
+            let kept = wathaeq_core::redact::extras(&doc);
+            assert!(kept.outline && !kept.attachments);
+            let report = red.get_report();
+            for part in [
+                say("Pages that are pictures now: 1", "صارت صورًا: 1"),
+                say("outline was kept", "أُبقي فهرسه"),
+                say("attached files: 1", "الملفات المرفقة: 1"),
+            ] {
+                assert!(report.contains(part), "{report}");
+            }
+            let _ = ui.hide();
         }
     });
 }

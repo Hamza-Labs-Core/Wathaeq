@@ -10,12 +10,14 @@ use super::{
 };
 use slint::{ComponentHandle, Model, VecModel};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use wathaeq_core::redact::{redact, Counts};
-use wathaeq_core::{Error, Rect, RedactArea, RedactError, Redacted};
+use wathaeq_core::redact::{extras, redact, Counts, Extras, PagePicture};
+use wathaeq_core::{Document, Error, Rect, RedactArea, RedactError, RedactOptions, Redacted};
+use wathaeq_render::{render_checked, RenderOptions};
 
 /// The tool in the window that marks what to black out.
 const TOOL: i32 = 5;
@@ -30,6 +32,10 @@ pub(crate) struct Marked {
     steps: Vec<usize>,
     /// The pages changed, so the places were no longer where they had been marked.
     dropped: bool,
+    /// Pages that could not be read well enough, until the person says what to do with them.
+    asked: BTreeSet<usize>,
+    /// Pages that may become pictures.
+    pictures: BTreeSet<usize>,
 }
 
 impl Marked {
@@ -42,6 +48,13 @@ impl Marked {
     fn clear(&mut self) {
         self.areas.clear();
         self.steps.clear();
+        self.forget_answer();
+    }
+
+    /// The question was about other marks.
+    fn forget_answer(&mut self) {
+        self.asked.clear();
+        self.pictures.clear();
     }
 
     /// Add what is not marked yet. False when that is nothing.
@@ -54,6 +67,7 @@ impl Marked {
         }
         let added = self.areas.len() - before;
         if added > 0 {
+            self.forget_answer();
             self.steps.push(added);
         }
         added > 0
@@ -61,6 +75,7 @@ impl Marked {
 
     fn undo(&mut self) {
         if let Some(last) = self.steps.pop() {
+            self.forget_answer();
             let keep = self.areas.len().saturating_sub(last);
             self.areas.truncate(keep);
         }
@@ -70,6 +85,7 @@ impl Marked {
         if i >= self.areas.len() {
             return;
         }
+        self.forget_answer();
         self.areas.remove(i);
         let mut end = 0;
         for step in &mut self.steps {
@@ -136,6 +152,10 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     let ui = win.global::<Redacting>();
     ui.set_count(session.marked.areas.len() as i32);
     ui.set_version(ui.get_version().wrapping_add(1));
+    let asked = &session.marked.asked;
+    ui.set_question_many(asked.len() > 1);
+    let numbers: Vec<String> = asked.iter().map(|p| (p + 1).to_string()).collect();
+    ui.set_question(numbers.join("; ").into());
     if std::mem::take(&mut session.marked.dropped) && ui.get_open() {
         win.set_status(
             if win.get_rtl() {
@@ -146,6 +166,17 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
             .into(),
         );
     }
+}
+
+/// A page as it is shown, or nothing when a part of it cannot be drawn.
+fn drawn(doc: &Document, page: usize, scale: f64) -> Option<PagePicture> {
+    let still = AtomicBool::new(false);
+    let shown = render_checked(doc, page, scale as f32, RenderOptions::default(), &still).ok()?;
+    (!shown.partial).then_some(PagePicture {
+        width: shown.width,
+        height: shown.height,
+        rgba: shown.rgba,
+    })
 }
 
 struct Pen {
@@ -247,6 +278,14 @@ impl Pen {
             }
             let signatures = &s.edit.base_document().security_report().signatures;
             ui.set_signed(!signatures.is_empty());
+            let Extras {
+                outline,
+                attachments,
+            } = extras(&s.doc);
+            ui.set_has_outline(outline);
+            ui.set_has_attachments(attachments);
+            ui.set_keep_outline(false);
+            ui.set_keep_attachments(false);
         }
         ui.set_report("".into());
         ui.set_open(true);
@@ -367,13 +406,11 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
 fn refused(why: &RedactError) -> Said {
     match why {
         RedactError::Nothing => failed("Mark what to black out first.", "حدد أولًا ما تريد حجبه."),
-        RedactError::Unreadable(page) => {
-            let n = page + 1;
-            failed(
-                &format!("Page {n} can't be read well enough to be sure that everything under the marks is removed. No file was made."),
-                &format!("تتعذر قراءة الصفحة {n} بما يكفي للتأكد من حذف كل ما تحت التحديدات. لم يُنشأ أي ملف."),
-            )
-        }
+        // The bar asks what to do with them.
+        RedactError::Unreadable(_) => failed(
+            "Some pages need your answer first. No file was made.",
+            "بعض الصفحات تحتاج إلى جوابك أولًا. لم يُنشأ أي ملف.",
+        ),
         RedactError::Unsure(page) => {
             let n = page + 1;
             failed(
@@ -393,7 +430,7 @@ fn refused(why: &RedactError) -> Said {
 }
 
 /// What was taken out, and what the person should still look at.
-fn report(name: &str, done: &Redacted, rtl: bool) -> String {
+fn report(name: &str, done: &Redacted, options: &RedactOptions, had: Extras, rtl: bool) -> String {
     let Counts {
         letters,
         pictures,
@@ -405,6 +442,8 @@ fn report(name: &str, done: &Redacted, rtl: bool) -> String {
         emptied,
         outside,
         through,
+        attachments,
+        flat_pages,
     } = done.counts;
     let kinds = [
         (letters, "letters", "الحروف"),
@@ -412,6 +451,7 @@ fn report(name: &str, done: &Redacted, rtl: bool) -> String {
         (drawings, "drawings", "الرسوم"),
         (comments, "comments and links", "التعليقات والروابط"),
         (fields, "form fields", "حقول النموذج"),
+        (attachments, "attached files", "الملفات المرفقة"),
     ];
     let list: Vec<String> = kinds
         .into_iter()
@@ -420,12 +460,8 @@ fn report(name: &str, done: &Redacted, rtl: bool) -> String {
         .collect();
     let list = list.join(if rtl { "، " } else { ", " });
     let mut text = match (rtl, list.is_empty()) {
-        (false, true) if through > 0 => {
-            format!("Saved as {name}. Under the marks there are only surfaces or lines that go on beyond them. They stay, with black boxes on top.")
-        }
-        (true, true) if through > 0 => {
-            format!("حُفظ الملف باسم {name}. ليس تحت التحديدات إلا مساحات أو خطوط تمتد خارجها، فبقيت كما هي وفوقها مربعات سوداء.")
-        }
+        (false, true) if through > 0 || flat_pages > 0 => format!("Saved as {name}."),
+        (true, true) if through > 0 || flat_pages > 0 => format!("حُفظ الملف باسم {name}."),
         (false, false) => format!("Saved as {name}. Removed: {list}."),
         (true, false) => format!("حُفظ الملف باسم {name}. حُذف منه: {list}."),
         (false, true) => {
@@ -441,6 +477,16 @@ fn report(name: &str, done: &Redacted, rtl: bool) -> String {
             text.push_str(if rtl { ar } else { en });
         }
     };
+    add(
+        flat_pages > 0,
+        &format!("Pages that are pictures now: {flat_pages}."),
+        &format!("عدد الصفحات التي صارت صورًا: {flat_pages}."),
+    );
+    add(
+        through > 0,
+        "Surfaces or lines that go on beyond a mark stay under its black box.",
+        "بقيت تحت المربع الأسود مساحات أو خطوط تمتد خارج التحديد.",
+    );
     add(
         whole_pictures > 0,
         "A picture that can't be changed in part was removed whole.",
@@ -468,19 +514,47 @@ fn report(name: &str, done: &Redacted, rtl: bool) -> String {
     );
     add(
         true,
-        "The new file has no title, author, scripts or reading structure for screen readers. Look through it before you share it: its outline and attachments were not searched.",
-        "ليس في الملف الجديد عنوان ولا اسم مؤلف ولا نصوص برمجية ولا بنية قراءة لقارئات الشاشة. راجعه قبل مشاركته، فالفهرس والمرفقات لم تُفحص.",
+        "The new file has no title, author, scripts or reading structure for screen readers.",
+        "ليس في الملف الجديد عنوان ولا اسم مؤلف ولا نصوص برمجية ولا بنية قراءة لقارئات الشاشة.",
+    );
+    add(
+        had.outline && !options.keep_outline,
+        "It has no outline.",
+        "وليس فيه فهرس.",
+    );
+    add(
+        true,
+        "Look through it before you share it.",
+        "راجعه قبل مشاركته.",
+    );
+    add(
+        had.outline && options.keep_outline,
+        "Its outline was kept and not searched.",
+        "أُبقي فهرسه ولم يُفحص.",
+    );
+    add(
+        had.attachments && options.keep_attachments,
+        "Its attached files were kept and not searched.",
+        "أُبقيت ملفاته المرفقة ولم تُفحص.",
     );
     text
 }
 
-type Made = std::result::Result<(PathBuf, Redacted), Said>;
+type Made = std::result::Result<(PathBuf, Redacted), Failed>;
+
+enum Failed {
+    /// These pages need an answer.
+    Ask(Vec<usize>),
+    Say(Said),
+}
 
 /// What is being made, and from what.
 struct Running {
     source: PathBuf,
     state: Rc<RefCell<Session>>,
     areas: Vec<RedactArea>,
+    options: RedactOptions,
+    had: Extras,
 }
 
 struct Maker {
@@ -504,7 +578,7 @@ impl Maker {
             return Err(None);
         }
         let consent = win.get_allow_decrypt_save();
-        let (doc, areas, protection) = {
+        let (doc, areas, protection, pictures) = {
             let mut s = state.borrow_mut();
             let protection = s.edit.protection().cloned();
             if s.edit.requires_decrypt_consent() && !consent && protection.is_none() {
@@ -516,11 +590,25 @@ impl Maker {
             s.sync_live_document()
                 .map_err(|err| Some(refused(&err.into())))?;
             sync(&win, &mut s);
-            (Arc::clone(&s.doc), s.marked.areas.clone(), protection)
+            let pictures = s.marked.pictures.clone();
+            (
+                Arc::clone(&s.doc),
+                s.marked.areas.clone(),
+                protection,
+                pictures,
+            )
         };
         if areas.is_empty() {
             return Err(Some(refused(&RedactError::Nothing)));
         }
+        let had = extras(&doc);
+        let options = RedactOptions {
+            // A choice counts only if it was on the screen.
+            keep_outline: ui.get_keep_outline() && ui.get_has_outline(),
+            keep_attachments: ui.get_keep_attachments() && ui.get_has_attachments(),
+            pictures,
+            allow_decrypt: consent || protection.is_some(),
+        };
         ui.set_report("".into());
         ui.set_busy(true);
         win.set_error_text("".into());
@@ -529,6 +617,8 @@ impl Maker {
             source: source.clone(),
             state,
             areas: areas.clone(),
+            options: options.clone(),
+            had,
         }));
         // An update waits until the file is written.
         let flight = ExportFlightGuard::enter(tabs.exports());
@@ -538,16 +628,20 @@ impl Maker {
         let spawned = std::thread::Builder::new()
             .name("wathaeq-redact".into())
             .spawn(move || {
-                let allow = consent || protection.is_some();
                 // Whatever happens, the window must not wait for ever.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let new = redact(doc, &areas, protection, allow).map_err(|e| refused(&e))?;
+                    let new = redact(doc, &areas, protection, &options, Some(&drawn)).map_err(
+                        |e| match e {
+                            RedactError::Unreadable(pages) => Failed::Ask(pages),
+                            e => Failed::Say(refused(&e)),
+                        },
+                    )?;
                     match writer.redacted(&source, &new.bytes) {
                         Ok(path) => Ok((path, new)),
-                        Err(err) => Err(not_written(&err)),
+                        Err(err) => Err(Failed::Say(not_written(&err))),
                     }
                 }))
-                .unwrap_or_else(|_| Err(refused(&RedactError::Unsure(areas[0].page))));
+                .unwrap_or_else(|_| Err(Failed::Say(refused(&RedactError::Unsure(areas[0].page)))));
                 if let Ok(mut slot) = made.lock() {
                     *slot = Some(result);
                 }
@@ -581,7 +675,8 @@ impl Maker {
         ui.set_busy(false);
         let (path, new) = match made {
             Ok(made) => made,
-            Err(said) => return say(&win, said),
+            Err(Failed::Say(said)) => return say(&win, said),
+            Err(Failed::Ask(pages)) => return self.ask(&win, &tabs, &running, pages),
         };
         // Marks that were done with, unless they were changed meanwhile.
         {
@@ -598,7 +693,49 @@ impl Maker {
             tabs.open(path.clone());
         }
         win.set_error_text("".into());
-        ui.set_report(report(&name_of(&path), &new, win.get_rtl()).into());
+        let name = name_of(&path);
+        let said = report(&name, &new, &running.options, running.had, win.get_rtl());
+        ui.set_report(said.into());
+    }
+
+    /// The marks stay, and their bar asks about the pages when they are shown again.
+    fn ask(&self, win: &ViewerWindow, tabs: &Rc<TabSet>, running: &Running, pages: Vec<usize>) {
+        let still = tabs.path().as_ref() == Some(&running.source);
+        let mut s = running.state.borrow_mut();
+        // Without the same marks the answer would be about something else.
+        let same = s.marked.areas == running.areas;
+        if same {
+            s.marked.asked = pages.into_iter().collect();
+        }
+        if still {
+            sync(win, &mut s);
+        }
+        drop(s);
+        if !still || !same {
+            say(win, refused(&RedactError::Unreadable(Vec::new())));
+        }
+    }
+
+    fn answer(&self, yes: bool) -> std::result::Result<(), Option<Said>> {
+        let win = self.weak.upgrade().ok_or(None)?;
+        let tabs = self.tabs.upgrade().ok_or(None)?;
+        let (_, state) = tabs.showing().ok_or(None)?;
+        if win.global::<Redacting>().get_busy() {
+            return Err(None);
+        }
+        {
+            let mut s = state.borrow_mut();
+            let asked = std::mem::take(&mut s.marked.asked);
+            if yes {
+                s.marked.pictures.extend(asked);
+            }
+            sync(&win, &mut s);
+        }
+        if yes {
+            self.apply()
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -616,6 +753,12 @@ pub(crate) fn set_writer(tabs: &Rc<TabSet>, win: &ViewerWindow, writer: Arc<dyn 
     let m = Rc::clone(&maker);
     ui.on_apply(move || {
         if let (Err(Some(said)), Some(win)) = (m.apply(), m.weak.upgrade()) {
+            say(&win, said);
+        }
+    });
+    let m = Rc::clone(&maker);
+    ui.on_answer(move |yes| {
+        if let (Err(Some(said)), Some(win)) = (m.answer(yes), m.weak.upgrade()) {
             say(&win, said);
         }
     });

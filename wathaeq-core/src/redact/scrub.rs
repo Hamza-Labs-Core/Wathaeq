@@ -6,12 +6,12 @@
 use crate::limits::Limits;
 use crate::writer::{convert_maybe_ref_preserving, PdfVal};
 use crate::Result;
-use hayro_syntax::object::{Array, Dict, MaybeRef, Object, ObjectIdentifier};
+use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier};
 use hayro_syntax::xref::XRef;
 use std::collections::{HashMap, HashSet};
 
 /// What stays of the entry point of the file.
-const CATALOG: [&[u8]; 16] = [
+const CATALOG: [&[u8]; 14] = [
     b"Type",
     b"Version",
     b"Extensions",
@@ -21,13 +21,11 @@ const CATALOG: [&[u8]; 16] = [
     b"ViewerPreferences",
     b"PageLayout",
     b"PageMode",
-    b"Outlines",
     b"AcroForm",
     b"OCProperties",
     b"OutputIntents",
     b"Lang",
     b"URI",
-    b"Collection",
 ];
 
 /// What stays of a page that something was taken out of.
@@ -60,11 +58,33 @@ pub(super) fn page(val: &mut PdfVal) {
     only(val, &PAGE);
 }
 
+/// What the person chose to keep although it was not searched.
+#[derive(Clone, Copy)]
+pub(super) struct Keep {
+    pub(super) outline: bool,
+    pub(super) attachments: bool,
+}
+
 /// `names` is what the catalog lists by name.
-pub(super) fn catalog(val: &mut PdfVal, names: Option<PdfVal>) {
-    only(val, &CATALOG);
+pub(super) fn catalog(val: &mut PdfVal, names: Option<PdfVal>, keep: Keep) {
+    let mut keys = CATALOG.to_vec();
+    if keep.outline {
+        keys.push(b"Outlines");
+    }
+    if keep.attachments {
+        keys.extend([b"Collection".as_slice(), b"AF"]);
+    }
+    only(val, &keys);
+    // It must not open with a list that is gone.
+    let list: &[u8] = match val.dict_get(b"PageMode") {
+        Some(PdfVal::Name(n)) => n,
+        _ => b"",
+    };
+    if list == b"UseOutlines" && !keep.outline || list == b"UseAttachments" && !keep.attachments {
+        val.dict_remove(b"PageMode");
+    }
     val.dict_remove(b"Names");
-    if let Some(mut names) = names {
+    if let Some(mut names) = names.filter(|_| keep.attachments) {
         only(&mut names, &[b"EmbeddedFiles"]);
         if names.dict_entries().is_some_and(|e| !e.is_empty()) {
             val.dict_set(b"Names", names);
@@ -75,14 +95,16 @@ pub(super) fn catalog(val: &mut PdfVal, names: Option<PdfVal>) {
 /// The places that links go to by name, which can be the words of a heading.
 pub(super) struct Places<'a> {
     xref: &'a XRef,
+    keep: Keep,
     /// By whether the name is a name of the format, not a string.
     found: HashMap<(bool, Vec<u8>), PdfVal>,
 }
 
 impl<'a> Places<'a> {
-    pub(super) fn read(xref: &'a XRef, limits: Limits) -> Result<Self> {
+    pub(super) fn read(xref: &'a XRef, keep: Keep, limits: Limits) -> Result<Self> {
         let mut places = Self {
             xref,
+            keep,
             found: HashMap::new(),
         };
         let Some(catalog) = xref.get::<Dict<'a>>(xref.root_id()) else {
@@ -158,6 +180,31 @@ impl<'a> Places<'a> {
         Some(self.found.get(&key).cloned())
     }
 
+    /// A file pinned to a page, or the note that belongs to it.
+    fn is_attached(&self, val: &PdfVal) -> bool {
+        if self.keep.attachments {
+            return false;
+        }
+        match val {
+            PdfVal::Dict(_) => is(val, b"Subtype", b"FileAttachment"),
+            PdfVal::Ref(n, g) => {
+                let id = ObjectIdentifier::new(*n, i32::from(*g));
+                self.xref.get::<Dict<'a>>(id).is_some_and(|d| {
+                    let kind = |d: &Dict<'a>| d.get::<Name<'a>>(b"Subtype");
+                    let own = kind(&d);
+                    let of = match own.as_deref() {
+                        Some(b"Popup") => d
+                            .get::<Dict<'a>>(b"Parent")
+                            .and_then(|parent| kind(&parent)),
+                        _ => own,
+                    };
+                    of.as_deref() == Some(b"FileAttachment".as_slice())
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn is_dict_of(&self, val: &PdfVal, keys: &[&[u8]]) -> bool {
         let known = |k: &[u8]| keys.contains(&k);
         match val {
@@ -190,6 +237,23 @@ fn is(val: &PdfVal, key: &[u8], name: &[u8]) -> bool {
     matches!(val.dict_get(key), Some(PdfVal::Name(n)) if n == name)
 }
 
+pub(super) fn is_attached_file(val: &PdfVal) -> bool {
+    matches!(val, PdfVal::Dict(_)) && is(val, b"Subtype", b"FileAttachment")
+}
+
+/// How many attached files are described in an object.
+pub(super) fn files(val: &PdfVal) -> usize {
+    match val {
+        PdfVal::Array(items) => items.iter().map(files).sum(),
+        PdfVal::Dict(entries) | PdfVal::Stream { dict: entries, .. } => {
+            let one = val.dict_get(b"EF").is_some()
+                && (val.dict_get(b"F").is_some() || val.dict_get(b"UF").is_some());
+            usize::from(one) + entries.iter().map(|(_, v)| files(v)).sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
 pub(super) fn is_script(val: &PdfVal) -> bool {
     matches!(val, PdfVal::Dict(_)) && is(val, b"S", b"JavaScript")
 }
@@ -199,7 +263,7 @@ pub(super) fn is_script(val: &PdfVal) -> bool {
 pub(super) fn scrub(val: &mut PdfVal, places: &Places<'_>) -> bool {
     if let PdfVal::Array(items) = val {
         let before = items.len();
-        items.retain(|v| !is_script(v));
+        items.retain(|v| !is_script(v) && !places.is_attached(v));
         let mut changed = items.len() != before;
         for item in items {
             changed |= scrub(item, places);
@@ -211,7 +275,23 @@ pub(super) fn scrub(val: &mut PdfVal, places: &Places<'_>) -> bool {
     let shown = [b"Title".as_slice(), b"Rect", b"Subtype"]
         .iter()
         .any(|k| val.dict_get(k).is_some());
-    let PdfVal::Dict(entries) = val else {
+    // A list of fonts or pictures can use any name.
+    let typed = [
+        b"Type".as_slice(),
+        b"Subtype",
+        b"BBox",
+        b"Width",
+        b"Parent",
+        b"Contents",
+        b"PatternType",
+    ]
+    .iter()
+    .any(|k| val.dict_get(k).is_some());
+    let file = [b"F".as_slice(), b"UF", b"Type"]
+        .iter()
+        .any(|k| val.dict_get(k).is_some());
+    let files = places.keep.attachments;
+    let (PdfVal::Dict(entries) | PdfVal::Stream { dict: entries, .. }) = val else {
         return false;
     };
     let before = entries.len();
@@ -220,6 +300,11 @@ pub(super) fn scrub(val: &mut PdfVal, places: &Places<'_>) -> bool {
         b"AA" => !places.is_dict_of(val, &EVENTS),
         b"StructParent" | b"StructParents" => !matches!(val, PdfVal::Int(_)),
         b"SE" => !shown,
+        // Notes and small pictures that other apps left there. They can repeat all of it.
+        b"PieceInfo" => false,
+        b"Metadata" | b"Thumb" | b"LastModified" | b"OPI" | b"Alternates" | b"Ref" => !typed,
+        b"EF" | b"RF" => files || !file,
+        b"AF" => files || !typed,
         b"SD" => !goes,
         b"JS" => !plays,
         b"D" | b"Dest" if goes || shown && key == b"Dest" => match places.named(val) {
@@ -245,6 +330,11 @@ mod tests {
     use super::*;
     use crate::Document;
 
+    const KEEP: Keep = Keep {
+        outline: false,
+        attachments: false,
+    };
+
     fn dict(entries: &[(&[u8], PdfVal)]) -> PdfVal {
         PdfVal::Dict(
             entries
@@ -261,7 +351,7 @@ mod tests {
                       3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>\nendobj\n\
                       trailer << /Root 1 0 R >>\n";
         let doc = Document::open(bytes.to_vec(), Limits::standalone()).unwrap();
-        let places = Places::read(doc.raw_pdf().xref(), Limits::standalone()).unwrap();
+        let places = Places::read(doc.raw_pdf().xref(), KEEP, Limits::standalone()).unwrap();
         let script = dict(&[
             (b"S", PdfVal::name(b"JavaScript")),
             (b"JS", PdfVal::Str(b"x".to_vec())),
