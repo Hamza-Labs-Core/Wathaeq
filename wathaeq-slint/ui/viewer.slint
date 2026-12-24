@@ -652,6 +652,12 @@ export component WathaeqViewer inherits Rectangle {
         let place = Typing.place;
         root.pending-link-url = "";
         root.link-from-keys = false;
+        root.return-keys(place);
+        if open { root.confirm-link(url); }
+    }
+
+    // The keys go back from a question to the field with this number, or to the page.
+    public function return-keys(place: int) {
         // For a field that is no longer there.
         keys.focus();
         if place == 3 {
@@ -660,7 +666,6 @@ export component WathaeqViewer inherits Rectangle {
         } else if place != 0 {
             Typing.give-back(place);
         }
-        if open { root.confirm-link(url); }
     }
 
     // Never forcibly steal focus from an active inline LineEdit (moving focus in Slint clears
@@ -945,7 +950,7 @@ export component WathaeqViewer inherits Rectangle {
         width: 100%;
         height: 100%;
         changed has-focus => {
-            if self.has-focus && root.pending-link-url == "" { Typing.place = 0; }
+            if self.has-focus && root.pending-link-url == "" && !Typing.asking { Typing.place = 0; }
         }
         key-released(e) => {
             root.shift-held = e.modifiers.shift;

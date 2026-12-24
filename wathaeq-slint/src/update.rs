@@ -11,7 +11,7 @@
 
 use crate::{
     tabs::NextTab, CloseAnswer, CloseQuestion, Markup, PageLayout, PageView, TabSet, Tabs,
-    UpdatePhase, ViewerWindow,
+    Typing, UpdatePhase, ViewerWindow,
 };
 use maktab_kit::update::{
     awake, clock, decode_hex, default_install_dir,
@@ -1056,16 +1056,17 @@ impl UpdateRuntime {
         }
         // The answer is about the update, also when closing the tab had asked before.
         ui.global::<Tabs>().set_closing_tab(false);
+        let asks = !question.get_open() || !question.get_updating();
         question.set_updating(true);
         question.set_warning(ui.invoke_save_warning());
         question.set_unapplied(!changes);
         if let Some(tabs) = &tabs {
-            if !question.get_open() {
+            if asks {
                 question.invoke_count(tabs.left_to_ask(true));
             }
         }
-        if !question.get_open() {
-            question.set_open(true);
+        if asks {
+            question.invoke_show();
             crate::close::raise(&ui);
         }
     }
@@ -1081,6 +1082,8 @@ impl UpdateRuntime {
         match answer {
             CloseAnswer::Discard => match self.tabs() {
                 Some(tabs) => {
+                    // The field that was typed in is of the file that is let go.
+                    ui.global::<Typing>().set_place(0);
                     ui.global::<CloseQuestion>().set_open(false);
                     tabs.let_go();
                     self.consider();
@@ -1091,7 +1094,7 @@ impl UpdateRuntime {
                 self.refuse_update();
                 // Leaving a field would drop letters that are still being composed.
                 if !ui.get_inline_editor_focused() {
-                    ui.invoke_focus_viewer();
+                    ui.invoke_give_keys_back();
                 }
             }
             CloseAnswer::Save => {
@@ -1102,8 +1105,9 @@ impl UpdateRuntime {
                 if !saved || ui.get_dirty() {
                     // Not saved. The window stays, with the reason shown.
                     self.refuse_update();
-                    ui.invoke_focus_viewer();
+                    ui.invoke_give_keys_back();
                 } else {
+                    ui.global::<Typing>().set_place(0);
                     self.consider();
                 }
             }

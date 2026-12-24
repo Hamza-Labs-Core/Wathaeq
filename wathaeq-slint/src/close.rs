@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Asks before a window with unsaved changes closes, by hand or for an update.
 
-use crate::{CloseAnswer, CloseQuestion, Markup, Tabs, ViewerWindow};
+use crate::{CloseAnswer, CloseQuestion, Markup, Tabs, Typing, ViewerWindow};
 use maktab_kit::window::{close_popups, request_close};
 use slint::{CloseRequestResponse, ComponentHandle, Weak};
 use std::cell::Cell;
@@ -49,6 +49,7 @@ impl CloseGuard {
             window: ui.as_weak(),
             discard: Cell::new(false),
         });
+        maktab_kit::install_unsaved! { ui: ui, types: crate }
         let answers = Rc::clone(&guard);
         ui.global::<CloseQuestion>()
             .on_answer(move |answer| answers.answer(answer));
@@ -106,7 +107,7 @@ impl CloseGuard {
         } else {
             question.invoke_count(tabs.invoke_left_to_ask());
         }
-        question.set_open(true);
+        question.invoke_show();
     }
 
     pub(crate) fn answer(&self, answer: CloseAnswer) {
@@ -125,9 +126,11 @@ impl CloseGuard {
             CloseAnswer::Cancel => {
                 question.set_total(0);
                 tabs.invoke_stay();
-                ui.invoke_focus_viewer();
+                ui.invoke_give_keys_back();
             }
             CloseAnswer::Discard if tabs.get_available() => {
+                // The field that was typed in goes with its file.
+                ui.global::<Typing>().set_place(0);
                 tabs.invoke_drop_current();
                 if one_tab {
                     ui.invoke_focus_viewer();
@@ -145,6 +148,7 @@ impl CloseGuard {
                 // Saving clears the changes only once the file is on disk. Until then the
                 // window stays, with the reason shown.
                 if saved && !ui.get_dirty() {
+                    ui.global::<Typing>().set_place(0);
                     if one_tab {
                         tabs.invoke_drop_current();
                         ui.invoke_focus_viewer();
@@ -154,7 +158,7 @@ impl CloseGuard {
                 } else {
                     question.set_total(0);
                     tabs.invoke_stay();
-                    ui.invoke_focus_viewer();
+                    ui.invoke_give_keys_back();
                 }
             }
         }

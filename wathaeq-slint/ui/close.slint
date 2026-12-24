@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-// The question asked before a window with unsaved changes closes, by hand or for an update.
+// The question asked before a window or a tab with unsaved changes closes, by hand or for an
+// update. The window shows it with the dialog of the kit. Before an update, what saving would
+// leave out has a question of its own in a bar.
 
 import { Tokens, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
 import { Tabs } from "tabs.slint";
@@ -18,32 +20,22 @@ export global CloseQuestion {
     // one. No more than one: nothing is counted.
     in-out property <int> total;
     in-out property <int> left;
-    out property <string> place: root.total < 2 ? ""
-        : (root.total - root.left + 1) + (Tokens.rtl ? " من " : " of ") + root.total;
+    out property <int> number: root.total - root.left + 1;
     callback answer(CloseAnswer);
     // Show the question about the file that is showing.
     callback ask();
-    // The file that is showing, which the question is about. Set apart from the sentence, so its
-    // own direction cannot reorder it.
-    property <string> file: Tabs.available && Tabs.current >= 0
-        ? "\u{2068}" + Tabs.items[Tabs.current].title + "\u{2069}" : "";
-    out property <string> text: root.unapplied
-        ? (Tokens.rtl ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد. هل تريد التحديث على أي حال؟"
-                      : "Some files or text are not in the document yet. Update anyway?")
-        : (root.updating && root.file != ""
-            ? (Tokens.rtl ? "هل تريد حفظ تغييراتك في «" + root.file + "» قبل التحديث؟"
-                          : "Save your changes to “" + root.file + "” before updating?")
-            : root.updating
-            ? (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
-            : root.file != "" && Tabs.closing-tab
-            ? (Tokens.rtl ? "هل تريد حفظ تغييراتك في «" + root.file + "» قبل إغلاق التبويب؟"
-                          : "Save your changes to “" + root.file + "” before closing the tab?")
-            : root.file != ""
-            ? (Tokens.rtl ? "هل تريد حفظ تغييراتك في «" + root.file + "» قبل الإغلاق؟"
-                          : "Save your changes to “" + root.file + "” before closing?")
-            : (Tokens.rtl ? "هل تريد حفظ تغييراتك قبل الإغلاق؟" : "Save your changes before closing?"))
-        + (self.warning == "" ? "" : " " + self.warning)
-        + (self.place == "" ? "" : " (" + self.place + ")");
+    // Counts up each time the question is asked, also when it was open already.
+    out property <int> asked;
+    public function show() {
+        root.open = true;
+        root.asked += 1;
+    }
+    // The name of the file that is showing, which the question is about.
+    out property <string> file: Tabs.available && Tabs.current >= 0 ? Tabs.items[Tabs.current].title : "";
+    // The question about what is not in the document yet.
+    out property <string> text: Tokens.rtl
+        ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد. هل تريد التحديث على أي حال؟"
+        : "Some files or text are not in the document yet. Update anyway?";
     // The next question is about the current file, and `left` files are to be asked about.
     public function count(left: int) {
         root.left = left;
@@ -55,9 +47,10 @@ export component CloseBar inherits Rectangle {
     // Someone is typing in a field: taking the focus would drop letters not yet accepted.
     in property <bool> typing;
 
-    height: !CloseQuestion.open ? 0px : CloseQuestion.warning == "" ? 42px : 58px;
+    private property <bool> shown: CloseQuestion.open && CloseQuestion.unapplied;
+    height: root.shown ? 42px : 0px;
     clip: true;
-    if CloseQuestion.open: FocusScope {
+    if root.shown: FocusScope {
         width: 100%;
         height: 100%;
         focus-on-click: false;
@@ -109,26 +102,13 @@ export component CloseBar inherits Rectangle {
             }
             first := IconLabelButton {
                 primary: true;
-                icon: CloseQuestion.unapplied ? EditIcons.undo : AppIcons.save;
-                label: CloseQuestion.unapplied
-                    ? (Tokens.rtl ? "العودة إلى المستند" : "Go back")
-                    : (Tokens.rtl ? "حفظ" : "Save");
-                clicked => {
-                    CloseQuestion.answer(CloseQuestion.unapplied ? CloseAnswer.cancel : CloseAnswer.save);
-                }
-            }
-            // Save, Keep editing, Discard changes: the same in every Maktab app.
-            if !CloseQuestion.unapplied: IconLabelButton {
-                icon: AppIcons.close;
-                label: CloseQuestion.updating ? (Tokens.rtl ? "إلغاء التحديث" : "Cancel update")
-                    : (Tokens.rtl ? "متابعة التحرير" : "Keep editing");
+                icon: EditIcons.undo;
+                label: Tokens.rtl ? "العودة إلى المستند" : "Go back";
                 clicked => { CloseQuestion.answer(CloseAnswer.cancel); }
             }
             IconLabelButton {
-                icon: CloseQuestion.unapplied ? AppIcons.import : EditIcons.delete;
-                label: CloseQuestion.unapplied
-                    ? (Tokens.rtl ? "التحديث على أي حال" : "Update anyway")
-                    : (Tokens.rtl ? "تجاهل التغييرات" : "Discard changes");
+                icon: AppIcons.import;
+                label: Tokens.rtl ? "التحديث على أي حال" : "Update anyway";
                 clicked => { CloseQuestion.answer(CloseAnswer.discard); }
             }
         }

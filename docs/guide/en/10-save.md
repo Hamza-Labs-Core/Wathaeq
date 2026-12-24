@@ -56,13 +56,13 @@ Otherwise **Save** shows an error, in English, until you agree to a copy without
 
 ## Close the file
 
-With unsaved changes, a bar asks **Save your changes to “name.pdf” before closing?** with the name of your file.
+With unsaved changes, Wathaeq asks **Save changes to “name.pdf” before closing?** with the name of your file.
 
 - **Save** saves the document, then closes the window. If the save does not work, the window stays open and shows the reason.
 - **Keep editing**, or <kbd>Esc</kbd>, keeps the window open.
 - **Discard changes** closes the window without saving.
 
-When you close a tab with unsaved changes, the same bar asks about its file. Only the tab closes.
+When you close a tab with unsaved changes, the same question asks about its file. Only the tab closes.
 
 On a Mac, <kbd>Cmd+Q</kbd> asks the same question. Quitting from the Dock, or shutting down the Mac, does not ask: save first.
 

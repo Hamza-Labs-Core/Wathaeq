@@ -3,7 +3,10 @@
 mod common;
 
 use common::{click, find, on_ui_thread, picture, sample_book, sample_form, settle, wait_until};
-use slint::{platform::WindowEvent, ComponentHandle, Model};
+use slint::{
+    platform::{Key, WindowEvent},
+    ComponentHandle, Model,
+};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -187,8 +190,8 @@ fn closing_the_window_asks_about_every_changed_file() {
         settle(ui.window());
         assert_eq!(ui.get_doc_title(), "a.pdf");
         let question = ui.global::<CloseQuestion>();
-        assert_eq!(question.get_place(), "1 of 2");
-        assert!(question.get_text().contains("(1 of 2)"));
+        assert_eq!((question.get_number(), question.get_total()), (1, 2));
+        assert!(find(ui.window(), "1 of 2").is_some());
         answer(&ui, CloseAnswer::Cancel);
         assert!(ui.window().is_visible());
         assert_eq!((filled(&ui).as_str(), titles(&ui).len()), ("Amal", 3));
@@ -201,7 +204,8 @@ fn closing_the_window_asks_about_every_changed_file() {
         });
         assert!(ui.window().is_visible());
         assert_eq!(ui.get_doc_title(), "b.pdf");
-        assert_eq!(ui.global::<CloseQuestion>().get_place(), "2 of 2");
+        settle(ui.window());
+        assert!(find(ui.window(), "2 of 2").is_some());
         answer(&ui, CloseAnswer::Discard);
         wait_until("closed window", || !ui.window().is_visible());
         let saved = saved.borrow();
@@ -229,7 +233,7 @@ fn a_changed_tab_asks_before_it_closes() {
         click(ui.window(), "Close a.pdf");
         settle(ui.window());
         assert_eq!(ui.get_doc_title(), "a.pdf");
-        let asked = ui.global::<CloseQuestion>().get_text();
+        let asked = ui.get_close_question();
         assert!(asked.contains("before closing the tab?"), "{asked}");
         answer(&ui, CloseAnswer::Cancel);
         assert_eq!(titles(&ui), ["a.pdf", "b.pdf"]);
@@ -470,6 +474,45 @@ fn the_close_question_never_answers_for_another_tab() {
     });
 }
 
+/// Closes the first tab, whose changes are not saved, and looks at the question.
+fn ask_about(ui: &ViewerWindow, tabs: &TabSet, asked: &str) {
+    tabs.close(0);
+    settle(ui.window());
+    assert!(ui.get_unsaved_open());
+    assert!(find(ui.window(), asked).is_some(), "no question {asked:?}");
+}
+
+/// Keep editing goes back to what was typed in, also when the value there is refused.
+#[test]
+fn the_question_names_the_file_and_gives_the_keys_back() {
+    on_ui_thread(|| {
+        let folder = Folder::new("names");
+        let long = format!("{}2026.pdf", "a very long name of a contract ".repeat(3));
+        for name in [long.as_str(), "عقد 2026 (final).pdf"] {
+            let (ui, tabs, saved, _) = common::tabbed(false);
+            tabs.open(folder.form(name));
+            settle(ui.window());
+            fill(&ui, "Ama");
+            settle(ui.window());
+            let short = maktab_kit::names::short(name);
+            assert!(short.ends_with(".pdf"));
+            let asked =
+                format!("Save changes to “\u{2068}{short}\u{2069}” before closing the tab?");
+            ask_about(&ui, &tabs, &asked);
+            common::key(ui.window(), Key::Escape);
+            settle(ui.window());
+            assert!(!ui.get_unsaved_open() && titles(&ui).len() == 1);
+            common::type_text(ui.window(), "l");
+            ask_about(&ui, &tabs, &asked);
+            common::key(ui.window(), Key::Return);
+            settle(ui.window());
+            assert!(titles(&ui).is_empty());
+            assert_eq!(name_in(&saved.borrow()[0].1), "Amal");
+            let _ = ui.hide();
+        }
+    });
+}
+
 /// The place of the tab changes while its question is open. The answer is still about its file.
 #[test]
 fn an_answer_reaches_its_own_file_after_a_tab_before_it_went() {
@@ -485,12 +528,12 @@ fn an_answer_reaches_its_own_file_after_a_tab_before_it_went() {
         tabs.close(1);
         settle(ui.window());
         let question = ui.global::<CloseQuestion>();
-        assert!(question.get_text().contains("b.pdf"));
+        assert!(ui.get_close_question().contains("b.pdf"));
         // One tab is asked about alone.
-        assert_eq!(question.get_place(), "");
+        assert_eq!(question.get_total(), 0);
         tabs.close(0);
         settle(ui.window());
-        assert!(question.get_open() && question.get_text().contains("b.pdf"));
+        assert!(question.get_open() && ui.get_close_question().contains("b.pdf"));
         answer(&ui, CloseAnswer::Discard);
         assert_eq!(titles(&ui), ["c.pdf"]);
         assert!(items(&ui)[0].unsaved);
@@ -555,11 +598,8 @@ fn closing_the_window_takes_over_the_question_of_a_tab() {
         settle(ui.window());
         let question = ui.global::<CloseQuestion>();
         assert!(question.get_open() && ui.global::<Tabs>().get_closing_tab());
-        assert!(
-            question.get_text().contains("form.pdf"),
-            "{}",
-            question.get_text()
-        );
+        let asked = ui.get_close_question();
+        assert!(asked.contains("form.pdf"), "{asked}");
 
         ui.window().dispatch_event(WindowEvent::CloseRequested);
         settle(ui.window());

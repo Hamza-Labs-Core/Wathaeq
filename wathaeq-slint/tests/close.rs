@@ -209,12 +209,21 @@ fn close(ui: &ViewerWindow) {
 fn asking(ui: &ViewerWindow) -> bool {
     let open = ui.global::<CloseQuestion>().get_open();
     let text = if ui.get_rtl() {
-        "هل تريد حفظ تغييراتك قبل الإغلاق؟"
+        "أتريد حفظ التغييرات قبل الإغلاق؟"
     } else {
         "Save your changes before closing?"
     };
     assert_eq!(find(ui.window(), text).is_some(), open);
     open
+}
+
+/// The question does not take the pointer at first, so that a double-click answers nothing.
+fn wait_for_the_pointer() {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(700) {
+        pump();
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn gone(ui: &ViewerWindow) {
@@ -301,6 +310,11 @@ fn discard_closes_without_writing() {
             ui.invoke_organize_insert_blank();
             close(&ui);
             assert!(asking(&ui));
+            // The second click of a double-click.
+            click(ui.window(), answer);
+            pump();
+            assert!(asking(&ui) && ui.window().is_visible());
+            wait_for_the_pointer();
             click(ui.window(), answer);
             gone(&ui);
             assert!(disk.files.borrow().is_empty());
@@ -324,6 +338,7 @@ fn keep_editing_keeps_the_window_and_the_changes() {
                 if with_key {
                     key(ui.window(), Key::Escape);
                 } else {
+                    wait_for_the_pointer();
                     click(ui.window(), answer);
                 }
                 pump();
@@ -389,6 +404,26 @@ fn the_question_goes_away_when_nothing_is_left_to_save() {
         assert!(ui.window().is_visible());
         close(&ui);
         assert!(!ui.window().is_visible());
+    });
+}
+
+#[test]
+fn the_language_can_change_while_the_question_is_open() {
+    on_ui_thread(|| {
+        let (ui, disk) = window(false);
+        ui.invoke_organize_insert_blank();
+        close(&ui);
+        assert!(asking(&ui));
+        ui.set_rtl(true);
+        pump();
+        assert!(asking(&ui));
+        // The keyboard is still in the question, and on Keep editing now.
+        key(ui.window(), Key::Tab);
+        key(ui.window(), Key::Return);
+        pump();
+        assert!(!asking(&ui) && ui.window().is_visible());
+        assert!(ui.get_dirty() && disk.files.borrow().is_empty());
+        ui.hide().unwrap();
     });
 }
 
