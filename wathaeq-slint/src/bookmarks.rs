@@ -15,6 +15,9 @@ use wathaeq_core::{BookmarkMove, EditSession, Error, Rect, Result};
 /// A title made from selected text ends at the last word that fits.
 const FROM_TEXT: usize = 100;
 
+/// The name of a new title, its page, and the place on that page if it is known.
+type NewTitle = (String, usize, Option<(f32, f32)>);
+
 impl Session {
     /// The titles at `index` and under it.
     fn branch(&self, index: usize) -> Option<Range<usize>> {
@@ -64,7 +67,7 @@ impl Session {
     }
 
     /// The name, page and place of a title for the selected text.
-    fn from_selection(&self) -> Option<(String, usize, Option<(f32, f32)>)> {
+    fn title_of_selection(&self) -> Option<NewTitle> {
         let text = self.selected_text()?;
         let mut name = String::new();
         for word in text.split_whitespace() {
@@ -189,7 +192,7 @@ pub(crate) fn bind(
         win.global::<Bookmarks>().invoke_settle(true);
         let (name, page, at) = {
             let s = p.state.borrow();
-            s.from_selection().unwrap_or_else(|| {
+            s.title_of_selection().unwrap_or_else(|| {
                 let page = usize::try_from(page).unwrap_or(0);
                 let name = if win.get_rtl() { "صفحة" } else { "Page" };
                 let at = s.doc.page_info(page).ok().and_then(|info| {
