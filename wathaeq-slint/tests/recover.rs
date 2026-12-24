@@ -68,8 +68,16 @@ impl Folder {
 
     /// A window that stops with this text in the form and not saved.
     fn stopped(&self, path: &Path, text: &str) {
-        let (ui, tabs, _) = self.window(false, &[path]);
-        fill(&ui, text);
+        self.all_stopped(&[path], text);
+    }
+
+    fn all_stopped(&self, paths: &[&Path], text: &str) {
+        let (ui, tabs, _) = self.window(false, paths);
+        for i in 0..paths.len() {
+            tabs.select(i);
+            settle(ui.window());
+            fill(&ui, text);
+        }
         tabs.keep_now();
         tabs.stop_at_once();
         ui.hide().unwrap();
@@ -359,6 +367,58 @@ fn a_copy_that_failed_is_made_later_and_the_person_hears_of_it() {
 }
 
 #[test]
+fn a_failed_copy_is_tried_again_by_itself() {
+    on_ui_thread(|| {
+        let folder = Folder::new("by-itself");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        let own = std::fs::read_dir(folder.unsaved()).unwrap().flatten();
+        let own = own.map(|f| f.path()).find(|p| p.is_dir()).unwrap();
+        std::fs::remove_dir(&own).unwrap();
+        fill(&ui, "Mona");
+        tabs.keep_now();
+        // Let the writer fail and the window hear of it.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        wait_until("the failure", || std::time::Instant::now() > until);
+        std::fs::create_dir(&own).unwrap();
+        // Nobody calls keep_now from here on.
+        wait_until("a copy", || folder.copies().len() == 1);
+        ui.invoke_organize_undo();
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn a_file_that_fails_does_not_hold_up_the_others() {
+    on_ui_thread(|| {
+        let folder = Folder::new("others");
+        let (one, two) = (folder.form("a.pdf"), folder.form("b.pdf"));
+        let (ui, tabs, _) = folder.window(false, &[&one, &two]);
+        let own = std::fs::read_dir(folder.unsaved()).unwrap().flatten();
+        let own = own.map(|f| f.path()).find(|p| p.is_dir()).unwrap();
+        // The first copy cannot take its place, whatever is tried.
+        std::fs::create_dir(own.join("1.unsaved")).unwrap();
+        tabs.select(0);
+        settle(ui.window());
+        fill(&ui, "Mona");
+        wait_until("a word about it", || {
+            tabs.keep_now();
+            ui.get_error_text().contains("can't keep a copy")
+        });
+        // The next try for the first file is far away by now.
+        tabs.select(1);
+        settle(ui.window());
+        fill(&ui, "Sami");
+        wait_until("the copy of the other file", || {
+            own.join("2.unsaved").is_file()
+        });
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
 fn a_copy_without_the_latest_changes_says_so() {
     on_ui_thread(|| {
         let folder = Folder::new("late");
@@ -383,6 +443,19 @@ fn a_copy_without_the_latest_changes_says_so() {
         tabs.keep_now();
         wait_until("a word about it", || {
             ui.get_error_text().contains("another file with a password")
+        });
+        let late = folder.copies()[0].with_extension("late");
+        assert!(late.exists());
+        // Without those pages the copy lacks nothing, until they are there again.
+        ui.invoke_organize_undo();
+        settle(ui.window());
+        tabs.keep_now();
+        wait_until("a whole copy", || !late.exists());
+        ui.invoke_organize_redo();
+        settle(ui.window());
+        wait_until("a copy that lacks something", || {
+            tabs.keep_now();
+            late.exists()
         });
         tabs.stop_at_once();
         ui.hide().unwrap();
@@ -431,7 +504,46 @@ fn a_copy_that_cannot_be_read_is_offered_once_and_stays() {
     });
 }
 
-/// `retina-{ar,en}-recover-{dark,light}.png`, made on CI beside the other pictures.
+#[test]
+fn what_cannot_be_read_stays_when_the_rest_comes_back() {
+    on_ui_thread(|| {
+        let folder = Folder::new("rest");
+        let (one, two) = (folder.form("a.pdf"), folder.form("b.pdf"));
+        folder.all_stopped(&[&one, &two], "Mona");
+        let mut copies = folder.copies();
+        copies.sort();
+        assert_eq!(copies.len(), 2);
+        let good = std::fs::read(&copies[0]).unwrap();
+        std::fs::write(&copies[1], b"wathaeq-unsaved from another time").unwrap();
+        // The first one cannot be opened for another reason.
+        std::fs::remove_file(&copies[0]).unwrap();
+        std::fs::create_dir(&copies[0]).unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[]);
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        let text = ui.get_error_text();
+        assert!(
+            text.contains("won't offer it again") && text.contains("offers it again"),
+            "{text}"
+        );
+        tabs.finish();
+        ui.hide().unwrap();
+        std::fs::remove_dir(&copies[0]).unwrap();
+        std::fs::write(&copies[0], good).unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[]);
+        assert_eq!(ui.global::<Recover>().get_count(), 1);
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert_eq!(place(&ui).1, "Mona");
+        tabs.finish();
+        ui.hide().unwrap();
+        assert!(copies[1].with_extension("unreadable").exists());
+    });
+}
+
+/// `retina-{ar,en}-recover-{dark,light}.png` and `-recover-three-`, made on CI beside the other pictures.
 #[test]
 #[ignore = "writes pictures to WATHAEQ_SHOTS"]
 fn screenshots() {
@@ -452,6 +564,42 @@ fn screenshots() {
                 ui.set_dark(dark);
                 paper.set_choice(if dark { 1 } else { -1 });
                 picture(&ui, &dir.join(format!("retina-{lang}-recover-{theme}.png")));
+            }
+            tabs.finish();
+
+            // Names that need more than one line.
+            let folder = Folder::new(&format!("shot-three-{lang}"));
+            let names = if rtl {
+                [
+                    "عقد إيجار مكتب الشركة في برج الخليج الطابق الثاني عشر 2026.pdf",
+                    "محضر اجتماع مجلس الإدارة مع ملاحظات الأعضاء.pdf",
+                    "طلب تجديد رخصة النشاط التجاري والمرفقات.pdf",
+                ]
+            } else {
+                [
+                    "Office lease agreement, Gulf Tower, twelfth floor, 2026.pdf",
+                    "Minutes of the board meeting with the members' notes.pdf",
+                    "Application to renew the trade licence, with attachments.pdf",
+                ]
+            };
+            let paths = names.map(|name| folder.form(name));
+            let all: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+            folder.all_stopped(&all, "Mona");
+            let (ui, tabs, _) = folder.window(rtl, &all[..1]);
+            let paper = ui.global::<wathaeq_slint::PageView>();
+            paper.on_remember(|_| {});
+            let drop = if rtl {
+                "عدم الاحتفاظ بها"
+            } else {
+                "Don't keep them"
+            };
+            click(ui.window(), drop);
+            settle(ui.window());
+            for (theme, dark) in [("dark", true), ("light", false)] {
+                ui.set_dark(dark);
+                paper.set_choice(if dark { 1 } else { -1 });
+                let name = format!("retina-{lang}-recover-three-{theme}.png");
+                picture(&ui, &dir.join(name));
             }
             tabs.finish();
         }

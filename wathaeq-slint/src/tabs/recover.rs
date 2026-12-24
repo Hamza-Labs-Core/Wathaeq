@@ -9,12 +9,10 @@ use super::{Held, Tab, TabSet};
 use crate::{Recover, RecoverAnswer, Session, ViewerWindow};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -30,6 +28,10 @@ const LISTEN: Duration = Duration::from_millis(500);
 
 /// At least a second for every this many bytes, so that a large file does not wear out the disk.
 const BYTES_A_SECOND: u64 = 4 << 20;
+/// The longest wait before a copy that failed is tried again.
+const MOST: Duration = Duration::from_secs(180);
+/// How many files the question names.
+const NAMES: usize = 8;
 /// How often a copy may fail before the person hears of it. Once can be a virus scanner.
 const TELL: u32 = 2;
 
@@ -39,11 +41,14 @@ pub(super) struct Kept {
     number: u64,
     /// What the document was when the copy that is there was made.
     copy: Option<State>,
-    /// What it was in the copies that are being made, the oldest first.
-    sent: VecDeque<State>,
+    /// What it was in the copy that is being made. There is only one at a time, so that a copy
+    /// which is not needed any more is deleted soon.
+    sent: Option<State>,
     /// What it was when no copy was allowed.
     refused: Option<State>,
     failures: u32,
+    /// The next copy is not made before.
+    next: Option<Instant>,
 }
 
 impl Kept {
@@ -57,13 +62,44 @@ impl Kept {
 
     /// There is nothing to do about this state.
     fn has(&self, state: &State) -> bool {
-        match self.sent.back() {
-            Some(sent) => sent == state,
-            None => [&self.copy, &self.refused]
-                .into_iter()
-                .any(|known| known.as_ref() == Some(state)),
-        }
+        // A copy that was marked as lacking later changes is made again when those are undone.
+        self.refused.as_ref() == Some(state)
+            || self.copy.as_ref() == Some(state) && self.refused.is_none()
     }
+}
+
+/// A copy of what the tab holds now has to be made, and none is on its way.
+fn needs(tab: &Tab) -> bool {
+    let Held::Open(open) = &tab.held else {
+        return false;
+    };
+    let Ok(session) = open.state.try_borrow() else {
+        return false;
+    };
+    session.edit.is_dirty()
+        && tab
+            .kept
+            .as_ref()
+            .is_none_or(|k| k.sent.is_none() && !k.has(&state(&session)))
+}
+
+/// How long to wait before the next copy of a tab.
+fn wait(tab: &Tab) -> Duration {
+    let next = tab.kept.as_ref().and_then(|k| k.next);
+    next.map_or(SOON, |at| {
+        SOON.max(at.saturating_duration_since(Instant::now()))
+    })
+}
+
+/// Which tabs with changes get a copy.
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    /// Those that waited long enough.
+    Due,
+    /// All that have none on its way.
+    All,
+    /// All, because nobody asks again.
+    Last,
 }
 
 /// What became of a copy.
@@ -80,6 +116,9 @@ type State = (u64, Option<Protection>);
 fn state(session: &Session) -> State {
     (session.edit.revision(), session.edit.protection().cloned())
 }
+
+/// The number of a copy, what became of it, and how long to wait before the next one.
+type Report = (u64, Outcome, Duration);
 
 enum Job {
     Keep {
@@ -98,10 +137,10 @@ pub(super) struct Store {
     jobs: Option<mpsc::Sender<Job>>,
     writer: Option<JoinHandle<()>>,
     next: Cell<u64>,
-    /// How long to wait after the last copy, in milliseconds.
-    rest: Arc<AtomicU64>,
-    done: Arc<Mutex<Vec<(u64, Outcome)>>>,
+    done: Arc<Mutex<Vec<Report>>>,
     timer: Timer,
+    /// When the timer ends.
+    due: Cell<Option<Instant>>,
     /// Runs while copies are being made, to hear what became of them.
     listen: Timer,
     /// The session was in use when it changed, so it is looked at right after.
@@ -217,12 +256,7 @@ fn keep(copy: &Path, session: &EditSession, lock: Option<&Protection>, source: &
     }
 }
 
-fn work(
-    folder: &Path,
-    jobs: &mpsc::Receiver<Job>,
-    rest: &AtomicU64,
-    done: &Mutex<Vec<(u64, Outcome)>>,
-) {
+fn work(folder: &Path, jobs: &mpsc::Receiver<Job>, done: &Mutex<Vec<Report>>) {
     while let Ok(job) = jobs.recv() {
         match job {
             Job::Forget(number) => forget(&copy_of(folder, number)),
@@ -240,11 +274,11 @@ fn work(
                 let size = fs::metadata(&copy).map_or(0, |file| file.len());
                 let took = start.elapsed() * SHARE;
                 let pause = took.max(Duration::from_secs(size / BYTES_A_SECOND));
-                let pause = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX);
-                rest.store(pause, Ordering::Relaxed);
-                done.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((number, outcome.unwrap_or(Outcome::Failed)));
+                done.lock().unwrap_or_else(PoisonError::into_inner).push((
+                    number,
+                    outcome.unwrap_or(Outcome::Failed),
+                    pause,
+                ));
             }
         }
     }
@@ -261,20 +295,20 @@ impl Store {
         let lock = hold(&folder)?;
         make_private(&folder)?;
         let (jobs, todo) = mpsc::channel();
-        let (rest, done) = (Arc::new(AtomicU64::new(0)), Arc::default());
-        let (at, time, tell) = (folder.clone(), Arc::clone(&rest), Arc::clone(&done));
+        let done = Arc::default();
+        let (at, tell) = (folder.clone(), Arc::clone(&done));
         let writer = std::thread::Builder::new()
             .name("wathaeq-unsaved".into())
-            .spawn(move || work(&at, &todo, &time, &tell))?;
+            .spawn(move || work(&at, &todo, &tell))?;
         Ok(Self {
             folder,
             lock,
             jobs: Some(jobs),
             writer: Some(writer),
             next: Cell::new(1),
-            rest,
             done,
             timer: Timer::default(),
+            due: Cell::new(None),
             listen: Timer::default(),
             look: Cell::new(false),
         })
@@ -288,10 +322,6 @@ impl Store {
 
     fn number(&self) -> u64 {
         self.next.replace(self.next.get() + 1)
-    }
-
-    fn pause(&self) -> Duration {
-        SOON.max(Duration::from_millis(self.rest.load(Ordering::Relaxed)))
     }
 
     /// Finish what is being written, and leave nothing behind when nothing is kept.
@@ -380,6 +410,11 @@ impl Lost {
         for file in &self.files {
             forget(&file.copy);
         }
+        self.remove_empty();
+    }
+
+    /// The folder can still hold a copy that nobody could read.
+    fn remove_empty(self) {
         if fs::read_dir(&self.folder).is_ok_and(|mut rest| rest.next().is_none()) {
             self.remove();
         }
@@ -429,15 +464,22 @@ impl TabSet {
         let names: Vec<String> = files.iter().map(|f| super::name(&f.source)).collect();
         let ui = win.global::<Recover>();
         ui.set_sure(false);
+        let rtl = win.get_rtl();
         let isolated: Vec<String> = names
             .iter()
+            .take(NAMES)
             .map(|name| format!("\u{2068}{name}\u{2069}"))
             .collect();
-        ui.set_names(
-            isolated
-                .join(if win.get_rtl() { "، " } else { ", " })
-                .into(),
-        );
+        let mut listed = isolated.join(if rtl { "، " } else { ", " });
+        let more = names.len().saturating_sub(NAMES);
+        if more > 0 {
+            listed += &if rtl {
+                format!("، وعدد غيرها {more}")
+            } else {
+                format!(", and {more} more")
+            };
+        }
+        ui.set_names(listed.into());
         ui.set_when(files.first().map_or("", |f| f.when.as_str()).into());
         ui.set_late(files.iter().any(|f| f.late));
         ui.set_count(i32::try_from(names.len()).unwrap_or(i32::MAX));
@@ -468,10 +510,10 @@ impl TabSet {
     fn get_back(self: &Rc<Self>, lost: Vec<Lost>, win: &ViewerWindow) {
         self.drop_question();
         let mut first = None;
-        let mut failed = Vec::new();
+        // Those that cannot be read, and those that are offered again.
+        let (mut unread, mut failed) = (Vec::new(), Vec::new());
         let mut late = false;
         for left in lost {
-            let mut whole = true;
             for file in &left.files {
                 match self.open_copy(&file.copy, &file.source) {
                     Ok(i) => {
@@ -479,15 +521,17 @@ impl TabSet {
                         late |= file.late;
                     }
                     Err(err) => {
-                        whole = false;
                         tracing::warn!(%err, "a copy of unsaved changes cannot be opened");
-                        failed.push(super::name(&file.source));
+                        let names = if file.copy.exists() {
+                            &mut failed
+                        } else {
+                            &mut unread
+                        };
+                        names.push(super::name(&file.source));
                     }
                 }
             }
-            if whole {
-                left.remove();
-            }
+            left.remove_empty();
         }
         if let Some(i) = first {
             self.show(i);
@@ -506,22 +550,13 @@ impl TabSet {
                 .into(),
             );
         }
-        if !failed.is_empty() {
-            let names = failed.join(if win.get_rtl() { "، " } else { ", " });
-            win.set_error_text(
-                if win.get_rtl() {
-                    format!(
-                        "تعذّرت استعادة التغييرات في \u{2068}{names}\u{2069}. \
-                         لم تُحذف النسخة، لكن وثائق لن يعرضها مرة أخرى."
-                    )
-                } else {
-                    format!(
-                        "The changes to \u{2068}{names}\u{2069} can't be brought back. \
-                         The copy is not deleted, but Wathaeq won't offer it again."
-                    )
-                }
-                .into(),
-            );
+        let said: Vec<String> = [(unread, false), (failed, true)]
+            .into_iter()
+            .filter(|(names, _)| !names.is_empty())
+            .map(|(names, again)| not_back(&names, again, win.get_rtl()))
+            .collect();
+        if !said.is_empty() {
+            win.set_error_text(said.join(" ").into());
         }
         self.refresh();
     }
@@ -612,25 +647,31 @@ impl TabSet {
             }
             return;
         }
-        let needs = match &tab.held {
-            Held::Open(open) => {
-                let now = state(&open.state.borrow());
-                tab.kept.as_ref().is_none_or(|k| !k.has(&now))
-            }
-            _ => false,
-        };
-        if needs && !store.timer.running() {
-            self.keep_after(store, store.pause());
+        if needs(tab) {
+            self.keep_after(store, wait(tab));
         }
     }
 
+    /// Look for tabs that need a copy after this time, or before if that was planned already.
     fn keep_after(self: &Rc<Self>, store: &Store, pause: Duration) {
+        let at = Instant::now() + pause;
+        if store.timer.running() && store.due.get().is_some_and(|due| due <= at) {
+            return;
+        }
+        store.due.set(Some(at));
         let set = Rc::downgrade(self);
         store.timer.start(TimerMode::SingleShot, pause, move || {
             if let Some(set) = set.upgrade() {
-                set.keep_now();
+                set.keep(Which::Due);
             }
         });
+    }
+
+    /// Each tab waits for itself, so that one that fails does not hold up the others.
+    fn plan(self: &Rc<Self>, store: &Store, tabs: &[Tab]) {
+        if let Some(pause) = tabs.iter().filter(|tab| needs(tab)).map(wait).min() {
+            self.keep_after(store, pause);
+        }
     }
 
     /// Hear what became of the copies that were being made.
@@ -642,7 +683,8 @@ impl TabSet {
         };
         let done = std::mem::take(&mut *store.done.lock().unwrap_or_else(PoisonError::into_inner));
         let mut told = None;
-        for (number, outcome) in done {
+        let heard = !done.is_empty();
+        for (number, outcome, rest) in done {
             // A tab that is gone does not ask.
             let Some((tab, kept)) = tabs.iter_mut().find_map(|tab| {
                 let kept = tab.kept.as_mut().filter(|k| k.number == number)?;
@@ -650,7 +692,9 @@ impl TabSet {
             }) else {
                 continue;
             };
-            let state = kept.sent.pop_front();
+            let state = kept.sent.take();
+            let now = Instant::now();
+            kept.next = Some(now + rest);
             match outcome {
                 Outcome::Kept => {
                     kept.copy = state;
@@ -668,16 +712,18 @@ impl TabSet {
                     if kept.failures == TELL {
                         told = Some((super::name(tab), false));
                     }
-                    let pause = store.pause() * (1 << kept.failures.min(6));
-                    if !store.timer.running() {
-                        self.keep_after(store, pause);
-                    }
+                    let pause = rest.max(SOON) * (1 << kept.failures.min(6));
+                    kept.next = Some(now + pause.min(MOST));
                 }
             }
         }
-        let waits = |tab: &Tab| tab.kept.as_ref().is_some_and(|k| !k.sent.is_empty());
+        let waits = |tab: &Tab| tab.kept.as_ref().is_some_and(|k| k.sent.is_some());
         if !tabs.iter().any(waits) {
             store.listen.stop();
+        }
+        if heard {
+            // There can be later changes than those in the copy.
+            self.plan(store, &tabs);
         }
         drop(tabs);
         if let (Some((name, locked)), Some(win)) = (told, self.weak.upgrade()) {
@@ -696,10 +742,15 @@ impl TabSet {
 
     /// Make a copy of every tab with changes that have none yet, and drop those not needed.
     pub fn keep_now(self: &Rc<Self>) {
+        self.keep(Which::All);
+    }
+
+    fn keep(self: &Rc<Self>, which: Which) {
         self.listen();
         let store = self.recovery.store.borrow();
         let Some(store) = store.as_ref() else { return };
-        for tab in self.tabs.borrow_mut().iter_mut() {
+        let mut tabs = self.tabs.borrow_mut();
+        for tab in tabs.iter_mut() {
             let Held::Open(open) = &tab.held else {
                 continue;
             };
@@ -711,7 +762,14 @@ impl TabSet {
                 continue;
             }
             let state = state(&session);
-            if tab.kept.as_ref().is_some_and(|k| k.has(&state)) {
+            let now = Instant::now();
+            let done = tab.kept.as_ref().is_some_and(|k| match &k.sent {
+                Some(sent) => which != Which::Last || *sent == state,
+                None => {
+                    k.has(&state) || which == Which::Due && k.next.is_some_and(|next| next > now)
+                }
+            });
+            if done {
                 continue;
             }
             let kept = tab.kept.get_or_insert_with(|| Kept {
@@ -719,7 +777,7 @@ impl TabSet {
                 ..Kept::default()
             });
             let number = kept.number;
-            kept.sent.push_back(state);
+            kept.sent = Some(state);
             store.send(Job::Keep {
                 number,
                 session: Box::new(session.edit.snapshot()),
@@ -735,6 +793,7 @@ impl TabSet {
                 });
             }
         }
+        self.plan(store, &tabs);
     }
 
     /// A copy got its password, so its tab is one with unsaved changes from here on.
@@ -758,7 +817,7 @@ impl TabSet {
     /// The window closed. A file that still has changes was not asked about, as when the person
     /// signs out, so its copy stays for the next time.
     pub fn finish(self: &Rc<Self>) {
-        self.keep_now();
+        self.keep(Which::Last);
         let Some(store) = self.recovery.store.take() else {
             return;
         };
@@ -781,6 +840,29 @@ impl TabSet {
                 let _ = writer.join();
             }
         }
+    }
+}
+
+/// The changes to these files stay in their copies. `again` when those are offered again.
+fn not_back(names: &[String], again: bool, rtl: bool) -> String {
+    let names = names.join(if rtl { "، " } else { ", " });
+    match (again, rtl) {
+        (false, false) => format!(
+            "The changes to \u{2068}{names}\u{2069} can't be brought back. The copy is not \
+             deleted, but Wathaeq won't offer it again."
+        ),
+        (false, true) => format!(
+            "تعذّرت استعادة التغييرات في \u{2068}{names}\u{2069}. لم تُحذف النسخة، لكن وثائق \
+             لن يعرضها مرة أخرى."
+        ),
+        (true, false) => format!(
+            "The changes to \u{2068}{names}\u{2069} can't be brought back now. The copy is not \
+             deleted, and Wathaeq offers it again the next time you open it."
+        ),
+        (true, true) => format!(
+            "تعذّرت استعادة التغييرات في \u{2068}{names}\u{2069} الآن. لم تُحذف النسخة، وسيعرضها \
+             وثائق مرة أخرى عند فتحه."
+        ),
     }
 }
 
