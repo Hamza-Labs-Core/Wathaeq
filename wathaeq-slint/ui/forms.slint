@@ -2,7 +2,7 @@
 // Filling in form fields: the boxes on the page, their lists and calendar, and the bar.
 import { ListView } from "std-widgets.slint";
 import {
-    Tokens, Icon, IconShape, IconButton, AppIcons, EditIcons, NavIcons,
+    Tokens, Icon, IconShape, IconButton, AppIcons, EditIcons, NavIcons, Field,
 } from "@maktab-kit/kit.slint";
 import { Across } from "across.slint";
 import { Typing } from "typing.slint";
@@ -255,7 +255,7 @@ export component FormField inherits Rectangle {
             clip: true;
             private property <length> tools: root.box.date || root.box.kind == 5 ? min(24px, root.height) : 0px;
 
-            input := TextInput {
+            input := Field {
                 x: root.rtl ? tools + 2px : 2px;
                 width: parent.width - tools - 4px;
                 height: parent.height;
@@ -271,10 +271,11 @@ export component FormField inherits Rectangle {
                 color: Tokens.ink;
                 selection-background-color: Tokens.focus;
                 selection-foreground-color: #ffffff;
+                horizontal-alignment: start;
                 accessible-role: text-input;
                 accessible-label: root.spoken;
                 // A full field takes no more letters. Pasted text that is too long is explained.
-                key-pressed(e) => {
+                pressed(e) => {
                     if root.box.limit > 0 && self.text.character-count >= root.box.limit
                         && self.cursor-position-byte-offset == self.anchor-position-byte-offset
                         && !e.modifiers.control && !e.modifiers.meta && Forms.is-letter(e.text) {

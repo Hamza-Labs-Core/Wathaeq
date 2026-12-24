@@ -131,7 +131,7 @@ export component PageBox inherits Rectangle {
                     if Places.unheld() { root.done(); }
                 }
             }
-            key-pressed(e) => {
+            pressed(e) => {
                 if e.text == Key.Return {
                     // Another page can have the same label.
                     let stay = self.text == root.here;

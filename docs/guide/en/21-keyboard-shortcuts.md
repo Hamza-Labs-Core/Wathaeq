@@ -41,6 +41,20 @@ These keys work while the list on the page without a file has the focus.
 | <kbd>Ctrl+F</kbd> | Go to the search field |
 | <kbd>Enter</kbd> | Next match |
 
+## While you write
+
+These keys work in form fields, notes and every other text field.
+
+| Keys | Action |
+| --- | --- |
+| <kbd>←</kbd>, <kbd>→</kbd> | Move one character, to that side |
+| <kbd>Ctrl+←</kbd>, <kbd>Ctrl+→</kbd> | Move one word (<kbd>Option</kbd> on a Mac) |
+| <kbd>Home</kbd>, <kbd>End</kbd> | Go to the start or the end of the line. In Arabic text the start is on the right |
+| <kbd>Shift</kbd> with these keys | Select as you move |
+| <kbd>Ctrl+Backspace</kbd>, <kbd>Ctrl+Delete</kbd> | Delete back to the start of the word, or on to the next one (<kbd>Option</kbd> on a Mac) |
+
+In notes, form fields with several lines and text typed on a page, <kbd>Home</kbd> and <kbd>End</kbd> go to the start or the end of the whole paragraph when it contains Arabic. On a Mac they do so in every language.
+
 ## Highlights and notes
 
 | Keys | Action |

@@ -360,13 +360,30 @@ fn numbers_of_bills_are_no_page_numbers() {
         compare(&strs(old), &strs(new))
     };
     let found = compared(&bills(1041), &bills(1051));
-    assert_eq!(found.changes.len(), 1);
-    let change = &found.changes[0];
-    assert_eq!(
-        (change.old.text.as_str(), change.new.text.as_str()),
-        ("Invoice 1041", "Invoice 1051")
-    );
-    assert_eq!((change.old.spots.len(), change.new.spots.len()), (3, 3));
+    let texts = |found: &Comparison| -> Vec<(String, String)> {
+        let changes = found.changes.iter();
+        let texts = changes.map(|c| (c.old.text.clone(), c.new.text.clone()));
+        texts.collect()
+    };
+    let other = [1041, 1042, 1043].map(|n: usize| (n.to_string(), (n + 10).to_string()));
+    assert_eq!(texts(&found), other);
+    assert!(!found.is_renumbered());
+
+    // One more in between, and the later ones have another number.
+    let bill = |n: usize, what: usize| format!("Invoice {n}\n{}", body(what));
+    let old = [bill(1041, 1), bill(1042, 2), bill(1043, 3)];
+    let new = [bill(1041, 1), bill(1042, 9), bill(1043, 2), bill(1044, 3)];
+    let found = compared(&old, &new);
+    let has = |n: &str| texts(&found).iter().any(|t| t.1.contains(n));
+    assert!(has("1043") && has("1044") && !found.is_renumbered());
+
+    // Written in another way.
+    let numbered = |zeros: &str| -> Vec<String> {
+        let pages = (1..=4).map(|n| format!("{}No. {zeros}{n}", body(n)));
+        pages.collect()
+    };
+    let found = compared(&numbered("00"), &numbered(""));
+    assert_eq!(found.changes.len(), 4);
     assert!(!found.is_renumbered());
     let found = compared(&bills(1041), &bills(1041));
     assert!(found.changes.is_empty() && !found.is_renumbered());
@@ -378,8 +395,8 @@ fn numbers_of_bills_are_no_page_numbers() {
     };
     let arabic = |from: usize| bills(from).iter().map(digits).collect::<Vec<_>>();
     let found = compared(&arabic(1041), &arabic(1051));
-    assert_eq!(found.changes.len(), 1);
-    assert_eq!(found.changes[0].new.text, "Invoice ١٠٥١");
+    assert_eq!(found.changes.len(), 3);
+    assert_eq!(found.changes[0].new.text, "١٠٥١");
 
     let numbered = |bodies: &[usize], all: usize| -> Vec<String> {
         let pages = bodies.iter().enumerate();
@@ -423,6 +440,61 @@ fn numbers_of_bills_are_no_page_numbers() {
     });
     assert_eq!(found.changes, []);
     assert!(found.is_renumbered());
+}
+
+/// The words that are taken for page numbers when a page is added before the others.
+#[test]
+fn page_numbers_are_known_by_their_place_or_their_words() {
+    let pages = |line: &dyn Fn(usize) -> String, added: bool| -> Vec<String> {
+        let first = usize::from(added);
+        let mut pages: Vec<String> = (0..4)
+            .map(|i| format!("{}{}", body(i), line(i + first)))
+            .collect();
+        if added {
+            pages.insert(0, format!("{}{}", body(9), line(0)));
+        }
+        pages
+    };
+    let numbers = |line: &dyn Fn(usize) -> String| -> Option<Vec<String>> {
+        let (old, new) = (pages(line, false), pages(line, true));
+        let strs = |v: &[String]| {
+            v.iter()
+                .map(|s| s.clone().leak() as &str)
+                .collect::<Vec<_>>()
+        };
+        let found = compare(&strs(&old), &strs(&new));
+        let paged = found.paged((1, 2));
+        let first = paged.first()?;
+        assert!(found.is_renumbered() && found.changes.len() == 1);
+        assert_eq!(first.numbers[0].len(), first.numbers[1].len());
+        let words = first.numbers[1].iter().map(|r| new[2][r.clone()].into());
+        Some(words.collect())
+    };
+    let is = |words: &[&str]| Some(words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+    assert_eq!(numbers(&|i| format!("{}", i + 1)), is(&["3"]));
+    assert_eq!(numbers(&|i| format!("Lease - {} -", i + 1)), is(&["3"]));
+    // Far from the first page, but it says what it is.
+    assert_eq!(numbers(&|i| format!("Page {}", i + 57)), is(&["59"]));
+    assert_eq!(numbers(&|i| format!("Page No. {}", i + 57)), is(&["59"]));
+    assert_eq!(numbers(&|i| format!("p. {}", i + 57)), is(&["59"]));
+    assert_eq!(numbers(&|i| format!("صفحة {}", i + 57)), is(&["59"]));
+    assert_eq!(numbers(&|i| format!("ص {} - عقد", i + 57)), is(&["59"]));
+    assert_eq!(numbers(&|i| format!("{} من 65", i + 57)), is(&["59"]));
+    assert_eq!(numbers(&|i| format!("{} / 65", i + 57)), is(&["59"]));
+    // Bills, years, and numbers of something else.
+    assert_eq!(numbers(&|i| format!("Bill {}", i + 1041)), None);
+    assert_eq!(numbers(&|i| format!("{}", i + 1041)), None);
+    assert_eq!(numbers(&|i| format!("{} / 2026", i + 1041)), None);
+    assert_eq!(numbers(&|i| format!("Invoice {}", i + 1)), None);
+    assert_eq!(numbers(&|i| format!("فاتورة رقم {}", i + 1)), None);
+
+    // The number of all pages goes with it, and another number beside it does not.
+    let of = |all: usize| {
+        let pages = (0..all).map(|i| format!("{}Page {} of {all}, {all} rooms", body(i), i + 1));
+        pages.map(|s| s.leak() as &str).collect::<Vec<_>>()
+    };
+    let found = compare(&of(4), &of(5));
+    assert!(found.changes.iter().any(|c| c.new.text.contains("5 rooms")));
 }
 
 #[test]

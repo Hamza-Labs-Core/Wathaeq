@@ -38,6 +38,7 @@ impl Folder {
         // This folder is in the one for passing files, which the list leaves out.
         let (own, passing) = (self.0.join("own"), self.0.join("passing"));
         std::fs::create_dir_all(&passing).unwrap();
+        maktab_kit::recent::stand_in_temporary(&passing);
         recent::install_beside(&ui, &tabs, Some(own), &passing);
         settle(ui.window());
         (ui, tabs)

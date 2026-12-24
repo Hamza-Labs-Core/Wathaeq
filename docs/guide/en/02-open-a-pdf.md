@@ -31,7 +31,7 @@ The list stays on this computer. It holds the names and folders of the files, no
 
 A box says **Password-Protected Document**.
 
-1. Type the password under **Enter document password**.
+1. Type the password under **Enter document password**. The eye at the end of the field shows what you typed.
 2. Press <kbd>Enter</kbd> or click **Unlock**.
 
 If the password is wrong, the box says **Incorrect password. Please try again.**
