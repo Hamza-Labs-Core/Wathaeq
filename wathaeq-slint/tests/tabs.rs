@@ -490,7 +490,17 @@ fn a_save_waits_for_its_drive_beside_the_window() {
         wait_until("chosen file", || chosen.exists());
         assert_eq!(titles(&ui), ["b.pdf", "c.pdf"]);
 
-        // Another file shows by the time the drive answers. Neither of the two is saved.
+        // Another file shows for a while.
+        std::fs::remove_file(&chosen).unwrap();
+        let gone = silence(&folder.0.join("far"));
+        ui.invoke_organize_save(false, false);
+        tabs.select(0);
+        tabs.select(1);
+        drop(gone);
+        wait_until("file after coming back", || chosen.exists());
+        assert_eq!(ui.get_error_text(), "");
+
+        // It still shows when the drive answers. Neither of the two is saved.
         std::fs::remove_file(&chosen).unwrap();
         let gone = silence(&folder.0.join("far"));
         ui.invoke_organize_save(false, false);
@@ -510,6 +520,119 @@ fn a_save_waits_for_its_drive_beside_the_window() {
         drop(gone);
         wait_until("save", || ui.invoke_save_answered(false, false));
         assert!(chosen.exists());
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn nothing_closes_while_a_save_waits_for_its_drive() {
+    on_ui_thread(|| {
+        let folder = Folder::new("close-save");
+        let (ui, tabs, _) = saving(Limits::attachment());
+        let near = folder.form("a.pdf");
+        std::fs::create_dir(folder.0.join("far")).unwrap();
+        tabs.open(near.clone());
+        settle(ui.window());
+
+        // Nothing was changed, so closing would ask nothing.
+        let gone = silence(&folder.0.join("far"));
+        let chosen = folder.0.join("far").join("c.pdf");
+        tabs.save_as(&near, chosen.clone());
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(ui.window().is_visible());
+        assert!(ui.get_error_text().contains("nothing was closed"));
+        ui.set_error_text("".into());
+        tabs.close(0);
+        assert_eq!(titles(&ui).len(), 1);
+        assert!(ui.get_error_text().contains("nothing was closed"));
+        drop(gone);
+        wait_until("chosen file", || chosen.exists());
+        assert_eq!(ui.get_error_text(), "");
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        wait_until("closed window", || !ui.window().is_visible());
+    });
+}
+
+#[test]
+fn typing_goes_on_when_the_drive_answers() {
+    on_ui_thread(|| {
+        let folder = Folder::new("type-save");
+        let (ui, tabs, _) = saving(Limits::attachment());
+        tabs.open(folder.form("far/a.pdf"));
+        settle(ui.window());
+        fill(&ui, "Amal");
+        let gone = silence(&folder.0.join("far"));
+        ui.invoke_organize_save(false, false);
+        fill(&ui, "Basma");
+        let draft = ui.global::<Forms>().get_draft();
+        assert!(draft.contains("Basma"));
+        drop(gone);
+        let made = folder.0.join("far").join("a.edited.pdf");
+        wait_until("saved file", || made.exists());
+        // What was typed at the time of the save is in the file, and the rest is still there.
+        assert_eq!(name_in(&std::fs::read(&made).unwrap()), "Amal");
+        assert_eq!(ui.global::<Forms>().get_draft(), draft);
+        assert!(!ui.get_dirty());
+        assert!(!ui.invoke_finish_typing());
+        assert!(ui.get_dirty());
+        assert_eq!(filled(&ui), draft.as_str());
+
+        // A change that was finished before the drive answered is in the file.
+        let gone = silence(&folder.0.join("far"));
+        ui.invoke_organize_save(false, false);
+        fill(&ui, "Dana");
+        assert!(!ui.invoke_finish_typing());
+        let now = filled(&ui);
+        drop(gone);
+        wait_until("second save", || !ui.get_dirty());
+        assert_eq!(name_in(&std::fs::read(&made).unwrap()), now);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_chosen_file_that_waits_is_neither_replaced_nor_saved_twice() {
+    on_ui_thread(|| {
+        let folder = Folder::new("twice");
+        let (ui, tabs, _) = saving(Limits::attachment());
+        let (a, b) = (folder.form("a.pdf"), folder.book("b.pdf"));
+        let far = folder.0.join("far");
+        std::fs::create_dir(&far).unwrap();
+        tabs.open(b.clone());
+        tabs.open(a.clone());
+        settle(ui.window());
+
+        // A file that came during the wait.
+        let gone = silence(&far);
+        let there = far.join("there.pdf");
+        tabs.save_as(&a, there.clone());
+        std::fs::write(&there, b"keep").unwrap();
+        drop(gone);
+        wait_until("line", || ui.get_error_text().contains("not replaced"));
+        assert_eq!(std::fs::read(&there).unwrap(), b"keep");
+        ui.set_error_text("".into());
+
+        // Two files to the same name: the second one hears why not.
+        let gone = silence(&far);
+        let same = far.join("same.pdf");
+        tabs.save_as(&a, same.clone());
+        tabs.select(0);
+        tabs.save_as(&b, same.clone());
+        assert!(ui.get_error_text().contains("Choose another name"));
+        ui.set_error_text("".into());
+        tabs.select(1);
+
+        // Another name chosen for the first one: only that is made.
+        let other = folder.0.join("other.pdf");
+        tabs.save_as(&a, other.clone());
+        assert!(other.exists());
+        assert_eq!(titles(&ui), ["b.pdf", "other.pdf"]);
+        assert_eq!(ui.global::<Tabs>().get_saves_waiting(), 0);
+        drop(gone);
+        let start = std::time::Instant::now();
+        wait_until("end of the wait", || start.elapsed().as_millis() > 300);
+        assert!(!same.exists());
+        assert_eq!(ui.get_error_text(), "");
         let _ = ui.hide();
     });
 }

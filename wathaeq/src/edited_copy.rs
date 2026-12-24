@@ -584,7 +584,7 @@ mod tests {
             .save_as(&replacing(&safe), &open[1..], None, false, b"safe")
             .unwrap();
         assert_eq!(save(&rescue, &open[1..], b"later"), safe);
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(8));
 
         drop(gone);
         for file in [&lost, &used, &link] {

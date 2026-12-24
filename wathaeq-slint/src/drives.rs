@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 pub const SOON: Duration = Duration::from_millis(500);
 /// For the drive that is written to. One that sleeps takes some seconds to wake up.
 pub const PATIENT: Duration =
-    Duration::from_secs(if cfg!(feature = "test-probe") { 1 } else { 10 });
+    Duration::from_secs(if cfg!(feature = "test-probe") { 2 } else { 10 });
 
 /// The drive and the number of a file on it, which all its names share.
 type Id = (u64, u64);

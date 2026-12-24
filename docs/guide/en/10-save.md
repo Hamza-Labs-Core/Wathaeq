@@ -25,7 +25,7 @@ From then on the tab shows the new file, and **Save** updates it. The file you o
 
 If another program changed the new file in the meantime, **Save** leaves it alone and writes a new one, with `-edited` added to the name. The tab then shows that name.
 
-If the network drive of a file does not answer, a line in the status bar says that saving waits for it. You can go on working meanwhile, but stay on this file: if another file is showing when the drive answers, nothing is saved, and a line tells you so. If the drive has still not answered after about 10 seconds, nothing is saved either. Your changes stay in the window, and **Save As** can bring them to another place. Files on other drives are saved as usual.
+If the network drive of a file does not answer, a line in the status bar says that saving waits for it. You can go on working meanwhile, and changes that you make until the drive answers may be saved too. If another file is showing when the drive answers, nothing is saved, and a line tells you so. The window stays open while a save waits, and an update waits too. If the drive has still not answered after about 10 seconds, nothing is saved either. Your changes stay in the window, and **Save As** can bring them to another place. Files on other drives are saved as usual.
 
 If the file cannot be written, a line says why, for example that you cannot write in this folder. Nothing is saved then, and your changes stay in the window.
 

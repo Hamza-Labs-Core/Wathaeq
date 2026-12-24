@@ -432,6 +432,8 @@ pub struct Session {
     contributing_paths: Vec<PathBuf>,
     /// The file that a save goes to, or lies beside.
     save_place: Option<Rc<RefCell<PathBuf>>>,
+    /// Saves it after its drive has answered, while a window shows it.
+    late_save: Option<std::rc::Weak<save_as::LateSave>>,
     title: String,
     options: RenderOptions,
     paper: i32,
@@ -529,6 +531,7 @@ impl Session {
             merge_queue: Vec::new(),
             contributing_paths: Vec::new(),
             save_place: None,
+            late_save: None,
             title,
             options: RenderOptions::default(),
             paper: 0,

@@ -307,8 +307,8 @@ export component CompareView inherits Rectangle {
             ? " عدد الصفحات الممسوحة أو المصورة التي لم تُقارن: \{Comparing.scans}."
             : " Pages that are scans or pictures and were not compared: \{Comparing.scans}.")
         + (Comparing.unsure == 0 ? "" : Tokens.rtl
-            ? " عدد الصفحات التي لا يتطابق شكلها تمامًا ولم يُحدد فيها شيء: \{Comparing.unsure}."
-            : " Pages that do not look exactly the same, with nothing marked: \{Comparing.unsure}.")
+            ? " عدد الصفحات التي فيها فروق صغيرة غير محددة: \{Comparing.unsure}."
+            : " Pages with small differences that are not marked: \{Comparing.unsure}.")
         + (Comparing.uncompared == 0 ? "" : Tokens.rtl
             ? " عدد الصفحات التي لم تُقارن صورها ورسومها: \{Comparing.uncompared}."
             : " Pages whose pictures and drawings were not compared: \{Comparing.uncompared}.")

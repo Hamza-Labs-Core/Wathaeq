@@ -197,6 +197,33 @@ fn made(content: &str, font: &str, (wide, high, shades): (usize, usize, &[u8])) 
             hex.len() + 1
         ),
     ];
+    file(&objects)
+}
+
+/// Pages with these drawing commands.
+fn paged(contents: &[String]) -> Vec<u8> {
+    let count = contents.len();
+    let kids: String = (0..count).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {count} >>"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    for (i, content) in contents.iter().enumerate() {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents {} 0 R \
+             /Resources << /Font << /F1 3 0 R >> >> >>",
+            5 + 2 * i
+        ));
+        let long = content.len();
+        objects.push(format!(
+            "<< /Length {long} >>\nstream\n{content}\nendstream"
+        ));
+    }
+    file(&objects)
+}
+
+fn file(objects: &[String]) -> Vec<u8> {
     let mut out = String::from("%PDF-1.7\n");
     let mut places = Vec::new();
     for (n, object) in objects.iter().enumerate() {
@@ -227,8 +254,14 @@ fn lines(y: i32, lines: &[&str]) -> String {
 const PHOTO: &str = "q 200 0 0 200 72 400 cm /Im1 Do Q ";
 const SHADES: [u8; 4] = [40, 90, 140, 190];
 
-/// The changes between two pages, and what is said about them.
+/// The changes between two files, and what is said about them.
 fn said(old: Vec<u8>, new: Vec<u8>) -> (Vec<CompareRow>, String) {
+    let (found, status, _) = told(old, new);
+    (found, status)
+}
+
+/// The same, with the pages that have something uncertain.
+fn told(old: Vec<u8>, new: Vec<u8>) -> (Vec<CompareRow>, String, i32) {
     let folder = Folder::new("drawn");
     let (old, new) = (folder.put("old.pdf", old), folder.put("new.pdf", new));
     let (ui, _tabs) = compared(false, old, new);
@@ -237,6 +270,7 @@ fn said(old: Vec<u8>, new: Vec<u8>) -> (Vec<CompareRow>, String) {
         "No differences",
         "No visible",
         "The words are the same.",
+        "Only page numbers are different.",
         "Not everything ",
         "Changes: ",
         "Change ",
@@ -244,9 +278,9 @@ fn said(old: Vec<u8>, new: Vec<u8>) -> (Vec<CompareRow>, String) {
     let status = starts
         .iter()
         .find_map(|start| common::text_starting(ui.window(), start));
-    let found = rows(&ui);
+    let (found, unsure) = (rows(&ui), ui.global::<Comparing>().get_unsure());
     let _ = ui.hide();
-    (found, status.expect("a status"))
+    (found, status.expect("a status"), unsure)
 }
 
 #[test]
@@ -402,9 +436,101 @@ fn a_small_change_never_ends_in_no_differences() {
         );
         let (found, status) = said(whole, broken);
         assert!(
-            !found.is_empty() || status.contains("with nothing marked: 1."),
+            !found.is_empty() || status.contains("that are not marked: 1."),
             "{status}"
         );
+    });
+}
+
+/// Four pages with text, and a last line that `footer` gives for each page from 1 on.
+fn numbered(footer: impl Fn(usize) -> String) -> Vec<String> {
+    let words = ["water", "garden", "roof", "kitchen"];
+    let pages = words.iter().enumerate();
+    pages
+        .map(|(i, word)| {
+            let body = [
+                format!("The tenant pays for the {word}"),
+                format!("every month and keeps the {word} clean."),
+                format!("The owner repairs the {word}"),
+                format!("within a week when the {word} is damaged."),
+                "Both of them keep a copy.".to_string(),
+            ];
+            let body: Vec<&str> = body.iter().map(String::as_str).collect();
+            lines(700, &body) + &lines(60, &[&footer(i + 1)])
+        })
+        .collect()
+}
+
+#[test]
+fn another_page_number_leaves_nothing_uncertain() {
+    on_ui_thread(|| {
+        let old = numbered(|n| format!("Page {n} of 4"));
+        // An empty page after the others, or before them.
+        let mut after = numbered(|n| format!("Page {n} of 5"));
+        after.push(String::new());
+        let mut before = numbered(|n| format!("Page {} of 5", n + 1));
+        before.insert(0, String::new());
+        for new in [after, before] {
+            for (a, b) in [(&old, &new), (&new, &old)] {
+                let (found, status, unsure) = told(paged(a), paged(b));
+                assert_eq!(unsure, 0, "{status}");
+                assert!(found.len() <= 1, "nothing but the empty page");
+                assert!(!status.contains("Not everything"), "{status}");
+            }
+        }
+        // As many pages, with their numbers written in another way.
+        let new = numbered(|n| format!("Page 0{n} of 4"));
+        let (found, status, unsure) = told(paged(&old), paged(&new));
+        assert_eq!((found.len(), unsure), (0, 0), "{status}");
+        assert_eq!(status, "Only page numbers are different.");
+    });
+}
+
+#[test]
+fn positions_that_were_rounded_again_leave_nothing_uncertain() {
+    on_ui_thread(|| {
+        // Words at all kinds of places between two pixels.
+        let page = |by: f64| {
+            let words = (0..40i32).flat_map(|line| (0..5i32).map(move |word| (line, word)));
+            let words: String = words
+                .map(|(line, word)| {
+                    let x = 60.0 + 95.0 * f64::from(word) + 0.13 * f64::from(line) + by;
+                    let y = 790.0 - 18.07 * f64::from(line) + by;
+                    format!("1 0 0 1 {x:.2} {y:.2} Tm (water {line} {word}) Tj ")
+                })
+                .collect();
+            format!("BT /F1 10 Tf {words}ET ")
+        };
+        for by in [0.01, -0.01] {
+            // Without a picture, and with one, which is drawn finer.
+            let (found, status, unsure) = told(paged(&[page(0.0)]), paged(&[page(by)]));
+            assert_eq!((found.len(), unsure), (0, 0), "{status}");
+            assert_eq!(status, "No differences found.");
+            let pictured = |by: f64| drawn(&(PHOTO.to_string() + &page(by)), SHADES);
+            let (found, status, unsure) = told(pictured(0.0), pictured(by));
+            assert_eq!((found.len(), unsure), (0, 0), "{status}");
+        }
+    });
+}
+
+#[test]
+fn a_page_can_have_a_change_and_something_uncertain() {
+    on_ui_thread(|| {
+        let text = lines(700, &["The tenant pays for all of the water"]);
+        let bar = |wide: i32| format!("0.2 0.4 0.8 rg 72 600 {wide} 12 re f 0 g ");
+        let page = |content: String| drawn(&(content + &text), SHADES);
+        let (found, status, unsure) = told(page(bar(40)), page(bar(90)));
+        assert_eq!((found.len(), unsure), (1, 0), "{status}");
+        let pale = "0.9 G 0.5 w 72 300 m 400 300 l S ";
+        let (found, status, unsure) = told(page(bar(40)), page(bar(90) + pale));
+        assert_eq!((found.len(), unsure), (1, 1), "{status}");
+        assert!(status.contains("Not everything could be compared."));
+
+        // Two boxes, one drawn before the other.
+        let boxes = ["72 600 40 12 re f ", "72 500 40 12 re f "];
+        let new = [boxes[1], boxes[0]].concat();
+        let (found, status, unsure) = told(page(boxes.concat()), page(new));
+        assert_eq!((found.len(), unsure), (0, 0), "{status}");
     });
 }
 
@@ -435,22 +561,6 @@ fn a_scan_is_the_same_or_it_was_not_compared() {
     });
 }
 
-fn other_page_numbers_are_named() {
-    let folder = Folder::new("numbers");
-    let [old, _] = folder.versions(false);
-    let (ui, _tabs) = compared(false, old.clone(), old);
-    let comparing = ui.global::<Comparing>();
-    assert!(!comparing.get_renumbered());
-    comparing.set_renumbered(true);
-    settle(ui.window());
-    assert!(find(
-        ui.window(),
-        "Only page numbers are different. Small changes in pictures can be missed."
-    )
-    .is_some());
-    let _ = ui.hide();
-}
-
 #[test]
 fn only_what_was_compared_is_called_the_same() {
     on_ui_thread(|| {
@@ -465,9 +575,6 @@ fn only_what_was_compared_is_called_the_same() {
         let (found, status) = said(page(lines(700, &whole)), page(lines(700, &words)));
         assert_eq!(found, []);
         assert!(status.starts_with("The words are the same."), "{status}");
-
-        // Nobody takes another page number for a change, but it is said.
-        other_page_numbers_are_named();
 
         // The words of a page changed, so its photo was not compared.
         let folder = Folder::new("both");
