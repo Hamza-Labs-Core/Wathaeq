@@ -47,7 +47,7 @@ pub(super) struct Kept {
     /// What it was in the copy that is being made. There is only one at a time, so that a copy
     /// which is not needed any more is deleted soon.
     sent: Option<State>,
-    /// What it was when no copy was allowed.
+    /// What it was when no copy was allowed, or when a copy would have had nothing new.
     refused: Option<State>,
     /// The last copy has not all of what waits for the answer to a question.
     lacks: bool,
@@ -139,6 +139,8 @@ enum Job {
         session: Box<EditSession>,
         lock: Option<Box<Protection>>,
         source: PathBuf,
+        /// Something that waits for an answer is not in it.
+        late: bool,
     },
     Forget(u64),
 }
@@ -241,11 +243,20 @@ fn forget(copy: &Path) {
     }
 }
 
-fn keep(copy: &Path, session: &EditSession, lock: Option<&Protection>, source: &Path) -> Outcome {
+fn keep(
+    copy: &Path,
+    session: &EditSession,
+    lock: Option<&Protection>,
+    source: &Path,
+    late: bool,
+) -> Outcome {
     let written = match session.recovery_copy(lock) {
         Ok(bytes) => {
             let name = source.to_string_lossy();
-            write_whole(&source_of(copy), |out| out.write_all(name.as_bytes()))
+            // First, so that the copy is never there without it.
+            let marked = if late { write_whole(&late_of(copy), |_| Ok(())) } else { Ok(()) };
+            marked
+                .and_then(|()| write_whole(&source_of(copy), |out| out.write_all(name.as_bytes())))
                 .and_then(|()| write_whole(copy, |out| bytes.write_to(out)))
         }
         Err(Error::EncryptionUnsupported(why)) => {
@@ -259,7 +270,9 @@ fn keep(copy: &Path, session: &EditSession, lock: Option<&Protection>, source: &
     };
     match written {
         Ok(()) => {
-            let _ = fs::remove_file(late_of(copy));
+            if !late {
+                let _ = fs::remove_file(late_of(copy));
+            }
             Outcome::Kept
         }
         Err(err) => {
@@ -278,11 +291,12 @@ fn work(folder: &Path, jobs: &mpsc::Receiver<Job>, done: &Mutex<Vec<Report>>) {
                 session,
                 lock,
                 source,
+                late,
             } => {
                 let start = Instant::now();
                 let copy = copy_of(folder, number);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    keep(&copy, &session, lock.as_deref(), &source)
+                    keep(&copy, &session, lock.as_deref(), &source, late)
                 }));
                 let size = fs::metadata(&copy).map_or(0, |file| file.len());
                 let took = start.elapsed() * SHARE;
@@ -563,12 +577,17 @@ impl TabSet {
         // Those that cannot be read, and those that are offered again.
         let (mut unread, mut failed) = (Vec::new(), Vec::new());
         let mut late = false;
+        let mut no_adobe = false;
         for left in lost {
             for file in &left.files {
                 match self.open_copy(&file.copy, &file.source) {
                     Ok(i) => {
                         first = first.or(Some(i));
                         late |= file.late;
+                        no_adobe |= matches!(
+                            &self.tabs.borrow()[i].held,
+                            Held::Open(open) if open.state.borrow().lost_adobe_copy()
+                        );
                     }
                     Err(err) => {
                         tracing::warn!(%err, "a copy of unsaved changes cannot be opened");
@@ -600,11 +619,15 @@ impl TabSet {
                 .into(),
             );
         }
-        let said: Vec<String> = [(unread, false), (failed, true)]
+        let mut said: Vec<String> = [(unread, false), (failed, true)]
             .into_iter()
             .filter(|(names, _)| !names.is_empty())
             .map(|(names, again)| not_back(&names, again, win.get_rtl()))
             .collect();
+        if no_adobe {
+            // The question about it may have been open when the app stopped.
+            said.push(crate::forms::copy_warning(win.get_rtl()).into());
+        }
         if !said.is_empty() {
             win.set_error_text(said.join(" ").into());
         }
@@ -817,7 +840,7 @@ impl TabSet {
             return false;
         };
         // Typed words that don't fit their field are in no copy.
-        let stuck = win.invoke_finish_typing();
+        let stuck = win.invoke_finish_last_words();
         // A copy on its way can be older than the changes, and its report must not pass for
         // that of the next one.
         self.heard_all(start, left);
@@ -895,18 +918,26 @@ impl TabSet {
             let number = kept.number;
             let lock = session.lock.clone().map(Box::new);
             let (copy, whole) = if state.2.is_empty() {
-                (session.edit.snapshot(), true)
+                (Some(session.edit.snapshot()), true)
             } else {
                 drop(session);
                 open.state.borrow_mut().with_waiting(&author)
             };
             kept.lacks = !whole;
+            let Some(copy) = copy else {
+                // Nothing of what waits could go in, and there is nothing to offer.
+                kept.copy = None;
+                kept.refused = Some(state);
+                store.send(Job::Forget(number));
+                continue;
+            };
             kept.sent = Some(state);
             store.send(Job::Keep {
                 number,
                 session: Box::new(copy),
                 lock,
                 source: std::path::absolute(&tab.path).unwrap_or_else(|_| tab.path.clone()),
+                late: !whole,
             });
             if !store.listen.running() {
                 let set = Rc::downgrade(self);

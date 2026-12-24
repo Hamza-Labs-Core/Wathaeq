@@ -1201,9 +1201,13 @@ impl TabSet {
                 if back {
                     self.came_back(i, &session);
                 }
+                let no_adobe = back && session.lost_adobe_copy();
                 let held = self.held(&path, session);
                 self.tabs.borrow_mut()[i].held = held;
                 self.show(i);
+                if no_adobe {
+                    win.set_error_text(crate::forms::copy_warning(win.get_rtl()).into());
+                }
             }
             Err(Error::PasswordRequired) => win.set_password_error(
                 if win.get_rtl() {

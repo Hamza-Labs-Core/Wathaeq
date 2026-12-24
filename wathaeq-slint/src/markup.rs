@@ -188,10 +188,11 @@ impl Session {
     }
 
     /// The document as its copy keeps it, in case the app stops: with the words that wait for
-    /// the answer to a question. This document stays as it is, and so does the question. Also
-    /// whether all of them are in there.
-    pub(crate) fn with_waiting(&mut self, author: &str) -> (EditSession, bool) {
+    /// the answer to a question. This document stays as it is, and so does the question. `None`
+    /// when that is nothing more than the file has. Also whether all that waits is in there.
+    pub(crate) fn with_waiting(&mut self, author: &str) -> (Option<EditSession>, bool) {
         let mut copy = self.edit.snapshot();
+        let before = copy.revision();
         let mut whole = true;
         for action in self.waiting() {
             let date = pdf_date();
@@ -200,20 +201,20 @@ impl Session {
                     let filled = copy.fill_field(*id, value.clone(), super::forms::font());
                     matches!(filled, Ok(Ok(_)))
                 }
-                Action::ClearForm => copy.clear_form(super::forms::font()).is_ok(),
                 Action::Text(id, text) => copy.edit_mark(*id, None, Some(text), &date).is_ok(),
                 Action::Recolor(id, color) => copy.edit_mark(*id, Some(*color), None, &date).is_ok(),
                 Action::Reply(to, text) => copy.add_reply(*to, text, author.trim(), &date).is_ok(),
                 Action::State(id, state) => {
                     copy.set_review_state(*id, *state, author.trim(), &date).is_ok()
                 }
-                Action::Remove(id) => copy.delete_mark(*id).is_ok(),
                 Action::Type(..) | Action::Retype(..) => self.write_into(&mut copy, &action, author),
-                // One click, and nothing that was typed. It is made from what is selected.
+                // Nobody agreed yet to clear the form or delete a comment. The others are one
+                // click, and nothing that was typed: they are made from what is selected.
                 _ => false,
             };
         }
-        (copy, whole)
+        let has_work = self.edit.is_dirty() || copy.revision() != before;
+        (has_work.then_some(copy), whole)
     }
 
     /// Leave the reply that is being written.
@@ -921,7 +922,7 @@ impl Desk {
                 notice,
                 s.edit.is_dirty(),
                 !s.edit.pages_untouched(),
-                s.has_adobe_copy(),
+                s.has_adobe_copy() && !s.lost_adobe_copy(),
                 locked,
             )
         };
@@ -1484,14 +1485,21 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     });
     let d = Rc::clone(&desk);
     let f = Rc::clone(&filler);
-    win.on_finish_typing(move || {
+    // Whether the typed words don't fit, and whether a comment or an answer has them.
+    let finish = Rc::new(move || {
         if let Some(win) = d.weak.upgrade() {
             super::bookmarks::settle(&win);
         }
         let typed = super::writing::settle(&d);
-        let (_, kept) = d.keep_all();
-        !f.commit() || !typed || !kept
+        let (kept, all) = d.keep_all();
+        (!f.commit() || !typed || !kept, all)
     });
+    let last = Rc::clone(&finish);
+    win.on_finish_last_words(move || {
+        let (stuck, all) = last();
+        stuck || !all
+    });
+    win.on_finish_typing(move || finish().0);
     let d = Rc::clone(&desk);
     win.on_save_warning(move || {
         let Some(win) = d.weak.upgrade() else {

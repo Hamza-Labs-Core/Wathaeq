@@ -257,6 +257,103 @@ fn the_end_of_the_session_keeps_what_waits_for_an_answer() {
     });
 }
 
+/// Nobody said yes to losing something, so the copy has not lost it.
+#[test]
+fn what_would_delete_something_is_in_no_copy_before_the_answer() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("not-agreed");
+        let path = folder.0.join("a.pdf");
+        std::fs::write(&path, sample_form::bytes(false, 1)).unwrap();
+        // A signed file with a name in the form, and a comment.
+        let (ui, tabs, saved) = folder.window(false, &[&path]);
+        let marks = ui.global::<Markup>();
+        marks.invoke_free(0, 1, 20., 20., 90., 40.);
+        marks.invoke_answer(1);
+        settle(ui.window());
+        fill(&ui, "Mona");
+        assert!(ui.invoke_save_answered(false, false));
+        settle(ui.window());
+        std::fs::write(&path, &saved.borrow().last().unwrap().1).unwrap();
+        tabs.finish();
+        ui.hide().unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        let marks = ui.global::<Markup>();
+        for clear in [true, false] {
+            if clear {
+                ui.global::<Forms>().invoke_clear();
+            } else {
+                marks.invoke_select(0);
+                marks.invoke_remove(0);
+            }
+            settle(ui.window());
+            assert!(!marks.get_question().is_empty(), "clear: {clear}");
+            // It is missing, and there is nothing else to offer.
+            assert!(!tabs.keep_for_shutdown(long));
+            assert!(folder.copies().is_empty(), "clear: {clear}");
+            marks.invoke_answer(0);
+            settle(ui.window());
+            assert!(tabs.keep_for_shutdown(long));
+        }
+
+        // With words that wait too, there is a copy, and it says that something is missing.
+        ui.global::<Forms>().invoke_focus(place(&ui).0);
+        settle(ui.window());
+        type_text(ui.window(), "Sami");
+        ui.invoke_finish_typing();
+        ui.global::<Forms>().invoke_clear();
+        settle(ui.window());
+        assert!(!tabs.keep_for_shutdown(long));
+        assert_eq!(folder.copies().len(), 1);
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+        let (ui, tabs, _) = folder.window(false, &[]);
+        assert!(ui.global::<Recover>().get_late());
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert!(place(&ui).1.contains("Sami"), "{}", place(&ui).1);
+        assert_eq!(ui.global::<Markup>().get_cards().row_count(), 1);
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+/// The question about it was open when the app stopped.
+#[test]
+fn a_form_that_comes_back_says_that_the_adobe_copy_goes() {
+    on_ui_thread(|| {
+        let long = std::time::Duration::from_secs(60);
+        let folder = Folder::new("adobe");
+        let path = folder.0.join("a.pdf");
+        // The fields have their own text style, so the shared one makes room for the copy.
+        let (old, new) = (b"/DA (/F1 12 Tf 0 g) ", b"/XFA (old)          ");
+        let mut form = sample_form::bytes(false, 0);
+        let at = form.windows(old.len()).position(|part| part == old).unwrap();
+        form[at..at + old.len()].copy_from_slice(new);
+        std::fs::write(&path, form).unwrap();
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        ui.global::<Forms>().invoke_focus(place(&ui).0);
+        settle(ui.window());
+        type_text(ui.window(), "Mona");
+        assert!(tabs.keep_for_shutdown(long));
+        assert!(ui.global::<Markup>().get_question().contains("XFA"));
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[]);
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert_eq!(place(&ui).1, "Mona");
+        assert!(ui.get_error_text().contains("XFA"), "{}", ui.get_error_text());
+        // There is nothing left to ask about.
+        fill(&ui, "Sami");
+        assert_eq!(ui.global::<Markup>().get_question(), "");
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
 #[test]
 fn the_end_of_the_session_says_when_a_copy_is_missing() {
     on_ui_thread(|| {

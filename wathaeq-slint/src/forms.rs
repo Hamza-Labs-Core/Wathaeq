@@ -65,6 +65,11 @@ impl Session {
         self.forms.form.second_copy
     }
 
+    /// It was filled in, so there is nothing left to ask about that copy.
+    pub(crate) fn lost_adobe_copy(&self) -> bool {
+        self.edit.drops_second_copy()
+    }
+
     /// The form in the document, as it is now.
     pub fn form(&mut self) -> &Form {
         let revision = self.edit.revision();

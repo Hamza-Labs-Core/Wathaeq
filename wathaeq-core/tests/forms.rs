@@ -268,8 +268,9 @@ fn boxes_of_one_name_share_a_value_and_rows_follow_the_document() {
 fn adobe_copies_are_dropped_and_adobe_only_forms_are_named() {
     let bytes = form("/XFA (old values)", "", 1, &[NAME]);
     let mut edit = open(&bytes);
-    assert!(edit.form().second_copy);
+    assert!(edit.form().second_copy && !edit.drops_second_copy());
     fill(&mut edit, "Full name", text("New")).unwrap();
+    assert!(edit.drops_second_copy());
     let saved = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
     assert!(!saved.form().second_copy);
     assert_eq!(field(&saved.form().fields, "Full name").text, "New");
