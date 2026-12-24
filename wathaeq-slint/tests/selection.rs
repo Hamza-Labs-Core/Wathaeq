@@ -188,6 +188,31 @@ fn a_short_copy_clears_the_message_of_a_long_one() {
 }
 
 #[test]
+fn a_copy_says_when_some_letters_are_not_known() {
+    on_ui_thread(|| {
+        let more = "BT /F1 8 Tf 40 200 Td <010203> Tj ET";
+        let (ui, copied) = window_of(cropped(&["one", "two"], "", more));
+        ui.invoke_select_all(0);
+        ui.invoke_copy();
+        assert_eq!(*copied.borrow(), "one");
+        assert_eq!(ui.get_status(), "Some text on this page could not be read.");
+        ui.invoke_select_document();
+        ui.invoke_copy();
+        assert_eq!(*copied.borrow(), "one\ntwo");
+        assert_eq!(
+            ui.get_status(),
+            "Copied the text of 2 pages. Some of their text could not be read."
+        );
+        // Nothing to say about a page that was read whole.
+        let (ui, _) = window(&["one"]);
+        ui.set_status("Some text on this page could not be read.".into());
+        ui.invoke_select_all(0);
+        ui.invoke_copy();
+        assert_eq!(ui.get_status(), "");
+    });
+}
+
+#[test]
 fn select_all_on_a_page_without_text_takes_the_document() {
     on_ui_thread(|| {
         let (ui, _) = window(&["", "two", "three"]);

@@ -37,7 +37,7 @@ Click **Page layout** to choose how pages are shown:
 1. Drag over the text to select it. You can drag on into the next pages.
 2. Press <kbd>Ctrl+C</kbd> or click **Copy**. The text goes to the clipboard as plain text.
 
-Check the text after you paste it. Some Arabic words can come out with their letters in the wrong order, an amount such as "250 USD" can come out as "USD 250", and on a page with columns the lines of the columns can be mixed.
+Check the text after you paste it. Some Arabic words can come out with their letters in the wrong order, an amount such as "250 USD" can come out as "USD 250", and on a page with columns the lines of the columns can be mixed. When a file does not say which letters it shows, Wathaeq tells you that some text could not be read.
 
 For a longer text, click where it begins, scroll to the end and click there while you hold <kbd>Shift</kbd>.
 
@@ -52,6 +52,17 @@ Press <kbd>Ctrl+A</kbd> to select all the text of the page. Press it again to se
 With the keyboard, press <kbd>Tab</kbd> until the link on the page has a frame, then press <kbd>Enter</kbd>.
 
 A link to another page of the PDF jumps to that page. Other links, such as ones that start a program, do nothing.
+
+## Read with a screen reader
+
+A screen reader finds each page by its number, and after it the text of the page line by line. Links have a name with their words and the site they lead to.
+
+- Only the pages in view are read. Go to the next page with <kbd>Page Down</kbd>.
+- The page says when its text is still being read, when it has no text, and when some of its text could not be read. A scanned page has no text.
+- The text you type in form fields and the text comments are not repeated in the lines of the page. The fields have names of their own, and the comments are in the side pane.
+- Headings are read as ordinary lines.
+
+This was checked on Windows with NVDA. Other screen readers have not been tried.
 
 ## What the shield tells you
 

@@ -5,6 +5,7 @@
 //! the name of a page is what asks for its text: without such a tool nothing is read, and with one
 //! only the pages in view are, away from the window's thread.
 
+use super::selection::off_page;
 use super::{
     ask_to_open, page_rect_to_view, ActivatedTarget, ReadAloud, ReadLine, ReadLink, Session,
     ViewerWindow,
@@ -473,7 +474,9 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
                             h: r.h,
                         }
                     };
-                    parts(text, MOST_ELEMENTS).into_iter().map(line).collect()
+                    let parts = parts(text, MOST_ELEMENTS).into_iter();
+                    // Nobody sees what a cropped page hides.
+                    parts.filter(|(_, r)| !off_page(info, r)).map(line).collect()
                 })
             })
             .unwrap_or_default()

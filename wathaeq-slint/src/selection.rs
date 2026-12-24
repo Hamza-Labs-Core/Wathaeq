@@ -45,16 +45,18 @@ impl Span {
     }
 
     /// The text of the pages in order, each page on lines of its own. `None` when `go_on` said
-    /// to stop.
-    fn text(&self, doc: &Document, go_on: impl Fn() -> bool) -> Option<String> {
-        let mut out = String::new();
+    /// to stop. With it, whether some text of these pages could not be read.
+    fn text(&self, doc: &Document, go_on: impl Fn() -> bool) -> Option<(String, bool)> {
+        let (mut out, mut unread) = (String::new(), false);
         for page in self.pages() {
             if !go_on() {
                 return None;
             }
             let Ok(text) = doc.page_text(page) else {
+                unread = true;
                 continue;
             };
+            unread |= text.unknown_letters || text.truncated;
             let mut first = true;
             for range in self.shown(doc, page, text) {
                 if std::mem::take(&mut first) && !out.is_empty() && !out.ends_with('\n') {
@@ -63,7 +65,7 @@ impl Span {
                 out.push_str(text.slice(range));
             }
         }
-        Some(out)
+        Some((out, unread))
     }
 
     /// The selected parts of a page, without letters that lie beside the part that is shown.
@@ -75,11 +77,14 @@ impl Span {
     }
 }
 
+/// Whether nothing of `r` is on the part of the page that is shown.
+pub(crate) fn off_page(info: PageInfo, r: &wathaeq_core::Rect) -> bool {
+    r.x >= info.width || r.y >= info.height || r.x + r.w <= 0.0 || r.y + r.h <= 0.0
+}
+
 /// `range` without the letters that a cropped page hides, and without the lines they were on.
 fn on_paper(text: &PageText, info: PageInfo, range: Range<usize>) -> Vec<Range<usize>> {
-    let hidden = |r: &wathaeq_core::Rect| {
-        r.x >= info.width || r.y >= info.height || r.x + r.w <= 0.0 || r.y + r.h <= 0.0
-    };
+    let hidden = |r: &wathaeq_core::Rect| off_page(info, r);
     let bytes = text.text.as_bytes();
     let mut out = Vec::new();
     let mut from = range.start;
@@ -125,7 +130,7 @@ fn on_paper(text: &PageText, info: PageInfo, range: Range<usize>) -> Vec<Range<u
 pub(crate) struct Copying {
     clipboard: TextClipboard,
     /// What was read, and for which copy.
-    read: Arc<Mutex<Option<(u64, String)>>>,
+    read: Arc<Mutex<Option<(u64, (String, bool))>>>,
     /// The copy that was asked for last. Only that one is still wanted.
     latest: Arc<AtomicU64>,
     /// How many pages are being read now, or 0.
@@ -170,6 +175,7 @@ impl Session {
     pub fn selected_text(&self) -> Option<String> {
         self.selection?
             .text(&self.doc, || true)
+            .map(|(text, _)| text)
             .filter(|text| !text.is_empty())
     }
 
@@ -261,17 +267,43 @@ fn say(win: &ViewerWindow, en: &str, ar: &str) {
     win.set_status(if win.get_rtl() { ar } else { en }.into());
 }
 
-fn copied(win: &ViewerWindow, clipboard: &TextClipboard, pages: usize, text: String) {
-    if text.is_empty() {
-        return;
+/// Said after a copy from one page, which has no message of its own.
+const UNREAD: [&str; 2] = [
+    "Some text on this page could not be read.",
+    "تعذّرت قراءة بعض النص في هذه الصفحة.",
+];
+
+fn copied(
+    win: &ViewerWindow,
+    clipboard: &TextClipboard,
+    pages: usize,
+    (text, unread): (String, bool),
+) {
+    let any = !text.is_empty();
+    if any {
+        clipboard.put(win, text);
     }
-    clipboard.put(win, text);
-    if pages > 1 {
+    if pages > 1 && any {
+        let (en, ar) = if unread {
+            (" Some of their text could not be read.", " وتعذّرت قراءة بعض نصها.")
+        } else {
+            ("", "")
+        };
         say(
             win,
-            &format!("Copied the text of {pages} pages."),
-            &format!("نُسخ النص. عدد الصفحات: {pages}."),
+            &format!("Copied the text of {pages} pages.{en}"),
+            &format!("نُسخ النص. عدد الصفحات: {pages}.{ar}"),
         );
+    } else if unread && pages > 1 {
+        say(
+            win,
+            "Some text on these pages could not be read.",
+            "تعذّرت قراءة بعض النص في هذه الصفحات.",
+        );
+    } else if unread {
+        say(win, UNREAD[0], UNREAD[1]);
+    } else if UNREAD.contains(&win.get_status().as_str()) {
+        win.set_status("".into());
     }
 }
 
