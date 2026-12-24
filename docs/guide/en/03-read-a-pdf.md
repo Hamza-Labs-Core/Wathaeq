@@ -21,7 +21,7 @@ If the pages have labels, such as iv or A-2, the toolbar shows the label with th
 
 ### Back to where you were
 
-After a link, a search, a title or a page number, press <kbd>Alt+←</kbd> to go back to the place you came from, and <kbd>Alt+→</kbd> to go forward again. The command field has them as **Back to where you were** and **Forward again**. All the results of one search count as one step. Each open file has its own way back.
+After a link, a search, a title or a page number, press <kbd>Alt+←</kbd> to go back to the place you came from, and <kbd>Alt+→</kbd> to go forward again. The command field has them as **Back to where you were** and **Forward again**. All the results of one search count as one step. When pages are moved, it still goes back to the same page. Each open file has its own way back.
 
 ## Change the outline
 

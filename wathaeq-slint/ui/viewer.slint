@@ -556,6 +556,7 @@ export component WathaeqViewer inherits Rectangle {
             root.land(to.page, to.offset);
         }
     }
+    public function focus-pages() { keys.focus(); }
     function type-page() {
         if root.pages > 0 && !root.update-installing {
             root.organize-mode = false;

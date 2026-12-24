@@ -12,8 +12,10 @@ export global Places {
     in property <int> version;
     // The label of a page when it is not its number, or "".
     pure callback label(page: int, version: int) -> string;
-    // The page with this label or number, or -1.
-    callback find(text: string) -> int;
+    // The page with this label or number, or -1. Looks from this page onwards first.
+    callback find(text: string, page: int) -> int;
+    // The keyboard is with nothing that can use it.
+    callback unheld() -> bool;
     // The pages go from here to another page. `search` when a search does it.
     callback leave(page: int, offset: float, to: int, search: bool);
     // The place before this one, or the one after it.
@@ -31,6 +33,9 @@ export component PageBox inherits Rectangle {
     private property <string> name: Tokens.rtl ? "الانتقال إلى صفحة" : "Go to page";
     private property <string> label: root.pages > 0 ? Places.label(root.page - 1, Places.version) : "";
     private property <string> of: root.pages > 0 ? root.page + " / " + root.pages : "0 / 0";
+    // What the field says before anything is typed.
+    private property <string> here: root.label != "" ? root.label : root.page;
+    private property <length> room: min(220px, shown.preferred-width + 12px);
     private property <bool> wrong;
 
     function begin() {
@@ -41,7 +46,7 @@ export component PageBox inherits Rectangle {
         }
     }
 
-    width: Places.typing ? max(72px, shown.preferred-width + 12px) : shown.preferred-width + 12px;
+    width: Places.typing ? max(72px, root.room) : root.room;
     height: 28px;
     border-radius: 5px;
     background: touch.has-hover || Places.typing ? Tokens.surface : transparent;
@@ -56,6 +61,7 @@ export component PageBox inherits Rectangle {
         color: Tokens.ink;
         horizontal-alignment: center;
         vertical-alignment: center;
+        overflow: elide;
         accessible-role: none;
     }
 
@@ -107,7 +113,7 @@ export component PageBox inherits Rectangle {
             x: 6px;
             width: parent.width - 12px;
             height: parent.height;
-            text: root.label != "" ? root.label : root.page;
+            text: root.here;
             font-size: 12px;
             horizontal-alignment: center;
             accessible-role: text-input;
@@ -119,12 +125,21 @@ export component PageBox inherits Rectangle {
             }
             edited => { root.wrong = false; }
             changed has-focus => {
-                if !self.has-focus { Places.typing = false; }
+                if !self.has-focus {
+                    Places.typing = false;
+                    // Another program is in front now, for example.
+                    if Places.unheld() { root.done(); }
+                }
             }
             key-pressed(e) => {
                 if e.text == Key.Return {
-                    let to = Places.find(self.text);
-                    if to >= 0 {
+                    // Another page can have the same label.
+                    let stay = self.text == root.here;
+                    let to = stay ? root.page - 1 : Places.find(self.text, root.page - 1);
+                    if stay {
+                        Places.typing = false;
+                        root.done();
+                    } else if to >= 0 {
                         Places.typing = false;
                         root.go(to);
                         root.done();

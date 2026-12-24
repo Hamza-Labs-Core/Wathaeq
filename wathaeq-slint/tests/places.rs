@@ -86,6 +86,90 @@ fn a_page_that_is_not_there_can_be_corrected() {
 }
 
 #[test]
+fn the_pages_have_the_keyboard_when_the_field_closes_by_itself() {
+    on_ui_thread(|| {
+        let ui = open("", false);
+        run(&ui, "go-to-page");
+        type_text(ui.window(), "3");
+        for active in [false, true] {
+            ui.window()
+                .dispatch_event(WindowEvent::WindowActiveChanged(active));
+            settle(ui.window());
+        }
+        assert!(!ui.global::<Places>().get_typing());
+        key(ui.window(), Key::End);
+        settle(ui.window());
+        assert_eq!(ui.get_current_page(), 6);
+        // Something else took the keyboard, and keeps it.
+        run(&ui, "go-to-page");
+        run(&ui, "find");
+        assert!(!ui.global::<Places>().get_typing());
+        key(ui.window(), Key::Home);
+        settle(ui.window());
+        assert_eq!(ui.get_current_page(), 6);
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn return_without_a_change_stays_on_the_page() {
+    // Pages 1, 2, 1, 2, then two whose labels say nothing.
+    let labels = "/PageLabels << /Nums [0 << /S /D >> 2 << /S /D >> 4 << >>] >>";
+    on_ui_thread(move || {
+        let ui = open(labels, false);
+        let mut at = 1;
+        // The next page with the same label, and round to the first one.
+        for (text, page) in [("2", 2), ("1", 3), ("2", 4), ("1", 1), ("6", 6)] {
+            press(&ui, Key::Control, "g");
+            key(ui.window(), Key::Return);
+            settle(ui.window());
+            assert!(!ui.global::<Places>().get_typing());
+            assert_eq!(ui.get_current_page(), at);
+            press(&ui, Key::Control, "g");
+            assert!(go(&ui, text), "{text}");
+            assert_eq!(ui.get_current_page(), page, "{text}");
+            at = page;
+        }
+        press(&ui, Key::Control, "g");
+        key(ui.window(), Key::Return);
+        settle(ui.window());
+        assert_eq!(ui.get_current_page(), 6);
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn a_long_label_does_not_push_the_other_buttons_away() {
+    let label = "long ".repeat(24);
+    let labels = format!("/PageLabels << /Nums [0 << /P ({label}) >>] >>");
+    on_ui_thread(move || {
+        let ui = open(&labels, false);
+        let at = |name| common::find(ui.window(), name).expect(name).0;
+        for _ in 0..2 {
+            let wide = at("Next page") - at("Previous page");
+            assert!((100.0..280.0).contains(&wide), "{wide}");
+            run(&ui, "go-to-page");
+        }
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn back_follows_a_page_that_was_moved() {
+    on_ui_thread(|| {
+        let ui = open("", false);
+        ui.invoke_travel(4, 0.0, false);
+        settle(ui.window());
+        // The first page is the third one now.
+        ui.invoke_organize_drag_move(0, 2);
+        settle(ui.window());
+        run(&ui, "go-back");
+        assert_eq!(ui.get_current_page(), 3);
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
 fn back_returns_to_the_same_place_on_the_page() {
     on_ui_thread(|| {
         let ui = open("", false);
@@ -131,8 +215,16 @@ fn each_open_file_has_its_own_way_back() {
             settle(ui.window());
         }
         run(&ui, "last-page");
+        // The field closes with the file, and the pages of the other one have the keyboard.
+        run(&ui, "go-to-page");
         run(&ui, "previous-tab");
+        assert!(!ui.global::<Places>().get_typing());
         // The other file has not moved.
+        run(&ui, "go-back");
+        assert_eq!(ui.get_current_page(), 1);
+        key(ui.window(), Key::End);
+        settle(ui.window());
+        assert_eq!(ui.get_current_page(), 6);
         run(&ui, "go-back");
         assert_eq!(ui.get_current_page(), 1);
         run(&ui, "next-tab");
