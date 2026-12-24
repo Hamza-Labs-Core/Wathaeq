@@ -10,9 +10,8 @@ use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::writer::{write_indirect_object, PdfBuilder, PdfVal, RealFormat};
 use aes::cipher::{
-    block_padding::{NoPadding, Padding, Pkcs7},
-    consts::U16,
-    Block, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
+    block_padding::{NoPadding, Pkcs7},
+    Block, BlockDecrypt, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit,
 };
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::fmt;
@@ -286,16 +285,31 @@ impl Protection {
             return None;
         }
         let wrap = hash(&password, &salts[8..], &[]);
-        let key = decrypt::<NoPadding>(&wrap, &[0; 16], user_key)?;
+        let key: [u8; 32] = decrypt_blocks(&wrap, user_key).try_into().ok()?;
         let (iv, data) = data.split_at_checked(16)?;
-        decrypt::<Pkcs7>(key.as_slice().try_into().ok()?, iv.try_into().ok()?, data)
+        cbc::Decryptor::<aes::Aes256>::new_from_slices(&key, iv)
+            .ok()?
+            .decrypt_padded_vec_mut::<Pkcs7>(data)
+            .ok()
     }
 }
 
-fn decrypt<P: Padding<U16>>(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
-    cbc::Decryptor::<aes::Aes256>::new(key.into(), iv.into())
-        .decrypt_padded_vec_mut::<P>(data)
-        .ok()
+/// What [`encrypt_blocks`] was given.
+fn decrypt_blocks(key: &[u8; 32], data: &[u8]) -> Vec<u8> {
+    let cipher = aes::Aes256::new(key.into());
+    let mut out: Vec<u8> = Vec::with_capacity(data.len());
+    for (i, block) in data.as_chunks::<16>().0.iter().enumerate() {
+        let mut block = Block::<aes::Aes256>::clone_from_slice(block);
+        cipher.decrypt_block(&mut block);
+        // Each block but the first was mixed with the encrypted one before it.
+        if let Some(before) = i.checked_sub(1) {
+            for (b, p) in block.iter_mut().zip(&data[before * 16..]) {
+                *b ^= p;
+            }
+        }
+        out.extend_from_slice(&block);
+    }
+    out
 }
 
 fn drop_crypt_filter(dict: &mut Vec<(Vec<u8>, PdfVal)>) {
@@ -422,9 +436,8 @@ fn hash(password: &[u8], salt: &[u8], user: &[u8]) -> [u8; 32] {
             break;
         }
     }
-    let mut out = [0; 32];
-    out.copy_from_slice(&k[..32]);
-    out
+    // The shortest of the three gives 32 bytes.
+    std::array::from_fn(|i| k[i])
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
@@ -521,18 +534,29 @@ fn say_revision_6(catalog: &mut PdfVal) {
 mod tests {
     use super::*;
 
+    /// Something to type.
+    fn typed(codes: &[u32]) -> String {
+        codes.iter().filter_map(|c| char::from_u32(*c)).collect()
+    }
+
     #[test]
     fn a_password_is_the_same_on_every_keyboard() {
         // One letter, or the letter and its mark apart; a wide digit; a space that does not break.
         assert_eq!(
-            prepare("\u{E9}1 a").unwrap(),
-            prepare("e\u{301}\u{FF11}\u{A0}a").unwrap()
+            prepare(&typed(&[0xE9, 0x31, 0x20, 0x61])).unwrap(),
+            prepare(&typed(&[0x65, 0x301, 0xFF11, 0xA0, 0x61])).unwrap()
         );
-        assert_eq!(prepare("\u{FEFB}").unwrap(), prepare("لا").unwrap());
-        assert_eq!(prepare("a\u{200F}b"), Err(PasswordProblem::BadCharacter));
-        assert_eq!(prepare("a\tb"), Err(PasswordProblem::BadCharacter));
-        assert_eq!(prepare(&"س".repeat(64)), Err(PasswordProblem::TooLong));
-        assert_eq!(prepare(&"س".repeat(63)).unwrap().len(), 126);
+        assert_eq!(
+            prepare(&typed(&[0xFEFB])).unwrap(),
+            prepare(&typed(&[0x644, 0x627])).unwrap()
+        );
+        for bad in [0x200F, 0x9] {
+            let text = typed(&[0x61, bad, 0x62]);
+            assert_eq!(prepare(&text), Err(PasswordProblem::BadCharacter));
+        }
+        let long = typed(&[0x633; 64]);
+        assert_eq!(prepare(&long), Err(PasswordProblem::TooLong));
+        assert_eq!(prepare(&typed(&[0x633; 63])).unwrap().len(), 126);
     }
 
     #[test]
@@ -557,19 +581,19 @@ mod tests {
             copy: false,
             ..Allowed::default()
         };
-        let owner = "ب".repeat(4);
-        let lock = Protection::new("", &owner, allowed).unwrap();
+        let (none, owner) = (String::new(), typed(&[0x628; 4]));
+        let lock = Protection::new(&none, &owner, allowed).unwrap();
         assert!(!lock.asks_to_open() && !format!("{lock:?}").contains("key"));
         let mut block = Block::<aes::Aes256>::clone_from_slice(&lock.perms);
         aes::cipher::BlockDecrypt::decrypt_block(&aes::Aes256::new((&lock.key).into()), &mut block);
         assert_eq!(block[..4], allowed.bits().to_le_bytes());
         assert_eq!(block[4..12], *b"\xFF\xFF\xFF\xFFTadb");
         assert_eq!(
-            Protection::new("", "", Allowed::default()).unwrap_err(),
+            Protection::new(&none, &none, Allowed::default()).unwrap_err(),
             PasswordProblem::Missing
         );
         assert_eq!(
-            Protection::new(&owner, "", allowed).unwrap_err(),
+            Protection::new(&owner, &none, allowed).unwrap_err(),
             PasswordProblem::LimitsNeedOwner
         );
         assert_eq!(
