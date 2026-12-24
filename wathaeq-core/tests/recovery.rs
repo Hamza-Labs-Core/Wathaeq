@@ -196,7 +196,7 @@ fn a_copy_of_a_locked_file_opens_with_the_same_password_only() {
 
     // Another password was chosen for the saved file. The file still has the old one.
     edit.protect(Some(
-        Protection::new(&word(7), "", Allowed::default()).unwrap(),
+        Protection::new(&word(7), &String::new(), Allowed::default()).unwrap(),
     ))
     .unwrap();
     let copy = edit.snapshot().recovery_bytes(Some(&lock)).unwrap();
@@ -208,7 +208,7 @@ fn a_copy_of_a_locked_file_opens_with_the_same_password_only() {
 #[test]
 fn passwords_chosen_for_the_saved_file_are_not_forgotten() {
     let mut edit = session(sample(), None);
-    let chosen = Protection::new(&word(3), "", Allowed::default()).unwrap();
+    let chosen = Protection::new(&word(3), &String::new(), Allowed::default()).unwrap();
     edit.protect(Some(chosen)).unwrap();
     let copy = edit.recovery_bytes(None).unwrap();
     assert!(matches!(back(&copy, None), Err(Error::PasswordRequired)));

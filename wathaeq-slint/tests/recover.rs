@@ -102,6 +102,14 @@ fn fill(ui: &ViewerWindow, text: &str) {
     assert!(ui.get_dirty());
 }
 
+/// Another one each time.
+fn password() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    format!("{}-{}", std::process::id(), now.as_nanos())
+}
+
 fn asked(ui: &ViewerWindow) -> bool {
     ui.global::<Recover>().get_open()
 }
@@ -257,10 +265,10 @@ fn the_copy_of_a_locked_file_asks_for_its_password() {
     on_ui_thread(|| {
         let folder = Folder::new("locked");
         let path = folder.0.join("a.pdf");
-        let word: String = ('b'..='i').collect();
+        let word = password();
         let bytes = sample_form::bytes(false, 0);
         let mut edit = EditSession::open(bytes, Limits::attachment()).unwrap();
-        let lock = Protection::new(&word, "", Allowed::default()).unwrap();
+        let lock = Protection::new(&word, &String::new(), Allowed::default()).unwrap();
         edit.protect(Some(lock)).unwrap();
         std::fs::write(&path, edit.save_bytes(SaveMode::Compact).unwrap()).unwrap();
 
@@ -429,10 +437,10 @@ fn a_copy_without_the_latest_changes_says_so() {
         wait_until("a copy", || folder.copies().len() == 1);
 
         // Pages of a file with a password come in, and nobody may keep them unlocked.
-        let word: String = ('b'..='i').collect();
+        let word = password();
         let mut other =
             EditSession::open(sample_form::bytes(false, 0), Limits::attachment()).unwrap();
-        let lock = Protection::new(&word, "", Allowed::default()).unwrap();
+        let lock = Protection::new(&word, &String::new(), Allowed::default()).unwrap();
         other.protect(Some(lock)).unwrap();
         let other = other.save_bytes(SaveMode::Compact).unwrap();
         let session = tabs.session().unwrap();
