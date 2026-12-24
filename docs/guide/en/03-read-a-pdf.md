@@ -12,6 +12,17 @@ Read in **Reader mode**.
 
 Click **Sidebar** to show or hide the side pane.
 
+### Go to a page
+
+1. Click the page number in the toolbar, or press <kbd>Ctrl+G</kbd>.
+2. Type the number and press <kbd>Enter</kbd>. <kbd>Esc</kbd> leaves you where you are.
+
+If the pages have labels, such as iv or A-2, the toolbar shows the label with the number after it. Type either one. When a label and a number are the same, the label counts.
+
+### Back to where you were
+
+After a link, a search, a title or a page number, press <kbd>Alt+←</kbd> to go back to the place you came from, and <kbd>Alt+→</kbd> to go forward again. The command field has them as **Back to where you were** and **Forward again**. All the results of one search count as one step. When pages are moved, it still goes back to the same page. Each open file has its own way back.
+
 ## Change the outline
 
 The outline is the list of titles beside the pages. Other readers show it as bookmarks. The tools above the list change it:

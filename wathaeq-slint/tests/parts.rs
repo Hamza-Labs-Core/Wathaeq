@@ -30,6 +30,9 @@ impl PartsWriter for Shelf {
             .push((name.clone(), bytes.into()));
         Ok(source.with_file_name(name))
     }
+    fn redacted(&self, source: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Ok(source.into())
+    }
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf> {
         Ok(source.with_file_name("new files"))
     }

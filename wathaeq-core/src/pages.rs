@@ -1940,6 +1940,16 @@ impl EditSession {
         }
     }
 
+    /// A number that stays with this page when pages are moved, added or deleted.
+    pub fn page_id(&self, page: usize) -> Option<u64> {
+        self.current.pages.get(page).map(|slot| slot.slot_id)
+    }
+
+    /// Where the page with this id is now.
+    pub fn page_with_id(&self, id: u64) -> Option<usize> {
+        self.current.pages.iter().position(|slot| slot.slot_id == id)
+    }
+
     /// Return current page summaries (for Organizer Grid UI & tests).
     pub fn page_summaries(&self) -> Vec<EditablePageSummary> {
         let labels = self.current.page_labels.as_slice();

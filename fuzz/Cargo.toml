@@ -9,6 +9,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+hayro-syntax = "0.10.0"
 libfuzzer-sys = "0.4"
 wathaeq-core = { path = "../wathaeq-core" }
 wathaeq-render = { path = "../wathaeq-render" }
@@ -16,6 +17,13 @@ wathaeq-render = { path = "../wathaeq-render" }
 [[bin]]
 name = "attachment"
 path = "fuzz_targets/attachment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redact"
+path = "fuzz_targets/redact.rs"
 test = false
 doc = false
 bench = false

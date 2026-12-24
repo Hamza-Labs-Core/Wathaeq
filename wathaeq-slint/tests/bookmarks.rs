@@ -388,6 +388,19 @@ fn the_command_is_there_only_where_the_file_can_be_saved() {
     assert!(listed(true) && !listed(false));
 }
 
+#[test]
+fn a_search_that_a_new_title_stops_does_not_go_on_in_the_status() {
+    on_ui_thread(|| {
+        let (ui, _) = open(TWO_CHAPTERS, false);
+        ui.invoke_find("ink".into(), false);
+        assert_eq!(ui.get_status(), "Searching…");
+        ui.global::<Bookmarks>().invoke_add(0, 0.0);
+        assert_eq!(shown(&ui).len(), 3);
+        assert_eq!(ui.get_status(), "");
+        ui.hide().unwrap();
+    });
+}
+
 /// Only the titles with others under them have an arrow, but all leave its place free.
 #[test]
 fn what_is_under_a_title_begins_further_in() {
@@ -473,15 +486,22 @@ fn screenshots() {
 #[test]
 fn a_highlight_keeps_the_name_being_written() {
     on_ui_thread(|| {
-        let (ui, _) = open(TWO_CHAPTERS, false);
+        // The letters of the sample book have no Unicode values, so its text can't be marked.
+        let path = "../docs/samples/agreement-en.pdf";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        let bytes = std::fs::read(path).unwrap();
+        let (ui, _) = common::window(bytes, "agreement.pdf", false);
+        settle(ui.window());
         let titles = ui.global::<Bookmarks>();
+        let cards = || ui.global::<Markup>().get_cards().row_count();
+        let before = cards();
         titles.set_chosen(0);
         ui.invoke_select_all(0);
         titles.invoke_edit();
         titles.set_draft("Ink".into());
         ui.global::<Markup>().invoke_press(1);
         settle(ui.window());
-        assert_eq!(ui.global::<Markup>().get_cards().row_count(), 1);
+        assert_eq!(cards(), before + 1);
         assert!(shown(&ui)[0].starts_with("Ink"), "{}", shown(&ui)[0]);
         ui.hide().unwrap();
     });

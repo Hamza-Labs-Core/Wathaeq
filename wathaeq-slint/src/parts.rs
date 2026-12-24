@@ -23,6 +23,8 @@ const LONGEST_NAME: usize = 160;
 pub trait PartsWriter: Send + Sync {
     /// Write the pages taken out of `source` as one new file, and tell which.
     fn extracted(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf>;
+    /// Write `source` without what was blacked out as one new file, and tell which.
+    fn redacted(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf>;
     /// Make a new empty folder for the parts of `source`.
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf>;
     /// Write one part in that folder.
@@ -91,7 +93,7 @@ fn part_name(stem: &str, title: Option<&str>, index: usize, width: usize) -> Str
 }
 
 /// What came of it, said in the window.
-struct Said {
+pub(crate) struct Said {
     failed: bool,
     en: String,
     ar: String,
@@ -105,7 +107,7 @@ fn done(en: String, ar: String) -> Said {
     }
 }
 
-fn failed(en: &str, ar: &str) -> Said {
+pub(crate) fn failed(en: &str, ar: &str) -> Said {
     Said {
         failed: true,
         en: en.into(),
@@ -113,7 +115,7 @@ fn failed(en: &str, ar: &str) -> Said {
     }
 }
 
-fn not_written(err: &std::io::Error) -> Said {
+pub(crate) fn not_written(err: &std::io::Error) -> Said {
     let kind = err.kind();
     failed(
         &format!("The new files couldn't be saved next to this one ({kind:?})."),
@@ -128,7 +130,7 @@ fn not_made(err: &Error) -> Said {
     )
 }
 
-fn say(win: &ViewerWindow, said: Said) {
+pub(crate) fn say(win: &ViewerWindow, said: Said) {
     let text = if win.get_rtl() { said.ar } else { said.en };
     if said.failed {
         win.set_status("".into());
@@ -140,7 +142,7 @@ fn say(win: &ViewerWindow, said: Said) {
 }
 
 /// The name of a file or folder, kept apart from the text around it.
-fn name_of(path: &Path) -> String {
+pub(crate) fn name_of(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     format!("\u{2068}{name}\u{2069}")
 }
@@ -440,6 +442,7 @@ impl TabSet {
     /// Let the window make new files out of pages, written by `writer`.
     pub fn set_parts_writer(self: &Rc<Self>, writer: Arc<dyn PartsWriter>) {
         let Some(win) = self.window() else { return };
+        super::redact::set_writer(self, &win, Arc::clone(&writer));
         let cutter = Rc::new(Cutter {
             tabs: Rc::downgrade(self),
             weak: win.as_weak(),

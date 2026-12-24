@@ -612,6 +612,7 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     ui.set_version(ui.get_version().wrapping_add(1));
     super::sign::sync(win, session);
     super::writing::sync(win, session);
+    super::redact::sync(win, session);
     if more {
         let weak = win.as_weak();
         slint::Timer::single_shot(Duration::from_millis(60), move || {
@@ -1189,7 +1190,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
                 .and_then(|m| Some((m.page, s.view_rects(m).first()?.y)))
         };
         if let Some((page, y)) = place {
-            win.invoke_jump(page as i32, y);
+            win.invoke_travel(page as i32, y, false);
         }
         // Its frame has the keys that change it.
         if win.global::<Signing>().get_text() {

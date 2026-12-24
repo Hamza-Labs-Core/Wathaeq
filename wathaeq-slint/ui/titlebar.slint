@@ -5,6 +5,7 @@
 import {
     Tokens, KitText, Suite, SuiteApp, PageView, PageSample, PaletteItem, IconPaths, IconShape, Glyph, Tooltip,
     NavIcons, AppIcons, IconButton, StateIcon, StateKind, MaktabSettings, SettingsButton, MaktabHelp, HelpButton,
+    RecentFiles,
 } from "@maktab-kit/kit.slint";
 
 component PaperMenu inherits Rectangle {
@@ -237,8 +238,10 @@ export component TitleBar inherits Rectangle {
         : root.filter(root.commands, root.query);
     private property <[PaletteItem]> with-settings: MaktabSettings.ready
         ? MaktabSettings.commands(root.own-results, root.query) : root.own-results;
-    private property <[PaletteItem]> results: MaktabHelp.ready
+    private property <[PaletteItem]> with-help: MaktabHelp.ready
         ? MaktabHelp.commands(root.with-settings, root.query) : root.with-settings;
+    private property <[PaletteItem]> results: RecentFiles.files.length > 0
+        ? RecentFiles.commands(root.with-help, root.query, RecentFiles.first-command) : root.with-help;
     private property <bool> show-field: root.width >= 900px;
     private property <length> center-width: root.show-field ? clamp(root.width * 0.3, 240px, 380px) : 0px;
     private property <length> zone-width: (root.width - 20px - root.center-width - (root.show-field ? 24px : 12px)) / 2;
@@ -247,6 +250,7 @@ export component TitleBar inherits Rectangle {
 
     /// Open the command palette with an empty query (the field and Ctrl+K).
     public function open-palette() {
+        RecentFiles.refresh();
         root.query = "";
         root.chosen = 0;
         palette.show();
@@ -703,7 +707,7 @@ export component TitleBar inherits Rectangle {
         if MaktabSettings.ready && id == 9200 { MaktabSettings.open(); }
         else if MaktabHelp.ready && id == 9201 { MaktabHelp.open(""); }
         else if PageView.available && id >= 9100 && id <= 9104 { PageView.choose(id - 9100); }
-        else { root.command(id); }
+        else if !RecentFiles.run(id) { root.command(id); }
     }
 
 }

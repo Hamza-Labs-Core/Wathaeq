@@ -2,12 +2,14 @@
 // Highlights, underlines, strikes and notes: the tool bar, the list at the side of the page
 // and their state. A host that embeds the viewer leaves `Markup.available` off and sees none
 // of it.
-import { LineEdit, ListView, TextEdit } from "std-widgets.slint";
+import { ListView, TextEdit } from "std-widgets.slint";
 import {
     Tokens, Icon, IconShape, IconButton, Tooltip, TooltipState,
     AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons,
 } from "@maktab-kit/kit.slint";
 import { Across, Answers } from "across.slint";
+import { RedactIcons, Redacting } from "redact.slint";
+import { KeptEdit, Typing } from "typing.slint";
 import { Writing } from "writing.slint";
 
 export struct MarkCard {
@@ -49,7 +51,7 @@ export global Markup {
     in property <bool> available: false;
     // The bar and the list are showing.
     in-out property <bool> open: false;
-    // 0 none, 1 highlight, 2 underline, 3 strike, 4 note, 6 text on the page
+    // 0 none, 1 highlight, 2 underline, 3 strike, 4 note, 5 black out, 6 text on the page
     in-out property <int> tool: 0;
     in-out property <int> last-tool: 1;
     // Colour position chosen for each tool.
@@ -239,6 +241,7 @@ export component MarkupBar inherits Rectangle {
     callback undo();
     callback redo();
     callback sign();
+    callback redact();
 
     height: 44px;
     background: Tokens.base;
@@ -273,6 +276,15 @@ export component MarkupBar inherits Rectangle {
                 enabled: root.enabled;
                 checked: root.signing;
                 clicked => { root.sign(); }
+            }
+            if Redacting.available: IconButton {
+                icon: RedactIcons.black-out;
+                text: root.rtl ? "حجب نهائي" : "Black out for good";
+                enabled: root.enabled;
+                checked: Redacting.open;
+                clicked => {
+                    if Redacting.open { Redacting.close(); } else { root.redact(); }
+                }
             }
         }
         Rectangle { width: 1px; background: Tokens.border-card; }
@@ -647,7 +659,12 @@ export component CommentsPanel inherits Rectangle {
                 placeholder-text: Markup.replying
                     ? (root.rtl ? "اكتب ردًّا" : "Write a reply") : (root.rtl ? "اكتب تعليقًا" : "Write a comment");
                 private property <int> asked: Markup.focus-editor;
-                init => { if Markup.focus-editor > 0 { self.focus(); } }
+                init => {
+                    if Markup.focus-editor > 0 {
+                        self.focus();
+                        Typing.note(2, true);
+                    }
+                }
                 key-pressed(e) => {
                     if Markup.replying && e.text == Key.Escape {
                         Markup.leave-reply();
@@ -656,8 +673,13 @@ export component CommentsPanel inherits Rectangle {
                     return reject;
                 }
                 changed asked => { self.focus(); }
+                private property <int> again: Typing.again;
+                changed again => { if Typing.wanted == 2 { self.focus(); } }
                 // A reply stays here until something else is done, so that Tab reaches its buttons.
-                changed has-focus => { if !self.has-focus && !Markup.replying { Markup.commit(); } }
+                changed has-focus => {
+                    Typing.note(2, self.has-focus);
+                    if !self.has-focus && !Markup.replying { Markup.commit(); }
+                }
             }
             // The keys of the page do not reach these buttons, so Escape is answered here, before
             // the button: that would only close its own tooltip, which Tab opens at once.
@@ -706,7 +728,8 @@ export component CommentsPanel inherits Rectangle {
         Rectangle { height: 1px; background: Tokens.border-card; }
         VerticalLayout {
             padding: 8px;
-            LineEdit {
+            KeptEdit {
+                place: 13;
                 horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 height: 30px;
                 enabled: root.enabled;

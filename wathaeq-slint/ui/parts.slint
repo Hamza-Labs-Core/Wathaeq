@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Page numbers, headers and footers, and making new files out of some of the pages.
-import { LineEdit } from "std-widgets.slint";
+import { KeptEdit } from "typing.slint";
 import { Tokens, IconButton, IconLabelButton, Icon, AppIcons, EditIcons, InsertIcons, NavIcons } from "@maktab-kit/kit.slint";
 import { Across } from "across.slint";
 
@@ -44,7 +44,7 @@ component Heading inherits Text {
     horizontal-alignment: Tokens.rtl ? right : left;
 }
 
-component Field inherits LineEdit {
+component Field inherits KeptEdit {
     height: 30px;
     horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
 }
@@ -191,6 +191,7 @@ component ShortLabel inherits Text {
 
 component ShortField inherits HorizontalLayout {
     in property <string> label;
+    in property <int> place;
     in property <bool> enabled;
     in-out property <string> text <=> field.text;
     callback accepted();
@@ -199,6 +200,7 @@ component ShortField inherits HorizontalLayout {
     // The label is on the side where reading begins.
     if !Tokens.rtl: ShortLabel { text: root.label; }
     field := Field {
+        place: root.place;
         width: 84px;
         enabled: root.enabled;
         accessible-label: root.label;
@@ -247,17 +249,20 @@ export component NumberingPanel inherits VerticalLayout {
     if Numbering.place != 0: ShortField {
         enabled: root.enabled;
         label: Tokens.rtl ? "أول رقم" : "First number";
+        place: 20;
         text <=> Numbering.first;
         accepted => { Numbering.apply(); }
     }
     Field {
         enabled: root.enabled;
+        place: 21;
         text <=> Numbering.header;
         placeholder-text: Tokens.rtl ? "نص الترويسة" : "Header text";
         accessible-label: Tokens.rtl ? "نص الترويسة" : "Header text";
     }
     Field {
         enabled: root.enabled;
+        place: 22;
         text <=> Numbering.footer;
         placeholder-text: Tokens.rtl ? "نص التذييل" : "Footer text";
         accessible-label: Tokens.rtl ? "نص التذييل" : "Footer text";
@@ -303,6 +308,7 @@ export component SplittingPanel inherits VerticalLayout {
     Heading { text: Tokens.rtl ? "استخراج صفحات وتقسيم الملف" : "Extract and Split"; }
     pages := Field {
         enabled: root.ready;
+        place: 23;
         text <=> Splitting.pages;
         placeholder-text: root.selected > 0
             ? (Tokens.rtl ? "الصفحات المحددة" : "Selected pages")
@@ -327,17 +333,20 @@ export component SplittingPanel inherits VerticalLayout {
     if Splitting.way == 0: ShortField {
         enabled: root.ready;
         label: Tokens.rtl ? "صفحات كل ملف" : "Pages in each file";
+        place: 24;
         text <=> Splitting.every;
         accepted => { Splitting.split(); }
     }
     if Splitting.way == 2: ShortField {
         enabled: root.ready;
         label: Tokens.rtl ? "أكبر حجم بالميغابايت" : "Largest size in MB";
+        place: 25;
         text <=> Splitting.size;
         accepted => { Splitting.split(); }
     }
     if Splitting.way == 3: Field {
         enabled: root.ready;
+        place: 26;
         text <=> Splitting.lists;
         placeholder-text: Tokens.rtl ? "مثال: 1-3؛ 4-9" : "e.g. 1-3; 4-9";
         accessible-label: Tokens.rtl ? "نطاق لكل ملف، بينها فاصلة منقوطة" : "A range for each file, with semicolons between";

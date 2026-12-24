@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Text typed straight onto a page: the field it is written in, and what the bar offers for it.
 import { Tokens, IconButton, Field } from "@maktab-kit/kit.slint";
+import { Places } from "places.slint";
 
 // How much room the words need, in page points.
 export struct WritingRoom {
@@ -95,7 +96,11 @@ export component TypeField inherits Rectangle {
         accessible-label: root.rtl ? "نص على الصفحة" : "Text on the page";
         init => { self.focus(); }
         changed has-focus => {
-            if !self.has-focus && Writing.open { Writing.finish(false); }
+            if !self.has-focus && Writing.open {
+                Writing.finish(false);
+                // Another program is in front now, for example.
+                if !Writing.open && Places.unheld() { root.done(); }
+            }
         }
         key-pressed(e) => {
             if e.text == Key.Escape || (e.text == Key.Return && e.modifiers.control) {
