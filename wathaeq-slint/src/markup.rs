@@ -4,7 +4,7 @@
 
 use super::{
     page_rect_to_view,
-    save_as::{is_chosen, nothing_saved, once_answered, take_chosen, with_target, SaveTarget},
+    save_as::{self, take_chosen, with_target, LateSave, Later, SaveTarget},
     selection::{Span, MOST_PAGES},
     view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session, Signing,
     ViewerWindow,
@@ -912,6 +912,67 @@ impl Desk {
         self.run(&win, action)
     }
 
+    /// The pages, or the way the file is written, break the signature of a file.
+    fn breaks_signature(&self, compact: bool) -> bool {
+        let s = self.parts.state.borrow();
+        let compact = compact || s.edit.protection().is_some();
+        let notice = s.edit.save_notice(compact);
+        matches!(notice, EditNotice::Signed | EditNotice::Certified(_))
+            && s.edit.is_dirty()
+            && (compact || !s.edit.pages_untouched())
+    }
+
+    /// Write the file, once its drive answers. Everything is asked and finished by now, so that
+    /// the answer disturbs nobody.
+    fn save(&self, win: &ViewerWindow, compact: bool, decrypt: bool, target: Option<SaveTarget>) {
+        let state = &self.parts.state;
+        let place = match &target {
+            Some(target) => Some(target.path.clone()),
+            None => state.borrow().save_place.as_ref().map(|p| p.borrow().clone()),
+        };
+        if let Some(path) = place {
+            if super::drives::keeps_waiting(&path) {
+                let later = Later {
+                    path,
+                    compact,
+                    decrypt,
+                    target,
+                    told: self.breaks_signature(compact),
+                };
+                return save_as::wait(win, state, later);
+            }
+            save_as::replace_waiting(win, state, target.is_some());
+        }
+        with_target(target, || (self.parts.save)(win, compact, decrypt));
+    }
+
+    /// The same after the wait.
+    fn save_late(&self, win: &ViewerWindow, later: Later) {
+        let target = later.target;
+        match &target {
+            Some(target) => {
+                if !save_as::is_free(win, target) {
+                    return;
+                }
+            }
+            None => {
+                // It was saved as another file meanwhile.
+                let place = self.parts.state.borrow().save_place.clone();
+                if place.is_none_or(|place| *place.borrow() != later.path) {
+                    return;
+                }
+            }
+        }
+        if !later.told && self.breaks_signature(later.compact) {
+            // Because of a change that came during the wait.
+            self.request_now(Action::Save(later.compact, later.decrypt, target));
+            return;
+        }
+        with_target(target, || {
+            (self.parts.save)(win, later.compact, later.decrypt)
+        });
+    }
+
     fn run(&self, win: &ViewerWindow, action: Action) -> bool {
         if matches!(action, Action::Fill(..) | Action::ClearForm) {
             return super::forms::run(self, win, &action);
@@ -941,7 +1002,7 @@ impl Desk {
             [c.red(), c.green(), c.blue()]
         };
         if let Action::Save(compact, decrypt, target) = action {
-            with_target(target, || (self.parts.save)(win, compact, decrypt));
+            self.save(win, compact, decrypt, target);
             return true;
         }
         let mut s = self.parts.state.borrow_mut();
@@ -1344,30 +1405,21 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     super::sign::bind(win, &desk);
     super::writing::bind(win, &desk);
     let f = Rc::clone(&filler);
-    let save = move |compact, decrypt| {
+    let late = {
+        let d = Rc::clone(&desk);
+        let late: Rc<LateSave> = Rc::new(move |win: &ViewerWindow, later| d.save_late(win, later));
+        desk.parts.state.borrow_mut().late_save = Some(Rc::downgrade(&late));
+        late
+    };
+    win.on_organize_save(move |compact, decrypt| {
+        // Only this keeps it, so it is gone once another file shows.
+        let _late = &late;
         if let Some(win) = d.weak.upgrade() {
             super::bookmarks::settle(&win);
         }
         if super::writing::settle(&d) && f.commit() {
             d.request(Action::Save(compact, decrypt, take_chosen()));
         }
-    };
-    // Only the callback keeps this, so it is gone once another file shows.
-    let save = Rc::new(save);
-    let (state, weak) = (Rc::clone(&desk.parts.state), win.as_weak());
-    win.on_organize_save(move |compact, decrypt| {
-        let Some(win) = weak.upgrade() else { return };
-        let place = state.borrow().save_place.clone();
-        let Some(place) = place.filter(|_| !is_chosen()) else {
-            return save(compact, decrypt);
-        };
-        let (file, save) = (place.borrow().clone(), Rc::downgrade(&save));
-        once_answered(&win, &file.clone(), move |win| match save.upgrade() {
-            // It was saved as another file meanwhile.
-            Some(_) if *place.borrow() != file => {}
-            Some(save) if !win.get_update_installing() => save(compact, decrypt),
-            _ => nothing_saved(win),
-        });
     });
     let d = Rc::clone(&desk);
     let f = Rc::clone(&filler);
