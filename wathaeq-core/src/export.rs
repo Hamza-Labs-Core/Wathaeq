@@ -9,6 +9,7 @@ use crate::image_io::{encode_png, ImageFormat};
 use crate::limits::Limits;
 use crate::pages::PageSize;
 use crate::preflight::{decode_stream_bounded, preflight_page, StreamDecodeErr};
+use crate::redact::needed::{self, Names};
 use crate::writer::{find_inherited_entry, PdfBuilder, PdfCopier, PdfVal};
 use hayro_syntax::object::stream::ImageDecodeParams;
 use hayro_syntax::object::{
@@ -1627,7 +1628,8 @@ pub(crate) fn page_to_form_xobject(
     )
 }
 
-/// `paper` says which annotations are on layers that are not printed.
+/// `paper` says which annotations are on layers that are not printed. With it, only what the page
+/// draws is copied, and nothing that the page leaves open reaches the annotations.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn page_to_form_xobject_opts(
     doc: &Document,
@@ -1674,8 +1676,15 @@ pub(crate) fn page_to_form_xobject_opts(
         raw_stream_bytes
     };
 
+    if paper.is_some() {
+        copier.only_used();
+    }
+    // What the annotations use of the lists of the page.
+    let mut shared = Names::default();
     // Copy page `/Resources` (including inherited resources from ancestor `/Pages` nodes).
-    let mut res_val = if let Some(raw_res) = raw_page.raw().get_raw::<HObject<'_>>(b"Resources") {
+    let mut res_val = if paper.is_some() {
+        PdfVal::Dict(Vec::new())
+    } else if let Some(raw_res) = raw_page.raw().get_raw::<HObject<'_>>(b"Resources") {
         copier.convert_maybe_ref(raw_res, builder, 1)?
     } else if let Some(inh) =
         find_inherited_entry(doc.raw_pdf().xref(), raw_page.raw(), b"Resources", limits.max_depth)
@@ -1712,6 +1721,10 @@ pub(crate) fn page_to_form_xobject_opts(
                 .dict_entries()
                 .map(|entries| entries.iter().map(|(k, _)| k.clone()).collect())
                 .unwrap_or_default();
+            if paper.is_some() {
+                let names = raw_page.resources().x_objects.keys();
+                used_xobj_names.extend(names.map(|name| name.as_ref().to_vec()));
+            }
 
             let mut ap_xobjs: Vec<(Vec<u8>, PdfVal)> = Vec::new();
             let mut ap_seq = 0usize;
@@ -1755,6 +1768,13 @@ pub(crate) fn page_to_form_xobject_opts(
                 let Some(ap_stream) = normal_stream else {
                     continue;
                 };
+                if paper.is_some() {
+                    // It is not on the screen either, and is counted as not printed.
+                    if ap_stream.decoded_data().is_err() {
+                        continue;
+                    }
+                    shared.add(&ap_stream, raw_page.resources(), limits)?;
+                }
                 let ap_bbox = ap_stream
                     .dict()
                     .get::<HRect>(b"BBox")
@@ -1799,7 +1819,7 @@ pub(crate) fn page_to_form_xobject_opts(
                 };
                 ap_xobjs.push((ap_name.as_bytes().to_vec(), PdfVal::obj_ref(ap_id)));
                 annot_ops.push_str(&format!(
-                    "q\n{sx:.5} 0 0 {sy:.5} {tx:.3} {ty:.3} cm\n/{ap_name} Do\nQ\n"
+                    "q\n{sx:.9} 0 0 {sy:.9} {tx:.4} {ty:.4} cm\n/{ap_name} Do\nQ\n"
                 ));
             }
 
@@ -1812,6 +1832,38 @@ pub(crate) fn page_to_form_xobject_opts(
         }
     }
 
+    let content = if paper.is_some() {
+        let lists = raw_page.resources();
+        let (data, names) = needed::content(&stream_bytes, lists, limits)?;
+        let own = names.copy(lists, copier, builder, 1)?;
+        let form = builder.try_add_object(PdfVal::Stream {
+            dict: vec![
+                (b"Type".to_vec(), PdfVal::name(b"XObject")),
+                (b"Subtype".to_vec(), PdfVal::name(b"Form")),
+                (b"BBox".to_vec(), PdfVal::rect(cb.x0, cb.y0, cb.x1, cb.y1)),
+                (b"Resources".to_vec(), own),
+                (b"Filter".to_vec(), PdfVal::name(b"FlateDecode")),
+            ],
+            data: miniz_oxide::deflate::compress_to_vec_zlib(&data, 6),
+        })?;
+        let mut around = shared.copy(lists, copier, builder, 1)?;
+        let mut drawings: Vec<(Vec<u8>, PdfVal)> = Vec::new();
+        for lists in [&around, &res_val] {
+            let known = lists.dict_get(b"XObject").and_then(PdfVal::dict_entries);
+            drawings.extend(known.into_iter().flatten().cloned());
+        }
+        let mut name = b"WqPage".to_vec();
+        while lists.x_objects.contains_key(&name) {
+            name.push(b'_');
+        }
+        drawings.push((name.clone(), PdfVal::obj_ref(form)));
+        around.dict_set(b"XObject", PdfVal::Dict(drawings));
+        res_val = around;
+        [b"/".as_slice(), &name, b" Do"].concat()
+    } else {
+        stream_bytes
+    };
+
     // Transform source page user space `[cb.x0..cb.x1] x [cb.y0..cb.y1]` into upright visual space
     // `[0..vis_w] x [0..vis_h]` applying BOTH CropBox origin shift AND `/Rotate`!
     let (vis_w, vis_h, [a, b, c, d, e, f]) = match raw_page.rotation() {
@@ -1821,7 +1873,7 @@ pub(crate) fn page_to_form_xobject_opts(
         Rotation::FlippedHorizontal => (ch, cw, [0.0, 1.0, -1.0, 0.0, cb.y1, -cb.x0]),
     };
 
-    let mut combined = Vec::with_capacity(stream_bytes.len() + annot_ops.len() + 128);
+    let mut combined = Vec::with_capacity(content.len() + annot_ops.len() + 128);
     combined.extend_from_slice(
         format!(
             "q\n{a:.6} {b:.6} {c:.6} {d:.6} {e:.4} {f:.4} cm\n{x0:.4} {y0:.4} {cw:.4} {ch:.4} re W n\nq\n",
@@ -1830,7 +1882,7 @@ pub(crate) fn page_to_form_xobject_opts(
         )
         .as_bytes(),
     );
-    combined.extend_from_slice(&stream_bytes);
+    combined.extend_from_slice(&content);
     combined.extend_from_slice(b"\nQ\n");
     if !annot_ops.is_empty() {
         combined.extend_from_slice(annot_ops.as_bytes());

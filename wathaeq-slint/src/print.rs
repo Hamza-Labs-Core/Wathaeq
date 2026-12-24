@@ -9,13 +9,15 @@ use maktab_kit::print::{
     Cancel, Error, Printout, Result, Setup, Source,
 };
 use slint::ComponentHandle;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use wathaeq_core::print::{
     arrange, reads_rtl, write_sheets, Arrangement, Faces, NotPrinted, PaperDocument, SheetOptions,
 };
 use wathaeq_core::{format_page_label, read_page_labels, Document, PrintScale};
+use wathaeq_render::{render_checked, PartialReason, RenderOptions};
 
 /// What the desktop does for the print window. Tests bring their own, so that
 /// nothing reaches a real printer.
@@ -66,12 +68,17 @@ pub struct Paper {
     locked: bool,
     /// The user agreed to an open copy of it already.
     open_copy: bool,
+    /// The pages with places that are marked and not blacked out yet.
+    marked: BTreeSet<usize>,
     /// The pages have other names than their numbers.
     named: bool,
     /// The document without what is hidden on paper, once it is needed.
     on_paper: Mutex<Option<Arc<PaperDocument>>>,
     /// The pages that turned out to be damaged.
     damaged: Mutex<BTreeSet<usize>>,
+    /// Whether a page has a picture or a font that cannot be drawn, as far as
+    /// it was looked at.
+    undrawn: Mutex<BTreeMap<usize, bool>>,
 }
 
 impl Paper {
@@ -106,6 +113,8 @@ impl Paper {
             named: !labels.is_empty() && (0..count).any(is_other),
             on_paper: Mutex::default(),
             damaged: Mutex::default(),
+            undrawn: Mutex::default(),
+            marked: session.marked.pages(),
             title: title.unwrap_or_default().to_string_lossy().into_owned(),
             current: current.min(count.saturating_sub(1)),
             doc,
@@ -141,12 +150,19 @@ impl Paper {
     }
 
     /// Why the pages must not be saved as a PDF, in English and Arabic.
-    fn paper_only(&self, setup: &Setup, left: NotPrinted) -> Option<(String, String)> {
+    fn paper_only(
+        &self,
+        setup: &Setup,
+        left: NotPrinted,
+        marked: bool,
+    ) -> Option<(String, String)> {
         let (english, arabic) = if !self.may_copy {
             (
                 "The author does not allow taking pages out of this file, so they can only be printed.",
                 "لا يسمح صاحب هذا الملف باستخراج صفحات منه، فيمكن طباعتها فقط.",
             )
+        } else if marked {
+            MARKED
         } else if left.marked > 0 {
             (
                 "Another app marked parts of these pages to be blacked out, but they can still be read. They are printed as you see them, and cannot be saved as a PDF.",
@@ -303,13 +319,20 @@ impl Source for Paper {
         };
         pages.retain(|page| damaged.contains(page));
         let left = paper.not_printed(&printed);
+        let undrawn = self.undrawn(&paper, &printed, cancel)?;
+        let marked = printed.iter().any(|page| self.marked.contains(page));
+        let mut notes = notes(&pages, &undrawn, left, self.named);
+        // Otherwise it is the reason not to save them.
+        if marked && !self.may_copy {
+            notes.insert(0, (MARKED.0.into(), MARKED.1.into()));
+        }
         Ok(Printout {
             pdf,
             sheets: sheets.iter().map(|sheet| sheet.size).collect(),
             // Pages over the safety limits are not on screen either.
-            partial: self.doc.has_unexposed_pages() || !pages.is_empty(),
-            notes: notes(&pages, left, self.named),
-            paper_only: self.paper_only(setup, left),
+            partial: self.doc.has_unexposed_pages() || !pages.is_empty() || !undrawn.is_empty(),
+            notes,
+            paper_only: self.paper_only(setup, left, marked),
             sides: (arrangement == Arrangement::Booklet(Faces::Both)).then_some(Sides::ShortEdge),
         })
     }
@@ -320,37 +343,139 @@ impl Paper {
         let known = self.damaged.lock();
         known.unwrap_or_else(PoisonError::into_inner).clone()
     }
+
+    /// Those of `pages` with a picture or a font that cannot be drawn. Each is
+    /// drawn once, very small, for all choices.
+    fn undrawn(
+        &self,
+        paper: &PaperDocument,
+        pages: &[usize],
+        cancel: &Cancel,
+    ) -> Result<Vec<usize>> {
+        let known = || self.undrawn.lock().unwrap_or_else(PoisonError::into_inner);
+        let new: BTreeSet<usize> = {
+            let known = known();
+            let new = pages.iter().filter(|page| !known.contains_key(*page));
+            new.copied().collect()
+        };
+        let new: Vec<usize> = new.into_iter().collect();
+        let next = AtomicUsize::new(0);
+        let look = || {
+            while !cancel.is_cancelled() {
+                let Some(&page) = new.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                let lacks = lacks_something(paper.document(), page);
+                known().insert(page, lacks);
+            }
+        };
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        std::thread::scope(|scope| {
+            for _ in 0..cores.min(4).min(new.len()) {
+                scope.spawn(look);
+            }
+        });
+        cancel.check()?;
+        let known = known();
+        let lacks = |page: &usize| known.get(page) == Some(&true);
+        Ok(pages.iter().copied().filter(|page| lacks(page)).collect())
+    }
+}
+
+fn lacks_something(doc: &Document, page: usize) -> bool {
+    let stop = AtomicBool::new(false);
+    let small = render_checked(doc, page, 0.1, RenderOptions::default(), &stop);
+    small.map_or(true, |small| {
+        // Comments without a look are counted already.
+        let counts = |reason: &PartialReason| {
+            reason.omits_content() && *reason != PartialReason::UnresolvedAnnotationAppearance
+        };
+        small.reasons.iter().any(counts)
+    })
+}
+
+/// What was marked here can still be read on the paper.
+const MARKED: (&str, &str) = (
+    "You marked parts of these pages, but they are not blacked out yet and can be read. The pages are printed as you see them, and cannot be saved as a PDF. Black out and save a copy first.",
+    "حدّدت أجزاء من هذه الصفحات، لكنها لم تُحجب بعد وقراءتها ممكنة. ستُطبع الصفحات كما تراها، ولا يمكن حفظها بصيغة PDF. احجب واحفظ نسخة أولًا.",
+);
+
+/// Page numbers for people, those in a row together. More would fill the
+/// window, so the rest is left out.
+fn list(pages: &[usize], comma: &str) -> String {
+    const SHOWN: usize = 12;
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    for page in pages.iter().map(|page| page + 1) {
+        match rows.last_mut() {
+            Some((_, last)) if *last + 1 == page => *last = page,
+            _ => rows.push((page, page)),
+        }
+    }
+    let shown = rows.iter().take(SHOWN).map(|&(first, last)| {
+        if first == last {
+            first.to_string()
+        } else {
+            format!("{first}–{last}")
+        }
+    });
+    let mut list = shown.collect::<Vec<_>>().join(comma);
+    if rows.len() > SHOWN {
+        list += comma;
+        list.push('…');
+    }
+    list
 }
 
 /// What the user should know about the pages, in English and Arabic: those that
 /// are missing, what is not on the others, and how the pages are counted.
-fn notes(missing: &[usize], left: NotPrinted, named: bool) -> Vec<(String, String)> {
+fn notes(
+    missing: &[usize],
+    undrawn: &[usize],
+    left: NotPrinted,
+    named: bool,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    // More would fill the window.
-    const SHOWN: usize = 12;
-    let list = |comma: &str| {
-        let numbers = missing
-            .iter()
-            .take(SHOWN)
-            .map(|page| (page + 1).to_string());
-        let mut list = numbers.collect::<Vec<_>>().join(comma);
-        if missing.len() > SHOWN {
-            list.push('…');
-        }
-        list
-    };
     match missing.len() {
         0 => {}
         1 => out.push((
-            format!("Page {} could not be prepared and is left out.", list("")),
-            format!("تعذّر تجهيز الصفحة {}، فتُركت.", list("")),
-        )),
-        _ => out.push((
             format!(
-                "Pages that could not be prepared are left out: {}.",
-                list(", ")
+                "Page {} could not be prepared and is left out.",
+                missing[0] + 1
             ),
-            format!("تعذّر تجهيز هذه الصفحات، فتُركت: {}.", list("، ")),
+            format!("تعذّر تجهيز الصفحة {}، فتُركت.", missing[0] + 1),
+        )),
+        n => out.push((
+            format!(
+                "{n} pages could not be prepared and are left out: {}.",
+                list(missing, ", ")
+            ),
+            format!(
+                "تعذّر تجهيز هذه الصفحات وعددها {n}، فتُركت: {}.",
+                list(missing, "، ")
+            ),
+        )),
+    }
+    match undrawn.len() {
+        0 => {}
+        1 => out.push((
+            format!(
+                "Page {} has a picture or a font that Wathaeq cannot draw. It can be missing or look different.",
+                undrawn[0] + 1
+            ),
+            format!(
+                "في الصفحة {} صورة أو خط لا يستطيع وثائق رسمه، فقد ينقص أو يظهر بشكل مختلف.",
+                undrawn[0] + 1
+            ),
+        )),
+        n => out.push((
+            format!(
+                "{n} pages have pictures or fonts that Wathaeq cannot draw: {}. These can be missing or look different.",
+                list(undrawn, ", ")
+            ),
+            format!(
+                "في هذه الصفحات وعددها {n} صور أو خطوط لا يستطيع وثائق رسمها: {}. قد تنقص أو تظهر بشكل مختلف.",
+                list(undrawn, "، ")
+            ),
         )),
     }
     match left.comments {
@@ -472,4 +597,21 @@ pub(crate) fn bind(win: &ViewerWindow, session: std::rc::Rc<std::cell::RefCell<S
             open(&win, &session.borrow(), Desktop::default());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::list;
+
+    #[test]
+    fn page_numbers_in_a_row_are_one_range() {
+        assert_eq!(list(&[0, 1, 2, 4, 6, 7], ", "), "1–3, 5, 7–8");
+        let many: Vec<usize> = (0..100).collect();
+        assert_eq!(list(&many, ", "), "1–100");
+        let odd: Vec<usize> = many.iter().copied().step_by(2).collect();
+        assert_eq!(
+            list(&odd, ", "),
+            "1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, …"
+        );
+    }
 }

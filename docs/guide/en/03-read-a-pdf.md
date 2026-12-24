@@ -132,9 +132,11 @@ A PDF saved from the print window has the pages only, without links, bookmarks, 
 
 The window tells you what is not on the pages:
 
-- **Hidden layers** are not printed, and what is on them is not in the saved PDF. A layer or a watermark that is only for the screen stays on the screen, and one that is only for print is printed.
+- **Hidden layers** are not printed, and what is on them is not in the saved PDF. A layer or a watermark that is only for the screen stays on the screen, and one that is only for print is printed. Some files decide with a formula (`/VE`) when something is shown. Wathaeq does not calculate it, so what depends only on such a formula is printed. Look at the preview first.
 - **Comments and form fields** that their file does not mean for paper are not printed. The window says how many.
 - **Damaged pages** are left out, and the others are printed. The window names them.
+- **Pictures and fonts that cannot be drawn** can be missing or look different. The window names their pages.
+- **Parts that you marked but did not [black out](20-black-out.md) yet** can still be read. The window says so when you closed the bar, and the pages cannot be saved as a PDF.
 - **A protected file** is printed as it is. Its saved PDF would be open to everyone, so you have to turn on **PDF without protection** first. If the author does not allow copying, the pages can only be printed.
 - **Parts that another app marked to be blacked out** can still be read. Such pages can be printed, but not saved as a PDF.
 

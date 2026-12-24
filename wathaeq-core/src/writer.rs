@@ -755,6 +755,7 @@ pub struct PdfCopier<'a> {
     duplicated_annots: Vec<(u32, u32)>,
     copied_count: usize,
     no_layers: bool,
+    only_used: bool,
 }
 
 impl<'a> PdfCopier<'a> {
@@ -768,6 +769,7 @@ impl<'a> PdfCopier<'a> {
             duplicated_annots: Vec::new(),
             copied_count: 0,
             no_layers: false,
+            only_used: false,
         }
     }
 
@@ -775,6 +777,12 @@ impl<'a> PdfCopier<'a> {
     /// not have the names of the layers.
     pub(crate) fn drop_layers(&mut self) {
         self.no_layers = true;
+    }
+
+    /// Copy a drawing with only what it uses of its lists, and without what other apps keep in it
+    /// for themselves.
+    pub(crate) fn only_used(&mut self) {
+        self.only_used = true;
     }
 
     /// Drain `(canonical_annot_id, duplicate_annot_id)` pairs created when a source page
@@ -966,13 +974,21 @@ impl<'a> PdfCopier<'a> {
             return Ok(PdfVal::Dict(Vec::new()));
         }
         let mut entries = Vec::new();
+        let mut lists = None;
+        if self.only_used && dict.contains_key(b"CharProcs") {
+            let limits = self.limits;
+            lists = crate::redact::needed::of_font(dict, self, limits, dst, depth + 1)?;
+        }
         for (key, val) in dict.entries() {
             let k = key.as_ref();
-            if skip_keys.contains(&k) {
+            if skip_keys.contains(&k) || lists.is_some() && k == b"Resources" {
                 continue;
             }
             let converted = self.convert_maybe_ref(val, dst, depth + 1)?;
             entries.push((k.to_vec(), converted));
+        }
+        if let Some(lists) = lists {
+            entries.push((b"Resources".to_vec(), lists));
         }
         Ok(PdfVal::Dict(entries))
     }
@@ -985,10 +1001,20 @@ impl<'a> PdfCopier<'a> {
         dst: &mut PdfBuilder,
         depth: usize,
     ) -> Result<PdfVal> {
-        let dict_val = self.convert_dict(stream.dict(), dst, depth + 1, &[b"Length"])?;
-        let PdfVal::Dict(dict) = dict_val else {
+        let skip: &[&[u8]] = if self.only_used {
+            &[b"Length", b"Resources", b"PieceInfo", b"Metadata"]
+        } else {
+            &[b"Length"]
+        };
+        let dict_val = self.convert_dict(stream.dict(), dst, depth + 1, skip)?;
+        let PdfVal::Dict(mut dict) = dict_val else {
             unreachable!()
         };
+        if self.only_used {
+            let limits = self.limits;
+            let lists = crate::redact::needed::of_stream(stream, self, limits, dst, depth + 1)?;
+            dict.extend(lists.map(|lists| (b"Resources".to_vec(), lists)));
+        }
         let raw = stream.raw_data();
         Ok(PdfVal::Stream {
             dict,

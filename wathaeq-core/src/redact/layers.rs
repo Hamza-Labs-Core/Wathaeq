@@ -158,7 +158,7 @@ impl Layers {
     }
 
     /// The number of the layer that hides a picture, a drawing or a comment.
-    fn over(&self, dict: &Dict<'_>) -> Option<u32> {
+    pub(super) fn over(&self, dict: &Dict<'_>) -> Option<u32> {
         let layer = dict.get::<Dict<'_>>(b"OC")?;
         match dict.get_ref(b"OC").map(Id::from) {
             Some(id) => self.hides(Some(&layer), id).then_some(id.obj_number),

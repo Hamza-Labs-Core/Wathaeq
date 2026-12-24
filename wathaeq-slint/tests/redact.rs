@@ -12,8 +12,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use wathaeq_core::{Allowed, Document, EditSession, Limits, Protection, SaveMode};
 use wathaeq_slint::{
-    Bookmarks, CloseAnswer, CloseQuestion, Forms, Markup, Numbering, PartsWriter, Redacting,
-    TabSet, Tabs, ViewerWindow,
+    Bookmarks, CloseAnswer, CloseQuestion, Forms, Markup, Numbering, PartsWriter, PrintState,
+    Redacting, TabSet, Tabs, ViewerWindow,
 };
 
 /// Writes the copy beside the file, as the app does.
@@ -266,6 +266,31 @@ fn marked(name: &str, rtl: bool) -> (ViewerWindow, Rc<TabSet>, Folder) {
     red.invoke_add_area(1, 10., 60., 60., 90.);
     assert_eq!((red.get_count(), red.get_lost()), (3, 0));
     (ui, tabs, folder)
+}
+
+/// With the bar closed nothing on the page shows the marks, so the print window tells of them.
+#[test]
+fn marks_behind_a_closed_bar_are_told_before_printing() {
+    on_ui_thread(|| {
+        for (rtl, words) in [(false, "not blacked out yet"), (true, "لم تُحجب بعد")] {
+            let (ui, _tabs, _folder) = marked("print", rtl);
+            let print = ui.global::<PrintState>();
+            ui.invoke_print();
+            assert!(!print.get_open(), "the bar is open");
+            ui.global::<Redacting>().invoke_close();
+            settle(ui.window());
+            ui.invoke_print();
+            assert!(print.get_open());
+            wait_until("the pages", || {
+                print.invoke_refresh();
+                !print.get_notes().is_empty()
+            });
+            assert!(print.get_notes().contains(words), "{}", print.get_notes());
+            assert!(!print.get_can_save() && !print.get_why_not_saved().is_empty());
+            print.invoke_close();
+            let _ = ui.hide();
+        }
+    });
 }
 
 #[test]

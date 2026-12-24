@@ -3,7 +3,7 @@
 //! rules of black-out, so that it is neither drawn nor somewhere in the file.
 
 use super::layers::{clear, Layers};
-use super::{checked_pdf_gen, drawn, Change, Outcome, RedactError};
+use super::{checked_pdf_gen, drawn, needed, Change, Outcome, RedactError};
 use crate::document::Document;
 use crate::pages::EditSession;
 use crate::writer::{PdfVal, SaveMode, SaveOptions};
@@ -17,14 +17,22 @@ pub(crate) struct OnPaper {
     pub(crate) doc: Arc<Document>,
     layers: Option<Layers>,
     /// Pages, from 0, on which it cannot be said what is hidden.
-    pub(crate) unclear: BTreeSet<usize>,
+    unclear: BTreeSet<usize>,
+    /// The document with its layers.
+    source: Arc<Document>,
 }
 
 impl OnPaper {
-    /// A comment or a field is on a layer that is off.
+    /// Whether it is known what belongs on this page. Taking out what is hidden can lose the trace
+    /// of a missing part, so the document from before that is asked.
+    pub(crate) fn is_clear(&self, page: usize) -> bool {
+        !self.unclear.contains(&page) && needed::is_whole(&self.source, page)
+    }
+
+    /// A comment or a field, or what it looks like, is on a layer that is off.
     pub(crate) fn hides(&self, annot: &Dict<'_>) -> bool {
         let layers = self.layers.as_ref();
-        layers.is_some_and(|l| l.hides_annotation(annot))
+        layers.is_some_and(|l| l.over(annot).is_some() || l.hides_annotation(annot))
     }
 }
 
@@ -43,6 +51,7 @@ fn without_hidden(doc: &Arc<Document>) -> Outcome<OnPaper> {
             doc: Arc::clone(doc),
             layers: None,
             unclear: BTreeSet::new(),
+            source: Arc::clone(doc),
         });
     }
     // Only ever in memory, so the password of the file can go.
@@ -74,6 +83,7 @@ fn without_hidden(doc: &Arc<Document>) -> Outcome<OnPaper> {
         layers: Layers::read(&doc),
         doc: Arc::new(doc),
         unclear,
+        source: Arc::clone(doc),
     })
 }
 

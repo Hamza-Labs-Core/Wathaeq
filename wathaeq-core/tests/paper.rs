@@ -19,6 +19,12 @@ fn open(bytes: Vec<u8>) -> Arc<Document> {
     Arc::new(Document::open(bytes, Limits::standalone()).unwrap())
 }
 
+/// Nobody needs a password to open the file, and nobody knows that of its owner.
+fn lock(allowed: Allowed) -> Protection {
+    let owner: String = ('a'..='h').collect();
+    Protection::new(&String::new(), &owner, allowed).unwrap()
+}
+
 /// The file that is printed and saved.
 fn printed(doc: &Arc<Document>) -> Vec<u8> {
     let sizes: Vec<_> = doc.pages().iter().map(|p| (p.width, p.height)).collect();
@@ -36,6 +42,10 @@ fn text(doc: &Document) -> String {
 
 /// One page with a word on layer 6, one on layer 7, and one on none.
 fn layered(set: &str, layer: &str) -> Vec<u8> {
+    layered_from("4 0 R", set, layer)
+}
+
+fn layered_from(contents: &str, set: &str, layer: &str) -> Vec<u8> {
     let content = "BT /F1 10 Tf 40 200 Td (VISIBLE) Tj ET \
                    /OC /L1 BDC BT /F1 10 Tf 40 100 Td (SECRET) Tj ET EMC \
                    /OC /L2 BDC BT /F1 10 Tf 40 50 Td (OTHER) Tj ET EMC";
@@ -45,9 +55,10 @@ fn layered(set: &str, layer: &str) -> Vec<u8> {
              /D << {set} >> >> >>"
         ),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
-         /Resources << /Font << /F1 5 0 R >> /Properties << /L1 6 0 R /L2 7 0 R >> >> >>"
-            .into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} \
+             /Resources << /Font << /F1 5 0 R >> /Properties << /L1 6 0 R /L2 7 0 R >> >> >>"
+        ),
         stream("", content),
         FONT.into(),
         format!("<< /Type /OCG /Name (Prices) {layer} >>"),
@@ -109,13 +120,13 @@ fn watermarks_go_where_they_are_for() {
 #[test]
 fn a_change_does_not_lift_what_the_author_forbids() {
     let sample = || layered("", "");
-    let lock = |allowed| {
+    let locked_file = |allowed| {
         let mut edit = EditSession::open(sample(), Limits::standalone()).unwrap();
-        let protection = Protection::new("", "owner", allowed).unwrap();
+        let protection = lock(allowed);
         edit.protect(Some(protection)).unwrap();
         edit.save_bytes(SaveMode::Compact).unwrap()
     };
-    let locked = lock(Allowed {
+    let locked = locked_file(Allowed {
         print: false,
         ..Allowed::default()
     });
@@ -133,7 +144,7 @@ fn a_change_does_not_lift_what_the_author_forbids() {
     free.insert_from_document(1, open(locked), None).unwrap();
     assert!(!free.may_print());
 
-    let kept = lock(Allowed {
+    let kept = locked_file(Allowed {
         copy: false,
         ..Allowed::default()
     });
@@ -200,4 +211,141 @@ fn what_is_not_printed_is_counted() {
     };
     assert!(write(&[0, 1]).is_err());
     assert!(write(&[0]).is_ok());
+}
+
+/// A comment on a layer that is off is not in the file, whether the layer is off everywhere or
+/// only on paper.
+#[test]
+fn a_comment_on_a_hidden_layer_is_not_in_the_printed_file() {
+    let look = |word: &str| {
+        let lists = "/Resources << /Font << /F1 5 0 R >> >>";
+        let words = format!("BT /F1 10 Tf 5 5 Td ({word}) Tj ET");
+        stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 90 20] {lists}"),
+            &words,
+        )
+    };
+    let rule = "/AS [<< /Event /Print /Category [/Print] /OCGs [6 0 R] >>]";
+    let usage = "/Usage << /Print << /PrintState /OFF >> >>";
+    for (set, layer) in [("/OFF [6 0 R]", ""), (rule, usage)] {
+        let doc = open(pdf(&[
+            format!(
+                "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R] \
+                 /D << {set} >> >> >>"
+            ),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Annots [\
+             << /Type /Annot /Subtype /Stamp /F 4 /Rect [10 10 100 30] /OC 6 0 R \
+             /AP << /N 7 0 R >> >> \
+             << /Type /Annot /Subtype /Stamp /F 4 /Rect [10 50 100 70] /AP << /N 8 0 R >> >>] >>"
+                .into(),
+            stream("", "0 0 5 5 re f"),
+            FONT.into(),
+            format!("<< /Type /OCG /Name (Prices) {layer} >>"),
+            look("SECRET"),
+            look("PLAIN"),
+        ]));
+        let all = inside(&printed(&doc));
+        assert!(find(&all, "PLAIN"), "{set}");
+        assert!(!find(&all, "SECRET"), "{set}");
+        let paper = PaperDocument::new(&doc).unwrap();
+        assert_eq!(paper.not_printed(&[0]), NotPrinted::default());
+    }
+}
+
+/// Pages often share one list of pictures. Those of the other pages are not in the file.
+#[test]
+fn only_what_the_chosen_pages_draw_is_in_the_file() {
+    let page = |contents: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} 0 R \
+             /Resources 9 0 R >>"
+        )
+    };
+    let picture = |word: &str| {
+        let size = word.len();
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {size} /Height 1 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray"
+            ),
+            word,
+        )
+    };
+    let form = |more: &str, content: &str| {
+        let kind = "/Type /XObject /Subtype /Form /BBox [0 0 400 300]";
+        stream(&format!("{kind} {more}"), content)
+    };
+    let doc = open(pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".into(),
+        page(6),
+        page(7),
+        page(8),
+        stream("", "/Own Do /Shared Do"),
+        stream("", "q 50 0 0 50 10 10 cm /Im2 Do Q"),
+        stream("", "/Bad Do"),
+        "<< /XObject << /Im1 10 0 R /Im2 11 0 R /Im3 12 0 R /Own 13 0 R /Shared 14 0 R \
+         /Bad 15 0 R >> >>"
+            .into(),
+        picture("MARKERONE"),
+        picture("MARKERTWO"),
+        picture("MARKERTHREE"),
+        // One with a list of its own, and one that uses that of the page.
+        form(
+            "/Resources << /XObject << /Im1 10 0 R /Im2 11 0 R >> >>",
+            "q 50 0 0 50 10 10 cm /Im1 Do Q",
+        ),
+        form("", "q 50 0 0 50 80 10 cm /Im3 Do Q"),
+        // Nobody can say what this one uses.
+        form("/Filter /DCTDecode", "/Im2 Do"),
+    ]));
+    let paper = PaperDocument::new(&doc).unwrap();
+    let write = |pages: &[usize]| {
+        let sheets = arrange(&[(400., 300.); 3], pages, &SheetOptions::default());
+        write_sheets(&paper, &sheets, PrintScale::Fit, "", false, &|| false)
+    };
+    let first = inside(&write(&[0]).unwrap());
+    assert!(find(&first, "MARKERONE") && find(&first, "MARKERTHREE"));
+    assert!(!find(&first, "MARKERTWO"));
+    let second = inside(&write(&[1]).unwrap());
+    assert!(find(&second, "MARKERTWO"));
+    assert!(!find(&second, "MARKERONE") && !find(&second, "MARKERTHREE"));
+    assert!(write(&[2]).is_err());
+    assert_eq!(paper.damaged(&[0, 1, 2], &|| false).unwrap(), [2]);
+}
+
+/// What draws the pages passes over a missing part of them without a word.
+#[test]
+fn a_page_with_a_missing_part_is_damaged() {
+    for set in ["", "/OFF [6 0 R]"] {
+        let doc = open(layered_from("[4 0 R 99 0 R]", set, ""));
+        let paper = PaperDocument::new(&doc).unwrap();
+        assert_eq!(paper.damaged(&[0], &|| false).unwrap(), [0], "{set}");
+    }
+}
+
+/// A page of another file that is used as a watermark brings its limits along.
+#[test]
+fn a_watermark_from_a_locked_file_keeps_its_limits() {
+    let mut other = EditSession::open(layered("", ""), Limits::standalone()).unwrap();
+    let allowed = Allowed {
+        print: false,
+        copy: false,
+        ..Allowed::default()
+    };
+    let protection = lock(allowed);
+    other.protect(Some(protection)).unwrap();
+    let bytes = other.save_bytes(SaveMode::Compact).unwrap();
+    let mut edit = EditSession::open(layered("", ""), Limits::standalone()).unwrap();
+    assert!(edit.may_print() && edit.may_copy());
+    let mark = WatermarkConfig {
+        content: WatermarkContent::PdfPage {
+            bytes,
+            page_index: 0,
+        },
+        ..WatermarkConfig::default()
+    };
+    edit.add_overlay(OverlayLayer::Watermark(mark)).unwrap();
+    assert!(!edit.may_print() && !edit.may_copy());
 }

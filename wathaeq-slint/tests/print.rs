@@ -8,7 +8,7 @@ use maktab_kit::print::{
     Cancel, Error, Printout, Result, Setup, Source,
 };
 use slint::platform::{Key, WindowEvent};
-use slint::{ComponentHandle, LogicalSize};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -349,6 +349,10 @@ fn ctrl_p_prints_and_saves() {
         .unwrap();
     ui.invoke_command(print.id);
     assert!(state.get_open());
+    // The panel takes the keys when it is made, which is before the next event.
+    let position = LogicalPosition::new(1., 1.);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
     // The document rests behind the window: no command reaches it.
     let page = ui.get_current_page();
     ui.invoke_run_command("next-page".into());
@@ -451,7 +455,7 @@ fn hidden_and_damaged() -> Vec<u8> {
              /Resources << /Font << /F1 6 0 R >> /Properties << /L1 7 0 R >> >> >>"
         )
     };
-    let objects = [
+    let objects: [String; 7] = [
         "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >>] >> \
          /OCProperties << /OCGs [7 0 R] /D << /OFF [7 0 R] >> >> >>"
             .into(),
@@ -465,6 +469,11 @@ fn hidden_and_damaged() -> Vec<u8> {
         "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".into(),
         "<< /Type /OCG /Name (Prices) >>".into(),
     ];
+    file(&objects)
+}
+
+/// A PDF file with these objects, the first of which is the catalog.
+fn file(objects: &[String]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut table = String::from("0000000000 65535 f \n");
     for (i, body) in objects.iter().enumerate() {
@@ -507,14 +516,100 @@ fn hidden_layers_and_damaged_pages_are_left_out() {
     assert!(matches!(alone, Err(Error::Document(_))));
 }
 
+fn stream(dict: &str, data: &str) -> String {
+    let size = data.len();
+    format!("<< {dict} /Length {size} >>\nstream\n{data}\nendstream")
+}
+
+/// A page can leave its scale and its states open. That moves no comment.
+#[test]
+fn comments_stay_where_they_are_on_an_unfinished_page() {
+    let limits = Limits::standalone();
+    for content in [
+        "0.1 0 0 0.1 0 0 cm q 2 0 0 2 100 100 cm q 0 0 500 300 re f",
+        "0.1 0 0 0.1 0 0 cm 0 0 500 300 re f Q Q",
+    ] {
+        let bytes = file(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R /Annots [\
+             << /Type /Annot /Subtype /Square /F 4 /Rect [250 150 330 210] \
+             /AP << /N 5 0 R >> >>] >>"
+                .into(),
+            stream("", content),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 90000 90000]",
+                "1 0 0 rg 0 0 90000 90000 re f",
+            ),
+        ]);
+        let session = Session::open_with_limits(bytes, limits, "Plan.pdf".into()).unwrap();
+        let (w, h, before) = pixels(session.document(), 0);
+        let job = build(&Paper::new(&session, 0), &Setup::default());
+        assert!(!job.partial, "{:?}", job.notes);
+        let (pw, ph, after) = pixels(&Document::open(job.pdf, limits).unwrap(), 0);
+        assert_eq!((w, h), (pw, ph));
+        let is_red = |p: &&[u8]| p[0] > 200 && p[1] < 60;
+        let red = |all: &[u8]| all.chunks_exact(4).filter(is_red).count();
+        assert!(red(&before) > 5000, "{content}");
+        let far = |(a, b): &(&u8, &u8)| a.abs_diff(**b) > 60;
+        let far = before.iter().zip(&after).filter(far).count();
+        assert!(far * 500 < before.len(), "{content}: {far}");
+    }
+}
+
+/// A picture that cannot be drawn is missing on the paper too, so the window
+/// names its page.
+#[test]
+fn a_page_with_a_broken_picture_is_named() {
+    let page = |contents: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} 0 R \
+             /Resources << /XObject << /Im 7 0 R >> >> >>"
+        )
+    };
+    let bytes = file(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        page(5),
+        page(6),
+        stream("", "0 0 50 50 re f"),
+        stream("", "q 200 0 0 200 50 50 cm /Im Do Q"),
+        stream(
+            "/Type /XObject /Subtype /Image /Width 40 /Height 40 /BitsPerComponent 8 \
+             /ColorSpace /DeviceGray /Filter [/ASCIIHexDecode /DCTDecode]",
+            // It says how large it is, but the tables to read it are not there.
+            "FFD8 FFC0000B080028002801011100 FFDA0008010100003F00 0000 FFD9>",
+        ),
+    ]);
+    let limits = Limits::standalone();
+    let session = Session::open_with_limits(bytes, limits, "Plan.pdf".into()).unwrap();
+    let paper = Paper::new(&session, 0);
+    // The second time it is known.
+    for _ in 0..2 {
+        let job = build(&paper, &Setup::default());
+        assert_eq!((job.sheets.len(), job.partial), (2, true));
+        assert_eq!(job.notes.len(), 1);
+        let (english, arabic) = &job.notes[0];
+        assert!(english.starts_with("Page 2 has a picture or a font"));
+        assert!(arabic.contains("الصفحة 2"));
+    }
+    let first = Setup {
+        pages: "1".into(),
+        ..Setup::default()
+    };
+    let job = build(&paper, &first);
+    assert!(!job.partial && job.notes.is_empty());
+}
+
 /// A protected file is printed, and saved as an open PDF only when the user
 /// says so. What its author keeps back stays so.
 #[test]
 fn a_protected_file_is_not_saved_open_in_silence() {
     use wathaeq_core::{Allowed, EditSession, Protection, SaveMode};
+    let owner: String = ('a'..='h').collect();
     let locked = |allowed: Allowed| {
         let mut edit = EditSession::open(sample("en"), Limits::standalone()).unwrap();
-        let protection = Protection::new("", "owner", allowed).unwrap();
+        let protection = Protection::new(&String::new(), &owner, allowed).unwrap();
         edit.protect(Some(protection)).unwrap();
         let bytes = edit.save_bytes(SaveMode::Compact).unwrap();
         Session::open_with_limits(bytes, Limits::standalone(), "Agreement.pdf".into()).unwrap()

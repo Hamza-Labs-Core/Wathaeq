@@ -205,8 +205,8 @@ pub fn write_sheets(
                 Some(&form) => form,
                 None => {
                     // What is meant to be hidden must not be printed.
-                    if paper.0.unclear.contains(&page) {
-                        return Err(Error::InvalidPdf("unclear layers".into()));
+                    if !paper.0.is_clear(page) {
+                        return Err(Error::InvalidPdf("not all of a page is known".into()));
                     }
                     let form = page_to_form_xobject_opts(
                         doc,

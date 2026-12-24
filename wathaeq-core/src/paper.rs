@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What a document lets be printed, and what of it does not get on the paper.
 use crate::export::page_to_form_xobject_opts;
-use crate::pages::EditSession;
+use crate::overlay::WatermarkContent;
+use crate::pages::{EditSession, OverlayLayer};
 use crate::redact::paper::{on_paper, OnPaper};
 use crate::writer::{PdfBuilder, PdfCopier};
 use crate::{Document, EncryptionInfo, Error, Result};
@@ -29,8 +30,14 @@ impl PaperDocument {
         on_paper(doc).map(Self)
     }
 
+    /// What is left to draw. It has the pages of the document it is made from.
+    pub fn document(&self) -> &Document {
+        &self.0.doc
+    }
+
     /// Those of `pages` that cannot be printed as they are meant to be: they
-    /// are damaged, or it is not clear what their layers hide.
+    /// are damaged, a part of them is missing, or it is not clear what their
+    /// layers hide.
     pub fn damaged(&self, pages: &[usize], cancelled: &dyn Fn() -> bool) -> Result<Vec<usize>> {
         let doc = &*self.0.doc;
         let mut bad = Vec::new();
@@ -51,7 +58,7 @@ impl PaperDocument {
                 doc.limits(),
                 Some(&self.0),
             );
-            if form.is_err() || self.0.unclear.contains(&page) {
+            if form.is_err() || !self.0.is_clear(page) {
                 bad.push(page);
             }
         }
@@ -89,11 +96,12 @@ impl PaperDocument {
             return;
         }
         let looks = annot.get::<Dict<'_>>(b"AP");
-        // One of several looks can be empty on purpose, as an open box is.
-        let has_look = matches!(
-            looks.and_then(|l| l.get::<Object<'_>>(b"N")),
-            Some(Object::Stream(_) | Object::Dict(_))
-        );
+        let has_look = match looks.and_then(|l| l.get::<Object<'_>>(b"N")) {
+            Some(Object::Stream(look)) => look.decoded_data().is_ok(),
+            // One of several looks can be empty on purpose, as an open box is.
+            Some(Object::Dict(_)) => true,
+            _ => false,
+        };
         if flags & 4 != 0 && has_look {
             return;
         }
@@ -148,7 +156,7 @@ fn allows(encryption: &EncryptionInfo, bit: i32) -> bool {
 impl EditSession {
     /// Whether the authors of the file and of all pages put into it let them be
     /// printed. A document that was changed is not locked any more in memory,
-    /// so the files it comes from are asked.
+    /// so the files it comes from are asked, and those used as a watermark.
     pub fn may_print(&self) -> bool {
         self.sources_allow(4)
     }
@@ -162,6 +170,17 @@ impl EditSession {
         let sources = self.active_source_indices().into_iter();
         let mut sources = sources.filter_map(|index| self.sources.get(index));
         sources.all(|doc| allows(&doc.security_report().encryption, bit))
+            && self.overlays().iter().all(|layer| {
+                let OverlayLayer::Watermark(mark) = layer else {
+                    return true;
+                };
+                let WatermarkContent::PdfPage { bytes, .. } = &mark.content else {
+                    return true;
+                };
+                // One that cannot be opened is not drawn.
+                let stamp = Document::open(bytes.clone(), self.limits()).ok();
+                stamp.is_none_or(|doc| allows(&doc.security_report().encryption, bit))
+            })
     }
 }
 

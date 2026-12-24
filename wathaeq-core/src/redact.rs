@@ -20,6 +20,7 @@ mod flat;
 mod fonts;
 mod hidden;
 pub(crate) mod layers;
+pub(crate) mod needed;
 pub(crate) mod paper;
 mod scrub;
 mod tall;

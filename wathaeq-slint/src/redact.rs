@@ -104,6 +104,11 @@ impl Marked {
         }
     }
 
+    /// The pages with marks.
+    pub(crate) fn pages(&self) -> BTreeSet<usize> {
+        self.areas.iter().map(|area| area.page).collect()
+    }
+
     /// Places are marked, and no new file was made yet.
     pub(crate) fn is_unused(&self) -> bool {
         !self.areas.is_empty()
