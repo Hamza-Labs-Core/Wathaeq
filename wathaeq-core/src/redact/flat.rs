@@ -2,12 +2,13 @@
 //! A page that cannot be proven clean can become a picture of itself: drawn as it is seen, with
 //! the black boxes in the pixels, and with nothing else of the old page.
 
+use super::content::overlap;
 use super::{shown_part, Change, Outcome, RedactArea, RedactError, Which};
 use crate::document::Document;
 use crate::image_io::{encode_jpeg, DecodedImage, ImageColor};
 use crate::writer::{convert_dict_preserving_refs, PdfVal};
 use hayro_interpret::kurbo::Rect as Area;
-use hayro_syntax::object::{Array, Dict, Name, Stream};
+use hayro_syntax::object::{Array, Dict, Name, Object, Stream};
 use std::collections::BTreeSet;
 
 /// A page as pixels, from the top left, each as red, green, blue and opacity.
@@ -40,10 +41,10 @@ impl Change<'_> {
         draw: &DrawPage<'_>,
     ) -> Outcome<()> {
         let unsure = RedactError::Unsure(page);
-        if super::fonts::may_lack_text(self.doc, page) {
+        let (raw, (id, gen)) = self.page(page)?;
+        if super::fonts::may_lack_text(self.doc, page) || self.may_lack_fields(page, marked)? {
             return Err(RedactError::NotDrawn(page));
         }
-        let (raw, (id, gen)) = self.page(page)?;
         let (w, h) = raw.render_dimensions();
         let (w, h) = (f64::from(w), f64::from(h));
         let most = MOST_PIXELS
@@ -131,6 +132,34 @@ impl Change<'_> {
         Ok(())
     }
 
+    /// Whether a comment or a value that people see is not in a picture of the page, because the
+    /// file does not say what it looks like. Those that go anyway do not count.
+    fn may_lack_fields(&self, page: usize, marked: &[Area]) -> Outcome<bool> {
+        let (raw, _) = self.page(page)?;
+        let visible = shown_part(raw);
+        let annots = raw.raw().get::<Array<'_>>(b"Annots");
+        for item in annots.iter().flat_map(|a| a.iter::<Object<'_>>()) {
+            let Object::Dict(annot) = item else { continue };
+            let kind = annot.get::<Name<'_>>(b"Subtype");
+            let kind = kind.as_deref().unwrap_or_default();
+            if matches!(kind, b"Link" | b"Popup") || self.is_unseen(&annot) {
+                continue;
+            }
+            let Some(r) = annot.get::<[f64; 4]>(b"Rect") else {
+                continue;
+            };
+            let r = Area::from_points((r[0], r[1]), (r[2], r[3]));
+            let goes = marked.iter().any(|a| overlap(&r, a));
+            if r.area() <= 0.0 || !overlap(&r, &visible) || goes || has_look(&annot) {
+                continue;
+            }
+            if kind != b"Widget" || has_value(&annot, self.limits.max_depth) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The page without anything, until it is known what else the person has to be asked.
     pub(super) fn empty_page(&mut self, page: usize) -> Outcome<()> {
         let (raw, (id, gen)) = self.page(page)?;
@@ -142,6 +171,48 @@ impl Change<'_> {
         self.put(id, gen, dict);
         Ok(())
     }
+}
+
+/// Whether the file says what it looks like now.
+fn has_look(annot: &Dict<'_>) -> bool {
+    let looks = annot.get::<Dict<'_>>(b"AP");
+    match looks.and_then(|l| l.get::<Object<'_>>(b"N")) {
+        Some(Object::Stream(_)) => true,
+        Some(Object::Dict(states)) => match annot.get::<Name<'_>>(b"AS") {
+            // A box without a tick is often not drawn at all.
+            Some(state) => {
+                *state == *b"Off".as_slice() || states.get::<Stream<'_>>(&state).is_some()
+            }
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether a box of a form shows something: a value, which can be above it, or a label.
+fn has_value(annot: &Dict<'_>, max_depth: usize) -> bool {
+    let says = |val: Option<Object<'_>>| match val {
+        None | Some(Object::Null(_)) => false,
+        Some(Object::String(s)) => !s.as_bytes().is_empty(),
+        Some(Object::Name(n)) => *n != *b"Off".as_slice(),
+        Some(Object::Array(items)) => items.raw_iter().next().is_some(),
+        Some(_) => true,
+    };
+    let label = annot.get::<Dict<'_>>(b"MK");
+    if label.is_some_and(|l| says(l.get(b"CA")) || l.contains_key(b"I")) {
+        return true;
+    }
+    let mut field = annot.clone();
+    for _ in 0..max_depth {
+        if says(field.get(b"V")) || says(field.get(b"RV")) {
+            return true;
+        }
+        match field.get::<Dict<'_>>(b"Parent") {
+            Some(parent) => field = parent,
+            None => return false,
+        }
+    }
+    true
 }
 
 /// Whether a page is one picture and nothing else.

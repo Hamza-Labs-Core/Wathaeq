@@ -455,6 +455,7 @@ fn report(name: &str, done: &Redacted, options: &RedactOptions, had: Extras, rtl
         attachments,
         flat_pages,
         hidden,
+        layers,
     } = done.counts;
     let kinds = [
         (letters, "letters", "الحروف"),
@@ -524,6 +525,11 @@ fn report(name: &str, done: &Redacted, options: &RedactOptions, had: Extras, rtl
         &format!("عدد الحقول والتعليقات المخفية التي حُذفت أو أُفرغت: {hidden}."),
     );
     add(
+        layers > 0,
+        &format!("Hidden layers whose contents were removed: {layers}."),
+        &format!("عدد الطبقات المخفية التي حُذف محتواها: {layers}."),
+    );
+    add(
         done.elsewhere,
         "A removed picture or drawing is also used in another place of the file, where it stays.",
         "توجد صورة أو رسم مما حُذف في موضع آخر من الملف، وهو باقٍ هناك.",
@@ -555,8 +561,8 @@ fn report(name: &str, done: &Redacted, options: &RedactOptions, had: Extras, rtl
     );
     add(
         had.hidden && options.keep_hidden,
-        "Its hidden form fields and comments were kept and not searched.",
-        "أُبقيت حقوله وتعليقاته المخفية ولم تُفحص.",
+        "Its hidden layers, form fields and comments were kept and not searched.",
+        "أُبقيت طبقاته وحقوله وتعليقاته المخفية ولم تُفحص.",
     );
     text
 }

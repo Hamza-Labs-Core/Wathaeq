@@ -3,7 +3,8 @@
 //! being drawn: in a list that several pages share, or as a colour that nothing is painted with.
 //! Each of those would keep it in the file after it was taken off a page.
 
-use super::content::{parse, reach, tables, use_of, Op, Table, Used};
+use super::content::{parse, reach, tables, use_of, whole, Kind, Op, Table, Used};
+use super::layers::is_layer;
 use super::{print, Change, Outcome, RedactError};
 use crate::document::Document;
 use crate::limits::Limits;
@@ -13,6 +14,7 @@ use crate::writer::{
 use crate::{Error, Result};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::Resources;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Whether something paints with the colour for surfaces, and with the one for lines.
@@ -601,6 +603,19 @@ pub(super) fn prints(doc: &Document, removed: &BTreeSet<u32>) -> HashSet<[u8; 32
         .collect()
 }
 
+/// Takes out the prints of what is written anew just as it was: a mask that nothing was taken out
+/// of can be the same as before.
+pub(super) fn without_new<'v>(
+    prints: &mut HashSet<[u8; 32]>,
+    new: impl IntoIterator<Item = &'v PdfVal>,
+) {
+    for val in new {
+        if let PdfVal::Stream { data, .. } = val {
+            prints.remove(&<[u8; 32]>::from(Sha256::digest(data)));
+        }
+    }
+}
+
 /// What a page draws and lists, for one that becomes a picture.
 pub(super) fn all_on(doc: &Document, page: usize) -> Result<BTreeSet<u32>> {
     let drawn = Drawn::on(doc, |p| p == page);
@@ -654,8 +669,17 @@ fn tidied(
     Ok(Some((list, content)))
 }
 
-/// Whether anything in the lists leads to something in `near`.
+/// It can hold words for reading aloud, which nobody would see in a list. Layers have a name.
+fn may_say(res: &Resources<'_>, name: &[u8]) -> bool {
+    let entry = res.properties.get::<Dict<'_>>(name);
+    !entry.is_some_and(|d| is_layer(&d))
+}
+
+/// Whether anything in the lists leads to something in `near`, or may hold words.
 fn lists(res: &Resources<'_>, near: &BTreeSet<u32>, limits: Limits) -> Result<bool> {
+    if res.properties.keys().any(|name| may_say(res, &name)) {
+        return Ok(true);
+    }
     for (_, list, _) in tables(res) {
         let mut named = Vec::new();
         refs(
@@ -669,7 +693,8 @@ fn lists(res: &Resources<'_>, near: &BTreeSet<u32>, limits: Limits) -> Result<bo
     Ok(false)
 }
 
-/// The lists without what is not used and leads to something in `near`, and the names of that.
+/// The lists without what is not used and leads to something in `near` or may hold words, and the
+/// names of that.
 fn without(
     res: &Resources<'_>,
     names: &Used,
@@ -685,7 +710,9 @@ fn without(
             entries.retain(|(name, val)| {
                 let mut named = Vec::new();
                 refs(val, &mut named);
-                let stays = kind.keeps(name, names) || !named.iter().any(|n| near.contains(n));
+                let goes = named.iter().any(|n| near.contains(n))
+                    || kind == Kind::Properties && may_say(res, name);
+                let stays = kind.keeps(name, names) || !goes;
                 if !stays {
                     gone.insert((kind, name.clone()));
                 }
@@ -715,20 +742,34 @@ pub(super) fn tidy(
         Object::Stream(s) if removed.contains(&print(&s)) => Some(s.obj_id().obj_number),
         _ => None,
     }));
-    if ends.is_empty() && unused.is_empty() {
-        return Ok(None);
-    }
     let graph = Graph::read(now)?;
     let held = graph.to(&ends);
     ends.extend(unused);
     let near = graph.to(&ends);
     let mut change = Change::new(now, bytes)?;
+    // Pages can take their lists over from those above them, which nobody would look at again.
+    let mut above: Vec<Dict<'_>> = Vec::new();
+    for object in now.raw_pdf().objects() {
+        let Object::Dict(d) = object else { continue };
+        if d.get::<Name<'_>>(b"Type").as_deref() != Some(b"Page".as_slice())
+            && d.contains_key(b"Kids")
+        {
+            let res = d.get::<Dict<'_>>(b"Resources").map(Resources::new);
+            // A list that cannot be read stays, and the check looks at it.
+            if res.is_some_and(|res| lists(&res, &near, limits).unwrap_or(false)) {
+                above.push(d);
+            }
+        }
+    }
     // What cannot be read stays as it is, and the check at the end refuses it if that matters.
     for page in 0..now.page_count() {
         let (raw, (id, gen)) = change.page(page)?;
         let data = raw.page_stream().unwrap_or_default();
-        let Ok(Some((list, content))) = tidied(data, raw.resources(), &near, limits) else {
-            continue;
+        let inherits = !above.is_empty() && !raw.raw().contains_key(b"Resources");
+        let (list, content) = match tidied(data, raw.resources(), &near, limits) {
+            Ok(Some(tidied)) => tidied,
+            _ if inherits => (whole(raw.resources(), limits)?, None),
+            _ => continue,
         };
         let Some(mut dict) = change.dict(id, gen)? else {
             continue;
@@ -741,9 +782,17 @@ pub(super) fn tidy(
         }
         change.put(id, gen, dict);
     }
+    for d in above {
+        let Some(id) = d.obj_id() else { continue };
+        let gen = crate::writer::checked_pdf_gen(id.gen_number)?;
+        if let Some(mut dict) = change.dict(id.obj_number, gen)? {
+            dict.dict_remove(b"Resources");
+            change.put(id.obj_number, gen, dict);
+        }
+    }
     for object in now.raw_pdf().objects() {
         match object {
-            Object::Stream(s) if near.contains(&s.obj_id().obj_number) => {
+            Object::Stream(s) if s.dict().contains_key(b"Resources") => {
                 let Some(res) = s.dict().get::<Dict<'_>>(b"Resources").map(Resources::new) else {
                     continue;
                 };
@@ -769,7 +818,9 @@ pub(super) fn tidy(
                 change.put(id.obj_number, gen, new);
             }
             Object::Dict(d) => {
-                let Some(id) = d.obj_id().filter(|id| near.contains(&id.obj_number)) else {
+                let own = d.contains_key(b"CharProcs") && d.contains_key(b"Resources");
+                let looked = |id: &ObjectIdentifier| own || near.contains(&id.obj_number);
+                let Some(id) = d.obj_id().filter(looked) else {
                     continue;
                 };
                 if let Some(new) = dictionary(&d, &near, &held, limits)? {
@@ -794,6 +845,10 @@ pub(super) fn tidy(
             let mut kept = Vec::new();
             for (key, val) in entries {
                 let list = change.resolved(Some(&val))?;
+                if key == b"Properties" {
+                    changed = true;
+                    continue;
+                }
                 let (b"XObject" | b"Pattern" | b"ExtGState" | b"Shading", Some(mut list)) =
                     (key.as_slice(), list)
                 else {
@@ -920,9 +975,7 @@ pub(super) fn check(
 
 #[cfg(test)]
 mod tests {
-    use super::super::content::Kind;
     use super::*;
-    use sha2::{Digest, Sha256};
 
     fn painted(content: &str) -> (BTreeSet<usize>, Paints) {
         let limits = Limits::standalone();

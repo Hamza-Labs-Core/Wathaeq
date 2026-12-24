@@ -18,8 +18,10 @@ mod edge;
 mod flat;
 mod fonts;
 mod hidden;
+mod layers;
 mod scrub;
 mod tidy;
+mod words;
 
 use crate::document::{Document, Rect};
 use crate::limits::Limits;
@@ -81,6 +83,8 @@ pub struct Counts {
     pub flat_pages: usize,
     /// Form fields and comments in the whole file that nobody could see.
     pub hidden: usize,
+    /// Layers that were off and had something on them.
+    pub layers: usize,
 }
 
 /// What the person decides before anything is removed.
@@ -90,7 +94,8 @@ pub struct RedactOptions {
     pub keep_outline: bool,
     /// Keep the attached files. They are not searched.
     pub keep_attachments: bool,
-    /// Keep form fields and comments that nobody can see. They are not searched.
+    /// Keep form fields and comments that nobody can see, and what is on layers that are off. They
+    /// are not searched.
     pub keep_hidden: bool,
     /// Pages, from 0, that may become a picture because [`RedactError::Unreadable`] named them.
     pub pictures: BTreeSet<usize>,
@@ -105,7 +110,7 @@ pub struct Extras {
     pub outline: bool,
     /// It has attached files.
     pub attachments: bool,
-    /// It has form fields with a value, or comments, that nobody can see.
+    /// It has form fields with a value, comments, or something on a layer, that nobody can see.
     pub hidden: bool,
 }
 
@@ -234,7 +239,23 @@ impl EditSession {
         };
         let limits = self.limits();
         let base = self.save_open(save)?;
-        let doc = Document::open(base.clone(), limits)?;
+        let whole = Document::open(base.clone(), limits)?;
+        let flat: BTreeSet<usize> = options
+            .pictures
+            .iter()
+            .copied()
+            .filter(|p| *p < whole.page_count())
+            .collect();
+        // Nobody could mark what is on layers that are off, so it goes first.
+        let cleared = if options.keep_hidden {
+            None
+        } else {
+            layers::clear(&whole, &base, &flat)?
+        };
+        let (doc, base) = match &cleared {
+            Some(new) => (&new.doc, new.bytes.as_slice()),
+            None => (&whole, base.as_slice()),
+        };
         let mut marked: BTreeMap<usize, Vec<Area>> = BTreeMap::new();
         for area in areas {
             let quad = doc.display_quad(area.page, area.rect)?;
@@ -251,17 +272,16 @@ impl EditSession {
             marked.entry(area.page).or_default().push(r);
         }
 
-        let mut change = Change::new(&doc, &base)?;
-        change.hidden = !options.keep_hidden;
-        let flat: BTreeSet<usize> = options
-            .pictures
-            .iter()
-            .copied()
-            .filter(|p| *p < doc.page_count())
-            .collect();
+        let mut change = Change::new(doc, base)?;
+        change.hide(!options.keep_hidden);
         let mut fonts = Loader::new();
         // All pages that need an answer are named at once.
         let mut bad: BTreeSet<usize> = BTreeSet::new();
+        if let Some(cleared) = &cleared {
+            bad.extend(&cleared.bad);
+            change.words.extend(cleared.words.iter().cloned());
+            change.counts.layers = cleared.layers;
+        }
         for (&page, areas) in marked.iter().filter(|(p, _)| !flat.contains(p)) {
             let before = change.counts;
             match change.erase_page(page, areas, &mut fonts) {
@@ -278,7 +298,9 @@ impl EditSession {
             let marked = marked.get(&page).map_or(&[][..], Vec::as_slice);
             let draw = draw.ok_or(RedactError::NotDrawn(page))?;
             change.flatten(page, &boxes, marked, draw)?;
-            change.removed.extend(drawn::all_on(&doc, page)?);
+            let all = drawn::all_on(doc, page)?;
+            change.words.extend(words::on_page(doc, page, &all));
+            change.removed.extend(all);
             change.counts.flat_pages += 1;
         }
         let touched: BTreeSet<usize> = marked.keys().chain(&flat).copied().collect();
@@ -287,16 +309,16 @@ impl EditSession {
             outline: options.keep_outline,
             attachments: options.keep_attachments,
         })?;
-        let removed = drawn::with_parts(&doc, &change.removed, &change.looks);
-        let mut prints = drawn::prints(&doc, &removed);
-        for val in change.builder.objects().values() {
-            // A mask that nothing was taken out of can be the same as before.
-            if let PdfVal::Stream { data, .. } = val {
-                prints.remove(&<[u8; 32]>::from(Sha256::digest(data)));
-            }
+        let removed = drawn::with_parts(doc, &change.removed, &change.looks);
+        let mut prints = drawn::prints(doc, &removed);
+        drawn::without_new(&mut prints, change.builder.objects().values());
+        let mut gone: BTreeSet<u32> = removed.union(&change.unused).copied().collect();
+        if let Some(cleared) = &cleared {
+            prints.extend(&cleared.prints);
+            gone.extend(&cleared.gone);
         }
-        let gone: BTreeSet<u32> = removed.union(&change.unused).copied().collect();
         let counts = change.counts;
+        let said = std::mem::take(&mut change.words);
         let mut bytes = change.write()?;
         let mut changed = Document::open(bytes.clone(), limits)?;
         if let Some(tidy) = drawn::tidy(&changed, &bytes, &gone, &prints)? {
@@ -305,7 +327,7 @@ impl EditSession {
         }
 
         // Written anew, so that the version before the change is not in the file.
-        let cleaned = fonts::clean(&doc, &changed, &bytes, &touched, &flat)?;
+        let cleaned = fonts::clean(&whole, &changed, &bytes, &touched, &flat)?;
         bad.extend(cleaned.failed);
         prints.extend(cleaned.letters);
         if !bad.is_empty() {
@@ -325,7 +347,7 @@ impl EditSession {
                 if !flat::is_flat(&new, page) {
                     return Err(RedactError::Unsure(page));
                 }
-            } else if !check_page(&doc, &new, page, marked.get(&page).map(Vec::as_slice)) {
+            } else if !check_page(doc, &new, page, marked.get(&page).map(Vec::as_slice)) {
                 bad.insert(page);
             }
         }
@@ -334,6 +356,7 @@ impl EditSession {
         }
         let first = touched.first().copied().unwrap_or(0);
         let elsewhere = drawn::check(&new, &prints, &cleaned.files, first)?;
+        words::check(&new, &said, first)?;
         let bytes = match self.protection() {
             Some(protection) => {
                 let mut edit = EditSession::try_from_document(new.into(), bytes)?;
@@ -353,44 +376,53 @@ impl EditSession {
 /// Whether a page has all letters it should have, where they were, and no other. `None` when
 /// nothing was marked on it.
 fn check_page(old: &Document, new: &Document, page: usize, areas: Option<&[Area]>) -> bool {
-    let read = |doc: &Document| {
-        let pages = doc.raw_pdf().pages();
-        let raw = pages.get(page)?;
-        let all = Area::new(-1e7, -1e7, 1e7, 1e7);
-        let mut seen = Seen {
-            areas: areas.unwrap_or_default(),
-            visible: areas.map_or(all, |_| shown_part(raw)),
-            frames: Vec::new(),
-            letters: Vec::new(),
-        };
-        look(
-            raw.xref(),
-            raw.page_stream().unwrap_or_default(),
-            raw.resources(),
-            &mut seen,
-        );
-        Some(seen.letters)
-    };
+    let read = |doc| read_letters(doc, page, areas);
     let (Some(before), Some(after)) = (read(old), read(new)) else {
         return false;
     };
     let kept: Vec<_> = before.iter().filter(|l| !l.gone).collect();
-    kept.len() == after.len()
-        && kept.iter().zip(&after).all(|(a, b)| {
-            // What follows a gap moves to a whole point.
-            let near = 0.55 + a.size.abs() * 0.01;
-            let moved = a.at - b.at;
-            let shape = [
-                a.ink.x0 - b.ink.x0,
-                a.ink.y0 - b.ink.y0,
-                a.ink.x1 - b.ink.x1,
-                a.ink.y1 - b.ink.y1,
-            ];
-            a.text == b.text
-                && moved.x.abs() <= near
-                && moved.y.abs() <= near
-                && shape.iter().all(|d| d.abs() < 1.5)
-        })
+    kept.len() == after.len() && kept.iter().zip(&after).all(|(a, b)| same_letter(a, b))
+}
+
+/// Every letter that a page shows. `areas` are the marked ones.
+fn read_letters(
+    doc: &Document,
+    page: usize,
+    areas: Option<&[Area]>,
+) -> Option<Vec<content::Drawn>> {
+    let pages = doc.raw_pdf().pages();
+    let raw = pages.get(page)?;
+    let all = Area::new(-1e7, -1e7, 1e7, 1e7);
+    let mut seen = Seen {
+        areas: areas.unwrap_or_default(),
+        visible: areas.map_or(all, |_| shown_part(raw)),
+        frames: Vec::new(),
+        letters: Vec::new(),
+    };
+    look(
+        raw.xref(),
+        raw.page_stream().unwrap_or_default(),
+        raw.resources(),
+        &mut seen,
+    );
+    Some(seen.letters)
+}
+
+/// Whether it is the same letter in the same place.
+fn same_letter(a: &content::Drawn, b: &content::Drawn) -> bool {
+    // What follows a gap moves to a whole point.
+    let near = 0.55 + a.size.abs() * 0.01;
+    let moved = a.at - b.at;
+    let shape = [
+        a.ink.x0 - b.ink.x0,
+        a.ink.y0 - b.ink.y0,
+        a.ink.x1 - b.ink.x1,
+        a.ink.y1 - b.ink.y1,
+    ];
+    a.text == b.text
+        && moved.x.abs() <= near
+        && moved.y.abs() <= near
+        && shape.iter().all(|d| d.abs() < 1.5)
 }
 
 /// The part of the page that is shown.
@@ -464,8 +496,11 @@ struct Change<'a> {
     unused: BTreeSet<u32>,
     /// What removed annotations look like.
     looks: BTreeSet<u32>,
+    /// What was kept for reading aloud beside something that went.
+    words: BTreeSet<String>,
     /// What nobody can see goes as well.
     hidden: bool,
+    layers: Option<layers::Layers<'a>>,
     counts: Counts,
     names: usize,
 }
@@ -485,7 +520,9 @@ impl<'a> Change<'a> {
             removed: BTreeSet::new(),
             unused: BTreeSet::new(),
             looks: BTreeSet::new(),
+            words: BTreeSet::new(),
             hidden: false,
+            layers: None,
             counts: Counts::default(),
             names: 0,
         })
@@ -546,6 +583,7 @@ impl<'a> Change<'a> {
             counts: &mut self.counts,
             removed: &mut self.removed,
             unused: &mut self.unused,
+            words: &mut self.words,
             paints: BTreeMap::new(),
             refused: &refused,
             names: self.names,
@@ -615,7 +653,8 @@ impl<'a> Change<'a> {
             let popup = kind.as_deref() == Some(b"Popup");
             // The boxes of the form with a number are looked at with their fields.
             let looks = !popup && !(widget && matches!(item, MaybeRef::Ref(_)));
-            if self.hidden && looks && annot.as_ref().is_some_and(hidden::is_hidden) {
+            let unseen = |a| self.is_unseen(a);
+            if self.hidden && looks && annot.as_ref().is_some_and(unseen) {
                 hit.insert(index);
                 hidden.insert(index);
             } else if let Some(r) = rect.filter(|_| !popup && which != Which::Hidden) {

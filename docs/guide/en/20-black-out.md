@@ -26,7 +26,7 @@ For `report.pdf` the new file is `report-redacted.pdf`, in the same folder. If t
 - Lines and shapes. A shape that ends or bends in a mark is removed whole, and the line at the top says so.
 - What a cropped page hides beyond its edges, on the pages with a mark. That includes the hidden part of a picture.
 - Comments, links and form fields that a mark touches, with the replies and the values. If a field is also shown in another place, it is empty there afterwards.
-- The outline, the attached files, and the hidden form fields and comments of the whole file, unless you keep them.
+- The outline, the attached files, and the hidden layers, form fields and comments of the whole file, unless you keep them.
 - Text, drawings and pictures on the marked pages that a frame hides completely.
 - Letters in the fonts inside the file that are no longer used anywhere.
 - Private data that other apps stored in the file.
@@ -39,15 +39,17 @@ Wathaeq reads the marked pages again before it saves. If it cannot be sure that 
 
 ## Outline, attached files and hidden parts
 
-Wathaeq does not search these parts for what you marked, so it leaves them out. If your file has them, the bar shows a choice for each once something is marked: **Keep the outline**, **Keep the attached files** and **Keep hidden form fields and comments**. Turn one on only if you know that it does not repeat what you black out.
+Wathaeq does not search these parts for what you marked, so it leaves them out. If your file has them, the bar shows a choice for each once something is marked: **Keep the outline**, **Keep the attached files** and **Keep hidden layers, form fields and comments**. Turn one on only if you know that it does not repeat what you black out.
 
 A form field is hidden when it has a value but no box on any page, or when its box is hidden, not shown on the screen, or outside the page. A field without a box is removed. One with a hidden box stays, but it is empty.
+
+A layer is hidden when the file turns it off. A layer that is shown only in print, only at some zoom levels or only to some readers counts as hidden too. Everything on it is removed, on pages without a mark as well, and the line at the top says from how many layers. If something on a page cannot be taken off its hidden layer safely, the bar names that page.
 
 ## When a page cannot be read well enough
 
 The bar names the page and offers **Save This Page as a Picture**. The page then becomes one picture with the black boxes in it, and nothing else of the old page stays. It looks the same, but its text can no longer be selected or searched, and its links and form fields are gone. Click **Cancel** to go back to your marks. No file is made then.
 
-A page with a part that Wathaeq cannot show does not become a picture, because that part would be missing. The same holds when a font inside the file is damaged, because the letters could then be wrong.
+A page with a part that Wathaeq cannot show does not become a picture, because that part would be missing. Examples are a form field with a value, or a comment, whose look is not stored in the file. The same holds when a font inside the file is damaged, or when a font is not in the file and its letters, such as Arabic ones, cannot be shown without it.
 
 ## What to check yourself
 

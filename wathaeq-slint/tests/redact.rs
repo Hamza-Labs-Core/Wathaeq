@@ -373,8 +373,8 @@ fn what_is_left_out_is_said_before_and_a_picture_needs_a_yes() {
             let outline = say("Keep the outline", "إبقاء الفهرس");
             let attached = say("Keep the attached files", "إبقاء الملفات المرفقة");
             let hidden = say(
-                "Keep hidden form fields and comments",
-                "إبقاء الحقول والتعليقات المخفية",
+                "Keep hidden layers, form fields and comments",
+                "إبقاء الطبقات والحقول والتعليقات المخفية",
             );
             assert!(named(&ui, outline).is_none(), "nothing is marked yet");
             red.invoke_add_area(0, 35., 85., 80., 110.);

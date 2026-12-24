@@ -419,10 +419,18 @@ fn hidden_layers_and_invisible_text_go_too() {
     objects.push(stream("", content));
     objects.push(FONT.into());
     objects.push("<< /Type /OCG /Name (Layer) >>".into());
-    let new = redact(&pdf(&objects), &[letters(0, 7, 91.0)]);
-    assert_eq!(new.counts.letters, 14);
+    let base = pdf(&objects);
+    let keep = RedactOptions {
+        keep_hidden: true,
+        ..RedactOptions::default()
+    };
+    let new = with(&base, &[letters(0, 7, 91.0)], &keep).unwrap();
+    assert_eq!((new.counts.letters, new.counts.layers), (14, 0));
     assert!(!has(&new.bytes, "SECRET"));
     assert!(has(&new.bytes, "/OC /L1 BDC"), "the layer itself stays");
+    let new = redact(&base, &[letters(0, 7, 91.0)]);
+    assert_eq!((new.counts.letters, new.counts.layers), (7, 1));
+    assert!(!has(&new.bytes, "SECRET") && !has(&new.bytes, "/OC /L1 BDC"));
 }
 
 #[test]
@@ -1529,4 +1537,399 @@ fn nothing_marked_is_left_in_files_made_at_random() {
     }
     // It must not pass because everything is refused.
     assert!(clean > 0 && refused.is_empty(), "{clean} {refused:?}");
+}
+
+fn shared_words(entry: &str) -> Vec<u8> {
+    let page = |c: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {c} 0 R \
+             /Resources 7 0 R >>"
+        )
+    };
+    pdf(&[
+        CATALOG.to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        page(5),
+        page(6),
+        stream(
+            "",
+            "/Span /MC0 BDC BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET EMC",
+        ),
+        stream("", "0 0 10 10 re f"),
+        format!("<< /Font << /F1 8 0 R >> /Properties << /MC0 {entry} >> >>"),
+        FONT.into(),
+        "<< /ActualText (SECRET) >>".into(),
+    ])
+}
+
+fn as_picture() -> RedactOptions {
+    RedactOptions {
+        pictures: [0].into(),
+        ..RedactOptions::default()
+    }
+}
+
+#[test]
+fn words_in_a_shared_list_go_too() {
+    for entry in ["<< /ActualText (SECRET) >>", "9 0 R"] {
+        for options in [RedactOptions::default(), as_picture()] {
+            let new = with(&shared_words(entry), &[letters(0, 6, 91.0)], &options).unwrap();
+            assert!(!has(&new.bytes, "SECRET"), "{entry}");
+        }
+    }
+}
+
+#[test]
+fn words_in_a_list_above_the_pages_go_too() {
+    let page = |c: usize| {
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {c} 0 R >>")
+    };
+    let base = |second: &str| {
+        pdf(&[
+            CATALOG.to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /Resources << /Font << /F1 7 0 R >> \
+             /Properties << /MC0 << /E (SECRET) >> >> >> >>"
+                .into(),
+            page(5),
+            page(6),
+            stream(
+                "",
+                "/Span /MC0 BDC BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET EMC",
+            ),
+            stream("", second),
+            FONT.into(),
+        ])
+    };
+    let marked = [letters(0, 6, 91.0)];
+    let new = redact(&base("BT /F1 10 Tf 40 200 Td (second) Tj ET"), &marked);
+    assert!(!has(&new.bytes, "SECRET"));
+    assert_eq!(text(&new.bytes, 1).trim(), "second");
+    // Words that belong to something on another page stay with it.
+    let said = "/Span /MC0 BDC BT /F1 10 Tf 40 200 Td (second) Tj ET EMC";
+    let new = redact(&base(said), &marked);
+    assert!(has(&new.bytes, "SECRET"));
+    // But not when nobody can see what they belong to.
+    assert_eq!(
+        try_redact(&base("/Span /MC0 BDC EMC"), &marked).unwrap_err(),
+        RedactError::Unreadable(vec![1])
+    );
+}
+
+/// Two layers, 6 and 7, and one page. Things from 8 on are `more`.
+fn layered(set: &str, content: &str, resources: &str, extra: &str, more: &[String]) -> Vec<u8> {
+    let mut objects = vec![
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R 7 0 R] \
+             /D << {set} >> >> >>"
+        ),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> {resources} >> {extra} >>"
+        ),
+        stream("", content),
+        FONT.into(),
+        "<< /Type /OCG /Name (One) >>".into(),
+        "<< /Type /OCG /Name (Two) /Usage << /View << /ViewState /OFF >> \
+         /Print << /PrintState /OFF >> /Zoom << /min 2 >> >> >>"
+            .into(),
+    ];
+    objects.extend_from_slice(more);
+    pdf(&objects)
+}
+
+#[test]
+fn a_hidden_layer_beside_the_mark_does_not_repeat_it() {
+    let content = "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET \
+                   /OC /L1 BDC BT /F1 10 Tf 40 50 Td (SECRET) Tj ET EMC";
+    let rule = |about: &str| format!("/AS [<< {about} /OCGs [7 0 R] >>]");
+    let any = "/Type /OCMD /OCGs [6 0 R 7 0 R]";
+    let one_off = "/OFF [6 0 R]";
+    for (set, layer, stays) in [
+        (one_off.to_string(), "6 0 R", false),
+        (one_off.to_string(), "7 0 R", true),
+        ("/BaseState /OFF /ON [7 0 R]".into(), "6 0 R", false),
+        ("/BaseState /OFF /ON [7 0 R]".into(), "7 0 R", true),
+        // Off for the screen, and only on paper.
+        (rule("/Event /View /Category [/View]"), "7 0 R", false),
+        (rule("/Event /Print /Category [/Print]"), "7 0 R", true),
+        // Nobody knows how large it is shown.
+        (rule("/Event /View /Category [/Zoom]"), "7 0 R", false),
+        // Several layers decide.
+        (one_off.into(), &format!("<< {any} >>"), true),
+        (one_off.into(), &format!("<< {any} /P /AllOn >>"), false),
+        (one_off.into(), &format!("<< {any} /P /AnyOff >>"), true),
+        (one_off.into(), &format!("<< {any} /P /AllOff >>"), false),
+        (one_off.into(), &format!("<< {any} /P /Else >>"), false),
+        (one_off.into(), "<< /Type /OCMD /VE [/Not 7 0 R] >>", false),
+        (
+            one_off.into(),
+            "<< /Type /OCMD /VE [/And 7 0 R [/Not 6 0 R]] >>",
+            true,
+        ),
+        (one_off.into(), "<< /Type /OCMD /VE [/Else 7 0 R] >>", false),
+    ] {
+        let list = "/Properties << /L1 8 0 R >>";
+        let (list, more) = if layer.ends_with('R') {
+            (format!("/Properties << /L1 {layer} >>"), Vec::new())
+        } else {
+            (list.to_string(), vec![layer.to_string()])
+        };
+        let base = layered(&set, content, &list, "", &more);
+        assert_eq!(extras(&open(&base)).hidden, !stays, "{set} {layer}");
+        let new = redact(&base, &[letters(0, 6, 91.0)]);
+        assert_eq!(has(&new.bytes, "SECRET"), stays, "{set} {layer}");
+        assert_eq!(new.counts.layers, usize::from(!stays), "{set} {layer}");
+        assert!(!extras(&open(&new.bytes)).hidden, "{set} {layer}");
+        let keep = RedactOptions {
+            keep_hidden: true,
+            ..RedactOptions::default()
+        };
+        let new = with(&base, &[letters(0, 6, 91.0)], &keep).unwrap();
+        assert!(has(&new.bytes, "SECRET"), "{set} {layer}");
+    }
+}
+
+#[test]
+fn pictures_drawings_and_comments_on_a_hidden_layer_go_too() {
+    let image = "/Type /XObject /Subtype /Image /Width 6 /Height 1 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray";
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 400 300]";
+    let base = layered(
+        "/OFF [6 0 R]",
+        "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET /Im1 Do /Fm1 Do /Fm2 Do \
+         /OC /L1 BDC /Im2 Do 0.1 0.2 0.3 rg EMC 0 0 5 5 re f",
+        "/Properties << /L1 6 0 R >> \
+         /XObject << /Im1 8 0 R /Fm1 9 0 R /Fm2 10 0 R /Im2 11 0 R /Im3 8 0 R >>",
+        "/Annots [12 0 R 13 0 R 15 0 R]",
+        &[
+            stream(&format!("{image} /OC 6 0 R"), "PICTUR"),
+            stream(&format!("{form} /OC 6 0 R"), "0 0 1 1 re f % DRAWING"),
+            // Without lists of its own, it uses those of the page.
+            stream(
+                form,
+                "0 0 9 9 re f /OC /L1 BDC BT /F1 10 Tf 9 9 Td (INNER) Tj ET EMC",
+            ),
+            stream(image, "SECOND"),
+            "<< /Type /Annot /Subtype /Text /F 4 /OC 6 0 R /Rect [70 100 90 120] \
+             /Contents (COMMENT) >>"
+                .into(),
+            "<< /Type /Annot /Subtype /Square /F 4 /Rect [70 130 90 150] /Contents (LOOKED) \
+             /AP << /N 14 0 R >> >>"
+                .into(),
+            stream(&format!("{form} /OC 6 0 R"), "0 0 2 2 re f % LOOK"),
+            "<< /Type /Annot /Subtype /Text /F 4 /OC 7 0 R /Rect [70 50 90 70] \
+             /Contents (remark) >>"
+                .into(),
+        ],
+    );
+    let gone = ["PICTUR", "DRAWING", "INNER", "SECOND", "COMMENT", "LOOK"];
+    for word in gone {
+        assert!(has(&base, word), "{word}");
+    }
+    let marked = [letters(0, 6, 91.0)];
+    for options in [RedactOptions::default(), as_picture()] {
+        // A picture of the page would lack the comment that has no look.
+        if !options.pictures.is_empty() {
+            assert_eq!(
+                with(&base, &marked, &options).unwrap_err(),
+                RedactError::NotDrawn(0)
+            );
+            continue;
+        }
+        let new = with(&base, &marked, &options).unwrap();
+        for word in gone {
+            assert!(!has(&new.bytes, word), "{word}");
+        }
+        assert!(has(&new.bytes, "remark") && has(&new.bytes, "0 0 9 9 re"));
+        // The colour it set is still the one of what follows.
+        assert!(has(&new.bytes, "0.1 0.2 0.3 rg"));
+        assert!(!extras(&open(&new.bytes)).hidden, "nothing is left to say");
+    }
+}
+
+#[test]
+fn what_follows_a_hidden_word_stays_in_place_or_the_page_is_refused() {
+    let list = "/Properties << /L1 6 0 R >>";
+    let marked = [letters(0, 6, 91.0)];
+    let base = |after: &str| {
+        let content = format!(
+            "BT /F1 10 Tf 40 200 Td (xxxxxx yyy) Tj /OC /L1 BDC 0 -20 Td (SECRET) Tj {after} ET"
+        );
+        layered("/OFF [6 0 R]", &content, list, "", &[])
+    };
+    let good = base("EMC 5 -20 Td (after) Tj");
+    let new = redact(&good, &marked);
+    assert!(!has(&new.bytes, "SECRET"));
+    let (before, after) = (places(&good, 0), places(&new.bytes, 0));
+    let last = |all: &[(String, Rect)]| all.last().unwrap().clone();
+    assert_eq!(last(&before).0, last(&after).0);
+    assert!((last(&before).1.x - last(&after).1.x).abs() < 0.6);
+    assert!((last(&before).1.y - last(&after).1.y).abs() < 0.6);
+    // The place of the next word would tell how long the hidden one was, and a layer without an
+    // end hides nobody knows what.
+    for bad in ["EMC (after) Tj", "0 -20 Td (after) Tj"] {
+        assert_eq!(
+            try_redact(&base(bad), &marked).unwrap_err(),
+            RedactError::Unreadable(vec![0]),
+            "{bad}"
+        );
+        assert!(!has(
+            &with(&base(bad), &marked, &as_picture()).unwrap().bytes,
+            "SECRET"
+        ));
+    }
+}
+
+#[test]
+fn a_picture_does_not_lack_drawings_or_values() {
+    let content = "BT /F1 10 Tf 40 200 Td (abc) Tj ET";
+    let drawn = format!("{content} /X Do");
+    let annot = |what: &str| {
+        let annot = format!("<< /Type /Annot {what} /F 4 /Rect [40 40 120 60] >>");
+        one_page(content, "", "/Annots [6 0 R]", &[annot])
+    };
+    let look = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 80 20]",
+        "0 0 9 9 re f",
+    );
+    let marked = [letters(0, 1, 91.0)];
+    for (base, whole) in [
+        (
+            one_page(
+                &drawn,
+                "/XObject << /X 6 0 R >>",
+                "",
+                &[stream("/Type /XObject /Subtype /PS", "x")],
+            ),
+            false,
+        ),
+        (one_page(&drawn, "", "", &[]), false),
+        (annot("/Subtype /Widget /FT /Tx /T (a) /V (VALUE)"), false),
+        (annot("/Subtype /Widget /FT /Tx /T (a)"), true),
+        (
+            annot("/Subtype /Widget /FT /Btn /T (a) /V /Off /AS /Off"),
+            true,
+        ),
+        (annot("/Subtype /Text /Contents (remark)"), false),
+        (annot("/Subtype /Link"), true),
+        (
+            one_page(
+                content,
+                "",
+                "/Annots [6 0 R]",
+                &[
+                    "<< /Type /Annot /Subtype /Square /F 4 /Rect [40 40 120 60] \
+                     /AP << /N 7 0 R >> >>"
+                        .into(),
+                    look,
+                ],
+            ),
+            true,
+        ),
+    ] {
+        let new = with(&base, &marked, &as_picture());
+        if whole {
+            assert_eq!(new.unwrap().counts.flat_pages, 1);
+        } else {
+            assert_eq!(new.unwrap_err(), RedactError::NotDrawn(0));
+        }
+    }
+}
+
+/// Without its font, Arabic would be drawn with one that has no Arabic letters.
+#[test]
+fn a_picture_does_not_lack_arabic_letters_without_a_font() {
+    let map = stream(
+        "",
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+         1 begincodespacerange <0000> <FFFF> endcodespacerange \
+         3 beginbfchar <0003> <0020> <0024> <0041> <0101> <0627> endbfchar \
+         endcmap end end",
+    );
+    let numbered = |codes: &str| {
+        one_page(
+            &format!("BT /F2 10 Tf 40 200 Td <{codes}> Tj ET"),
+            "/Font << /F2 << /Type /Font /Subtype /Type0 /BaseFont /Own /Encoding /Identity-H \
+             /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Own /DW 600 \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+             /FontDescriptor << /Type /FontDescriptor /FontName /Own /Flags 32 >> >>] \
+             /ToUnicode 6 0 R >> >>",
+            "",
+            std::slice::from_ref(&map),
+        )
+    };
+    let named = |name: &str| {
+        one_page(
+            "BT /F2 10 Tf 40 200 Td (a b) Tj ET",
+            &format!(
+                "/Font << /F2 << /Type /Font /Subtype /TrueType /BaseFont /Own /FirstChar 97 \
+                 /LastChar 98 /Widths [600 600] /Encoding << /Differences [97 /{name}] >> \
+                 /FontDescriptor << /Type /FontDescriptor /FontName /Own /Flags 32 >> >> >>"
+            ),
+            "",
+            &[],
+        )
+    };
+    let marked = [letters(0, 1, 91.0)];
+    for (base, whole) in [
+        (numbered("002400030024"), true),
+        // One letter is enough.
+        (numbered("002400030101"), false),
+        // Nobody knows which letter it is.
+        (numbered("002400030105"), false),
+        (named("eacute"), true),
+        (named("uni0627"), false),
+        (named("afii57415"), false),
+    ] {
+        let new = with(&base, &marked, &as_picture());
+        if whole {
+            assert_eq!(new.unwrap().counts.flat_pages, 1);
+        } else {
+            assert_eq!(new.unwrap_err(), RedactError::NotDrawn(0));
+        }
+    }
+}
+
+/// `REDACT_LONG` in the log of CI: a long file, and three of its pages as pictures.
+#[test]
+#[ignore = "measures"]
+fn time_to_black_out_in_a_long_file() {
+    const PAGES: usize = 600;
+    let kids: String = (0..PAGES).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect();
+    let mut objects = vec![
+        CATALOG.to_string(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {PAGES} >>"),
+        FONT.into(),
+    ];
+    for i in 0..PAGES {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {} 0 R \
+             /Resources << /Font << /F1 3 0 R >> >> >>",
+            5 + 2 * i
+        ));
+        let lines: String = (0..40)
+            .map(|n| {
+                format!(
+                    "BT /F1 6 Tf 40 {} Td (Page {i} line {n} of many words) Tj ET ",
+                    280 - 6 * n
+                )
+            })
+            .collect();
+        objects.push(stream("", &lines));
+    }
+    let base = pdf(&objects);
+    for pictures in [vec![], vec![0], vec![0, 1, 2]] {
+        let options = RedactOptions {
+            pictures: pictures.iter().copied().collect(),
+            ..RedactOptions::default()
+        };
+        let start = std::time::Instant::now();
+        with(&base, &[letters(0, 3, 14.0)], &options).unwrap();
+        println!(
+            "REDACT_LONG pages={PAGES} pictures={} ms={}",
+            pictures.len(),
+            start.elapsed().as_millis()
+        );
+    }
 }

@@ -9,7 +9,8 @@ use super::drawn::{self, Colours, Paints};
 use super::edge;
 use super::fonts::Loader;
 use super::tidy::{cut, short, tidy, Line, Pen, Piece};
-use super::{Counts, RedactError};
+use super::{words, Counts, RedactError};
+use crate::document::Document;
 use crate::image_io::{encode_jpeg, DecodedImage, ImageColor};
 use crate::limits::Limits;
 use crate::writer::{
@@ -311,6 +312,8 @@ pub(super) struct Eraser<'a, 'b> {
     pub(super) removed: &'b mut BTreeSet<u32>,
     /// The objects that a changed stream listed and does not use any more.
     pub(super) unused: &'b mut BTreeSet<u32>,
+    /// What was kept for reading aloud beside something that went.
+    pub(super) words: &'b mut BTreeSet<String>,
     /// Which colours the new pictures and drawings are painted with, by number.
     pub(super) paints: BTreeMap<u32, Paints>,
     /// Pictures too large to be opened.
@@ -509,7 +512,7 @@ impl<'a> Eraser<'a, '_> {
                     pen.set(op);
                 }
                 // Marks for other apps, which can hold words, and what nobody knows.
-                _ => {}
+                _ => self.words.extend(words::of_mark(&op, &[res])),
             }
             if here {
                 changed = true;
@@ -525,11 +528,7 @@ impl<'a> Eraser<'a, '_> {
 
         // Words kept beside the drawing, for reading aloud and copying, may repeat what went.
         for &at in &touched {
-            let op = &mut out[at];
-            if op.name == b"BDC" && !op.is_layer() {
-                op.name = b"BMC".to_vec();
-                op.args.truncate(1);
-            }
+            words::silence(&mut out[at], &[res], self.words);
         }
 
         let out = tidy(out, &touched);
@@ -1336,6 +1335,29 @@ pub(super) fn tables<'r, 'a>(res: &'r Resources<'a>) -> [Table<'r, 'a>; 7] {
     ]
 }
 
+/// The lists of everything in a file that has its own, except the pages.
+pub(super) fn lists_of(doc: &Document) -> Vec<Resources<'_>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for object in doc.raw_pdf().objects() {
+        let list = match &object {
+            Object::Stream(s) => s.dict().get::<Dict<'_>>(b"Resources"),
+            Object::Dict(d) if !is_page(d) => d.get::<Dict<'_>>(b"Resources"),
+            _ => None,
+        };
+        let new = |l: &Dict<'_>| l.obj_id().is_none_or(|id| seen.insert(id));
+        out.extend(list.filter(new).map(Resources::new));
+    }
+    out
+}
+
+fn is_page(dict: &Dict<'_>) -> bool {
+    matches!(
+        dict.get::<Name<'_>>(b"Type").as_deref(),
+        Some(b"Page" | b"Pages")
+    )
+}
+
 pub(super) fn use_of(op: &Op) -> Option<(Kind, Vec<u8>)> {
     let kind = match op.name.as_slice() {
         b"Do" => Kind::XObject,
@@ -1477,7 +1499,7 @@ fn is_plain(shading: Option<Object<'_>>) -> bool {
 }
 
 /// All that a drawing without lists of its own can use from those around it.
-fn whole(res: &Resources<'_>, limits: Limits) -> Result<PdfVal> {
+pub(super) fn whole(res: &Resources<'_>, limits: Limits) -> Result<PdfVal> {
     let mut out = Vec::new();
     for (key, dict, _) in tables(res) {
         out.push((

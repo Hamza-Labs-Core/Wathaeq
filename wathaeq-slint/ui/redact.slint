@@ -192,7 +192,7 @@ export component RedactBar inherits Rectangle {
             checked <=> Redacting.keep-attachments;
         }
         if root.choosing && Redacting.has-hidden: TickLine {
-            text: Tokens.rtl ? "إبقاء الحقول والتعليقات المخفية" : "Keep hidden form fields and comments";
+            text: Tokens.rtl ? "إبقاء الطبقات والحقول والتعليقات المخفية" : "Keep hidden layers, form fields and comments";
             checked <=> Redacting.keep-hidden;
         }
         if root.choosing: Note {

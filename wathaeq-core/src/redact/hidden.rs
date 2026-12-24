@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Comments and form fields that nobody can see. A field can have a value and no box on any page,
+//! Comments and form fields that nobody can see. What is on layers that are off is taken out
+//! before: see [`super::layers`].
+//!
+//! A field can have a value and no box on any page,
 //! and a box or a comment can be hidden. Nobody can mark those, so they go from the whole file
 //! unless the person keeps them.
 
 use super::content::overlap;
+use super::layers::{has_any, Layers};
 use super::{shown_part, Change, Outcome, Which};
 use crate::document::Document;
 use crate::writer::PdfVal;
@@ -24,7 +28,7 @@ fn has_flag(annot: &Dict<'_>) -> bool {
 
 /// The same for a comment. Answers always have the flag in some apps, and are shown with the
 /// comment they belong to.
-pub(super) fn is_hidden(annot: &Dict<'_>) -> bool {
+fn is_hidden(annot: &Dict<'_>) -> bool {
     let mut annot = annot.clone();
     for _ in 0..64 {
         match annot.get::<Dict<'_>>(b"IRT") {
@@ -56,13 +60,34 @@ struct Found {
 
 /// Whether [`super::extras`] has to name them.
 pub(super) fn has_hidden(doc: &Document) -> Outcome<bool> {
+    if has_any(doc)? {
+        return Ok(true);
+    }
     let mut change = Change::new(doc, &[])?;
-    change.hidden = true;
+    change.hide(true);
     change.conceal(&BTreeSet::new(), &BTreeSet::new())?;
     Ok(change.counts.hidden > 0)
 }
 
-impl Change<'_> {
+impl<'a> Change<'a> {
+    /// Whether what nobody can see goes as well.
+    pub(super) fn hide(&mut self, hidden: bool) {
+        self.hidden = hidden;
+        self.layers = Layers::read(self.doc).filter(|_| hidden);
+    }
+
+    /// Nobody can see this box of the form.
+    fn no_box(&self, annot: &Dict<'a>) -> bool {
+        let layers = self.layers.as_ref();
+        has_flag(annot) || layers.is_some_and(|l| l.hides_annotation(annot))
+    }
+
+    /// Nobody can see this comment.
+    pub(super) fn is_unseen(&self, annot: &Dict<'a>) -> bool {
+        let layers = self.layers.as_ref();
+        is_hidden(annot) || layers.is_some_and(|l| l.hides_annotation(annot))
+    }
+
     /// `changed` are the pages that were already looked at, and `flat` those that are only a
     /// picture now.
     pub(super) fn conceal(
@@ -101,7 +126,7 @@ impl Change<'_> {
                 }
                 let shown = annot.get::<[f64; 4]>(b"Rect").is_some_and(|r| {
                     let r = Area::from_points((r[0], r[1]), (r[2], r[3]));
-                    r.area() > 0.0 && overlap(&r, &visible) && !has_flag(&annot)
+                    r.area() > 0.0 && overlap(&r, &visible) && !self.no_box(&annot)
                 });
                 match id {
                     Some(r) if self.updates.get(&r.obj_number) == Some(&PdfVal::Null) => {}

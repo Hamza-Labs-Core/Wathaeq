@@ -12,7 +12,7 @@ use crate::document::Document;
 use crate::limits::Limits;
 use crate::writer::{convert_dict_preserving_refs, convert_maybe_ref_preserving, PdfVal};
 use crate::{Error, Result};
-use hayro_font::{CMapResolverFn, CharCode, Font, FontCache, FontGlyph, FontResolverFn};
+use hayro_font::{CMapResolverFn, CharCode, Font, FontCache, FontGlyph, FontResolverFn, GlyphId};
 use hayro_interpret::InterpreterSettings;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::Resources;
@@ -134,7 +134,8 @@ struct Walk<'a, 'n> {
     )>,
     /// The pages that cannot be read to the end.
     unread: BTreeSet<usize>,
-    /// The pages with text that has no font, so nothing is shown there.
+    /// The pages with text that has no font, or with something that is no picture and no drawing,
+    /// so nothing is shown there.
     unshown: BTreeSet<usize>,
     new: Option<&'n BTreeMap<u32, Codes>>,
     /// The streams with new codes, and the pages they are on.
@@ -143,7 +144,8 @@ struct Walk<'a, 'n> {
 }
 
 impl<'a, 'n> Walk<'a, 'n> {
-    fn of(doc: &'a Document, new: Option<&'n BTreeMap<u32, Codes>>) -> Self {
+    /// All pages, or only one.
+    fn of(doc: &'a Document, new: Option<&'n BTreeMap<u32, Codes>>, only: Option<usize>) -> Self {
         let mut walk = Self {
             limits: doc.limits(),
             loader: Loader::new(),
@@ -157,6 +159,9 @@ impl<'a, 'n> Walk<'a, 'n> {
             contents: BTreeMap::new(),
         };
         for (i, page) in doc.raw_pdf().pages().iter().enumerate() {
+            if only.is_some_and(|only| only != i) {
+                continue;
+            }
             walk.page = i;
             let data = page.page_stream().unwrap_or_default();
             let read = walk
@@ -335,11 +340,17 @@ impl<'a, 'n> Walk<'a, 'n> {
                 }
                 b"Do" => {
                     let object = op.called().and_then(|n| res.x_objects.get::<Stream<'a>>(n));
-                    let form = object.filter(|o| {
-                        o.dict().get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form".as_slice())
-                    });
-                    if let Some(form) = form {
-                        self.inner(&form, res, around, font.clone(), depth)?;
+                    let kind = object
+                        .as_ref()
+                        .and_then(|o| o.dict().get::<Name<'_>>(b"Subtype"));
+                    match (kind.as_deref(), object) {
+                        (Some(b"Form"), Some(form)) => {
+                            self.inner(&form, res, around, font.clone(), depth)?;
+                        }
+                        (Some(b"Image"), Some(_)) => {}
+                        _ => {
+                            self.unshown.insert(page);
+                        }
                     }
                 }
                 _ if op.shows_text() => {
@@ -473,8 +484,8 @@ pub(super) fn clean(
     changed: &BTreeSet<usize>,
     flat: &BTreeSet<usize>,
 ) -> Outcome<Cleaned> {
-    let before = Walk::of(old, None);
-    let after = Walk::of(now, None);
+    let before = Walk::of(old, None, None);
+    let after = Walk::of(now, None, None);
     let mut done = Cleaned::default();
     let mut lost: BTreeSet<u32> = BTreeSet::new();
     for (key, used) in &before.fonts {
@@ -492,7 +503,10 @@ pub(super) fn clean(
             }
             // It cannot be changed in one place for all.
             Key::Direct(_) => {
-                if tells(&used.dict) && used.pages.iter().any(|p| changed.contains(p)) {
+                let now = after.fonts.get(key);
+                let same = now.is_some_and(|u| u.count == used.count && u.codes == used.codes);
+                let touched = used.pages.iter().any(|p| changed.contains(p));
+                if tells(&used.dict) && (touched || !same && used.count > 0) {
                     let pages = used.listed.union(&used.pages);
                     done.failed.extend(pages.filter(|p| !flat.contains(p)));
                 }
@@ -586,7 +600,7 @@ pub(super) fn clean(
         }
     }
 
-    let written = Walk::of(now, Some(&codes));
+    let written = Walk::of(now, Some(&codes), None);
     let unread: Vec<usize> = written.unread.iter().copied().collect();
     if !unread.is_empty() {
         done.failed.extend(unread);
@@ -640,18 +654,59 @@ fn has_letters(op: &Op) -> bool {
 }
 
 /// Whether a picture of this page can lack text, or show other letters than another app does:
-/// the page cannot be read to the end, a font is missing, or another font is shown in the place
-/// of one that the file holds.
+/// the page cannot be read to the end, a font or a drawing is missing, another font is shown in
+/// the place of one that the file holds, or one that takes the place of another lacks a letter.
 pub(super) fn may_lack_text(doc: &Document, page: usize) -> bool {
-    let walk = Walk::of(doc, None);
+    let walk = Walk::of(doc, None, Some(page));
     if walk.unread.contains(&page) || walk.unshown.contains(&page) {
         return true;
     }
     walk.fonts.values().any(|used| {
         let about = descriptor(&used.dict);
         let holds = about.is_some_and(|d| FILES.iter().any(|k| d.contains_key(k)));
-        used.pages.contains(&page) && holds && walk.loader.own(&used.dict).is_none()
+        if holds {
+            return used.pages.contains(&page) && walk.loader.own(&used.dict).is_none();
+        }
+        // An app without the font shows one of its own, which has only the letters of Europe.
+        let Some(font) = &used.font else { return false };
+        let numbered = descendant(&used.dict).is_some();
+        used.codes.iter().any(|c| is_missing(font, *c, numbered))
     })
+}
+
+/// Whether the font that takes the place of another has no such letter, or may show a wrong one.
+/// `numbered` when the text has only the numbers of letters in the font that is not there.
+fn is_missing(font: &Font<'_>, code: CharCode, numbered: bool) -> bool {
+    let at = font.map_code(code);
+    let FontGlyph::Outline(letter) = font.glyph(at, code) else {
+        return false;
+    };
+    let nothing = at == GlyphId::NOTDEF;
+    match letter.as_unicode().map(string_of) {
+        Some(text) if text.chars().all(is_blank) => false,
+        Some(text) => nothing || !text.chars().all(|c| is_european(c, numbered)),
+        // Ends of lines and spaces.
+        None => (nothing || numbered) && !matches!(code.value, 9 | 10 | 13 | 32 | 160),
+    }
+}
+
+fn is_blank(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// Whether the fonts that take the place of others can have it. With only numbers to go by, just
+/// the letters that are in all of them count.
+fn is_european(c: char, numbered: bool) -> bool {
+    if numbered {
+        return c <= '\u{ff}' || "ŒœŠšŸŽžƒˆ˜–—‘’‚“”„†‡•…‰‹›€™".contains(c);
+    }
+    c < '\u{400}'
+        || ('\u{1e00}'..'\u{2e80}').contains(&c)
+        || ('\u{e000}'..'\u{f900}').contains(&c)
+        || ('\u{fb00}'..='\u{fb06}').contains(&c)
 }
 
 /// Every font of the file that has a number.
