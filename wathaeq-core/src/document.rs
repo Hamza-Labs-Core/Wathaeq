@@ -111,6 +111,7 @@ pub struct Document {
     security: SecurityReport,
     outline: Vec<OutlineItem>,
     embedded_files: Vec<EmbeddedFile>,
+    more_embedded_files: bool,
     text_cache: Vec<OnceLock<PageText>>,
     links_cache: Vec<OnceLock<Vec<PageLink>>>,
     pub(crate) stand_ins: StandIns,
@@ -314,6 +315,7 @@ impl Document {
             security,
             outline,
             embedded_files,
+            more_embedded_files: ef_truncated,
             text_cache,
             links_cache,
             stand_ins: StandIns::new(exposed_count),
@@ -384,6 +386,11 @@ impl Document {
     /// Read-only list of embedded files.
     pub fn embedded_files(&self) -> &[EmbeddedFile] {
         &self.embedded_files
+    }
+
+    /// Not every embedded file is in that list, because there are too many.
+    pub fn has_more_embedded_files(&self) -> bool {
+        self.more_embedded_files
     }
 
     /// Lazily extract and cache logical text & glyph geometry for `page`.

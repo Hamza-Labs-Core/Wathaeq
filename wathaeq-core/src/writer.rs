@@ -1828,6 +1828,20 @@ where
     E: From<std::io::Error>,
     F: FnOnce(&mut std::io::BufWriter<File>) -> std::result::Result<T, E>,
 {
+    write_atomic_stream_with(out_path, write_fn, |_| {})
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_atomic_stream_with<T, E, F, R>(
+    out_path: &Path,
+    write_fn: F,
+    ready: R,
+) -> std::result::Result<T, E>
+where
+    E: From<std::io::Error>,
+    F: FnOnce(&mut std::io::BufWriter<File>) -> std::result::Result<T, E>,
+    R: FnOnce(&Path),
+{
     let parent = out_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1888,6 +1902,7 @@ where
         return Err(err.into());
     }
     drop(file);
+    ready(&tmp_path);
 
     if let Err(err) = std::fs::rename(&tmp_path, out_path) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -1903,6 +1918,16 @@ pub fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_stream(out_path, |w| w.write_all(bytes))
 }
 
+/// [`write_atomic`], with `ready` called for the finished file before it gets its name.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_atomic_with(
+    out_path: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce(&Path),
+) -> std::io::Result<()> {
+    write_atomic_stream_with(out_path, |w| w.write_all(bytes), ready)
+}
+
 /// Atomically publish `bytes` to a brand-new `out_path` WITHOUT replacing any existing file.
 ///
 /// Writes to an exclusively created (`create_new(true)`) sibling temporary file, calls
@@ -1913,11 +1938,24 @@ pub fn write_atomic(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// returned — never falling back to a non-atomic direct write to `out_path`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic_create_new(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_create_new_with(out_path, bytes, |src, dst| std::fs::hard_link(src, dst))
+    write_atomic_create_new_by(out_path, bytes, |src, dst| std::fs::hard_link(src, dst))
+}
+
+/// [`write_atomic_create_new`], with `ready` called for the finished file before it gets its name.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_atomic_create_new_with(
+    out_path: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce(&Path),
+) -> std::io::Result<()> {
+    write_atomic_create_new_by(out_path, bytes, |src, dst| {
+        ready(src);
+        std::fs::hard_link(src, dst)
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_atomic_create_new_with<F>(
+fn write_atomic_create_new_by<F>(
     out_path: &Path,
     bytes: &[u8],
     publish: F,
@@ -2484,7 +2522,7 @@ mod tests {
         // Non-AlreadyExists hard_link failure MUST fail closed (NO non-atomic direct write to
         // destination and NO leftover temporary file).
         let unlinked_target = dir.join("unsupported-fs.pdf");
-        let err = write_atomic_create_new_with(&unlinked_target, b"%PDF-1.7\natomic", |_s, _d| {
+        let err = write_atomic_create_new_by(&unlinked_target, b"%PDF-1.7\natomic", |_s, _d| {
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "hard links unsupported on target filesystem",
