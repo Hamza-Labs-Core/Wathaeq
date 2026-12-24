@@ -405,6 +405,45 @@ fn what_grows_too_large_is_not_printed() {
     assert_eq!(damaged(&commented("", &heavy)), [0]);
 }
 
+/// A page with a blank picture that says it has this size, and has the pixels for `real`.
+fn blank_scan(width: usize, height: usize, real: usize) -> Arc<Document> {
+    let small = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0xffu8; real], 6);
+    let hex: String = small.iter().map(|b| format!("{b:02x}")).collect::<String>() + ">";
+    let picture = format!(
+        "/Type /XObject /Subtype /Image /Width {width} /Height {height} /BitsPerComponent 1 \
+         /ColorSpace /DeviceGray /Filter [/ASCIIHexDecode /FlateDecode]"
+    );
+    commented(
+        "",
+        &[
+            "<< /XObject << /Im 6 0 R >> /Font << /F1 7 0 R >> >>".into(),
+            stream(&picture, &hex),
+            FONT.into(),
+        ],
+    )
+}
+
+/// A blank page packs a thousand times smaller. How large a picture may become depends on its
+/// pixels, and more than those are not read.
+#[test]
+fn a_blank_scan_is_printed() {
+    let state = |doc: &Arc<Document>| {
+        let paper = PaperDocument::new(doc).unwrap();
+        let damaged = paper.damaged(&[0], &|| false).unwrap();
+        (damaged.is_empty(), paper.is_picture_too_large(0))
+    };
+    let bytes = |width: usize, height: usize| width.div_ceil(8) * height;
+    // A4 at 300 dpi, A3 at 600 dpi and A1 at 300 dpi.
+    for (width, height) in [(2480, 3508), (7016, 9921), (7016, 9933)] {
+        let doc = blank_scan(width, height, bytes(width, height));
+        assert_eq!(state(&doc), (true, false), "{width} x {height}");
+    }
+    let lying = blank_scan(10, 10, bytes(2480, 3508));
+    assert_eq!(state(&lying), (false, false));
+    let too_large = blank_scan(9000, 9000, 10);
+    assert_eq!(state(&too_large), (false, true));
+}
+
 /// An attached file can hang on a picture, a drawing or a mark. It is on no page.
 #[test]
 fn attached_files_are_not_in_the_printed_file() {

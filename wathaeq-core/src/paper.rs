@@ -81,6 +81,11 @@ impl PaperDocument {
         Ok(bad)
     }
 
+    /// Whether the page has a picture with more pixels than Wathaeq draws.
+    pub fn is_picture_too_large(&self, page: usize) -> bool {
+        self.0.has_too_large_picture(page)
+    }
+
     /// The page as it is printed, if some of its comments are only for paper. Drawing
     /// [`Self::document`] does not show those.
     pub fn with_paper_comments(&self, page: usize) -> Result<Option<Document>> {

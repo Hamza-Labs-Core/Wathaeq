@@ -2,17 +2,19 @@
 //! A document as it goes on paper. What is on a layer that is off for printing is taken out by the
 //! rules of black-out, so that it is neither drawn nor somewhere in the file.
 
-use super::content::packed;
+use super::content::{lists_of, packed};
 use super::layers::{clear, Layers};
+use super::needed::read_content;
 use super::{
     checked_pdf_gen, convert_dict_preserving_refs, drawn, needed, Change, Outcome, RedactError,
 };
 use crate::document::Document;
 use crate::pages::EditSession;
-use crate::preflight::{decode_stream_bounded, preflight_paper};
+use crate::preflight::{declared_size, decode_stream_bounded, preflight_paper};
 use crate::writer::{PdfVal, SaveMode, SaveOptions};
 use crate::{Error, Result};
-use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object};
+use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Stream};
+use hayro_syntax::page::Resources;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -40,6 +42,22 @@ impl OnPaper {
                 let report = preflight_paper(raw, self.source.limits());
                 report.is_ok_and(|report| !report.has_render_violation())
             })
+    }
+
+    /// Whether the page shows a picture with more pixels than the limits allow.
+    pub(crate) fn has_too_large_picture(&self, page: usize) -> bool {
+        let (pdf, limits) = (self.source.raw_pdf(), self.source.limits());
+        let Some(raw) = pdf.pages().get(page) else {
+            return false;
+        };
+        let is_over = |picture: Stream<'_>| {
+            let (width, height) = declared_size(picture.dict());
+            width.saturating_mul(height) > limits.max_image_pixels as u64
+        };
+        preflight_paper(raw, limits).is_ok_and(|report| {
+            let mut refused = report.refused_images.iter();
+            refused.any(|id| pdf.xref().get::<Stream<'_>>(*id).is_some_and(is_over))
+        })
     }
 
     /// A comment or a field, or what it looks like, is on a layer that is off.
@@ -74,13 +92,13 @@ fn without_hidden(doc: &Arc<Document>) -> Outcome<OnPaper> {
     };
     let base = EditSession::try_from_document(Arc::clone(doc), Vec::new())?.save_open(open)?;
     let whole = Document::open(base.clone(), limits)?;
-    let base = without_heavy(&whole, base)?;
+    let (base, emptied) = without_heavy(&whole, base)?;
     let whole = Document::open(base.clone(), limits)?;
     // First the state on paper becomes that of the file. All that follows, and the part that draws
     // the pages, knows only that one.
     let bytes = printed_state(&whole, &base)?;
     let paper = Document::open(bytes.clone(), limits)?;
-    let (cleared, unclear) = match clear(&paper, &bytes, &BTreeSet::new())? {
+    let (cleared, mut unclear) = match clear(&paper, &bytes, &BTreeSet::new())? {
         None => (paper, BTreeSet::new()),
         Some(cleared) => {
             let tidy = drawn::tidy(&cleared.doc, &cleared.bytes, &cleared.gone, &cleared.prints)?;
@@ -94,6 +112,7 @@ fn without_hidden(doc: &Arc<Document>) -> Outcome<OnPaper> {
     if cleared.page_count() != whole.page_count() {
         return Err(RedactError::Unsure(0));
     }
+    unclear.extend(emptied);
     Ok(OnPaper {
         layers: Layers::read(&cleared),
         doc: Arc::new(cleared),
@@ -102,31 +121,127 @@ fn without_hidden(doc: &Arc<Document>) -> Outcome<OnPaper> {
     })
 }
 
-/// The file with nothing in the drawings that cannot be read within the limits: all that follows
-/// reads them whole. The pages that show one are left out, see [`OnPaper::is_clear`].
-fn without_heavy(doc: &Document, base: Vec<u8>) -> Outcome<Vec<u8>> {
-    let limits = doc.limits();
-    let mut change = Change::new(doc, &base)?;
+/// The streams that are read as drawings by what points to them, whatever they call themselves.
+fn read_as_drawings(doc: &Document) -> HashSet<u32> {
     let mut drawn: HashSet<u32> = HashSet::new();
+    let mut lists = lists_of(doc);
+    let mut fonts: Vec<Dict<'_>> = Vec::new();
     for page in doc.raw_pdf().pages().iter() {
-        drawn.extend(page.raw().get_ref(b"Contents").map(|id| id.obj_number));
-        let parts = page.raw().get::<Array<'_>>(b"Contents");
+        lists.push(page.resources().clone());
+        let page = page.raw();
+        drawn.extend(page.get_ref(b"Contents").map(|id| id.obj_number));
+        let parts = page.get::<Array<'_>>(b"Contents");
         for part in parts.iter().flat_map(Array::raw_iter) {
             if let MaybeRef::Ref(id) = part {
                 drawn.insert(id.obj_number);
             }
         }
-    }
-    let objects = doc.raw_pdf().objects();
-    let objects: Vec<Object<'_>> = objects.into_iter().collect();
-    for object in &objects {
-        let Object::Dict(font) = object else { continue };
-        if let Some(letters) = font.get::<Dict<'_>>(b"CharProcs") {
-            let ids = letters.keys().filter_map(|name| letters.get_ref(&name));
-            drawn.extend(ids.map(|id| id.obj_number));
+        let Some(annots) = page.get::<Array<'_>>(b"Annots") else {
+            continue;
+        };
+        let looks = annots.iter::<Dict<'_>>();
+        for looks in looks.filter_map(|annot| annot.get::<Dict<'_>>(b"AP")) {
+            for key in [b"N".as_slice(), b"R", b"D"] {
+                match looks.get::<Object<'_>>(key) {
+                    Some(Object::Stream(look)) => {
+                        drawn.insert(look.obj_id().obj_number);
+                    }
+                    Some(Object::Dict(states)) => drawn.extend(streams_in(&states)),
+                    _ => {}
+                }
+            }
         }
     }
-    let mut changed = false;
+    let xref = doc.raw_pdf().xref();
+    let root = xref.get::<Dict<'_>>(xref.root_id());
+    let form = root.and_then(|root| root.get::<Dict<'_>>(b"AcroForm"));
+    let list = form.and_then(|form| form.get::<Dict<'_>>(b"DR"));
+    lists.extend(list.map(Resources::new));
+    for object in doc.raw_pdf().objects() {
+        if let Object::Dict(font) = object {
+            if font.contains_key(b"CharProcs") {
+                fonts.push(font);
+            }
+        }
+    }
+    // A font has lists, and they have fonts. Each is looked at once.
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut is_new = |dict: &Dict<'_>| {
+        let data = dict.data();
+        seen.insert((data.as_ptr() as usize, data.len()))
+    };
+    loop {
+        if let Some(font) = fonts.pop() {
+            if is_new(&font) {
+                let letters = font.get::<Dict<'_>>(b"CharProcs");
+                drawn.extend(letters.iter().flat_map(streams_in));
+                let own = font.get::<Dict<'_>>(b"Resources");
+                lists.extend(own.map(Resources::new));
+            }
+            continue;
+        }
+        let Some(list) = lists.pop() else { break };
+        if is_new(&list.fonts) {
+            let named = list.fonts.keys();
+            fonts.extend(named.filter_map(|name| list.fonts.get::<Dict<'_>>(&name)));
+        }
+        if is_new(&list.patterns) {
+            drawn.extend(streams_in(&list.patterns));
+        }
+        if !is_new(&list.ext_g_states) {
+            continue;
+        }
+        for name in list.ext_g_states.keys() {
+            let Some(state) = list.ext_g_states.get::<Dict<'_>>(&name) else {
+                continue;
+            };
+            let mask = state.get::<Dict<'_>>(b"SMask");
+            let group = mask.and_then(|mask| mask.get::<Stream<'_>>(b"G"));
+            drawn.extend(group.map(|group| group.obj_id().obj_number));
+            let font = state.get::<Array<'_>>(b"Font");
+            if let Some(Object::Dict(font)) = font.and_then(|font| font.iter::<Object<'_>>().next())
+            {
+                fonts.push(font);
+            }
+        }
+    }
+    drawn
+}
+
+/// The numbers of the streams that this list names.
+fn streams_in(list: &Dict<'_>) -> Vec<u32> {
+    let named = list.keys().filter_map(|name| list.get_ref(&name));
+    named.map(|id| id.obj_number).collect()
+}
+
+/// The file with nothing in the drawings that cannot be read within the limits: all that follows
+/// reads them whole. The pages that show one are left out, see [`OnPaper::is_clear`]. A page can
+/// also join many parts, and many pages can share a large one: those without their content are
+/// named, since nothing else is wrong with them.
+fn without_heavy(doc: &Document, base: Vec<u8>) -> Outcome<(Vec<u8>, BTreeSet<usize>)> {
+    let limits = doc.limits();
+    let mut change = Change::new(doc, &base)?;
+    let drawn = read_as_drawings(doc);
+    let mut emptied = BTreeSet::new();
+    // Pages with content of their own unpack to less than ten times the file, however many.
+    let most = base.len().saturating_mul(20);
+    let most = most.saturating_add(limits.max_total_decompressed_bytes);
+    let mut read = 0;
+    for (index, page) in doc.raw_pdf().pages().iter().enumerate() {
+        let is_whole = read <= most && read_content(page, limits, &mut read).is_some();
+        if is_whole && read <= most {
+            continue;
+        }
+        emptied.insert(index);
+        let (_, (id, gen)) = change.page(index)?;
+        if let Some(mut dict) = change.dict(id, gen)? {
+            dict.dict_set(b"Contents", PdfVal::Array(Vec::new()));
+            change.put(id, gen, dict);
+        }
+    }
+    let mut changed = !emptied.is_empty();
+    let objects = doc.raw_pdf().objects();
+    let objects: Vec<Object<'_>> = objects.into_iter().collect();
     for object in &objects {
         let Object::Stream(s) = object else { continue };
         let (dict, id) = (s.dict(), s.obj_id());
@@ -153,10 +268,10 @@ fn without_heavy(doc: &Document, base: Vec<u8>) -> Outcome<Vec<u8>> {
         changed = true;
     }
     if changed {
-        return change.write();
+        return Ok((change.write()?, emptied));
     }
     drop(change);
-    Ok(base)
+    Ok((base, emptied))
 }
 
 /// The file with the layers that are off for printing off everywhere.
@@ -191,6 +306,10 @@ mod tests {
     use crate::Limits;
 
     fn file(objects: &[String]) -> Arc<Document> {
+        file_with(objects, Limits::standalone())
+    }
+
+    fn file_with(objects: &[String], limits: Limits) -> Arc<Document> {
         let mut out = b"%PDF-1.7\n".to_vec();
         let mut table = String::from("0000000000 65535 f \n");
         for (i, body) in objects.iter().enumerate() {
@@ -202,7 +321,7 @@ mod tests {
             "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n"
         );
         out.extend_from_slice(end.as_bytes());
-        Arc::new(Document::open(out, Limits::standalone()).unwrap())
+        Arc::new(Document::open(out, limits).unwrap())
     }
 
     /// A few kilobytes that become two megabytes.
@@ -223,10 +342,6 @@ mod tests {
                  /Resources << /XObject << /Big 7 0 R >> >> >>"
             )
         };
-        let content = |data: &str| {
-            let size = data.len();
-            format!("<< /Length {size} >>\nstream\n{data}\nendstream")
-        };
         let doc = file(&[
             "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [8 0 R] \
              /D << /OFF [8 0 R] >> >> >>"
@@ -243,12 +358,127 @@ mod tests {
         ]);
         assert!(needed::is_whole(&doc, 0) && !needed::is_whole(&doc, 2));
         let paper = on_paper(&doc).unwrap();
-        for object in paper.doc.raw_pdf().objects() {
-            if let Object::Stream(s) = object {
-                assert!(drawing_data(&s, doc.limits()).is_some(), "{:?}", s.obj_id());
-            }
-        }
+        all_can_be_read(&paper);
         let clear = [0, 1, 2].map(|page| paper.is_clear(page));
         assert_eq!(clear, [true, false, false]);
+    }
+
+    fn content(data: &str) -> String {
+        let size = data.len();
+        format!("<< /Length {size} >>\nstream\n{data}\nendstream")
+    }
+
+    /// Every stream as a drawing, whatever it calls itself.
+    fn all_can_be_read(paper: &OnPaper) {
+        for object in paper.doc.raw_pdf().objects() {
+            if let Object::Stream(s) = object {
+                let data = drawing_data(&s, paper.doc.limits());
+                assert!(data.is_some(), "{:?}", s.obj_id());
+            }
+        }
+    }
+
+    const LAYERED: &str = "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [3 0 R] \
+                           /D << /OFF [3 0 R] >> >> >>";
+    const LAYER: &str = "<< /Type /OCG /Name (Off) >>";
+
+    /// Pages with these contents, on paper. Objects 4 and 5 have a small drawing and one of
+    /// 60 kilobytes, of which `limits` takes ten on one page and twenty in all.
+    fn with_contents(pages: &[String]) -> OnPaper {
+        let limits = Limits {
+            max_stream_bytes: 600_000,
+            max_total_decompressed_bytes: 1_200_000,
+            ..Limits::standalone()
+        };
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b' '; 60_000], 9);
+        let hex: String = packed
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            + ">";
+        let kids: String = (0..pages.len())
+            .map(|i| format!("{} 0 R ", i + 6))
+            .collect();
+        let mut objects = vec![
+            LAYERED.into(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()),
+            LAYER.into(),
+            content("0 0 5 5 re f"),
+            format!(
+                "<< /Filter [/ASCIIHexDecode /FlateDecode] /Length {} >>\nstream\n{hex}\nendstream",
+                hex.len()
+            ),
+        ];
+        objects.extend(pages.iter().map(|contents| {
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} >>")
+        }));
+        on_paper(&file_with(&objects, limits)).unwrap()
+    }
+
+    /// What all pages of the document unpack to.
+    fn total(paper: &OnPaper) -> usize {
+        let pages = paper.doc.raw_pdf().pages();
+        let sizes = pages
+            .iter()
+            .map(|page| page.page_stream().map_or(0, <[u8]>::len));
+        sizes.sum()
+    }
+
+    #[test]
+    fn a_part_that_is_repeated_too_often_is_not_joined() {
+        let times = |n: usize| format!("[4 0 R {}]", "5 0 R ".repeat(n));
+        let paper = with_contents(&["4 0 R".into(), times(1000), times(3), "4 0 R".into()]);
+        let clear = [0, 1, 2, 3].map(|page| paper.is_clear(page));
+        assert_eq!(clear, [true, false, true, true]);
+        assert!(total(&paper) < 600_000, "{}", total(&paper));
+    }
+
+    #[test]
+    fn pages_that_share_a_large_part_have_a_limit_together() {
+        let same = |contents: &str, count: usize| with_contents(&vec![contents.to_string(); count]);
+        let shared = "[5 0 R 5 0 R 5 0 R 5 0 R 5 0 R]";
+        let paper = same(shared, 40);
+        let clear: Vec<bool> = (0..40).map(|page| paper.is_clear(page)).collect();
+        let kept = clear.iter().filter(|is_clear| **is_clear).count();
+        // Those at the front are printed, and the rest is named, not printed empty.
+        assert!((4..20).contains(&kept), "{kept}");
+        assert!(clear[..kept].iter().all(|is_clear| *is_clear));
+        assert!(total(&paper) < 40 * 300_000 / 2, "{}", total(&paper));
+        // Few of them are fine, and so are many small ones.
+        let few = same(shared, 3);
+        assert!((0..3).all(|page| few.is_clear(page)));
+        let small = same("4 0 R", 200);
+        assert!((0..200).all(|page| small.is_clear(page)));
+    }
+
+    /// A stream is read as what points to it says, not as what it says itself.
+    #[test]
+    fn drawings_that_call_themselves_pictures_have_the_limits_too() {
+        let bomb = || bomb("/Type /XObject /Subtype /Image /Width 1 /Height 1");
+        let doc = file(&[
+            LAYERED.into(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".into(),
+            LAYER.into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 5 0 R /Annots [\
+             << /Type /Annot /Subtype /Stamp /F 4 /Rect [9 9 50 50] /AP << /N 6 0 R \
+             /D << /On 7 0 R >> >> >>] /Resources << \
+             /ExtGState << /G1 << /SMask << /S /Alpha /G 8 0 R >> >> >> \
+             /Font << /F1 << /Type /Font /Subtype /Type3 /FontBBox [0 0 9 9] \
+             /FontMatrix [0.1 0 0 0.1 0 0] /FirstChar 65 /LastChar 65 /Widths [9] \
+             /Encoding << /Differences [65 /a] >> /CharProcs << /a 9 0 R >> \
+             /Resources << /Pattern << /P1 10 0 R >> >> >> >> >> >>"
+                .into(),
+            content("/G1 gs BT /F1 9 Tf (A) Tj ET"),
+            bomb(),
+            bomb(),
+            bomb(),
+            bomb(),
+            bomb(),
+        ]);
+        let found = read_as_drawings(&doc);
+        assert!((5..=10).all(|id| found.contains(&id)), "{found:?}");
+        let paper = on_paper(&doc).unwrap();
+        all_can_be_read(&paper);
+        assert!(!paper.is_clear(0));
     }
 }

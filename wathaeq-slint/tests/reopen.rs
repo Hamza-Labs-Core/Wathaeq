@@ -195,7 +195,7 @@ fn state(ui: &ViewerWindow) -> String {
         "{:?} [{}] file=[{}] pages={} page={} into={:.0} zoom={} turned={} single={} dark={} \
          rtl={} paper={} all={} selected=[{}] locked={} dirty={} asked={} waits={} frozen={} \
          two={}/{}/{} tabs=[{}] tab={} question=[{}] typed=[{}] error=[{}] \
-         files=[{}] status=[{}] printing={} held=[{}]",
+         files=[{}] status=[{}] printing={} held=[{}] notice=[{}]",
         ui.get_update_phase(),
         ui.get_update_message(),
         ui.get_doc_title(),
@@ -227,6 +227,7 @@ fn state(ui: &ViewerWindow) -> String {
         ui.get_status(),
         ui.global::<PrintState>().get_open(),
         ui.global::<PrintState>().get_why_not_printed(),
+        ui.get_print_notice(),
     )
 }
 
@@ -388,6 +389,9 @@ fn obey(ui: &ViewerWindow, order: &str) {
         }
         "print" => print(ui, false),
         "print-held" => print(ui, true),
+        "print-change" => ui
+            .global::<PrintState>()
+            .invoke_write("copies".into(), "2".into()),
         "print-close" => ui.global::<PrintState>().invoke_close(),
         "check" => ui.invoke_check_updates(),
         "update" => ui.invoke_install_update(),
@@ -970,6 +974,31 @@ fn an_update_waits_while_a_print_job_is_held_back() {
     app.tell("a", "print-close");
     app.until("a", &["printing=false", "status=[The update waits for files"]);
     app.tell("a", "no-files");
+    app.all_closed();
+}
+
+/// A changed choice drops the held job. Whoever makes it still wants to print.
+#[test]
+fn an_update_waits_until_the_window_of_a_held_job_closes() {
+    let Some(mut app) = app("held-changed") else {
+        return;
+    };
+    app.open("a", "a.pdf");
+    app.until("a", &[ENGLISH, "dirty=false"]);
+    app.tell("a", "check");
+    app.until("a", &["Available"]);
+    app.tell("a", "print-held");
+    app.until("a", &["printing=true", "held=[Nothing was printed yet"]);
+    app.tell("a", "update");
+    let waits = "notice=[An update is waiting";
+    app.until("a", &[waits]);
+    app.tell("a", "print-change");
+    app.until("a", &["held=[]"]);
+    // It asks this window ten times a second.
+    std::thread::sleep(Duration::from_secs(1));
+    app.all_open();
+    has(&[app.state("a")], &["printing=true", "held=[]", waits]);
+    app.tell("a", "print-close");
     app.all_closed();
 }
 

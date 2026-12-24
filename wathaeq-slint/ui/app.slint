@@ -35,7 +35,7 @@ import { AttachmentEntry, Attached, AttachedAnswer, AttachedQuestion } from "att
 import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
-    PrintState, PrintRow, PrintRowKind, PrintPanel,
+    PrintState, PrintRow, PrintRowKind, PrintPanel, StateIcon, StateKind,
     CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit,
     RecentFile, RecentFiles,
     FileNames, UnsavedAnswer, UnsavedOccasion, UnsavedDialog,
@@ -130,6 +130,16 @@ export component ViewerWindow inherits Window {
     callback install-update();
     callback dismiss-update();
     callback update-lang-changed(bool);
+    // An update waits until the print window closes.
+    in property <bool> update-waits-for-print: false;
+    // Why there is nothing to print, for a message of the print window; empty when it says all.
+    pure callback why-no-pages(message: string, arabic: bool) -> string;
+    // Shown above the print window.
+    out property <string> print-notice:
+        root.update-waits-for-print
+            ? (Tokens.rtl ? "هناك تحديث ينتظر هذه النافذة. اطبع، أو أغلقها ليتابع." : "An update is waiting for this window. Print, or close it, and the update goes on.")
+        : root.why-no-pages(PrintState.message, Tokens.rtl);
+    private property <length> print-bar-height: root.print-notice != "" ? 36px : 0px;
 
     // Focus the update banner directly (F6 / Alt+U) without synthetic Tab timers.
     // Never transfer focus while any text input / inline editor has keyboard focus
@@ -640,9 +650,43 @@ export component ViewerWindow inherits Window {
         }
     }
 
+    // What the print window itself has no words for.
+    if PrintState.open && root.print-notice != "": Rectangle {
+        y: root.custom-chrome ? Tokens.titlebar-height : 0px;
+        width: parent.width;
+        height: root.print-bar-height;
+        background: Tokens.warn-bg;
+        // The document under it does not get the pointer.
+        TouchArea { scroll-event(e) => { accept } }
+        FlexboxLayout {
+            width: 100%;
+            height: 100%;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            flex-direction: Tokens.rtl ? row-reverse : row;
+            flex-wrap: no-wrap;
+            cross-axis-alignment: center;
+            StateIcon {
+                state: StateKind.warning;
+                text: root.print-notice;
+                size: 16px;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.print-notice;
+                color: Tokens.ink;
+                font-size: 12.5px;
+                font-weight: 500;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
     // Over the document and under the title bar, which still moves the window.
     if PrintState.open: PrintPanel {
-        y: root.custom-chrome ? Tokens.titlebar-height : 0px;
+        y: (root.custom-chrome ? Tokens.titlebar-height : 0px) + root.print-bar-height;
         width: parent.width;
         height: parent.height - self.y;
     }

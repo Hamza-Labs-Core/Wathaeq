@@ -648,6 +648,108 @@ fn broken_picture() -> String {
     )
 }
 
+/// A picture without a mark on it, after a dark page.
+fn blank(size: (usize, usize), bits: usize, predictor: bool) -> String {
+    let (width, height) = size;
+    let mut row = vec![0xffu8; (width * bits).div_ceil(8)];
+    let mut params = String::new();
+    if predictor {
+        row.insert(0, 0);
+        params = format!(
+            "/DecodeParms [<< >> << /Predictor 15 /Columns {width} /BitsPerComponent {bits} >>]"
+        );
+    }
+    let small = miniz_oxide::deflate::compress_to_vec_zlib(&row.repeat(height), 6);
+    let hex: String = small.iter().map(|b| format!("{b:02x}")).collect();
+    stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width {width} /Height {height} \
+             /BitsPerComponent {bits} /ColorSpace /DeviceGray \
+             /Filter [/ASCIIHexDecode /FlateDecode] {params}"
+        ),
+        &(hex + ">"),
+    )
+}
+
+/// One page for each of these pictures.
+fn scans(all: &[String]) -> Session {
+    let kids: String = (0..all.len())
+        .map(|i| format!("{} 0 R ", 2 * i + 4))
+        .collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", all.len()),
+        stream("", "0 0 400 300 re f q 300 0 0 200 50 50 cm /Im Do Q"),
+    ];
+    for (i, picture) in all.iter().enumerate() {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 3 0 R \
+             /Resources << /XObject << /Im {} 0 R >> >> >>",
+            2 * i + 5
+        ));
+        objects.push(picture.clone());
+    }
+    plan(file(&objects))
+}
+
+/// People scan blank pages too. They pack so small that they look like an attack.
+#[test]
+fn a_blank_scan_is_shown_and_printed() {
+    let a4 = (2480, 3508);
+    let session = scans(&[blank(a4, 8, false), blank(a4, 1, true)]);
+    let paper = Paper::new(&session, 0);
+    let job = build(&paper, &Setup::default());
+    assert!(!job.partial && job.notes.is_empty(), "{:?}", job.notes);
+    assert!(look(&paper, &Setup::default(), 0).is_empty());
+    let printed = Document::open(job.pdf, Limits::standalone()).unwrap();
+    for doc in [&**session.document(), &printed] {
+        for page in 0..2 {
+            let (width, height, rgba) = pixels(doc, page);
+            let at = |x: u32, y: u32| rgba[((y * width + x) * 4) as usize];
+            assert_eq!((at(width / 2, height / 2), at(5, 5)), (255, 0));
+        }
+    }
+}
+
+#[test]
+fn a_picture_that_is_too_large_is_named() {
+    i_slint_backend_testing::init_no_event_loop();
+    let too_large = || {
+        stream(
+            "/Type /XObject /Subtype /Image /Width 9000 /Height 9000 /BitsPerComponent 1 \
+             /ColorSpace /DeviceGray",
+            "0",
+        )
+    };
+    let session = scans(&[blank((20, 20), 8, false), too_large()]);
+    let paper = Paper::new(&session, 0);
+    let job = build(&paper, &Setup::default());
+    assert_eq!((job.sheets.len(), job.partial), (1, true));
+    let (english, arabic) = &job.notes[0];
+    assert_eq!(
+        english,
+        "Page 2 has a picture that is too large to print, and is left out."
+    );
+    assert!(arabic.contains("الصفحة 2"));
+    assert_eq!((job.notes.len(), paper.why_nothing(false)), (1, ""));
+
+    // Alone, the window says it beside its own words.
+    let nothing = |_: Vec<u8>, _: bool, _: &[PathBuf]| Ok(String::new());
+    let alone = scans(&[too_large()]);
+    let ui = window_editable(copies("en", 1), false, nothing, |_, _| Ok(String::new())).unwrap();
+    ui.show().unwrap();
+    let desktop = Desktop {
+        printers: || Arc::new(Notes),
+    };
+    open(&ui, &alone, desktop);
+    wait(&ui, |_| !ui.get_print_notice().is_empty());
+    assert_eq!(
+        ui.get_print_notice(),
+        "A picture on these pages is too large to print."
+    );
+    ui.global::<PrintState>().invoke_close();
+}
+
 fn plan(bytes: Vec<u8>) -> Session {
     Session::open_with_limits(bytes, Limits::standalone(), "Plan.pdf".into()).unwrap()
 }

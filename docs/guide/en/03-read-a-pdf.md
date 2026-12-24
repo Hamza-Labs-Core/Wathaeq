@@ -135,6 +135,7 @@ The window tells you what is not on the pages:
 - **Hidden layers** are not printed, and what is on them is not in the saved PDF. A layer or a watermark that is only for the screen stays on the screen, and one that is only for print is printed. Some files decide with a formula (`/VE`) when something is shown. Wathaeq does not calculate it, so what depends only on such a formula is printed. Look at the preview first.
 - **Comments and form fields** that their file does not mean for paper are not printed. The window says how many.
 - **Damaged pages** are left out, and the others are printed. The window names them.
+- **Pages with a very large picture** are left out too, and the window says so. A picture can have up to 72 million pixels. An A3 page scanned at 600 dpi and an A1 page at 300 dpi fit. For a larger one, scan it again at a lower resolution.
 - **Pictures and fonts that cannot be drawn** can be missing or look different. Wathaeq looks for them once the preview shows, and the window names their pages as it finds them.
 - **Parts that you marked but did not black out yet** can still be read. [Black them out](20-black-out.md) first. If you closed the black-out bar, the window tells you. The pages cannot be saved as a PDF.
 - **A protected file** is printed as it is. Its saved PDF would be open to everyone, so you have to turn on **PDF without protection** first. If the author does not allow copying, the pages can only be printed.

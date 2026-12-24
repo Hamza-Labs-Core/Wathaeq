@@ -11,8 +11,8 @@ use maktab_kit::print::{
 use slint::ComponentHandle;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use wathaeq_core::print::{
     arrange, reads_rtl, write_sheets, Arrangement, Faces, NotPrinted, PaperDocument, Sheet,
     SheetOptions,
@@ -78,6 +78,10 @@ pub struct Paper {
     on_paper: Mutex<Option<Arc<PaperDocument>>>,
     /// The pages that turned out to be damaged.
     damaged: Mutex<BTreeSet<usize>>,
+    /// Those of them with a picture that is too large.
+    too_large: Mutex<BTreeSet<usize>>,
+    /// Such a picture is why none of the chosen pages can be printed.
+    only_too_large: AtomicBool,
     /// Whether a page has a picture or a font that cannot be drawn, as far as
     /// it was looked at.
     undrawn: Mutex<BTreeMap<usize, bool>>,
@@ -114,6 +118,8 @@ impl Paper {
             named: OnceLock::new(),
             on_paper: Mutex::default(),
             damaged: Mutex::default(),
+            too_large: Mutex::default(),
+            only_too_large: AtomicBool::new(false),
             undrawn: Mutex::default(),
             marked: session.marked.pages(),
             title: title.unwrap_or_default().to_string_lossy().into_owned(),
@@ -145,6 +151,16 @@ impl Paper {
     /// Whether the author of the document lets it be printed.
     pub fn allowed(&self) -> bool {
         self.may_print
+    }
+
+    /// Why there is nothing to print, if a picture is the reason. The print window has the same
+    /// words for all documents that it cannot prepare.
+    pub fn why_nothing(&self, arabic: bool) -> &'static str {
+        match (self.only_too_large.load(Ordering::SeqCst), arabic) {
+            (false, _) => "",
+            (true, false) => "A picture on these pages is too large to print.",
+            (true, true) => "في هذه الصفحات صورة أكبر من أن تُطبع.",
+        }
     }
 
     /// The document as it goes on paper. It is made once for all choices.
@@ -299,12 +315,19 @@ impl Source for Paper {
         let stop = || cancel.is_cancelled();
         let paper = self.on_paper().map_err(failed)?;
         cancel.check()?;
+        self.only_too_large.store(false, Ordering::SeqCst);
         let mut damaged = self.damaged();
         // One damaged page does not keep the others from the paper.
         let (pdf, sheets, printed) = loop {
             let mut good = plan.pages.clone();
             good.retain(|page| !damaged.contains(page));
             if good.is_empty() {
+                cancel.check()?;
+                let is_large = plan
+                    .pages
+                    .iter()
+                    .any(|page| self.too_large().contains(page));
+                self.only_too_large.store(is_large, Ordering::SeqCst);
                 return Err(Error::Document("no page can be printed".into()));
             }
             let sheets = plan.sheets(&good);
@@ -316,6 +339,10 @@ impl Source for Paper {
                     if found.is_empty() {
                         return Err(failed(error));
                     }
+                    let large = found
+                        .iter()
+                        .filter(|page| paper.is_picture_too_large(**page));
+                    self.too_large().extend(large);
                     damaged.extend(found);
                     let mut known = self.damaged.lock().unwrap_or_else(PoisonError::into_inner);
                     known.extend(&damaged);
@@ -326,7 +353,12 @@ impl Source for Paper {
         missing.retain(|page| damaged.contains(page));
         let left = paper.not_printed(&printed);
         let marked = printed.iter().any(|page| self.marked.contains(page));
-        let mut notes = notes(&missing, left, self.is_named());
+        let (large, other): (Vec<usize>, Vec<usize>) = {
+            let known = self.too_large();
+            let all = missing.iter().copied();
+            all.partition(|page| known.contains(page))
+        };
+        let mut notes = notes(&large, &other, left, self.is_named());
         let current = self.what.get(setup.option("what")) == Some(&What::Current);
         if current && !setup.pages.trim().is_empty() {
             notes.push((
@@ -410,6 +442,11 @@ impl Paper {
             sizes: sizes.map(|page| (page.width, page.height)).collect(),
             options,
         })
+    }
+
+    fn too_large(&self) -> MutexGuard<'_, BTreeSet<usize>> {
+        let known = self.too_large.lock();
+        known.unwrap_or_else(PoisonError::into_inner)
     }
 
     fn damaged(&self) -> BTreeSet<usize> {
@@ -546,9 +583,37 @@ fn undrawn_note(pages: &[usize]) -> (String, String) {
 }
 
 /// What the user should know about the pages, in English and Arabic: those that
-/// are missing, what is not on the others, and how the pages are counted.
-fn notes(missing: &[usize], left: NotPrinted, named: bool) -> Vec<(String, String)> {
+/// are missing, `large` for a picture on them, what is not on the others, and
+/// how the pages are counted.
+fn notes(
+    large: &[usize],
+    missing: &[usize],
+    left: NotPrinted,
+    named: bool,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    match large {
+        [] => {}
+        [page] => out.push((
+            format!(
+                "Page {} has a picture that is too large to print, and is left out.",
+                page + 1
+            ),
+            format!("في الصفحة {} صورة أكبر من أن تُطبع، فتُركت.", page + 1),
+        )),
+        pages => out.push((
+            format!(
+                "{} pages have pictures that are too large to print, and are left out: {}.",
+                pages.len(),
+                list(pages, ", ")
+            ),
+            format!(
+                "في هذه الصفحات وعددها {} صور أكبر من أن تُطبع، فتُركت: {}.",
+                pages.len(),
+                list(pages, "، ")
+            ),
+        )),
+    }
     match missing.len() {
         0 => {}
         1 => out.push((
@@ -651,7 +716,13 @@ pub fn open(win: &ViewerWindow, session: &Session, desktop: Desktop) {
     // The button of a drag on the pages is let go over the print window.
     win.invoke_drag_stop();
     win.global::<crate::Waiting>().set_held(false);
-    crate::print_window::open(win, paper.config(arabic), Arc::new(paper), hooks);
+    let (config, paper) = (paper.config(arabic), Arc::new(paper));
+    let weak = Arc::downgrade(&paper);
+    win.on_why_no_pages(move |message, arabic| {
+        let paper = weak.upgrade().filter(|_| !message.is_empty());
+        paper.map_or("", |paper| paper.why_nothing(arabic)).into()
+    });
+    crate::print_window::open(win, config, paper, hooks);
 }
 
 /// A job was held back for the user to read something, and waits for another

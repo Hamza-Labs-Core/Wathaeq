@@ -6,7 +6,7 @@ use super::content::{balanced, parse, reach, tables, Kind, Used};
 use super::drawn;
 use crate::document::Document;
 use crate::limits::Limits;
-use crate::preflight::drawing_data;
+use crate::preflight::{drawing_data, expansion_limit};
 use crate::writer::{PdfBuilder, PdfCopier, PdfVal};
 use crate::{Error, Result};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Stream};
@@ -145,9 +145,23 @@ pub(crate) fn of_font(
 /// The content of a page, or `None` when a part of it is missing, cannot be read or is too much for
 /// `limits`. What draws the page passes over a part that is missing.
 pub(crate) fn page_content(page: &Page<'_>, limits: Limits) -> Option<Vec<u8>> {
+    read_content(page, limits, &mut 0)
+}
+
+/// The same. `read` grows by what was unpacked for it, also for one that is too much.
+pub(crate) fn read_content(page: &Page<'_>, limits: Limits, read: &mut usize) -> Option<Vec<u8>> {
+    let mut data_of = |part: &Stream<'_>| {
+        let data = drawing_data(part, limits);
+        let size = data.as_ref().map_or_else(
+            || expansion_limit(part.raw_data().len(), limits).min(limits.max_stream_bytes),
+            Vec::len,
+        );
+        *read = read.saturating_add(size);
+        data
+    };
     let raw = page.raw();
     if let Some(all) = raw.get::<Stream<'_>>(b"Contents") {
-        return drawing_data(&all, limits);
+        return data_of(&all);
     }
     let Some(parts) = raw.get::<Array<'_>>(b"Contents") else {
         return (!raw.contains_key(b"Contents")).then(Vec::new);
@@ -159,7 +173,7 @@ pub(crate) fn page_content(page: &Page<'_>, limits: Limits) -> Option<Vec<u8>> {
             MaybeRef::NotRef(Object::Stream(part)) => Some(part),
             MaybeRef::NotRef(_) => None,
         };
-        out.extend(drawing_data(&part?, limits)?);
+        out.extend(data_of(&part?)?);
         // A word does not go on in the next part.
         out.push(b' ');
         if out.len() > limits.max_stream_bytes {
