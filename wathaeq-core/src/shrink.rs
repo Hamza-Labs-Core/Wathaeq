@@ -214,15 +214,17 @@ fn unsign(builder: &mut PdfBuilder) {
         Some(PdfVal::Ref(id, _)) => *id,
         _ => catalog,
     };
-    let Some(mut form) = builder.get_object_mut(form) else {
+    let Some(form) = builder.get_object_mut(form) else {
         return;
     };
-    if let Some(entries) = form.dict_entries_mut() {
-        if let Some(at) = entries.iter().position(|(key, _)| key == b"AcroForm") {
-            form = &mut entries[at].1;
+    form.dict_remove(b"SigFlags");
+    // Written in the catalog itself.
+    let entries = form.dict_entries_mut().into_iter().flatten();
+    for (key, val) in entries {
+        if key == b"AcroForm" {
+            val.dict_remove(b"SigFlags");
         }
     }
-    form.dict_remove(b"SigFlags");
 }
 
 /// Whether the same bytes can stand in for this wherever it is used.
