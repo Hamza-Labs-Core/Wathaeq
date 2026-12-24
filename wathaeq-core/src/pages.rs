@@ -1545,7 +1545,7 @@ pub struct EditSession {
     /// Next unique revision ID to allocate on any new edit.
     next_revision: u64,
     /// Revision ID of the last persisted state (`is_dirty()` compares `revision != saved_revision`).
-    saved_revision: u64,
+    pub(crate) saved_revision: u64,
     /// Stack of revision IDs matching `undo_stack` and `redo_stack`.
     undo_revs: Vec<u64>,
     redo_revs: Vec<u64>,
@@ -1553,7 +1553,7 @@ pub struct EditSession {
     /// A source had to be rebuilt before comments could be added.
     pub(crate) repaired: bool,
     /// Passwords for the files saved from here on, and those of the last one that was saved.
-    protection: Option<Arc<Protection>>,
+    pub(crate) protection: Option<Arc<Protection>>,
     saved_protection: Option<Arc<Protection>>,
 }
 
@@ -2709,7 +2709,7 @@ impl EditSession {
         self.save_locked(options, None)
     }
 
-    fn save_locked(
+    pub(crate) fn save_locked(
         &self,
         mut options: SaveOptions,
         protection: Option<&Protection>,

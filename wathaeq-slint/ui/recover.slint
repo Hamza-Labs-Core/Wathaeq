@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MPL-2.0
+// Asked once at the start, when the app stopped the last time before changes were saved.
+
+import { Tokens, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
+
+export enum RecoverAnswer { get-back, drop, later }
+
+export global Recover {
+    in-out property <bool> open;
+    in property <string> text;
+    callback answer(RecoverAnswer);
+    // The file that is showing was changed, saved or undone.
+    callback edited();
+}
+
+export component RecoverBar inherits Rectangle {
+    // Someone is typing in a field: taking the focus would drop letters not yet accepted.
+    in property <bool> typing;
+    in property <bool> enabled: true;
+
+    height: Recover.open ? 42px : 0px;
+    clip: true;
+    if Recover.open: FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        accessible-role: groupbox;
+        accessible-label: Recover.text;
+        init => { if !root.typing { back.focus-button(); } }
+        // Before the button, which would only close its own tooltip.
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                Recover.answer(RecoverAnswer.later);
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            background: Tokens.warn-bg;
+            border-width: 1px;
+            border-color: Tokens.warn-border;
+        }
+        FlexboxLayout {
+            width: 100%;
+            height: 100%;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            flex-direction: Tokens.rtl ? row-reverse : row;
+            flex-wrap: no-wrap;
+            cross-axis-alignment: center;
+            StateIcon {
+                state: StateKind.warning;
+                text: Recover.text;
+                size: 16px;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: Recover.text;
+                color: Tokens.ink;
+                font-size: 12.5px;
+                font-weight: 500;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            back := IconLabelButton {
+                primary: true;
+                enabled: root.enabled;
+                icon: EditIcons.undo;
+                directional: true;
+                label: Tokens.rtl ? "استعادة" : "Get them back";
+                clicked => { Recover.answer(RecoverAnswer.get-back); }
+            }
+            IconLabelButton {
+                enabled: root.enabled;
+                icon: EditIcons.delete;
+                label: Tokens.rtl ? "عدم الاحتفاظ بها" : "Don't keep them";
+                clicked => { Recover.answer(RecoverAnswer.drop); }
+            }
+            IconButton {
+                icon: AppIcons.close;
+                text: Tokens.rtl ? "لاحقًا" : "Later";
+                clicked => { Recover.answer(RecoverAnswer.later); }
+            }
+        }
+    }
+}

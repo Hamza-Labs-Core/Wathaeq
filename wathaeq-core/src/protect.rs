@@ -162,6 +162,16 @@ impl Protection {
         })
     }
 
+    /// Opens with `open`, which may be empty, and nobody has the other password.
+    pub(crate) fn with_unknown_owner(open: &str, allowed: Allowed) -> Option<Self> {
+        let owner: String = random::<32>()
+            .ok()?
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Self::new(open, &owner, allowed).ok()
+    }
+
     /// What people with only the password for opening may do.
     pub fn allowed(&self) -> Allowed {
         self.allowed

@@ -29,6 +29,7 @@ mod png_rows;
 pub mod preflight;
 mod protect;
 mod reading;
+mod recovery;
 pub mod search;
 pub mod sign_picture;
 pub mod security;
