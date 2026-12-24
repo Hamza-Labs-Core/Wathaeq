@@ -4,7 +4,7 @@
 
 use super::{
     page_rect_to_view,
-    save_as::{take_chosen, with_target, SaveTarget},
+    save_as::{is_chosen, nothing_saved, once_answered, take_chosen, with_target, SaveTarget},
     selection::{Span, MOST_PAGES},
     view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session, Signing,
     ViewerWindow,
@@ -1344,13 +1344,30 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     super::sign::bind(win, &desk);
     super::writing::bind(win, &desk);
     let f = Rc::clone(&filler);
-    win.on_organize_save(move |compact, decrypt| {
+    let save = move |compact, decrypt| {
         if let Some(win) = d.weak.upgrade() {
             super::bookmarks::settle(&win);
         }
         if super::writing::settle(&d) && f.commit() {
             d.request(Action::Save(compact, decrypt, take_chosen()));
         }
+    };
+    // Only the callback keeps this, so it is gone once another file shows.
+    let save = Rc::new(save);
+    let (state, weak) = (Rc::clone(&desk.parts.state), win.as_weak());
+    win.on_organize_save(move |compact, decrypt| {
+        let Some(win) = weak.upgrade() else { return };
+        let place = state.borrow().save_place.clone();
+        let Some(place) = place.filter(|_| !is_chosen()) else {
+            return save(compact, decrypt);
+        };
+        let (file, save) = (place.borrow().clone(), Rc::downgrade(&save));
+        once_answered(&win, &file.clone(), move |win| match save.upgrade() {
+            // It was saved as another file meanwhile.
+            Some(_) if *place.borrow() != file => {}
+            Some(save) if !win.get_update_installing() => save(compact, decrypt),
+            _ => nothing_saved(win),
+        });
     });
     let d = Rc::clone(&desk);
     let f = Rc::clone(&filler);
@@ -1381,6 +1398,16 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         let Some(win) = d.weak.upgrade() else {
             return false;
         };
+        let place = d.parts.state.borrow().save_place.clone();
+        if place.is_some_and(|place| super::drives::keeps_waiting(&place.borrow())) {
+            let said = if win.get_rtl() {
+                "لم يستجب القرص بعد، فلم يُحفظ شيء. حاول بعد قليل، أو استخدم «حفظ باسم»."
+            } else {
+                "The drive has not answered yet, so nothing was saved. Try again in a moment, or use Save As."
+            };
+            win.set_error_text(said.into());
+            return false;
+        }
         super::bookmarks::settle(&win);
         if !super::writing::settle(&d) {
             return false;
