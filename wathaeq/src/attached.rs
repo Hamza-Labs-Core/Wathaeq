@@ -2,24 +2,28 @@
 //! Writes the files that were inside a PDF, where the person chose. Each gets the mark of a file
 //! that came from elsewhere, so the system asks before it opens one.
 
-use crate::{default_managed_install_dir, edited_copy, path_occupied, same_file_target};
+use crate::{default_managed_install_dir, edited_copy, path_occupied};
 use rfd::AsyncFileDialog;
 use slint::ComponentHandle;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use wathaeq_core::write_atomic;
+use wathaeq_slint::drives::{self, InUse};
 use wathaeq_slint::update::{safe_default_output_dir, validate_output_path_outside_install_dir};
 use wathaeq_slint::{AttachedStore, Chosen, NotStored, ViewerWindow};
 
 pub(crate) struct ChosenPlace;
 
 fn dialog(win: &ViewerWindow, source: &Path, en: &str, ar: &str) -> AsyncFileDialog {
-    let folder = safe_default_output_dir(source, default_managed_install_dir().as_deref());
-    let folder = std::path::absolute(&folder).unwrap_or(folder);
-    AsyncFileDialog::new()
+    let dialog = AsyncFileDialog::new()
         .set_parent(&win.window().window_handle())
-        .set_title(if win.get_rtl() { ar } else { en })
-        .set_directory(folder)
+        .set_title(if win.get_rtl() { ar } else { en });
+    // When the drive of the file is gone, the system offers a folder it knows.
+    if !drives::answers(source, drives::SOON) {
+        return dialog;
+    }
+    let folder = safe_default_output_dir(source, default_managed_install_dir().as_deref());
+    dialog.set_directory(std::path::absolute(&folder).unwrap_or(folder))
 }
 
 fn outside_app(path: &Path) -> Result<(), NotStored> {
@@ -60,7 +64,7 @@ impl AttachedStore for ChosenPlace {
         in_use: &[PathBuf],
         bytes: &[u8],
     ) -> Result<bool, NotStored> {
-        if in_use.iter().any(|open| same_file_target(open, file)) {
+        if InUse::of(in_use).has(file) {
             return Err(NotStored::InUse);
         }
         outside_app(file)?;

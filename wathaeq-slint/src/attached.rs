@@ -572,7 +572,9 @@ impl Saver {
                     let Some((saver, to)) = came(chosen) else {
                         return;
                     };
-                    let new = to.symlink_metadata().is_err();
+                    // Without an answer nothing is replaced.
+                    let there = crate::drives::answers(&to, crate::drives::PATIENT);
+                    let new = !there || to.symlink_metadata().is_err();
                     let Some(in_use) = saver.in_use() else {
                         return;
                     };
