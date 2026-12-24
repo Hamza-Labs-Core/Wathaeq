@@ -6,7 +6,10 @@ use wathaeq_core::{BookmarkMove, Document, EditSession, Limits, SaveMode};
 /// title for a page that the file does not have.
 fn sample() -> Vec<u8> {
     let page = |n: usize| {
-        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 {}] >>", 400 + n)
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 {}] >>",
+            400 + n
+        )
     };
     let bodies = [
         "<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R /Dests << /here [6 0 R /Fit] >> >>".into(),
@@ -65,19 +68,39 @@ fn now(edit: &EditSession) -> Vec<String> {
     live
 }
 
-const BEFORE: [&str; 6] = ["One 0", "  One a 1", "  Web -", "Two 2", "Named 3", "Lost -"];
+const BEFORE: [&str; 6] = [
+    "One 0",
+    "  One a 1",
+    "  Web -",
+    "Two 2",
+    "Named 3",
+    "Lost -",
+];
 
 #[test]
 fn a_new_title_comes_after_the_chosen_one_and_goes_to_its_place() {
     let mut edit = session();
     assert_eq!(shown(&edit.live_document().unwrap()), BEFORE);
     let title = "الفصل 2:\n Part two";
-    assert_eq!(edit.add_bookmark(Some(0), title, 2, Some((12.0, 345.5))).unwrap(), 3);
+    assert_eq!(
+        edit.add_bookmark(Some(0), title, 2, Some((12.0, 345.5)))
+            .unwrap(),
+        3
+    );
     let last = edit.add_bookmark(None, "End", 3, None).unwrap();
     assert_eq!(last, 7);
     assert_eq!(
         now(&edit),
-        ["One 0", "  One a 1", "  Web -", "الفصل 2: Part two 2", "Two 2", "Named 3", "Lost -", "End 3"]
+        [
+            "One 0",
+            "  One a 1",
+            "  Web -",
+            "الفصل 2: Part two 2",
+            "Two 2",
+            "Named 3",
+            "Lost -",
+            "End 3"
+        ]
     );
     let live = edit.live_document().unwrap();
     assert_eq!(live.outline()[3].at, Some((12.0, 345.5)));
@@ -103,11 +126,25 @@ fn what_else_a_title_holds_stays_when_it_gets_another_name() {
     edit.rename_bookmark(2, "Site").unwrap();
     assert_eq!(
         now(&edit),
-        ["One 0", "  One a 1", "  Site -", "Second 2", "Named 3", "Lost -"]
+        [
+            "One 0",
+            "  One a 1",
+            "  Site -",
+            "Second 2",
+            "Named 3",
+            "Lost -"
+        ]
     );
     let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
     let added = String::from_utf8_lossy(&saved[sample().len()..]).into_owned();
-    for kept in ["https://example.org/a", "/C", "/F 2", "/here", "/XYZ", "/Count -2"] {
+    for kept in [
+        "https://example.org/a",
+        "/C",
+        "/F 2",
+        "/here",
+        "/XYZ",
+        "/Count -2",
+    ] {
         assert!(added.contains(kept), "{kept} in {added}");
     }
     assert!(edit.rename_bookmark(6, "x").is_err());
@@ -120,25 +157,54 @@ fn titles_move_with_those_under_them() {
     assert_eq!(edit.move_bookmark(0, Down).unwrap(), Some(1));
     assert_eq!(
         now(&edit),
-        ["Two 2", "One 0", "  One a 1", "  Web -", "Named 3", "Lost -"]
+        [
+            "Two 2",
+            "One 0",
+            "  One a 1",
+            "  Web -",
+            "Named 3",
+            "Lost -"
+        ]
     );
     assert_eq!(edit.move_bookmark(1, In).unwrap(), Some(1));
     assert_eq!(
         now(&edit),
-        ["Two 2", "  One 0", "    One a 1", "    Web -", "Named 3", "Lost -"]
+        [
+            "Two 2",
+            "  One 0",
+            "    One a 1",
+            "    Web -",
+            "Named 3",
+            "Lost -"
+        ]
     );
     assert_eq!(edit.move_bookmark(2, Out).unwrap(), Some(3));
     assert_eq!(
         now(&edit),
-        ["Two 2", "  One 0", "    Web -", "  One a 1", "Named 3", "Lost -"]
+        [
+            "Two 2",
+            "  One 0",
+            "    Web -",
+            "  One a 1",
+            "Named 3",
+            "Lost -"
+        ]
     );
     assert_eq!(edit.move_bookmark(4, Up).unwrap(), Some(0));
     assert_eq!(now(&edit)[..2], ["Named 3", "Two 2"]);
     let revision = edit.revision();
     for (index, to) in [(0, Up), (0, In), (0, Out), (5, Down)] {
-        assert_eq!(edit.move_bookmark(index, to).unwrap(), None, "{index} {to:?}");
+        assert_eq!(
+            edit.move_bookmark(index, to).unwrap(),
+            None,
+            "{index} {to:?}"
+        );
     }
-    assert_eq!(edit.revision(), revision, "nothing to undo for what did not happen");
+    assert_eq!(
+        edit.revision(),
+        revision,
+        "nothing to undo for what did not happen"
+    );
 }
 
 #[test]
@@ -161,16 +227,34 @@ fn changed_titles_follow_their_pages() {
     edit.move_pages(&[1], 4).unwrap();
     assert_eq!(
         now(&edit),
-        ["One 0", "  One a 3", "  Web -", "Two 1", "Named 2", "Lost -", "Mine 3"]
+        [
+            "One 0",
+            "  One a 3",
+            "  Web -",
+            "Two 1",
+            "Named 2",
+            "Lost -",
+            "Mine 3"
+        ]
     );
     // Its page goes: the title goes, and what was under it stays.
     edit.delete_pages(&[0]).unwrap();
-    assert_eq!(now(&edit), ["One a 2", "Web -", "Two 0", "Named 1", "Lost -", "Mine 2"]);
+    assert_eq!(
+        now(&edit),
+        ["One a 2", "Web -", "Two 0", "Named 1", "Lost -", "Mine 2"]
+    );
     edit.rename_bookmark(5, "Still mine").unwrap();
     edit.rename_bookmark(0, "First").unwrap();
     assert_eq!(
         now(&edit),
-        ["First 2", "Web -", "Two 0", "Named 1", "Lost -", "Still mine 2"]
+        [
+            "First 2",
+            "Web -",
+            "Two 0",
+            "Named 1",
+            "Lost -",
+            "Still mine 2"
+        ]
     );
 
     // The pages first, then the titles.

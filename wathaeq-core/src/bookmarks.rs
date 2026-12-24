@@ -6,6 +6,7 @@
 //! address, a colour, a view) is written again as it was.
 
 use crate::error::{Error, Result};
+use crate::pack::{Pack, Reader};
 use crate::pages::{ensure_not_truncated, forest_ids, EditSession, OutlineTreeNode};
 use crate::writer::PdfVal;
 use hayro_syntax::object::ObjectIdentifier;
@@ -42,6 +43,20 @@ pub(crate) struct Entry {
     /// Another name than in the file.
     title: Option<String>,
     depth: usize,
+}
+
+packed!(enum Origin { 0: File { 0: id }, 1: New { slot: slot, at: at } });
+packed!(struct Entry { origin, title, depth });
+
+impl Pack for ObjectIdentifier {
+    fn pack(&self, out: &mut Vec<u8>) {
+        self.obj_number.pack(out);
+        self.gen_number.pack(out);
+    }
+
+    fn unpack(from: &mut Reader<'_>) -> Option<Self> {
+        Some(Self::new(u32::unpack(from)?, i32::unpack(from)?))
+    }
 }
 
 /// One line without control characters, and not endless.
@@ -152,6 +167,14 @@ pub(crate) fn arrange(
 impl EditSession {
     /// The titles as [`EditSession::live_document`] shows them, one for each of its outline.
     fn bookmarks_now(&self) -> Result<Vec<Entry>> {
+        let encryption = &self.sources[0].security_report().encryption;
+        // Bit 4 allows changes, and bit 11 allows changing the pages and the outline.
+        let allowed = encryption.permissions.is_none_or(|p| p & (8 | 1024) != 0);
+        if encryption.encrypted && !allowed {
+            return Err(Error::EncryptionUnsupported(
+                "the author of this file does not allow its bookmarks to be changed".into(),
+            ));
+        }
         ensure_not_truncated(&self.sources[0], "change the bookmarks")?;
         if self.sources[0].truncated() {
             return Err(Error::BudgetExceeded(
@@ -179,16 +202,18 @@ impl EditSession {
         };
         // Those of files that were merged in come last.
         let added = self.current.added_bookmarks.iter();
-        entries.extend(added.filter(|(_, slot)| slots.contains(slot)).map(
-            |(title, slot)| Entry {
-                origin: Origin::New {
-                    slot: *slot,
-                    at: None,
-                },
-                title: Some(title.clone()),
-                depth: 0,
-            },
-        ));
+        entries.extend(
+            added
+                .filter(|(_, slot)| slots.contains(slot))
+                .map(|(title, slot)| Entry {
+                    origin: Origin::New {
+                        slot: *slot,
+                        at: None,
+                    },
+                    title: Some(title.clone()),
+                    depth: 0,
+                }),
+        );
         Ok(entries)
     }
 

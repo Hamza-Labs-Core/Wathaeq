@@ -118,6 +118,9 @@ fn a_copy_holds_every_kind_of_change_and_comes_back_unsaved() {
     edit.add_overlay(watermark(WatermarkContent::Image { bytes: png }))
         .unwrap();
 
+    edit.add_bookmark(None, "ملحق", 1, Some((20.0, 90.5)))
+        .unwrap();
+
     let snapshot = edit.snapshot();
     let saved = edit.save_bytes(SaveMode::Compact).unwrap();
     // What happens after it does not reach it.

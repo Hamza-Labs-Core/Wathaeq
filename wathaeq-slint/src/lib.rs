@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+mod bookmarks;
 mod close;
 mod data;
 mod forms;
@@ -1975,6 +1976,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("sidebar", "Sidebar", "الشريط الجانبي", "", false),
     ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
     ("outline", "Outline", "الفهرس", "", false),
+    ("add-title", "Add a title", "إضافة عنوان", "", false),
     ("attachments", "Attached files", "الملفات المرفقة", "", false),
     ("signatures", "Signatures", "التوقيعات", "", false),
     ("reader", "Reader mode", "وضع القراءة", "", false),
@@ -2133,7 +2135,7 @@ pub fn command_name(id: i32) -> Option<&'static str> {
 
 /// The command field's rows for `query` out of `items`: an in-document search for `query` when
 /// it is not empty, then the commands whose Arabic, English or shortcut text contains it.
-/// Page-organizer commands only apply while `organize`, and Save only when `can_save`.
+/// Page-organizer commands only apply while `organize`, and Save and the like only when `can_save`.
 pub fn palette_rows(
     items: impl IntoIterator<Item = PaletteItem>,
     query: &str,
@@ -2157,7 +2159,7 @@ pub fn palette_rows(
             return false;
         };
         (organize || !organize_only)
-            && (can_save || !matches!(name, "save" | "save-as" | "password"))
+            && (can_save || !matches!(name, "save" | "save-as" | "password" | "add-title"))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
     out
@@ -3638,6 +3640,7 @@ fn bind_session(
                     w.set_pages(new_count as i32);
                     layout::show_sizes(w, s);
                     w.set_outline(Rc::new(VecModel::from(s.visible_outline())).into());
+                    bookmarks::forget(w, s.document().outline().len());
                     w.set_footer_meta(s.footer_meta(rtl_now).into());
                     w.set_partial_notice(false);
                     let max_page = (new_count.max(1)) as i32;
@@ -4277,6 +4280,7 @@ fn bind_session(
         })
     };
     layout::bind(win, &state);
+    bookmarks::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
     protect::bind(win, &state, &installing_flag, can_save);
     markup::bind(

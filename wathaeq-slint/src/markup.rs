@@ -1249,6 +1249,9 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     super::sign::bind(win, &desk);
     let f = Rc::clone(&filler);
     win.on_organize_save(move |compact, decrypt| {
+        if let Some(win) = d.weak.upgrade() {
+            super::bookmarks::settle(&win);
+        }
         if f.commit() {
             d.request(Action::Save(compact, decrypt, take_chosen()));
         }
@@ -1256,6 +1259,9 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     let d = Rc::clone(&desk);
     let f = Rc::clone(&filler);
     win.on_finish_typing(move || {
+        if let Some(win) = d.weak.upgrade() {
+            super::bookmarks::settle(&win);
+        }
         d.commit();
         !f.commit()
     });
@@ -1278,6 +1284,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         let Some(win) = d.weak.upgrade() else {
             return false;
         };
+        super::bookmarks::settle(&win);
         d.commit();
         // A change that waits for an answer is not in the file yet.
         if !filler.settle() || !d.pending.borrow().is_empty() {

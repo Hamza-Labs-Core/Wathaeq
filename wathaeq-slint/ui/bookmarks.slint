@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MPL-2.0
+// The outline beside the pages, and the tools to change it.
+import { ListView } from "std-widgets.slint";
+import { Tokens, IconButton, IconShape, EditIcons, NavIcons, Field } from "@maktab-kit/kit.slint";
+import { Across } from "across.slint";
+
+export struct OutlineEntry {
+    title: string,
+    page: int,
+    depth: int,
+    has-children: bool,
+    expanded: bool,
+    index: int,
+}
+
+// Where a title can be moved. The numbers are known in Rust too.
+export enum BookmarkStep { up, down, inward, outward }
+
+export global Bookmarks {
+    // The tools are here: this window can save.
+    in property <bool> available;
+    // The title that the tools work on, by its place in the whole outline, or -1.
+    in-out property <int> chosen: -1;
+    // The title whose name is being written, or -1.
+    in-out property <int> editing: -1;
+    in-out property <string> draft;
+
+    // Add a title for the selected text, or for a place this far down a page.
+    callback add(page: int, offset: float);
+    callback edit();
+    // Take the name being written, or leave it as it was.
+    callback settle(keep: bool);
+    callback move(BookmarkStep);
+    callback delete();
+    // Choose the next or previous title that is showing. Gives its row, or -1.
+    callback step(by: int) -> int;
+    // How far down its page a title leads, in page points as shown.
+    pure callback offset(int) -> float;
+}
+
+export component OutlinePane inherits Rectangle {
+    in property <[OutlineEntry]> entries;
+    in property <bool> enabled: true;
+    in property <bool> narrow;
+    // The place that is showing, for a new title.
+    in property <int> page;
+    in property <float> page-offset;
+    callback jump(int, float);
+    callback toggle(int);
+    // The keyboard goes back to the pages.
+    callback done();
+
+    private property <length> row: 30px;
+    private property <bool> can: root.enabled && Bookmarks.chosen >= 0;
+    private property <length> tool: root.narrow ? 24px : 28px;
+    private property <IconShape> inward: {
+        path: "M3.5 4.5 H16.5 M9.5 8.25 H16.5 M9.5 11.75 H16.5 M3.5 15.5 H16.5 M3.5 7.75 L6 10 L3.5 12.25",
+        mirrored: "M16.5 4.5 H3.5 M10.5 8.25 H3.5 M10.5 11.75 H3.5 M16.5 15.5 H3.5 M16.5 7.75 L14 10 L16.5 12.25",
+    };
+    private property <IconShape> outward: {
+        path: "M3.5 4.5 H16.5 M9.5 8.25 H16.5 M9.5 11.75 H16.5 M3.5 15.5 H16.5 M6 7.75 L3.5 10 L6 12.25",
+        mirrored: "M16.5 4.5 H3.5 M10.5 8.25 H3.5 M10.5 11.75 H3.5 M16.5 15.5 H3.5 M14 7.75 L16.5 10 L14 12.25",
+    };
+
+    function go(entry: OutlineEntry) {
+        Bookmarks.chosen = entry.index;
+        if entry.page >= 0 {
+            root.jump(entry.page, Bookmarks.offset(entry.index));
+        }
+    }
+    function step(by: int) {
+        let at = Bookmarks.step(by);
+        if at >= 0 && at < root.entries.length {
+            root.go(root.entries[at]);
+            let top = at * root.row;
+            if top + list.content-y < 0px {
+                list.content-y = -top;
+            } else if top + root.row + list.content-y > list.height {
+                list.content-y = list.height - top - root.row;
+            }
+        }
+    }
+
+    VerticalLayout {
+        if Bookmarks.available: Rectangle {
+            height: 36px;
+            Across {
+                padding: 4px;
+                spacing: 0px;
+                alignment: start;
+                IconButton {
+                    size: root.tool;
+                    icon: EditIcons.new;
+                    text: Tokens.rtl ? "إضافة عنوان" : "Add a title";
+                    enabled: root.enabled;
+                    clicked => { Bookmarks.add(root.page, root.page-offset); }
+                }
+                IconButton {
+                    size: root.tool;
+                    icon: EditIcons.edit;
+                    text: Tokens.rtl ? "إعادة تسمية العنوان" : "Rename the title";
+                    enabled: root.can;
+                    clicked => { Bookmarks.edit(); }
+                }
+                IconButton {
+                    size: root.tool;
+                    icon: EditIcons.move-up;
+                    text: Tokens.rtl ? "نقل العنوان إلى الأعلى" : "Move the title up";
+                    enabled: root.can;
+                    clicked => { Bookmarks.move(BookmarkStep.up); }
+                }
+                IconButton {
+                    size: root.tool;
+                    icon: EditIcons.move-down;
+                    text: Tokens.rtl ? "نقل العنوان إلى الأسفل" : "Move the title down";
+                    enabled: root.can;
+                    clicked => { Bookmarks.move(BookmarkStep.down); }
+                }
+                IconButton {
+                    size: root.tool;
+                    icon: root.inward;
+                    directional: true;
+                    text: Tokens.rtl ? "وضعه تحت العنوان السابق" : "Put it under the title above";
+                    enabled: root.can;
+                    clicked => { Bookmarks.move(BookmarkStep.inward); }
+                }
+                IconButton {
+                    size: root.tool;
+                    icon: root.outward;
+                    directional: true;
+                    text: Tokens.rtl ? "إخراجه من العنوان الأعلى" : "Take it out one level";
+                    enabled: root.can;
+                    clicked => { Bookmarks.move(BookmarkStep.outward); }
+                }
+                IconButton {
+                    size: root.tool;
+                    icon: EditIcons.delete;
+                    destructive: true;
+                    text: Tokens.rtl ? "حذف العنوان" : "Delete the title";
+                    enabled: root.can;
+                    clicked => { Bookmarks.delete(); }
+                }
+            }
+        }
+        if root.entries.length == 0: Text {
+            height: 48px;
+            text: Tokens.rtl ? "ليس في الملف عناوين." : "This file has no titles.";
+            font-size: 12px;
+            color: Tokens.ink-muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: text;
+        }
+        keys := FocusScope {
+            vertical-stretch: 1;
+            enabled: root.entries.length > 0;
+            focus-on-click: false;
+            accessible-role: list;
+            accessible-label: Tokens.rtl ? "الفهرس" : "Outline";
+            key-pressed(e) => {
+                if Bookmarks.editing >= 0 { return reject; }
+                if e.text == Key.UpArrow { root.step(-1); return accept; }
+                if e.text == Key.DownArrow { root.step(1); return accept; }
+                if e.text == Key.Escape { root.done(); return accept; }
+                if !Bookmarks.available || !root.can { return reject; }
+                if e.text == Key.F2 { Bookmarks.edit(); return accept; }
+                if e.text == Key.Delete { Bookmarks.delete(); return accept; }
+                return reject;
+            }
+            list := ListView {
+                width: 100%;
+                height: 100%;
+                for entry in root.entries: Rectangle {
+                    property <bool> picked: Bookmarks.available && Bookmarks.chosen == entry.index;
+                    property <bool> naming: Bookmarks.editing == entry.index;
+                    property <length> indent: 8px + entry.depth * 12px;
+                    property <length> toggle-space: entry.has-children ? 32px : 0px;
+                    height: root.row;
+                    width: root.width - 4px;
+                    background: self.picked ? Tokens.accent-soft : transparent;
+                    accessible-role: button;
+                    accessible-label: entry.title;
+                    accessible-action-default => { root.go(entry); }
+
+                    if entry.has-children: IconButton {
+                        x: Tokens.rtl ? parent.width - parent.indent - self.width : parent.indent;
+                        y: (parent.height - self.height) / 2;
+                        icon: entry.expanded ? NavIcons.expand : NavIcons.next;
+                        directional: !entry.expanded;
+                        text: entry.expanded
+                            ? (Tokens.rtl ? "طي" : "Collapse")
+                            : (Tokens.rtl ? "توسيع" : "Expand");
+                        clicked => { root.toggle(entry.index); }
+                    }
+                    if !self.naming: Text {
+                        x: Tokens.rtl ? 8px : parent.indent + parent.toggle-space;
+                        width: max(0px, parent.width - parent.indent - parent.toggle-space - 8px);
+                        height: parent.height;
+                        text: entry.title;
+                        font-size: 12px;
+                        color: Tokens.ink;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                    if !self.naming: TouchArea {
+                        property <length> leading: entry.has-children ? 38px + entry.depth * 12px : 0px;
+                        x: Tokens.rtl ? 0px : self.leading;
+                        width: max(0px, parent.width - self.leading);
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if Bookmarks.available { keys.focus(); }
+                            root.go(entry);
+                        }
+                        double-clicked => {
+                            if Bookmarks.available && root.enabled { Bookmarks.edit(); }
+                        }
+                    }
+                    if self.naming: Rectangle {
+                        x: Tokens.rtl ? 4px : parent.indent + parent.toggle-space - 4px;
+                        y: 2px;
+                        width: max(40px, parent.width - parent.indent - parent.toggle-space);
+                        height: parent.height - 4px;
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: Tokens.accent;
+                        background: Tokens.surface;
+                        clip: true;
+                        input := Field {
+                            x: 6px;
+                            width: parent.width - 12px;
+                            height: parent.height;
+                            text <=> Bookmarks.draft;
+                            font-size: 12px;
+                            enabled: root.enabled;
+                            accessible-role: text-input;
+                            accessible-label: Tokens.rtl ? "اسم العنوان" : "Name of the title";
+                            init => {
+                                self.focus();
+                                self.select-all();
+                            }
+                            changed has-focus => {
+                                if !self.has-focus && Bookmarks.editing == entry.index {
+                                    Bookmarks.settle(true);
+                                }
+                            }
+                            key-pressed(e) => {
+                                if e.text == Key.Return {
+                                    Bookmarks.settle(true);
+                                    keys.focus();
+                                    return accept;
+                                }
+                                if e.text == Key.Escape {
+                                    Bookmarks.settle(false);
+                                    keys.focus();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                    }
+                }
+            }
+            if self.has-focus: Rectangle {
+                border-width: 2px;
+                border-color: Tokens.focus;
+            }
+        }
+    }
+}

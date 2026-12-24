@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 const HEAD: &[u8] = b"wathaeq-unsaved ";
 /// To be raised with every change to what is packed.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 packed!(struct PdfBox { x0, y0, x1, y1 });
 packed!(enum PageOrigin {
@@ -76,7 +76,8 @@ packed!(enum OverlayLayer {
     2: Bates { 0: config },
 });
 packed!(struct DocumentPatch {
-    pages, page_labels, overlays, overlay_slot_targets, added_bookmarks, structural_edit, marks,
+    pages, page_labels, overlays, overlay_slot_targets, added_bookmarks, bookmarks,
+    structural_edit, marks,
 });
 packed!(enum ImageColor { 0: Gray {}, 1: Rgb {}, 2: Cmyk {} });
 packed!(struct DecodedImage { width, height, color, pixels, alpha, raw_jpeg });
