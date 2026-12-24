@@ -20,6 +20,11 @@ fn sample(rtl: bool) -> Vec<u8> {
     .unwrap()
 }
 
+/// No password.
+fn none() -> String {
+    String::new()
+}
+
 /// Something to type, different for each `n`.
 fn word(n: u8) -> String {
     (0..8).map(|i| char::from(b'a' + (n + i) % 26)).collect()
@@ -124,7 +129,11 @@ fn the_eye_is_reached_and_pressed_with_the_keyboard() {
         type_text(ui.window(), &word(1));
         settle(ui.window());
         key(ui.window(), Key::Tab);
-        for now in ["Hide the password", "Show the password", "Hide the password"] {
+        for now in [
+            "Hide the password",
+            "Show the password",
+            "Hide the password",
+        ] {
             key(ui.window(), Key::Space);
             settle(ui.window());
             assert!(find(ui.window(), now).is_some(), "{now}");
@@ -241,7 +250,7 @@ fn new_limits_do_not_drop_the_password_for_opening() {
 fn limits_alone_do_not_open_a_file_that_had_a_password() {
     on_ui_thread(|| {
         let mut edit = EditSession::open(sample(false), Limits::attachment()).unwrap();
-        let lock = Protection::new(&word(1), "", Allowed::default()).unwrap();
+        let lock = Protection::new(&word(1), &none(), Allowed::default()).unwrap();
         edit.protect(Some(lock)).unwrap();
         let locked = edit.save_bytes(SaveMode::Compact).unwrap();
         let limits = Limits::attachment();
@@ -343,8 +352,10 @@ fn a_file_that_limits_people_gets_no_new_password() {
             change: false,
             ..Allowed::default()
         };
-        edit.protect(Some(Protection::new("", &word(5), allowed).unwrap()))
-            .unwrap();
+        edit.protect(Some(
+            Protection::new(&none(), &word(5), allowed).unwrap(),
+        ))
+        .unwrap();
         let locked = edit.save_bytes(SaveMode::Compact).unwrap();
         assert!(
             Session::open_with_limits(locked.clone(), Limits::attachment(), "a".into()).is_ok()
