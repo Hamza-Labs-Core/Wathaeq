@@ -1799,6 +1799,130 @@ fn only_the_look_that_is_shown_hides_a_comment() {
     assert!(!has(&new.bytes, "REMARK") && !has(&new.bytes, "UNSEEN"));
 }
 
+/// A layer that the comment or the field itself names does nothing when it has a look.
+#[test]
+fn a_look_that_is_shown_keeps_a_comment_or_a_field_on_a_hidden_layer() {
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Resources << >>";
+    for kind in [
+        "/Subtype /Stamp /Contents (REMARK)",
+        "/Subtype /Widget /FT /Tx /T (a) /V (REMARK)",
+    ] {
+        let base = |look: &str| {
+            layered(
+                "/OFF [6 0 R]",
+                "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET",
+                "",
+                "/Annots [8 0 R]",
+                &[
+                    format!(
+                        "<< /Type /Annot {kind} /F 4 /OC 6 0 R /Rect [70 130 90 150] {look} >>"
+                    ),
+                    stream(form, "0 0 5 5 re f % SHOWN"),
+                ],
+            )
+        };
+        let marked = [letters(0, 6, 91.0)];
+        let new = redact(&base("/AP << /N 9 0 R >>"), &marked);
+        assert!(
+            has(&new.bytes, "REMARK") && has(&new.bytes, "SHOWN"),
+            "{kind}"
+        );
+        assert_eq!(new.counts.hidden, 0, "{kind}");
+        let new = redact(&base(""), &marked);
+        assert!(!has(&new.bytes, "REMARK"), "{kind}");
+    }
+}
+
+/// Two pages that show the same drawing without lists of its own. Only the first knows the layer
+/// it names, so what is on it is shown on the second.
+#[test]
+fn a_shown_shape_is_never_taken_out_as_hidden() {
+    let base = |inner: &str| {
+        let page = |contents: usize, list: &str| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} 0 R \
+                 /Resources << /Font << /F1 5 0 R >> {list} /XObject << /Fm1 9 0 R >> >> >>"
+            )
+        };
+        pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R] \
+             /D << /OFF [6 0 R] >> >> >>"
+                .to_string(),
+            "<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 >>".into(),
+            page(4, "/Properties << /L1 6 0 R >>"),
+            stream("", "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET"),
+            FONT.into(),
+            "<< /Type /OCG /Name (One) >>".into(),
+            page(8, ""),
+            stream("", "/Fm1 Do"),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 400 300]",
+                &format!("/OC /L1 BDC {inner} EMC"),
+            ),
+        ])
+    };
+    for inner in [
+        "0 0 50 50 re f",
+        "q 1 0 0 RG 4 w 0 0 m 50 50 l S Q",
+        "q 0 0 50 50 re W n 1 0 0 rg 0 0 90 90 re f Q",
+    ] {
+        match try_redact(&base(inner), &[letters(0, 6, 91.0)]) {
+            Ok(new) => assert!(has(&new.bytes, inner), "{inner}"),
+            Err(why) => assert_eq!(why, RedactError::Unreadable(vec![1]), "{inner}"),
+        }
+    }
+}
+
+/// What a hidden layer has on a page with shapes, frames and colours goes without a question.
+#[test]
+fn shapes_beside_a_hidden_layer_stay_as_they_are() {
+    let content = "BT /F1 10 Tf 40 200 Td (xxxxxx) Tj ET q 10 10 200.123456 100 re W n \
+                   0.25 0.5 0.75 rg 1.5 0 0 1.5 3.3333333 7 cm 0 0 40 40 re f \
+                   /OC /L1 BDC q 5 5 9 9 re W n BT /F1 10 Tf 40 50 Td (SECRET) Tj ET \
+                   1 1 8 8 re f Q 0.1 0.2 0.3 rg EMC \
+                   [3 1] 0 d 2 w 0 0 m 10.7 20.9 30 40 50 60 c S Q /Pattern cs /P1 scn \
+                   50 50 60 60 re f";
+    let base = layered(
+        "/OFF [6 0 R]",
+        content,
+        "/Properties << /L1 6 0 R >> /Pattern << /P1 8 0 R >>",
+        "",
+        &[stream(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 8 8] /XStep 8 \
+             /YStep 8 /Resources << /Properties << /L1 6 0 R >> >>",
+            "0 1 0 rg 0 0 3 3 re f /OC /L1 BDC 1 0 0 rg 5 5 2 2 re f % INNER\nEMC",
+        )],
+    );
+    let new = redact(&base, &[letters(0, 6, 91.0)]);
+    assert!(!has(&new.bytes, "SECRET") && !has(&new.bytes, "INNER"));
+    assert!(has(&new.bytes, "0 0 3 3 re"));
+}
+
+/// The other pages of a scan keep the letters that make it searchable, with their words.
+#[test]
+fn the_same_word_behind_another_scan_is_no_reason_to_refuse() {
+    let scan =
+        "/Span << /ActualText (common) >> BDC BT 3 Tr /F1 10 Tf 40 200 Td (common) Tj ET EMC";
+    let page = |contents: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {contents} 0 R \
+             /Resources << /Font << /F1 7 0 R >> >> >>"
+        )
+    };
+    let base = pdf(&[
+        CATALOG.to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        page(5),
+        page(6),
+        stream("", scan),
+        stream("", scan),
+        FONT.into(),
+    ]);
+    let new = redact(&base, &[letters(0, 6, 91.0)]);
+    assert!(!text(&new.bytes, 0).contains("common"));
+    assert!(text(&new.bytes, 1).contains("common"));
+}
+
 #[test]
 fn comments_without_a_size_or_beyond_the_page_go_from_every_page() {
     let note = |more: &str| format!("<< /Type /Annot /Subtype /Text /F 4 {more} >>");
@@ -2042,21 +2166,39 @@ fn a_picture_does_not_lack_arabic_letters_without_a_font() {
     }
 }
 
-/// `REDACT_LONG` in the log of CI: a long file, and three of its pages as pictures.
+/// `REDACT_LONG` in the log of CI: a long file, three of its pages as pictures, and a layer that
+/// is off on every page.
 #[test]
 #[ignore = "measures"]
 fn time_to_black_out_in_a_long_file() {
     const PAGES: usize = 600;
-    let kids: String = (0..PAGES).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect();
+    for layer in [false, true] {
+        long_file(PAGES, layer);
+    }
+}
+
+fn long_file(pages: usize, layer: bool) {
+    let kids: String = (0..pages).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect();
+    let set = format!(
+        "/OCProperties << /OCGs [{0} 0 R] /D << /OFF [{0} 0 R] >> >>",
+        4 + 2 * pages
+    );
+    let list = format!("/Properties << /L1 {} 0 R >>", 4 + 2 * pages);
+    let (set, list) = if layer { (&*set, &*list) } else { ("", "") };
+    let hidden = if layer {
+        "/OC /L1 BDC BT /F1 6 Tf 40 20 Td (Hidden words) Tj ET EMC"
+    } else {
+        ""
+    };
     let mut objects = vec![
-        CATALOG.to_string(),
-        format!("<< /Type /Pages /Kids [{kids}] /Count {PAGES} >>"),
+        format!("<< /Type /Catalog /Pages 2 0 R {set} >>"),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>"),
         FONT.into(),
     ];
-    for i in 0..PAGES {
+    for i in 0..pages {
         objects.push(format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents {} 0 R \
-             /Resources << /Font << /F1 3 0 R >> >> >>",
+             /Resources << /Font << /F1 3 0 R >> {list} >> >>",
             5 + 2 * i
         ));
         let lines: String = (0..40)
@@ -2067,8 +2209,9 @@ fn time_to_black_out_in_a_long_file() {
                 )
             })
             .collect();
-        objects.push(stream("", &lines));
+        objects.push(stream("", &format!("{lines}{hidden}")));
     }
+    objects.push("<< /Type /OCG /Name (One) >>".into());
     let base = pdf(&objects);
     for pictures in [vec![], vec![0], vec![0, 1, 2]] {
         let options = RedactOptions {
@@ -2078,7 +2221,7 @@ fn time_to_black_out_in_a_long_file() {
         let start = std::time::Instant::now();
         with(&base, &[letters(0, 3, 14.0)], &options).unwrap();
         println!(
-            "REDACT_LONG pages={PAGES} pictures={} ms={}",
+            "REDACT_LONG pages={pages} layer={layer} pictures={} ms={}",
             pictures.len(),
             start.elapsed().as_millis()
         );

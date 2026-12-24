@@ -43,7 +43,7 @@ Wathaeq does not search these parts for what you marked, so it leaves them out. 
 
 A form field is hidden when it has a value but no box on any page, or when its box is hidden, not shown on the screen, or outside the page. A field without a box is removed. One with a hidden box stays, but it is empty. A comment is hidden when it is set to hidden, has no size, or lies outside the page.
 
-A layer is hidden when the file turns it off, so that Wathaeq does not show it. Wathaeq does not follow rules that show a layer only in print, at some zoom levels or to some readers. If you see something on the page, it is not hidden, and you have to mark it. Everything on a hidden layer is removed, on pages without a mark as well, and the line at the top says from how many layers. If something on a page cannot be taken off its hidden layer safely, the bar names that page.
+A layer is hidden when the file turns it off, so that Wathaeq does not show it. Wathaeq does not follow rules that show a layer only in print, at some zoom levels or to some readers. If you see something on the page, it is not hidden, and you have to mark it. Everything on a hidden layer is removed, on pages without a mark as well, and the line at the top says from how many layers. That includes a comment on such a layer that Wathaeq does not show, even if another app shows an icon for it. If something on a page cannot be taken off its hidden layer safely, the bar names that page.
 
 ## When a page cannot be read well enough
 

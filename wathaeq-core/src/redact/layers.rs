@@ -8,7 +8,7 @@
 //! size, language or readers do nothing there. What is on the screen can be marked.
 
 use super::content::{lists_of, packed, parse, Op};
-use super::{checked_pdf_gen, drawn, read_letters, same_letter, words, Change, Outcome};
+use super::{calls, checked_pdf_gen, drawn, read_letters, same_letter, words, Change, Outcome};
 use crate::document::Document;
 use crate::writer::{convert_dict_preserving_refs, PdfVal};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
@@ -114,23 +114,27 @@ impl Layers {
         }
     }
 
-    /// A comment or a field, or what it looks like, is on a layer that is off.
+    /// A comment or a field is on a layer that is off. When it has a look that can be drawn, only
+    /// the layer of that counts.
     pub(super) fn hides_annotation(&self, annot: &Dict<'_>) -> bool {
-        if self.over(annot).is_some() {
-            return true;
-        }
         let looks = annot.get::<Dict<'_>>(b"AP");
-        match looks.and_then(|l| l.get::<Object<'_>>(b"N")) {
-            Some(Object::Stream(s)) => self.over(s.dict()).is_some(),
+        let look = match looks.and_then(|l| l.get::<Object<'_>>(b"N")) {
+            Some(Object::Stream(s)) => Some(s),
             // Only one of them is shown.
             Some(Object::Dict(states)) => {
                 let now = annot.get::<Name<'_>>(b"AS");
                 let now = now.and_then(|n| states.get::<Stream<'_>>(&n));
-                let now = now.or_else(|| states.get::<Stream<'_>>(b"Off"));
-                now.is_some_and(|s| self.over(s.dict()).is_some())
+                now.or_else(|| states.get::<Stream<'_>>(b"Off"))
             }
-            _ => false,
+            _ => None,
+        };
+        if look.as_ref().is_some_and(|s| self.over(s.dict()).is_some()) {
+            return true;
         }
+        let drawn = |s: &Stream<'_>| {
+            s.dict().get::<[f32; 4]>(b"BBox").is_some() && s.decoded_data().is_ok()
+        };
+        self.over(annot).is_some() && !look.as_ref().is_some_and(drawn)
     }
 
     /// The layer that hides what follows a mark in a stream.
@@ -657,8 +661,12 @@ pub(super) fn clear(
         change.write()?
     };
     let new = Document::open(bytes.clone(), doc.limits())?;
-    // Every letter that was shown still is, where it was, and no other.
+    // Everything that was shown still is, where it was, and nothing else.
     for page in 0..doc.page_count() {
+        if !flat.contains(&page) && !calls::same_on(doc, &new, page) {
+            found.bad.insert(page);
+            continue;
+        }
         if (found.drawings || found.pages.contains(&page)) && !flat.contains(&page) {
             let (Some(before), Some(after)) = (
                 read_letters(doc, page, None),

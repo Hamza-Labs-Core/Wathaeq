@@ -11,6 +11,7 @@
 //! A page that cannot be read well enough is refused, unless the person agrees that it becomes a
 //! picture: see [`RedactOptions::pictures`].
 
+mod calls;
 mod cff;
 mod content;
 mod drawn;
@@ -361,7 +362,7 @@ impl EditSession {
         }
         let first = touched.first().copied().unwrap_or(0);
         let elsewhere = drawn::check(&new, &prints, &cleaned.files, first)?;
-        words::check(&new, &said, first)?;
+        words::check(&new, &said, &touched)?;
         let bytes = match self.protection() {
             Some(protection) => {
                 let mut edit = EditSession::try_from_document(new.into(), bytes)?;

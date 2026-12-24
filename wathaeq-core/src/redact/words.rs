@@ -3,6 +3,7 @@
 //! in the stream or in a list that several pages share.
 
 use super::content::{lists_of, parse, Op};
+use super::drawn::all_on;
 use super::{Outcome, RedactError};
 use crate::document::Document;
 use crate::security::decode_pdf_string;
@@ -98,11 +99,11 @@ pub(super) fn silence(op: &mut Op, lists: &[&Resources<'_>], gone: &mut Words) {
     }
 }
 
-/// What the marks of a stream say, and which of that belongs to something that is drawn.
-fn said(ops: &[Op], lists: &[&Resources<'_>]) -> (Words, Words) {
+/// What the marks of a stream say, and which of that belongs to something that is drawn. `scan`:
+/// letters that are only there to be searched count as drawn.
+fn said(ops: &[Op], lists: &[&Resources<'_>], scan: bool) -> (Words, Words) {
     let (mut all, mut used) = (Words::new(), Words::new());
     let mut open: Vec<(Words, bool)> = Vec::new();
-    // Text that is only there to be searched is not shown.
     let mut unseen = false;
     let mut saved = Vec::new();
     for op in ops {
@@ -110,7 +111,7 @@ fn said(ops: &[Op], lists: &[&Resources<'_>]) -> (Words, Words) {
             b"q" => saved.push(unseen),
             b"Q" => unseen = saved.pop().unwrap_or(unseen),
             b"Tr" => unseen = matches!(op.number(0) as i32, 3 | 7),
-            _ if op.shows_text() && (unseen || op.has_no_letters()) => {}
+            _ if op.shows_text() && (unseen && !scan || op.has_no_letters()) => {}
             b"BMC" | b"BDC" | b"DP" => {
                 let words = of_mark(op, lists);
                 all.extend(words.iter().cloned());
@@ -145,7 +146,7 @@ pub(super) fn on_page(doc: &Document, page: usize, drawings: &BTreeSet<u32>) -> 
         }
     }
     if let Ok(ops) = parse(raw.page_stream().unwrap_or_default(), limits) {
-        out.extend(said(&ops, &lists).0);
+        out.extend(said(&ops, &lists, false).0);
     }
     for object in doc.raw_pdf().objects() {
         let Object::Stream(s) = object else { continue };
@@ -155,7 +156,10 @@ pub(super) fn on_page(doc: &Document, page: usize, drawings: &BTreeSet<u32>) -> 
         let own = s.dict().get::<Dict<'_>>(b"Resources").map(Resources::new);
         let lists = [own.as_ref().unwrap_or(raw.resources())];
         let ops = s.decoded_data().ok().and_then(|d| parse(&d, limits).ok());
-        out.extend(ops.map(|ops| said(&ops, &lists).0).unwrap_or_default());
+        out.extend(
+            ops.map(|ops| said(&ops, &lists, false).0)
+                .unwrap_or_default(),
+        );
     }
     out
 }
@@ -166,19 +170,23 @@ fn is_drawing(s: &Stream<'_>) -> bool {
 }
 
 /// None of the removed words may be in the new file, unless something that is still drawn says
-/// the same.
-pub(super) fn check(new: &Document, gone: &Words, page: usize) -> Outcome<()> {
+/// the same. On the `marked` pages, letters that are only there to be searched do not count.
+pub(super) fn check(new: &Document, gone: &Words, marked: &BTreeSet<usize>) -> Outcome<()> {
     if gone.is_empty() {
         return Ok(());
     }
     let limits = new.limits();
+    let mut on_marked = BTreeSet::new();
+    for &page in marked {
+        on_marked.extend(all_on(new, page)?);
+    }
     let mut used = Words::new();
     let mut left = Words::new();
     let mut by_page: Vec<(usize, Words)> = Vec::new();
     for (i, raw) in new.raw_pdf().pages().iter().enumerate() {
         let data = raw.page_stream().unwrap_or_default();
         let (all, here) = match parse(data, limits) {
-            Ok(ops) => said(&ops, &[raw.resources()]),
+            Ok(ops) => said(&ops, &[raw.resources()], !marked.contains(&i)),
             // Nobody knows what it says.
             Err(_) => (gone.clone(), Words::new()),
         };
@@ -200,7 +208,9 @@ pub(super) fn check(new: &Document, gone: &Words, page: usize) -> Outcome<()> {
         let Some(ops) = ops else { continue };
         let own = s.dict().get::<Dict<'_>>(b"Resources").map(Resources::new);
         let one = own.as_ref().map(|own| [own]);
-        let (all, here) = said(&ops, one.as_ref().map_or(&lists[..], |own| &own[..]));
+        let lists = one.as_ref().map_or(&lists[..], |own| &own[..]);
+        let scan = !on_marked.contains(&s.obj_id().obj_number);
+        let (all, here) = said(&ops, lists, scan);
         used.extend(here);
         left.extend(all);
     }
@@ -214,7 +224,7 @@ pub(super) fn check(new: &Document, gone: &Words, page: usize) -> Outcome<()> {
         return Err(RedactError::Unreadable(pages));
     }
     if stays(&left) {
-        return Err(RedactError::Unsure(page));
+        return Err(RedactError::Unsure(marked.first().copied().unwrap_or(0)));
     }
     Ok(())
 }
