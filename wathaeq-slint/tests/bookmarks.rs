@@ -388,6 +388,19 @@ fn the_command_is_there_only_where_the_file_can_be_saved() {
     assert!(listed(true) && !listed(false));
 }
 
+#[test]
+fn a_search_that_a_new_title_stops_does_not_go_on_in_the_status() {
+    on_ui_thread(|| {
+        let (ui, _) = open(TWO_CHAPTERS, false);
+        ui.invoke_find("ink".into(), false);
+        assert_eq!(ui.get_status(), "Searching…");
+        ui.global::<Bookmarks>().invoke_add(0, 0.0);
+        assert_eq!(shown(&ui).len(), 3);
+        assert_eq!(ui.get_status(), "");
+        ui.hide().unwrap();
+    });
+}
+
 /// Only the titles with others under them have an arrow, but all leave its place free.
 #[test]
 fn what_is_under_a_title_begins_further_in() {

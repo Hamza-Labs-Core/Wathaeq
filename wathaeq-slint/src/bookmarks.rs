@@ -114,6 +114,8 @@ impl Pane {
             return false;
         }
         let mut s = self.state.borrow_mut();
+        // Other changes that do not show yet are more than titles.
+        let shown = s.edit.revision() == s.doc_revision;
         let new = match edit(&mut s.edit) {
             Ok(Some(new)) => new,
             Ok(None) => return false,
@@ -134,7 +136,7 @@ impl Pane {
             }
         };
         let closed = std::mem::take(&mut s.collapsed_outline);
-        s.only_titles = true;
+        s.only_titles = shown;
         (self.refresh)(win, &mut s);
         s.collapsed_outline = closed.into_iter().filter_map(|i| moved(i, new)).collect();
         let count = s.doc.outline().len();

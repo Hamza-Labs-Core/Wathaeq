@@ -69,6 +69,8 @@ const THUMB_CACHE_BYTES: usize = 12 * 1024 * 1024;
 
 /// Said when a page cannot be drawn, in English and Arabic.
 const RENDER_FAILED: [&str; 2] = ["Failed to render a page.", "تعذّر عرض إحدى الصفحات."];
+/// While the text of the pages is searched, in English and in Arabic.
+const SEARCHING: [&str; 2] = ["Searching…", "جارٍ البحث…"];
 
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
@@ -3476,7 +3478,7 @@ fn bind_session(
             };
 
             if let Some(w) = weak.upgrade() {
-                w.set_status(if rtl_now { "جارٍ البحث…" } else { "Searching…" }.into());
+                w.set_status(SEARCHING[usize::from(rtl_now)].into());
             }
 
             let tx = search_done_tx.clone();
@@ -3644,6 +3646,10 @@ fn bind_session(
                 Ok(true) => {
                     if let Some(prev) = search_cancel.borrow_mut().take() {
                         prev.store(true, Ordering::Relaxed);
+                        // The search that stops here has nothing more to say.
+                        if SEARCHING.contains(&w.get_status().as_str()) {
+                            w.set_status("".into());
+                        }
                     }
                     {
                         let mut g = search_gen.borrow_mut();
