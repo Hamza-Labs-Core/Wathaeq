@@ -68,7 +68,7 @@ With unsaved changes, Wathaeq asks **Save changes to “name.pdf” before closi
 - **Keep editing**, or <kbd>Esc</kbd>, keeps the window open.
 - **Discard changes** closes the window without saving.
 
-If Wathaeq can't read part of the file while it saves, the window or tab stays open once, so that you can read the line at the bottom. Close it again when you have read it.
+If Wathaeq can't read part of the file while it saves, the window or tab stays open once for each such file, so that you can read the line at the bottom. Close it again when you have read it.
 
 When you close a tab with unsaved changes, the same question asks about its file. Only the tab closes.
 

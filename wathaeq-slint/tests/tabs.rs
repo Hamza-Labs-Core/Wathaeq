@@ -309,6 +309,24 @@ fn what_a_save_could_not_read_is_said_before_the_file_closes() {
         settle(ui.window());
         save(&ui);
         assert_eq!(titles(&ui), ["a.pdf", "b.pdf", "c.pdf"]);
+        // Another tab may come before the line is read. It is there again on the way back, until
+        // the file changes.
+        let said = ui.get_status();
+        let and_back = || {
+            tabs.select(0);
+            settle(ui.window());
+            assert!(!ui.get_status().contains("couldn't be read"));
+            tabs.select(2);
+            settle(ui.window());
+        };
+        and_back();
+        assert_eq!(ui.get_status(), said);
+        change(&ui);
+        and_back();
+        assert!(!ui.get_status().contains("couldn't be read"));
+        ui.invoke_organize_undo();
+        settle(ui.window());
+        assert!(!ui.get_dirty());
         tabs.close(2);
         settle(ui.window());
         assert!(!ui.global::<CloseQuestion>().get_open());

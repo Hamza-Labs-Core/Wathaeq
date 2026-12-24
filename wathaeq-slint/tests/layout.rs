@@ -3,8 +3,13 @@
 mod common;
 
 use common::{click, key, on_ui_thread, picture, sample_book, settle};
-use i_slint_core::{accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner};
-use slint::{platform::Key, ComponentHandle};
+use i_slint_core::{
+    accessibility::AccessibleStringProperty,
+    items::{ComplexText, ItemRc, TextWrap},
+    lengths::{LogicalLength, LogicalRect},
+    window::WindowInner,
+};
+use slint::{platform::Key, ComponentHandle, LogicalSize};
 use std::{ops::ControlFlow, path::PathBuf};
 use wathaeq_slint::{PageLayout, ViewerWindow};
 
@@ -209,6 +214,74 @@ fn screenshots() {
                     click(ui.window(), button);
                 }
             }
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// The lowest text like this, and where it is in the window.
+fn lowest(ui: &ViewerWindow, wanted: impl Fn(&str) -> bool) -> (ItemRc, LogicalRect) {
+    let mut found: Option<(ItemRc, LogicalRect)> = None;
+    ItemRc::new_root(WindowInner::from_pub(ui.window()).component()).visit_descendants(|item| {
+        let label = item.accessible_string_property(AccessibleStringProperty::Label);
+        if label.is_some_and(|l| wanted(&l)) && item.is_visible() {
+            let g = item.geometry();
+            let at = LogicalRect::new(item.map_to_native_window(g.origin), g.size);
+            if found.as_ref().is_none_or(|(_, b)| b.origin.y < at.origin.y) {
+                found = Some((item.clone(), at));
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    found.unwrap()
+}
+
+/// The smallest window still shows all of a long line at the bottom.
+#[test]
+fn a_long_line_at_the_bottom_is_shown_whole() {
+    let long = [
+        "Saved (compact): Agreement about the new building, second draft.pdf Part of it couldn't be \
+         read, so it may also contain content from other pages or from deleted ones.",
+        "حُفظ الملف (compact): عقد المبنى الجديد، المسودة الثانية بعد المراجعة.pdf تعذّرت قراءة جزء منه، \
+         لذلك قد يبقى فيه محتوى من صفحات أخرى أو من صفحات محذوفة.",
+    ];
+    on_ui_thread(move || {
+        for (rtl, line) in [(false, long[0]), (true, long[1])] {
+            let (ui, _) = common::window(sample_book::bytes(rtl, 2, ""), "Book.pdf", rtl);
+            let (width, height) = (640., 420.);
+            ui.window().set_size(LogicalSize::new(width, height));
+            settle(ui.window());
+            ui.set_status(line.into());
+            settle(ui.window());
+            let (item, at) = lowest(&ui, |l| l == line);
+            let text = item.downcast::<ComplexText>().unwrap();
+            let adapter = WindowInner::from_pub(ui.window()).window_adapter();
+            let size = |max: Option<f32>, wrap| {
+                let max = max.map(LogicalLength::new);
+                adapter
+                    .renderer()
+                    .text_size(text.as_pin_ref(), &item, max, wrap)
+            };
+            let one = size(None, TextWrap::NoWrap);
+            let all = size(Some(at.width()), TextWrap::WordWrap);
+            // It needs more than one line, and has the room.
+            assert!(
+                one.width > at.width() && all.height > one.height,
+                "{one:?} {all:?}"
+            );
+            assert!(
+                all.width <= at.width() + 1. && all.height <= at.height() + 1.,
+                "{all:?} {at:?}"
+            );
+            assert!(at.min_x() >= 0. && at.max_x() <= width, "{at:?}");
+            assert!(at.min_y() >= 0. && at.max_y() <= height, "{at:?}");
+            let (_, zoom) = lowest(&ui, |l| l.ends_with('%'));
+            assert!(zoom.min_y() > height - 60., "{zoom:?}");
+            assert!(!zoom.intersects(&at), "{zoom:?} {at:?}");
+            // A short one takes the usual height again.
+            ui.set_status("Saved".into());
+            settle(ui.window());
+            assert!(lowest(&ui, |l| l == "Saved").1.height() < all.height);
             let _ = ui.hide();
         }
     });

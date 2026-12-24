@@ -445,6 +445,8 @@ pub struct Session {
     save_place: Option<Rc<RefCell<PathBuf>>>,
     /// Saves it after its drive has answered, while a window shows it.
     late_save: Option<std::rc::Weak<save_as::LateSave>>,
+    /// What the last save said, when it could not read all of the file.
+    unread: Option<String>,
     /// Adds files after their drive has answered, while a window shows it.
     take_in: Option<std::rc::Weak<adding::TakeIn>>,
     /// Files that were chosen and are not here yet.
@@ -552,6 +554,7 @@ impl Session {
             contributing_paths: Vec::new(),
             save_place: None,
             late_save: None,
+            unread: None,
             take_in: None,
             coming: adding::Coming::default(),
             added: None,
@@ -4421,10 +4424,8 @@ fn bind_session(
                         w.set_error_text("".into());
                         w.global::<CloseQuestion>().set_unread(unclear);
                         let more = unclear.then(|| parts::UNCLEAR[usize::from(w.get_rtl())]);
-                        w.set_status(match more {
-                            Some(more) => format!("{msg} {more}").into(),
-                            None => msg.into(),
-                        });
+                        s.unread = more.map(|more| format!("{msg} {more}"));
+                        w.set_status(s.unread.clone().unwrap_or(msg).into());
                         drop(s);
                         if let Some(tabs) = moved {
                             tabs.refresh();
