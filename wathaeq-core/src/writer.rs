@@ -14,6 +14,7 @@
 
 use crate::error::{Error, Result};
 use crate::image_io::{DecodedImage, ImageColor};
+use crate::layers::Layer;
 use crate::limits::Limits;
 use crate::needs::{Names, Needs, TABLES};
 use crate::security::{inspect_base_xref, BaseXrefInfo};
@@ -252,6 +253,8 @@ pub struct PdfBuilder {
     info_id: Option<u32>,
     version: (u8, u8),
     unclear: bool,
+    /// Layers that were copied, by their new numbers.
+    layers: BTreeMap<u32, Layer>,
 }
 
 impl Default for PdfBuilder {
@@ -276,6 +279,7 @@ impl PdfBuilder {
             info_id: None,
             version: (1, 7),
             unclear: false,
+            layers: BTreeMap::new(),
         }
     }
 
@@ -301,6 +305,7 @@ impl PdfBuilder {
             info_id: None,
             version: (1, 7),
             unclear: false,
+            layers: BTreeMap::new(),
         })
     }
 
@@ -317,12 +322,17 @@ impl PdfBuilder {
             info_id: None,
             version: (1, 7),
             unclear: false,
+            layers: BTreeMap::new(),
         }
     }
 
     /// See [`Written::unclear`].
     pub(crate) fn is_unclear(&self) -> bool {
         self.unclear
+    }
+
+    pub(crate) fn layers(&self) -> &BTreeMap<u32, Layer> {
+        &self.layers
     }
 
     pub(crate) fn version(&self) -> (u8, u8) {
@@ -781,6 +791,8 @@ pub struct PdfCopier<'a> {
     fields: Option<HashSet<ObjectIdentifier>>,
     /// The fonts that the text of form fields names, once somebody asked.
     typed_with: Option<HashSet<Vec<u8>>>,
+    /// The layers of the document, once something was copied.
+    layers: Option<HashMap<ObjectIdentifier, Layer>>,
 }
 
 /// A page or a part of the page tree. Those that are taken along have their numbers before
@@ -814,6 +826,7 @@ impl<'a> PdfCopier<'a> {
             no_structure: false,
             fields: None,
             typed_with: None,
+            layers: None,
         }
     }
 
@@ -1139,6 +1152,10 @@ impl<'a> PdfCopier<'a> {
         self.map.insert(src_id, new_id);
 
         let xref = self.pdf.xref();
+        let layers = self.layers.get_or_insert_with(|| crate::layers::read(xref));
+        if let Some(layer) = layers.get(&src_id) {
+            dst.layers.insert(new_id, layer.clone());
+        }
         let val = match xref.get::<HObject<'_>>(src_id) {
             Some(obj) if !is_lost_page(&obj) => self.convert_object(&obj, dst, depth + 1)?,
             _ => PdfVal::Null,

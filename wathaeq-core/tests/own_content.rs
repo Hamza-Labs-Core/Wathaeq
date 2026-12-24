@@ -5,10 +5,10 @@ use std::fmt::Write as _;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use wathaeq_core::{
-    extract_pages, extract_pages_checked, impose_for_print, merge_sources, split_document,
-    split_every_n, Document, EditSession, Limits, MergeInput, OverlayLayer, PageSize, PrintOptions,
-    Rect, RedactArea, RedactOptions, SaveMode, SaveOptions, SplitBy, WatermarkConfig,
-    WatermarkContent,
+    apply_bates_batch, extract_pages, extract_pages_checked, impose_for_print, merge_sources,
+    split_document, split_every_n, strip_wathaeq_overlays, BatesConfig, Document, EditSession,
+    Limits, MergeInput, OverlayLayer, PageSize, PrintOptions, Rect, RedactArea, RedactOptions,
+    SaveMode, SaveOptions, SplitBy, WatermarkConfig, WatermarkContent,
 };
 
 /// What only the second page draws. Every picture here has 16 bytes.
@@ -407,9 +407,15 @@ fn descriptions_of_a_deleted_page_go_with_it() {
     }
     edit.delete_pages(&[1]).unwrap();
     let kept = save(&edit, SaveMode::Incremental);
+    let doc = open(&kept);
+    let numbered = [(&doc, "kept.pdf")];
+    let (mut numbered, _) =
+        apply_bates_batch(&numbered, &BatesConfig::default(), Limits::standalone()).unwrap();
     for new in [
         save(&edit, SaveMode::Compact),
         save(&session(&kept), SaveMode::Compact),
+        strip_wathaeq_overlays(&doc, None).unwrap(),
+        numbered.remove(0),
     ] {
         has_only_first(&new, "described");
         assert!(holds(&new, "DESCRIBES-FIRST"));

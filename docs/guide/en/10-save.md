@@ -38,7 +38,15 @@ Click **Compact save** in the actions bar to change the way the file is written.
 
 **Incremental never removes the content of a page you delete.** The page is no longer shown, but its text and pictures stay in the file, and other programs can bring them back.
 
-**Compact** takes a deleted page out of the file, with the pictures, form fields and comments that only this page used. If the content is private, use **Compact**. Files attached to the document stay, and so do its title and author. If Wathaeq can't read part of the file, it leaves nothing out there, and the line at the bottom says that content from deleted pages may still be in the file.
+**Compact** takes a deleted page out of the file, with the pictures, form fields and comments that only this page used. If the content is private, use **Compact**. If Wathaeq can't read part of the file, it leaves nothing out there, and the line at the bottom says that content from deleted pages may still be in the file.
+
+A **Compact** save keeps what belongs to the whole document, even when it says something about a deleted page:
+
+- attached files
+- the title, the author and other details about the document
+- the names of layers
+- scripts of the document
+- the second copy of all field values that some forms have (XFA), as long as you delete no page
 
 ## An encrypted file
 

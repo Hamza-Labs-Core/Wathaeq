@@ -3378,6 +3378,7 @@ impl EditSession {
             catalog.dict_set(b"OCProperties", merged_ocp);
         }
 
+        crate::layers::keep(&mut builder, &mut catalog, None, self.limits.max_depth)?;
         builder.set_object(catalog_id, catalog);
         builder.set_catalog_id(catalog_id);
 
@@ -3835,6 +3836,7 @@ impl EditSession {
             catalog_dirty = true;
         }
 
+        catalog_dirty |= !builder.layers().is_empty();
         if catalog_dirty {
             let mut catalog = if let Some(base_cat) = base_xref.get::<HDict<'_>>(root_oid) {
                 convert_dict_preserving_refs(&base_cat, self.limits.max_depth, &[])?
@@ -3957,6 +3959,12 @@ impl EditSession {
                 )?;
                 catalog.dict_set(b"OCProperties", merged_ocp);
             }
+            crate::layers::keep(
+                &mut builder,
+                &mut catalog,
+                Some(base_xref),
+                self.limits.max_depth,
+            )?;
             builder.set_object_with_gen(root_ref.0, root_ref.1, catalog);
         }
 
@@ -5389,6 +5397,8 @@ pub(crate) fn apply_overlays_compact_preserving(
         )?;
         catalog.dict_set(b"OCProperties", merged_ocp);
     }
+    let there: HashSet<u32> = page_ids.iter().copied().collect();
+    crate::left_out::clean(&mut builder, &mut catalog, &there, false, limits.max_depth);
 
     builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
@@ -5553,6 +5563,7 @@ pub fn extract_pages_checked(doc: &Document, selected: &[usize]) -> Result<Writt
         catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
     }
 
+    crate::layers::keep(&mut builder, &mut catalog, None, limits.max_depth)?;
     builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
     Ok(Written {
@@ -5782,6 +5793,7 @@ pub fn merge_sources_checked(inputs: &[MergeInput<'_>], limits: Limits) -> Resul
         catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
     }
 
+    crate::layers::keep(&mut builder, &mut catalog, None, limits.max_depth)?;
     builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
     Ok(Written {

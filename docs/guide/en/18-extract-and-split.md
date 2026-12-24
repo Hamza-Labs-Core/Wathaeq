@@ -29,6 +29,7 @@ The files go in a new folder next to the PDF, such as `report-parts`. While they
 - Your changes are in them, even if you have not saved yet.
 - Links, comments and form fields of the pages come along.
 - What is only on other pages stays out. If Wathaeq can't read part of a page, it leaves nothing out there, and the line at the bottom says that content from other pages may be in the file.
+- Layers that are off stay off.
 - A digital signature covers the whole original file, so it is not valid in a new one.
 - If the file is encrypted, turn on **Confirm saving an unencrypted Compact copy** first. The new files have no password.
 - If the author of the file does not allow copying from it, Wathaeq does not extract its pages.

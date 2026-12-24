@@ -2444,7 +2444,7 @@ fn parse_pdf_rect(val: &PdfVal) -> Option<(f64, f64, f64, f64)> {
     Some((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
 }
 
-fn resolve_val_from_builder_or_base(
+pub(crate) fn resolve_val_from_builder_or_base(
     builder: &PdfBuilder,
     base_xref: Option<&XRef>,
     val: &PdfVal,
@@ -4223,6 +4223,8 @@ pub fn strip_wathaeq_overlays_with_options(
             catalog.dict_set(b"OCProperties", cleaned);
         }
     }
+    let there: HashSet<u32> = page_ids.iter().copied().collect();
+    crate::left_out::clean(&mut builder, &mut catalog, &there, false, limits.max_depth);
 
     builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);

@@ -1534,13 +1534,12 @@ pub fn impose_for_print(
             (b"Count".to_vec(), PdfVal::Int(sheet_page_ids.len() as i64)),
         ]),
     );
-    builder.set_object(
-        catalog_id,
-        PdfVal::Dict(vec![
-            (b"Type".to_vec(), PdfVal::name(b"Catalog")),
-            (b"Pages".to_vec(), PdfVal::obj_ref(pages_id)),
-        ]),
-    );
+    let mut catalog = PdfVal::Dict(vec![
+        (b"Type".to_vec(), PdfVal::name(b"Catalog")),
+        (b"Pages".to_vec(), PdfVal::obj_ref(pages_id)),
+    ]);
+    crate::layers::keep(&mut builder, &mut catalog, None, limits.max_depth)?;
+    builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
     builder.finish_compact(limits)
 }

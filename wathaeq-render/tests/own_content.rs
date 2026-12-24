@@ -3,7 +3,10 @@
 use std::fmt::Write as _;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use wathaeq_core::{extract_pages_checked, Document, EditSession, Limits, SaveMode, SaveOptions};
+use wathaeq_core::{
+    extract_pages, extract_pages_checked, impose_for_print, merge_sources, Document, EditSession,
+    Limits, MergeInput, PrintOptions, SaveMode, SaveOptions,
+};
 use wathaeq_render::{render_checked, RenderOptions};
 
 /// Everything that a page can name in a list, directly and through something else in it.
@@ -96,6 +99,10 @@ fn book(inherited: bool) -> Vec<u8> {
         ),
         stream("", "1000 0 d0 q 800 0 0 800 0 0 cm /Dot Do Q"),
     ];
+    file(&objects)
+}
+
+fn file(objects: &[String]) -> Vec<u8> {
     let mut out = String::from("%PDF-1.7\n");
     let mut table = String::from("0000000000 65535 f \n");
     for (i, object) in objects.iter().enumerate() {
@@ -163,6 +170,85 @@ fn pages_look_the_same_with_only_what_they_use() {
             let list = other[start..end].replace(&format!("{name} "), &gone);
             other.replace_range(start..end, &list);
             assert!(drawn(other.as_bytes(), 0) != first, "{name}");
+        }
+    }
+}
+
+/// Two pages, each with a red part on a layer that is off and a blue one on a layer that is on.
+fn layered(settings: &str) -> Vec<u8> {
+    let page = |content: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents {content} 0 R \
+             /Resources << /Properties << /Hidden 7 0 R /Shown 8 0 R >> >> >>"
+        )
+    };
+    let content = "/OC /Hidden BDC 1 0 0 rg 20 20 60 60 re f EMC\n\
+                   /OC /Shown BDC 0 0 1 rg 100 100 60 60 re f EMC";
+    file(&[
+        format!("<< /Type /Catalog /Pages 2 0 R {settings} >>"),
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".into(),
+        page(4),
+        stream("", content),
+        page(6),
+        stream("", content),
+        "<< /Type /OCG /Name (Answers) >>".into(),
+        "<< /Type /OCG /Name (Questions) >>".into(),
+    ])
+}
+
+/// Whether anything red and anything blue is drawn.
+fn colours(bytes: &[u8], page: usize) -> (bool, bool) {
+    let drawn = drawn(bytes, page);
+    let has = |colour: [u8; 3]| drawn.chunks_exact(4).any(|pixel| pixel[..3] == colour);
+    (has([255, 0, 0]), has([0, 0, 255]))
+}
+
+#[test]
+fn layers_that_are_off_stay_off_in_new_files() {
+    assert_eq!(colours(&layered(""), 0), (true, true));
+    for settings in [
+        "/OCProperties << /OCGs [7 0 R 8 0 R] /D << /OFF [7 0 R] \
+         /Order [(All) [7 0 R 8 0 R]] >> >>",
+        "/OCProperties << /OCGs [7 0 R 8 0 R] /D << /BaseState /OFF /ON [8 0 R] >> >>",
+    ] {
+        let old = layered(settings);
+        let doc = open(&old);
+        let hidden = |new: &[u8], what: &str| {
+            for page in 0..open(new).page_count() {
+                assert_eq!(colours(new, page), (false, true), "{what}, page {page}");
+            }
+        };
+        hidden(&old, "the file itself");
+        hidden(&extract_pages(&doc, &[0]).unwrap(), "extracted");
+        hidden(
+            &impose_for_print(&doc, Some(&[0]), PrintOptions::default()).unwrap(),
+            "on a sheet",
+        );
+        let input = || MergeInput::Pdf {
+            doc: &doc,
+            pages: Some(&[1]),
+            bookmark_title: String::new(),
+        };
+        let merged = merge_sources(&[input(), input()], Limits::standalone()).unwrap();
+        hidden(&merged, "merged");
+
+        let plain = extract_pages(&open(&book(false)), &[1]).unwrap();
+        for mode in [SaveMode::Compact, SaveMode::Incremental] {
+            let options = SaveOptions {
+                mode,
+                ..Default::default()
+            };
+            // Into a file that has layers, and into one that has none.
+            let mut edit = EditSession::open(old.clone(), Limits::standalone()).unwrap();
+            edit.insert_from_document(1, Arc::new(open(&old)), Some(&[0]))
+                .unwrap();
+            let new = edit.save_bytes_with_options(options).unwrap();
+            assert_eq!(open(&new).page_count(), 3);
+            hidden(&new, "inserted");
+            let mut edit = EditSession::open(plain.clone(), Limits::standalone()).unwrap();
+            edit.replace_pages(&[0], Arc::new(open(&old)), &[0])
+                .unwrap();
+            hidden(&edit.save_bytes_with_options(options).unwrap(), "replaced");
         }
     }
 }

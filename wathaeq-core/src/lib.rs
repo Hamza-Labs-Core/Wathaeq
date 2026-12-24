@@ -37,6 +37,7 @@ mod png_rows;
 pub mod preflight;
 mod protect;
 mod reading;
+mod layers;
 mod left_out;
 mod needs;
 pub mod redact;
