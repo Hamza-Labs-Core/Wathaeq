@@ -21,6 +21,7 @@ mod markup;
 mod numbering;
 mod paper;
 mod parts;
+mod places;
 mod protect;
 mod read;
 mod redact;
@@ -70,6 +71,8 @@ const THUMB_CACHE_BYTES: usize = 12 * 1024 * 1024;
 
 /// Said when a page cannot be drawn, in English and Arabic.
 const RENDER_FAILED: [&str; 2] = ["Failed to render a page.", "تعذّر عرض إحدى الصفحات."];
+/// While the text of the pages is searched, in English and in Arabic.
+const SEARCHING: [&str; 2] = ["Searching…", "جارٍ البحث…"];
 
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
@@ -430,6 +433,7 @@ pub struct Session {
     last_query: String,
     visible_pages: Vec<usize>,
     rows: layout::Rows,
+    trail: places::Trail,
     /// The document was asked which way its pages turn.
     asked_direction: bool,
     partial_pages: HashMap<usize, bool>,
@@ -525,6 +529,7 @@ impl Session {
             last_query: String::new(),
             visible_pages: vec![0],
             rows: layout::Rows::default(),
+            trail: places::Trail::default(),
             asked_direction: false,
             partial_pages: HashMap::new(),
             collapsed_outline: HashSet::new(),
@@ -1961,6 +1966,9 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ),
     ("first-page", "First page", "الصفحة الأولى", "Home", false),
     ("last-page", "Last page", "الصفحة الأخيرة", "End", false),
+    ("go-to-page", "Go to page", "الانتقال إلى صفحة", "Ctrl+G", false),
+    ("go-back", "Back to where you were", "الرجوع إلى حيث كنت", "Alt+Left", false),
+    ("go-forward", "Forward again", "التقدم مرة أخرى", "Alt+Right", false),
     ("zoom-in", "Zoom in", "تكبير العرض", "Ctrl+=", false),
     ("zoom-out", "Zoom out", "تصغير العرض", "Ctrl+-", false),
     ("fit-width", "Fit width", "ملاءمة العرض", "Ctrl+0", false),
@@ -3272,7 +3280,7 @@ fn bind_session(
                     w.set_match_y(y);
                     w.set_status(status.into());
                     if page_idx >= 0 {
-                        w.invoke_jump(page_idx, y);
+                        w.invoke_travel(page_idx, y, true);
                     }
                 }
             }
@@ -3498,7 +3506,7 @@ fn bind_session(
             };
 
             if let Some(w) = weak.upgrade() {
-                w.set_status(if rtl_now { "جارٍ البحث…" } else { "Searching…" }.into());
+                w.set_status(SEARCHING[usize::from(rtl_now)].into());
             }
 
             let tx = search_done_tx.clone();
@@ -3548,7 +3556,7 @@ fn bind_session(
             if let Some(w) = weak.upgrade() {
                 match target {
                     ActivatedTarget::JumpPage(dest) => {
-                        w.invoke_jump(dest as i32, 0.0);
+                        w.invoke_travel(dest as i32, 0.0, false);
                     }
                     ActivatedTarget::ExternalUri(uri) => ask_to_open(&w, &uri),
                 }
@@ -3667,6 +3675,10 @@ fn bind_session(
                 Ok(true) => {
                     if let Some(prev) = search_cancel.borrow_mut().take() {
                         prev.store(true, Ordering::Relaxed);
+                        // The search that stops here has nothing more to say.
+                        if SEARCHING.contains(&w.get_status().as_str()) {
+                            w.set_status("".into());
+                        }
                     }
                     {
                         let mut g = search_gen.borrow_mut();
@@ -3703,6 +3715,7 @@ fn bind_session(
                 }
             }
             sync_organizer_ui(w, s);
+            places::changed(w);
             markup::sync(w, s);
             forms::sync(w, s);
         })
@@ -4372,6 +4385,7 @@ fn bind_session(
         })
     };
     layout::bind(win, &state);
+    places::bind(win, &state);
     bookmarks::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
     read::bind(win, &state);

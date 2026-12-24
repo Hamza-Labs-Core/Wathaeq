@@ -1143,7 +1143,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
                 .and_then(|m| Some((m.page, s.view_rects(m).first()?.y)))
         };
         if let Some((page, y)) = place {
-            win.invoke_jump(page as i32, y);
+            win.invoke_travel(page as i32, y, false);
         }
     });
     let d = Rc::clone(&desk);
