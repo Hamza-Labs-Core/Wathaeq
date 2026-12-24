@@ -73,6 +73,6 @@ Wathaeq never runs the scripts of a PDF.
 3. Choose the printer, copies, pages, paper, margins, scale, sides and colour. **Pages per side** puts 2, 4, 6 or 9 pages on one side of the paper. You can also print a booklet.
 4. Click **Print**, or click **Save as PDF** to save the pages as you see them there.
 
-A PDF saved from the print window has the pages only, without links, bookmarks or form fields. To keep those, use [Save](10-save.md#save).
+A PDF saved from the print window has the pages only, without links, bookmarks or form fields. To keep those, use [Save](10-save.md).
 
 A document that does not allow printing is not printed.
