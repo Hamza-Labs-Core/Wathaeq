@@ -210,7 +210,9 @@ fn a_locked_a_damaged_and_a_missing_file() {
         let secret = format!("key-{}", std::process::id());
         let mut edit =
             EditSession::open(std::fs::read(&old).unwrap(), Limits::attachment()).unwrap();
-        let lock = Protection::new(&secret, "", Allowed::default()).unwrap();
+        // No second password.
+        let none = String::new();
+        let lock = Protection::new(&secret, &none, Allowed::default()).unwrap();
         edit.protect(Some(lock)).unwrap();
         let locked = folder.put("locked.pdf", edit.save_bytes(SaveMode::Compact).unwrap());
         let (ui, tabs) = compared(false, locked, new);
