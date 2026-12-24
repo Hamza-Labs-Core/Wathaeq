@@ -435,7 +435,7 @@ fn unpacked_whole(stream: &Stream<'_>, bytes: &[u8]) -> bool {
         low %= 65_521;
         high %= 65_521;
     }
-    let sum = (high << 16 | low).to_be_bytes();
+    let sum = ((high << 16) | low).to_be_bytes();
     let raw = stream.raw_data();
     // Line ends can follow it.
     let end = &raw[raw.len().saturating_sub(8)..];
