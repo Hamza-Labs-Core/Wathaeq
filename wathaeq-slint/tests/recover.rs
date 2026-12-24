@@ -4,9 +4,9 @@
 mod common;
 
 use common::{
-    click, find, on_ui_thread, picture, sample_form, settle, tabbed, type_text, wait_until,
+    click, find, key, on_ui_thread, picture, sample_form, settle, tabbed, type_text, wait_until,
 };
-use slint::{ComponentHandle, Model};
+use slint::{platform::Key, ComponentHandle, Model};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wathaeq_core::{Allowed, EditSession, Error, Limits, Protection, SaveMode};
@@ -174,9 +174,35 @@ fn later_asks_again_and_not_keeping_deletes_the_copies() {
         let folder = Folder::new("later");
         let path = folder.form("a.pdf");
         folder.stopped(&path, "Mona");
-        for answer in ["Later", "Don't keep them"] {
+        for answer in ["Later", "Delete them"] {
             let (ui, tabs, _) = folder.window(false, &[]);
             assert!(asked(&ui), "{answer}");
+            let ask = ui.global::<Recover>();
+            assert!(ask.get_text().contains(ask.get_when().as_str()) && !ask.get_late());
+            // One click deletes nothing: the files are named first.
+            for back in ["Back", "\u{1b}"] {
+                click(ui.window(), "Don't keep them");
+                settle(ui.window());
+                let text = ask.get_text();
+                assert!(text.contains("Delete") && text.contains("a.pdf"), "{text}");
+                if back.len() > 1 {
+                    click(ui.window(), back);
+                } else {
+                    key(ui.window(), back);
+                }
+                settle(ui.window());
+                assert!(asked(&ui) && !ask.get_sure());
+            }
+            // Escape in the document is not an answer.
+            ui.invoke_focus_viewer();
+            settle(ui.window());
+            key(ui.window(), Key::Escape);
+            settle(ui.window());
+            assert!(asked(&ui));
+            if answer == "Delete them" {
+                click(ui.window(), "Don't keep them");
+                settle(ui.window());
+            }
             click(ui.window(), answer);
             settle(ui.window());
             assert!(!asked(&ui) && count(&ui) == 0);
@@ -271,6 +297,137 @@ fn the_copy_of_a_locked_file_asks_for_its_password() {
             ui.hide().unwrap();
         }
         assert!(folder.is_empty());
+    });
+}
+
+#[test]
+fn a_saved_or_undone_file_has_no_copy_from_that_moment() {
+    on_ui_thread(|| {
+        for undo in [false, true] {
+            let folder = Folder::new(if undo { "at-once-undo" } else { "at-once-save" });
+            let path = folder.form("a.pdf");
+            let (ui, tabs, _) = folder.window(false, &[&path]);
+            fill(&ui, "Mona");
+            tabs.keep_now();
+            wait_until("a copy", || folder.copies().len() == 1);
+            if undo {
+                while ui.get_can_undo() {
+                    ui.invoke_organize_undo();
+                }
+            } else {
+                assert!(ui.invoke_save_answered(false, false));
+            }
+            settle(ui.window());
+            assert!(!ui.get_dirty());
+            // The app stops now, and there was no time to wait for.
+            tabs.stop_at_once();
+            assert!(folder.copies().is_empty(), "undo: {undo}");
+            ui.hide().unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_copy_that_failed_is_made_later_and_the_person_hears_of_it() {
+    on_ui_thread(|| {
+        let folder = Folder::new("failed");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        let own = std::fs::read_dir(folder.unsaved()).unwrap().flatten();
+        let own = own.map(|f| f.path()).find(|p| p.is_dir()).unwrap();
+        std::fs::remove_dir(&own).unwrap();
+        fill(&ui, "Mona");
+        wait_until("a word about it", || {
+            tabs.keep_now();
+            ui.get_error_text().contains("can't keep a copy")
+        });
+        assert!(ui.get_error_text().contains("a.pdf"));
+        std::fs::create_dir(&own).unwrap();
+        // The same changes again, without another edit.
+        wait_until("a copy", || {
+            tabs.keep_now();
+            folder.copies().len() == 1
+        });
+        let rest = std::fs::read_dir(&own).unwrap().flatten();
+        assert!(rest
+            .into_iter()
+            .all(|f| f.path().extension().is_some_and(|e| e != "part")));
+        ui.invoke_organize_undo();
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn a_copy_without_the_latest_changes_says_so() {
+    on_ui_thread(|| {
+        let folder = Folder::new("late");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        fill(&ui, "Mona");
+        tabs.keep_now();
+        wait_until("a copy", || folder.copies().len() == 1);
+
+        // Pages of a file with a password come in, and nobody may keep them unlocked.
+        let word: String = ('b'..='i').collect();
+        let mut other =
+            EditSession::open(sample_form::bytes(false, 0), Limits::attachment()).unwrap();
+        let lock = Protection::new(&word, "", Allowed::default()).unwrap();
+        other.protect(Some(lock)).unwrap();
+        let other = other.save_bytes(SaveMode::Compact).unwrap();
+        let session = tabs.session().unwrap();
+        let added = session
+            .borrow_mut()
+            .organize_insert_pdf_bytes(other, Some(&word), None, 1);
+        assert!(added.unwrap() > 0);
+        tabs.keep_now();
+        wait_until("a word about it", || {
+            ui.get_error_text().contains("another file with a password")
+        });
+        tabs.stop_at_once();
+        ui.hide().unwrap();
+        assert_eq!(folder.copies().len(), 1);
+
+        let (ui, tabs, _) = folder.window(false, &[]);
+        let ask = ui.global::<Recover>();
+        assert!(ask.get_late());
+        let text = ask.get_text();
+        assert!(text.contains("without the later ones"), "{text}");
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        assert_eq!(place(&ui).1, "Mona");
+        let status = ui.get_status();
+        assert!(status.contains("not the latest"), "{status}");
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn a_copy_that_cannot_be_read_is_offered_once_and_stays() {
+    on_ui_thread(|| {
+        let folder = Folder::new("unreadable");
+        let path = folder.form("a.pdf");
+        folder.stopped(&path, "Mona");
+        let copy = folder.copies().remove(0);
+        std::fs::write(&copy, b"wathaeq-unsaved from another time").unwrap();
+        let (ui, tabs, _) = folder.window(false, &[]);
+        assert!(asked(&ui));
+        click(ui.window(), "Get them back");
+        settle(ui.window());
+        let text = ui.get_error_text();
+        assert!(
+            text.contains("a.pdf") && text.contains("not deleted"),
+            "{text}"
+        );
+        tabs.finish();
+        ui.hide().unwrap();
+
+        let (ui, tabs, _) = folder.window(false, &[]);
+        assert!(!asked(&ui));
+        tabs.finish();
+        ui.hide().unwrap();
+        assert!(copy.with_extension("unreadable").exists());
     });
 }
 

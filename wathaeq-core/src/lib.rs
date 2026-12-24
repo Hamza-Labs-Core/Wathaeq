@@ -33,6 +33,7 @@ pub mod preflight;
 mod protect;
 mod reading;
 mod recovery;
+pub use recovery::RecoveryCopy;
 pub mod search;
 pub mod sign_picture;
 pub mod security;

@@ -528,10 +528,6 @@ export component ViewerWindow inherits Window {
                     ExportQuestion.answer(ExportAnswer.cancel);
                     return accept;
                 }
-                if Recover.open && e.text == Key.Escape {
-                    Recover.answer(RecoverAnswer.later);
-                    return accept;
-                }
                 if root.file-key(e) {
                     return accept;
                 }

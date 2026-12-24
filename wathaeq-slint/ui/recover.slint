@@ -7,15 +7,32 @@ export enum RecoverAnswer { get-back, drop, later }
 
 export global Recover {
     in-out property <bool> open;
-    // The only file, or the first of several.
-    in property <string> name;
+    // The files, one after the other.
+    in property <string> names;
     in property <int> count;
-    out property <string> text: self.count == 1
-        ? (Tokens.rtl
-            ? "لم تُحفظ آخر التغييرات في «\u{2068}\{self.name}\u{2069}». هل تريد استعادتها؟"
-            : "The last changes to “\u{2068}\{self.name}\u{2069}” were not saved. Get them back?")
-        : (Tokens.rtl
-            ? "لم تُحفظ آخر التغييرات في عدة ملفات (\{self.count}). هل تريد استعادتها؟"
+    // When the copy was made, for one file.
+    in property <string> when;
+    // Changes after the copy are missing in it, or in one of several.
+    in property <bool> late;
+    // Before the copies are deleted, the bar asks whether to do that.
+    in-out property <bool> sure;
+    out property <string> text: self.sure ? self.delete-text : self.count == 1 ? self.one-text : self.many-text;
+    private property <string> delete-text: Tokens.rtl
+        ? "هل تريد حذف التغييرات غير المحفوظة نهائيًا؟ \{self.names}"
+        : "Delete the unsaved changes for good? \{self.names}";
+    private property <string> one-text: Tokens.rtl
+        ? (self.late
+            ? "لم تُحفظ آخر التغييرات في «\{self.names}». توجد نسخة من \u{2068}\{self.when}\u{2069} دون ما بعدها. هل تريد استعادتها؟"
+            : "لم تُحفظ آخر التغييرات في «\{self.names}». توجد نسخة من \u{2068}\{self.when}\u{2069}. هل تريد استعادتها؟")
+        : (self.late
+            ? "The last changes to “\{self.names}” were not saved. There is a copy from \{self.when}, without the later ones. Get them back?"
+            : "The last changes to “\{self.names}” were not saved. There is a copy from \{self.when}. Get them back?");
+    private property <string> many-text: Tokens.rtl
+        ? (self.late
+            ? "لم تُحفظ آخر التغييرات في عدة ملفات (\{self.count}). توجد نسخ منها، وينقص بعضها آخر التغييرات. هل تريد استعادتها؟"
+            : "لم تُحفظ آخر التغييرات في عدة ملفات (\{self.count}). هل تريد استعادتها؟")
+        : (self.late
+            ? "The last changes to \{self.count} files were not saved. There are copies, some without the latest changes. Get them back?"
             : "The last changes to \{self.count} files were not saved. Get them back?");
     callback answer(RecoverAnswer);
     // The file that is showing was changed, saved or undone.
@@ -36,11 +53,14 @@ export component RecoverBar inherits Rectangle {
         focus-on-tab-navigation: false;
         accessible-role: groupbox;
         accessible-label: Recover.text;
-        init => { if !root.typing { back.focus-button(); } }
         // Before the button, which would only close its own tooltip.
         capture-key-pressed(e) => {
             if e.text == Key.Escape {
-                Recover.answer(RecoverAnswer.later);
+                if Recover.sure {
+                    Recover.sure = false;
+                } else {
+                    Recover.answer(RecoverAnswer.later);
+                }
                 return accept;
             }
             return reject;
@@ -74,7 +94,8 @@ export component RecoverBar inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
             }
-            back := IconLabelButton {
+            if !Recover.sure: IconLabelButton {
+                init => { if !root.typing { self.focus-button(); } }
                 primary: true;
                 enabled: root.enabled;
                 icon: EditIcons.undo;
@@ -82,13 +103,27 @@ export component RecoverBar inherits Rectangle {
                 label: Tokens.rtl ? "استعادة" : "Get them back";
                 clicked => { Recover.answer(RecoverAnswer.get-back); }
             }
-            IconLabelButton {
+            if !Recover.sure: IconLabelButton {
                 enabled: root.enabled;
                 icon: EditIcons.delete;
                 label: Tokens.rtl ? "عدم الاحتفاظ بها" : "Don't keep them";
+                clicked => { Recover.sure = true; }
+            }
+            if Recover.sure: IconLabelButton {
+                init => { if !root.typing { self.focus-button(); } }
+                primary: true;
+                icon: EditIcons.undo;
+                directional: true;
+                label: Tokens.rtl ? "رجوع" : "Back";
+                clicked => { Recover.sure = false; }
+            }
+            if Recover.sure: IconLabelButton {
+                enabled: root.enabled;
+                icon: EditIcons.delete;
+                label: Tokens.rtl ? "حذفها" : "Delete them";
                 clicked => { Recover.answer(RecoverAnswer.drop); }
             }
-            IconButton {
+            if !Recover.sure: IconButton {
                 icon: AppIcons.close;
                 text: Tokens.rtl ? "لاحقًا" : "Later";
                 clicked => { Recover.answer(RecoverAnswer.later); }

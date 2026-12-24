@@ -9,26 +9,69 @@ use super::{Held, Tab, TabSet};
 use crate::{Recover, RecoverAnswer, Session, ViewerWindow};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use wathaeq_core::{EditSession, Error, Protection};
 
+/// The extension of a copy that could not be read. It stays, and is not offered again.
+const UNREAD: &str = "unreadable";
 /// How long after a change its copy is made.
 const SOON: Duration = Duration::from_secs(5);
 /// A copy that takes long is made less often, so that at most this part of the time goes into it.
 const SHARE: u32 = 20;
+const LISTEN: Duration = Duration::from_millis(500);
+
+/// At least a second for every this many bytes, so that a large file does not wear out the disk.
+const BYTES_A_SECOND: u64 = 4 << 20;
+/// How often a copy may fail before the person hears of it. Once can be a virus scanner.
+const TELL: u32 = 2;
 
 /// The copy that belongs to a tab.
+#[derive(Default)]
 pub(super) struct Kept {
     number: u64,
-    /// What the document was when it was made.
-    state: State,
+    /// What the document was when the copy that is there was made.
+    copy: Option<State>,
+    /// What it was in the copies that are being made, the oldest first.
+    sent: VecDeque<State>,
+    /// What it was when no copy was allowed.
+    refused: Option<State>,
+    failures: u32,
+}
+
+impl Kept {
+    fn of(number: u64, copy: State) -> Self {
+        Self {
+            number,
+            copy: Some(copy),
+            ..Self::default()
+        }
+    }
+
+    /// There is nothing to do about this state.
+    fn has(&self, state: &State) -> bool {
+        match self.sent.back() {
+            Some(sent) => sent == state,
+            None => [&self.copy, &self.refused]
+                .into_iter()
+                .any(|known| known.as_ref() == Some(state)),
+        }
+    }
+}
+
+/// What became of a copy.
+enum Outcome {
+    Kept,
+    Failed,
+    /// It would need a password that is not known.
+    Refused,
 }
 
 /// The edits, and the passwords for the saved file.
@@ -55,16 +98,31 @@ pub(super) struct Store {
     jobs: Option<mpsc::Sender<Job>>,
     writer: Option<JoinHandle<()>>,
     next: Cell<u64>,
-    /// How long the last copy took, in milliseconds.
-    took: Arc<AtomicU64>,
+    /// How long to wait after the last copy, in milliseconds.
+    rest: Arc<AtomicU64>,
+    done: Arc<Mutex<Vec<(u64, Outcome)>>>,
     timer: Timer,
+    /// Runs while copies are being made, to hear what became of them.
+    listen: Timer,
+    /// The session was in use when it changed, so it is looked at right after.
+    look: Cell<bool>,
+}
+
+/// A copy that a window left.
+struct LostFile {
+    copy: PathBuf,
+    source: PathBuf,
+    /// When it was made.
+    when: String,
+    /// There were later changes that no copy could be made of.
+    late: bool,
 }
 
 /// What a window that stopped left behind. The lock keeps other windows away from it.
 struct Lost {
     folder: PathBuf,
     lock: File,
-    files: Vec<(PathBuf, PathBuf)>,
+    files: Vec<LostFile>,
 }
 
 #[derive(Default)]
@@ -100,23 +158,71 @@ fn source_of(copy: &Path) -> PathBuf {
     copy.with_extension("txt")
 }
 
+/// Its presence says that the copy lacks later changes.
+fn late_of(copy: &Path) -> PathBuf {
+    copy.with_extension("late")
+}
+
 /// Write a file so that it is whole or not there at all.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_whole(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>,
+) -> io::Result<()> {
     let part = path.with_extension("part");
-    let mut file = File::create(&part)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&part, path)
+    let done = File::create(&part).and_then(|file| {
+        let mut out = BufWriter::new(&file);
+        write(&mut out)?;
+        out.flush()?;
+        file.sync_all()
+    });
+    done.and_then(|()| fs::rename(&part, path))
+        .inspect_err(|_| {
+            // A disk that is full needs the room.
+            let _ = fs::remove_file(&part);
+        })
 }
 
 fn forget(copy: &Path) {
     // The copy first: a name alone brings nothing back.
-    let _ = fs::remove_file(copy);
-    let _ = fs::remove_file(source_of(copy));
+    for file in [copy, &late_of(copy), &source_of(copy)] {
+        let _ = fs::remove_file(file);
+    }
 }
 
-fn work(folder: &Path, jobs: &mpsc::Receiver<Job>, took: &AtomicU64) {
+fn keep(copy: &Path, session: &EditSession, lock: Option<&Protection>, source: &Path) -> Outcome {
+    let written = match session.recovery_copy(lock) {
+        Ok(bytes) => {
+            let name = source.to_string_lossy();
+            write_whole(&source_of(copy), |out| out.write_all(name.as_bytes()))
+                .and_then(|()| write_whole(copy, |out| bytes.write_to(out)))
+        }
+        Err(Error::EncryptionUnsupported(why)) => {
+            tracing::info!(%why, "no copy of the unsaved changes can be kept");
+            if copy.exists() {
+                let _ = write_whole(&late_of(copy), |_| Ok(()));
+            }
+            return Outcome::Refused;
+        }
+        Err(err) => Err(io::Error::other(err.to_string())),
+    };
+    match written {
+        Ok(()) => {
+            let _ = fs::remove_file(late_of(copy));
+            Outcome::Kept
+        }
+        Err(err) => {
+            tracing::warn!(kind = ?err.kind(), "could not keep a copy of the unsaved changes");
+            Outcome::Failed
+        }
+    }
+}
+
+fn work(
+    folder: &Path,
+    jobs: &mpsc::Receiver<Job>,
+    rest: &AtomicU64,
+    done: &Mutex<Vec<(u64, Outcome)>>,
+) {
     while let Ok(job) = jobs.recv() {
         match job {
             Job::Forget(number) => forget(&copy_of(folder, number)),
@@ -128,25 +234,17 @@ fn work(folder: &Path, jobs: &mpsc::Receiver<Job>, took: &AtomicU64) {
             } => {
                 let start = Instant::now();
                 let copy = copy_of(folder, number);
-                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    session.recovery_bytes(lock.as_deref())
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    keep(&copy, &session, lock.as_deref(), &source)
                 }));
-                let written = match made {
-                    Ok(Ok(bytes)) => {
-                        write_whole(&source_of(&copy), source.to_string_lossy().as_bytes())
-                            .and_then(|()| write_whole(&copy, &bytes))
-                    }
-                    Ok(Err(err)) => {
-                        tracing::info!(%err, "no copy of the unsaved changes can be kept");
-                        Ok(())
-                    }
-                    Err(_) => Err(io::ErrorKind::Other.into()),
-                };
-                if let Err(err) = written {
-                    tracing::warn!(kind = ?err.kind(), "could not keep a copy of the unsaved changes");
-                }
-                let time = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                took.store(time, Ordering::Relaxed);
+                let size = fs::metadata(&copy).map_or(0, |file| file.len());
+                let took = start.elapsed() * SHARE;
+                let pause = took.max(Duration::from_secs(size / BYTES_A_SECOND));
+                let pause = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX);
+                rest.store(pause, Ordering::Relaxed);
+                done.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((number, outcome.unwrap_or(Outcome::Failed)));
             }
         }
     }
@@ -163,19 +261,22 @@ impl Store {
         let lock = hold(&folder)?;
         make_private(&folder)?;
         let (jobs, todo) = mpsc::channel();
-        let took = Arc::new(AtomicU64::new(0));
-        let (at, time) = (folder.clone(), Arc::clone(&took));
+        let (rest, done) = (Arc::new(AtomicU64::new(0)), Arc::default());
+        let (at, time, tell) = (folder.clone(), Arc::clone(&rest), Arc::clone(&done));
         let writer = std::thread::Builder::new()
             .name("wathaeq-unsaved".into())
-            .spawn(move || work(&at, &todo, &time))?;
+            .spawn(move || work(&at, &todo, &time, &tell))?;
         Ok(Self {
             folder,
             lock,
             jobs: Some(jobs),
             writer: Some(writer),
             next: Cell::new(1),
-            took,
+            rest,
+            done,
             timer: Timer::default(),
+            listen: Timer::default(),
+            look: Cell::new(false),
         })
     }
 
@@ -190,7 +291,7 @@ impl Store {
     }
 
     fn pause(&self) -> Duration {
-        SOON.max(Duration::from_millis(self.took.load(Ordering::Relaxed)) * SHARE)
+        SOON.max(Duration::from_millis(self.rest.load(Ordering::Relaxed)))
     }
 
     /// Finish what is being written, and leave nothing behind when nothing is kept.
@@ -219,6 +320,17 @@ fn make_private(folder: &Path) -> io::Result<()> {
     fs::create_dir(folder)
 }
 
+/// When a copy was made, with the day unless that is today.
+fn time_of(copy: &Path) -> String {
+    let Ok(made) = fs::metadata(copy).and_then(|file| file.modified()) else {
+        return String::new();
+    };
+    let made = chrono::DateTime::<chrono::Local>::from(made);
+    let today = made.date_naive() == chrono::Local::now().date_naive();
+    let form = if today { "%H:%M" } else { "%Y-%m-%d %H:%M" };
+    made.format(form).to_string()
+}
+
 /// What windows left that are not there any more.
 fn lost_in(all: &Path) -> Vec<Lost> {
     let Ok(entries) = fs::read_dir(all) else {
@@ -227,28 +339,35 @@ fn lost_in(all: &Path) -> Vec<Lost> {
     let mut lost = Vec::new();
     for folder in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
         let Ok(lock) = hold(&folder) else { continue };
-        let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut files: Vec<LostFile> = Vec::new();
+        let mut unread = false;
         for copy in fs::read_dir(&folder).into_iter().flatten().flatten() {
             let copy = copy.path();
+            unread |= copy.extension().is_some_and(|e| e == UNREAD);
             if copy.extension().is_some_and(|e| e == "unsaved") {
                 let source = fs::read_to_string(source_of(&copy)).unwrap_or_default();
                 let source = match source.is_empty() {
                     true => PathBuf::from("Document.pdf"),
                     false => PathBuf::from(source),
                 };
-                files.push((copy, source));
+                files.push(LostFile {
+                    source,
+                    when: time_of(&copy),
+                    late: late_of(&copy).exists(),
+                    copy,
+                });
             }
         }
-        files.sort();
+        files.sort_by(|a, b| a.copy.cmp(&b.copy));
         let left = Lost {
             folder,
             lock,
             files,
         };
-        if left.files.is_empty() {
-            left.remove();
-        } else {
+        if !left.files.is_empty() {
             lost.push(left);
+        } else if !unread {
+            left.remove();
         }
     }
     lost.sort_by(|a, b| a.folder.cmp(&b.folder));
@@ -256,6 +375,16 @@ fn lost_in(all: &Path) -> Vec<Lost> {
 }
 
 impl Lost {
+    /// Delete the copies that were offered, and the folder if that is all it holds.
+    fn forget(self) {
+        for file in &self.files {
+            forget(&file.copy);
+        }
+        if fs::read_dir(&self.folder).is_ok_and(|mut rest| rest.next().is_none()) {
+            self.remove();
+        }
+    }
+
     fn remove(self) {
         let _ = fs::remove_dir_all(&self.folder);
         drop(self.lock);
@@ -295,15 +424,22 @@ impl TabSet {
     }
 
     fn ask_lost(&self, win: &ViewerWindow) {
-        let names: Vec<String> = self
-            .recovery
-            .lost
-            .borrow()
-            .iter()
-            .flat_map(|l| l.files.iter().map(|(_, source)| super::name(source)))
-            .collect();
+        let lost = self.recovery.lost.borrow();
+        let files: Vec<&LostFile> = lost.iter().flat_map(|l| &l.files).collect();
+        let names: Vec<String> = files.iter().map(|f| super::name(&f.source)).collect();
         let ui = win.global::<Recover>();
-        ui.set_name(names.first().map(String::as_str).unwrap_or_default().into());
+        ui.set_sure(false);
+        let isolated: Vec<String> = names
+            .iter()
+            .map(|name| format!("\u{2068}{name}\u{2069}"))
+            .collect();
+        ui.set_names(
+            isolated
+                .join(if win.get_rtl() { "، " } else { ", " })
+                .into(),
+        );
+        ui.set_when(files.first().map_or("", |f| f.when.as_str()).into());
+        ui.set_late(files.iter().any(|f| f.late));
         ui.set_count(i32::try_from(names.len()).unwrap_or(i32::MAX));
         ui.set_open(!names.is_empty());
     }
@@ -324,7 +460,7 @@ impl TabSet {
         match answer {
             // Asked again the next time.
             RecoverAnswer::Later => {}
-            RecoverAnswer::Drop => lost.into_iter().for_each(Lost::remove),
+            RecoverAnswer::Drop => lost.into_iter().for_each(Lost::forget),
             RecoverAnswer::GetBack => self.get_back(lost, &win),
         }
     }
@@ -333,15 +469,19 @@ impl TabSet {
         self.drop_question();
         let mut first = None;
         let mut failed = Vec::new();
+        let mut late = false;
         for left in lost {
             let mut whole = true;
-            for (copy, source) in &left.files {
-                match self.open_copy(copy, source) {
-                    Ok(i) => first = first.or(Some(i)),
+            for file in &left.files {
+                match self.open_copy(&file.copy, &file.source) {
+                    Ok(i) => {
+                        first = first.or(Some(i));
+                        late |= file.late;
+                    }
                     Err(err) => {
                         whole = false;
                         tracing::warn!(%err, "a copy of unsaved changes cannot be opened");
-                        failed.push(super::name(source));
+                        failed.push(super::name(&file.source));
                     }
                 }
             }
@@ -355,10 +495,13 @@ impl TabSet {
         }
         if first.is_some_and(|i| !self.tabs.borrow()[i].back_unsaved) {
             win.set_status(
-                if win.get_rtl() {
-                    "عادت التغييرات. احفظ الملف لتبقى."
-                } else {
-                    "The changes are back. Save the file to keep them."
+                match (late, win.get_rtl()) {
+                    (false, true) => "عادت التغييرات. احفظ الملف لتبقى.",
+                    (false, false) => "The changes are back. Save the file to keep them.",
+                    (true, true) => "عادت التغييرات إلا آخرها. احفظ الملف لتبقى.",
+                    (true, false) => {
+                        "The changes are back, but not the latest. Save the file to keep them."
+                    }
                 }
                 .into(),
             );
@@ -367,9 +510,15 @@ impl TabSet {
             let names = failed.join(if win.get_rtl() { "، " } else { ", " });
             win.set_error_text(
                 if win.get_rtl() {
-                    format!("تعذّرت استعادة التغييرات في \u{2068}{names}\u{2069}.")
+                    format!(
+                        "تعذّرت استعادة التغييرات في \u{2068}{names}\u{2069}. \
+                         لم تُحذف النسخة، لكن وثائق لن يعرضها مرة أخرى."
+                    )
                 } else {
-                    format!("The changes to \u{2068}{names}\u{2069} can't be brought back.")
+                    format!(
+                        "The changes to \u{2068}{names}\u{2069} can't be brought back. \
+                         The copy is not deleted, but Wathaeq won't offer it again."
+                    )
                 }
                 .into(),
             );
@@ -387,7 +536,10 @@ impl TabSet {
                 (self.held(source, session), state)
             }
             Err(Error::PasswordRequired) => (Held::Locked(bytes), (0, None)),
-            Err(err) => return Err(err.to_string()),
+            Err(err) => {
+                let _ = fs::rename(copy, copy.with_extension(UNREAD));
+                return Err(err.to_string());
+            }
         };
         let mut tab = Tab::new(source.to_path_buf(), held);
         tab.back_unsaved = matches!(tab.held, Held::Locked(_));
@@ -397,9 +549,17 @@ impl TabSet {
             let store = store.as_ref().ok_or("no place to keep it")?;
             let number = store.number();
             let new = copy_of(&store.folder, number);
-            let _ = fs::rename(source_of(copy), source_of(&new));
-            fs::rename(copy, &new).map_err(|e| e.to_string())?;
-            tab.kept = Some(Kept { number, state });
+            // The name is in both places until the copy has moved.
+            let _ = fs::copy(source_of(copy), source_of(&new));
+            if late_of(copy).exists() {
+                let _ = write_whole(&late_of(&new), |_| Ok(()));
+            }
+            if let Err(err) = fs::rename(copy, &new) {
+                forget(&new);
+                return Err(err.to_string());
+            }
+            forget(copy);
+            tab.kept = Some(Kept::of(number, state));
         }
         let clean = self
             .find(source)
@@ -427,8 +587,22 @@ impl TabSet {
             return;
         };
         let Some(tab) = tabs.get(i) else { return };
-        let clean = matches!(&tab.held, Held::Open(open)
-            if open.state.try_borrow().is_ok_and(|s| !s.edit.is_dirty()));
+        let in_use = matches!(&tab.held, Held::Open(open) if open.state.try_borrow().is_err());
+        if in_use {
+            // It says that it changed before it lets go. Look once it has.
+            if !store.look.replace(true) {
+                let set = Rc::downgrade(self);
+                Timer::single_shot(Duration::ZERO, move || {
+                    let Some(set) = set.upgrade() else { return };
+                    if let Some(store) = set.recovery.store.borrow().as_ref() {
+                        store.look.set(false);
+                    }
+                    set.edited();
+                });
+            }
+            return;
+        }
+        let clean = matches!(&tab.held, Held::Open(open) if !open.state.borrow().edit.is_dirty());
         if clean {
             // Saved, or undone: at once, so that nobody is asked about it later.
             self.forget_copy(tab);
@@ -439,27 +613,90 @@ impl TabSet {
             return;
         }
         let needs = match &tab.held {
-            // The session is in use right now, so look at it when the time comes.
-            Held::Open(open) => open.state.try_borrow().map_or(true, |s| {
-                tab.kept.as_ref().is_none_or(|k| k.state != state(&s))
-            }),
+            Held::Open(open) => {
+                let now = state(&open.state.borrow());
+                tab.kept.as_ref().is_none_or(|k| !k.has(&now))
+            }
             _ => false,
         };
-        if !needs || store.timer.running() {
-            return;
+        if needs && !store.timer.running() {
+            self.keep_after(store, store.pause());
         }
+    }
+
+    fn keep_after(self: &Rc<Self>, store: &Store, pause: Duration) {
         let set = Rc::downgrade(self);
-        store
-            .timer
-            .start(TimerMode::SingleShot, store.pause(), move || {
-                if let Some(set) = set.upgrade() {
-                    set.keep_now();
+        store.timer.start(TimerMode::SingleShot, pause, move || {
+            if let Some(set) = set.upgrade() {
+                set.keep_now();
+            }
+        });
+    }
+
+    /// Hear what became of the copies that were being made.
+    fn listen(self: &Rc<Self>) {
+        let store = self.recovery.store.borrow();
+        let Some(store) = store.as_ref() else { return };
+        let Ok(mut tabs) = self.tabs.try_borrow_mut() else {
+            return;
+        };
+        let done = std::mem::take(&mut *store.done.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut told = None;
+        for (number, outcome) in done {
+            // A tab that is gone does not ask.
+            let Some((tab, kept)) = tabs.iter_mut().find_map(|tab| {
+                let kept = tab.kept.as_mut().filter(|k| k.number == number)?;
+                Some((&tab.path, kept))
+            }) else {
+                continue;
+            };
+            let state = kept.sent.pop_front();
+            match outcome {
+                Outcome::Kept => {
+                    kept.copy = state;
+                    kept.refused = None;
+                    kept.failures = 0;
                 }
-            });
+                Outcome::Refused => {
+                    if kept.refused.is_none() {
+                        told = Some((super::name(tab), true));
+                    }
+                    kept.refused = state;
+                }
+                Outcome::Failed => {
+                    kept.failures += 1;
+                    if kept.failures == TELL {
+                        told = Some((super::name(tab), false));
+                    }
+                    let pause = store.pause() * (1 << kept.failures.min(6));
+                    if !store.timer.running() {
+                        self.keep_after(store, pause);
+                    }
+                }
+            }
+        }
+        let waits = |tab: &Tab| tab.kept.as_ref().is_some_and(|k| !k.sent.is_empty());
+        if !tabs.iter().any(waits) {
+            store.listen.stop();
+        }
+        drop(tabs);
+        if let (Some((name, locked)), Some(win)) = (told, self.weak.upgrade()) {
+            win.set_error_text(not_kept(&name, locked, win.get_rtl()).into());
+        }
+    }
+
+    /// The document that is showing, to change it in ways that the window has no button for.
+    #[cfg(feature = "test-probe")]
+    pub fn session(&self) -> Option<Rc<RefCell<Session>>> {
+        match &self.tabs.borrow().get(self.current.get()?)?.held {
+            Held::Open(open) => Some(Rc::clone(&open.state)),
+            _ => None,
+        }
     }
 
     /// Make a copy of every tab with changes that have none yet, and drop those not needed.
-    pub fn keep_now(&self) {
+    pub fn keep_now(self: &Rc<Self>) {
+        self.listen();
         let store = self.recovery.store.borrow();
         let Some(store) = store.as_ref() else { return };
         for tab in self.tabs.borrow_mut().iter_mut() {
@@ -474,27 +711,36 @@ impl TabSet {
                 continue;
             }
             let state = state(&session);
-            if tab.kept.as_ref().is_some_and(|k| k.state == state) {
+            if tab.kept.as_ref().is_some_and(|k| k.has(&state)) {
                 continue;
             }
-            let number = tab
-                .kept
-                .as_ref()
-                .map_or_else(|| store.number(), |k| k.number);
-            tab.kept = Some(Kept { number, state });
+            let kept = tab.kept.get_or_insert_with(|| Kept {
+                number: store.number(),
+                ..Kept::default()
+            });
+            let number = kept.number;
+            kept.sent.push_back(state);
             store.send(Job::Keep {
                 number,
                 session: Box::new(session.edit.snapshot()),
                 lock: session.lock.clone().map(Box::new),
                 source: std::path::absolute(&tab.path).unwrap_or_else(|_| tab.path.clone()),
             });
+            if !store.listen.running() {
+                let set = Rc::downgrade(self);
+                store.listen.start(TimerMode::Repeated, LISTEN, move || {
+                    if let Some(set) = set.upgrade() {
+                        set.listen();
+                    }
+                });
+            }
         }
     }
 
     /// A copy got its password, so its tab is one with unsaved changes from here on.
     pub(super) fn came_back(&self, i: usize, session: &Session) {
         if let Some(kept) = &mut self.tabs.borrow_mut()[i].kept {
-            kept.state = state(session);
+            kept.copy = Some(state(session));
         }
     }
 
@@ -511,7 +757,7 @@ impl TabSet {
 
     /// The window closed. A file that still has changes was not asked about, as when the person
     /// signs out, so its copy stays for the next time.
-    pub fn finish(&self) {
+    pub fn finish(self: &Rc<Self>) {
         self.keep_now();
         let Some(store) = self.recovery.store.take() else {
             return;
@@ -538,6 +784,28 @@ impl TabSet {
     }
 }
 
+/// Why the changes to this file would be lost if the app stopped now.
+fn not_kept(name: &str, locked: bool, rtl: bool) -> String {
+    match (locked, rtl) {
+        (true, false) => format!(
+            "“\u{2068}{name}\u{2069}” has pages of another file with a password, so Wathaeq keeps \
+             no copy of new changes. Save the file to keep them."
+        ),
+        (true, true) => format!(
+            "في «\u{2068}{name}\u{2069}» صفحات من ملف آخر محمي بكلمة مرور، فلا يحتفظ وثائق بنسخة \
+             من التغييرات الجديدة. احفظ الملف لتبقى."
+        ),
+        (false, false) => format!(
+            "Wathaeq can't keep a copy of the unsaved changes to “\u{2068}{name}\u{2069}”. Save the \
+             file, in case Wathaeq stops."
+        ),
+        (false, true) => format!(
+            "تعذّر الاحتفاظ بنسخة من التغييرات غير المحفوظة في «\u{2068}{name}\u{2069}». احفظ \
+             الملف تحسبًا لتوقف وثائق."
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,8 +823,11 @@ mod tests {
         assert!(lost_in(&all).is_empty());
         let store = Store::new(&all).unwrap();
         let copy = copy_of(&store.folder, 1);
-        write_whole(&copy, b"x").unwrap();
-        write_whole(&source_of(&copy), "/a/عقد.pdf".as_bytes()).unwrap();
+        write_whole(&copy, |out| out.write_all(b"x")).unwrap();
+        write_whole(&source_of(&copy), |out| {
+            out.write_all("/a/عقد.pdf".as_bytes())
+        })
+        .unwrap();
         assert!(lost_in(&all).is_empty(), "it is still running");
         // It stops without closing: the lock goes, the files stay.
         let Store {
@@ -565,7 +836,12 @@ mod tests {
         drop(lock);
         let lost = lost_in(&all);
         assert_eq!(lost.len(), 1);
-        assert_eq!(lost[0].files, [(copy, PathBuf::from("/a/عقد.pdf"))]);
+        let file = &lost[0].files[0];
+        assert_eq!(
+            (&file.copy, file.source.as_path()),
+            (&copy, Path::new("/a/عقد.pdf"))
+        );
+        assert!(!file.late && file.when.contains(':'));
         assert!(lost_in(&all).is_empty(), "nobody else is asked meanwhile");
         lost.into_iter().for_each(Lost::remove);
         assert!(!at.exists() && fs::read_dir(&all).unwrap().next().is_none());

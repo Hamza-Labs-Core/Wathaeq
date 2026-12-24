@@ -24,6 +24,7 @@ arboard = { workspace = true, optional = true }
 # embedding the viewer never forces a desktop backend; the standalone app turns it on.
 maktab-kit = { workspace = true, features = ["slint", "update", "settings", "help"] }
 tracing.workspace = true
+chrono.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true

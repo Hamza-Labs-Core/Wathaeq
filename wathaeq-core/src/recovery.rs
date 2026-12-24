@@ -22,6 +22,7 @@ use crate::protect::{Allowed, Protection};
 use crate::sign_picture::SignPicture;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::io::{self, Write};
 use std::sync::Arc;
 
 const HEAD: &[u8] = b"wathaeq-unsaved ";
@@ -85,6 +86,44 @@ packed!(enum SignPicture {
     2: Image { file: file, image: image, turn: turn },
 });
 
+/// Files from this size on are not copied before they are written.
+const LARGE: usize = 64 * 1024;
+
+/// A copy of unsaved changes, ready to be written. It borrows the files of its document, which
+/// can be large.
+pub struct RecoveryCopy<'a>(Vec<Cow<'a, [u8]>>);
+
+impl RecoveryCopy<'_> {
+    /// Write all of it.
+    pub fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+        self.0.iter().try_for_each(|part| out.write_all(part))
+    }
+}
+
+/// What is packed, with large files apart.
+#[derive(Default)]
+struct Plain<'a> {
+    parts: Vec<Cow<'a, [u8]>>,
+    last: Vec<u8>,
+}
+
+impl<'a> Plain<'a> {
+    fn file(&mut self, bytes: &'a [u8]) {
+        if bytes.len() < LARGE {
+            pack_slice(bytes, &mut self.last);
+            return;
+        }
+        bytes.len().pack(&mut self.last);
+        self.parts.push(Cow::Owned(std::mem::take(&mut self.last)));
+        self.parts.push(Cow::Borrowed(bytes));
+    }
+
+    fn done(mut self) -> Vec<Cow<'a, [u8]>> {
+        self.parts.push(Cow::Owned(self.last));
+        self.parts
+    }
+}
+
 impl EditSession {
     /// The document as it is now, without the steps to undo. Cheap enough to make while someone
     /// works, and then packed on another thread.
@@ -94,11 +133,16 @@ impl EditSession {
         copy
     }
 
-    /// The bytes of a copy kept in case the app stops. Whatever the document is, it is in there;
+    /// [`EditSession::recovery_copy`] in one piece.
+    pub fn recovery_bytes(&self, lock: Option<&Protection>) -> Result<Vec<u8>> {
+        Ok(self.recovery_copy(lock)?.0.concat())
+    }
+
+    /// A copy kept in case the app stops. Whatever the document is, it is in there;
     /// saving is not tried. It is locked whenever the document is: with `lock`, which comes from
     /// [`EditSession::lock_of`], or with the passwords chosen for the saved file. An error means
     /// that a password is missing, and that no copy may be kept without it.
-    pub fn recovery_bytes(&self, lock: Option<&Protection>) -> Result<Vec<u8>> {
+    pub fn recovery_copy(&self, lock: Option<&Protection>) -> Result<RecoveryCopy<'_>> {
         let refused = |why: &str| Error::EncryptionUnsupported(why.into());
         let lock = if is_locked(&self.sources[0]) {
             Some(lock.ok_or_else(|| refused("no copy without the password of the file"))?)
@@ -106,16 +150,16 @@ impl EditSession {
             self.protection()
         };
 
-        let mut plain = Vec::with_capacity(self.base_bytes.len() + 4096);
+        let mut plain = Plain::default();
         // A file whose pages were taken out again is not needed, but the others are counted.
         let mut needed = self.active_source_indices();
         needed.extend(self.current.marks.sources());
-        self.sources.len().pack(&mut plain);
+        self.sources.len().pack(&mut plain.last);
         for (i, doc) in self.sources.iter().enumerate() {
             let needed = needed.contains(&i);
-            needed.pack(&mut plain);
+            needed.pack(&mut plain.last);
             if i == 0 {
-                pack_slice(&self.base_bytes, &mut plain);
+                plain.file(&self.base_bytes);
             } else if needed {
                 let bytes: &[u8] = doc.raw_pdf().data().as_ref();
                 if is_locked(doc)
@@ -124,33 +168,36 @@ impl EditSession {
                     // Its password is not known here, and could not be kept.
                     return Err(refused("pages of another locked file are in this one"));
                 }
-                pack_slice(bytes, &mut plain);
+                plain.file(bytes);
             }
         }
         let shown = |i: usize| {
             let mut pages = self.current.pages.iter();
             pages.any(|p| matches!(p.origin, PageOrigin::Image { image_idx, .. } if image_idx == i))
         };
-        self.images.len().pack(&mut plain);
+        let last = &mut plain.last;
+        self.images.len().pack(last);
         for (i, image) in self.images.iter().enumerate() {
-            shown(i).then(|| Arc::clone(image)).pack(&mut plain);
+            shown(i).then(|| Arc::clone(image)).pack(last);
         }
-        self.current.pack(&mut plain);
-        self.next_slot_id.pack(&mut plain);
-        self.next_mark_id.pack(&mut plain);
-        self.repaired.pack(&mut plain);
-        self.protection.pack(&mut plain);
+        self.current.pack(last);
+        self.next_slot_id.pack(last);
+        self.next_mark_id.pack(last);
+        self.repaired.pack(last);
+        self.protection.pack(last);
 
-        let mut body = vec![u8::from(lock.is_some())];
+        let mut parts = vec![Cow::Owned(vec![u8::from(lock.is_some())])];
         match lock {
-            Some(lock) => body.extend(lock.seal(&plain)?),
-            None => body.append(&mut plain),
+            Some(lock) => parts.push(Cow::Owned(lock.seal(&plain.done().concat())?)),
+            None => parts.extend(plain.done()),
         }
-        let mut out = HEAD.to_vec();
-        VERSION.pack(&mut out);
-        out.extend(Sha256::digest(&body));
-        out.append(&mut body);
-        Ok(out)
+        let mut sum = Sha256::new();
+        parts.iter().for_each(|part| sum.update(part));
+        let mut head = HEAD.to_vec();
+        VERSION.pack(&mut head);
+        head.extend(sum.finalize());
+        parts.insert(0, Cow::Owned(head));
+        Ok(RecoveryCopy(parts))
     }
 
     /// The document of [`EditSession::recovery_bytes`], with changes that are not saved.

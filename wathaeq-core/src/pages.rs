@@ -1532,7 +1532,8 @@ pub struct EditablePageSummary {
 /// organization, overlays, non-destructive Undo/Redo, and Incremental or Compact/GC saving.
 pub struct EditSession {
     pub(crate) sources: Vec<Arc<Document>>,
-    pub(crate) base_bytes: Vec<u8>,
+    /// Shared, because it can be large and copies of a session are made while someone works.
+    pub(crate) base_bytes: Arc<Vec<u8>>,
     pub(crate) images: Vec<Arc<crate::image_io::DecodedImage>>,
     pub(crate) limits: Limits,
     pub(crate) current: DocumentPatch,
@@ -1599,7 +1600,7 @@ impl EditSession {
         let existing_labels = read_page_labels(&doc);
         Self {
             sources: vec![doc],
-            base_bytes,
+            base_bytes: Arc::new(base_bytes),
             images: Vec::new(),
             limits,
             current: DocumentPatch {
@@ -1632,7 +1633,7 @@ impl EditSession {
         current.marks = marks;
         Self {
             sources: self.sources.clone(),
-            base_bytes: self.base_bytes.clone(),
+            base_bytes: Arc::clone(&self.base_bytes),
             images: self.images.clone(),
             limits: self.limits,
             current,
@@ -3767,7 +3768,7 @@ impl EditSession {
 
         if updates.is_empty() {
             // No modifications at all — return verbatim bytes!
-            return Ok(self.base_bytes.clone());
+            return Ok(self.base_bytes.to_vec());
         }
 
         let mut obj_gens = base_info.obj_gens;

@@ -1186,7 +1186,7 @@ impl EditSession {
             ));
         }
         if source == 0 {
-            self.base_bytes = bytes;
+            self.base_bytes = Arc::new(bytes);
         }
         self.sources[source] = rebuilt;
         self.repaired = true;
@@ -1504,7 +1504,7 @@ impl EditSession {
             }
             view.sources[source] = Arc::new(patched);
             if source == 0 {
-                view.base_bytes = bytes;
+                view.base_bytes = Arc::new(bytes);
             }
         }
         Ok(view)
@@ -1528,7 +1528,7 @@ impl EditSession {
 
     /// The saved file when marks are the only change: the original plus one revision.
     pub(crate) fn marks_only_bytes(&self, view: &EditSession) -> Option<Vec<u8>> {
-        self.pages_untouched().then(|| view.base_bytes.clone())
+        self.pages_untouched().then(|| view.base_bytes.to_vec())
     }
 }
 
