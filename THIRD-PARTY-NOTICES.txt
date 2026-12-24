@@ -7,9 +7,7 @@ It includes the parts listed below, each under its own license.
 Slint, which draws the window, is used under the Slint Royalty-free Desktop,
 Mobile, and Web Applications License 2.0.
 
-The other libraries are listed with their versions in Cargo.lock of the source
-code (https://github.com/Hamza-Labs-Core/Wathaeq). They are used under
-permissive licenses (MIT, Apache-2.0, BSD and similar) or the MPL-2.0.
+The licenses of the other libraries are in LIBRARY-LICENSES.txt.
 
 
 ------------------------------------------------------------------------------
