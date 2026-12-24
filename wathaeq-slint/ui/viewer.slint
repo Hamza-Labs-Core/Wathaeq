@@ -21,6 +21,7 @@ import { FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
 import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
+import { TypeField, Writing } from "writing.slint";
 import { RecentList } from "recent.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
@@ -605,7 +606,10 @@ export component WathaeqViewer inherits Rectangle {
         root.rtl-changed(root.rtl);
     }
     changed rotation => {
+        let typing = Writing.open;
         root.rotate-changed(root.rotation);
+        // The field with the keyboard is gone.
+        if typing && !Writing.open { keys.focus(); }
     }
     changed invert-paper => {
         root.invert-changed(root.invert-paper);
@@ -627,6 +631,9 @@ export component WathaeqViewer inherits Rectangle {
 
     // The pages can change from here on, so a name being written goes to its title first.
     function organize() {
+        // Words that can't go onto their page yet keep the page where it is.
+        Writing.finish(false);
+        if Writing.open { return; }
         Bookmarks.settle(true);
         root.organize-mode = true;
     }
@@ -751,6 +758,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "underline" { root.mark(2); }
         else if id == "strike" { root.mark(3); }
         else if id == "note" { root.mark(4); }
+        else if id == "text" { root.type-here(); }
         else if id == "sign" { root.sign(); }
         else if id == "security" { root.security-popover-open = !root.security-popover-open; }
         else if id == "password" { root.security-popover-open = false; Protecting.start(); }
@@ -762,9 +770,9 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "save" { root.organize-save(root.save-compact, root.allow-decrypt-save); }
         else if id == "undo" { root.organize-undo(); }
         else if id == "redo" { root.organize-redo(); }
-        else if id == "inspector" { root.organize(); root.inspector-open = !root.inspector-open; }
-        else if id == "page-numbers" { root.organize(); root.inspector-open = true; Numbering.wanted = 1; }
-        else if id == "split" { root.organize(); root.inspector-open = true; Splitting.wanted = 1; }
+        else if id == "inspector" { root.organize(); if root.organize-mode { root.inspector-open = !root.inspector-open; } }
+        else if id == "page-numbers" { root.organize(); if root.organize-mode { root.inspector-open = true; Numbering.wanted = 1; } }
+        else if id == "split" { root.organize(); if root.organize-mode { root.inspector-open = true; Splitting.wanted = 1; } }
         else if id == "save-mode" { root.save-compact = !root.save-compact; }
         else if id == "insert-blank" { root.organize-insert-blank(); }
         else if id == "delete-pages" { root.organize-delete(); }
@@ -862,9 +870,21 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
+    // Type on this page, in the middle of what is shown of it.
+    function type-here() {
+        if !Markup.available || root.pages == 0 || root.update-installing || root.organize-mode { return; }
+        Markup.open = true;
+        Markup.tool = 0;
+        let page = max(0, min(root.pages - 1, root.current-page - 1));
+        Writing.begin(page, -1, root.middle-of(page));
+    }
+
     // Choose what to black out in a copy.
     function redact() {
         if root.pages == 0 || root.update-installing { return; }
+        // Typed words go onto the page first, so that a mark can cover them.
+        Writing.finish(false);
+        if Writing.open { return; }
         root.organize-mode = false;
         Signing.open = false;
         Redacting.start();
@@ -882,14 +902,19 @@ export component WathaeqViewer inherits Rectangle {
         }
     }
 
-    // Put the signature in the middle of what is seen of the current page.
-    function add-signature() {
-        let page = max(0, min(root.pages - 1, root.current-page - 1));
+    // The middle of what is seen of a page, from its top.
+    function middle-of(page: int) -> float {
         let top = root.single-page-mode ? 0px : root.page-top(page);
         let tall = root.page-height(page) * root.scale * 1px;
         let from = max(0px, -book.content-y - top);
         let to = min(tall, -book.content-y - top + book.height);
-        Signing.add(page, (from + max(from, to)) / 2 / 1px / root.scale);
+        return (from + max(from, to)) / 2 / 1px / root.scale;
+    }
+
+    // Put the signature in the middle of what is seen of the current page.
+    function add-signature() {
+        let page = max(0, min(root.pages - 1, root.current-page - 1));
+        Signing.add(page, root.middle-of(page));
     }
 
     function step-rotation(ccw: bool) {
@@ -1674,6 +1699,7 @@ export component WathaeqViewer inherits Rectangle {
             undo => { root.organize-undo(); }
             redo => { root.organize-redo(); }
             signing: Signing.open;
+            text-selected: Signing.placed && Signing.text;
             sign => { root.sign(); }
             redact => { root.redact(); }
         }
@@ -1941,7 +1967,7 @@ export component WathaeqViewer inherits Rectangle {
                                     self.down-y = self.mouse-y;
                                     self.extending = e.modifiers.shift && !self.marking;
                                     root.current-page = page-idx + 1;
-                                    self.boxing = self.marking && Markup.tool != 4
+                                    self.boxing = self.marking && Markup.tool != 4 && Markup.tool != 6
                                         && !Markup.on-text(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale);
                                     root.select(page-idx, self.mouse-x / 1px / root.scale, self.mouse-y / 1px / root.scale, self.extending);
                                 } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging {
@@ -1949,6 +1975,9 @@ export component WathaeqViewer inherits Rectangle {
                                     if self.marking {
                                         if Markup.tool == 4 {
                                             Markup.place-note(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
+                                        } else if Markup.tool == 6 {
+                                            Markup.tool = 0;
+                                            Writing.begin(page-idx, max(0, self.mouse-x / 1px / root.scale), max(0, self.mouse-y / 1px / root.scale));
                                         } else if self.boxing {
                                             self.boxing = false;
                                             if Markup.tool == 5 {
@@ -1978,7 +2007,7 @@ export component WathaeqViewer inherits Rectangle {
                                 }
                             }
                             moved => {
-                                if self.dragging && !self.boxing && !(self.marking && Markup.tool == 4) {
+                                if self.dragging && !self.boxing && !(self.marking && (Markup.tool == 4 || Markup.tool == 6)) {
                                     if self.mouse-y >= 0 && self.mouse-y <= self.height
                                         && (!PageLayout.two || (self.mouse-x >= 0 && self.mouse-x <= self.width))
                                     {
@@ -2040,7 +2069,16 @@ export component WathaeqViewer inherits Rectangle {
                             }
                         }
 
-                        if Signing.placed && Signing.page == page-idx: SignFrame {
+                        if Writing.open && Writing.page == page-idx: TypeField {
+                            rtl: root.rtl;
+                            enabled: !root.update-installing;
+                            night: root.invert-paper || PageView.active > 0;
+                            scale: root.scale;
+                            tall: parent.height;
+                            done => { keys.focus(); }
+                        }
+
+                        if Signing.placed && !Writing.open && Signing.page == page-idx: SignFrame {
                             width: 100%;
                             height: 100%;
                             rtl: root.rtl;

@@ -33,6 +33,7 @@ mod selection;
 mod shared;
 mod sign;
 mod tabs;
+mod writing;
 pub use data::data_folder;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
@@ -2059,6 +2060,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     (
+        "text",
+        "Type text on this page",
+        "كتابة نص على هذه الصفحة",
+        "",
+        false,
+    ),
+    (
         "sign",
         "Sign with a picture of your signature",
         "التوقيع بصورة توقيعك",
@@ -3621,6 +3629,11 @@ fn bind_session(
         let marks = Rc::clone(&marks);
         let weak = win.as_weak();
         win.on_rotate_changed(move |rot| {
+            // Typed words go onto the page as it was turned until now.
+            let from = i32::from(state.borrow().options.rotation);
+            if let Some(w) = weak.upgrade() {
+                w.global::<Writing>().invoke_finish(false);
+            }
             if let Ok(mut q) = queue.lock() {
                 q.reqs.clear_all();
             }
@@ -3632,6 +3645,8 @@ fn bind_session(
                 w.set_partial_notice(false);
                 forms::sync(&w, &mut s);
                 sign::sync(&w, &s);
+                drop(s);
+                w.global::<Writing>().invoke_turned(from);
             }
             for i in 0..versions.row_count() {
                 if let Some(v) = versions.row_data(i) {
@@ -3780,8 +3795,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_rotate(deg);
@@ -3805,8 +3820,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.edit.rotate_pages(&[idx.max(0) as usize], deg);
@@ -3830,8 +3845,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_move(delta);
@@ -3855,8 +3870,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_drag_move(from.max(0) as usize, to.max(0) as usize);
@@ -3880,8 +3895,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_delete();
@@ -3905,8 +3920,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let p = idx.max(0) as usize;
@@ -3931,8 +3946,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_insert_blank();
@@ -3959,8 +3974,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) || paths.is_empty() {
                 return;
             }
-            if at >= 0 {
-                bookmarks::settle(&w);
+            if at >= 0 && !writing::make_way(&w) {
+                return;
             }
             let mut s = state.borrow_mut();
             let rtl_now = w.get_rtl();
@@ -4055,8 +4070,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let at = s.edit.page_count();
@@ -4086,8 +4101,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_crop_margins(margin_pt);
@@ -4111,8 +4126,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_crop_rect(left, top, right, bottom);
@@ -4136,8 +4151,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_set_labels(style_idx, prefix.to_string());
@@ -4164,6 +4179,9 @@ fn bind_session(
             }
             // Words still in the comment editor are the newest change.
             if let Some(w) = weak.upgrade() {
+                if writing::is_stuck(&w) {
+                    return;
+                }
                 w.invoke_finish_typing();
             }
             let mut s = state.borrow_mut();
@@ -4185,6 +4203,9 @@ fn bind_session(
             }
             // Words still in the comment editor are the newest change.
             if let Some(w) = weak.upgrade() {
+                if writing::is_stuck(&w) {
+                    return;
+                }
                 w.invoke_finish_typing();
             }
             let mut s = state.borrow_mut();
@@ -4204,8 +4225,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_apply_watermark(text.to_string(), opacity, angle, behind, tile);
@@ -4242,8 +4263,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_apply_bates(prefix.to_string(), start.max(1) as u64);
@@ -4280,8 +4301,8 @@ fn bind_session(
             if installing.load(Ordering::SeqCst) {
                 return;
             }
-            if let Some(w) = weak.upgrade() {
-                bookmarks::settle(&w);
+            if weak.upgrade().is_some_and(|w| !writing::make_way(&w)) {
+                return;
             }
             let mut s = state.borrow_mut();
             let res = s.organize_strip_overlays();
@@ -4405,6 +4426,10 @@ fn bind_session(
                 return;
             }
             if let Some(w) = weak.upgrade() {
+                // The pictures would lack these words.
+                if writing::is_stuck(&w) {
+                    return;
+                }
                 w.invoke_finish_typing();
             }
             let format = match fmt {

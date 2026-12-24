@@ -10,6 +10,7 @@ import {
 import { Across, Answers } from "across.slint";
 import { RedactIcons, Redacting } from "redact.slint";
 import { KeptEdit, Typing } from "typing.slint";
+import { Writing } from "writing.slint";
 
 export struct MarkCard {
     id: int,
@@ -27,6 +28,8 @@ export struct MarkCard {
     day: string,
     can-recolor: bool,
     can-edit: bool,
+    // Its words are changed where they are on the page.
+    on-page: bool,
     can-delete: bool,
     can-answer: bool,
     // It answers the comment above it.
@@ -48,7 +51,7 @@ export global Markup {
     in property <bool> available: false;
     // The bar and the list are showing.
     in-out property <bool> open: false;
-    // 0 none, 1 highlight, 2 underline, 3 strike, 4 note, 5 black out
+    // 0 none, 1 highlight, 2 underline, 3 strike, 4 note, 5 black out, 6 text on the page
     in-out property <int> tool: 0;
     in-out property <int> last-tool: 1;
     // Colour position chosen for each tool.
@@ -149,6 +152,12 @@ global MarkIcons {
     }
 }
 
+// A letter, and whether it gets larger or smaller.
+global SizeIcons {
+    out property <IconShape> larger: { path: "M2.5 16 L7 5 L11.5 16 M4.2 12 H9.8 M15 4.5 V10.5 M12 7.5 H18" };
+    out property <IconShape> smaller: { path: "M2.5 16 L7 5 L11.5 16 M4.2 12 H9.8 M12 7.5 H18" };
+}
+
 export component HighlightButton inherits IconButton {
     in property <bool> rtl;
     icon: MarkIcons.highlight;
@@ -225,6 +234,10 @@ export component MarkupBar inherits Rectangle {
     in property <bool> can-undo;
     in property <bool> can-redo;
     in property <bool> signing;
+    // Text on the page is selected.
+    in property <bool> text-selected;
+    private property <bool> typing: Writing.open || Markup.tool == 6
+        || (Markup.tool == 0 && (root.text-selected || Markup.last-tool == 6));
     callback undo();
     callback redo();
     callback sign();
@@ -251,6 +264,13 @@ export component MarkupBar inherits Rectangle {
                 clicked => { Markup.press(kind); }
             }
             IconButton {
+                icon: InsertIcons.text-box;
+                text: root.rtl ? "كتابة نص" : "Type text";
+                enabled: root.enabled;
+                checked: Markup.tool == 6;
+                clicked => { Markup.press(6); }
+            }
+            IconButton {
                 icon: AppIcons.sign;
                 text: Markup.kind-name(7, root.rtl);
                 enabled: root.enabled;
@@ -268,7 +288,48 @@ export component MarkupBar inherits Rectangle {
             }
         }
         Rectangle { width: 1px; background: Tokens.border-card; }
-        Across {
+        if root.typing: Across {
+            spacing: 2px;
+            accessible-role: groupbox;
+            accessible-label: root.rtl ? "لون النص" : "Text color";
+            for ink[i] in Writing.inks: ColorDot {
+                ink: ink;
+                name: Writing.ink-name(i, root.rtl);
+                enabled: root.enabled;
+                chosen: Writing.ink == i;
+                clicked => {
+                    Writing.ink = i;
+                    Writing.restyle();
+                }
+            }
+        }
+        if root.typing: Across {
+            spacing: 4px;
+            accessible-role: groupbox;
+            accessible-label: root.rtl ? "حجم النص" : "Text size";
+            IconButton {
+                icon: SizeIcons.smaller;
+                text: root.rtl ? "نص أصغر" : "Smaller text";
+                enabled: root.enabled && Writing.size > 4;
+                clicked => { Writing.resize(false); }
+            }
+            Text {
+                width: 34px;
+                text: round(Writing.size * 10) / 10;
+                font-size: 12px;
+                color: Tokens.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-label: (root.rtl ? "حجم النص " : "Text size ") + self.text;
+            }
+            IconButton {
+                icon: SizeIcons.larger;
+                text: root.rtl ? "نص أكبر" : "Larger text";
+                enabled: root.enabled && Writing.size < 144;
+                clicked => { Writing.resize(true); }
+            }
+        }
+        if !root.typing: Across {
             spacing: 2px;
             accessible-role: groupbox;
             accessible-label: root.rtl ? "اللون" : "Color";
@@ -567,6 +628,26 @@ export component CommentsPanel inherits Rectangle {
                     clicked => { Markup.recolor(Markup.selected, i); }
                 }
             }
+            if root.card.on-page && !Markup.replying: Across {
+                height: 28px;
+                spacing: 6px;
+                Text {
+                    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                    horizontal-stretch: 1;
+                    text: root.card.text;
+                    font-size: 13px;
+                    color: Tokens.ink;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+                IconButton {
+                    icon: EditIcons.edit;
+                    text: root.rtl ? "تعديل النص على الصفحة" : "Edit the text on the page";
+                    enabled: root.enabled;
+                    clicked => { Writing.edit(); }
+                }
+            }
             if root.card.can-edit || Markup.replying: box := TextEdit {
                 horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 height: 92px;
@@ -634,7 +715,7 @@ export component CommentsPanel inherits Rectangle {
                     }
                 }
             }
-            if !Markup.replying && (!root.card.can-edit || !root.card.can-delete): Text {
+            if !Markup.replying && ((!root.card.can-edit && !root.card.on-page) || !root.card.can-delete): Text {
                 horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                 text: !root.card.can-delete
                     ? (root.rtl ? "هذا التعليق مقفل." : "This comment is locked.")

@@ -99,7 +99,7 @@ class Windows:
             self.key(ord(c.upper()))
             time.sleep(0.03)
 
-    KEYS = {"Return": 0x0D, "F1": 0x70, "Escape": 0x1B}
+    KEYS = {"Return": 0x0D, "F1": 0x70, "Escape": 0x1B, "Down": 0x28}
 
     def named(self, name):
         self.key(self.KEYS[name])
@@ -164,7 +164,7 @@ class Mac:
             self.key(self.CODES[c])
             time.sleep(0.03)
 
-    KEYS = {"Return": 36, "F1": 122, "Escape": 53}
+    KEYS = {"Return": 36, "F1": 122, "Escape": 53, "Down": 125}
 
     def named(self, name):
         self.key(self.KEYS[name])
@@ -200,7 +200,36 @@ class Linux:
         self.run("type", "--delay", 30, text)
 
     def named(self, name):
+        if name != "F1":
+            self.run("key", name)
+            return
+        # What the X server hands out for this key, in case no window opens.
+        heard = subprocess.Popen(["stdbuf", "-oL", "xinput", "test-xi2", "--root"], stdout=subprocess.PIPE, text=True)
+        time.sleep(0.5)
         self.run("key", name)
+        time.sleep(0.5)
+        heard.kill()
+        self.heard = heard.communicate()[0]
+
+    def why(self, before, shot, click):
+        """Is it the key or the window? The button in the title bar opens the same window."""
+        print("note: the key was", self.heard)
+        tree = subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True).stdout
+        print("note: the windows after the key are", tree)
+        self.move(636, 60)
+        self.button(True)
+        self.button(False)
+        time.sleep(3)
+        opened = different(before, shot("f5-help-button")) > 20000
+        print("note: the button", "opens it" if opened else "does not open it either")
+        if opened:
+            self.named("Escape")
+            time.sleep(1)
+        click()
+        self.press("f")
+        time.sleep(0.5)
+        self.write("ab")
+        time.sleep(0.5)
 
     def shot(self, file):
         subprocess.run(["import", "-window", "root", str(file)], check=True)
@@ -322,7 +351,10 @@ def field(view, click, shot):
     before = shot("f4-before-help")
     view.named("F1")
     time.sleep(3)
-    check("the help window opens", different(before, shot("f5-help")) > 20000)
+    opened = different(before, shot("f5-help")) > 20000
+    check("the help window opens", opened)
+    if not opened and sys.platform == "linux":
+        view.why(before, shot, click)
     view.named("Escape")
     time.sleep(2)
     check("the help window closes", different(before, shot("f6-after-help")) < 5000)
@@ -377,7 +409,7 @@ def main():
 
         def click():
             """Give the window the keyboard, at a place where nothing happens."""
-            view.move(250, 620)
+            view.move(210, 620)
             view.button(True)
             view.button(False)
             time.sleep(0.5)
@@ -395,6 +427,9 @@ def main():
             time.sleep(1)
             view.write("organize mode")
             time.sleep(1)
+            # The first line looks for the words in the document. The command is below it.
+            view.named("Down")
+            time.sleep(0.3)
             shot("3-command")
             view.named("Return")
             time.sleep(2)
@@ -407,8 +442,10 @@ def main():
         x, y = 300, 390
         drag.to(x, y)
         place = line(before, shot("5-over-the-grid"))
-        check("a line shows where the files go", place is not None)
-        start, top = place or (x, y)
+        check("a line shows where the files go", place is not None, "see 4-page-grid.png and 5-over-the-grid.png")
+        if place is None:
+            return
+        start, top = place
         check("the line is beside the pointer", abs(start - x) <= STEP / 2 + 6, f"{start}, not {x}")
         # To the line in front of the first page, and then to the next one.
         for _ in range(4):
@@ -426,10 +463,10 @@ def main():
         drag.drop()
 
         def second(picture):
-            """The picture on the second page card, without its border."""
+            """The picture on the second page card, without its border, its box and its buttons."""
             scale = picture.width / SCREEN
             left = start + STEP + 22
-            return picture.crop([int(v * scale) for v in (left, top + 20, left + 130, top + 190)])
+            return picture.crop([int(v * scale) for v in (left, top + 40, left + 130, top + 170)])
 
         dropped = shot("8-dropped")
         check("the first drop puts another page on the second card", different(second(before), second(dropped)) > 20)

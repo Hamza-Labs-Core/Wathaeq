@@ -7,7 +7,10 @@ use maktab_kit::drops::Drag;
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
-use wathaeq_slint::{CloseQuestion, Dropping, Markup, Protecting, RecentFiles, TabSet, Tabs, ViewerWindow};
+use wathaeq_core::{EditSession, Limits};
+use wathaeq_slint::{
+    CloseQuestion, Dropping, Markup, Protecting, RecentFiles, TabSet, Tabs, ViewerWindow, Writing,
+};
 #[cfg(feature = "winit")]
 use wathaeq_slint::Typing;
 
@@ -248,6 +251,48 @@ fn files_dropped_behind_a_question_are_left_alone() {
         tabs.drag(Drag::Dropped(vec![new], there));
         assert_eq!(words(&ui), ["one", "new", "two"]);
         assert!(ui.get_inline_edit_dirty());
+    });
+}
+
+/// Words that are being typed on a page go there before the pages change under them.
+#[test]
+fn dropped_files_wait_for_the_words_being_typed_on_a_page() {
+    on_ui_thread(|| {
+        let folder = Folder::new("typed");
+        let (ui, tabs, saved, _) = common::tabbed(false);
+        tabs.open(folder.pdf("Book.pdf", &["one", "two"]));
+        ui.global::<Markup>().set_open(true);
+        settle(ui.window());
+        let new = folder.pdf("new.pdf", &["new"]);
+        let typing = ui.global::<Writing>();
+        typing.invoke_begin(0, 50., 100.);
+        // The font lacks this letter, so the words can't leave the field yet.
+        typing.set_draft("Kept 漢".into());
+        tabs.add_files(vec![new.clone()], "", Some(0));
+        assert_eq!(ui.get_pages(), 2);
+        assert!(ui.get_error_text().contains("漢"));
+        assert!(typing.get_open() && typing.get_draft() == "Kept 漢");
+        // The file is not opened over them either.
+        tabs.drag(Drag::Dropped(vec![new.clone()], None));
+        assert_eq!(titles(&ui), ["Book.pdf"]);
+        assert!(typing.get_open() && typing.get_draft() == "Kept 漢");
+        // The merge list changes no page.
+        tabs.add_files(vec![new.clone()], "", None);
+        assert_eq!(ui.get_merge_sources().row_count(), 1);
+        assert!(typing.get_open());
+
+        typing.set_draft("Kept".into());
+        tabs.add_files(vec![new], "", Some(0));
+        assert_eq!(ui.get_error_text(), "");
+        assert!(!typing.get_open());
+        ui.invoke_organize_save(false, false);
+        let file = saved.borrow()[0].1.clone();
+        let edit = EditSession::open(file, Limits::standalone()).unwrap();
+        assert_eq!(edit.page_count(), 3);
+        let marks = edit.marks().0;
+        assert_eq!(marks.len(), 1);
+        // On the page they were typed on, which is the second one now.
+        assert_eq!((marks[0].text.as_str(), marks[0].page), ("Kept", 1));
     });
 }
 

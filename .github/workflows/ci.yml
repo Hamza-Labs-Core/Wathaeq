@@ -52,7 +52,7 @@ jobs:
                 pyobjc-framework-Quartz==13.1 pyobjc-framework-ApplicationServices==13.1
               "$RUNNER_TEMP/drag-python/bin/python" .github/drag/drag.py "target/release/wathaeq" "$RUNNER_TEMP/drag" ;;
             Linux)
-              sudo apt-get install -y xvfb openbox xdotool imagemagick dbus python3-pil python3-gi gir1.2-gtk-3.0 \
+              sudo apt-get install -y xvfb openbox xdotool xinput x11-utils imagemagick dbus python3-pil python3-gi gir1.2-gtk-3.0 \
                 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
               env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" bash -c '
                 openbox & sleep 2
@@ -79,7 +79,7 @@ jobs:
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           WATHAEQ_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --test marks --test forms --test sign --test protect --test layout --test tabs --test recover --test recent --test parts --test shared --test selection --test bookmarks --test places --test redact --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
+        run: cargo test --release --locked -j 2 -p wathaeq-slint --test screenshots --test agreements --test close --test export --test marks --test forms --test sign --test writing --test protect --test layout --test tabs --test recover --test parts --test shared --test selection --test bookmarks --test recent --test places --test redact --no-fail-fast --features slint/renderer-software,test-probe screenshots -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: runner.os == 'Linux'
         with:

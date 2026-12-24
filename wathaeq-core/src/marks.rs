@@ -25,6 +25,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 mod threads;
+mod typed;
+pub use typed::{fonts_read, measure_text, typed_text, untypable_letters, TEXT_SIZES};
 pub use threads::ReviewState;
 use threads::{taken_along, Decision, Link, Threads};
 
@@ -50,7 +52,7 @@ pub enum MarkKind {
     StrikeOut,
     /// A note pinned to a place on the page.
     Note,
-    /// Text typed straight onto the page by another app.
+    /// Text typed straight onto the page.
     TextBox,
     /// A picture of a signature that this app put there.
     Signature,
@@ -132,6 +134,8 @@ pub struct Mark {
     pub can_delete: bool,
     /// The mark can be moved and resized.
     pub can_move: bool,
+    /// Height of the letters in points, for text typed with this app.
+    pub size: Option<f32>,
     /// The first comment of the thread, when this is a reply.
     pub answers: Option<MarkId>,
     /// What was decided about it last, and by whom.
@@ -195,6 +199,8 @@ struct Added {
     mark: NewMark,
     /// What a signature looks like.
     art: Option<Arc<SignPicture>>,
+    /// Height of the letters of typed text.
+    typed: Option<f32>,
     /// The comment this is a reply to, or a decision about.
     answers: Option<MarkRef>,
     state: Option<ReviewState>,
@@ -202,8 +208,10 @@ struct Added {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Change {
-    /// The new place of a signature.
+    /// The new place of a signature or of typed text.
     quad: Option<Quad>,
+    /// The new height of the letters of typed text.
+    typed: Option<f32>,
     color: Option<[u8; 3]>,
     text: Option<String>,
     date: String,
@@ -248,8 +256,8 @@ packed!(struct NewMark { kind, quads, color, text, author, date });
 packed!(enum ReviewState {
     0: None {}, 1: Accepted {}, 2: Rejected {}, 3: Cancelled {}, 4: Completed {},
 });
-packed!(struct Added { id, source, page, mark, art, answers, state });
-packed!(struct Change { quad, color, text, date, deleted });
+packed!(struct Added { id, source, page, mark, art, typed since 3, answers, state });
+packed!(struct Change { quad, typed since 3, color, text, date, deleted });
 packed!(struct Marks { added, changed, entries });
 
 /// An annotation read from a source page.
@@ -266,6 +274,8 @@ struct Existing {
     author: String,
     date: String,
     flags: i64,
+    /// Height of the letters, when this app typed them.
+    typed: Option<f32>,
 }
 
 impl Document {
@@ -537,9 +547,16 @@ fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
         } else {
             kind
         };
-        let quads = read_quads(&dict, kind);
+        let mut quads = read_quads(&dict, kind);
         if quads.is_empty() {
             continue;
+        }
+        let mut color = read_color(&dict);
+        let mut typed = None;
+        if kind == MarkKind::TextBox {
+            if let Some((size, ink, quad)) = typed::read(&dict, limits) {
+                (typed, color, quads) = (Some(size), Some(ink), vec![quad]);
+            }
         }
         out.push(Existing {
             index,
@@ -549,11 +566,12 @@ fn read_page(doc: &Document, page: usize) -> (Vec<Existing>, Vec<Decision>) {
                 .is_some_and(|n| n.as_ref() == b"Group"),
             kind,
             quads,
-            color: read_color(&dict),
+            color,
             text: read_text(&dict, b"Contents", limits),
             author: read_text(&dict, b"T", limits),
             date: read_text(&dict, b"M", limits),
             flags,
+            typed,
         });
     }
     (out, decisions)
@@ -831,6 +849,7 @@ fn apply_to_source(
     let mut builder = PdfBuilder::try_with_start_after(info.max_obj_id)?;
     let mut updates: BTreeMap<u32, PdfVal> = BTreeMap::new();
     let mut gens: HashMap<u32, u16> = info.obj_gens.clone();
+    let mut writer = typed::Writer::default();
     let pages: BTreeSet<usize> = marks
         .added
         .iter()
@@ -898,17 +917,31 @@ fn apply_to_source(
                 deleted.insert(index);
                 continue;
             }
-            if let Some(text) = &change.text {
+            if let Some(size) = change.typed {
+                // All of its look is written anew.
+                let mark = NewMark {
+                    kind: MarkKind::TextBox,
+                    quads: change.quad.into_iter().collect(),
+                    color: change.color.unwrap_or_default(),
+                    text: change.text.clone().unwrap_or_default(),
+                    author: String::new(),
+                    date: String::new(),
+                };
+                if mark.quads.is_empty() {
+                    return Err(Error::InvalidPdf("typed text without a place".into()));
+                }
+                writer.show(&mut dict, &mark, size, &mut builder)?;
+            } else if let Some(text) = &change.text {
                 dict.dict_set(b"Contents", PdfVal::text_str(text));
                 // The formatted twin would otherwise still show the old words.
                 dict.dict_remove(b"RC");
             }
-            if let Some(quad) = change.quad {
+            if let Some(quad) = change.quad.filter(|_| change.typed.is_none()) {
                 // The picture is fitted to its box, so the box is all that changes.
                 let r = quads_bounds(&[quad]);
                 dict.dict_set(b"Rect", PdfVal::rect(r[0], r[1], r[2], r[3]));
             }
-            if let Some(color) = change.color {
+            if let Some(color) = change.color.filter(|_| change.typed.is_none()) {
                 let Some(old) = read_existing(doc, page).into_iter().find(|e| e.index == index)
                 else {
                     return Err(Error::InvalidPdf("comment cannot be read".into()));
@@ -969,6 +1002,10 @@ fn apply_to_source(
             }
             let name = format!("wathaeq-{}-{}", added.mark.date, added.id);
             let dict = match &added.art {
+                _ if added.typed.is_some() => {
+                    let size = added.typed.unwrap_or_default();
+                    writer.annotation(&added.mark, size, added.id, page_ref, &mut builder)?
+                }
                 Some(art) => {
                     let name = format!("{SIGNATURE_NAME}{}-{}", added.mark.date, added.id);
                     signature_annotation(&added.mark, art, &name, page_ref, &mut builder)?
@@ -987,6 +1024,7 @@ fn apply_to_source(
         }
         updates.insert(page_ref.0, dict);
     }
+    writer.finish(&mut builder)?;
     crate::forms::write_entries(
         doc,
         source,
@@ -1095,11 +1133,14 @@ impl EditSession {
                 text: change.and_then(|c| c.text.clone()).unwrap_or_else(|| e.text.clone()),
                 author: e.author.clone(),
                 date: change.map_or_else(|| e.date.clone(), |c| c.date.clone()),
-                can_recolor: !locked && e.kind.drawn_here(),
+                can_recolor: !locked && (e.kind.drawn_here() || e.typed.is_some()),
                 // The words of a text box are drawn on the page by the app that made it.
-                can_edit_text: !locked && e.flags & 512 == 0 && e.kind != MarkKind::TextBox,
+                can_edit_text: !locked
+                    && e.flags & 512 == 0
+                    && (e.kind != MarkKind::TextBox || e.typed.is_some()),
                 can_delete: !locked,
-                can_move: !locked && e.kind == MarkKind::Signature,
+                can_move: !locked && (e.kind == MarkKind::Signature || e.typed.is_some()),
+                size: change.and_then(|c| c.typed).or(e.typed),
                 answers: None,
                 state: ReviewState::None,
                 state_by: String::new(),
@@ -1123,10 +1164,11 @@ impl EditSession {
                     text: a.mark.text.clone(),
                     author: a.mark.author.clone(),
                     date: a.mark.date.clone(),
-                    can_recolor: a.mark.kind.drawn_here(),
+                    can_recolor: a.mark.kind.drawn_here() || a.typed.is_some(),
                     can_edit_text: true,
                     can_delete: true,
-                    can_move: a.art.is_some(),
+                    can_move: a.art.is_some() || a.typed.is_some(),
+                    size: a.typed,
                     answers: None,
                     state: ReviewState::None,
                     state_by: String::new(),
@@ -1224,7 +1266,7 @@ impl EditSession {
         if !mark.kind.drawn_here() {
             return Err(Error::InvalidPdf("nothing to mark".into()));
         }
-        self.add_any(index, mark, None)
+        self.add_any(index, mark, None, None)
     }
 
     /// Add marks to several pages as one undoable edit. When one of them is refused, none is added.
@@ -1267,10 +1309,10 @@ impl EditSession {
             author: author.into(),
             date: date.into(),
         };
-        self.add_any(index, mark, Some(art))
+        self.add_any(index, mark, Some(art), None)
     }
 
-    /// Move or resize a signature. It keeps its direction, also when the page was turned
+    /// Move or resize a signature or typed text. It keeps its direction, also when the page was turned
     /// since. Returns whether it changed.
     pub fn move_mark(&mut self, id: MarkId, quad: Quad, date: &str) -> Result<bool> {
         let Some(old) = self.find_mark(id) else {
@@ -1282,6 +1324,9 @@ impl EditSession {
         let (a, b) = (quads_bounds(&old.quads), quads_bounds(&[quad]));
         if a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01) {
             return Ok(false);
+        }
+        if let (Some(size), Some(color)) = (old.size, old.color) {
+            return self.change_text(id, quad, &old.text, size, color, date);
         }
         self.ensure_markable(id.source)?;
         self.push_undo_checkpoint();
@@ -1307,6 +1352,7 @@ impl EditSession {
         index: usize,
         mut mark: NewMark,
         art: Option<Arc<SignPicture>>,
+        typed: Option<f32>,
     ) -> Result<MarkId> {
         if mark.quads.is_empty()
             || mark.quads.iter().flatten().any(|v| !v.is_finite())
@@ -1347,6 +1393,7 @@ impl EditSession {
             page,
             mark,
             art,
+            typed,
             answers: None,
             state: None,
         });
@@ -1377,12 +1424,19 @@ impl EditSession {
             return Err(Error::InvalidPdf("that comment no longer exists".into()));
         };
         let color = color.filter(|c| old.color != Some(*c));
-        let text = text.map(clean_text).filter(|t| *t != old.text);
+        // Typed text is refused when it is too long, never cut.
+        let clean = if old.size.is_some() { typed_text } else { clean_text };
+        let text = text.map(clean).filter(|t| *t != old.text);
         if color.is_none() && text.is_none() {
             return Ok(false);
         }
         if color.is_some() && !old.can_recolor || text.is_some() && !old.can_edit_text {
             return Err(Error::InvalidPdf("that comment is locked".into()));
+        }
+        if let (Some(size), Some(quad)) = (old.size, old.quads.first()) {
+            let color = color.or(old.color).unwrap_or_default();
+            let text = text.unwrap_or(old.text);
+            return self.change_text(id, *quad, &text, size, color, date);
         }
         self.ensure_markable(id.source)?;
         self.push_undo_checkpoint();
