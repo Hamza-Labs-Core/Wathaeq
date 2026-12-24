@@ -121,6 +121,20 @@ impl<'a> Sheet<'a> {
         cancel: &'a AtomicBool,
         cache: &'a RenderCache<'d>,
     ) -> Result<Self> {
+        Self::drawn(doc, page, scale, cancel, cache, true)
+    }
+
+    /// The same. Without `exact`, letters are drawn as on the screen, where each is kept for the
+    /// next time and stands at a quarter of a pixel. Only to measure how long that takes.
+    #[doc(hidden)]
+    pub fn drawn<'d: 'a>(
+        doc: &'d Document,
+        page: usize,
+        scale: f32,
+        cancel: &'a AtomicBool,
+        cache: &'a RenderCache<'d>,
+        exact: bool,
+    ) -> Result<Self> {
         let info = doc.page_info(page)?;
         let report: PreflightReport = region_preflight(doc, page, cancel)?;
         let (w, h) = (f64::from(info.width), f64::from(info.height));
@@ -136,7 +150,7 @@ impl<'a> Sheet<'a> {
             };
             let options = RenderOptions::default();
             render_region(
-                doc, page, scale, options, region, &report, cancel, cache, true,
+                doc, page, scale, options, region, &report, cancel, cache, exact,
             )
             .ok()
         };
@@ -389,14 +403,18 @@ fn has_other_dot(
     }))
 }
 
-/// Mark the squares that have a dot further apart than a hair where it counts, and tell whether
-/// there is any other dot at all, of the rows that were drawn last.
+/// What is noted of a square.
+const FAINT: u8 = 1;
+const PLAIN: u8 = 2;
+
+/// Mark the squares that have a dot further apart than a hair where it counts, or by less, and tell
+/// whether there is any, of the rows that were drawn last.
 fn note(
     old: &Sheet<'_>,
     new: &Sheet<'_>,
     (top, end): (usize, usize),
     counts: impl Fn(f32, f32) -> bool,
-    noted: &mut [bool],
+    noted: &mut [u8],
 ) -> Option<bool> {
     let (w, h) = (old.width.min(new.width), old.height.min(new.height));
     let rows = |strip| rows_of(strip, top, end, w);
@@ -411,7 +429,8 @@ fn note(
             let apart = apart.unwrap_or(0);
             if apart > ROUNDED && counts(middle(x, 1, w), middle(y, 1, h)) {
                 other = true;
-                noted[y / CELL * w.div_ceil(CELL) + x / CELL] |= apart > HAIR;
+                let square = &mut noted[y / CELL * w.div_ceil(CELL) + x / CELL];
+                *square = (*square).max(if apart > HAIR { PLAIN } else { FAINT });
             }
         }
     }
@@ -450,6 +469,9 @@ pub struct Difference {
     pub more: bool,
     /// Some dot is not the same, in `places` or not, and be it by a hair.
     pub dots: bool,
+    /// The squares away from `places` where a dot is not the same, but only by a hair. It can be a
+    /// pale line, or a letter whose place was rounded.
+    pub faint: Vec<(f32, f32)>,
 }
 
 /// Where two pages look different. Only places that count, by the first function, are listed. A
@@ -469,6 +491,7 @@ pub fn differences(
             places: vec![WHOLE],
             more: false,
             dots: true,
+            faint: Vec::new(),
         });
     }
     let (wide, high) = (w.div_ceil(CELL), h.div_ceil(CELL));
@@ -477,7 +500,7 @@ pub fn differences(
         high,
         sums: vec![0.0; wide * high],
     };
-    let mut noted_at = vec![false; wide * high];
+    let mut noted_at = vec![0; wide * high];
     let mut dots = false;
     for strip in strips(old, new, h) {
         draw(old, new, strip)?;
@@ -500,8 +523,9 @@ pub fn differences(
     let places = places(cells.changed(), (wide, high), (w, h));
     // A dot this close to a place belongs to it.
     let (near_x, near_y) = ((4 * CELL) as f32 / w as f32, (4 * CELL) as f32 / h as f32);
+    let point = |at: usize| (middle(at % wide, CELL, w), middle(at / wide, CELL, h));
     let is_listed = |at: usize| {
-        let (x, y) = (middle(at % wide, CELL, w), middle(at / wide, CELL, h));
+        let (x, y) = point(at);
         places.iter().any(|p| {
             let (across, down) = (
                 p.x - near_x..=p.x + p.w + near_x,
@@ -510,8 +534,21 @@ pub fn differences(
             across.contains(&x) && down.contains(&y)
         })
     };
-    let more = (0..noted_at.len()).any(|at| noted_at[at] && !is_listed(at));
-    Some(Difference { places, more, dots })
+    let mut more = false;
+    let mut faint = Vec::new();
+    for (at, what) in noted_at.iter().enumerate() {
+        match *what {
+            PLAIN => more |= !is_listed(at),
+            FAINT if !is_listed(at) => faint.push(point(at)),
+            _ => {}
+        }
+    }
+    Some(Difference {
+        places,
+        more,
+        dots,
+        faint,
+    })
 }
 
 /// Squares that lie close to each other, as parts of the page.
@@ -686,7 +723,15 @@ mod tests {
             both.rgba[(590 * 400 + x) * 4..][..3].fill(240);
         }
         let found = noted(&a, &both, MOST_PIXELS);
-        assert!(found.places.len() == 1 && found.more);
+        assert!(found.places.len() == 1 && found.more && found.faint.is_empty());
+        // A paler one.
+        for x in 250..350 {
+            both.rgba[(590 * 400 + x) * 4..][..3].fill(247);
+        }
+        let found = noted(&a, &both, MOST_PIXELS);
+        assert!(found.places.len() == 1 && !found.more);
+        let is_there = |(x, y): &(f32, f32)| (0.6..0.9).contains(x) && (0.97..1.0).contains(y);
+        assert!(!found.faint.is_empty() && found.faint.iter().all(is_there));
     }
 
     #[test]

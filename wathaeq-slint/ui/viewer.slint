@@ -3,6 +3,7 @@
 // Built from the Wathaeq warm paper-and-ink design system (light & dark, EN LTR & AR RTL).
 
 import { ListView, Palette, ScrollView } from "std-widgets.slint";
+import { Secret } from "secret.slint";
 import { Slide } from "slide.slint";
 import { KeptEdit, Typing } from "typing.slint";
 import { Comparing, CompareIcons, CompareView } from "compare.slint";
@@ -3466,10 +3467,9 @@ export component WathaeqViewer inherits Rectangle {
                             font-weight: 700;
                             color: root.ink-primary;
                         }
-                        pw-input := KeptEdit {
+                        pw-input := Secret {
                             place: 11;
-                            horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                            input-type: InputType.password;
+                            label: root.rtl ? "كلمة المرور" : "Password";
                             enabled: !root.update-installing;
                             placeholder-text: root.rtl ? "أدخل كلمة المرور" : "Enter document password";
                             accepted => {

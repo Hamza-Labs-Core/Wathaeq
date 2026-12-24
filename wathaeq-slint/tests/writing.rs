@@ -138,6 +138,26 @@ fn text_is_typed_where_the_page_is_clicked_and_changed_with_keys() {
     });
 }
 
+/// The rules are the kit's, and tested there.
+#[test]
+fn the_arrows_home_and_end_follow_arabic_text() {
+    on_ui_thread(|| {
+        let (ui, _) = open(true);
+        ui.invoke_run_command("text".into());
+        settle(ui.window());
+        type_text(ui.window(), "بحر");
+        key(ui.window(), Key::Home);
+        type_text(ui.window(), "م");
+        // Over one letter, to the left.
+        key(ui.window(), Key::LeftArrow);
+        type_text(ui.window(), "و");
+        key(ui.window(), Key::End);
+        type_text(ui.window(), "ة");
+        assert_eq!(ui.global::<Writing>().get_draft(), "مبوحرة");
+        let _ = ui.hide();
+    });
+}
+
 #[test]
 fn a_save_takes_what_is_being_typed_and_waits_for_a_letter_the_font_lacks() {
     on_ui_thread(|| {

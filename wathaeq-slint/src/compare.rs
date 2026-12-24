@@ -9,6 +9,7 @@ use super::{
 use slint::{ComponentHandle, Image, VecModel, Weak};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -663,25 +664,50 @@ fn same_shape(a: &PaintShape, b: &PaintShape) -> bool {
         && a.clips.iter().zip(&b.clips).all(|(a, b)| same_shape(a, b))
 }
 
+/// One drawing of each page.
+fn same_drawing(
+    (old, a): (&PageText, &(Rect, SourcePaint)),
+    (new, b): (&PageText, &(Rect, SourcePaint)),
+) -> bool {
+    let shape = |text: &PageText, n: u32| text.shapes.get(n as usize).cloned();
+    is_near(&a.0, &b.0, NEAR)
+        && match (a.1, b.1) {
+            (SourcePaint::Fill(x), SourcePaint::Fill(y))
+            | (SourcePaint::Thin(x), SourcePaint::Thin(y))
+            | (SourcePaint::Rule(x), SourcePaint::Rule(y)) => x == y,
+            (SourcePaint::Shape(x, m), SourcePaint::Shape(y, n)) => {
+                let shapes = (shape(old, m), shape(new, n));
+                x == y && matches!(shapes, (Some(a), Some(b)) if same_shape(&a, &b))
+            }
+            (SourcePaint::Image, SourcePaint::Image) => true,
+            _ => false,
+        }
+}
+
 /// Lines, boxes and other drawings are the same on both pages.
 fn same_drawings(old: &PageText, new: &PageText) -> bool {
     let (a, b) = (drawings(old), drawings(new));
-    let shape = |text: &PageText, n: u32| text.shapes.get(n as usize).cloned();
-    a.len() == b.len()
-        && a.into_iter().zip(b).all(|(a, b)| {
-            is_near(&a.0, &b.0, NEAR)
-                && match (a.1, b.1) {
-                    (SourcePaint::Fill(x), SourcePaint::Fill(y))
-                    | (SourcePaint::Thin(x), SourcePaint::Thin(y))
-                    | (SourcePaint::Rule(x), SourcePaint::Rule(y)) => x == y,
-                    (SourcePaint::Shape(x, m), SourcePaint::Shape(y, n)) => {
-                        let shapes = (shape(old, m), shape(new, n));
-                        x == y && matches!(shapes, (Some(a), Some(b)) if same_shape(&a, &b))
-                    }
-                    (SourcePaint::Image, SourcePaint::Image) => true,
-                    _ => false,
-                }
-        })
+    let mut both = a.iter().zip(&b);
+    a.len() == b.len() && both.all(|(a, b)| same_drawing((old, *a), (new, *b)))
+}
+
+/// Where the drawings are that only one of the pages has. Some between them can be the same.
+fn other_drawings(old: &PageText, new: &PageText) -> Vec<Rect> {
+    let all = [drawings(old), drawings(new)];
+    let (mut a, mut b) = (all[0].as_slice(), all[1].as_slice());
+    while let (Some((x, left)), Some((y, others))) = (a.split_first(), b.split_first()) {
+        if !same_drawing((old, *x), (new, *y)) {
+            break;
+        }
+        (a, b) = (left, others);
+    }
+    while let (Some((x, left)), Some((y, others))) = (a.split_last(), b.split_last()) {
+        if !same_drawing((old, *x), (new, *y)) {
+            break;
+        }
+        (a, b) = (left, others);
+    }
+    a.iter().chain(b).map(|d| d.0).collect()
 }
 
 /// Where words have another color. Both pages have the same words.
@@ -767,36 +793,19 @@ impl Looking<'_> {
         }
     }
 
-    /// Where headers and footers are that say something else on the two pages. Their words were
-    /// compared, and another page number is no change.
+    /// Where the letters of page numbers are that are not the same on the two pages, and those that
+    /// a longer number moved. Nothing else in a header or footer is left out.
     fn numbered(&self, pages: (usize, usize)) -> Vec<Rect> {
-        let lines = |file: usize, page: usize| -> Vec<(&str, Rect)> {
-            let Some(text) = self.text(file, page) else {
-                return Vec::new();
-            };
-            let lines = self.found.running(file, page).into_iter();
-            lines
-                .filter_map(|r| {
-                    let all = text.selection_rects(r.clone()).into_iter().reduce(joined)?;
-                    Some((text.text.get(r)?, all))
-                })
-                .collect()
+        let (Some(old), Some(new)) = (self.text(0, pages.0), self.text(1, pages.1)) else {
+            return Vec::new();
         };
-        let (old, new) = (lines(0, pages.0), lines(1, pages.1));
-        if old.len() != new.len() {
-            return old.into_iter().chain(new).map(|l| l.1).collect();
-        }
         let mut out = Vec::new();
-        for ((a, r), (b, s)) in old.into_iter().zip(new) {
-            if a == b {
-                continue;
-            }
-            // A longer number moves the others of its line.
-            if (r.y - s.y).abs() < r.h.max(s.h) {
-                out.push(joined(r, s));
-            } else {
-                out.extend([r, s]);
-            }
+        for paged in self.found.paged(pages) {
+            let [a, b] = [(old, 0), (new, 1)]
+                .map(|(text, file)| Numbered::of(text, &paged.line[file], &paged.numbers[file]));
+            let upright = matches!(old.rotation % 360, 90 | 270);
+            out.extend(moved_by_numbers(&a, &b, upright));
+            out.extend(a.numbers.into_iter().chain(b.numbers).flatten());
         }
         out
     }
@@ -805,6 +814,23 @@ impl Looking<'_> {
     fn drawn_alike(&self, a: usize, b: usize) -> bool {
         let texts = self.text(0, a).zip(self.text(1, b));
         texts.is_some_and(|(old, new)| same_drawings(old, new))
+    }
+
+    /// Something was drawn at one of these places on only one of the pages. The places themselves
+    /// are not compared.
+    fn has_other_drawing_at(&self, a: usize, b: usize, places: &[Rect]) -> bool {
+        let texts = self.text(0, a).zip(self.text(1, b));
+        texts.is_some_and(|(old, new)| {
+            let near = |r: &Rect| places.iter().any(|p| touches(r, p));
+            other_drawings(old, new).iter().any(near)
+        })
+    }
+
+    /// The points on a drawing that only one of the pages has.
+    fn on_other_drawings(&self, a: usize, b: usize) -> impl Fn(f32, f32) -> bool {
+        let texts = self.text(0, a).zip(self.text(1, b));
+        let other = texts.map_or_else(Vec::new, |(old, new)| other_drawings(old, new));
+        move |x: f32, y: f32| other.iter().any(|r| holds(r, 1.0, x, y))
     }
 
     /// The points that are on a picture of either page.
@@ -830,8 +856,8 @@ impl Looking<'_> {
         info.map_or((0.0, 0.0), |i| (i.width, i.height))
     }
 
-    /// The places that count, on a page of one of the files.
-    fn areas(&self, places: &[Place], file: usize, page: usize, but: &[Rect]) -> Vec<Rect> {
+    /// The places on a page of one of the files.
+    fn areas(&self, places: &[Place], file: usize, page: usize) -> Vec<Rect> {
         let (w, h) = self.size(file, page);
         let areas = places.iter().map(|p| Rect {
             x: p.x * w,
@@ -839,15 +865,125 @@ impl Looking<'_> {
             w: p.w * w,
             h: p.h * h,
         });
-        areas
-            .filter(|a| !but.iter().any(|b| is_within(a, b)))
-            .collect()
+        areas.collect()
     }
+}
+
+/// The letters of a header or footer.
+struct Numbered {
+    /// Those of each page number that is not the same in the other file.
+    numbers: Vec<Vec<Rect>>,
+    /// The others, by how many of those numbers stand before them.
+    others: Vec<Vec<Rect>>,
+}
+
+impl Numbered {
+    fn of(text: &PageText, line: &Range<usize>, numbers: &[Range<usize>]) -> Self {
+        let mut found = Self {
+            numbers: vec![Vec::new(); numbers.len()],
+            others: vec![Vec::new(); numbers.len() + 1],
+        };
+        let first = text.glyphs.partition_point(|g| g.byte_end <= line.start);
+        for g in text.glyphs[first..]
+            .iter()
+            .take_while(|g| g.byte_start < line.end)
+        {
+            let letter = text.text.get(g.byte_start..g.byte_end);
+            if letter.is_some_and(|l| l.trim().is_empty()) {
+                continue;
+            }
+            let before = numbers.partition_point(|n| n.end <= g.byte_start);
+            if numbers.get(before).is_some_and(|n| n.start < g.byte_end) {
+                found.numbers[before].push(g.rect);
+            } else {
+                found.others[before].push(g.rect);
+            }
+        }
+        found
+    }
+}
+
+/// The letters beside a page number that stand elsewhere only because it is longer or shorter: the
+/// line grew at its end, at its begin, or at both. Others moved for another reason. On an `upright`
+/// line the letters stand above each other.
+fn moved_by_numbers(old: &Numbered, new: &Numbered, upright: bool) -> Vec<Rect> {
+    // Along the line, and across it.
+    let along = |r: &Rect| if upright { (r.y, r.h) } else { (r.x, r.w) };
+    let across = |r: &Rect| if upright { (r.x, r.w) } else { (r.y, r.h) };
+    let near = |a: f32, b: f32| (a - b).abs() <= 2.0 * NEAR_LETTER;
+    // Where each number begins, and how much longer it is.
+    let mut grown = Vec::new();
+    for (a, b) in old.numbers.iter().zip(&new.numbers) {
+        let whole = |number: &[Rect]| number.iter().copied().reduce(joined);
+        let (Some(a), Some(b)) = (whole(a), whole(b)) else {
+            return Vec::new();
+        };
+        grown.push((along(&a).0, along(&b).1 - along(&a).1));
+    }
+    let all: f32 = grown.iter().map(|g| g.1).sum();
+    if grown.iter().all(|g| near(g.1, 0.0)) {
+        return Vec::new();
+    }
+    // How far a letter is from where the numbers put it.
+    let off = |(a, b): &(Rect, Rect), end: f32| {
+        let (from, to) = (along(a).0, along(b).0);
+        let before = grown.iter().filter(|g| g.0 < from).map(|g| g.1);
+        to - from - (before.sum::<f32>() - end * all)
+    };
+    let as_large = |(a, b): &(Rect, Rect)| {
+        near(along(a).1, along(b).1)
+            && near(across(a).1, across(b).1)
+            && near(across(a).0, across(b).0)
+    };
+    let together = |letters: &[(Rect, Rect)]| {
+        let grew = |end: f32| {
+            let first = letters.first().map_or(0.0, |l| off(l, end));
+            first.abs() <= NEAR && letters.iter().all(|l| near(off(l, end), first))
+        };
+        letters.iter().all(as_large) && [0.0, 0.5, 1.0].into_iter().any(grew)
+    };
+    // Letters that stay are in another column, and not a word further.
+    let is_far = |(a, b): &(Rect, Rect), (c, d): &(Rect, Rect)| {
+        [(a, c), (b, d)].into_iter().all(|(a, b)| {
+            let ((from, size), (other, long)) = (along(a), along(b));
+            (other - from - size).max(from - other - long) >= 2.0 * across(a).1
+        })
+    };
+    let mut out = Vec::new();
+    for (at, (a, b)) in old.others.iter().zip(&new.others).enumerate() {
+        if a.len() != b.len() {
+            continue;
+        }
+        let both: Vec<(Rect, Rect)> = a.iter().copied().zip(b.iter().copied()).collect();
+        let stays = |(a, b): &(Rect, Rect)| is_near(a, b, NEAR_LETTER);
+        let Some(first) = both.iter().position(stays) else {
+            if together(&both) {
+                out.extend(both.iter().flat_map(|(a, b)| [*a, *b]));
+            }
+            continue;
+        };
+        let last = both.iter().rposition(stays).unwrap_or(first);
+        // Those right after the number before them, and those right before the next one.
+        let (after, before) = (&both[..first], &both[last + 1..]);
+        let after_moved = at > 0 && first > 0 && is_far(&both[first - 1], &both[first]);
+        if after_moved && together(after) {
+            out.extend(after.iter().flat_map(|(a, b)| [*a, *b]));
+        }
+        let has_next = at < grown.len() && !before.is_empty();
+        if has_next && is_far(&both[last], &both[last + 1]) && together(before) {
+            out.extend(before.iter().flat_map(|(a, b)| [*a, *b]));
+        }
+    }
+    out
 }
 
 /// The point is in `r`, or this close to it.
 fn holds(r: &Rect, near: f32, x: f32, y: f32) -> bool {
     x >= r.x - near && x <= r.x + r.w + near && y >= r.y - near && y <= r.y + r.h + near
+}
+
+fn touches(a: &Rect, b: &Rect) -> bool {
+    a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h
 }
 
 fn is_within(a: &Rect, b: &Rect) -> bool {
@@ -1109,7 +1245,11 @@ fn compare(
             let mut new = Sheet::of(&docs[1], b, scale, cancel, &caches[1]).ok()?;
             let sheets = (&mut old, &mut new);
             let (w, h) = look.size(0, a);
-            let counts = |x: f32, y: f32| !but.iter().any(|r| holds(r, 4.0, x * w, y * h));
+            let away = |by: f32, x: f32, y: f32| !but.iter().any(|r| holds(r, by, x * w, y * h));
+            // A little of a letter lies outside of its box, and a place is a little larger than
+            // what is in it.
+            let counts = |x: f32, y: f32| away(4.0, x, y);
+            let exactly = |x: f32, y: f32| away(1.5, x, y);
             // Words with another color are listed for it.
             let colored: Vec<Rect> = plan
                 .colored
@@ -1120,7 +1260,7 @@ fn compare(
                 .copied()
                 .collect();
             let unlisted = |x: f32, y: f32| {
-                counts(x, y) && !colored.iter().any(|r| holds(r, 1.0, x * w, y * h))
+                exactly(x, y) && !colored.iter().any(|r| holds(r, 1.0, x * w, y * h))
             };
             let found = match how {
                 How::All(_) => differences(sheets.0, sheets.1, counts, unlisted, cancel)?,
@@ -1136,7 +1276,7 @@ fn compare(
                     differences(sheets.0, sheets.1, listed, noted, cancel)?
                 }
                 How::Scan => {
-                    if !same(sheets.0, sheets.1, counts, cancel)? {
+                    if !same(sheets.0, sheets.1, exactly, cancel)? {
                         unlike.insert((a, b));
                     }
                     Difference::default()
@@ -1147,18 +1287,21 @@ fn compare(
         if seen.is_none() {
             caches = [RenderCache::new(), RenderCache::new()];
         }
-        let Some((Difference { places, more, dots }, partial)) = seen.flatten() else {
+        let Some((difference, partial)) = seen.flatten() else {
             incomplete = true;
             continue;
         };
         incomplete |= partial;
+        let Difference {
+            places,
+            more,
+            dots,
+            faint,
+        } = difference;
         let mut listed = plan.colored.contains_key(&(a, b));
         if !places.is_empty() {
             let colored = plan.colored.remove(&(a, b)).unwrap_or_default();
-            let mut areas = [
-                look.areas(&places, 0, a, &but),
-                look.areas(&places, 1, b, &but),
-            ];
+            let mut areas = [look.areas(&places, 0, a), look.areas(&places, 1, b)];
             for (areas, more) in areas.iter_mut().zip(colored) {
                 let new = more.into_iter();
                 let new = new.filter(|r| !areas.iter().any(|a| is_within(r, a)));
@@ -1170,7 +1313,18 @@ fn compare(
             looks.push((Some((a, old)), Some((b, new))));
         }
         // A box can be drawn as a line, or before another one, and look the same.
-        if more || (dots && !listed && !look.drawn_alike(a, b)) {
+        let is_unsure = || {
+            if !listed && !but.is_empty() && look.has_other_drawing_at(a, b, &but) {
+                return true;
+            }
+            if !listed {
+                return dots && !look.drawn_alike(a, b);
+            }
+            let (w, h) = look.size(0, a);
+            let other = look.on_other_drawings(a, b);
+            faint.iter().any(|(x, y)| other(x * w, y * h))
+        };
+        if more || is_unsure() {
             unsure += 1;
         }
     }

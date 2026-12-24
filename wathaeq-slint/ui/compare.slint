@@ -315,7 +315,8 @@ export component CompareView inherits Rectangle {
         + (!Comparing.moved || root.count > 0 ? "" : Tokens.rtl
             ? " لم يُقارن موضع الكلمات وشكلها في بعض الصفحات."
             : " On some pages, the place and look of the words were not compared.")
-        + (!Comparing.renumbered || root.count > 0 || !(root.partial || Comparing.uncompared > 0 || Comparing.moved)
+        // Not twice.
+        + (!Comparing.renumbered || (root.count == 0 && !root.partial && Comparing.uncompared == 0 && !Comparing.moved)
             ? "" : Tokens.rtl ? " أرقام بعض الصفحات مختلفة." : " Some page numbers are different.")
         + (Comparing.pictures == 0 ? "" : Tokens.rtl
             ? " قد لا تظهر الفروق الصغيرة في الصور."

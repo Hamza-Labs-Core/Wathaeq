@@ -136,3 +136,72 @@ fn a_changed_digit_is_always_noted() {
         }
     }
 }
+
+/// A file with so many full pages of text.
+fn long(count: usize) -> Document {
+    let mut pdf = Pdf::new();
+    let [catalog, pages, font] = [1, 2, 3].map(Ref::new);
+    let kids: Vec<Ref> = (0..count).map(|i| Ref::new(4 + 2 * i as i32)).collect();
+    pdf.catalog(catalog).pages(pages);
+    pdf.pages(pages)
+        .kids(kids.iter().copied())
+        .count(count as i32);
+    pdf.type1_font(font).base_font(Name(b"Helvetica"));
+    for (n, kid) in kids.iter().enumerate() {
+        let stream = Ref::new(kid.get() + 1);
+        let mut p = pdf.page(*kid);
+        p.media_box(Rect::new(0.0, 0.0, 595.0, 842.0))
+            .parent(pages)
+            .contents(stream);
+        p.resources().fonts().pair(Name(b"F1"), font);
+        p.finish();
+        let mut c = Content::new();
+        c.begin_text();
+        c.set_font(Name(b"F1"), 10.0);
+        c.set_leading(15.0);
+        c.next_line(60.0, 780.0);
+        for line in 0..46 {
+            let text = format!(
+                "{n}.{line} The tenant pays the rent for the house and the garden before the end \
+                 of the month {line}"
+            );
+            c.show(Str(text.as_bytes()));
+            c.next_line_using_leading();
+        }
+        c.end_text();
+        pdf.stream(stream, &c.finish());
+    }
+    Document::open(pdf.finish(), Limits::standalone()).unwrap()
+}
+
+/// How long the look of a long file takes, with letters drawn exactly where they stand, and with
+/// letters that are kept for the next time.
+#[test]
+#[ignore = "prints times"]
+fn time_to_compare_a_long_file() {
+    let never = AtomicBool::new(false);
+    let all = |_: f32, _: f32| true;
+    let count = 100;
+    let (old, new) = (long(count), long(count));
+    for scale in [QUICK, FINE] {
+        for exact in [false, true, false, true] {
+            let start = std::time::Instant::now();
+            // As the app does it: what was drawn is kept for sixteen pages.
+            for from in (0..count).step_by(16) {
+                let caches = [RenderCache::new(), RenderCache::new()];
+                for page in from..(from + 16).min(count) {
+                    let mut a = Sheet::drawn(&old, page, scale, &never, &caches[0], exact).unwrap();
+                    let mut b = Sheet::drawn(&new, page, scale, &never, &caches[1], exact).unwrap();
+                    let found = differences(&mut a, &mut b, all, all, &never).unwrap();
+                    assert_eq!(found, Difference::default());
+                }
+            }
+            println!(
+                "{count} pages, {:.0} pixels to the inch, letters {}: {:.2} s",
+                scale * 72.0,
+                if exact { "exact" } else { "kept" },
+                start.elapsed().as_secs_f32()
+            );
+        }
+    }
+}

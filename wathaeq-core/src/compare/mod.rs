@@ -75,6 +75,14 @@ pub struct Wordless {
     pub new: Vec<usize>,
 }
 
+/// A header or footer that two pages share, with the page numbers in it that are not the same, as
+/// byte ranges of the text of each page. File 0 is the old one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paged {
+    pub line: [Range<usize>; 2],
+    pub numbers: [Vec<Range<usize>>; 2],
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Comparison {
     /// In the order of the new file.
@@ -232,6 +240,36 @@ impl Comparison {
         let lines = self.running.get(file).and_then(|pages| pages.get(page));
         let lines = lines.into_iter().flatten();
         lines.map(|l| l.range.clone()).collect()
+    }
+
+    /// The headers and footers that two pages share, but for a page number.
+    pub fn paged(&self, (old, new): (usize, usize)) -> Vec<Paged> {
+        let lines = |file: usize, page: usize| {
+            let lines = self.running[file].get(page).into_iter().flatten();
+            lines.filter(|l| !l.paged.is_empty())
+        };
+        let mut left: Vec<&Line> = lines(1, new).collect();
+        let mut found = Vec::new();
+        for a in lines(0, old) {
+            let Some(at) = left.iter().position(|b| b.key == a.key) else {
+                continue;
+            };
+            let b = left.remove(at);
+            // Otherwise they are listed.
+            if other_numbers(a, b) {
+                continue;
+            }
+            let both = a.paged.iter().zip(&b.paged).filter(|(a, b)| a.1 != b.1);
+            let (a_numbers, b_numbers): (Vec<_>, Vec<_>) =
+                both.map(|(a, b)| (a.0.clone(), b.0.clone())).unzip();
+            if !a_numbers.is_empty() {
+                found.push(Paged {
+                    line: [a.range.clone(), b.range.clone()],
+                    numbers: [a_numbers, b_numbers],
+                });
+            }
+        }
+        found
     }
 
     /// Some pages that belong together have another page number, which is no change.
@@ -595,7 +633,10 @@ fn running_changes(
             .collect();
         renumbered |= old[a].iter().any(|l| {
             let same = new[b].iter().find(|m| m.key == l.key);
-            same.is_some_and(|m| m.text != l.text && !other_numbers(l, m))
+            same.is_some_and(|m| {
+                let mut both = l.paged.iter().zip(&m.paged);
+                both.any(|(a, b)| a.1 != b.1) && !other_numbers(l, m)
+            })
         });
         if gone.is_empty() && come.is_empty() {
             continue;
