@@ -15,11 +15,15 @@ When Wathaeq is open with no file, **Recent files** lists the files you opened l
 - Click a file to open it.
 - Click the pin beside a file to keep it at the top of the list. Click it again to let it go.
 - **Clear list** removes all files that are not pinned. The files themselves stay where they are.
-- With the keyboard, press <kbd>Tab</kbd> until the list has the focus. [These keys](20-keyboard-shortcuts.md#recent-files) work there.
+- With the keyboard, press <kbd>Tab</kbd> until the list has the focus. [These keys](21-keyboard-shortcuts.md#recent-files) work there.
 
 While a file is open, press <kbd>Ctrl+K</kbd> and type a part of the name or folder of a recent file.
 
+A file on a slow drive says **Opening…** until the drive answers. If you open another file meanwhile, that one opens instead.
+
 **Not found** means that the file was moved, renamed or deleted, or that its drive is not connected. If you click it, Wathaeq asks whether to keep it in the list.
+
+Files in the temporary folder of your computer, such as an attachment opened from a mail, are not listed.
 
 The list stays on this computer. It holds the names and folders of the files, not their contents.
 

@@ -26,12 +26,12 @@ import { Tabs, TabItem, TabStrip } from "tabs.slint";
 import { Numbering, Splitting } from "parts.slint";
 import { ExportBar, ExportQuestion, ExportAnswer } from "export.slint";
 import { RecoverBar, Recover, RecoverAnswer } from "recover.slint";
-import { RecentGone } from "recent.slint";
+import { RecentGone, GoneQuestion } from "recent.slint";
 import {
     ChromeKeys, ResizeFrame, PageView, PageSample, Tokens, Accents, KitText, PaletteItem,
     TooltipLayer, TooltipState, UpdateBanner, UpdatePhase, IconButton, AppIcons, EditIcons,
     MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit,
-    RecentFile, RecentFiles, MissingFile,
+    RecentFile, RecentFiles,
 } from "@maktab-kit/kit.slint";
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
@@ -572,7 +572,7 @@ export component ViewerWindow inherits Window {
     }
 
     // A recent file that is not where it was.
-    if RecentFiles.missing != "": MissingFile {
+    if RecentFiles.missing != "": GoneQuestion {
         width: 100%;
         height: 100%;
         answered => { root.focus-viewer(); }

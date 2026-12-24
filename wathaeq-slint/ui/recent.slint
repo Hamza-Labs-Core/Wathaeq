@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 // The files opened last, for the page that shows when no file is open. The list and its names
 // are the ones of Maktab-Kit.
-import { Tokens, KitText, Icon, Icons, IconButton, MailIcons, RecentFiles } from "@maktab-kit/kit.slint";
+import {
+    Tokens, KitText, Icon, Icons, IconButton, IconLabelButton, EditIcons, StateIcons, MailIcons,
+    RecentFile, RecentFiles,
+} from "@maktab-kit/kit.slint";
 
 export global RecentGone {
     // For each file of the list: it is not where it was.
     in property <[bool]> gone;
     // Look again which files are there.
     callback look();
-    // The answer is there.
+    // An answer is there.
     callback found();
+    // The file that was asked to open and whose drive has not answered yet, or -1.
+    in property <int> opening: -1;
+    // Pin the file of the first row, or let it go. Returns where the file of the second is then.
+    callback pin(int, int) -> int;
 }
 
 component Line inherits Text {
@@ -22,7 +29,8 @@ component Line inherits Text {
 export component RecentList inherits Rectangle {
     in property <bool> enabled: true;
     private property <length> line: 44px;
-    private property <int> count: RecentFiles.files.length;
+    private property <[RecentFile]> files: RecentFiles.files;
+    private property <int> count: root.files.length;
     // The row the keyboard is on.
     private property <int> at;
     private property <bool> on-pin;
@@ -35,7 +43,8 @@ export component RecentList inherits Rectangle {
     border-color: Tokens.border-card;
 
     init => { RecentFiles.refresh(); RecentGone.look(); }
-    changed count => {
+    // Another window can have changed the order as well.
+    changed files => {
         root.at = max(0, min(root.at, root.count - 1));
         RecentGone.look();
     }
@@ -49,9 +58,11 @@ export component RecentList inherits Rectangle {
             rows.content-y = rows.height - top - root.line;
         }
     }
+    // The keyboard stays with the file it is on.
     function pin(row: int) {
-        RecentFiles.pin(row);
-        RecentGone.look();
+        let own = row == root.at;
+        root.at = max(0, RecentGone.pin(row, root.at));
+        if own { root.choose(root.at); }
     }
     function open(row: int) {
         if root.enabled && row < root.count { RecentFiles.open(row); }
@@ -111,7 +122,9 @@ export component RecentList inherits Rectangle {
             interactive: self.content-height > self.height;
             for file[i] in RecentFiles.files: Rectangle {
                 property <bool> here: keys.has-focus && root.at == i;
-                property <bool> missing: i < RecentGone.gone.length && RecentGone.gone[i];
+                property <bool> waits: RecentGone.opening == i;
+                property <bool> missing: !self.waits && i < RecentGone.gone.length && RecentGone.gone[i];
+                property <bool> noted: self.waits || self.missing;
                 y: i * root.line;
                 width: rows.width;
                 height: root.line;
@@ -122,7 +135,7 @@ export component RecentList inherits Rectangle {
                     border-width: parent.here && !root.on-pin ? 1px : 0px;
                     border-color: Tokens.focus;
                     accessible-role: list-item;
-                    accessible-label: file.name + ", " + file.folder + (parent.missing ? ", " + gone.text : "");
+                    accessible-label: file.name + ", " + file.folder + (parent.noted ? ", " + note.text : "");
                     accessible-item-index: i;
                     accessible-item-selectable: true;
                     accessible-item-selected: parent.here && !root.on-pin;
@@ -143,21 +156,22 @@ export component RecentList inherits Rectangle {
                     font-size: 13px;
                 }
                 Line {
-                    x: Tokens.rtl ? 40px + (parent.missing ? gone.width + 8px : 0px) : 10px;
+                    x: Tokens.rtl ? 40px + (parent.noted ? note.width + 8px : 0px) : 10px;
                     y: 23px;
-                    width: parent.width - 50px - (parent.missing ? gone.width + 8px : 0px);
+                    width: parent.width - 50px - (parent.noted ? note.width + 8px : 0px);
                     height: 17px;
                     text: "\u{2066}" + file.folder + "\u{2069}";
                     color: Tokens.ink-body;
                     font-size: 11px;
                 }
-                gone := Line {
+                note := Line {
                     x: Tokens.rtl ? 40px : parent.width - self.width - 40px;
                     y: 23px;
                     width: self.preferred-width;
                     height: 17px;
-                    visible: parent.missing;
-                    text: Tokens.rtl ? "غير موجود" : "Not found";
+                    visible: parent.noted;
+                    text: parent.waits ? (Tokens.rtl ? "يجري فتحه…" : "Opening…")
+                        : Tokens.rtl ? "غير موجود" : "Not found";
                     color: Tokens.ink-body;
                     font-size: 11px;
                     font-weight: 600;
@@ -184,6 +198,77 @@ export component RecentList inherits Rectangle {
                     pin-area := TouchArea {
                         enabled: root.enabled;
                         clicked => { root.pin(i); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Asks what to do with a file that is not where it was. Return keeps it: the drive can be away.
+export component GoneQuestion inherits FocusScope {
+    callback answered();
+    function answer(remove: bool) {
+        RecentFiles.answer(remove);
+        root.answered();
+    }
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    init => { keep.focus-button(); }
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape { root.answer(false); return accept; }
+        if e.text == Key.Tab || e.text == Key.Backtab || e.text == Key.LeftArrow || e.text == Key.RightArrow {
+            if keep.has-focus { remove.focus-button(); } else { keep.focus-button(); }
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        background: #00000066;
+        TouchArea { }
+        Rectangle {
+            width: min(420px, parent.width - 32px);
+            height: body.preferred-height;
+            background: Tokens.popover;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Tokens.border-strong;
+            accessible-role: groupbox;
+            accessible-label: RecentFiles.missing + ". " + KitText.file-missing;
+            body := VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+                Text {
+                    text: "\u{2068}" + RecentFiles.missing + "\u{2069}";
+                    color: Tokens.ink;
+                    font-size: 14px;
+                    font-weight: 600;
+                    overflow: elide;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+                Text {
+                    text: KitText.file-missing;
+                    color: Tokens.ink-secondary;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+                Rectangle {
+                    height: 40px;
+                    keep := IconLabelButton {
+                        x: Tokens.rtl ? 0px : parent.width - self.width;
+                        y: 12px;
+                        primary: true;
+                        icon: StateIcons.enabled;
+                        label: KitText.keep-in-list;
+                        clicked => { root.answer(false); }
+                    }
+                    remove := IconLabelButton {
+                        x: Tokens.rtl ? keep.width + 8px : parent.width - keep.width - self.width - 8px;
+                        y: 12px;
+                        icon: EditIcons.delete;
+                        label: KitText.remove-from-list;
+                        clicked => { root.answer(true); }
                     }
                 }
             }

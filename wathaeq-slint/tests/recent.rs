@@ -35,7 +35,10 @@ impl Folder {
     /// A window that keeps its list in this folder.
     fn window(&self, rtl: bool) -> (ViewerWindow, Rc<TabSet>) {
         let (ui, tabs, _, _) = common::tabbed(rtl);
-        recent::install(&ui, &tabs, Some(self.0.join("own")));
+        // This folder is in the one for passing files, which the list leaves out.
+        let (own, passing) = (self.0.join("own"), self.0.join("passing"));
+        std::fs::create_dir_all(&passing).unwrap();
+        recent::install_beside(&ui, &tabs, Some(own), &passing);
         settle(ui.window());
         (ui, tabs)
     }
@@ -46,14 +49,12 @@ fn names(ui: &ViewerWindow) -> Vec<String> {
     files.iter().map(|f| f.name.to_string()).collect()
 }
 
-/// Which rows say that their file is not there, once that is known.
-fn gone(ui: &ViewerWindow) -> Vec<bool> {
-    let rows = names(ui).len();
+/// Wait until these rows, and no others, say that their file is not there.
+fn wait_for_gone(ui: &ViewerWindow, rows: &[bool]) {
     let ui = ui.global::<RecentGone>();
     wait_until("answer about the files", || {
-        ui.get_gone().row_count() == rows
+        ui.get_gone().iter().eq(rows.iter().copied())
     });
-    ui.get_gone().iter().collect()
 }
 
 fn row(ui: &ViewerWindow, name: &str) -> String {
@@ -137,6 +138,11 @@ fn the_list_works_with_the_keyboard() {
             press(Key::Return);
             assert_eq!(names(&ui), ["c.pdf", "a.pdf", "b.pdf"]);
             press(if rtl { Key::RightArrow } else { Key::LeftArrow });
+            assert!(
+                is_chosen(&ui, &row(&ui, "c.pdf")),
+                "the file, not its place"
+            );
+            press(Key::End);
             press(Key::Delete);
             assert_eq!(names(&ui), ["c.pdf", "a.pdf"]);
             press(Key::Home);
@@ -161,7 +167,7 @@ fn a_file_that_is_not_there_says_so_and_can_leave_the_list() {
         let _ = first.hide();
         std::fs::remove_file(&a).unwrap();
         let (ui, tabs) = folder.window(false);
-        assert_eq!(gone(&ui), [false, true]);
+        wait_for_gone(&ui, &[false, true]);
         settle(ui.window());
         let missing = format!("{}, Not found", row(&ui, "a.pdf"));
         let text = ui.global::<wathaeq_slint::KitText>();
@@ -171,6 +177,14 @@ fn a_file_that_is_not_there_says_so_and_can_leave_the_list() {
         ] {
             click(ui.window(), &missing);
             let ask = ui.global::<RecentFiles>();
+            wait_until("question", || ask.get_missing() == "a.pdf");
+            settle(ui.window());
+            // Return keeps the file: its drive can be away.
+            key(ui.window(), Key::Return);
+            settle(ui.window());
+            assert!(ask.get_missing().is_empty());
+            assert_eq!(names(&ui).len(), 2);
+            click(ui.window(), &missing);
             wait_until("question", || ask.get_missing() == "a.pdf");
             settle(ui.window());
             click(ui.window(), &answer);
@@ -190,16 +204,64 @@ fn a_file_that_is_not_there_says_so_and_can_leave_the_list() {
 }
 
 #[test]
+fn a_file_that_is_only_there_for_a_while_is_not_listed() {
+    on_ui_thread(|| {
+        let folder = Folder::new("passing");
+        let (ui, tabs) = folder.window(false);
+        tabs.open(folder.book("passing/mail/attachment.pdf"));
+        settle(ui.window());
+        assert_eq!(ui.get_doc_title(), "attachment.pdf");
+        assert!(names(&ui).is_empty());
+        tabs.open(folder.book("kept.pdf"));
+        settle(ui.window());
+        assert_eq!(names(&ui), ["kept.pdf"]);
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn what_is_said_about_a_file_follows_it_when_another_window_changes_the_order() {
+    on_ui_thread(|| {
+        let folder = Folder::new("order");
+        let (first, tabs) = folder.window(false);
+        let gone = folder.book("gone.pdf");
+        for path in [&gone, &folder.book("b.pdf"), &folder.book("a.pdf")] {
+            tabs.open(path.clone());
+            settle(first.window());
+        }
+        std::fs::remove_file(&gone).unwrap();
+        let (ui, _tabs) = folder.window(false);
+        assert_eq!(names(&ui), ["a.pdf", "b.pdf", "gone.pdf"]);
+        wait_for_gone(&ui, &[false, false, true]);
+        first.global::<RecentFiles>().invoke_pin(2);
+        ui.global::<RecentFiles>().invoke_refresh();
+        settle(ui.window());
+        assert_eq!(names(&ui), ["gone.pdf", "a.pdf", "b.pdf"]);
+        wait_for_gone(&ui, &[true, false, false]);
+        for ui in [first, ui] {
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
 fn the_command_field_finds_recent_files() {
     on_ui_thread(|| {
         let folder = Folder::new("field");
         let (first, tabs) = folder.window(false);
-        for name in ["budget.pdf", "letter.pdf"] {
+        let long = "a folder with quite a long name".to_owned();
+        let deep = format!("Taxes/{long}/{long}/budget.pdf");
+        for name in [&*deep, "letter.pdf"] {
             tabs.open(folder.book(name));
             settle(first.window());
         }
         let _ = first.hide();
         let (ui, _tabs) = folder.window(false);
+        // The start of a long folder is not shown, but it is found.
+        assert!(!row(&ui, "budget.pdf").contains("Taxes"));
+        let recent = ui.global::<RecentFiles>();
+        let found = recent.invoke_commands(Default::default(), "taxes".into(), 9300);
+        assert_eq!(found.row_count(), 1);
         ui.invoke_show_palette();
         settle(ui.window());
         type_text(ui.window(), "budget");
@@ -248,7 +310,10 @@ fn screenshots() {
             let _ = first.hide();
             std::fs::remove_file(folder.0.join(files[1])).unwrap();
             let (ui, _tabs) = folder.window(rtl);
-            assert_eq!(gone(&ui).iter().filter(|gone| **gone).count(), 1);
+            wait_until("the file that is gone", || {
+                let ui = ui.global::<RecentGone>();
+                ui.get_gone().iter().filter(|gone| *gone).count() == 1
+            });
             for (theme, dark) in [("dark", true), ("light", false)] {
                 ui.set_dark(dark);
                 picture(&ui, &dir.join(format!("retina-{lang}-recent-{theme}.png")));
