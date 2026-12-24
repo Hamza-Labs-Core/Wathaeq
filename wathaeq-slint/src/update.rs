@@ -1023,7 +1023,8 @@ impl UpdateRuntime {
             .state
             .lock()
             .is_ok_and(|state| state.active_exports.load(Ordering::Acquire) != 0);
-        if exporting {
+        // So is a save that waits for its drive.
+        if exporting || ui.global::<Tabs>().get_saves_waiting() > 0 {
             return;
         }
         let tabs = self.tabs();

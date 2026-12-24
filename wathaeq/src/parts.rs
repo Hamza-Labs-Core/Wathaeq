@@ -23,7 +23,7 @@ fn first_free(
             (Some((what, end)), n) => format!("{stem}-{what}-{n}.{end}"),
             (None, n) => format!("{stem}-{what}-{n}"),
         });
-        if path_occupied(&path) {
+        if path_occupied(&path)? {
             continue;
         }
         match make(&path) {

@@ -3,9 +3,7 @@
 //! edited copy from an earlier day stays as it was. Later saves update the file this window
 //! made, unless something else changed it since.
 
-use super::{
-    publish_safe_edited_pdf_in_dir, same_file_target, validate_output_path_outside_install_dir,
-};
+use super::{publish_safe_edited_pdf_in_dir, validate_output_path_outside_install_dir};
 use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::hash::{DefaultHasher, Hasher};
@@ -13,6 +11,7 @@ use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use wathaeq_core::{write_atomic, write_atomic_create_new};
+use wathaeq_slint::drives::{self, InUse};
 use wathaeq_slint::SaveTarget;
 
 struct Saved {
@@ -84,7 +83,8 @@ impl EditedCopy {
         bytes: &[u8],
     ) -> Result<(), String> {
         let SaveTarget { path: target, new } = target;
-        if same_file_target(&self.original, target) {
+        check_drive(target, Chosen::ByHand, rtl)?;
+        if InUse::of([&self.original]).has(target) {
             return Err(if rtl {
                 "هذا هو الملف الذي فتحته، ويبقى كما هو. اختر اسمًا آخر."
             } else {
@@ -92,7 +92,7 @@ impl EditedCopy {
             }
             .into());
         }
-        if inputs.iter().any(|input| same_file_target(input, target)) {
+        if InUse::of(inputs).has(target) {
             return Err(if rtl {
                 "هذا الملف مستخدم في هذه النافذة. اختر اسمًا آخر."
             } else {
@@ -121,12 +121,12 @@ impl EditedCopy {
         bytes: &[u8],
     ) -> Result<(PathBuf, bool), String> {
         let mut last = self.last.borrow_mut();
-        let own = last.as_ref().filter(|saved| {
-            !extra_inputs
-                .iter()
-                .any(|input| same_file_target(input, &saved.path))
-                && saved.untouched()
-        });
+        if let Some(saved) = last.as_ref() {
+            check_drive(&saved.path, Chosen::ByItself, rtl)?;
+        }
+        let own = last
+            .as_ref()
+            .filter(|saved| !InUse::of(extra_inputs).has(&saved.path) && saved.untouched());
         if let Some(own) = own {
             // A reader that locks the file must not cost the person this save: a failed update
             // leaves the file alone and goes on to a new one.
@@ -159,6 +159,23 @@ pub(crate) enum Chosen {
     ByItself,
 }
 
+/// Everything after this would hold up the window when the drive of `path` is gone. The window
+/// has waited for it already, so this does not wait again.
+pub(crate) fn check_drive(path: &Path, chosen: Chosen, rtl: bool) -> Result<(), String> {
+    let Err(kind) = drives::check(path, drives::PATIENT) else {
+        return Ok(());
+    };
+    let kind = match kind {
+        ErrorKind::NotFound
+        | ErrorKind::NotADirectory
+        | ErrorKind::PermissionDenied
+        | ErrorKind::InvalidFilename => kind,
+        // A drive that can't even say whether the folder is there has many names for that.
+        _ => ErrorKind::TimedOut,
+    };
+    Err(failure(path, &kind.into(), chosen, rtl))
+}
+
 /// Why `path` could not be written and what to do, in words for the window.
 pub(crate) fn failure(path: &Path, err: &Error, chosen: Chosen, rtl: bool) -> String {
     let name = ("Choose another name.", "اختر اسمًا آخر.");
@@ -183,6 +200,14 @@ pub(crate) fn failure(path: &Path, err: &Error, chosen: Chosen, rtl: bool) -> St
             ("This folder is not there.", "هذا المجلد غير موجود."),
             folder,
         ),
+        ErrorKind::TimedOut
+        | ErrorKind::HostUnreachable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::NetworkDown
+        | ErrorKind::NotConnected
+        | ErrorKind::StaleNetworkFileHandle => {
+            (("The drive does not answer.", "القرص لا يستجيب."), folder)
+        }
         ErrorKind::IsADirectory => (
             ("There is a folder with this name.", "يوجد مجلد بهذا الاسم."),
             name,
@@ -202,10 +227,7 @@ pub(crate) fn failure(path: &Path, err: &Error, chosen: Chosen, rtl: bool) -> St
             name,
         ),
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => (
-            (
-                "There is not enough space here.",
-                "لا توجد مساحة كافية هنا.",
-            ),
+            ("There is not enough space here.", "لا توجد مساحة كافية هنا."),
             folder,
         ),
         kind => {
@@ -265,6 +287,8 @@ fn take_name_then_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path_occupied;
+    use std::time::{Duration, Instant};
 
     fn folder(name: &str) -> PathBuf {
         let dir =
@@ -430,7 +454,10 @@ mod tests {
             new: true,
         };
         let said = |rtl| copy.save_as(&gone, &[], None, rtl, b"x").unwrap_err();
-        assert_eq!(said(false), "This folder is not there. Choose another folder.");
+        assert_eq!(
+            said(false),
+            "This folder is not there. Choose another folder."
+        );
         assert_eq!(said(true), "هذا المجلد غير موجود. اختر مجلدًا آخر.");
         // The folder can be written, so the file itself is the reason.
         let denied = Error::from(ErrorKind::PermissionDenied);
@@ -503,6 +530,102 @@ mod tests {
             assert!(said.unwrap_err().contains("you opened"), "{link:?}");
         }
         assert_eq!(std::fs::read(&original).unwrap(), b"keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The drive of one file is gone, and another file or the same one is saved.
+    #[test]
+    fn a_drive_that_is_gone_holds_up_no_save_beside_it() {
+        let dir = folder("gone-drive");
+        let (near, far) = (dir.join("near"), dir.join("far"));
+        for folder in [&near, &far] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let (lost, kept, used) = (far.join("a.pdf"), near.join("b.pdf"), near.join("c.pdf"));
+        for file in [&lost, &kept, &used] {
+            std::fs::write(file, b"keep").unwrap();
+        }
+        let link = near.join("link.pdf");
+        std::fs::hard_link(&lost, &link).unwrap();
+        // As when they were opened.
+        let open = [lost.clone(), used.clone()];
+        InUse::of(&open);
+        let gone = drives::silence(&far);
+
+        let start = Instant::now();
+        let copy = EditedCopy::new(kept.clone());
+        assert_eq!(save(&copy, &open, b"one"), near.join("b-edited.pdf"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(save(&copy, &open, b"two"), near.join("b-edited.pdf"));
+        assert_eq!(std::fs::read(near.join("b-edited.pdf")).unwrap(), b"two");
+
+        // The files that are open stay as they are, under every name.
+        std::fs::create_dir(near.join("inside")).unwrap();
+        let around = near.join("inside").join("..").join("c.pdf");
+        for name in [&used, &around, &link] {
+            let said = copy.save_as(&replacing(name), &open, None, false, b"new");
+            assert!(said.unwrap_err().contains("in use"), "{name:?}");
+        }
+
+        // Nothing can be written on the drive that is gone, and the changes can go elsewhere.
+        let start = Instant::now();
+        let rescue = EditedCopy::new(lost.clone());
+        let said = |rtl| rescue.save(&open[1..], None, None, rtl, b"x").unwrap_err();
+        assert_eq!(said(false), "The drive does not answer. Use Save As to save it under another name or in another folder.");
+        assert!(said(true).starts_with("القرص لا يستجيب."));
+        let there = replacing(&far.join("d.pdf"));
+        let there = rescue.save_as(&there, &open[1..], None, false, b"x");
+        assert!(there.unwrap_err().ends_with("Choose another folder."));
+        // The other name of the lost file is that file still.
+        let said = rescue.save_as(&replacing(&link), &open[1..], None, false, b"x");
+        assert!(said.unwrap_err().contains("you opened"));
+        let safe = near.join("safe.pdf");
+        rescue
+            .save_as(&replacing(&safe), &open[1..], None, false, b"safe")
+            .unwrap();
+        assert_eq!(save(&rescue, &open[1..], b"later"), safe);
+        assert!(start.elapsed() < Duration::from_secs(8));
+
+        drop(gone);
+        for file in [&lost, &used, &link] {
+            assert_eq!(std::fs::read(file).unwrap(), b"keep");
+        }
+        // The drive is being asked again now, which can keep the folder there for a moment.
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The drive is gone, and the system says so each time after a while.
+    #[test]
+    fn a_drive_that_answers_with_an_error_ends_the_save() {
+        let dir = folder("error-drive");
+        let (near, far) = (dir.join("near"), dir.join("far"));
+        for folder in [&near, &far] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let (lost, kept) = (far.join("a.pdf"), near.join("b.pdf"));
+        for file in [&lost, &kept] {
+            std::fs::write(file, b"keep").unwrap();
+        }
+        let copy = EditedCopy::new(lost.clone());
+        save(&copy, &[], b"before");
+        for how in [ErrorKind::TimedOut, ErrorKind::HostUnreachable] {
+            let gone = drives::fail(&far, how);
+            let start = Instant::now();
+            for copy in [&copy, &EditedCopy::new(lost.clone())] {
+                let said = copy.save(&[], None, None, false, b"x").unwrap_err();
+                assert!(said.starts_with("The drive does not answer."), "{said}");
+            }
+            // Another file is saved all the same.
+            let other = EditedCopy::new(kept.clone());
+            let open = std::slice::from_ref(&lost);
+            other.save(open, None, None, false, b"x").unwrap();
+            assert!(start.elapsed() < Duration::from_secs(2));
+            // A name is asked for only once.
+            assert_eq!(path_occupied(&lost).unwrap_err().kind(), how);
+            drop(gone);
+        }
+        assert_eq!(std::fs::read(far.join("a-edited.pdf")).unwrap(), b"before");
+        assert!(path_occupied(&lost).unwrap() && !path_occupied(&far.join("c.pdf")).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

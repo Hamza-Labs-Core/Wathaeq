@@ -10,19 +10,24 @@ use super::{
 };
 use slint::{ComponentHandle, VecModel};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use wathaeq_core::redact::{extras, redact, Counts, Extras, PagePicture};
-use wathaeq_core::{Document, Error, Rect, RedactArea, RedactError, RedactOptions, Redacted};
+use std::time::{Duration, Instant};
+use wathaeq_core::redact::{extras, redact, text_marks, text_strips, Counts, Extras, PagePicture};
+use wathaeq_core::{
+    Document, Error, PagePlace, Rect, RedactArea, RedactError, RedactOptions, Redacted,
+};
 use wathaeq_render::{render_checked, RenderOptions};
 
 /// The tool in the window that marks what to black out.
 const TOOL: i32 = 5;
 /// Smallest free area worth marking, in points.
 const MIN_AREA: f32 = 3.0;
+/// Marking every search result takes no longer than this, or a bit more.
+const LONGEST: Duration = Duration::from_secs(2);
 
 /// The part of a [`Session`] that belongs to blacking out.
 #[derive(Default)]
@@ -30,8 +35,14 @@ pub(crate) struct Marked {
     areas: Vec<RedactArea>,
     /// How many places each press marked, so that one press takes them away again.
     steps: Vec<usize>,
-    /// The pages changed, so the places were no longer where they had been marked.
-    dropped: bool,
+    /// The pages as they were when the document that is shown was made. The marks lie on these.
+    places: Vec<PagePlace>,
+    /// How many marks were removed because their pages changed, until a new file is made.
+    lost: usize,
+    /// The bar asks whether to make the new file without them.
+    asks_lost: bool,
+    /// That was answered with yes.
+    without_lost: bool,
     /// Pages that could not be read well enough, until the person says what to do with them.
     asked: BTreeSet<usize>,
     /// Pages that may become pictures.
@@ -39,10 +50,51 @@ pub(crate) struct Marked {
 }
 
 impl Marked {
-    /// Marks lie on the pages as they were.
-    pub(crate) fn pages_changed(&mut self) {
-        self.dropped |= !self.areas.is_empty();
+    pub(crate) fn on(places: Vec<PagePlace>) -> Self {
+        Self {
+            places,
+            ..Self::default()
+        }
+    }
+
+    /// The document that is shown changed, and its pages are these now. A mark stays on its page,
+    /// wherever that is now, if the page has the same content and shape as before. `same_shape`
+    /// compares a page as it was with one as it is. Every other mark is removed and counted.
+    pub(crate) fn follow(
+        &mut self,
+        now: Vec<PagePlace>,
+        same_shape: impl Fn(usize, usize) -> bool,
+    ) {
+        self.forget_answer();
+        let before = std::mem::replace(&mut self.places, now);
+        if self.areas.is_empty() {
+            return;
+        }
+        let places = self.places.iter().enumerate();
+        let at: HashMap<u64, usize> = places.map(|(i, place)| (place.id(), i)).collect();
+        let still: Vec<Option<usize>> = self
+            .areas
+            .iter()
+            .map(|area| {
+                let was = before.get(area.page)?;
+                let page = *at.get(&was.id())?;
+                (self.places[page] == *was && same_shape(area.page, page)).then_some(page)
+            })
+            .collect();
+        for (i, page) in still.into_iter().enumerate().rev() {
+            if let Some(page) = page {
+                self.areas[i].page = page;
+            } else {
+                self.remove(i);
+                self.lost += 1;
+            }
+        }
+    }
+
+    /// The new file is made.
+    fn done(&mut self) {
         self.clear();
+        self.lost = 0;
     }
 
     fn clear(&mut self) {
@@ -55,6 +107,8 @@ impl Marked {
     fn forget_answer(&mut self) {
         self.asked.clear();
         self.pictures.clear();
+        self.asks_lost = false;
+        self.without_lost = false;
     }
 
     /// Add what is not marked yet. False when that is nothing.
@@ -100,28 +154,23 @@ impl Marked {
 }
 
 impl Session {
-    /// The places of some text on its page.
-    fn text_areas(&self, page: usize, start: usize, end: usize) -> Vec<RedactArea> {
-        let (Ok(info), Ok(text)) = (self.doc.page_info(page), self.doc.page_text(page)) else {
+    /// The places of some text on its page, as high as its letters. The same letters go when
+    /// `quick`, but tails can look out of a mark.
+    fn text_areas(&self, page: usize, parts: &[(usize, usize)], quick: bool) -> Vec<RedactArea> {
+        let Ok(text) = self.doc.page_text(page) else {
             return Vec::new();
         };
-        let upright = matches!(info.rotation % 360, 0 | 180);
-        text.selection_rects(start..end)
-            .into_iter()
-            .map(|r| {
-                // Lines that are set close reach into each other. A bit less than the whole line
-                // still touches each of its own letters.
-                let less = if upright { r.w.min(r.h) * 0.12 } else { 0.0 };
-                RedactArea {
-                    page,
-                    rect: Rect {
-                        y: r.y + less,
-                        h: r.h - 2.0 * less,
-                        ..r
-                    },
-                }
-            })
-            .collect()
+        let parts = parts.iter();
+        let lines: Vec<Rect> = parts
+            .flat_map(|(start, end)| text.selection_rects(*start..*end))
+            .collect();
+        let marks = if quick {
+            text_strips(&self.doc, page, &lines)
+        } else {
+            text_marks(&self.doc, page, &lines)
+        };
+        let marks = marks.into_iter();
+        marks.map(|rect| RedactArea { page, rect }).collect()
     }
 
     fn boxes_to_black_out(&self, page: usize) -> Vec<RedactBox> {
@@ -151,6 +200,8 @@ impl Session {
 pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     let ui = win.global::<Redacting>();
     ui.set_count(session.marked.areas.len() as i32);
+    ui.set_lost(session.marked.lost as i32);
+    ui.set_asks_lost(session.marked.asks_lost);
     ui.set_version(ui.get_version().wrapping_add(1));
     // A title can be added while the bar is open.
     if ui.get_open() && !session.doc.outline().is_empty() {
@@ -160,16 +211,6 @@ pub(crate) fn sync(win: &ViewerWindow, session: &mut Session) {
     ui.set_question_many(asked.len() > 1);
     let numbers: Vec<String> = asked.iter().map(|p| (p + 1).to_string()).collect();
     ui.set_question(numbers.join("; ").into());
-    if std::mem::take(&mut session.marked.dropped) && ui.get_open() {
-        win.set_status(
-            if win.get_rtl() {
-                "تغيّرت الصفحات، فأُزيلت تحديدات الحجب. حددها من جديد."
-            } else {
-                "The pages changed, so the marks to black out were removed. Mark them again."
-            }
-            .into(),
-        );
-    }
 }
 
 /// A page as it is shown, or nothing when a part of it cannot be drawn.
@@ -221,7 +262,7 @@ impl Pen {
                     return false;
                 };
                 if let Some(range) = span.on(page, text.text.len()) {
-                    areas.extend(s.text_areas(page, range.start, range.end));
+                    areas.extend(s.text_areas(page, &[(range.start, range.end)], false));
                 }
                 true
             })
@@ -257,7 +298,7 @@ impl Pen {
                 let Some(m) = s.active_match.and_then(|i| s.matches.get(i)).cloned() else {
                     return false;
                 };
-                let areas = s.text_areas(m.page, m.start, m.end);
+                let areas = s.text_areas(m.page, &[(m.start, m.end)], false);
                 s.marked.add(areas)
             })
     }
@@ -355,11 +396,14 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>, installing:
             return;
         }
         p.change(|s| {
-            let areas = s
-                .matches
-                .iter()
-                .flat_map(|m| s.text_areas(m.page, m.start, m.end))
-                .collect();
+            let start = Instant::now();
+            let mut areas = Vec::new();
+            for found in s.matches.chunk_by(|a, b| a.page == b.page) {
+                let parts: Vec<_> = found.iter().map(|m| (m.start, m.end)).collect();
+                // The window must not stand still for a long file.
+                let quick = start.elapsed() > LONGEST;
+                areas.extend(s.text_areas(found[0].page, &parts, quick));
+            }
             s.marked.add(areas)
         });
         let capped = p.state.borrow().matches_capped;
@@ -620,7 +664,13 @@ impl Maker {
             }
             s.sync_live_document()
                 .map_err(|err| Some(refused(&err.into())))?;
+            // Said once more, because what was under them would stay in the new file.
+            let lost = s.marked.lost > 0 && !s.marked.without_lost;
+            s.marked.asks_lost = lost && !s.marked.areas.is_empty();
             sync(&win, &mut s);
+            if s.marked.asks_lost {
+                return Err(None);
+            }
             let pictures = s.marked.pictures.clone();
             (
                 Arc::clone(&s.doc),
@@ -727,7 +777,7 @@ impl Maker {
         {
             let mut s = running.state.borrow_mut();
             if s.marked.areas == running.areas {
-                s.marked.clear();
+                s.marked.done();
             }
         }
         let still = tabs.path().as_ref() == Some(&running.source);
@@ -758,6 +808,26 @@ impl Maker {
         drop(s);
         if !still || !same {
             say(win, refused(&RedactError::Unreadable(Vec::new())));
+        }
+    }
+
+    /// Make the new file although marks were removed, or go back to the marks.
+    fn answer_lost(&self, yes: bool) -> std::result::Result<(), Option<Said>> {
+        let win = self.weak.upgrade().ok_or(None)?;
+        let tabs = self.tabs.upgrade().ok_or(None)?;
+        let (_, state) = tabs.showing().ok_or(None)?;
+        {
+            let mut s = state.borrow_mut();
+            if !std::mem::take(&mut s.marked.asks_lost) {
+                return Err(None);
+            }
+            s.marked.without_lost = yes;
+            sync(&win, &mut s);
+        }
+        if yes {
+            self.apply()
+        } else {
+            Ok(())
         }
     }
 
@@ -807,6 +877,12 @@ pub(crate) fn set_writer(tabs: &Rc<TabSet>, win: &ViewerWindow, writer: Arc<dyn 
             say(&win, said);
         }
     });
+    let m = Rc::clone(&maker);
+    ui.on_answer_lost(move |yes| {
+        if let (Err(Some(said)), Some(win)) = (m.answer_lost(yes), m.weak.upgrade()) {
+            say(&win, said);
+        }
+    });
     ui.on_finished(move || maker.finished());
 }
 
@@ -839,10 +915,14 @@ mod tests {
         marked.undo();
         marked.undo();
         assert!(marked.areas.is_empty());
-        marked.pages_changed();
-        assert!(!marked.dropped, "there was nothing to lose");
-        marked.add(vec![area(1)]);
-        marked.pages_changed();
-        assert!(marked.dropped && marked.areas.is_empty());
+        marked.follow(Vec::new(), |_, _| true);
+        assert_eq!(marked.lost, 0, "there was nothing to lose");
+        marked.add(vec![area(1), area(2)]);
+        marked.follow(Vec::new(), |_, _| true);
+        assert_eq!((marked.lost, marked.areas.len()), (2, 0));
+        assert!(marked.steps.is_empty());
+        marked.add(vec![area(3)]);
+        marked.clear();
+        assert_eq!(marked.lost, 2, "kept until a new file is made");
     }
 }

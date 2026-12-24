@@ -36,6 +36,7 @@ mod sign;
 mod tabs;
 mod writing;
 pub use data::data_folder;
+pub mod drives;
 #[cfg(feature = "test-probe")]
 pub use paper::{last_raster_stages, mapping_count};
 pub mod plural;
@@ -45,6 +46,8 @@ pub use save_as::{save_target, SaveTarget};
 #[doc(hidden)]
 pub use shared::window_event;
 pub use shared::{in_arabic, start_settings};
+#[cfg(feature = "test-probe")]
+pub use tabs::DriveAnswer;
 pub use tabs::TabSet;
 pub mod update;
 
@@ -430,6 +433,10 @@ pub struct Session {
     /// Files that were chosen or dropped, on their way into the pages or the merge list.
     chosen: Vec<PathBuf>,
     contributing_paths: Vec<PathBuf>,
+    /// The file that a save goes to, or lies beside.
+    save_place: Option<Rc<RefCell<PathBuf>>>,
+    /// Saves it after its drive has answered, while a window shows it.
+    late_save: Option<std::rc::Weak<save_as::LateSave>>,
     title: String,
     options: RenderOptions,
     paper: i32,
@@ -506,12 +513,14 @@ impl Session {
         session.edit = edit;
         session.lock = lock;
         session.sync_live_document()?;
+        session.marked = redact::Marked::on(session.edit.page_places());
         Ok(session)
     }
 
     fn from_document(doc: Arc<Document>, bytes: Vec<u8>, filename: String) -> Self {
         let edit = EditSession::from_document(Arc::clone(&doc), bytes);
         let doc_revision = edit.revision();
+        let places = edit.page_places();
         let title = doc
             .metadata()
             .title
@@ -527,6 +536,8 @@ impl Session {
             merge_queue: Vec::new(),
             chosen: Vec::new(),
             contributing_paths: Vec::new(),
+            save_place: None,
+            late_save: None,
             title,
             options: RenderOptions::default(),
             paper: 0,
@@ -546,7 +557,7 @@ impl Session {
             collapsed_outline: HashSet::new(),
             markup: markup::MarkState::default(),
             forms: forms::FormState::default(),
-            marked: redact::Marked::default(),
+            marked: redact::Marked::on(places),
             lock: None,
             only_titles: false,
         };
@@ -566,7 +577,7 @@ impl Session {
         }
         let new_doc = self.edit.live_document()?;
         let new_count = new_doc.page_count();
-        self.doc = new_doc;
+        let old_doc = std::mem::replace(&mut self.doc, new_doc);
         self.doc_revision = rev;
         let only_comments = self.note_live_change();
         if only_titles {
@@ -579,7 +590,15 @@ impl Session {
             self.selection_anchor = None;
             return Ok(true);
         }
-        self.marked.pages_changed();
+        let new_doc = Arc::clone(&self.doc);
+        self.marked.follow(self.edit.page_places(), |before, now| {
+            let (Ok(a), Ok(b)) = (old_doc.page_info(before), new_doc.page_info(now)) else {
+                return false;
+            };
+            // Sizes are written with a few decimals.
+            let same = |a: f32, b: f32| (a - b).abs() < 0.01;
+            a.rotation == b.rotation && same(a.width, b.width) && same(a.height, b.height)
+        });
         self.page_cache.clear();
         self.thumb_cache.clear();
         self.partial_pages.clear();
@@ -831,6 +850,7 @@ impl Session {
     /// Record an imported source filesystem path for save-target collision protection.
     pub fn record_contributing_path(&mut self, path: PathBuf) {
         if !self.contributing_paths.iter().any(|p| p == &path) {
+            drives::ask(&path);
             self.contributing_paths.push(path);
         }
     }
@@ -4347,6 +4367,7 @@ fn bind_session(
             } else {
                 SaveMode::Incremental
             };
+            let mut done = false;
             if let Some(sink) = &save_sink {
                 update::take_saved_as();
                 let mut s = state.borrow_mut();
@@ -4360,6 +4381,7 @@ fn bind_session(
                     Ok(msg) => {
                         // Clear dirty ONLY after durable persistence succeeds!
                         s.mark_saved();
+                        done = true;
                         // The tab is the file from Save As, and goes along when a later save had
                         // to take another name.
                         let tabs = updater_binding.tabs.borrow().upgrade();
@@ -4384,6 +4406,7 @@ fn bind_session(
                 }
             }
             w.invoke_save_requested(compact);
+            done
         })
     };
     layout::bind(win, &state);
