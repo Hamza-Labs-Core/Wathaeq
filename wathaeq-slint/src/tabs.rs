@@ -4,11 +4,11 @@
 //! again when another tab is chosen.
 
 use super::{
-    bind_session, forms, markup, read_bounded_local_file, save_target,
+    bind_session, compare::Desk, forms, markup, read_bounded_local_file, save_target,
     update::{
         restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
     },
-    CloseQuestion, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, Recover,
+    CloseQuestion, Comparing, ExportPageSink, ExportQuestion, Forms, LruCache, Markup, PageLayout, Recover,
     Redacting, SaveSink, Session, Signing, Splitting, TabItem, Tabs, ViewerWindow, PAGE_CACHE_BYTES,
 };
 use recover::{Kept, Recovery};
@@ -150,6 +150,7 @@ pub struct TabSet {
     recovery: Recovery,
     /// Hears of each file that opens, or is saved under a new name.
     opened: RefCell<Option<Opened>>,
+    comparing: Rc<Desk>,
 }
 
 type Opened = Box<dyn Fn(&Path)>;
@@ -176,6 +177,7 @@ impl TabSet {
             problem: RefCell::default(),
             recovery: Recovery::default(),
             opened: RefCell::default(),
+            comparing: Desk::bind(win, limits),
         });
         *set.binding.tabs.borrow_mut() = Rc::downgrade(&set);
         let ui = win.global::<Tabs>();
@@ -240,6 +242,26 @@ impl TabSet {
             }
         });
         set
+    }
+
+    /// Show what changed from `path` to the file that is showing.
+    pub fn compare(&self, path: PathBuf) {
+        let (Some(win), Some((_, state))) = (self.weak.upgrade(), self.showing()) else {
+            return;
+        };
+        // The way it is now when it is open here too, with changes that are not saved. The file
+        // that is showing is compared with what is saved of it.
+        let open = self.find(&path).filter(|i| Some(*i) != self.current.get());
+        let live = open.and_then(|i| match &self.tabs.borrow()[i].held {
+            Held::Open(open) => Some(Arc::clone(open.state.borrow().document())),
+            _ => None,
+        });
+        let state = state.borrow();
+        // Both by the name of the file: two versions often have the same title.
+        let title = self.current.get().map(|i| self.tabs.borrow()[i].name());
+        let title = title.unwrap_or_else(|| state.title().to_string());
+        let new = (title, Arc::clone(state.document()));
+        self.comparing.start(&win, new, name(&path), path, live);
     }
 
     /// Call `opened` with each file that opens from now on, or is saved under a new name. Files
@@ -968,6 +990,7 @@ fn missing(files: &[(PathBuf, String)]) -> Vec<bool> {
 /// Take away what belongs to the last file, and go to the place kept for the next one.
 fn clear(win: &ViewerWindow, view: Option<View>) {
     win.invoke_forget_place();
+    win.global::<Comparing>().invoke_close();
     win.set_error_text("".into());
     win.set_status("".into());
     win.set_password_error("".into());

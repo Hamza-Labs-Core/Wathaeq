@@ -3,8 +3,9 @@
 //! between the pages, or put on the merge list.
 
 use super::{
-    parse_page_list_ordered, read_bounded_local_file, CloseQuestion, Dropping, ExportQuestion, Markup,
-    MergeQueueItem, PrintState, Protecting, RecentFiles, Redacting, Session, TabSet, ViewerWindow,
+    parse_page_list_ordered, read_bounded_local_file, CloseQuestion, Comparing, Dropping,
+    ExportQuestion, Markup, MergeQueueItem, PrintState, Protecting, RecentFiles, Redacting,
+    Session, TabSet, ViewerWindow,
 };
 use maktab_kit::drops::Drag;
 use slint::{ComponentHandle, LogicalPosition};
@@ -223,6 +224,8 @@ fn asking(win: &ViewerWindow) -> bool {
         || win.global::<Protecting>().get_open()
         || !win.global::<RecentFiles>().get_missing().is_empty()
         || win.get_password_started()
+        // The pages behind two files that are compared cannot be seen.
+        || win.global::<Comparing>().get_open()
         || !win.get_pending_link_url().is_empty()
 }
 

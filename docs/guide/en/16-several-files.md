@@ -30,6 +30,42 @@ With one file open there is no such button. Press <kbd>Ctrl+K</kbd> and run **Op
 
 A window that opened for a PDF you double-clicked leaves the list alone, unless you turn this on there.
 
+## Compare two files
+
+See what changed between two versions of a file.
+
+1. Open the new version.
+2. Click **Compare with another file** in the toolbar, or press <kbd>Ctrl+K</kbd> and run it. In a narrow window only the command is there.
+3. Choose the old version. If it has a password, type it in the bar.
+
+The old file is on one side and the new one on the other. What was added is green, what was removed is red, and what is different is orange. A list beside them names each change with its page. The list is hidden when the window is narrow.
+
+- Press <kbd>↓</kbd> and <kbd>↑</kbd>, or click **Next change** and **Previous change**, to go from one to the next. Both files move there.
+- <kbd>PgDn</kbd> and <kbd>PgUp</kbd> move both files.
+- **Swap old and new** turns it round.
+- <kbd>Esc</kbd> closes the comparison. It does not change either file.
+
+Changes that you have not saved count too. To see them, compare the file with itself: the old side is what is saved.
+
+Wathaeq compares the words, not the page they are on. A new page or a longer paragraph does not turn everything after it into a change.
+
+- A page that is a scan or a picture is only called the same when both files have exactly the same picture. Otherwise the line at the top counts it as not compared, so look at it yourself. Two scans of one sheet are never exactly the same. A page number or a header typed on such a page is compared as text.
+- Pages with drawings and no text are compared by their look.
+- When every word of a page is the same, its pictures and drawings are compared too. When some words changed, they are not. A line at the top then says on how many pages that is so. Very small changes in a picture can be missed.
+- A very small difference is not marked, such as another font with nearly the same letters, or a thin pale line. A line at the top then says on how many pages that is so.
+- Another color or font of the same words is a change when the words stay in the same places. When the lines are broken elsewhere, only the words, their colors and the pictures are compared.
+- A page number at the top or bottom that is different is not listed. A line at the top of the window says that there are some. A number counts as a page number when it is close to the position of its page, stands after a word such as "Page", or is written like "3 of 9". All others are listed, such as the numbers of bills.
+- Not compared: comments, the text of notes, the addresses that links go to, and what is in form fields but not shown.
+- A sentence that moved is shown as removed in one place and added in the other.
+
+What it says when there is nothing in the list:
+
+- **No differences found.** The words, their places, and everything drawn on the pages are the same.
+- **No visible differences found.** The same, but there are pages among them that are compared by their look.
+- **Only page numbers are different.** Everything else is the same.
+- **The words are the same.** The words were compared, but not the look of every page.
+- **Not everything could be compared.** Some pages are scans or have small differences that are not marked, or some text or pictures can't be read. Look at those pages yourself.
+
 ## Save beside another file
 
 A file that is open in another tab is never written over. If you opened the edited copy of a file beside it, the next save makes another copy.

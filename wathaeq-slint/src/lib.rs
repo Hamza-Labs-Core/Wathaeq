@@ -14,6 +14,7 @@
 
 mod bookmarks;
 mod close;
+mod compare;
 mod data;
 mod files;
 mod forms;
@@ -2090,6 +2091,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
+    (
+        "compare",
+        "Compare with another file",
+        "مقارنة بملف آخر",
+        "",
+        false,
+    ),
     ("theme", "Switch appearance", "تبديل المظهر", "", false),
     ("language", "Switch language", "تبديل اللغة", "", false),
     ("save", "Save", "حفظ", "Ctrl+S", false),
@@ -2232,7 +2240,7 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 8] = [
+const TAB_COMMANDS: [&str; 9] = [
     "open",
     "close-tab",
     "next-tab",
@@ -2241,6 +2249,7 @@ const TAB_COMMANDS: [&str; 8] = [
     "save-as",
     "split",
     "redact",
+    "compare",
 ];
 
 /// [`palette_rows`] over all of the viewer's commands.

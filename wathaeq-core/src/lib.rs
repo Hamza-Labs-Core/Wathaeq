@@ -14,6 +14,7 @@
 #[macro_use]
 mod pack;
 mod bookmarks;
+pub mod compare;
 pub mod document;
 pub mod error;
 pub mod export;
@@ -50,6 +51,7 @@ pub mod writer;
 
 pub use shaping::ARABIC_FONT;
 pub use bookmarks::BookmarkMove;
+pub use compare::{Change, ChangeKind, Comparer, Comparison};
 pub use document::{Document, Metadata, PageInfo, PageLink, Rect};
 pub use error::{Error, Result};
 pub use export::{
