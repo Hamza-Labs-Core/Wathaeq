@@ -2956,6 +2956,8 @@ fn bind_session(
     win.set_outline(Rc::new(VecModel::from(session.visible_outline())).into());
 
     win.set_attachments(attached::entries(session.edit.base_document()));
+    win.global::<Attached>()
+        .set_more(session.edit.base_document().has_more_embedded_files());
 
     let sig_entries: Vec<SignatureEntry> = session
         .document()

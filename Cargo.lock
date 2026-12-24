@@ -5699,6 +5699,7 @@ dependencies = [
  "i-slint-backend-testing",
  "i-slint-core",
  "maktab-kit",
+ "miniz_oxide 0.8.9",
  "pdf-writer",
  "slint",
  "slint-build",

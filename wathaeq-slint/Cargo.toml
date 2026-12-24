@@ -41,5 +41,6 @@ guide-build.workspace = true
 
 [dev-dependencies]
 harfrust.workspace = true
+miniz_oxide.workspace = true
 pdf-writer.workspace = true
 i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }

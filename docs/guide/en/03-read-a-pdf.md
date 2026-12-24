@@ -115,6 +115,8 @@ Wathaeq never runs the scripts of a PDF.
 
 Wathaeq only saves these files. It never opens or runs them.
 
-- **Files that can run something.** Before it saves a program, a script, an installer, a shortcut, a disk image, a web page, a file that changes system settings, or an Office file with macros, Wathaeq says what the file is and asks you. It asks too when the name hides its real ending, and when a file such as `report.docx.pdf` is not really a PDF.
+- **Files that can run something.** Before it saves a program, a script, an installer, a shortcut, a disk image, a web page, a file that changes system settings, or an Office file with macros, Wathaeq says what the file is and asks you. It asks too when the name hides its real ending, and when the content is not what the ending says, such as a `report.pdf` that is not really a PDF. To answer with the keyboard, use <kbd>Tab</kbd> and <kbd>Enter</kbd>.
 - **The mark of the system.** On Windows and Mac, a saved file is marked as one that came from elsewhere, so the system can warn you before it opens it. Some drives, such as USB sticks, cannot keep the mark. Wathaeq then tells you.
+- **All files at once.** Together they can take up to 1 GB. If they are larger, Wathaeq says so and saves nothing, and you can save them one by one. **Stop** ends the work. The files already saved stay.
+- **Files that are not listed.** If a PDF has very many attached files, a line above the list says that there are more. A file marked **Not inside this PDF** is only named there, so Wathaeq cannot save it.
 - **Names.** Characters that a file name cannot have are replaced, and those that hide the real ending are left out. When you save all files, none of them replaces a file that exists: `list.csv` becomes `list-2.csv`.

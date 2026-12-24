@@ -50,7 +50,7 @@ mod stand_in;
 pub mod text;
 pub mod writer;
 
-pub use attached::{AttachedFile, Risk};
+pub use attached::{AttachedFile, AttachedLook, Risk};
 pub use shaping::ARABIC_FONT;
 pub use shrink::Smaller;
 pub use bookmarks::BookmarkMove;
@@ -106,5 +106,8 @@ pub use signature::{
 };
 pub use text::{Caret, GlyphBox, PageText};
 #[cfg(not(target_arch = "wasm32"))]
-pub use writer::{write_atomic, write_atomic_create_new, write_atomic_stream};
+pub use writer::{
+    write_atomic, write_atomic_create_new, write_atomic_create_new_with, write_atomic_stream,
+    write_atomic_with,
+};
 pub use writer::{PdfBuilder, PdfCopier, PdfVal, SaveMode, SaveOptions};

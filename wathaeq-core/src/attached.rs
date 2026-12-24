@@ -6,8 +6,9 @@ use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::preflight::{decode_stream_bounded, StreamDecodeErr};
-use hayro_syntax::object::{Dict, Object, Stream};
+use hayro_syntax::object::{Dict, Object, ObjectIdentifier, Stream};
 use hayro_syntax::Filter;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 /// Longest name without its ending, in bytes. Every system allows 255 with the ending and the
@@ -34,129 +35,29 @@ pub enum Risk {
     WebPage,
 }
 
-const PROGRAMS: &[&str] = &[
-    "exe", "com", "scr", "pif", "cpl", "dll", "ocx", "sys", "drv", "efi", "app", "jar", "class",
-    "jnlp", "apk", "ipa", "run", "bin", "elf", "appimage", "gadget", "xll", "mde", "accde", "hta",
-    "swf", "crx", "xpi", "vsix", "msc",
-];
-const SCRIPTS: &[&str] = &[
-    "bat",
-    "cmd",
-    "ps1",
-    "ps1xml",
-    "psm1",
-    "psd1",
-    "psc1",
-    "vb",
-    "vbs",
-    "vbe",
-    "js",
-    "jse",
-    "mjs",
-    "ws",
-    "wsf",
-    "wsh",
-    "wsc",
-    "sct",
-    "sh",
-    "bash",
-    "zsh",
-    "fish",
-    "csh",
-    "ksh",
-    "command",
-    "tool",
-    "terminal",
-    "workflow",
-    "action",
-    "scpt",
-    "scptd",
-    "applescript",
-    "osascript",
-    "py",
-    "pyw",
-    "pyc",
-    "pyz",
-    "pl",
-    "rb",
-    "php",
-    "lua",
-    "ahk",
-    "au3",
-    "chm",
-    "hlp",
-    "one",
-    "job",
-];
-const INSTALLERS: &[&str] = &[
-    "msi",
-    "msp",
-    "mst",
-    "msix",
-    "msixbundle",
-    "appx",
-    "appxbundle",
-    "appinstaller",
-    "application",
-    "pkg",
-    "mpkg",
-    "deb",
-    "rpm",
-    "snap",
-    "flatpak",
-    "flatpakref",
-    "vsto",
-    "diagcab",
-];
-const SHORTCUTS: &[&str] = &[
-    "lnk",
-    "url",
-    "website",
-    "desktop",
-    "webloc",
-    "inetloc",
-    "fileloc",
-    "scf",
-    "library-ms",
-    "search-ms",
-    "searchconnector-ms",
-    "rdp",
-    "iqy",
-    "oqy",
-    "rqy",
-    "dqy",
-    "slk",
-];
-const MACROS: &[&str] = &[
-    "docm", "dotm", "xlsm", "xltm", "xlsb", "xlam", "xla", "pptm", "potm", "ppam", "ppsm", "ppa",
-    "sldm", "mdb", "accdb", "odb",
-];
-const DISK_IMAGES: &[&str] = &[
-    "iso",
-    "img",
-    "dmg",
-    "vhd",
-    "vhdx",
-    "vmdk",
-    "udf",
-    "wim",
-    "toast",
-    "cdr",
-    "sparseimage",
-    "sparsebundle",
-];
-const SETTINGS: &[&str] = &[
-    "reg",
-    "inf",
-    "mobileconfig",
-    "settingcontent-ms",
-    "theme",
-    "themepack",
-    "deskthemepack",
-];
-const WEB_PAGES: &[&str] = &[
-    "html", "htm", "xhtml", "xht", "shtml", "mht", "mhtml", "svg", "svgz",
-];
+// What Outlook blocks, as published on
+// https://support.microsoft.com/en-us/outlook/blocked-attachments-in-outlook, without its own
+// mailboxes (.pst) and temporary files (.tmp), and what matters on macOS and Linux.
+const PROGRAMS: &str =
+    "exe com scr pif cpl dll ocx sys drv efi app jar class jnlp apk ipa run bin \
+    elf appimage gadget xll mde accde hta swf crx xpi vsix msc xbap shs prg fxp pcd plg vsw";
+const SCRIPTS: &str =
+    "bat cmd ps1 ps1xml ps2 ps2xml psm1 psd1 psdm1 psc1 psc2 pssc cdxml msh msh1 \
+    msh2 mshxml msh1xml msh2xml vb vbs vbe vbp bas js jse mjs ws wsb wsf wsh wsc sct htc asp aspx \
+    sh bash zsh fish csh ksh command tool terminal workflow action scpt scptd applescript \
+    osascript py pyc pyo pyw pyz pyzw pl rb php lua ahk au3 chm its hlp hpj cnt one job";
+const INSTALLERS: &str =
+    "msi msp mst msu msix msixbundle appx appxbundle appinstaller application \
+    appref-ms pkg mpkg deb rpm snap flatpak flatpakref vsto diagcab diagcfg diagpkg cab isp ins";
+const SHORTCUTS: &str = "lnk xnk url website desktop webloc inetloc fileloc scf shb library-ms \
+    search-ms searchconnector-ms appcontent-ms asx rdp iqy oqy rqy dqy slk mad maf mag mam maq mar \
+    mas mat mau mav maw";
+const MACROS: &str = "docm dotm xlsm xltm xlsb xlam xla pptm potm ppam ppsm ppa sldm mdb accdb \
+    accda accdr ade adp mda mdt mdw mdz vsmacros odb";
+const DISK_IMAGES: &str = "iso img dmg vhd vhdx vmdk udf wim toast cdr sparseimage sparsebundle";
+const SETTINGS: &str = "reg inf mobileconfig settingcontent-ms theme themepack deskthemepack cer \
+    crt der grp mcf ops osd prf bgi udl webpnp printerexport";
+const WEB_PAGES: &str = "html htm xhtml xht shtml mht mhtml svg svgz";
 
 /// Endings that people take for harmless documents and pictures.
 const FAMILIAR: &[&str] = &[
@@ -184,7 +85,7 @@ fn risk_of_name(name: &str) -> Option<Risk> {
         (WEB_PAGES, Risk::WebPage),
     ]
     .iter()
-    .find(|(ends, _)| ends.contains(&end.as_str()))
+    .find(|(ends, _)| ends.split_whitespace().any(|known| known == end))
     .map(|(_, risk)| *risk)
 }
 
@@ -375,13 +276,32 @@ fn risk_of_bytes(bytes: &[u8]) -> Option<Risk> {
         .bytes()
         .flat_map(|letter| [letter, 0])
         .collect();
-    let has_macros = at(0, b"PK\x03\x04") && has(bytes, b"vbaProject.bin")
-        || at(0, b"\xD0\xCF\x11\xE0") && has(bytes, &macros);
+    let has_macros = at(0, b"PK\x03\x04")
+        && (has(bytes, b"vbaProject.bin") || has(bytes, b"xl/macrosheets/"))
+        || at(0, b"\xD0\xCF\x11\xE0") && (has(bytes, &macros) || has_macro_sheet(bytes));
     has_macros.then_some(Risk::Macros)
+}
+
+/// Whether an old Excel file lists a sheet with Excel 4 macros.
+fn has_macro_sheet(bytes: &[u8]) -> bool {
+    bytes.windows(12).any(|b| {
+        let &[0x85, 0, low, high, _, _, _, _, state, 1, letters, wide] = b else {
+            return false;
+        };
+        let length = usize::from(u16::from_le_bytes([low, high]));
+        let letters = usize::from(letters);
+        // With one or two bytes to a letter, and as it was before there was a choice.
+        let fits =
+            wide < 2 && length == 8 + letters * (1 + usize::from(wide)) || length == 7 + letters;
+        state < 3 && (1..32).contains(&letters) && fits
+    })
 }
 
 /// Whether the bytes can be what the last ending says. What this does not know is taken as true.
 fn fits_ending(name: &str, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
     let at = |from: usize, what: &[u8]| bytes.get(from..).is_some_and(|b| b.starts_with(what));
     let old_office = at(0, b"\xD0\xCF\x11\xE0");
     match ending(name).unwrap_or_default().as_str() {
@@ -413,10 +333,31 @@ pub struct AttachedFile {
     pub risk: Option<Risk>,
     /// The name looks like that of another kind of file.
     pub misleading: bool,
-    /// The name has two endings, and the bytes are not what the last one says.
+    /// The bytes are not what the ending of the name says.
     pub other_content: bool,
     /// The bytes are fewer than the PDF says, or not those that were packed.
     pub damaged: bool,
+}
+
+/// An attached file as it is known without keeping its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachedLook {
+    /// Its place in [`Document::embedded_files`].
+    pub index: usize,
+    pub name: String,
+    pub risk: Option<Risk>,
+    /// See [`AttachedFile::misleading`].
+    pub misleading: bool,
+    /// See [`AttachedFile::other_content`].
+    pub other_content: bool,
+}
+
+/// What the bytes of a file tell, for every file that has them under the same ending.
+#[derive(Clone, Copy, Default)]
+struct Inside {
+    size: usize,
+    risk: Option<Risk>,
+    other: bool,
 }
 
 /// Whether the checksum after the packed bytes is that of `bytes`. A stream that ends too early is
@@ -448,11 +389,71 @@ pub(crate) fn stream_of<'a>(filespec: &Dict<'a>) -> Option<Stream<'a>> {
     [&b"UF"[..], b"F", b"Unix", b"Mac", b"DOS"]
         .iter()
         .find_map(|key| ef.get::<Stream<'_>>(*key))
+        // Kept in another file.
+        .filter(|stream| {
+            let other = stream.dict().get::<Object<'_>>(b"F");
+            !matches!(other, Some(Object::String(_) | Object::Dict(_)))
+        })
 }
 
 impl Document {
     /// Read the attached file at `index` of [`Document::embedded_files`].
     pub fn attached_file(&self, index: usize, cancel: &AtomicBool) -> Result<AttachedFile> {
+        self.read_attached(index, LARGEST, cancel)
+    }
+
+    /// Look at the attached files that are in this PDF, to save them together. Many can share the
+    /// same bytes, which are unpacked once. Together they may take `most` bytes on the disk, and
+    /// nothing is unpacked beyond that.
+    pub fn look_at_attached(&self, most: usize, cancel: &AtomicBool) -> Result<Vec<AttachedLook>> {
+        let too_large = || Error::BudgetExceeded("the attached files are too large".into());
+        let mut known: HashMap<(ObjectIdentifier, Option<String>), Inside> = HashMap::new();
+        let mut room = most;
+        let mut looks = Vec::new();
+        for (index, file) in self.embedded_files().iter().enumerate() {
+            let Some(id) = file.stream else { continue };
+            let key = (id, ending(&file.name));
+            let inside = match known.get(&key) {
+                Some(inside) => *inside,
+                None => {
+                    let one = LARGEST.min(room);
+                    let inside = match self.read_attached(index, one, cancel) {
+                        Ok(read) => Inside {
+                            size: read.bytes.len(),
+                            risk: read.risk,
+                            other: read.other_content,
+                        },
+                        Err(Error::Cancelled) => return Err(Error::Cancelled),
+                        Err(Error::BudgetExceeded(_)) if one < LARGEST => return Err(too_large()),
+                        // Said when it is saved. It counts, because it was unpacked that far.
+                        Err(Error::BudgetExceeded(_)) => Inside {
+                            size: LARGEST,
+                            ..Inside::default()
+                        },
+                        Err(_) => Inside::default(),
+                    };
+                    known.insert(key, inside);
+                    inside
+                }
+            };
+            room = room.checked_sub(inside.size).ok_or_else(too_large)?;
+            looks.push(AttachedLook {
+                index,
+                name: file.name.clone(),
+                risk: file.risk.or(inside.risk),
+                misleading: file.misleading || file.risk.is_none() && inside.risk.is_some(),
+                other_content: inside.other,
+            });
+        }
+        Ok(looks)
+    }
+
+    fn read_attached(
+        &self,
+        index: usize,
+        most: usize,
+        cancel: &AtomicBool,
+    ) -> Result<AttachedFile> {
         let missing = || Error::InvalidPdf("the attached file is not in this PDF".into());
         let file = self.embedded_files().get(index).ok_or_else(missing)?;
         let id = file.stream.ok_or_else(missing)?;
@@ -462,11 +463,11 @@ impl Document {
             .get::<Stream<'_>>(id)
             .ok_or_else(missing)?;
         let limits = Limits {
-            max_stream_bytes: LARGEST,
+            max_stream_bytes: most,
             max_stream_expansion_ratio: MOST_PACKED,
             ..self.limits()
         };
-        let read = decode_stream_bounded(&stream, limits, LARGEST, Some(cancel), true, None);
+        let read = decode_stream_bounded(&stream, limits, most, Some(cancel), true, None);
         let (bytes, _) = read.map_err(|err| match err {
             StreamDecodeErr::Cancelled => Error::Cancelled,
             StreamDecodeErr::BudgetExceeded | StreamDecodeErr::ImageTooLarge => {
@@ -482,7 +483,7 @@ impl Document {
             .and_then(|size| usize::try_from(size).ok());
         let inside = risk_of_bytes(&bytes);
         Ok(AttachedFile {
-            other_content: has_two_endings(&file.name) && !fits_ending(&file.name, &bytes),
+            other_content: !fits_ending(&file.name, &bytes),
             name: file.name.clone(),
             risk: file.risk.or(inside),
             misleading: file.misleading || file.risk.is_none() && inside.is_some(),
@@ -568,6 +569,11 @@ mod tests {
             ("a.pdf.txt", "\0\x01", false),
             ("a.pdf.jpg", "GIF89a", false),
             ("a.pdf.sig", "anything", true),
+            ("invoice.pdf", "PK\x03\x04", false),
+            ("invoice.pdf", "<!DOCTYPE html><script>", false),
+            ("invoice.pdf", "", true),
+            ("list.csv", "a,b", true),
+            ("notes", "anything", true),
         ] {
             assert_eq!(fits_ending(name, bytes.as_bytes()), fits, "{name}");
         }
@@ -589,13 +595,40 @@ mod tests {
         ] {
             assert_eq!(named(name).risk, risk, "{name}");
         }
+        let listed = "ade adp apk app appcontent-ms application appref-ms appx asp aspx asx bas bat \
+            bgi cab cdxml cer chm cmd cnt com cpl crt csh der diagcab exe fxp gadget grp hlp hpj hta \
+            htc img inf ins iso isp its jar jnlp js jse ksh library-ms lnk mad maf mag mam maq mar \
+            mas mat mau mav maw mcf mda mdb mde mdt mdw mdz mht mhtml msc msh msh1 msh1xml msh2 \
+            msh2xml mshxml msi msp mst msu ops osd pcd pif pl plg prf prg printerexport ps1 ps1xml \
+            ps2 ps2xml psc1 psc2 psd1 psdm1 pssc py pyc pyo pyw pyz pyzw reg scf scr sct search-ms \
+            settingcontent-ms shb shs theme udl url vb vbe vbp vbs vhd vhdx vsmacros vsw webpnp \
+            website ws wsb wsc wsf wsh xbap xll xnk";
+        let more =
+            "accdr accda diagcfg diagpkg command tool terminal workflow desktop AppImage run \
+            deb rpm pkg mpkg dmg sh scpt webloc html svg docm xlsm";
+        for end in listed.split_whitespace().chain(more.split_whitespace()) {
+            assert!(named(&format!("a.{end}")).risk.is_some(), "{end}");
+        }
+        for end in "pdf docx xlsx csv txt png jpg zip eml".split(' ') {
+            assert_eq!(named(&format!("a.{end}")).risk, None, "{end}");
+        }
         let mut disk = vec![0; 0x9000];
         disk[0x8001..0x8006].copy_from_slice(b"CD001");
         let mut old_office = b"\xD0\xCF\x11\xE0____".to_vec();
         old_office.extend("__VBA_PROJECT".bytes().flat_map(|b| [b, 0]));
         let mut program = b"MZ".to_vec();
         program.resize(100, 0);
-        let cases: [(&[u8], Option<Risk>); 9] = [
+        // An old Excel file that lists a sheet: its length, place, whether it shows, its kind.
+        let sheet = |kind: u8| {
+            let mut file = b"\xD0\xCF\x11\xE0____".to_vec();
+            file.extend([0x85, 0, 14, 0, 9, 9, 0, 0, 1, kind, 6, 0]);
+            file.extend(b"Macro1");
+            file
+        };
+        let cases: [(&[u8], Option<Risk>); 12] = [
+            (&sheet(1), Some(Risk::Macros)),
+            (&sheet(0), None),
+            (b"PK\x03\x04..xl/macrosheets/sheet1.xml", Some(Risk::Macros)),
             (&program, Some(Risk::Program)),
             (b"\x7FELF\x02", Some(Risk::Program)),
             (b"#!/bin/sh\n", Some(Risk::Script)),

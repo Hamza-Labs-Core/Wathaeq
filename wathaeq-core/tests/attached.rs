@@ -31,6 +31,11 @@ fn pdf(files: &[(&str, &str, Option<&[u8]>)]) -> Vec<u8> {
         stream.extend_from_slice(b"\nendstream");
         objects.push(stream);
     }
+    file(&objects)
+}
+
+/// A file of these objects. The first one is the catalog.
+fn file(objects: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut table = "0000000000 65535 f \n".to_string();
     for (i, object) in objects.iter().enumerate() {
@@ -126,6 +131,69 @@ fn what_is_missing_or_damaged_is_said() {
     assert!(matches!(doc.attached_file(1, &stop), Err(Error::Cancelled)));
 }
 
+/// These names, all with the bytes of one stream.
+fn sharing(count: usize, packed: &[u8], keys: &str) -> Vec<u8> {
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 4 0 R >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".to_vec(),
+    ];
+    let names: String = (0..count)
+        .map(|i| format!("(f{i:05}) << /Type /Filespec /UF (a.txt) /EF << /F 5 0 R >> >> "))
+        .collect();
+    objects.push(format!("<< /Names [{names}] >>").into_bytes());
+    let mut stream = format!(
+        "<< /Type /EmbeddedFile {keys} /Length {} >>\nstream\n",
+        packed.len()
+    )
+    .into_bytes();
+    stream.extend_from_slice(packed);
+    stream.extend_from_slice(b"\nendstream");
+    objects.push(stream);
+    file(&objects)
+}
+
+#[test]
+fn many_names_for_the_same_bytes_stop_at_the_limit() {
+    let zeros = vec![b' '; 5_000_000];
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&zeros, 9);
+    let many = sharing(1_024, &packed, "/Filter /FlateDecode");
+    let doc = Document::open(many, Limits::standalone()).unwrap();
+    assert_eq!(doc.embedded_files().len(), 1_024);
+    assert!(!doc.has_more_embedded_files());
+    let go = AtomicBool::new(false);
+    let look = |most: usize| doc.look_at_attached(most, &go);
+    // Under the first one, between two, and one byte short of all.
+    for most in [4_999_999, 12_000_000, 5_119_999_999] {
+        assert!(
+            matches!(look(most), Err(Error::BudgetExceeded(_))),
+            "{most}"
+        );
+    }
+    // Unpacked once, so this takes no longer than one of them.
+    let looks = look(5_120_000_000).unwrap();
+    assert_eq!((looks.len(), looks[1_023].index), (1_024, 1_023));
+    assert!(looks
+        .iter()
+        .all(|look| look.risk.is_none() && !look.other_content));
+    let stop = AtomicBool::new(true);
+    let stopped = doc.look_at_attached(5_120_000_000, &stop);
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+}
+
+#[test]
+fn files_that_are_not_listed_or_not_here_are_known() {
+    let more = Document::open(sharing(1_025, b"abc", ""), Limits::standalone()).unwrap();
+    assert_eq!(more.embedded_files().len(), 1_024);
+    assert!(more.has_more_embedded_files());
+    // Its bytes are said to be in another file.
+    let other = sharing(1, b"abc", "/F (other.txt)");
+    let doc = Document::open(other, Limits::standalone()).unwrap();
+    assert!(!doc.embedded_files()[0].is_here() && read(&doc, 0).is_err());
+    let go = AtomicBool::new(false);
+    assert!(doc.look_at_attached(100, &go).unwrap().is_empty());
+}
+
 #[test]
 fn names_and_contents_tell_what_can_run() {
     let mut program = b"MZ".to_vec();
@@ -140,6 +208,7 @@ fn names_and_contents_tell_what_can_run() {
             ("(report.docx.pdf)", "", Some(b"%PDF-1.7 and so on")),
             ("(report.docx.pdf)", "", Some(b"something else")),
             ("(report.pdf.xyz)", "", Some(&program)),
+            ("(invoice.pdf)", "", Some(b"PK\x03\x04 and so on")),
         ]),
         Limits::attachment(),
     )
@@ -166,4 +235,14 @@ fn names_and_contents_tell_what_can_run() {
     assert!(read(&doc, 5).unwrap().other_content);
     let unknown = read(&doc, 6).unwrap();
     assert!(unknown.risk == Some(Risk::Program) && unknown.misleading);
+    assert!(read(&doc, 7).unwrap().other_content);
+    // Looking at all of them tells the same.
+    let looks = doc.look_at_attached(1_000_000, &AtomicBool::new(false));
+    for look in looks.unwrap() {
+        let file = read(&doc, look.index).unwrap();
+        assert_eq!(
+            (look.name, look.risk, look.misleading, look.other_content),
+            (file.name, file.risk, file.misleading, file.other_content)
+        );
+    }
 }

@@ -11,11 +11,13 @@ use std::cell::{Cell, RefCell};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use wathaeq_core::{AttachedFile, Document, Error, Risk};
+use wathaeq_core::{AttachedFile, AttachedLook, Document, Error, Risk};
 
+/// Files saved together may take this much of the disk.
+const MOST_TOGETHER: usize = 1_000_000_000;
 /// Files named in one question. The rest are counted.
 const MOST_NAMED: usize = 8;
 
@@ -79,6 +81,18 @@ struct Look {
     risk: Option<Risk>,
     misleading: bool,
     other_content: bool,
+}
+
+impl From<AttachedLook> for Look {
+    fn from(look: AttachedLook) -> Self {
+        Self {
+            index: look.index,
+            name: look.name,
+            risk: look.risk,
+            misleading: look.misleading,
+            other_content: look.other_content,
+        }
+    }
 }
 
 impl Look {
@@ -313,12 +327,29 @@ fn save_one(
     }
 }
 
-fn save_many(store: &dyn AttachedStore, from: &Origin, looks: &[Look], folder: &Path) -> Said {
+/// Why not every file was saved.
+enum Ended {
+    Stopped,
+    Full,
+}
+
+fn save_many(
+    store: &dyn AttachedStore,
+    from: &Origin,
+    looks: &[Look],
+    folder: &Path,
+    stop: &AtomicBool,
+) -> Said {
     let mut notes = Notes::default();
     let mut missed = Vec::new();
     let mut saved = 0;
+    let mut ended = None;
     for look in looks {
-        let read = from.doc.attached_file(look.index, &AtomicBool::new(false));
+        let read = from.doc.attached_file(look.index, stop);
+        if stop.load(Ordering::Relaxed) {
+            ended = Some(Ended::Stopped);
+            break;
+        }
         let stored = read.map_err(|_| NotStored::Io(ErrorKind::InvalidData));
         match stored.and_then(|file| {
             let marked = store.store_in(folder, &look.name, &file.bytes)?;
@@ -332,6 +363,10 @@ fn save_many(store: &dyn AttachedStore, from: &Origin, looks: &[Look], folder: &
                 }
             }
             Err(why @ NotStored::AppFolder) => return not_stored(&why),
+            Err(NotStored::Io(ErrorKind::StorageFull | ErrorKind::QuotaExceeded)) => {
+                ended = Some(Ended::Full);
+                break;
+            }
             Err(why) => missed.push(match why {
                 NotStored::Io(kind) => format!("\u{2068}{}\u{2069} ({kind:?})", look.name),
                 _ => format!("\u{2068}{}\u{2069}", look.name),
@@ -341,9 +376,23 @@ fn save_many(store: &dyn AttachedStore, from: &Origin, looks: &[Look], folder: &
     let (count, ar) = files(saved);
     let mut en = format!("Saved {count} in {}.", name_of(folder));
     let mut ar = format!("{ar} في {}.", name_of(folder));
+    match ended {
+        Some(Ended::Stopped) => {
+            en = format!("Stopped. {en}");
+            ar = format!("أُوقف العمل. {ar}");
+        }
+        Some(Ended::Full) => {
+            en += " The drive is full, so the rest were not saved.";
+            ar += " القرص ممتلئ، فلم يُحفظ الباقي.";
+        }
+        None => {}
+    }
     notes.add(&mut en, &mut ar);
     if missed.is_empty() {
-        return done(en, ar);
+        return match ended {
+            Some(Ended::Full) => failed(&en, &ar),
+            _ => done(en, ar),
+        };
     }
     let more = missed.len().saturating_sub(MOST_NAMED);
     missed.truncate(MOST_NAMED);
@@ -365,12 +414,26 @@ struct Saver {
     waiting: RefCell<Option<Waiting>>,
     /// The system asks where to save something.
     choosing: Cell<bool>,
+    stop: RefCell<Arc<AtomicBool>>,
 }
 
 impl Saver {
     fn busy(&self, on: bool) {
         if let Some(win) = self.weak.upgrade() {
-            win.global::<Attached>().set_busy(on);
+            let ui = win.global::<Attached>();
+            ui.set_busy(on);
+            ui.set_can_stop(false);
+        }
+    }
+
+    /// Work on many files that the window can stop.
+    fn start_many(&self, work: impl FnOnce(&AtomicBool) -> Ready + Send + 'static) {
+        let stop = Arc::<AtomicBool>::default();
+        self.stop.replace(Arc::clone(&stop));
+        self.start(move || work(&stop));
+        if let Some(win) = self.weak.upgrade() {
+            let ui = win.global::<Attached>();
+            ui.set_can_stop(ui.get_busy());
         }
     }
 
@@ -442,25 +505,18 @@ impl Saver {
 
     fn save_all(&self) {
         let Some(from) = self.from() else { return };
-        self.start(move || {
-            let listed = from.doc.embedded_files().iter().enumerate();
-            let looks = listed
-                .filter(|(_, file)| file.is_here())
-                .map(|(index, listed)| {
-                    match from.doc.attached_file(index, &AtomicBool::new(false)) {
-                        Ok(file) => Look::at(index, &file),
-                        // Said once the others are saved.
-                        Err(_) => Look {
-                            index,
-                            name: listed.name.clone(),
-                            risk: listed.risk,
-                            misleading: listed.misleading,
-                            other_content: false,
-                        },
-                    }
-                })
-                .collect();
-            Ready::All(from, looks)
+        self.start_many(move |stop| {
+            match from.doc.look_at_attached(MOST_TOGETHER, stop) {
+                Ok(looks) => Ready::All(from, looks.into_iter().map(Look::from).collect()),
+                Err(Error::Cancelled) => Ready::Said(done(
+                    "Stopped. Nothing was saved.".into(),
+                    "أُوقف العمل، ولم يُحفظ شيء.".into(),
+                )),
+                Err(_) => Ready::Said(failed(
+                    "These files take more than 1 GB together, so nothing was saved. You can save them one by one.",
+                    "حجم هذه الملفات معًا أكثر من 1 غيغابايت، فلم يُحفظ شيء. يمكنك حفظها واحدًا واحدًا.",
+                )),
+            }
         });
     }
 
@@ -596,8 +652,8 @@ impl Saver {
                         return;
                     }
                     let store = Arc::clone(&saver.store);
-                    saver.start(move || {
-                        Ready::Said(save_many(store.as_ref(), &from, &looks, &folder))
+                    saver.start_many(move |stop| {
+                        Ready::Said(save_many(store.as_ref(), &from, &looks, &folder, stop))
                     });
                 };
                 self.store.ask_folder(&win, &source, Box::new(then));
@@ -633,6 +689,7 @@ impl TabSet {
             receive,
             waiting: RefCell::default(),
             choosing: Cell::new(false),
+            stop: RefCell::default(),
         });
         let ui = win.global::<Attached>();
         ui.set_available(true);
@@ -644,6 +701,8 @@ impl TabSet {
         });
         let s = Rc::clone(&saver);
         ui.on_save_all(move || s.save_all());
+        let s = Rc::clone(&saver);
+        ui.on_stop(move || s.stop.borrow().store(true, Ordering::Relaxed));
         let s = Rc::clone(&saver);
         ui.on_answer(move |answer| s.answer(answer));
         ui.on_ready(move || saver.ready());

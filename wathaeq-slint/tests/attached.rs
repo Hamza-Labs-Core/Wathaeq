@@ -8,6 +8,7 @@ use slint::ComponentHandle;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wathaeq_slint::{Attached, AttachedStore, Chosen, NotStored, TabSet, ViewerWindow};
 
@@ -21,6 +22,9 @@ struct Shelf {
     stored: Mutex<Vec<(PathBuf, Vec<u8>)>>,
     unmarked: bool,
     full: bool,
+    /// Held while the disk is slow.
+    slow: Mutex<()>,
+    writing: AtomicBool,
 }
 
 impl Shelf {
@@ -65,6 +69,8 @@ impl AttachedStore for Shelf {
         self.put(file.into(), bytes)
     }
     fn store_in(&self, folder: &Path, name: &str, bytes: &[u8]) -> Result<bool, NotStored> {
+        self.writing.store(true, Ordering::Relaxed);
+        let _slow = self.slow.lock().unwrap();
         self.put(folder.join(name), bytes)
     }
 }
@@ -120,12 +126,16 @@ impl Drop for Opened {
 
 impl Opened {
     fn new(name: &str, rtl: bool, files: &[(&str, &str)], shelf: Shelf) -> Self {
+        Self::of(name, rtl, &pdf(files), shelf)
+    }
+
+    fn of(name: &str, rtl: bool, bytes: &[u8], shelf: Shelf) -> Self {
         let folder =
             std::env::temp_dir().join(format!("wathaeq-inside-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("report.pdf");
-        std::fs::write(&file, pdf(files)).unwrap();
+        std::fs::write(&file, bytes).unwrap();
         let (ui, tabs, _, _) = common::tabbed(rtl);
         let shelf = Arc::new(shelf);
         shelf
@@ -287,7 +297,7 @@ fn a_full_disk_and_a_drive_without_marks_are_said() {
         own.click("Save All Files");
         let said = own.ui.get_error_text();
         assert!(
-            said.starts_with("Saved 0 files") && said.contains("b.csv"),
+            said.starts_with("Saved 0 files") && said.contains("The drive is full"),
             "{said}"
         );
         drop(own);
@@ -303,6 +313,77 @@ fn a_full_disk_and_a_drive_without_marks_are_said() {
             said.starts_with("حُفظ ملفان في") && said.contains("لن يحذّرك النظام"),
             "{said}"
         );
+    });
+}
+
+/// Many names for one stream of 200 MB, which is small in the file.
+fn many_in_one() -> Vec<u8> {
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&vec![b' '; 200 << 20], 1);
+    let names: String = (0..1_024)
+        .map(|i| format!("(f{i:05}) << /Type /Filespec /UF (a.txt) /EF << /F 5 0 R >> >> "))
+        .collect();
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut table = "0000000000 65535 f \n".to_string();
+    let mut add = |object: &[u8], out: &mut Vec<u8>, i: usize| {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out.extend(format!("{i} 0 obj\n").into_bytes());
+        out.extend(object);
+        out.extend(b"\nendobj\n");
+    };
+    let catalog = "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 4 0 R >> >>";
+    add(catalog.as_bytes(), &mut out, 1);
+    add(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>", &mut out, 2);
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>";
+    add(page.as_bytes(), &mut out, 3);
+    add(format!("<< /Names [{names}] >>").as_bytes(), &mut out, 4);
+    let mut stream = format!(
+        "<< /Type /EmbeddedFile /Filter /FlateDecode /Length {} >>\nstream\n",
+        packed.len()
+    )
+    .into_bytes();
+    stream.extend(packed);
+    stream.extend(b"\nendstream");
+    add(&stream, &mut out, 5);
+    let start = out.len();
+    out.extend(
+        format!(
+            "xref\n0 6\n{table}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+        )
+        .into_bytes(),
+    );
+    out
+}
+
+#[test]
+fn files_that_would_fill_the_disk_are_not_saved_and_stopping_works() {
+    on_ui_thread(|| {
+        let own = Opened::of("bomb", false, &many_in_one(), Shelf::default());
+        own.click("Save All Files");
+        let said = own.ui.get_error_text();
+        assert!(said.contains("more than 1 GB"), "{said}");
+        assert!(own.shelf.asked().is_empty() && own.shelf.names().is_empty());
+
+        assert!(!own.sees("Stop"));
+        drop(own);
+
+        // The first file is being written when the work is stopped.
+        let files = [("a.csv", "1"), ("b.csv", "2"), ("c.csv", "3")];
+        let own = Opened::new("stop", false, &files, Shelf::default());
+        let slow = own.shelf.slow.lock().unwrap();
+        click(own.ui.window(), "Save All Files");
+        wait_until("the first file", || {
+            own.shelf.writing.load(Ordering::Relaxed)
+        });
+        settle(own.ui.window());
+        click(own.ui.window(), "Stop");
+        drop(slow);
+        own.finish();
+        assert_eq!(own.shelf.names(), ["a.csv"]);
+        assert_eq!(
+            own.ui.get_status(),
+            "Stopped. Saved 1 file in \u{2068}chosen\u{2069}."
+        );
+        assert!(!own.sees("Stop"));
     });
 }
 

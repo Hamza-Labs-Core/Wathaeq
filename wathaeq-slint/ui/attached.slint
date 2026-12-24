@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The files inside the PDF: their list, saving them, and the question before one is saved that
 // can run something. They are never opened from here.
-import { ListView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import {
     Tokens, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons,
 } from "@maktab-kit/kit.slint";
@@ -22,8 +22,13 @@ export global Attached {
     // Files can be written from here.
     in property <bool> available: false;
     in property <bool> busy: false;
+    // Many files are read or saved, which can be stopped.
+    in property <bool> can-stop: false;
+    // The PDF has more files than are listed.
+    in property <bool> more: false;
     callback save(int);
     callback save-all();
+    callback stop();
 
     // The question, open while it has a title.
     in-out property <string> title;
@@ -55,12 +60,30 @@ export component AttachedPane inherits VerticalLayout {
         padding-bottom: 4px;
         Across {
             alignment: start;
+            spacing: 4px;
             IconLabelButton {
                 icon: AppIcons.save;
                 label: Tokens.rtl ? "حفظ كل الملفات" : "Save All Files";
                 enabled: root.enabled && !Attached.busy;
                 clicked => { Attached.save-all(); }
             }
+            if Attached.can-stop: IconButton {
+                icon: AppIcons.close;
+                text: Tokens.rtl ? "إيقاف" : "Stop";
+                clicked => { Attached.stop(); }
+            }
+        }
+    }
+    if Attached.more: VerticalLayout {
+        padding: 8px;
+        Text {
+            text: Tokens.rtl
+                ? "في ملف PDF هذا ملفات مرفقة أخرى لا تظهر في هذه القائمة."
+                : "This PDF has more attached files than this list shows.";
+            font-size: 12px;
+            color: Tokens.ink-body;
+            wrap: word-wrap;
+            horizontal-alignment: Tokens.rtl ? right : left;
         }
     }
     ListView {
@@ -136,6 +159,11 @@ export component AttachedQuestion inherits FocusScope {
         if e.text == Key.Escape { root.answer(AttachedAnswer.cancel); return accept; }
         // The key that asked for the file is still down. That is no answer.
         if e.repeat && (e.text == Key.Return || e.text == " ") { return accept; }
+        if e.text == Key.DownArrow || e.text == Key.UpArrow {
+            view.content-y = min(0px, max(view.height - view.content-height,
+                view.content-y + (e.text == Key.UpArrow ? 40px : -40px)));
+            return accept;
+        }
         if e.text == Key.Backtab || e.text == (Tokens.rtl ? Key.LeftArrow : Key.RightArrow) {
             root.go(root.at == 0 ? root.last : root.at - 1);
             return accept;
@@ -151,69 +179,81 @@ export component AttachedQuestion inherits FocusScope {
         TouchArea { }
         Rectangle {
             width: min(460px, parent.width - 32px);
-            height: body.preferred-height;
+            // The answers and the space around them. In a small window the words above scroll.
+            height: min(words.preferred-height + 80px, parent.height - 32px);
             background: Tokens.popover;
             border-radius: 10px;
             border-width: 1px;
             border-color: Tokens.border-strong;
             accessible-role: groupbox;
             accessible-label: Attached.title + ". " + Attached.text;
-            body := VerticalLayout {
-                padding: 20px;
-                spacing: 8px;
-                Across {
+            view := ScrollView {
+                x: 20px;
+                y: 20px;
+                width: parent.width - 40px;
+                height: parent.height - 80px;
+                content-width: self.width;
+                content-height: words.preferred-height;
+                words := VerticalLayout {
+                    width: view.width;
                     spacing: 8px;
-                    StateIcon {
-                        state: StateKind.warning;
-                        text: Tokens.rtl ? "مرفق قد يكون خطِرًا" : "Possibly unsafe attachment";
+                    Across {
+                        spacing: 8px;
+                        StateIcon {
+                            state: StateKind.warning;
+                            text: Tokens.rtl ? "مرفق قد يكون خطِرًا" : "Possibly unsafe attachment";
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: Attached.title;
+                            color: Tokens.ink;
+                            font-size: 14px;
+                            font-weight: 600;
+                            // All of it, so that the ending is always there to see.
+                            wrap: char-wrap;
+                            horizontal-alignment: Tokens.rtl ? right : left;
+                        }
                     }
                     Text {
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        text: Attached.title;
-                        color: Tokens.ink;
-                        font-size: 14px;
-                        font-weight: 600;
-                        // All of it, so that the ending is always there to see.
-                        wrap: char-wrap;
+                        text: Attached.text;
+                        color: Tokens.ink-secondary;
+                        font-size: 13px;
+                        wrap: word-wrap;
                         horizontal-alignment: Tokens.rtl ? right : left;
                     }
                 }
-                Text {
-                    text: Attached.text;
-                    color: Tokens.ink-secondary;
-                    font-size: 13px;
-                    wrap: word-wrap;
-                    horizontal-alignment: Tokens.rtl ? right : left;
+            }
+            Rectangle {
+                x: 20px;
+                y: parent.height - 60px;
+                width: parent.width - 40px;
+                height: 40px;
+                cancel := IconLabelButton {
+                    x: Tokens.rtl ? 0px : parent.width - self.width;
+                    y: 12px;
+                    primary: true;
+                    icon: AppIcons.close;
+                    label: Tokens.rtl ? "إلغاء" : "Cancel";
+                    clicked => { root.answer(AttachedAnswer.cancel); }
                 }
-                Rectangle {
-                    height: 40px;
-                    cancel := IconLabelButton {
-                        x: Tokens.rtl ? 0px : parent.width - self.width;
-                        y: 12px;
-                        primary: true;
-                        icon: AppIcons.close;
-                        label: Tokens.rtl ? "إلغاء" : "Cancel";
-                        clicked => { root.answer(AttachedAnswer.cancel); }
-                    }
-                    save := IconLabelButton {
-                        x: Tokens.rtl ? cancel.width + 8px : cancel.x - self.width - 8px;
-                        y: 12px;
-                        icon: AppIcons.save;
-                        label: Attached.of-many
-                            ? (Tokens.rtl ? "حفظ الكل" : "Save all")
-                            : Tokens.rtl ? "حفظ على أي حال" : "Save anyway";
-                        clicked => { root.answer(AttachedAnswer.save); }
-                    }
-                    others := IconLabelButton {
-                        x: Tokens.rtl ? save.x + save.width + 8px : save.x - self.width - 8px;
-                        y: 12px;
-                        visible: root.last == 2;
-                        enabled: root.last == 2;
-                        icon: AppIcons.save;
-                        label: Tokens.rtl ? "حفظ الباقي فقط" : "Save only the others";
-                        clicked => { root.answer(AttachedAnswer.others); }
-                    }
+                save := IconLabelButton {
+                    x: Tokens.rtl ? cancel.width + 8px : cancel.x - self.width - 8px;
+                    y: 12px;
+                    icon: AppIcons.save;
+                    label: Attached.of-many
+                        ? (Tokens.rtl ? "حفظ الكل" : "Save all")
+                        : Tokens.rtl ? "حفظ على أي حال" : "Save anyway";
+                    clicked => { root.answer(AttachedAnswer.save); }
+                }
+                others := IconLabelButton {
+                    x: Tokens.rtl ? save.x + save.width + 8px : save.x - self.width - 8px;
+                    y: 12px;
+                    visible: root.last == 2;
+                    enabled: root.last == 2;
+                    icon: AppIcons.save;
+                    label: Tokens.rtl ? "حفظ الباقي فقط" : "Save only the others";
+                    clicked => { root.answer(AttachedAnswer.others); }
                 }
             }
         }

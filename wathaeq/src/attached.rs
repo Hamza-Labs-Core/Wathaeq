@@ -7,7 +7,7 @@ use rfd::AsyncFileDialog;
 use slint::ComponentHandle;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use wathaeq_core::write_atomic;
+use wathaeq_core::write_atomic_with;
 use wathaeq_slint::drives::{self, InUse};
 use wathaeq_slint::update::{safe_default_output_dir, validate_output_path_outside_install_dir};
 use wathaeq_slint::{AttachedStore, Chosen, NotStored, ViewerWindow};
@@ -68,12 +68,13 @@ impl AttachedStore for ChosenPlace {
             return Err(NotStored::InUse);
         }
         outside_app(file)?;
+        // Marked before it gets its name, so that it is never there without the mark.
         if new {
-            edited_copy::create_new(file, bytes)?;
+            edited_copy::create_new_with(file, bytes, &mark)?;
         } else {
-            write_atomic(file, bytes)?;
+            write_atomic_with(file, bytes, mark)?;
         }
-        Ok(mark(file))
+        Ok(is_marked(file))
     }
 
     fn store_in(&self, folder: &Path, name: &str, bytes: &[u8]) -> Result<bool, NotStored> {
@@ -83,8 +84,8 @@ impl AttachedStore for ChosenPlace {
             if path_occupied(&path)? {
                 continue;
             }
-            match edited_copy::create_new(&path, bytes) {
-                Ok(()) => return Ok(mark(&path)),
+            match edited_copy::create_new_with(&path, bytes, &mark) {
+                Ok(()) => return Ok(is_marked(&path)),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err.into()),
             }
@@ -102,31 +103,52 @@ fn numbered(name: &str, n: usize) -> String {
     }
 }
 
-/// Note that the file came from elsewhere, and tell whether that worked. Some drives, such as
-/// USB sticks, cannot keep it.
 #[cfg(windows)]
-fn mark(file: &Path) -> bool {
+const MARK: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
+
+#[cfg(windows)]
+fn zone_of(file: &Path) -> std::ffi::OsString {
     let mut stream = file.as_os_str().to_os_string();
     stream.push(":Zone.Identifier");
-    let text = "[ZoneTransfer]\r\nZoneId=3\r\n";
-    // Without streams the name is refused, or the text is gone again.
-    std::fs::write(&stream, text).is_ok()
-        && std::fs::read(&stream).is_ok_and(|kept| kept == text.as_bytes())
+    stream
+}
+
+/// Note that the file came from elsewhere. Some drives, such as USB sticks, cannot keep it, so
+/// [`is_marked`] tells whether that worked.
+#[cfg(windows)]
+fn mark(file: &Path) {
+    let _ = std::fs::write(zone_of(file), MARK);
+}
+
+#[cfg(windows)]
+fn is_marked(file: &Path) -> bool {
+    std::fs::read(zone_of(file)).is_ok_and(|kept| kept == MARK.as_bytes())
 }
 
 #[cfg(target_os = "macos")]
-fn mark(file: &Path) -> bool {
+const MARK: &str = "com.apple.quarantine";
+
+#[cfg(target_os = "macos")]
+fn mark(file: &Path) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
     // Not opened yet, when it was saved, and by which app.
     let value = format!("0081;{now:08x};Wathaeq;");
-    xattr::set(file, "com.apple.quarantine", value.as_bytes()).is_ok()
+    let _ = xattr::set(file, MARK, value.as_bytes());
+}
+
+#[cfg(target_os = "macos")]
+fn is_marked(file: &Path) -> bool {
+    xattr::get(file, MARK).is_ok_and(|kept| kept.is_some())
 }
 
 /// Other systems have no such mark. A new file cannot be run there until someone allows it.
 #[cfg(not(any(windows, target_os = "macos")))]
-fn mark(_: &Path) -> bool {
+fn mark(_: &Path) {}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn is_marked(_: &Path) -> bool {
     true
 }
 
@@ -152,13 +174,13 @@ mod tests {
 
     /// The mark as the system reads it.
     #[cfg(windows)]
-    fn is_marked(file: &Path) -> bool {
+    fn system_sees_mark(file: &Path) -> bool {
         let mut stream = file.as_os_str().to_os_string();
         stream.push(":Zone.Identifier");
         std::fs::read_to_string(stream).is_ok_and(|text| text.contains("ZoneId=3"))
     }
     #[cfg(target_os = "macos")]
-    fn is_marked(file: &Path) -> bool {
+    fn system_sees_mark(file: &Path) -> bool {
         let read = std::process::Command::new("/usr/bin/xattr")
             .args(["-p", "com.apple.quarantine"])
             .arg(file)
@@ -168,7 +190,7 @@ mod tests {
     }
     /// No program: nobody may run it.
     #[cfg(not(any(windows, target_os = "macos")))]
-    fn is_marked(file: &Path) -> bool {
+    fn system_sees_mark(file: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(file).unwrap().permissions().mode() & 0o111 == 0
     }
@@ -178,8 +200,17 @@ mod tests {
         let folder = Folder::new("one");
         let file = folder.0.join("مرفق.exe");
         assert!(ChosenPlace.store(&file, true, &[], b"one").unwrap());
-        assert!(is_marked(&file));
+        assert!(system_sees_mark(&file));
         assert_eq!(std::fs::read(&file).unwrap(), b"one");
+        // It had the mark before it had its name.
+        let early = folder.0.join("early");
+        let seen = std::cell::Cell::new(false);
+        edited_copy::create_new_with(&early, b"three", &|unnamed| {
+            mark(unnamed);
+            seen.set(!early.exists() && system_sees_mark(unnamed));
+        })
+        .unwrap();
+        assert!(seen.get() && system_sees_mark(&early));
 
         // It came after the choice, so nobody was asked.
         let again = ChosenPlace.store(&file, true, &[], b"two");
@@ -190,7 +221,7 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"one");
         ChosenPlace.store(&file, false, &[], b"two").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"two");
-        assert!(is_marked(&file));
+        assert!(system_sees_mark(&file));
 
         let open = [folder.0.join(".").join("مرفق.exe")];
         let taken = ChosenPlace.store(&file, false, &open, b"three");
@@ -219,7 +250,7 @@ mod tests {
             let file = folder.0.join(name);
             assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{name}");
             assert_eq!(
-                is_marked(&file),
+                system_sees_mark(&file),
                 name != "data.csv" || cfg!(target_os = "linux")
             );
         }
