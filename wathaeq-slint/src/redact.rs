@@ -926,6 +926,8 @@ fn report(name: &str, done: &Redacted, options: &RedactOptions, had: Extras, rtl
         "A removed picture or drawing is also used in another place of the file, where it stays.",
         "توجد صورة أو رسم مما حُذف في موضع آخر من الملف، وهو باقٍ هناك.",
     );
+    let [en, ar] = super::parts::UNCLEAR;
+    add(done.unclear, en, ar);
     add(
         true,
         "The new file has no title, author, scripts or reading structure for screen readers.",

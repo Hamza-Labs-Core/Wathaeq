@@ -25,10 +25,10 @@ use crate::limits::Limits;
 use crate::shaping::{is_mark as is_arabic_transparent, reverse_rtl_clusters, ARABIC_FONT};
 use crate::pages::{apply_overlays_compact_preserving, to_arabic_indic, OverlayLayer};
 use crate::writer::{
-    convert_maybe_ref_preserving, inspect_pdf_base_xref, PdfBuilder, PdfCopier, PdfVal,
+    convert_maybe_ref_preserving, inspect_pdf_base_xref, PdfBuilder, PdfCopier, PdfVal, Written,
 };
 use hayro_syntax::object::{
-    Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
+    Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
 };
 use hayro_syntax::xref::XRef;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -2444,7 +2444,7 @@ fn parse_pdf_rect(val: &PdfVal) -> Option<(f64, f64, f64, f64)> {
     Some((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
 }
 
-fn resolve_val_from_builder_or_base(
+pub(crate) fn resolve_val_from_builder_or_base(
     builder: &PdfBuilder,
     base_xref: Option<&XRef>,
     val: &PdfVal,
@@ -3720,6 +3720,7 @@ pub(crate) fn apply_overlays_to_builder(
                             });
                         }
                         let mut wm_copier = PdfCopier::new(wm_doc.raw_pdf(), limits);
+                        wm_copier.mark_source_pages_tree_pruned();
                         let (fid, fw, fh) = crate::export::page_to_form_xobject(
                             &wm_doc,
                             *page_index,
@@ -4163,6 +4164,16 @@ pub fn strip_wathaeq_overlays_with_options(
     kind_filter: Option<OverlayKind>,
     allow_decrypt: bool,
 ) -> Result<Vec<u8>> {
+    strip_wathaeq_overlays_checked(doc, kind_filter, allow_decrypt).map(|new| new.bytes)
+}
+
+/// [`strip_wathaeq_overlays_with_options`], and whether something in the file could not be read to
+/// its end, so that it may hold content of deleted pages.
+pub fn strip_wathaeq_overlays_checked(
+    doc: &Document,
+    kind_filter: Option<OverlayKind>,
+    allow_decrypt: bool,
+) -> Result<Written> {
     crate::pages::ensure_not_truncated(doc, "strip overlays")?;
     if !allow_decrypt && doc.security_report().encryption.encrypted {
         return Err(Error::EncryptionUnsupported(
@@ -4179,20 +4190,34 @@ pub fn strip_wathaeq_overlays_with_options(
     let pages_id = builder.try_alloc_id()?;
     let mut copier = PdfCopier::new(pdf, limits);
     copier.mark_source_pages_tree_pruned();
+    copier.seed_mapping(xref.root_id(), catalog_id);
 
     let count = doc.page_count();
     let mut page_ids = Vec::with_capacity(count);
+    let mut annots: HashMap<ObjectIdentifier, u32> = HashMap::new();
     for p in 0..count {
         let pid = builder.try_alloc_id()?;
         page_ids.push(pid);
         if let Some(oid) = pdf.pages()[p].raw().obj_id() {
             copier.seed_mapping(oid, pid);
         }
+        let list = pdf.pages()[p].raw().get::<HArray<'_>>(b"Annots");
+        for annot in list.iter().flat_map(HArray::raw_iter) {
+            let Some(id) = annot.as_obj_ref().map(ObjectIdentifier::from) else {
+                continue;
+            };
+            if let std::collections::hash_map::Entry::Vacant(e) = annots.entry(id) {
+                let new_id = builder.try_alloc_id()?;
+                e.insert(new_id);
+                copier.seed_mapping(id, new_id);
+            }
+        }
     }
+    copier.leave_rest(&(0..count).collect(), &annots, true);
 
     let mut removed_ocg_ids: HashSet<u32> = HashSet::new();
     for (p, &pid) in page_ids.iter().enumerate() {
-        copier.import_page_into(p, pid, pages_id, None, true, &mut builder)?;
+        copier.import_page_into(p, pid, pages_id, Some(&annots), true, &mut builder)?;
         strip_page_overlays(&mut builder, pid, kind_filter, &mut removed_ocg_ids);
     }
 
@@ -4207,12 +4232,20 @@ pub fn strip_wathaeq_overlays_with_options(
     );
 
     let mut catalog = if let Some(base_cat) = xref.get::<HDict<'_>>(xref.root_id()) {
-        copier.convert_dict(&base_cat, &mut builder, 0, &[b"Pages"])?
+        copier.convert_dict(&base_cat, &mut builder, 0, &[b"Pages", b"Outlines"])?
     } else {
         PdfVal::Dict(Vec::new())
     };
     catalog.dict_set(b"Type", PdfVal::name(b"Catalog"));
     catalog.dict_set(b"Pages", PdfVal::obj_ref(pages_id));
+    crate::pages::rebuild_outline(
+        doc,
+        &page_ids,
+        &mut copier,
+        &mut builder,
+        &mut catalog,
+        limits,
+    )?;
 
     // Also identify any Wathaeq OCGs matching `kind_filter` inside `/Catalog /OCProperties`
     // and prune ONLY those OCGs while preserving all unrelated document OCGs!
@@ -4223,6 +4256,11 @@ pub fn strip_wathaeq_overlays_with_options(
             catalog.dict_set(b"OCProperties", cleaned);
         }
     }
+    let there: HashSet<u32> = page_ids.iter().copied().collect();
+    let partial = copier.is_partial();
+    let depth = limits.max_depth;
+    crate::pages::drop_lost(&mut builder, &mut catalog, &page_ids, partial, depth)?;
+    crate::left_out::clean(&mut builder, &mut catalog, &there, partial, limits.max_depth);
 
     builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
@@ -4237,7 +4275,10 @@ pub fn strip_wathaeq_overlays_with_options(
         }
     }
 
-    builder.finish_compact(limits)
+    Ok(Written {
+        bytes: builder.finish_compact(limits)?,
+        unclear: builder.is_unclear(),
+    })
 }
 
 fn strip_page_overlays(

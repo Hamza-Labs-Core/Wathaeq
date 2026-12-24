@@ -36,7 +36,11 @@ Click **Compact save** in the actions bar to change the way the file is written.
 - **Incremental** is the default. It keeps the original content of the file and adds your changes at the end. Use it for a signed PDF. Another reader can still report that the file changed after it was signed.
 - **Compact** writes the whole file anew and leaves out what is no longer used. The signatures of a signed PDF are no longer valid in the new file.
 
-In **Incremental** mode, a page you delete is no longer shown, but its content can stay in the file. Hidden pictures of a deleted page can stay in the file with **Compact** too. If a page is private, [export the pages you want to send as images](11-export-pages-as-images.md) instead.
+**Incremental never removes the content of a page you delete.** The page is no longer shown, but its text and pictures stay in the file, and other programs can bring them back.
+
+**Compact** takes a deleted page out of the file, with the pictures, form fields and comments that only this page used. If the content is private, use **Compact**. If Wathaeq can't read part of the file, it leaves nothing out there, and the line at the bottom says that content from deleted pages may still be in the file.
+
+Files attached to the document stay, and so do its title, author and other properties, layer names, scripts and hidden page templates. Some forms have a second copy of all field values (XFA). It stays as long as no page was deleted.
 
 ## An encrypted file
 

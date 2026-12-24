@@ -13,7 +13,7 @@ use crate::security::decode_pdf_string_bounded;
 use crate::writer::{
     checked_pdf_gen, convert_dict_preserving_refs, convert_maybe_ref_preserving,
     find_inherited_entry, inspect_pdf_base_xref, write_incremental_update, PdfBuilder, PdfCopier,
-    PdfVal, SaveMode, SaveOptions,
+    PdfVal, SaveMode, SaveOptions, Written,
 };
 use hayro_syntax::object::{
     Array as HArray, Dict as HDict, MaybeRef, Name as HName, Object as HObject, ObjectIdentifier,
@@ -1314,7 +1314,17 @@ fn remapped_outline_forest(
             let flags = dict.get::<i64>(b"F").map(PdfVal::Int);
             let closed = dict.get::<i64>(b"Count").is_some_and(|c| c < 0);
 
+            // A title over nothing but titles of pages that are gone.
+            let had_some = dict
+                .get_ref(b"First")
+                .is_some_and(|r| xref.get::<HDict<'_>>(r.into()).is_some());
+            let all_gone = had_some
+                && children.is_empty()
+                && depth + 1 < limits.max_depth
+                && *total_seen < limits.max_outline_items;
+
             match outcome {
+                LinkOutcome::Container if all_gone => {}
                 LinkOutcome::Container => {
                     out.push(OutlineTreeNode {
                         id: Some(cur),
@@ -2879,6 +2889,17 @@ impl EditSession {
         self.save_locked(options, self.protection())
     }
 
+    /// [`Self::save_bytes_with_options`], and whether something in the file could not be read to
+    /// its end, so that it may hold content of other pages.
+    pub fn save_checked(&self, options: SaveOptions) -> Result<Written> {
+        let mut unclear = false;
+        let bytes = self.save_changed(options, self.protection(), &mut |builder| {
+            unclear = builder.is_unclear();
+            Ok(())
+        })?;
+        Ok(Written { bytes, unclear })
+    }
+
     /// The document as it is now, without the passwords the saved file gets.
     pub(crate) fn save_open(&self, options: SaveOptions) -> Result<Vec<u8>> {
         self.save_locked(options, None)
@@ -2892,7 +2913,7 @@ impl EditSession {
         self.save_changed(options, protection, &mut |_| Ok(()))
     }
 
-    /// Save after `change` had a look at everything a compact save writes.
+    /// Save after `change` had a look at everything that is written new.
     pub(crate) fn save_changed(
         &self,
         mut options: SaveOptions,
@@ -2975,7 +2996,7 @@ impl EditSession {
                     None => builder.finish_compact(self.limits),
                 }
             }
-            SaveMode::Incremental => self.build_incremental(),
+            SaveMode::Incremental => self.build_incremental(change),
         }
     }
 
@@ -2999,6 +3020,7 @@ impl EditSession {
 
         let base_pdf = self.sources[0].raw_pdf();
         let base_xref = base_pdf.xref();
+        copiers[0].seed_mapping(base_xref.root_id(), catalog_id);
 
         // Phase 1: Preallocate target page IDs and seed surviving pages + indirect annotations
         // across EVERY contributing source BEFORE importing any page dictionaries so both
@@ -3007,9 +3029,8 @@ impl EditSession {
         let mut slot_page_ids: Vec<u32> = Vec::with_capacity(self.current.pages.len());
         let mut preallocated_annots_per_src: Vec<HashMap<ObjectIdentifier, u32>> =
             vec![HashMap::new(); self.sources.len()];
-        let mut surviving_page_ids_per_src: Vec<HashSet<ObjectIdentifier>> =
-            vec![HashSet::new(); self.sources.len()];
         let mut annot_contributing_srcs: Vec<bool> = vec![false; self.sources.len()];
+        let mut taken: Vec<HashSet<usize>> = vec![HashSet::new(); self.sources.len()];
         let mut base_src_id_to_dst_ref: HashMap<ObjectIdentifier, (u32, u16)> = HashMap::new();
         let mut base_idx_to_dst_ref: HashMap<usize, (u32, u16)> = HashMap::new();
 
@@ -3021,7 +3042,6 @@ impl EditSession {
                 base_idx_to_dst_ref.entry(base_i).or_insert((pid, 0));
                 if let Some(base_raw_page) = base_pdf.pages().get(base_i) {
                     if let Some(src_oid) = base_raw_page.raw().obj_id() {
-                        surviving_page_ids_per_src[0].insert(src_oid);
                         base_src_id_to_dst_ref.entry(src_oid).or_insert((pid, 0));
                         if copiers[0].mapped_id(src_oid).is_none() {
                             copiers[0].seed_mapping(src_oid, pid);
@@ -3031,9 +3051,9 @@ impl EditSession {
             }
 
             let mut seed_src_page = |src_idx: usize, page_idx: usize| {
+                taken[src_idx].insert(page_idx);
                 if let Some(raw_page) = self.sources[src_idx].raw_pdf().pages().get(page_idx) {
                     if let Some(src_oid) = raw_page.raw().obj_id() {
-                        surviving_page_ids_per_src[src_idx].insert(src_oid);
                         if copiers[src_idx].mapped_id(src_oid).is_none() {
                             copiers[src_idx].seed_mapping(src_oid, pid);
                         }
@@ -3086,26 +3106,12 @@ impl EditSession {
             }
         }
 
-        // Prune excluded pages and ALL unallocated indirect annotations (including annotations on
-        // visual-only replacement pages whose `/Annots` were deliberately excluded!) across EVERY source.
-        for (src_idx, doc) in self.sources.iter().enumerate() {
-            for raw_page in doc.raw_pdf().pages().iter() {
-                if let Some(src_oid) = raw_page.raw().obj_id() {
-                    if !surviving_page_ids_per_src[src_idx].contains(&src_oid) {
-                        copiers[src_idx].mark_pruned(src_oid);
-                    }
-                }
-                if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
-                    for elem in annots_arr.raw_iter() {
-                        if let MaybeRef::Ref(r) = elem {
-                            let aid: ObjectIdentifier = r.into();
-                            if !preallocated_annots_per_src[src_idx].contains_key(&aid) {
-                                copiers[src_idx].mark_pruned(aid);
-                            }
-                        }
-                    }
-                }
-            }
+        // Prune excluded pages, ALL unallocated indirect annotations (including annotations on
+        // visual-only replacement pages whose `/Annots` were deliberately excluded!) and what
+        // belongs only to them, across EVERY source.
+        for (src_idx, copier) in copiers.iter_mut().enumerate() {
+            let annots = &preallocated_annots_per_src[src_idx];
+            copier.leave_rest(&taken[src_idx], annots, src_idx == 0);
         }
 
         // Pre-embed any inserted images once (deduplicated if referenced multiple times).
@@ -3289,6 +3295,13 @@ impl EditSession {
             None,
             self.limits.max_depth,
         )?;
+        crate::left_out::clean(
+            &mut builder,
+            &mut catalog,
+            &surviving_dst_pages,
+            copiers[0].is_partial(),
+            self.limits.max_depth,
+        );
         let mut dup_annots = Vec::new();
         for copier in &mut copiers {
             dup_annots.extend(copier.take_duplicated_annots());
@@ -3376,6 +3389,7 @@ impl EditSession {
             catalog.dict_set(b"OCProperties", merged_ocp);
         }
 
+        crate::layers::keep(&mut builder, &mut catalog, None, self.limits.max_depth)?;
         builder.set_object(catalog_id, catalog);
         builder.set_catalog_id(catalog_id);
 
@@ -3393,7 +3407,11 @@ impl EditSession {
         Ok(builder)
     }
 
-    fn build_incremental(&self) -> Result<Vec<u8>> {
+    /// `change` has a look at what is added.
+    fn build_incremental(
+        &self,
+        change: &mut dyn FnMut(&mut PdfBuilder) -> Result<()>,
+    ) -> Result<Vec<u8>> {
         let base_doc = &self.sources[0];
         let is_encrypted = base_doc.security_report().encryption.encrypted;
         if is_encrypted {
@@ -3422,7 +3440,7 @@ impl EditSession {
         let mut extra_copiers: HashMap<usize, PdfCopier<'_>> = HashMap::new();
         let mut extra_preallocated_annots: HashMap<usize, HashMap<ObjectIdentifier, u32>> =
             HashMap::new();
-        let mut extra_surviving_pages: HashMap<usize, HashSet<ObjectIdentifier>> = HashMap::new();
+        let mut extra_taken: HashMap<usize, HashSet<usize>> = HashMap::new();
         let mut embedded_image_ids: HashMap<usize, u32> = HashMap::new();
 
         let needs_new_pages_tree = self.current.structural_edit;
@@ -3461,10 +3479,7 @@ impl EditSession {
                     if let Some(raw_page) = self.sources[source_idx].raw_pdf().pages().get(page_idx)
                     {
                         if let Some(src_oid) = raw_page.raw().obj_id() {
-                            extra_surviving_pages
-                                .entry(source_idx)
-                                .or_default()
-                                .insert(src_oid);
+                            extra_taken.entry(source_idx).or_default().insert(page_idx);
                             if copier.mapped_id(src_oid).is_none() {
                                 copier.seed_mapping(src_oid, pid);
                             }
@@ -3521,10 +3536,7 @@ impl EditSession {
                             .get(visual_page_idx)
                         {
                             if let Some(src_oid) = raw_page.raw().obj_id() {
-                                extra_surviving_pages
-                                    .entry(visual_source_idx)
-                                    .or_default()
-                                    .insert(src_oid);
+                                extra_taken.entry(visual_source_idx).or_default().insert(visual_page_idx);
                                 if copier.mapped_id(src_oid).is_none() {
                                     copier.seed_mapping(src_oid, pid);
                                 }
@@ -3543,10 +3555,7 @@ impl EditSession {
                                 self.sources[asrc].raw_pdf().pages().get(apage)
                             {
                                 if let Some(src_oid) = raw_page.raw().obj_id() {
-                                    extra_surviving_pages
-                                        .entry(asrc)
-                                        .or_default()
-                                        .insert(src_oid);
+                                    extra_taken.entry(asrc).or_default().insert(apage);
                                     if acopier.mapped_id(src_oid).is_none() {
                                         acopier.seed_mapping(src_oid, pid);
                                     }
@@ -3580,26 +3589,11 @@ impl EditSession {
             planned_slot_refs.push((pid, pgen));
         }
         // Prune excluded pages/annots for every secondary source used in incremental updates.
-        for (&src_idx, copier) in &mut extra_copiers {
-            let surviving = extra_surviving_pages.get(&src_idx);
-            let pre = extra_preallocated_annots.get(&src_idx);
-            for raw_page in self.sources[src_idx].raw_pdf().pages().iter() {
-                if let Some(src_oid) = raw_page.raw().obj_id() {
-                    if !surviving.is_some_and(|s| s.contains(&src_oid)) {
-                        copier.mark_pruned(src_oid);
-                        if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
-                            for elem in annots_arr.raw_iter() {
-                                if let MaybeRef::Ref(r) = elem {
-                                    let aid: ObjectIdentifier = r.into();
-                                    if !pre.is_some_and(|m| m.contains_key(&aid)) {
-                                        copier.mark_pruned(aid);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        let none = HashMap::new();
+        for (src_idx, copier) in &mut extra_copiers {
+            let pages = extra_taken.get(src_idx).cloned().unwrap_or_default();
+            let annots = extra_preallocated_annots.get(src_idx).unwrap_or(&none);
+            copier.leave_rest(&pages, annots, false);
         }
 
         let mut page_refs: Vec<(u32, u16)> = Vec::with_capacity(self.current.pages.len());
@@ -3853,6 +3847,7 @@ impl EditSession {
             catalog_dirty = true;
         }
 
+        catalog_dirty |= !builder.layers().is_empty();
         if catalog_dirty {
             let mut catalog = if let Some(base_cat) = base_xref.get::<HDict<'_>>(root_oid) {
                 convert_dict_preserving_refs(&base_cat, self.limits.max_depth, &[])?
@@ -3943,6 +3938,15 @@ impl EditSession {
                         self.limits.max_depth,
                     )?;
                 }
+                if any_base_deleted {
+                    drop_second_values(
+                        &mut builder,
+                        &mut catalog,
+                        base_xref,
+                        &base_info.obj_gens,
+                        self.limits.max_depth,
+                    )?;
+                }
             }
             match &self.current.page_labels {
                 PageLabelsPatch::Unchanged(_) => {}
@@ -3966,9 +3970,16 @@ impl EditSession {
                 )?;
                 catalog.dict_set(b"OCProperties", merged_ocp);
             }
+            crate::layers::keep(
+                &mut builder,
+                &mut catalog,
+                Some(base_xref),
+                self.limits.max_depth,
+            )?;
             builder.set_object_with_gen(root_ref.0, root_ref.1, catalog);
         }
 
+        change(&mut builder)?;
         for (&id, val) in builder.objects() {
             updates.insert(id, val.clone());
         }
@@ -3995,6 +4006,35 @@ impl EditSession {
             base_info.uses_xref_stream,
         )
     }
+}
+
+/// Take the second copy of all values (`/XFA`) out of a form that lost pages. It has the values of
+/// the deleted ones too, and a later compact save could not tell.
+fn drop_second_values(
+    builder: &mut PdfBuilder,
+    catalog: &mut PdfVal,
+    base_xref: &XRef,
+    base_gens: &HashMap<u32, u16>,
+    max_depth: usize,
+) -> Result<()> {
+    let Some(form) = catalog.dict_get(b"AcroForm").cloned() else {
+        return Ok(());
+    };
+    let Some((id, mut form)) = resolve_pdf_val(builder, Some(base_xref), &form, max_depth)? else {
+        return Ok(());
+    };
+    if form.dict_remove(b"XFA").is_none() {
+        return Ok(());
+    }
+    catalog.dict_remove(b"NeedsRendering");
+    match id {
+        Some((id, gen)) => {
+            let gen = base_gens.get(&id).copied().unwrap_or(gen);
+            builder.set_object_with_gen(id, gen, form);
+        }
+        None => catalog.dict_set(b"AcroForm", form),
+    }
+    Ok(())
 }
 
 /// Materialize all four ISO 32000-1 Table 30 inheritable page attributes (`/MediaBox`, `/CropBox`,
@@ -4687,6 +4727,51 @@ fn clean_dests_tree(
     Ok(min_key.zip(max_key))
 }
 
+/// Write the bookmarks of `doc` anew for a file with all of its pages, which are `page_ids` there.
+/// Those of pages that the file no longer shows stay behind.
+pub(crate) fn rebuild_outline(
+    doc: &Document,
+    page_ids: &[u32],
+    copier: &mut PdfCopier<'_>,
+    builder: &mut PdfBuilder,
+    catalog: &mut PdfVal,
+    limits: Limits,
+) -> Result<()> {
+    let mut by_id = HashMap::new();
+    let mut by_index = HashMap::new();
+    for (index, (page, &new)) in doc.raw_pdf().pages().iter().zip(page_ids).enumerate() {
+        by_index.insert(index, (new, 0));
+        by_id.extend(page.raw().obj_id().map(|old| (old, (new, 0))));
+    }
+    let into = Some((&mut *copier, &mut *builder));
+    let forest = extract_remapped_outline_forest(doc, &by_id, &by_index, true, into, limits)?;
+    if let Some(id) = write_outline_forest(builder, &forest)? {
+        catalog.dict_set(b"Outlines", PdfVal::obj_ref(id));
+    }
+    Ok(())
+}
+
+/// Take out of the form, and of the places that links go to, what was on pages that are gone.
+/// A form without fields stays, unless pages are missing (`partial`).
+pub(crate) fn drop_lost(
+    builder: &mut PdfBuilder,
+    catalog: &mut PdfVal,
+    page_ids: &[u32],
+    partial: bool,
+    max_depth: usize,
+) -> Result<()> {
+    let form = catalog.dict_get(b"AcroForm").filter(|_| !partial).cloned();
+    let pages: HashSet<u32> = page_ids.iter().copied().collect();
+    let none = HashSet::new();
+    clean_deleted_page_refs_and_acroform(
+        builder, page_ids, catalog, &pages, &none, None, None, max_depth,
+    )?;
+    if let Some(form) = form.filter(|_| catalog.dict_get(b"AcroForm").is_none()) {
+        catalog.dict_set(b"AcroForm", form);
+    }
+    Ok(())
+}
+
 /// Semantically clean dangling deleted-page destinations (explicit AND named!) on `/Catalog`
 /// (`/Dests`, `/Names /Dests`, `/OpenAction`) and surviving pages' annotations, and recursively
 /// clean both direct and indirect `/AcroForm /Fields` and field `/Kids` arrays (dropping empty
@@ -5286,20 +5371,17 @@ pub(crate) fn apply_overlays_compact_preserving(
     let pages_id = builder.try_alloc_id()?;
     let mut copier = PdfCopier::new(pdf, limits);
     copier.mark_source_pages_tree_pruned();
+    copier.seed_mapping(xref.root_id(), catalog_id);
 
     let count = doc.page_count();
     let mut page_ids = Vec::with_capacity(count);
     let mut preallocated_annots: HashMap<ObjectIdentifier, u32> = HashMap::new();
-    let mut src_id_to_dst: HashMap<ObjectIdentifier, (u32, u16)> = HashMap::new();
-    let mut old_idx_to_dst: HashMap<usize, (u32, u16)> = HashMap::new();
 
     for p in 0..count {
         let pid = builder.try_alloc_id()?;
         page_ids.push(pid);
-        old_idx_to_dst.insert(p, (pid, 0));
         let raw_page = &pdf.pages()[p];
         if let Some(oid) = raw_page.raw().obj_id() {
-            src_id_to_dst.insert(oid, (pid, 0));
             copier.seed_mapping(oid, pid);
         }
         if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
@@ -5317,6 +5399,8 @@ pub(crate) fn apply_overlays_compact_preserving(
             }
         }
     }
+
+    copier.leave_rest(&(0..count).collect(), &preallocated_annots, true);
 
     for (pos, &pid) in page_ids.iter().enumerate() {
         copier.import_page_into(pos, pid, pages_id, Some(&preallocated_annots), true, &mut builder)?;
@@ -5345,17 +5429,7 @@ pub(crate) fn apply_overlays_compact_preserving(
     catalog.dict_set(b"Type", PdfVal::name(b"Catalog"));
     catalog.dict_set(b"Pages", PdfVal::obj_ref(pages_id));
 
-    let outline_forest = extract_remapped_outline_forest(
-        doc,
-        &src_id_to_dst,
-        &old_idx_to_dst,
-        true,
-        Some((&mut copier, &mut builder)),
-        limits,
-    )?;
-    if let Some(outlines_id) = write_outline_forest(&mut builder, &outline_forest)? {
-        catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
-    }
+    rebuild_outline(doc, &page_ids, &mut copier, &mut builder, &mut catalog, limits)?;
 
     if !created_ocgs.is_empty() {
         let existing_ocp = catalog.dict_remove(b"OCProperties");
@@ -5368,6 +5442,10 @@ pub(crate) fn apply_overlays_compact_preserving(
         )?;
         catalog.dict_set(b"OCProperties", merged_ocp);
     }
+    let there: HashSet<u32> = page_ids.iter().copied().collect();
+    let partial = copier.is_partial();
+    drop_lost(&mut builder, &mut catalog, &page_ids, partial, limits.max_depth)?;
+    crate::left_out::clean(&mut builder, &mut catalog, &there, partial, limits.max_depth);
 
     builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
@@ -5390,6 +5468,12 @@ pub(crate) fn apply_overlays_compact_preserving(
 /// pruning deleted pages and dangling destinations cleanly.
 #[tracing::instrument(level = "info", skip(doc, selected), fields(count = selected.len()))]
 pub fn extract_pages(doc: &Document, selected: &[usize]) -> Result<Vec<u8>> {
+    extract_pages_checked(doc, selected).map(|new| new.bytes)
+}
+
+/// [`extract_pages`], and whether something on these pages could not be read to its end, so that
+/// the new file may hold content of other pages.
+pub fn extract_pages_checked(doc: &Document, selected: &[usize]) -> Result<Written> {
     ensure_not_truncated(doc, "extract pages")?;
     if selected.is_empty() {
         return Err(Error::InvalidPdf("extract_pages requires at least one page".to_string()));
@@ -5408,9 +5492,9 @@ pub fn extract_pages(doc: &Document, selected: &[usize]) -> Result<Vec<u8>> {
     let src_pdf = doc.raw_pdf();
     let mut copier = PdfCopier::new(src_pdf, limits);
     copier.mark_source_pages_tree_pruned();
+    copier.seed_mapping(src_pdf.xref().root_id(), catalog_id);
 
     let mut page_ids = Vec::with_capacity(selected.len());
-    let mut surviving_ids: HashSet<ObjectIdentifier> = HashSet::new();
     let mut preallocated_annots: HashMap<ObjectIdentifier, u32> = HashMap::new();
     let mut src_id_to_dst: HashMap<ObjectIdentifier, (u32, u16)> = HashMap::new();
     let mut old_idx_to_dst: HashMap<usize, (u32, u16)> = HashMap::new();
@@ -5421,7 +5505,6 @@ pub fn extract_pages(doc: &Document, selected: &[usize]) -> Result<Vec<u8>> {
         old_idx_to_dst.entry(old_idx).or_insert((pid, 0));
         let raw_page = &src_pdf.pages()[old_idx];
         if let Some(oid) = raw_page.raw().obj_id() {
-            surviving_ids.insert(oid);
             src_id_to_dst.entry(oid).or_insert((pid, 0));
             if copier.mapped_id(oid).is_none() {
                 copier.seed_mapping(oid, pid);
@@ -5442,23 +5525,7 @@ pub fn extract_pages(doc: &Document, selected: &[usize]) -> Result<Vec<u8>> {
             }
         }
     }
-    for raw_page in src_pdf.pages().iter() {
-        if let Some(oid) = raw_page.raw().obj_id() {
-            if !surviving_ids.contains(&oid) {
-                copier.mark_pruned(oid);
-                if let Some(annots_arr) = raw_page.raw().get::<HArray<'_>>(b"Annots") {
-                    for elem in annots_arr.raw_iter() {
-                        if let MaybeRef::Ref(r) = elem {
-                            let aid: ObjectIdentifier = r.into();
-                            if !preallocated_annots.contains_key(&aid) {
-                                copier.mark_pruned(aid);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    copier.leave_rest(&selected.iter().copied().collect(), &preallocated_annots, false);
 
     for (pos, &old_idx) in selected.iter().enumerate() {
         copier.import_page_into(
@@ -5544,9 +5611,13 @@ pub fn extract_pages(doc: &Document, selected: &[usize]) -> Result<Vec<u8>> {
         catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
     }
 
+    crate::layers::keep(&mut builder, &mut catalog, None, limits.max_depth)?;
     builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
-    builder.finish_compact(limits)
+    Ok(Written {
+        bytes: builder.finish_compact(limits)?,
+        unclear: builder.is_unclear(),
+    })
 }
 
 /// An input item for [`merge_sources`].
@@ -5578,6 +5649,12 @@ pub enum MergeInput<'a> {
 /// cleanly underneath it.
 #[tracing::instrument(level = "info", skip(inputs), fields(sources = inputs.len()))]
 pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8>> {
+    merge_sources_checked(inputs, limits).map(|new| new.bytes)
+}
+
+/// [`merge_sources`], and whether something on the pages could not be read to its end, so that
+/// the new file may hold content of pages that were not chosen.
+pub fn merge_sources_checked(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Written> {
     let limits = limits.clamped();
     if inputs.is_empty() {
         return Err(Error::InvalidPdf("merge_sources requires at least one input".to_string()));
@@ -5626,7 +5703,7 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
                 copier.mark_source_pages_tree_pruned();
 
                 let mut local_pids = Vec::with_capacity(selected.len());
-                let mut surviving_ids: HashSet<ObjectIdentifier> = HashSet::new();
+                let mut annots: HashMap<ObjectIdentifier, u32> = HashMap::new();
                 let mut src_id_to_dst: HashMap<ObjectIdentifier, (u32, u16)> = HashMap::new();
                 let mut old_idx_to_dst: HashMap<usize, (u32, u16)> = HashMap::new();
                 for &p in &selected {
@@ -5634,22 +5711,35 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
                     local_pids.push(pid);
                     old_idx_to_dst.entry(p).or_insert((pid, 0));
                     if let Some(oid) = src_pdf.pages()[p].raw().obj_id() {
-                        surviving_ids.insert(oid);
                         src_id_to_dst.entry(oid).or_insert((pid, 0));
                         if copier.mapped_id(oid).is_none() {
                             copier.seed_mapping(oid, pid);
                         }
                     }
                 }
-                for rp in src_pdf.pages().iter() {
-                    if let Some(oid) = rp.raw().obj_id() {
-                        if !surviving_ids.contains(&oid) {
-                            copier.mark_pruned(oid);
+                for &p in &selected {
+                    let list = src_pdf.pages()[p].raw().get::<HArray<'_>>(b"Annots");
+                    for annot in list.iter().flat_map(HArray::raw_iter) {
+                        let Some(id) = annot.as_obj_ref().map(ObjectIdentifier::from) else {
+                            continue;
+                        };
+                        if let std::collections::hash_map::Entry::Vacant(e) = annots.entry(id) {
+                            let new_id = builder.try_alloc_id()?;
+                            e.insert(new_id);
+                            copier.seed_mapping(id, new_id);
                         }
                     }
                 }
+                copier.leave_rest(&selected.iter().copied().collect(), &annots, false);
                 for (pos, &p) in selected.iter().enumerate() {
-                    copier.import_page_into(p, local_pids[pos], pages_id, None, true, &mut builder)?;
+                    copier.import_page_into(
+                        p,
+                        local_pids[pos],
+                        pages_id,
+                        Some(&annots),
+                        true,
+                        &mut builder,
+                    )?;
                     page_ids.push(local_pids[pos]);
                 }
 
@@ -5751,9 +5841,13 @@ pub fn merge_sources(inputs: &[MergeInput<'_>], limits: Limits) -> Result<Vec<u8
         catalog.dict_set(b"Outlines", PdfVal::obj_ref(outlines_id));
     }
 
+    crate::layers::keep(&mut builder, &mut catalog, None, limits.max_depth)?;
     builder.set_object(catalog_id, catalog);
     builder.set_catalog_id(catalog_id);
-    builder.finish_compact(limits)
+    Ok(Written {
+        bytes: builder.finish_compact(limits)?,
+        unclear: builder.is_unclear(),
+    })
 }
 
 /// Split `doc` into chunks of at most `pages_per_part` consecutive pages.
