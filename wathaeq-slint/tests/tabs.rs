@@ -16,8 +16,8 @@ use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
     after_update, drives::silence, save_target, update::saved_as,
     window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, DriveAnswer, ExportQuestion,
-    ExportTarget, Forms, Markup, Protecting, Signing, Splitting, TabItem, TabSet, Tabs,
-    ViewerWindow, Waiting,
+    ExportTarget, Forms, Markup, PartsWriter, Protecting, Signing, Splitting, TabItem, TabSet,
+    Tabs, ViewerWindow, Waiting,
 };
 
 struct Folder(PathBuf);
@@ -1080,6 +1080,7 @@ fn what_is_not_applied_is_asked_about_before_its_tab_closes() {
         for (kind, several) in kinds.into_iter().flat_map(|k| [(k, true), (k, false)]) {
             let folder = Folder::new("values");
             let (ui, tabs, _, _) = common::tabbed(false);
+            tabs.set_parts_writer(Arc::new(NoFiles));
             if several {
                 tabs.open(folder.form("other.pdf"));
             }
@@ -1157,6 +1158,28 @@ fn what_is_not_applied_is_asked_about_before_its_tab_closes() {
             let _ = ui.hide();
         }
     });
+}
+
+/// The window shows the fields for page lists only where new files can be written. No test here
+/// writes any.
+struct NoFiles;
+impl PartsWriter for NoFiles {
+    fn extracted(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn redacted(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn smaller(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn folder(&self, _: &Path) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn part(&self, _: &Path, _: &str, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn abandon(&self, _: &Path, _: &[String]) {}
 }
 
 fn choose_picture(ui: &ViewerWindow, folder: &Folder) {
@@ -1264,6 +1287,7 @@ fn what_is_not_applied_stays_with_its_tab() {
         for kind in kinds {
             let folder = Folder::new("aside");
             let (ui, tabs, _, _) = common::tabbed(false);
+            tabs.set_parts_writer(Arc::new(NoFiles));
             tabs.open(folder.form("other.pdf"));
             tabs.open(folder.book("book.pdf"));
             settle(ui.window());
