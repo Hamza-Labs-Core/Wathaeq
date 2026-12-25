@@ -121,6 +121,6 @@ fn a_field_takes_letters_of_its_own_font_only() {
     let latin = edit.fill_field(id, FieldValue::Text("Sara".into()), &vec![0].into());
     assert_eq!(latin.unwrap(), Ok(true));
     let saved = open(&edit.save_bytes(SaveMode::Incremental).unwrap());
-    let value = &saved.form().fields[0].value;
-    assert_eq!(*value, FieldValue::Text("Sara".into()));
+    let form = saved.form();
+    assert_eq!(form.fields[0].text, "Sara");
 }
