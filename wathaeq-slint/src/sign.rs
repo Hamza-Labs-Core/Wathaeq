@@ -523,8 +523,9 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>) {
         looked: Cell::new(false),
     });
     let ui = win.global::<Signing>();
-    // Drawn or chosen for the last file, and not in the hands of this signer.
+    // Drawn, typed or chosen for the last file. The next one must not show whose name it was.
     ui.set_strokes("".into());
+    ui.set_typed("".into());
     ui.set_has_picture(false);
     ui.set_picture(Image::default());
     let s = Rc::clone(&signer);

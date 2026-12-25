@@ -2,8 +2,8 @@
 //! Asks before a window with unsaved changes closes, by hand or for an update.
 
 use crate::{
-    exports::Exports, save_as, Attached, CloseAnswer, CloseQuestion, CloseWaits, Markup, Redacting,
-    Tabs, Typing, ViewerWindow,
+    exports::Exports, save_as, Attached, CloseAnswer, CloseQuestion, CloseWaits, Forms, Markup,
+    Redacting, Tabs, Typing, ViewerWindow,
 };
 use maktab_kit::window::{close_popups, request_close};
 use slint::{CloseRequestResponse, ComponentHandle, Model, Timer, Weak};
@@ -138,13 +138,35 @@ fn bring_print_back(ui: &ViewerWindow) -> bool {
     question.set_keeps_print(false);
     question.set_settling(false);
     // The print window lies over the line that says why nothing was saved.
-    question.set_print_reason(match question.get_save_failed() {
-        true if !ui.get_error_text().is_empty() => ui.get_error_text(),
-        true if question.get_unread() => ui.get_status(),
-        _ => "".into(),
-    });
+    let reason = if question.get_save_failed() {
+        why_not_saved(ui)
+    } else {
+        "".into()
+    };
+    question.set_print_reason(reason);
     ui.global::<crate::PrintState>().set_open(true);
     true
+}
+
+/// What there is to say about the save that was the last answer.
+fn why_not_saved(ui: &ViewerWindow) -> slint::SharedString {
+    let field = ui.global::<Forms>().get_problem();
+    if !ui.get_error_text().is_empty() {
+        ui.get_error_text()
+    } else if !ui.get_dirty() {
+        // It worked after all, and not all of the file could be read.
+        if ui.global::<CloseQuestion>().get_unread() {
+            ui.get_status()
+        } else {
+            "".into()
+        }
+    } else if !field.is_empty() {
+        field
+    } else if ui.get_rtl() {
+        "لم يُحفظ شيء بعد.".into()
+    } else {
+        "Nothing was saved yet.".into()
+    }
 }
 
 /// Give up the print job that is out of sight, for good.
@@ -479,6 +501,8 @@ impl CloseGuard {
                 request_close(&ui);
             }
             CloseAnswer::Save => {
+                // Not every save that stops says why here, and an older line is about something else.
+                ui.set_error_text("".into());
                 let saved =
                     ui.invoke_save_answered(ui.get_save_compact(), ui.get_allow_decrypt_save());
                 // Saving clears the changes only once the file is on disk. Until then the

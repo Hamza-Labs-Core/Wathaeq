@@ -712,6 +712,34 @@ fn a_save_that_failed_is_named_above_the_print_window() {
     });
 }
 
+/// A save can stop without a line of its own. An older one says nothing about it.
+#[test]
+fn an_older_error_is_not_named_as_the_reason() {
+    on_ui_thread(|| {
+        let folder = Folder::new("print-old");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        fill(&ui, "Mona");
+        print(&ui, true);
+        let state = ui.global::<PrintState>();
+        let question = ui.global::<CloseQuestion>();
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        question.invoke_cut_off(true);
+        settle(ui.window());
+        assert!(question.get_open());
+        ui.set_error_text("Something else went wrong.".into());
+        ui.on_save_answered(|_, _| false);
+        question.invoke_answer(CloseAnswer::Save);
+        wait_until("held job again", || state.get_open());
+        settle(ui.window());
+        assert_eq!(ui.get_print_notice(), "Nothing was saved yet.");
+        state.invoke_close();
+        tabs.finish();
+        let _ = ui.hide();
+    });
+}
+
 /// The print job of a file that was closed without saving does not come back over another file.
 #[test]
 fn a_held_job_goes_with_its_file() {
