@@ -4,6 +4,11 @@
 fn main() {
     guide_build::embed("../docs/guide");
     let kit = std::env::var_os("DEP_MAKTAB_KIT_UI_DIR").expect("maktab-kit is a dependency");
+    // For tests/cashmere.rs.
+    println!(
+        "cargo:rustc-env=MAKTAB_KIT_UI={}",
+        std::path::Path::new(&kit).display()
+    );
     let config = slint_build::CompilerConfiguration::new()
         .with_library_paths(std::collections::HashMap::from([(
             "maktab-kit".to_string(),

@@ -15,4 +15,4 @@ permissions:
 jobs:
   keep:
     # The same Maktab-Kit as in release.yml.
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/certum-cache.yml@v0.9.41
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/certum-cache.yml@v0.9.42
