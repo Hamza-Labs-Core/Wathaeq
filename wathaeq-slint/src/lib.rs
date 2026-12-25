@@ -17,6 +17,7 @@ mod attached;
 mod bookmarks;
 mod close;
 mod compare;
+mod composing;
 mod data;
 mod exports;
 mod files;
