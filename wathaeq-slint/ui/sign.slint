@@ -32,6 +32,10 @@ export global Signing {
     in-out property <bool> keep: false;
     out property <bool> ready: self.mode == 0 ? self.strokes != ""
         : self.mode == 1 ? self.typed != "" : self.has-picture;
+    // Something was drawn, typed or chosen since the panel came up.
+    in-out property <bool> touched: false;
+    // That is not on a page yet.
+    out property <bool> waits: self.open && self.ready && self.touched;
 
     // The selected signature on the page.
     in property <bool> placed: false;
@@ -257,7 +261,10 @@ export component SignPanel inherits Rectangle {
                     self.focus();
                     Typing.note(12, true);
                 }
-                edited => { Signing.problem = ""; }
+                edited => {
+                    Signing.problem = "";
+                    Signing.touched = true;
+                }
                 accepted => { if Signing.ready { root.add(); } }
             }
             if Signing.mode == 2: Across {

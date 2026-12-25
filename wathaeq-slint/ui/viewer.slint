@@ -295,6 +295,10 @@ export component WathaeqViewer inherits Rectangle {
         || root.insert-source-path != root.applied-insert-source-path
         || root.insert-page-range != root.applied-insert-page-range
         || root.range-edit-dirty
+        || Protecting.waits
+        || Numbering.waits
+        || Splitting.waits
+        || Signing.waits
         || Markup.question != ""
         // A value that does not fit its field is only on the screen.
         || Forms.problem != "";
@@ -717,6 +721,11 @@ export component WathaeqViewer inherits Rectangle {
         root.applied-insert-source-path = root.insert-source-path;
         root.applied-insert-page-range = root.insert-page-range;
         root.applied-select-range-text = root.select-range-text;
+        Numbering.applied = Numbering.typed;
+        Splitting.applied-pages = Splitting.pages;
+        Splitting.applied-lists = Splitting.lists;
+        Signing.touched = false;
+        if Protecting.open { Protecting.close(); }
     }
     public function mark-range-inline-applied(spec: string) {
         if root.select-range-text == spec {

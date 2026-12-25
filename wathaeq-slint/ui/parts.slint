@@ -12,6 +12,12 @@ export global Numbering {
     in-out property <string> first: "1";
     in-out property <string> header;
     in-out property <string> footer;
+    // What is typed, and what of it is on the pages already.
+    out property <string> typed: self.first + "\n" + self.header + "\n" + self.footer;
+    in-out property <string> applied;
+    // Something typed waits for the button.
+    out property <bool> waits: self.typed != self.applied
+        && (self.first != "1" || self.header != "" || self.footer != "");
     callback apply();
     callback remove();
     // Goes up to show and focus the settings.
@@ -28,6 +34,12 @@ export global Splitting {
     in-out property <string> every: "10";
     in-out property <string> size: "10";
     in-out property <string> lists;
+    // The last ones that files were made of.
+    in-out property <string> applied-pages;
+    in-out property <string> applied-lists;
+    // Pages are typed and wait for the button.
+    out property <bool> waits: (self.pages != "" && self.pages != self.applied-pages)
+        || (self.lists != "" && self.lists != self.applied-lists);
     in property <bool> busy: false;
     // From 0 to 1.
     in property <float> done;

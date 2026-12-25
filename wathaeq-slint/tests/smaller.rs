@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wathaeq_core::{Allowed, Document, EditSession, Limits, PageSize, Protection, SaveMode};
-use wathaeq_slint::{CloseAnswer, CloseQuestion, PartsWriter, Shrinking, TabSet, ViewerWindow};
+use wathaeq_slint::{
+    CloseAnswer, CloseQuestion, CloseWaits, PartsWriter, Shrinking, TabSet, ViewerWindow,
+};
 
 /// Keeps the new file in memory.
 #[derive(Default)]
@@ -186,12 +188,35 @@ fn a_window_that_makes_a_copy_does_not_just_close() {
                 ui.invoke_organize_insert_blank();
             }
             close();
-            assert!(ui.window().is_visible() && !question.get_open());
-            assert!(ui.get_error_text().contains("still writing files"));
+            let asks = || {
+                let is_open = question.get_waits() == CloseWaits::Files;
+                let title = find(ui.window(), "Wathaeq is still writing files");
+                assert_eq!(title.is_some(), is_open);
+                is_open && ui.window().is_visible() && !question.get_open()
+            };
+            assert!(asks());
+            // Closing again answers nothing.
+            std::thread::sleep(Duration::from_millis(1300));
+            close();
+            assert!(asks());
             if changed {
-                // Asked for again, the changes have their question first.
-                std::thread::sleep(Duration::from_millis(1300));
+                let stop = || {
+                    key(ui.window(), Key::Tab);
+                    key(ui.window(), Key::Return);
+                    settle(ui.window());
+                };
+                // The changes have their question after it. Whoever stays has stopped nothing,
+                // and is asked about the copy again.
+                stop();
+                assert!(!asks() && ui.window().is_visible() && question.get_open());
                 close();
+                assert!(ui.window().is_visible() && question.get_open());
+                question.invoke_answer(CloseAnswer::Cancel);
+                settle(ui.window());
+                assert!(ui.window().is_visible() && !question.get_open());
+                close();
+                assert!(asks());
+                stop();
                 assert!(ui.window().is_visible() && question.get_open());
                 question.invoke_answer(CloseAnswer::Discard);
             } else {
@@ -199,6 +224,7 @@ fn a_window_that_makes_a_copy_does_not_just_close() {
                 finish(&ui);
                 assert_eq!(shelf.made.lock().unwrap().len(), 1);
                 assert_eq!(ui.get_error_text(), "");
+                wait_until("no question", || !asks());
                 close();
             }
             wait_until("closed window", || !ui.window().is_visible());

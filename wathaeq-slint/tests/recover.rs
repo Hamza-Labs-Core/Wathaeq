@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use wathaeq_core::{Allowed, EditSession, Error, Limits, Protection, SaveMode};
 use wathaeq_slint::{
-    is_closing, print::Paper, print_window, CloseAnswer, CloseQuestion, Forms, Markup, PrintState,
-    Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
+    is_closing, print::Paper, print_window, CloseAnswer, CloseQuestion, CloseWaits, Forms, Markup,
+    PrintState, Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -535,6 +535,7 @@ fn the_end_of_the_session_and_quit_while_something_is_printed() {
             assert_eq!(folder.copies().len(), 1);
             settle(ui.window());
             // The shutdown was called off. The window is as it was, and asks nothing.
+            assert!(!question.get_asks());
             assert!(state.get_open() && !state.get_asking() && !question.get_open());
             assert_eq!(state.get_printing(), !held);
             assert_eq!(state.get_why_not_printed().is_empty(), !held);
@@ -555,15 +556,34 @@ fn the_end_of_the_session_and_quit_while_something_is_printed() {
                 // Nobody asks any more, and the window stays.
                 assert!(ui.window().is_visible() && !is_closing(&ui));
             } else {
-                let notice = "Nothing was printed yet. Close again";
-                assert!(ui.get_print_notice().starts_with(notice));
-                assert!(state.get_open() && !question.get_open());
-                // The second click of a double-click drops nothing.
+                let asks = || {
+                    let is_open = question.get_waits() == CloseWaits::Print;
+                    let title = find(ui.window(), "Nothing was printed yet");
+                    assert_eq!(title.is_some(), is_open);
+                    is_open && state.get_open() && !question.get_open()
+                };
+                assert!(asks());
+                // The second click of a double-click drops nothing, and neither does closing
+                // again later.
                 close();
-                assert!(state.get_open() && !question.get_open());
+                assert!(asks());
                 std::thread::sleep(Duration::from_millis(1300));
+                close();
+                assert!(asks());
+                // The Enter that goes back does not print, and the job is still held.
+                key(ui.window(), Key::Return);
+                settle(ui.window());
+                assert!(!asks() && !is_closing(&ui) && state.get_open());
+                assert!(!state.get_printing() && !state.get_why_not_printed().is_empty());
+                close();
+                assert!(asks());
+                key(ui.window(), Key::Tab);
+                key(ui.window(), Key::Return);
+                settle(ui.window());
             }
-            close();
+            if !held {
+                close();
+            }
             assert!(!state.get_open() && question.get_open() && is_closing(&ui));
             question.invoke_answer(CloseAnswer::Cancel);
             settle(ui.window());
@@ -1252,6 +1272,27 @@ fn screenshots() {
                 picture(&ui, &dir.join(format!("retina-{lang}-recover-{theme}.png")));
             }
             tabs.finish();
+
+            // Closing over a print job that was held back.
+            let folder = Folder::new(&format!("shot-held-{lang}"));
+            let path = folder.form("a.pdf");
+            let (ui, tabs, _) = folder.window(rtl, &[&path]);
+            print(&ui, true);
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            let question = ui.global::<CloseQuestion>();
+            assert!(question.get_waits() == CloseWaits::Print);
+            let paper = ui.global::<wathaeq_slint::PageView>();
+            paper.on_remember(|_| {});
+            for (theme, dark) in [("dark", true), ("light", false)] {
+                ui.set_dark(dark);
+                paper.set_choice(if dark { 1 } else { -1 });
+                let name = format!("retina-{lang}-close-held-{theme}.png");
+                picture(&ui, &dir.join(name));
+            }
+            ui.global::<PrintState>().invoke_close();
+            tabs.finish();
+            ui.hide().unwrap();
 
             // Names that need more than one line.
             let folder = Folder::new(&format!("shot-three-{lang}"));

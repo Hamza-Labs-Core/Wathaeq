@@ -389,6 +389,9 @@ impl Cutter {
                 "حدد الصفحات أولًا، أو اكتبها هنا، مثل 1-3، 5.",
             )));
         }
+        if let Some(win) = self.weak.upgrade() {
+            win.global::<Splitting>().set_applied_pages(typed.into());
+        }
         self.start(path, doc, move |job, _| job.extract(&pages));
         Ok(())
     }
@@ -463,6 +466,10 @@ impl Cutter {
                     "بهذا العدد تبقى كل الصفحات في ملف واحد.",
                 )
             }));
+        }
+        if let Some(win) = self.weak.upgrade().filter(|_| way == 3) {
+            let ui = win.global::<Splitting>();
+            ui.set_applied_lists(ui.get_lists());
         }
         self.start(path, doc, move |job, show| job.split(&by, parts, show));
         Ok(())

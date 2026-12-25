@@ -2,21 +2,15 @@
 //! Asks before a window with unsaved changes closes, by hand or for an update.
 
 use crate::{
-    exports::Exports, save_as, Attached, CloseAnswer, CloseQuestion, Markup, Redacting, Tabs,
-    Typing, ViewerWindow,
+    exports::Exports, save_as, Attached, CloseAnswer, CloseQuestion, CloseWaits, Markup, Redacting,
+    Tabs, Typing, ViewerWindow,
 };
 use maktab_kit::window::{close_popups, request_close};
-use slint::{CloseRequestResponse, ComponentHandle, Model, SharedString, Timer, Weak};
+use slint::{CloseRequestResponse, ComponentHandle, Model, Timer, Weak};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-/// A request to close that follows the last one this fast is a double-click or a key held down,
-/// and no answer. Systems wait up to a second before a held key repeats.
-const HELD_KEY: Duration = Duration::from_millis(1200);
-/// Closing again after this long says once more that files are being written.
-const FORGOTTEN: Duration = Duration::from_secs(30);
+use std::time::Duration;
 
 /// Whether closing `ui` now would lose work. The updater asks the same of each tab in turn, so a
 /// new kind of change has to make its `EditSession` dirty, as page edits do.
@@ -65,7 +59,7 @@ pub(crate) fn left_out_changed(ui: &ViewerWindow) {
 
 /// Nothing else may come up now: the window asks whether to close, prints, or is closed.
 pub(crate) fn holds(ui: &ViewerWindow) -> bool {
-    ui.global::<CloseQuestion>().get_open()
+    ui.global::<CloseQuestion>().get_asks()
         || ui.global::<crate::PrintState>().get_open()
         || !ui.window().is_visible()
 }
@@ -76,9 +70,8 @@ pub(crate) fn holds(ui: &ViewerWindow) -> bool {
 /// of a print job closes no window: whoever wants to quit after it chooses Quit once more.
 pub fn is_closing(ui: &ViewerWindow) -> bool {
     let question = ui.global::<CloseQuestion>();
-    question.get_open()
+    question.get_asks()
         || question.invoke_writing()
-        || ui.get_close_waits_for_print()
         || ui.get_update_installing()
         || !ui.global::<Markup>().get_question().is_empty()
         || ui.global::<Tabs>().get_saves_waiting() > 0
@@ -90,30 +83,20 @@ pub(crate) fn settles(ui: &ViewerWindow) -> bool {
     holds(ui) || ui.global::<CloseQuestion>().get_settling()
 }
 
-fn writing_line(rtl: bool) -> SharedString {
-    if rtl {
-        "ما زال وثائق يكتب ملفات. انتظر حتى ينتهي، أو أغلق مرة أخرى لإيقاف ذلك."
-    } else {
-        "Wathaeq is still writing files. Wait until it is done, or close again to stop it."
-    }
-    .into()
-}
-
-/// Take the line away once it is no longer true, and keep it in the language of the window.
-fn clear_writing_line(ui: Weak<ViewerWindow>, exports: Arc<Exports>) {
+/// Take the question away once everything is written. The window stays, as it does at the end of a
+/// print job.
+fn end_with_writing(ui: Weak<ViewerWindow>, exports: Arc<Exports>) {
     Timer::single_shot(Duration::from_millis(100), move || {
         let Some(win) = ui.upgrade() else { return };
-        let (shown, line) = (win.get_error_text(), writing_line(win.get_rtl()));
-        if shown != line && shown != writing_line(!win.get_rtl()) {
+        let question = win.global::<CloseQuestion>();
+        if question.get_waits() != CloseWaits::Files {
             return;
         }
         if exports.busy() {
-            if shown != line {
-                win.set_error_text(line);
-            }
-            clear_writing_line(ui, exports);
+            end_with_writing(ui, exports);
         } else {
-            win.set_error_text("".into());
+            question.set_waits(CloseWaits::None);
+            win.invoke_give_keys_back();
         }
     });
 }
@@ -152,12 +135,10 @@ pub(crate) struct CloseGuard {
     discard: Cell<bool>,
     /// The files being written.
     exports: Arc<Exports>,
-    /// Up to which job the window said that files are being written, and when it was asked last.
-    told: Cell<Option<(u64, Instant)>>,
-    /// The question was answered, so the window closes without saying it again.
-    agreed: Cell<bool>,
-    /// When the window was asked to close last while a print job is held back.
-    held: Cell<Option<Instant>>,
+    /// The person chose to stop writing files, up to the job with this number.
+    stops: Cell<Option<u64>>,
+    /// The person chose to close without the print job that is held back.
+    drops: Cell<bool>,
 }
 
 impl CloseGuard {
@@ -168,14 +149,16 @@ impl CloseGuard {
             window: ui.as_weak(),
             discard: Cell::new(false),
             exports,
-            told: Cell::new(None),
-            agreed: Cell::new(false),
-            held: Cell::new(None),
+            stops: Cell::new(None),
+            drops: Cell::new(false),
         });
         maktab_kit::install_unsaved! { ui: ui, types: crate }
         let answers = Rc::clone(&guard);
         ui.global::<CloseQuestion>()
             .on_answer(move |answer| answers.answer(answer));
+        let cuts = Rc::clone(&guard);
+        ui.global::<CloseQuestion>()
+            .on_cut_off(move |goes_on| cuts.cut_off(goes_on));
         let writes = Arc::clone(&guard.exports);
         ui.global::<CloseQuestion>()
             .on_writing(move || writes.busy());
@@ -208,56 +191,52 @@ impl CloseGuard {
         guard
     }
 
-    /// When the window said so about every file that is being written now. What it said about
-    /// earlier ones is no warning about these.
-    fn told(&self) -> Option<Instant> {
-        let newest = self.exports.newest()?;
-        let (job, at) = self.told.get()?;
-        (newest <= job).then_some(at)
+    /// Files are being written, and the person did not choose to stop all of them.
+    fn writes_on(&self) -> bool {
+        let newest = self.exports.newest();
+        if newest.is_none() {
+            self.stops.set(None);
+        }
+        newest > self.stops.get()
     }
 
-    /// Files are being written, and the person did not choose to stop that yet. `agreed` when
-    /// the question was answered since the window said it.
-    fn writes_on(&self, ui: &ViewerWindow, agreed: bool) -> bool {
-        let Some(newest) = self.exports.newest() else {
-            self.told.set(None);
-            return false;
+    /// Ask whether to close over what is being done. Asked to close again, the window asks again:
+    /// only the buttons answer.
+    fn ask_to_cut_off(&self, ui: &ViewerWindow, what: CloseWaits) {
+        // The question takes the keyboard, and would drop a word that is not finished.
+        crate::composing::finish(ui.window());
+        raise(ui);
+        let question = ui.global::<CloseQuestion>();
+        let is_new = question.get_waits() != what;
+        question.invoke_wait_for(what);
+        if is_new && what == CloseWaits::Files {
+            end_with_writing(ui.as_weak(), Arc::clone(&self.exports));
+        }
+    }
+
+    fn cut_off(&self, goes_on: bool) {
+        let Some(ui) = self.window.upgrade() else {
+            return;
         };
-        if let Some(at) = self.told() {
-            if agreed {
-                return false;
-            }
-            let since = at.elapsed();
-            if since < HELD_KEY {
-                // Held down, the keys ask again and again. Only a new press counts.
-                self.told.set(Some((newest, Instant::now())));
-                return true;
-            }
-            if since < FORGOTTEN {
-                return false;
-            }
+        let question = ui.global::<CloseQuestion>();
+        let what = question.get_waits();
+        if what == CloseWaits::None {
+            return;
         }
-        self.told.set(Some((newest, Instant::now())));
-        show(ui);
-        ui.set_error_text(writing_line(ui.get_rtl()));
-        clear_writing_line(ui.as_weak(), Arc::clone(&self.exports));
-        true
-    }
-
-    /// A print job was held back, and the window has not said yet that closing drops it. Someone
-    /// who did not see that would believe that it was printed.
-    fn drops_job(&self, ui: &ViewerWindow) -> bool {
-        if !crate::print::is_held(ui) {
-            return false;
+        // The next question, or the end of the window, comes at once.
+        question.set_settling(true);
+        question.set_waits(CloseWaits::None);
+        if what == CloseWaits::Files {
+            self.stops.set(self.exports.newest().filter(|_| goes_on));
+            if !goes_on {
+                ui.invoke_give_keys_back();
+            }
+        } else {
+            self.drops.set(goes_on);
         }
-        let last = self.held.replace(Some(Instant::now()));
-        if !ui.get_close_waits_for_print() {
-            ui.set_close_waits_for_print(true);
-            raise(ui);
-            return true;
+        if goes_on {
+            request_close(&ui);
         }
-        // Held down, the keys ask again and again. Only a new press counts.
-        last.is_some_and(|at| at.elapsed() < HELD_KEY)
     }
 
     pub(crate) fn response(&self) -> CloseRequestResponse {
@@ -270,11 +249,11 @@ impl CloseGuard {
 
     fn decide(&self) -> CloseRequestResponse {
         // An answer counts for the request that follows it, whatever comes of that.
-        let agreed = self.agreed.take();
+        let drops = self.drops.take();
         let Some(ui) = self.window.upgrade() else {
             return CloseRequestResponse::HideWindow;
         };
-        if self.discard.take() && (agreed || !self.exports.busy()) {
+        if self.discard.take() && !self.writes_on() {
             return CloseRequestResponse::HideWindow;
         }
         // A job on its way to the printer: the print window asks first. So does
@@ -282,7 +261,16 @@ impl CloseGuard {
         if crate::print_window::hold_close(&ui) || crate::print_window::busy(&ui) {
             return CloseRequestResponse::KeepWindowShown;
         }
-        if self.drops_job(&ui) {
+        // Someone who does not see that a job was held back would believe that it was printed.
+        if !drops && crate::print::is_held(&ui) {
+            let state = ui.global::<crate::PrintState>();
+            let is_pdf = state.get_why_not_printed().is_empty();
+            let what = if is_pdf {
+                CloseWaits::Pdf
+            } else {
+                CloseWaits::Print
+            };
+            self.ask_to_cut_off(&ui, what);
             return CloseRequestResponse::KeepWindowShown;
         }
         // The question must not end up under the print window.
@@ -292,12 +280,14 @@ impl CloseGuard {
             save_as::stay_open(&ui);
             return CloseRequestResponse::KeepWindowShown;
         }
-        if self.writes_on(&ui, agreed) {
+        if self.writes_on() {
+            self.ask_to_cut_off(&ui, CloseWaits::Files);
             return CloseRequestResponse::KeepWindowShown;
         }
         let stuck = ui.invoke_finish_typing();
         if !ui.global::<Markup>().get_question().is_empty() {
             // A change still waits for an answer about a signed file.
+            self.stops.set(None);
             show(&ui);
             return CloseRequestResponse::KeepWindowShown;
         }
@@ -308,6 +298,7 @@ impl CloseGuard {
         if !changes && !has_left_out(&ui) {
             if !ui.global::<Tabs>().invoke_show_unsaved() {
                 return if has_changes(&ui) {
+                    self.stops.set(None);
                     CloseRequestResponse::KeepWindowShown
                 } else {
                     CloseRequestResponse::HideWindow
@@ -365,12 +356,9 @@ impl CloseGuard {
         let tabs = ui.global::<Tabs>();
         let one_tab = tabs.get_closing_tab();
         tabs.set_closing_tab(false);
-        // Only if the window said that files are being written.
-        let goes_on = !one_tab && !matches!(answer, CloseAnswer::Cancel);
-        self.agreed.set(goes_on && self.told().is_some());
         match answer {
             CloseAnswer::Cancel => {
-                self.told.set(None);
+                self.stops.set(None);
                 question.set_total(0);
                 tabs.invoke_stay();
                 // Leaving a field would drop letters that are still being composed.
@@ -430,7 +418,7 @@ impl CloseGuard {
                         request_close(&ui);
                     }
                 } else {
-                    self.agreed.set(false);
+                    self.stops.set(None);
                     question.set_total(0);
                     tabs.invoke_stay();
                     ui.invoke_give_keys_back();

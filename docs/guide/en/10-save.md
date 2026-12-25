@@ -74,11 +74,11 @@ When you close a tab with unsaved changes, the same question asks about its file
 
 When you close a window with several files, the question comes for each changed file in turn. A file that you answered with **Discard changes** is closed at once. It stays closed if you choose **Keep editing** for a later file.
 
-Saving leaves out files that still wait in the merge queue, and text that you typed and did not apply, such as a watermark. A bar then says **Some files or text are not in the document yet. Close anyway?** Click **Go back** to add them, or **Close anyway**.
+Saving leaves out files that still wait in the merge queue, and what you typed or drew and did not apply, such as a watermark, a password or a signature. A bar then says **Some files or text are not in the document yet. Close anyway?** Click **Go back** to add them, or **Close anyway**.
 
 The bar also asks when you marked places to black out and did not make the new file: **What you marked to black out is not blacked out yet. Close anyway?** The marks go when you close the file. See [Black out for good](20-black-out.md).
 
-While Wathaeq still writes files, such as a smaller copy or all attached files, the window stays open and a line says so. Wait until it is done, or close again to stop it. Files that are finished stay, and no half-written file is left behind. The parts of a split that is not finished are removed.
+While Wathaeq still writes files, such as a smaller copy or all attached files, Wathaeq asks before the window closes. **Keep waiting** leaves the window open, and you can close it when the files are done. **Stop and close** stops the writing. Files that are finished stay, and no half-written file is left behind. The parts of a split that is not finished are removed.
 
 On a Mac, <kbd>Cmd+Q</kbd> asks the same question. So does **Quit** from the Dock. Shutting down or signing out does not ask: Wathaeq keeps a copy of your changes at once and offers it the next time you open Wathaeq.
 

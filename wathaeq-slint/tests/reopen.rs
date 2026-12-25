@@ -207,7 +207,7 @@ fn state(ui: &ViewerWindow) -> String {
         "{:?} [{}] file=[{}] pages={} page={} into={:.0} zoom={} turned={} single={} dark={} \
          rtl={} paper={} all={} selected=[{}] locked={} dirty={} asked={} waits={} frozen={} \
          two={}/{}/{} tabs=[{}] tab={} question=[{}] typed=[{}] error=[{}] \
-         files=[{}] status=[{}] printing={} held=[{}] notice=[{}]",
+         files=[{}] status=[{}] printing={} held=[{}] notice=[{}] close={:?}",
         ui.get_update_phase(),
         ui.get_update_message(),
         ui.get_doc_title(),
@@ -240,6 +240,7 @@ fn state(ui: &ViewerWindow) -> String {
         ui.global::<PrintState>().get_open(),
         ui.global::<PrintState>().get_why_not_printed(),
         ui.get_print_notice(),
+        question.get_waits(),
     )
 }
 
@@ -423,6 +424,7 @@ fn obey(ui: &ViewerWindow, order: &str) {
         "keep-copies" => tabs().keep_unsaved(&own_folder().join("unsaved")),
         "session-ends" => assert!(tabs().keep_for_shutdown(Duration::from_secs(60))),
         "close" => ui.window().dispatch_event(WindowEvent::CloseRequested),
+        "print-drop" => ui.global::<CloseQuestion>().invoke_cut_off(true),
         "print-close" => ui.global::<PrintState>().invoke_close(),
         "check" => ui.invoke_check_updates(),
         "update" => ui.invoke_install_update(),
@@ -1043,7 +1045,7 @@ fn an_update_waits_until_the_window_of_a_held_job_closes() {
 }
 
 /// The end of the session changes nothing about the held job or the update that waits for it. Quit
-/// ends the update, and says once that nothing was printed.
+/// ends the update, and asks because nothing was printed.
 #[test]
 fn quit_and_the_end_of_the_session_while_an_update_waits_for_a_held_job() {
     let Some(mut app) = app("held-quit") else {
@@ -1069,10 +1071,15 @@ fn quit_and_the_end_of_the_session_while_an_update_waits_for_a_held_job() {
     assert!(app.root.join("unsaved").read_dir().unwrap().next().is_some());
 
     app.tell("tabs", "close");
-    app.until("tabs", &["printing=true", HELD, "notice=[Nothing was printed yet. Close again"]);
+    let asks = ["printing=true", HELD, "close=Print"];
+    app.until("tabs", &asks);
     std::thread::sleep(Duration::from_millis(1300));
     app.all_open();
+    // Closing again answers nothing.
     app.tell("tabs", "close");
+    app.until("tabs", &asks);
+    app.all_open();
+    app.tell("tabs", "print-drop");
     // Now it is about the changes, and not about the update.
     app.until("tabs", &["printing=false", "asked=false", "question=[Save"]);
     app.tell("tabs", "discard");

@@ -251,7 +251,7 @@ impl TabSet {
 
 /// A question or a report waits for an answer.
 pub(crate) fn waits_for_answer(win: &ViewerWindow) -> bool {
-    win.global::<CloseQuestion>().get_open()
+    win.global::<CloseQuestion>().get_asks()
         || win.global::<ExportQuestion>().get_open()
         || !win.global::<Redacting>().get_report().is_empty()
         || !win.global::<Markup>().get_question().is_empty()

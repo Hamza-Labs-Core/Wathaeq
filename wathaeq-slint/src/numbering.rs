@@ -119,6 +119,9 @@ fn apply(win: &ViewerWindow, s: &mut Session, refresh: &RefreshReader, remove: b
     cfg.filename = s.title().to_string();
     match s.edit.set_header_footer(cfg) {
         Ok(true) => {
+            if !remove {
+                ui.set_applied(ui.get_typed());
+            }
             win.set_error_text("".into());
             refresh(win, s);
             if !win.get_error_text().is_empty() {

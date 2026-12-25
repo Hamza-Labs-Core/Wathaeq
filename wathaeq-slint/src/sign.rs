@@ -335,6 +335,7 @@ impl Signer {
         ui.set_problem("".into());
         self.recall();
         win.global::<super::Protecting>().invoke_close();
+        ui.set_touched(false);
         ui.set_open(true);
     }
 
@@ -354,6 +355,7 @@ impl Signer {
         }
         let ui = win.global::<Signing>();
         ui.set_problem("".into());
+        ui.set_touched(true);
         ui.set_strokes(stroke_commands(&strokes).into());
     }
 
@@ -383,6 +385,9 @@ impl Signer {
             Some(art) => {
                 self.say("", "");
                 self.show(art);
+                if let Some(win) = self.window() {
+                    win.global::<Signing>().set_touched(true);
+                }
             }
             None => self.unusable(),
         }

@@ -5,8 +5,13 @@
 
 import { Tokens, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
 import { Tabs } from "tabs.slint";
+import { Typing } from "typing.slint";
 
 export enum CloseAnswer { save, discard, cancel }
+
+// What the window would cut off if it closed now: files that are being written, or a print job or
+// a PDF that was held back.
+export enum CloseWaits { none, files, print, pdf }
 
 export global CloseQuestion {
     in-out property <bool> open;
@@ -36,9 +41,23 @@ export global CloseQuestion {
     callback answer(CloseAnswer);
     // Show the question about the file that is showing.
     callback ask();
+    // The question about what closing would cut off, which comes before the one about changes.
+    in-out property <CloseWaits> waits: CloseWaits.none;
+    // True: cut it off and close. False: the window stays.
+    callback cut-off(bool);
+    out property <int> waits-asked;
+    public function wait-for(what: CloseWaits) {
+        // Before the question takes the keys.
+        if what == CloseWaits.files { Typing.asking = true; }
+        root.waits = what;
+        root.waits-asked += 1;
+    }
+    // One of the questions shows.
+    out property <bool> asks: root.open || root.waits != CloseWaits.none;
     // Counts up each time the question is asked, also when it was open already.
     out property <int> asked;
     public function show() {
+        root.waits = CloseWaits.none;
         root.open = true;
         root.asked += 1;
     }
@@ -63,6 +82,127 @@ export global CloseQuestion {
     public function count(left: int) {
         root.left = left;
         root.total = max(root.total, left);
+    }
+}
+
+// Closing again is no answer, and neither is a key that is held down or a click that was meant for
+// what was here before.
+export component WaitQuestion inherits FocusScope {
+    private property <bool> files: CloseQuestion.waits == CloseWaits.files;
+    private property <bool> pdf: CloseQuestion.waits == CloseWaits.pdf;
+    private property <string> title: root.files
+        ? (Tokens.rtl ? "ما زال وثائق يكتب ملفات" : "Wathaeq is still writing files")
+        : root.pdf
+            ? (Tokens.rtl ? "لم يُحفظ ملف PDF بعد" : "The PDF is not saved yet")
+            : Tokens.rtl ? "لم يُطبع شيء بعد" : "Nothing was printed yet";
+    private property <string> text: root.files
+        ? (Tokens.rtl
+            ? "إذا أغلقت النافذة الآن، فلن تُكتب الملفات المتبقية."
+            : "If you close the window now, the remaining files are not written.")
+        : root.pdf
+            ? (Tokens.rtl
+                ? "ينتظر ملف PDF أن تقرأ الملاحظة في نافذة الطباعة. هل تريد الإغلاق دون حفظه؟"
+                : "The PDF waits until you have read the note in the print window. Close without saving it?")
+            : Tokens.rtl
+                ? "تنتظر الطباعة أن تقرأ الملاحظة في نافذة الطباعة. هل تريد الإغلاق دون طباعة؟"
+                : "Printing waits until you have read the note in the print window. Close without printing?";
+    private property <int> asked: CloseQuestion.waits-asked;
+    private property <int> read-for: -1;
+    private property <bool> awake: root.read-for == root.asked;
+    function start() {
+        wait.restart();
+        keep.focus-button();
+    }
+    changed asked => { root.start(); }
+    init => { root.start(); }
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    wait := Timer {
+        interval: 500ms;
+        running: !root.awake;
+        triggered => { root.read-for = root.asked; }
+    }
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape {
+            if !e.repeat { CloseQuestion.cut-off(false); }
+            return accept;
+        }
+        if e.text == Key.Tab || e.text == Key.Backtab || e.text == Key.LeftArrow || e.text == Key.RightArrow {
+            if keep.has-focus { stop.focus-button(); } else { keep.focus-button(); }
+            return accept;
+        }
+        if (e.text == Key.Return || e.text == " ") && !e.repeat { return reject; }
+        return accept;
+    }
+    Rectangle {
+        background: Tokens.scrim;
+        TouchArea { scroll-event(e) => { accept } }
+    }
+    Rectangle {
+        width: min(460px, root.width - 32px);
+        height: heading.height + words.height + 98px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Tokens.popover;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Tokens.border-strong;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #0006;
+        accessible-role: groupbox;
+        accessible-label: root.title;
+        accessible-description: root.text;
+        heading := Text {
+            x: 22px;
+            y: 20px;
+            width: parent.width - 44px;
+            height: self.preferred-height;
+            text: root.title;
+            wrap: word-wrap;
+            color: Tokens.ink;
+            font-size: 15px;
+            font-weight: 600;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        words := Text {
+            x: 22px;
+            y: heading.y + heading.height + 8px;
+            width: parent.width - 44px;
+            height: self.preferred-height;
+            text: root.text;
+            wrap: word-wrap;
+            color: Tokens.ink-secondary;
+            font-size: 13px;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        Rectangle {
+            x: 22px;
+            y: parent.height - 50px;
+            width: parent.width - 44px;
+            height: 28px;
+            keep := IconLabelButton {
+                x: Tokens.rtl ? parent.width - self.width : 0px;
+                primary: true;
+                icon: root.files ? AppIcons.check : EditIcons.undo;
+                label: root.files
+                    ? (Tokens.rtl ? "متابعة الانتظار" : "Keep waiting")
+                    : Tokens.rtl ? "العودة" : "Go back";
+                description: root.text;
+                clicked => { CloseQuestion.cut-off(false); }
+            }
+            stop := IconLabelButton {
+                x: Tokens.rtl ? keep.x - self.width - 10px : keep.width + 10px;
+                icon: AppIcons.close;
+                label: root.files
+                    ? (Tokens.rtl ? "إيقاف وإغلاق" : "Stop and close")
+                    : root.pdf
+                        ? (Tokens.rtl ? "الإغلاق دون حفظ" : "Close without saving")
+                        : Tokens.rtl ? "الإغلاق دون طباعة" : "Close without printing";
+                clicked => { CloseQuestion.cut-off(true); }
+            }
+            // Takes the presses that come too early.
+            TouchArea { enabled: !root.awake; }
+        }
     }
 }
 
