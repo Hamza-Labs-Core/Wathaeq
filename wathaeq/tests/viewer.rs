@@ -14,7 +14,7 @@ use slint::{
 };
 use std::cell::RefCell;
 use std::rc::Rc;
-use wathaeq_slint::{ViewerWindow, PARTIAL_NOTICE, PARTIAL_NOTICE_AR};
+use wathaeq_slint::{Tokens, ViewerWindow, PARTIAL_NOTICE, PARTIAL_NOTICE_AR};
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 
@@ -87,6 +87,24 @@ fn headless_viewer_lazy_raster_rtl_mirroring_dark_truncation_and_password_overla
         );
     }
 
+    // The title bar: exactly the card colour without its cloth, and the cloth with it.
+    let check_bar = |cloth: &SharedPixelBuffer<Rgb8Pixel>, card: [u8; 3]| {
+        viewer.global::<Tokens>().set_bar_graphics(false);
+        viewer.window().request_redraw();
+        let mut plain = SharedPixelBuffer::<Rgb8Pixel>::new(1120, 820);
+        assert!(surface.draw_if_needed(|renderer| {
+            renderer.render(plain.make_mut_slice(), 1120);
+        }));
+        let px = plain.as_slice()[4 * 1120 + 4];
+        assert_eq!([px.r, px.g, px.b], card, "the title bar without its cloth");
+        // Above the controls, away from the frame of the window.
+        let row = 3 * 1120 + 20..4 * 1120 - 20;
+        let differs = row.filter(|&i| cloth.as_slice()[i] != plain.as_slice()[i]);
+        assert!(differs.count() > 970, "the title bar has no cloth");
+        viewer.global::<Tokens>().set_bar_graphics(true);
+    };
+    check_bar(&light_buf, [0xff; 3]);
+
     // In LTR mode, the green thumbnail sidebar is on the left (x < 224) and absent on the right (x >= 896).
     let count_green = |buf: &SharedPixelBuffer<Rgb8Pixel>, x0: usize, x1: usize| -> usize {
         let mut count = 0usize;
@@ -148,16 +166,7 @@ fn headless_viewer_lazy_raster_rtl_mirroring_dark_truncation_and_password_overla
         renderer.render(dark_buf.make_mut_slice(), 1120);
     }));
 
-    let light_px = light_buf.as_slice()[4 * 1120 + 4];
-    let dark_px = dark_buf.as_slice()[4 * 1120 + 4];
-    assert!(
-        light_px.r > 220 && light_px.g > 220 && light_px.b > 220,
-        "expected warm light toolbar pixel, got {light_px:?}"
-    );
-    assert!(
-        dark_px.r < 60 && dark_px.g < 60 && dark_px.b < 60,
-        "expected warm charcoal dark toolbar pixel, got {dark_px:?}"
-    );
+    check_bar(&dark_buf, [0x1b, 0x1e, 0x24]);
 
     // 4. Single-page mode transition & match-Y jump + amber security state 1
     viewer.set_single_page_mode(true);
