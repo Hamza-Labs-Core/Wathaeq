@@ -48,6 +48,9 @@ pub struct Limits {
     pub max_page_annotations: usize,
     /// Maximum embedded files inspected per document.
     pub max_embedded_files: usize,
+    /// Maximum bytes of the copies that pages with refused pictures are drawn from, all pages of a
+    /// document together. One page gets half of it at most.
+    pub max_stand_in_bytes: usize,
 }
 
 impl Limits {
@@ -74,6 +77,7 @@ impl Limits {
             max_outline_items: 4_096,
             max_page_annotations: 2_048,
             max_embedded_files: 256,
+            max_stand_in_bytes: 256 * 1024 * 1024,
         }
     }
 
@@ -101,6 +105,7 @@ impl Limits {
             max_outline_items: 16_384,
             max_page_annotations: 8_192,
             max_embedded_files: 1_024,
+            max_stand_in_bytes: 256 * 1024 * 1024,
         }
     }
 
@@ -139,6 +144,7 @@ impl Limits {
             max_outline_items: self.max_outline_items.clamp(1, cap.max_outline_items),
             max_page_annotations: self.max_page_annotations.clamp(1, cap.max_page_annotations),
             max_embedded_files: self.max_embedded_files.clamp(1, cap.max_embedded_files),
+            max_stand_in_bytes: self.max_stand_in_bytes.clamp(1, cap.max_stand_in_bytes),
         }
     }
 }

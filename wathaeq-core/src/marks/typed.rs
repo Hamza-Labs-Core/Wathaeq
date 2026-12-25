@@ -10,7 +10,8 @@ use super::{
 use crate::error::{Error, Result};
 use crate::forms::reads_right_to_left;
 use crate::limits::Limits;
-use crate::overlay::form_text::{self, wrap_words, Ruler, TextFont};
+use crate::overlay::form_text::{self, Ruler, TextFont};
+use crate::overlay::wrap::wrap_words;
 use crate::shaping::ARABIC_FONT;
 use crate::writer::{PdfBuilder, PdfVal};
 use hayro_syntax::object::Dict as HDict;
@@ -32,12 +33,11 @@ const FOOT: f64 = 1.05;
 /// after every key.
 fn with_ruler<T>(ask: impl FnOnce(&Ruler<'static>) -> Result<T>) -> Result<T> {
     thread_local! {
-        static RULER: OnceCell<Option<Ruler<'static>>> = const { OnceCell::new() };
+        static RULER: OnceCell<Result<Ruler<'static>>> = const { OnceCell::new() };
     }
     RULER.with(|ruler| {
-        let ruler = ruler.get_or_init(|| Ruler::new(ARABIC_FONT).ok());
-        let broken = || Error::InvalidPdf("the font for typed text is damaged".into());
-        ask(ruler.as_ref().ok_or_else(broken)?)
+        let ruler = ruler.get_or_init(|| Ruler::new(ARABIC_FONT));
+        ask(ruler.as_ref().map_err(Error::clone)?)
     })
 }
 

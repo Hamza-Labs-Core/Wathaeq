@@ -234,6 +234,31 @@ jobs:
         run: cargo check -p wathaeq-core -p wathaeq-render --target wasm32-unknown-unknown --no-default-features --locked
       - name: Check that default logging stays native-only
         run: cargo check -p wathaeq-core -p wathaeq-render --target wasm32-unknown-unknown --locked
+  without-text-writing:
+    # The web editor is made without what writes text. It reads, draws and saves like the app.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PLAIN: -p wathaeq-core -p wathaeq-render --no-default-features --locked
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: No font and no shaper come along
+        run: |
+          cargo tree $PLAIN --edges normal --target wasm32-unknown-unknown > tree.txt
+          grep -q '^wathaeq-core' tree.txt
+          ! grep -E 'harfrust|skrifa v0\.44' tree.txt
+      - run: cargo clippy $PLAIN -- -D warnings
+      - name: Test what needs no text writing
+        run: >
+          cargo test $PLAIN -j 4 --no-fail-fast
+          --test without_text_writing --test adversarial --test attached --test bookmarks
+          --test core_and_security --test divided --test over --test protect --test reading
+          --test signature_verifier --test unknown_letters --test render_tests --test golden
   fuzz-check:
     runs-on: ubuntu-latest
     steps:

@@ -15,7 +15,12 @@
 //! overlays can be cleanly inspected, toggled, stripped (globally or per-kind), or re-stamped
 //! across repeated incremental/compact saves without corrupting existing resources or layers.
 
+#[cfg(feature = "write-text")]
 pub(crate) mod form_text;
+#[cfg(not(feature = "write-text"))]
+#[path = "overlay/no_text.rs"]
+pub(crate) mod form_text;
+pub(crate) mod wrap;
 
 use self::form_text::{can_write, TextFont};
 use crate::document::Document;

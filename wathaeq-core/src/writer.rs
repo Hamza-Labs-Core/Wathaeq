@@ -784,6 +784,8 @@ pub struct PdfCopier<'a> {
     pruned: HashSet<ObjectIdentifier>,
     duplicated_annots: Vec<(u32, u32)>,
     copied_count: usize,
+    /// How many more bytes of streams may be copied.
+    room: usize,
     no_layers: bool,
     for_paper: bool,
     needs: Needs,
@@ -839,6 +841,7 @@ impl<'a> PdfCopier<'a> {
             pruned: HashSet::new(),
             duplicated_annots: Vec::new(),
             copied_count: 0,
+            room: usize::MAX,
             no_layers: false,
             for_paper: false,
             needs: Needs::new(limits.clamped()),
@@ -848,6 +851,11 @@ impl<'a> PdfCopier<'a> {
             typed_with: None,
             layers: None,
         }
+    }
+
+    /// Refuse to copy more than this many bytes of streams.
+    pub(crate) fn keep_within(&mut self, bytes: usize) {
+        self.room = bytes;
     }
 
     /// Copy what is on layers as if it was on none. The new file then shows all of it, and does
@@ -1457,6 +1465,10 @@ impl<'a> PdfCopier<'a> {
             unreachable!()
         };
         let raw = stream.raw_data();
+        self.room = self
+            .room
+            .checked_sub(raw.len())
+            .ok_or_else(|| Error::BudgetExceeded("the copy would be too large".into()))?;
         Ok(PdfVal::Stream {
             dict,
             data: raw.into_owned(),

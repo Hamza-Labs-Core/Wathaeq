@@ -21,6 +21,10 @@ pub mod document;
 pub mod error;
 pub mod export;
 pub mod forms;
+#[cfg(feature = "write-text")]
+mod handwriting;
+#[cfg(not(feature = "write-text"))]
+#[path = "handwriting/left_out.rs"]
 mod handwriting;
 pub mod image_io;
 pub mod limits;
@@ -28,6 +32,8 @@ pub mod limits;
 pub mod logging;
 pub mod marks;
 pub mod outline;
+// Without a font, much of what puts letters on a page has nothing to do.
+#[cfg_attr(not(feature = "write-text"), allow(dead_code))]
 pub mod overlay;
 mod page_text;
 mod paint_shape;
@@ -59,6 +65,7 @@ mod unfinished;
 pub mod writer;
 
 pub use attached::{AttachedFile, AttachedLook, Risk};
+#[cfg(feature = "write-text")]
 pub use shaping::ARABIC_FONT;
 pub use shrink::Smaller;
 pub use bookmarks::BookmarkMove;

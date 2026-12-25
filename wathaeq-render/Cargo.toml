@@ -7,8 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["logging"]
+default = ["logging", "write-text"]
 logging = ["wathaeq-core/logging"]
+write-text = ["wathaeq-core/write-text"]
 
 [dependencies]
 wathaeq-core = { workspace = true, default-features = false }

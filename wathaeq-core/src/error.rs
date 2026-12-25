@@ -34,6 +34,8 @@ pub enum Error {
     },
     /// A newer version of the app made this copy of unsaved changes.
     NewerVersion,
+    /// This build was made without the `write-text` feature, so it has no font to write with.
+    NoTextWriting,
     /// Operation was cooperatively cancelled.
     Cancelled,
 }
@@ -57,6 +59,7 @@ impl fmt::Display for Error {
                     "a newer version of the app made this copy of unsaved changes"
                 )
             }
+            Self::NoTextWriting => write!(f, "this version of the app cannot write this text"),
             Self::Cancelled => write!(f, "operation canceled"),
         }
     }
