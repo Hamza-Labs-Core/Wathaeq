@@ -20,6 +20,8 @@ A PDF that you double-click in its folder opens in a window of its own.
 
 Each file keeps its page, its zoom, its changes and its own **Undo**. A dot marks a file with unsaved changes.
 
+A password, page lists or a signature that you did not apply yet also wait in their tab until you come back. They are not in the [recovery copies](10-save.md#if-wathaeq-stops-before-you-save).
+
 ## Close a file
 
 Click the cross on its tab, or press <kbd>Ctrl+W</kbd>. If it has unsaved changes, Wathaeq asks first and names the file. Closing the window asks about each changed file in turn. See [Close the file](10-save.md#close-the-file).

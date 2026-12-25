@@ -145,10 +145,14 @@ export component ViewerWindow inherits Window {
     pure callback why-no-pages(message: string, arabic: bool) -> string;
     // Shown above the print window.
     out property <string> print-notice:
-        root.update-waits-for-print
+        CloseQuestion.print-reason != "" ? CloseQuestion.print-reason
+        : root.update-waits-for-print
             ? (Tokens.rtl ? "هناك تحديث ينتظر هذه النافذة. اطبع، أو أغلقها ليتابع." : "An update is waiting for this window. Print, or close it, and the update goes on.")
         : root.why-no-pages(PrintState.message, Tokens.rtl);
-    private property <length> print-bar-height: root.print-notice != "" ? 36px : 0px;
+    private property <length> print-bar-height: CloseQuestion.print-reason != "" ? 52px
+        : root.print-notice != "" ? 36px : 0px;
+    property <bool> prints: PrintState.open;
+    changed prints => { if !root.prints { CloseQuestion.print-reason = ""; } }
 
     // Focus the update banner directly (F6 / Alt+U) without synthetic Tab timers.
     // Never transfer focus while any text input / inline editor has keyboard focus
@@ -712,6 +716,7 @@ export component ViewerWindow inherits Window {
                 font-weight: 500;
                 horizontal-alignment: Tokens.rtl ? right : left;
                 vertical-alignment: center;
+                wrap: CloseQuestion.print-reason != "" ? word-wrap : no-wrap;
                 overflow: elide;
             }
         }

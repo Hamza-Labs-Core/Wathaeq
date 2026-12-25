@@ -48,6 +48,9 @@ export global Signing {
 
     // Open the panel, unless this file takes no signature.
     callback start();
+    // Another tab is about to show: keep what waits with its file. And back.
+    callback set-aside();
+    callback bring-back();
     // 0 a new stroke, 1 further along it, 2 its end
     callback pen(int, float, float);
     callback clear();

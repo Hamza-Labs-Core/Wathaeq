@@ -137,8 +137,31 @@ fn bring_print_back(ui: &ViewerWindow) -> bool {
     }
     question.set_keeps_print(false);
     question.set_settling(false);
+    // The print window lies over the line that says why nothing was saved.
+    question.set_print_reason(match question.get_save_failed() {
+        true if !ui.get_error_text().is_empty() => ui.get_error_text(),
+        true if question.get_unread() => ui.get_status(),
+        _ => "".into(),
+    });
     ui.global::<crate::PrintState>().set_open(true);
     true
+}
+
+/// Give up the print job that is out of sight, for good.
+fn give_up_print(ui: &ViewerWindow) {
+    let question = ui.global::<CloseQuestion>();
+    if question.get_keeps_print() {
+        question.set_keeps_print(false);
+        ui.global::<crate::PrintState>().set_open(true);
+        crate::print_window::dismiss(ui);
+    }
+}
+
+/// The file that is showing closes, and its print job goes with it.
+pub(crate) fn file_goes(ui: &ViewerWindow) {
+    if ui.global::<CloseQuestion>().get_print_is_here() {
+        give_up_print(ui);
+    }
 }
 
 fn has_queue(ui: &ViewerWindow) -> bool {
@@ -290,13 +313,7 @@ impl CloseGuard {
         let response = self.decide();
         if response == CloseRequestResponse::HideWindow {
             if let Some(ui) = self.window.upgrade() {
-                let question = ui.global::<CloseQuestion>();
-                if question.get_keeps_print() {
-                    // Now the held job is given up for good.
-                    question.set_keeps_print(false);
-                    ui.global::<crate::PrintState>().set_open(true);
-                    crate::print_window::dismiss(&ui);
-                }
+                give_up_print(&ui);
             }
             self.exports.stop();
         }
@@ -333,6 +350,8 @@ impl CloseGuard {
             }
             // Only out of sight: the window can still stay.
             question.set_keeps_print(true);
+            question.set_print_is_here(true);
+            question.set_save_failed(false);
             state.set_open(false);
         }
         // The question must not end up under the print window.
@@ -412,6 +431,7 @@ impl CloseGuard {
             return;
         }
         question.set_settling(true);
+        question.set_save_failed(false);
         question.set_open(false);
         let left_out = question.get_unapplied();
         question.set_unapplied(false);
@@ -436,7 +456,7 @@ impl CloseGuard {
                     request_close(&ui);
                 }
             }
-            // Only typed text is left out, and it belongs to no file.
+            // Only what was typed or drawn is left out, so the file stays as it is.
             CloseAnswer::Discard if left_out && !one_tab && !has_queue(&ui) && !has_marks(&ui) => {
                 ui.invoke_let_typed_go();
                 request_close(&ui);
@@ -480,6 +500,7 @@ impl CloseGuard {
                         request_close(&ui);
                     }
                 } else {
+                    question.set_save_failed(true);
                     self.stops.set(None);
                     question.set_total(0);
                     tabs.invoke_stay();

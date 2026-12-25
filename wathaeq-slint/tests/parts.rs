@@ -287,6 +287,59 @@ fn page_lists_are_asked_about_until_their_files_are_made() {
     });
 }
 
+/// Page numbers count for their own file: those that files were made of in one tab still wait in
+/// another, and a job that ends while another tab shows is known when its tab comes back.
+#[test]
+fn page_lists_and_their_jobs_belong_to_one_tab() {
+    on_ui_thread(|| {
+        let bytes = sample_book::bytes(false, 6, "");
+        let (ui, tabs, shelf, folder) = window("tabs", false, &bytes, None);
+        let cut = ui.global::<Splitting>();
+        common::type_text(ui.window(), "1-3");
+        cut.invoke_extract();
+        finish(&ui);
+        assert!(!cut.get_waits());
+        let other = folder.0.join("other.pdf");
+        std::fs::write(&other, &bytes).unwrap();
+        tabs.open(other);
+        settle(ui.window());
+        cut.set_pages("1-3".into());
+        assert!(cut.get_waits());
+        tabs.select(0);
+        settle(ui.window());
+        assert!(cut.get_pages() == "1-3" && !cut.get_waits());
+
+        let slow = shelf.slow.lock().unwrap();
+        cut.set_way(3);
+        cut.set_lists("1-3; 4-6".into());
+        cut.invoke_split();
+        assert!(cut.get_busy() && !cut.get_waits());
+        // Typed while files are made of something else.
+        cut.set_pages("2".into());
+        assert!(cut.get_waits());
+        let question = ui.global::<CloseQuestion>();
+        tabs.close(0);
+        settle(ui.window());
+        assert!(question.get_open() && question.get_unapplied());
+        question.invoke_answer(CloseAnswer::Cancel);
+        settle(ui.window());
+        cut.set_pages("1-3".into());
+        assert!(!cut.get_waits());
+        tabs.select(1);
+        settle(ui.window());
+        assert!(cut.get_busy() && cut.get_waits() && cut.get_lists().is_empty());
+        drop(slow);
+        finish(&ui);
+        assert!(cut.get_applied_lists().is_empty());
+        tabs.select(0);
+        settle(ui.window());
+        assert_eq!(cut.get_lists(), "1-3; 4-6");
+        assert_eq!(cut.get_applied_lists(), "1-3; 4-6");
+        assert!(!cut.get_waits());
+        let _ = ui.hide();
+    });
+}
+
 /// The place and the look are choices too, also without any text.
 #[test]
 fn a_place_that_was_chosen_for_the_page_number_waits_until_it_is_applied() {

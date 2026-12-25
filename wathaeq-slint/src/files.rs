@@ -259,8 +259,8 @@ pub(crate) fn waits_for_answer(win: &ViewerWindow) -> bool {
         || !win.global::<Attached>().get_title().is_empty()
 }
 
-/// The same, or the document is being printed, or someone is typing a password, which is gone when
-/// another file shows.
+/// The same, or the document is being printed, or someone is typing a password, which another file
+/// would interrupt.
 fn question(win: &ViewerWindow) -> bool {
     waits_for_answer(win)
         || win.global::<PrintState>().get_open()

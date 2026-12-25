@@ -36,16 +36,20 @@ export global Splitting {
     // The last ones that files were made of. A job that failed or was stopped does not count.
     in-out property <string> applied-pages;
     in-out property <string> applied-lists;
-    // Pages are typed and wait for the button. While files are made of them, closing asks about
-    // those files.
-    out property <bool> waits: !self.busy && ((self.pages != "" && self.pages != self.applied-pages)
-        || (self.lists != "" && self.lists != self.applied-lists));
+    // The ones that files are made of now. Closing the window asks about those files.
+    in-out property <string> making-pages;
+    in-out property <string> making-lists;
+    // Pages are typed and wait for the button.
+    out property <bool> waits: (self.pages != "" && self.pages != self.applied-pages && self.pages != self.making-pages)
+        || (self.lists != "" && self.lists != self.applied-lists && self.lists != self.making-lists);
     in property <bool> busy: false;
     // From 0 to 1.
     in property <float> done;
     callback extract();
     callback split();
     callback cancel();
+    // This job is over, and its files are there or not.
+    callback ended(job: int, made: bool);
     in-out property <int> wanted;
 }
 

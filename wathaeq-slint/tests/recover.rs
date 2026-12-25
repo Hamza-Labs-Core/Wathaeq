@@ -14,6 +14,7 @@ use maktab_kit::print::{
 };
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, Model};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +23,7 @@ use std::time::Duration;
 use wathaeq_core::{Allowed, EditSession, Error, Limits, Protection, SaveMode};
 use wathaeq_slint::{
     is_closing, print::Paper, print_window, CloseAnswer, CloseQuestion, CloseWaits, Forms, Markup,
-    PrintState, Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
+    PrintState, Protecting, Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -661,6 +662,131 @@ fn a_held_escape_does_not_drop_the_held_job() {
         wait_until("closed window", || !window.is_visible());
         assert!(!state.get_open() && !question.get_keeps_print());
         tabs.finish();
+    });
+}
+
+/// The print window comes back over the line that says why nothing was saved, so it says it too.
+#[test]
+fn a_save_that_failed_is_named_above_the_print_window() {
+    on_ui_thread(|| {
+        for fails in [true, false] {
+            let folder = Folder::new("print-full");
+            let full = Rc::new(Cell::new(fails));
+            let (ui, tabs, saved, _) = common::tabbed_on(false, Rc::clone(&full));
+            tabs.open(folder.form("a.pdf"));
+            settle(ui.window());
+            fill(&ui, "Mona");
+            print(&ui, true);
+            let state = ui.global::<PrintState>();
+            let question = ui.global::<CloseQuestion>();
+            let close = || {
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                settle(ui.window());
+            };
+            close();
+            question.invoke_cut_off(true);
+            settle(ui.window());
+            assert!(question.get_open() && !state.get_open());
+            question.invoke_answer(if fails {
+                CloseAnswer::Save
+            } else {
+                CloseAnswer::Cancel
+            });
+            wait_until("held job again", || state.get_open());
+            settle(ui.window());
+            assert!(ui.window().is_visible() && ui.get_dirty() && saved.borrow().is_empty());
+            assert_eq!(ui.get_print_notice() == common::DISK_FULL, fails);
+            let shown = common::text_starting(ui.window(), common::DISK_FULL);
+            assert_eq!(shown.is_some(), fails);
+
+            // It is about that save only.
+            state.invoke_close();
+            settle(ui.window());
+            assert_ne!(ui.get_print_notice(), common::DISK_FULL);
+            full.set(false);
+            close();
+            question.invoke_answer(CloseAnswer::Save);
+            wait_until("closed window", || !ui.window().is_visible());
+            assert_eq!(saved.borrow().len(), 1);
+        }
+    });
+}
+
+/// The print job of a file that was closed without saving does not come back over another file.
+#[test]
+fn a_held_job_goes_with_its_file() {
+    on_ui_thread(|| {
+        for (first, comes_back) in [(CloseAnswer::Discard, false), (CloseAnswer::Save, true)] {
+            let folder = Folder::new("print-file");
+            let (a, b) = (folder.form("a.pdf"), folder.form("b.pdf"));
+            let (ui, tabs, _) = folder.window(false, &[&a, &b]);
+            fill(&ui, "Mona");
+            tabs.select(0);
+            settle(ui.window());
+            fill(&ui, "Sara");
+            print(&ui, true);
+            let state = ui.global::<PrintState>();
+            let question = ui.global::<CloseQuestion>();
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            question.invoke_cut_off(true);
+            settle(ui.window());
+            assert!(question.get_open() && tabs.path() == Some(a.clone()));
+            question.invoke_answer(first);
+            settle(ui.window());
+            assert!(question.get_open() && tabs.path() == Some(b.clone()));
+            assert_eq!(question.get_keeps_print(), comes_back);
+            question.invoke_answer(CloseAnswer::Cancel);
+            wait_until("end of the question", || !question.get_settling());
+            settle(ui.window());
+            assert_eq!(state.get_open(), comes_back);
+            assert_eq!(count(&ui), if comes_back { 2 } else { 1 });
+            state.invoke_close();
+            tabs.finish();
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// A password that was typed and not applied waits in memory with its tab. No file has it.
+#[test]
+fn a_typed_password_is_in_no_copy() {
+    fn holds(dir: &Path, word: &[u8]) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().any(|file| {
+            let path = file.path();
+            if path.is_dir() {
+                return holds(&path, word);
+            }
+            // A lock file cannot be read everywhere.
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            bytes.windows(word.len()).any(|part| part == word)
+        })
+    }
+    on_ui_thread(|| {
+        let folder = Folder::new("secret");
+        let (a, b) = (folder.form("a.pdf"), folder.form("b.pdf"));
+        let (ui, tabs, _) = folder.window(false, &[&b, &a]);
+        fill(&ui, "Mona");
+        ui.invoke_run_command("password".into());
+        settle(ui.window());
+        let word = password();
+        type_text(ui.window(), &word);
+        let panel = ui.global::<Protecting>();
+        assert_eq!(panel.get_password(), word.as_str());
+        for i in [1, 0] {
+            tabs.select(i);
+            settle(ui.window());
+            assert_eq!(panel.get_password().is_empty(), i == 0);
+            tabs.keep_now();
+            assert!(tabs.keep_for_shutdown(Duration::from_secs(60)));
+            assert_eq!(folder.copies().len(), 1);
+            assert!(!holds(&folder.unsaved(), word.as_bytes()));
+        }
+        tabs.select(1);
+        settle(ui.window());
+        assert_eq!(panel.get_password(), word.as_str());
+        tabs.stop_at_once();
+        ui.hide().unwrap();
     });
 }
 

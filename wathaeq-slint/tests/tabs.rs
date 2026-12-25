@@ -136,6 +136,8 @@ fn every_tab_keeps_its_own_changes_and_place() {
         click(ui.window(), "book.pdf");
         settle(ui.window());
         assert_eq!((ui.get_current_page(), ui.get_zoom()), (4, 0.5));
+        assert_eq!(splitting.get_pages(), "2-3");
+        assert_eq!(splitting.get_lists(), "1; 2-3");
 
         // The same file is never open twice.
         tabs.open(folder.0.join("form.pdf"));
@@ -1154,6 +1156,131 @@ fn what_is_not_applied_is_asked_about_before_its_tab_closes() {
             }
             let _ = ui.hide();
         }
+    });
+}
+
+/// What was typed, ticked or drawn for a file is there again when its tab shows again, and is asked
+/// about when that tab or the window closes from another one.
+#[test]
+fn what_is_not_applied_stays_with_its_tab() {
+    on_ui_thread(|| {
+        let kinds = [
+            "panel", "password", "limits", "pages", "lists", "drawn", "typed",
+        ];
+        for kind in kinds {
+            let folder = Folder::new("aside");
+            let (ui, tabs, _, _) = common::tabbed(false);
+            tabs.open(folder.form("other.pdf"));
+            tabs.open(folder.book("book.pdf"));
+            settle(ui.window());
+            let panel = ui.global::<Protecting>();
+            let pad = ui.global::<Signing>();
+            let cut = ui.global::<Splitting>();
+            match kind {
+                "panel" | "password" | "limits" => ui.invoke_run_command("password".into()),
+                "pages" | "lists" => ui.invoke_run_command("split".into()),
+                _ => pad.invoke_start(),
+            }
+            settle(ui.window());
+            match kind {
+                "password" => common::type_text(ui.window(), "abc"),
+                "limits" => panel.set_copy(false),
+                "pages" => common::type_text(ui.window(), "2-3"),
+                "lists" => {
+                    cut.set_way(3);
+                    cut.set_lists("1-2; 3".into());
+                }
+                "drawn" => {
+                    for (step, x) in [(0, 10.), (1, 40.), (2, 90.)] {
+                        pad.invoke_pen(step, x, 20.);
+                    }
+                }
+                "typed" => {
+                    pad.set_mode(1);
+                    pad.set_typed("Sara".into());
+                    pad.set_touched(true);
+                }
+                _ => {}
+            }
+            let drawn = pad.get_strokes();
+            let asks = kind != "panel";
+            let there = || {
+                assert!(tabs.path().unwrap().ends_with("book.pdf"), "{kind}");
+                assert_eq!(ui.get_file_values_wait(), asks, "{kind}");
+                match kind {
+                    "panel" => assert!(!panel.get_open()),
+                    "password" => assert_eq!(panel.get_password(), "abc"),
+                    "limits" => assert!(!panel.get_copy() && panel.get_print()),
+                    "pages" => assert_eq!(cut.get_pages(), "2-3"),
+                    "lists" => assert!(cut.get_lists() == "1-2; 3" && cut.get_way() == 3),
+                    "drawn" => assert!(!drawn.is_empty() && pad.get_strokes() == drawn),
+                    _ => assert!(pad.get_typed() == "Sara" && pad.get_mode() == 1),
+                }
+            };
+            let away = || {
+                tabs.select(0);
+                settle(ui.window());
+                assert!(tabs.path().unwrap().ends_with("other.pdf"));
+                assert!(!ui.get_file_values_wait(), "{kind}");
+                assert!(!panel.get_open() && !pad.get_open());
+                assert!(panel.get_password().is_empty() && cut.get_pages().is_empty());
+                assert!(cut.get_lists().is_empty() && pad.get_typed().is_empty());
+                assert!(pad.get_strokes().is_empty());
+            };
+            away();
+            tabs.select(1);
+            settle(ui.window());
+            there();
+
+            let question = ui.global::<CloseQuestion>();
+            away();
+            if asks {
+                tabs.close(1);
+                settle(ui.window());
+                assert!(question.get_open() && question.get_unapplied(), "{kind}");
+                there();
+                answer(&ui, CloseAnswer::Cancel);
+                there();
+                away();
+            }
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            assert_eq!(question.get_open() && question.get_unapplied(), asks);
+            assert_eq!(ui.window().is_visible(), asks);
+            if asks {
+                there();
+                answer(&ui, CloseAnswer::Discard);
+                wait_until("closed window", || !ui.window().is_visible());
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// Another tab that has to be asked about comes to the front, and takes nothing with it.
+#[test]
+fn closing_another_tab_keeps_what_was_typed_in_this_one() {
+    on_ui_thread(|| {
+        let folder = Folder::new("aside-other");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(folder.form("other.pdf"));
+        settle(ui.window());
+        fill(&ui, "Sara");
+        tabs.open(folder.book("book.pdf"));
+        settle(ui.window());
+        ui.invoke_run_command("password".into());
+        settle(ui.window());
+        common::type_text(ui.window(), "abc");
+        ui.global::<Splitting>().set_pages("2-3".into());
+        tabs.close(0);
+        settle(ui.window());
+        assert!(tabs.path().unwrap().ends_with("other.pdf"));
+        assert!(!ui.global::<CloseQuestion>().get_unapplied());
+        answer(&ui, CloseAnswer::Discard);
+        assert_eq!(titles(&ui), ["book.pdf"]);
+        assert_eq!(ui.global::<Protecting>().get_password(), "abc");
+        assert_eq!(ui.global::<Splitting>().get_pages(), "2-3");
+        let _ = ui.hide();
     });
 }
 

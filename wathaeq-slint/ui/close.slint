@@ -22,6 +22,12 @@ export global CloseQuestion {
     // The person closes over a print job that was held back. It is out of sight until the window
     // closes, and comes back if the window stays.
     in-out property <bool> keeps-print;
+    // The file it is about is still the one that is showing.
+    in-out property <bool> print-is-here;
+    // The last answer was to save, and that needs a look: it failed, or not all could be read.
+    in-out property <bool> save-failed;
+    // Why, shown above the print window that came back.
+    in-out property <string> print-reason;
     // What is left out: places marked to black out, and other things.
     in property <bool> marks;
     in property <bool> others;

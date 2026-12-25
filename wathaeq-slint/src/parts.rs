@@ -4,7 +4,7 @@
 
 use super::{tabs::TabSet, ExportFlightGuard, Splitting, ViewerWindow};
 use slint::{ComponentHandle, Weak};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -285,6 +285,8 @@ struct Cutter {
     weak: Weak<ViewerWindow>,
     writer: Arc<dyn PartsWriter>,
     stop: RefCell<Arc<AtomicBool>>,
+    /// The number of the last job.
+    job: Cell<i32>,
 }
 
 impl Cutter {
@@ -320,14 +322,14 @@ impl Cutter {
         Ok((path, Arc::clone(&s.doc), selected.collect()))
     }
 
-    /// Do the work beside the window, which stays usable. `made` notes in the panel what the files
-    /// were made of, once they are there.
+    /// Do the work beside the window, which stays usable. `typed` is what the files are made of,
+    /// if it was typed: the pages, or the lists. It is done with once they are there.
     fn start(
         &self,
         source: PathBuf,
         doc: Arc<Document>,
         work: impl FnOnce(&Job, &mut dyn FnMut(f32)) -> Said + Send + 'static,
-        made: impl FnOnce(&Splitting) + Send + 'static,
+        typed: [String; 2],
     ) {
         let (Some(win), Some(tabs)) = (self.weak.upgrade(), self.tabs.upgrade()) else {
             return;
@@ -339,9 +341,17 @@ impl Cutter {
             stop: Arc::default(),
         };
         self.stop.replace(Arc::clone(&job.stop));
+        let number = self.job.get().wrapping_add(1);
+        self.job.set(number);
+        if let Some((_, state)) = tabs.showing() {
+            state.borrow_mut().aside.job = number;
+        }
         let ui = win.global::<Splitting>();
         ui.set_done(0.0);
         ui.set_busy(true);
+        let [pages, lists] = typed;
+        ui.set_making_pages(pages.into());
+        ui.set_making_lists(lists.into());
         win.set_error_text("".into());
         win.set_status("".into());
         // An update waits until the files are written.
@@ -363,14 +373,13 @@ impl Cutter {
                 drop(flight);
                 let _ = weak.upgrade_in_event_loop(move |win| {
                     let ui = win.global::<Splitting>();
-                    if said.made {
-                        made(&ui);
-                    }
+                    ui.invoke_ended(number, said.made);
                     ui.set_busy(false);
                     say(&win, said);
                 });
             });
         if spawned.is_err() {
+            ui.invoke_ended(number, false);
             ui.set_busy(false);
             say(
                 &win,
@@ -406,7 +415,7 @@ impl Cutter {
             path,
             doc,
             move |job, _| job.extract(&pages),
-            move |ui| ui.set_applied_pages(typed.into()),
+            [typed, String::new()],
         );
         Ok(())
     }
@@ -482,16 +491,15 @@ impl Cutter {
                 )
             }));
         }
-        let lists = (way == 3).then(|| self.typed(|ui| ui.get_lists()));
+        let lists = match way {
+            3 => self.typed(|ui| ui.get_lists()),
+            _ => String::new(),
+        };
         self.start(
             path,
             doc,
             move |job, show| job.split(&by, parts, show),
-            move |ui| {
-                if let Some(lists) = lists {
-                    ui.set_applied_lists(lists.into());
-                }
-            },
+            [String::new(), lists],
         );
         Ok(())
     }
@@ -516,6 +524,7 @@ impl TabSet {
             weak: win.as_weak(),
             writer,
             stop: RefCell::default(),
+            job: Cell::new(0),
         });
         let ui = win.global::<Splitting>();
         ui.set_available(true);
@@ -523,6 +532,12 @@ impl TabSet {
         ui.on_extract(move || c.run(Cutter::extract));
         let c = Rc::clone(&cutter);
         ui.on_split(move || c.run(Cutter::split));
+        let tabs = Rc::downgrade(self);
+        ui.on_ended(move |job, made| {
+            if let Some(tabs) = tabs.upgrade() {
+                tabs.parts_ended(job, made);
+            }
+        });
         ui.on_cancel(move || cutter.stop.borrow().store(true, Ordering::Relaxed));
     }
 }
