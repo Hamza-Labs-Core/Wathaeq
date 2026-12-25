@@ -25,11 +25,12 @@ pub(crate) struct StandIns {
 impl StandIns {
     /// Count a copy of `size` bytes, if all of them together stay within `most`.
     fn take(&self, size: usize, most: usize) -> bool {
-        self.bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(size).filter(|&all| all <= most)
-            })
-            .is_ok()
+        let used = self.bytes.fetch_add(size, Ordering::Relaxed);
+        let fits = used.saturating_add(size) <= most;
+        if !fits {
+            self.bytes.fetch_sub(size, Ordering::Relaxed);
+        }
+        fits
     }
 
     pub(crate) fn new(pages: usize) -> Self {
