@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use wathaeq_core::{Document, Limits};
-use wathaeq_slint::{Forms, Numbering, PartsWriter, Splitting, TabSet, ViewerWindow};
+use wathaeq_slint::{
+    CloseAnswer, CloseQuestion, Forms, Numbering, PartsWriter, Splitting, TabSet, ViewerWindow,
+};
 
 /// Keeps new files in memory. The disk fails after `room` parts.
 #[derive(Default)]
@@ -19,10 +21,15 @@ struct Shelf {
     files: Mutex<Vec<(String, Vec<u8>)>>,
     room: Option<usize>,
     abandoned: Mutex<bool>,
+    /// A part is written once this is free.
+    slow: Mutex<()>,
 }
 
 impl PartsWriter for Shelf {
     fn extracted(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        if self.room == Some(0) {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
         let name = source.file_stem().unwrap().to_string_lossy().into_owned() + "-pages.pdf";
         self.files
             .lock()
@@ -40,6 +47,7 @@ impl PartsWriter for Shelf {
         Ok(source.with_file_name("new files"))
     }
     fn part(&self, _: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        drop(self.slow.lock().unwrap());
         let mut files = self.files.lock().unwrap();
         if self.room == Some(files.len()) {
             return Err(std::io::ErrorKind::StorageFull.into());
@@ -224,6 +232,86 @@ fn a_split_that_cannot_finish_leaves_nothing_behind() {
         assert!(*shelf.abandoned.lock().unwrap() && shelf.take().is_empty());
         assert!(ui.get_error_text().contains("couldn't be saved"));
         assert!(!ui.get_dirty());
+        let _ = ui.hide();
+    });
+}
+
+/// Page lists are done with once their files are there. A job that failed or was stopped leaves
+/// them waiting, and closing asks.
+#[test]
+fn page_lists_are_asked_about_until_their_files_are_made() {
+    on_ui_thread(|| {
+        let bytes = sample_book::bytes(false, 6, "");
+        for (lists, room, stops) in [
+            (false, None, false),
+            (false, Some(0), false),
+            (true, None, false),
+            (true, Some(1), false),
+            (true, None, true),
+        ] {
+            let (ui, _tabs, shelf, _folder) = window("waits", false, &bytes, room);
+            let cut = ui.global::<Splitting>();
+            let slow = shelf.slow.lock().unwrap();
+            if lists {
+                cut.set_way(3);
+                cut.set_lists("1-3; 4-6".into());
+                cut.invoke_split();
+            } else {
+                // The field has the keyboard.
+                common::type_text(ui.window(), "1-3");
+                assert_eq!(cut.get_pages(), "1-3");
+                cut.invoke_extract();
+            }
+            if stops {
+                cut.invoke_cancel();
+            }
+            drop(slow);
+            finish(&ui);
+            let asks = stops || room.is_some();
+            assert_eq!(cut.get_waits(), asks, "{lists} {room:?} {stops}");
+            if stops {
+                assert!(ui.get_status().contains("Stopped"));
+            }
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            let question = ui.global::<CloseQuestion>();
+            assert_eq!(question.get_open() && question.get_unapplied(), asks);
+            assert_eq!(ui.window().is_visible(), asks);
+            if asks {
+                question.invoke_answer(CloseAnswer::Cancel);
+                settle(ui.window());
+                assert!(cut.get_waits() && ui.window().is_visible());
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// The place and the look are choices too, also without any text.
+#[test]
+fn a_place_that_was_chosen_for_the_page_number_waits_until_it_is_applied() {
+    on_ui_thread(|| {
+        let bytes = sample_book::bytes(false, 6, "");
+        let (ui, _tabs, _, _folder) = window("place", false, &bytes, None);
+        ui.invoke_run_command("page-numbers".into());
+        settle(ui.window());
+        let numbers = ui.global::<Numbering>();
+        let place = numbers.get_place();
+        assert!(!numbers.get_waits());
+        // The first choice has the keyboard.
+        common::key(ui.window(), Key::UpArrow);
+        assert!(numbers.get_place() != place && numbers.get_waits());
+        common::key(ui.window(), Key::DownArrow);
+        assert!(!numbers.get_waits());
+        common::key(ui.window(), Key::UpArrow);
+        let question = ui.global::<CloseQuestion>();
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        assert!(question.get_open() && question.get_unapplied());
+        question.invoke_answer(CloseAnswer::Cancel);
+        settle(ui.window());
+        numbers.invoke_apply();
+        assert!(ui.get_dirty() && !numbers.get_waits());
         let _ = ui.hide();
     });
 }

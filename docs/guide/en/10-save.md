@@ -70,11 +70,11 @@ With unsaved changes, Wathaeq asks **Save changes to “name.pdf” before closi
 
 If Wathaeq can't read part of the file while it saves, the window or tab stays open once for each such file, so that you can read the line at the bottom. Close it again when you have read it.
 
-When you close a tab with unsaved changes, the same question asks about its file. Only the tab closes.
+When you close a tab with unsaved changes, the same question asks about its file. Only the tab closes. Wathaeq also asks when you typed a password, chose what others may do, wrote page lists or drew a signature in that tab, and did not apply it.
 
 When you close a window with several files, the question comes for each changed file in turn. A file that you answered with **Discard changes** is closed at once. It stays closed if you choose **Keep editing** for a later file.
 
-Saving leaves out files that still wait in the merge queue, and what you typed or drew and did not apply, such as a watermark, a password or a signature. A bar then says **Some files or text are not in the document yet. Close anyway?** Click **Go back** to add them, or **Close anyway**.
+Saving leaves out files that still wait in the merge queue, and what you typed or drew and did not apply, such as a watermark, a password or a signature. A bar then says **Something you entered or chose is not in the document yet. Close anyway?** Click **Go back** to add them, or **Close anyway**.
 
 The bar also asks when you marked places to black out and did not make the new file: **What you marked to black out is not blacked out yet. Close anyway?** The marks go when you close the file. See [Black out for good](20-black-out.md).
 

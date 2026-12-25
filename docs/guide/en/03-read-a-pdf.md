@@ -153,6 +153,6 @@ Limits of printing:
 - On macOS and Linux, a print job uses one paper size: that of the first page, or the usual paper of the printer if it does not have that size. A larger page becomes smaller to fit.
 - A PDF saved from the print window has no accessibility tags. A screen reader can read its words, but does not learn what is a heading, a list or a table.
 
-If you close the window while a print job is held back, Wathaeq asks first, because nothing was printed. **Go back** returns to the print window, and **Close without printing** leaves without it.
+If you close the window while a print job is held back, Wathaeq asks first, because nothing was printed. **Go back** returns to the print window, and **Close without printing** leaves without it. If another question follows and you keep the window open, the print window comes back.
 
 A document that does not allow printing is not printed, unless you opened it with its [owner password](19-file-password.md#good-to-know).

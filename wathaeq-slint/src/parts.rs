@@ -99,6 +99,8 @@ fn part_name(stem: &str, title: Option<&str>, index: usize, width: usize) -> Str
 /// What came of it, said in the window.
 pub(crate) struct Said {
     failed: bool,
+    /// The files are there.
+    made: bool,
     en: String,
     ar: String,
 }
@@ -106,6 +108,7 @@ pub(crate) struct Said {
 pub(crate) fn done(en: String, ar: String) -> Said {
     Said {
         failed: false,
+        made: true,
         en,
         ar,
     }
@@ -114,6 +117,7 @@ pub(crate) fn done(en: String, ar: String) -> Said {
 pub(crate) fn failed(en: &str, ar: &str) -> Said {
     Said {
         failed: true,
+        made: false,
         en: en.into(),
         ar: ar.into(),
     }
@@ -145,10 +149,13 @@ pub(crate) fn not_written(err: &std::io::Error) -> Said {
 }
 
 fn stopped() -> Said {
-    done(
-        "Stopped. No new files were kept.".into(),
-        "أُوقف العمل، ولم تبقَ أي ملفات جديدة.".into(),
-    )
+    Said {
+        made: false,
+        ..done(
+            "Stopped. No new files were kept.".into(),
+            "أُوقف العمل، ولم تبقَ أي ملفات جديدة.".into(),
+        )
+    }
 }
 
 fn not_made(err: &Error) -> Said {
@@ -313,12 +320,14 @@ impl Cutter {
         Ok((path, Arc::clone(&s.doc), selected.collect()))
     }
 
-    /// Do the work beside the window, which stays usable.
+    /// Do the work beside the window, which stays usable. `made` notes in the panel what the files
+    /// were made of, once they are there.
     fn start(
         &self,
         source: PathBuf,
         doc: Arc<Document>,
         work: impl FnOnce(&Job, &mut dyn FnMut(f32)) -> Said + Send + 'static,
+        made: impl FnOnce(&Splitting) + Send + 'static,
     ) {
         let (Some(win), Some(tabs)) = (self.weak.upgrade(), self.tabs.upgrade()) else {
             return;
@@ -353,7 +362,11 @@ impl Cutter {
                 });
                 drop(flight);
                 let _ = weak.upgrade_in_event_loop(move |win| {
-                    win.global::<Splitting>().set_busy(false);
+                    let ui = win.global::<Splitting>();
+                    if said.made {
+                        made(&ui);
+                    }
+                    ui.set_busy(false);
                     say(&win, said);
                 });
             });
@@ -389,10 +402,12 @@ impl Cutter {
                 "حدد الصفحات أولًا، أو اكتبها هنا، مثل 1-3، 5.",
             )));
         }
-        if let Some(win) = self.weak.upgrade() {
-            win.global::<Splitting>().set_applied_pages(typed.into());
-        }
-        self.start(path, doc, move |job, _| job.extract(&pages));
+        self.start(
+            path,
+            doc,
+            move |job, _| job.extract(&pages),
+            move |ui| ui.set_applied_pages(typed.into()),
+        );
         Ok(())
     }
 
@@ -467,11 +482,17 @@ impl Cutter {
                 )
             }));
         }
-        if let Some(win) = self.weak.upgrade().filter(|_| way == 3) {
-            let ui = win.global::<Splitting>();
-            ui.set_applied_lists(ui.get_lists());
-        }
-        self.start(path, doc, move |job, show| job.split(&by, parts, show));
+        let lists = (way == 3).then(|| self.typed(|ui| ui.get_lists()));
+        self.start(
+            path,
+            doc,
+            move |job, show| job.split(&by, parts, show),
+            move |ui| {
+                if let Some(lists) = lists {
+                    ui.set_applied_lists(lists.into());
+                }
+            },
+        );
         Ok(())
     }
 }

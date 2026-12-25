@@ -942,6 +942,10 @@ pub fn open(win: &ViewerWindow, session: &Session, desktop: Desktop) {
 /// A job was held back for the user to read something, and waits for another
 /// click. Someone who does not see that believes it was done.
 pub(crate) fn is_held(win: &ViewerWindow) -> bool {
+    if win.global::<crate::CloseQuestion>().get_keeps_print() {
+        // It is out of sight while the window asks about the rest.
+        return true;
+    }
     let state = win.global::<crate::PrintState>();
     // Pages that must not be saved have their reason there too.
     let saving = state.get_can_save() && !state.get_why_not_saved().is_empty();

@@ -303,6 +303,11 @@ export component WathaeqViewer inherits Rectangle {
         // A value that does not fit its field is only on the screen.
         || Forms.problem != "";
 
+    // The same for what belongs to the file that is showing, and goes with its tab. The other
+    // fields keep what is typed for the next file.
+    out property <bool> file-values-wait:
+        Protecting.waits || Splitting.waits || Signing.waits || Forms.problem != "";
+
     out property <bool> has-unresolved-inline-edits:
         root.inline-editor-focused || root.inline-edit-dirty;
 

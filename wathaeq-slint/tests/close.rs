@@ -207,6 +207,14 @@ fn close(ui: &ViewerWindow) {
     pump();
 }
 
+/// Everything on the window is made and has taken the keyboard if it wants it.
+fn settle(ui: &ViewerWindow) {
+    for _ in 0..3 {
+        pump();
+        let _ = find(ui.window(), "\0");
+    }
+}
+
 fn asking(ui: &ViewerWindow) -> bool {
     let open = ui.global::<CloseQuestion>().get_open();
     let text = if ui.get_rtl() {
@@ -278,7 +286,9 @@ fn closing_again_answers_nothing() {
 #[test]
 fn a_panel_that_was_changed_is_asked_about() {
     on_ui_thread(|| {
-        let panels = ["", "password", "limits", "numbers", "pages", "sign"];
+        let panels = [
+            "", "password", "limits", "numbers", "place", "look", "pages", "sign",
+        ];
         for (panel, changes) in panels.into_iter().flat_map(|p| [(p, false), (p, true)]) {
             let (ui, _) = window(false);
             match panel {
@@ -292,6 +302,8 @@ fn a_panel_that_was_changed_is_asked_about() {
                     "password" => ui.global::<Protecting>().set_password("abc".into()),
                     "limits" => ui.global::<Protecting>().set_copy(false),
                     "numbers" => ui.global::<Numbering>().set_header("Draft".into()),
+                    "place" => ui.global::<Numbering>().set_place(2),
+                    "look" => ui.global::<Numbering>().set_look(1),
                     "pages" => ui.global::<Splitting>().set_lists("1; 2".into()),
                     "sign" => {
                         let pad = ui.global::<Signing>();
@@ -320,6 +332,8 @@ fn a_panel_that_was_changed_is_asked_about() {
                 "password" => assert_eq!(ui.global::<Protecting>().get_password(), "abc"),
                 "limits" => assert!(!ui.global::<Protecting>().get_copy()),
                 "numbers" => assert_eq!(ui.global::<Numbering>().get_header(), "Draft"),
+                "place" => assert_eq!(ui.global::<Numbering>().get_place(), 2),
+                "look" => assert_eq!(ui.global::<Numbering>().get_look(), 1),
                 "pages" => assert_eq!(ui.global::<Splitting>().get_lists(), "1; 2"),
                 _ => assert!(!ui.global::<Signing>().get_strokes().is_empty()),
             }
@@ -327,6 +341,48 @@ fn a_panel_that_was_changed_is_asked_about() {
             assert!(question.get_open());
             question.invoke_answer(CloseAnswer::Discard);
             gone(&ui);
+        }
+    });
+}
+
+/// A key answers when it is let go. Held down, it would go on in the field that has the keyboard
+/// next, or close the panel with what is typed there.
+#[test]
+fn a_key_that_is_held_down_answers_the_bar_only_once() {
+    on_ui_thread(|| {
+        for typed in [true, false] {
+            let (ui, _) = window(false);
+            let panel = ui.global::<Protecting>();
+            if typed {
+                // The first field has the keyboard.
+                ui.invoke_run_command("password".into());
+                settle(&ui);
+                for letter in "abc".chars() {
+                    key(ui.window(), letter);
+                }
+                assert_eq!(panel.get_password(), "abc");
+            } else {
+                ui.set_watermark_text("Draft 7".into());
+            }
+            let question = ui.global::<CloseQuestion>();
+            close(&ui);
+            settle(&ui);
+            assert!(question.get_open() && question.get_unapplied());
+            let down = if typed { Key::Escape } else { Key::Return };
+            let text = SharedString::from(down);
+            let window = ui.window();
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            for _ in 0..3 {
+                window.dispatch_event(WindowEvent::KeyPressRepeated { text: text.clone() });
+                settle(&ui);
+            }
+            assert!(question.get_open());
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+            settle(&ui);
+            assert!(!question.get_open() && window.is_visible());
+            assert_eq!(panel.get_open(), typed);
+            assert_eq!(panel.get_password(), if typed { "abc" } else { "" });
+            ui.hide().unwrap();
         }
     });
 }

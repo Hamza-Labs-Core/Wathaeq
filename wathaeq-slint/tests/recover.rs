@@ -588,6 +588,18 @@ fn the_end_of_the_session_and_quit_while_something_is_printed() {
             question.invoke_answer(CloseAnswer::Cancel);
             settle(ui.window());
             assert!(!is_closing(&ui));
+            if held {
+                // The window stays, and so does the job that waits.
+                wait_until("held job again", || state.get_open());
+                settle(ui.window());
+                assert!(!state.get_why_not_printed().is_empty() && !state.get_printing());
+                close();
+                assert!(question.get_waits() == CloseWaits::Print && !question.get_open());
+                question.invoke_cut_off(false);
+                state.invoke_close();
+                settle(ui.window());
+                assert!(!state.get_open());
+            }
             tabs.stop_at_once();
             ui.hide().unwrap();
 
@@ -598,6 +610,57 @@ fn the_end_of_the_session_and_quit_while_something_is_printed() {
             tabs.finish();
             ui.hide().unwrap();
         }
+    });
+}
+
+/// A key that is still down after the question does nothing to the job, and a job that was given up
+/// is gone when the window closes.
+#[test]
+fn a_held_escape_does_not_drop_the_held_job() {
+    on_ui_thread(|| {
+        let folder = Folder::new("print-key");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        fill(&ui, "Mona");
+        print(&ui, true);
+        let state = ui.global::<PrintState>();
+        let question = ui.global::<CloseQuestion>();
+        let window = ui.window();
+        for key in [Key::Escape, Key::Return] {
+            window.dispatch_event(WindowEvent::CloseRequested);
+            settle(window);
+            assert!(question.get_waits() == CloseWaits::Print);
+            let text = slint::SharedString::from(key);
+            // One that is down since before the question is no answer, also when it is let go.
+            window.dispatch_event(WindowEvent::KeyPressRepeated { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text: text.clone() });
+            settle(window);
+            assert!(question.get_waits() == CloseWaits::Print);
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            for _ in 0..3 {
+                window.dispatch_event(WindowEvent::KeyPressRepeated { text: text.clone() });
+                settle(window);
+            }
+            assert!(question.get_waits() == CloseWaits::Print && state.get_open());
+            window.dispatch_event(WindowEvent::KeyReleased { text: text.clone() });
+            settle(window);
+            assert!(question.get_waits() == CloseWaits::None && state.get_open());
+            assert!(!state.get_printing() && !state.get_why_not_printed().is_empty());
+        }
+        let text = slint::SharedString::from(Key::Escape);
+        window.dispatch_event(WindowEvent::KeyPressRepeated { text });
+        settle(window);
+        assert!(state.get_open() && !state.get_why_not_printed().is_empty());
+
+        window.dispatch_event(WindowEvent::CloseRequested);
+        settle(window);
+        question.invoke_cut_off(true);
+        settle(window);
+        assert!(question.get_open() && !state.get_open());
+        question.invoke_answer(CloseAnswer::Discard);
+        wait_until("closed window", || !window.is_visible());
+        assert!(!state.get_open() && !question.get_keeps_print());
+        tabs.finish();
     });
 }
 

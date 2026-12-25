@@ -1079,6 +1079,8 @@ impl UpdateRuntime {
                 return;
             }
         }
+        // The answer is about the update, also when closing the tab had asked before.
+        ui.global::<Tabs>().set_closing_tab(false);
         let changes = !let_go && (ui.get_dirty() || self.stuck.get());
         if !changes && (let_go || !has_unapplied(&ui)) {
             // The other tabs come one at a time. The timer asks about the one that shows now.
@@ -1091,8 +1093,6 @@ impl UpdateRuntime {
             }
             return;
         }
-        // The answer is about the update, also when closing the tab had asked before.
-        ui.global::<Tabs>().set_closing_tab(false);
         let asks = !question.get_open() || !question.get_updating();
         question.set_updating(true);
         question.set_warning(ui.invoke_save_warning());

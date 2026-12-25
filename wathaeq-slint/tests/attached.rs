@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wathaeq_slint::{
     is_closing, Attached, AttachedStore, Chosen, CloseAnswer, CloseQuestion, CloseWaits, NotStored,
-    TabSet, ViewerWindow,
+    Splitting, TabSet, Tabs, ViewerWindow,
 };
 
 /// Stands in for the windows of the system and the disk.
@@ -425,6 +425,60 @@ fn close(own: &Opened) {
     let window = own.ui.window();
     window.dispatch_event(WindowEvent::CloseRequested);
     settle(window);
+}
+
+/// A tab asks, and then the whole window is to close while files are written: there is one question
+/// at a time, and none is left behind it.
+#[test]
+fn the_question_about_files_takes_the_place_of_the_one_of_a_tab() {
+    on_ui_thread(|| {
+        let files = [("a.csv", "1"), ("b.csv", "2")];
+        for (typed, goes_back) in [(false, true), (true, true), (false, false), (true, false)] {
+            let own = Opened::new("one-question", false, &files, Shelf::default());
+            let window = own.ui.window();
+            let shelf = Arc::clone(&own.shelf);
+            let slow = shelf.slow.lock().unwrap();
+            click(window, "Save All Files");
+            wait_until("the first file", || shelf.writing.load(Ordering::Relaxed));
+            settle(window);
+            let cut = own.ui.global::<Splitting>();
+            if typed {
+                cut.set_pages("1".into());
+            } else {
+                own.ui.invoke_organize_insert_blank();
+            }
+            let question = own.ui.global::<CloseQuestion>();
+            own.tabs.close(0);
+            settle(window);
+            assert!(question.get_open() && question.get_unapplied() == typed);
+            close(&own);
+            assert!(asks(&own) && !question.get_open() && !own.ui.get_unsaved_open());
+            if goes_back {
+                // Held down, the key goes on nowhere.
+                let text = slint::SharedString::from(Key::Return);
+                window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                window.dispatch_event(WindowEvent::KeyPressRepeated { text: text.clone() });
+                settle(window);
+                assert!(asks(&own));
+                window.dispatch_event(WindowEvent::KeyReleased { text });
+                settle(window);
+                assert!(!asks(&own));
+            }
+            drop(slow);
+            own.finish();
+            wait_until("no question", || !asks(&own));
+            settle(window);
+            assert!(window.is_visible() && !question.get_open());
+            assert!(!own.ui.global::<Tabs>().get_closing_tab());
+            assert_eq!(cut.get_pages(), if typed { "1" } else { "" });
+            assert_eq!(own.ui.get_dirty(), !typed);
+            // Now there is only the one about the changes.
+            close(&own);
+            assert!(question.get_open() && !asks(&own));
+            question.invoke_answer(CloseAnswer::Discard);
+            wait_until("closed window", || !window.is_visible());
+        }
+    });
 }
 
 #[test]

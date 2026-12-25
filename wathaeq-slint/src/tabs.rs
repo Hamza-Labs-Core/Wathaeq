@@ -1253,12 +1253,13 @@ impl TabSet {
         // The answer is about this tab alone, also when the window asked before.
         self.drop_question();
         let changes = stuck || self.tabs.borrow()[i].unsaved();
-        let asks = changes || self.tabs.borrow()[i].left_out();
-        if asks {
-            win.global::<Tabs>().set_closing_tab(true);
+        let left_out = self.tabs.borrow()[i].left_out();
+        win.global::<Tabs>().set_closing_tab(true);
+        if changes || left_out || (open && crate::close::has_left_out(&win)) {
             win.global::<CloseQuestion>().set_unapplied(!changes);
             win.global::<CloseQuestion>().invoke_ask();
         } else {
+            win.global::<Tabs>().set_closing_tab(false);
             self.remove(i);
         }
     }

@@ -124,6 +124,7 @@ export component ViewerWindow inherits Window {
     out property <bool> inline-editor-focused: view.inline-editor-focused;
     out property <bool> inline-edit-dirty: view.inline-edit-dirty;
     out property <bool> range-edit-dirty: view.range-edit-dirty;
+    out property <bool> file-values-wait: view.file-values-wait;
     out property <bool> has-unresolved-inline-edits: view.has-unresolved-inline-edits;
     callback check-updates();
     callback retry-update();
@@ -625,11 +626,21 @@ export component ViewerWindow inherits Window {
             height: max(0px, root.height - self.y);
             forward-focus: view;
             focus-on-click: false;
+            // Escape goes back when it is let go. Held down, it would close the panel that the
+            // question came from, with what is typed there.
+            property <bool> escaping;
+            capture-key-released(e) => {
+                if !self.escaping || e.text != Key.Escape { return reject; }
+                self.escaping = false;
+                if CloseQuestion.open { CloseQuestion.answer(CloseAnswer.cancel); }
+                return accept;
+            }
             capture-key-pressed(e) => {
                 if CloseQuestion.open && e.text == Key.Escape {
-                    CloseQuestion.answer(CloseAnswer.cancel);
+                    if !e.repeat { self.escaping = true; }
                     return accept;
                 }
+                self.escaping = false;
                 if ExportQuestion.open && e.text == Key.Escape {
                     ExportQuestion.answer(ExportAnswer.cancel);
                     return accept;
@@ -718,7 +729,8 @@ export component ViewerWindow inherits Window {
         changed asked => { if !self.asked && PrintState.open { self.focus(); } }
         key-pressed(e) => {
             if e.text == Key.Escape {
-                PrintState.close();
+                // Held down since before, it does not mean this window.
+                if !e.repeat { PrintState.close(); }
                 return accept;
             }
             return reject;

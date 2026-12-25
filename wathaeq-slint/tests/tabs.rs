@@ -16,7 +16,8 @@ use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
     after_update, drives::silence, save_target, update::saved_as,
     window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, DriveAnswer, ExportQuestion,
-    ExportTarget, Forms, Markup, Splitting, TabItem, TabSet, Tabs, ViewerWindow, Waiting,
+    ExportTarget, Forms, Markup, Protecting, Signing, Splitting, TabItem, TabSet, Tabs,
+    ViewerWindow, Waiting,
 };
 
 struct Folder(PathBuf);
@@ -1023,7 +1024,7 @@ fn a_merge_queue_is_asked_about_before_it_goes() {
             assert!(question.get_open() && question.get_unapplied());
             assert_eq!(
                 ui.get_close_question(),
-                "Some files or text are not in the document yet. Close anyway?"
+                "Something you entered or chose is not in the document yet. Close anyway?"
             );
             answer(&ui, CloseAnswer::Cancel);
             assert_eq!(titles(&ui), ["a.pdf", "b.pdf"]);
@@ -1057,6 +1058,102 @@ fn a_window_for_one_file_leaves_the_remembered_files_alone() {
         settle(ui.window());
         assert!(kept.borrow().is_none(), "{:?}", kept.borrow());
         let _ = ui.hide();
+    });
+}
+
+/// What was typed, ticked or drawn for a file goes with its tab, also with the last one. A text
+/// that stays in the window for the next file is asked about with the last tab only.
+#[test]
+fn what_is_not_applied_is_asked_about_before_its_tab_closes() {
+    on_ui_thread(|| {
+        let kinds = [
+            "nothing",
+            "panel",
+            "password",
+            "limits",
+            "pages",
+            "signature",
+            "watermark",
+        ];
+        for (kind, several) in kinds.into_iter().flat_map(|k| [(k, true), (k, false)]) {
+            let folder = Folder::new("values");
+            let (ui, tabs, _, _) = common::tabbed(false);
+            if several {
+                tabs.open(folder.form("other.pdf"));
+            }
+            tabs.open(folder.book("book.pdf"));
+            settle(ui.window());
+            let mine = usize::from(several);
+            let panel = ui.global::<Protecting>();
+            let pad = ui.global::<Signing>();
+            match kind {
+                "panel" | "password" | "limits" => ui.invoke_run_command("password".into()),
+                "pages" => ui.invoke_run_command("split".into()),
+                "signature" => pad.invoke_start(),
+                "watermark" => ui.set_watermark_text("Draft 7".into()),
+                _ => {}
+            }
+            settle(ui.window());
+            match kind {
+                // The first field has the keyboard.
+                "password" => {
+                    common::type_text(ui.window(), "abc");
+                    assert_eq!(panel.get_password(), "abc");
+                }
+                "limits" => panel.set_copy(false),
+                "pages" => {
+                    common::type_text(ui.window(), "2-3");
+                    assert_eq!(ui.global::<Splitting>().get_pages(), "2-3");
+                }
+                "signature" => {
+                    for (step, x) in [(0, 10.), (1, 40.), (2, 90.)] {
+                        pad.invoke_pen(step, x, 20.);
+                    }
+                }
+                _ => {}
+            }
+            let asks = match kind {
+                "nothing" | "panel" => false,
+                "watermark" => !several,
+                _ => true,
+            };
+            let question = ui.global::<CloseQuestion>();
+            tabs.close(mine);
+            settle(ui.window());
+            assert_eq!(question.get_open(), asks, "{kind} {several}");
+            assert_eq!(titles(&ui).len(), mine + usize::from(asks));
+            if asks {
+                assert!(question.get_unapplied());
+                assert_eq!(
+                    ui.get_close_question(),
+                    "Something you entered or chose is not in the document yet. Close anyway?"
+                );
+                answer(&ui, CloseAnswer::Cancel);
+                assert_eq!(titles(&ui).len(), mine + 1);
+                match kind {
+                    "password" => assert_eq!(panel.get_password(), "abc"),
+                    "limits" => assert!(panel.get_open() && !panel.get_copy()),
+                    "pages" => assert_eq!(ui.global::<Splitting>().get_pages(), "2-3"),
+                    "signature" => assert!(pad.get_open() && !pad.get_strokes().is_empty()),
+                    _ => assert_eq!(ui.get_watermark_text(), "Draft 7"),
+                }
+                tabs.close(mine);
+                settle(ui.window());
+                answer(&ui, CloseAnswer::Discard);
+            }
+            assert_eq!(titles(&ui).len(), mine);
+            assert!(!question.get_open() && !ui.global::<Tabs>().get_closing_tab());
+            assert!(!panel.get_open() && panel.get_password().is_empty());
+            if kind == "watermark" {
+                assert_eq!(ui.get_watermark_text(), "Draft 7");
+            } else if several {
+                // Nothing of it is asked about with the other file.
+                tabs.close(0);
+                settle(ui.window());
+                assert!(titles(&ui).is_empty() && !question.get_open());
+            }
+            let _ = ui.hide();
+        }
     });
 }
 

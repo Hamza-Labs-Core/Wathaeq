@@ -20,7 +20,22 @@ fn has_changes(ui: &ViewerWindow) -> bool {
 
 /// Queued files, typed text or marks to black out that saving the document leaves out.
 pub(crate) fn has_left_out(ui: &ViewerWindow) -> bool {
-    ui.get_pages() > 0 && (ui.get_inline_edit_dirty() || has_queue(ui) || has_marks(ui))
+    ui.get_pages() > 0 && (has_typed(ui) || has_queue(ui) || has_marks(ui))
+}
+
+/// Something typed, ticked or drawn is not applied, and goes with what closes. With one tab of
+/// several, that is only what belongs to its file.
+fn has_typed(ui: &ViewerWindow) -> bool {
+    if closes_one_of_several(ui) {
+        ui.get_file_values_wait()
+    } else {
+        ui.get_inline_edit_dirty()
+    }
+}
+
+fn closes_one_of_several(ui: &ViewerWindow) -> bool {
+    let tabs = ui.global::<Tabs>();
+    tabs.get_closing_tab() && tabs.get_items().row_count() > 1
 }
 
 /// Places are marked, and nothing is blacked out yet.
@@ -32,7 +47,7 @@ fn has_marks(ui: &ViewerWindow) -> bool {
 pub(crate) fn name_left_out(ui: &ViewerWindow) {
     let question = ui.global::<CloseQuestion>();
     question.set_marks(has_marks(ui));
-    let others = ui.get_inline_edit_dirty() || has_queue(ui);
+    let others = has_typed(ui) || has_queue(ui);
     // The bar has no place for the warning about them.
     question.set_others(others || loses_coming(ui));
 }
@@ -99,6 +114,31 @@ fn end_with_writing(ui: Weak<ViewerWindow>, exports: Arc<Exports>) {
             win.invoke_give_keys_back();
         }
     });
+}
+
+/// Show the print job again that the person agreed to lose, because the window stays. False if
+/// there is none.
+fn bring_print_back(ui: &ViewerWindow) -> bool {
+    let question = ui.global::<CloseQuestion>();
+    if !question.get_keeps_print() {
+        return false;
+    }
+    if !ui.global::<Markup>().get_question().is_empty()
+        || ui.global::<Tabs>().get_saves_waiting() > 0
+    {
+        // The print window would cover that.
+        let weak = ui.as_weak();
+        Timer::single_shot(Duration::from_millis(200), move || {
+            if let Some(ui) = weak.upgrade().filter(|ui| !holds(ui)) {
+                bring_print_back(&ui);
+            }
+        });
+        return true;
+    }
+    question.set_keeps_print(false);
+    question.set_settling(false);
+    ui.global::<crate::PrintState>().set_open(true);
+    true
 }
 
 fn has_queue(ui: &ViewerWindow) -> bool {
@@ -173,6 +213,9 @@ impl CloseGuard {
             }
             Timer::single_shot(Duration::from_millis(200), move || {
                 if let Some(ui) = weak.upgrade().filter(|ui| !holds(ui)) {
+                    if bring_print_back(&ui) {
+                        return;
+                    }
                     // Files whose drive was slow look at this again and again.
                     ui.global::<CloseQuestion>().set_settling(false);
                     ui.global::<Attached>().invoke_ready();
@@ -203,10 +246,14 @@ impl CloseGuard {
     /// Ask whether to close over what is being done. Asked to close again, the window asks again:
     /// only the buttons answer.
     fn ask_to_cut_off(&self, ui: &ViewerWindow, what: CloseWaits) {
+        let question = ui.global::<CloseQuestion>();
+        if question.get_open() {
+            // This one is about more. The one about the changes comes after it, if there is a need.
+            question.invoke_answer(CloseAnswer::Cancel);
+        }
         // The question takes the keyboard, and would drop a word that is not finished.
         crate::composing::finish(ui.window());
         raise(ui);
-        let question = ui.global::<CloseQuestion>();
         let is_new = question.get_waits() != what;
         question.invoke_wait_for(what);
         if is_new && what == CloseWaits::Files {
@@ -242,6 +289,15 @@ impl CloseGuard {
     pub(crate) fn response(&self) -> CloseRequestResponse {
         let response = self.decide();
         if response == CloseRequestResponse::HideWindow {
+            if let Some(ui) = self.window.upgrade() {
+                let question = ui.global::<CloseQuestion>();
+                if question.get_keeps_print() {
+                    // Now the held job is given up for good.
+                    question.set_keeps_print(false);
+                    ui.global::<crate::PrintState>().set_open(true);
+                    crate::print_window::dismiss(&ui);
+                }
+            }
             self.exports.stop();
         }
         response
@@ -262,16 +318,22 @@ impl CloseGuard {
             return CloseRequestResponse::KeepWindowShown;
         }
         // Someone who does not see that a job was held back would believe that it was printed.
-        if !drops && crate::print::is_held(&ui) {
+        let question = ui.global::<CloseQuestion>();
+        if crate::print::is_held(&ui) && !question.get_keeps_print() {
             let state = ui.global::<crate::PrintState>();
-            let is_pdf = state.get_why_not_printed().is_empty();
-            let what = if is_pdf {
-                CloseWaits::Pdf
-            } else {
-                CloseWaits::Print
-            };
-            self.ask_to_cut_off(&ui, what);
-            return CloseRequestResponse::KeepWindowShown;
+            if !drops {
+                let is_pdf = state.get_why_not_printed().is_empty();
+                let what = if is_pdf {
+                    CloseWaits::Pdf
+                } else {
+                    CloseWaits::Print
+                };
+                self.ask_to_cut_off(&ui, what);
+                return CloseRequestResponse::KeepWindowShown;
+            }
+            // Only out of sight: the window can still stay.
+            question.set_keeps_print(true);
+            state.set_open(false);
         }
         // The question must not end up under the print window.
         crate::print_window::dismiss(&ui);
@@ -380,7 +442,7 @@ impl CloseGuard {
                 request_close(&ui);
             }
             CloseAnswer::Discard if tabs.get_available() => {
-                if !one_tab {
+                if !one_tab || tabs.get_items().row_count() == 1 {
                     ui.invoke_let_typed_go();
                 }
                 // The field that was typed in goes with its file.

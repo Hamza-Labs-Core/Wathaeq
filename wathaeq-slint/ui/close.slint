@@ -19,6 +19,9 @@ export global CloseQuestion {
     in-out property <bool> updating;
     // Saving would not help: queued files or typed text are not in the document yet.
     in-out property <bool> unapplied;
+    // The person closes over a print job that was held back. It is out of sight until the window
+    // closes, and comes back if the window stays.
+    in-out property <bool> keeps-print;
     // What is left out: places marked to black out, and other things.
     in property <bool> marks;
     in property <bool> others;
@@ -69,12 +72,12 @@ export global CloseQuestion {
         : Tokens.rtl ? " هل تريد الإغلاق على أي حال؟" : " Close anyway?");
     private property <string> left-out: !root.marks
         ? (Tokens.rtl
-            ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد."
-            : "Some files or text are not in the document yet.")
+            ? "بعض ما أدخلته أو اخترته لم يُضف إلى المستند بعد."
+            : "Something you entered or chose is not in the document yet.")
         : root.others
             ? (Tokens.rtl
-                ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد، وما حدّدته للحجب لم يُحجب."
-                : "Some files or text are not in the document yet, and what you marked is not blacked out.")
+                ? "بعض ما أدخلته أو اخترته لم يُضف إلى المستند بعد، وما حدّدته للحجب لم يُحجب."
+                : "Something you entered or chose is not in the document yet, and what you marked is not blacked out.")
             : Tokens.rtl
                 ? "ما حدّدته للحجب لم يُحجب بعد."
                 : "What you marked to black out is not blacked out yet.";
@@ -109,7 +112,11 @@ export component WaitQuestion inherits FocusScope {
     private property <int> asked: CloseQuestion.waits-asked;
     private property <int> read-for: -1;
     private property <bool> awake: root.read-for == root.asked;
+    // The key that went down here answers when it is let go. Held down, it would go on in what gets
+    // the keyboard after the question.
+    private property <string> pressed;
     function start() {
+        root.pressed = "";
         wait.restart();
         keep.focus-button();
     }
@@ -123,15 +130,21 @@ export component WaitQuestion inherits FocusScope {
         triggered => { root.read-for = root.asked; }
     }
     capture-key-pressed(e) => {
-        if e.text == Key.Escape {
-            if !e.repeat { CloseQuestion.cut-off(false); }
+        if e.text == Key.Escape || e.text == Key.Return || e.text == " " {
+            if !e.repeat { root.pressed = e.text; }
             return accept;
         }
         if e.text == Key.Tab || e.text == Key.Backtab || e.text == Key.LeftArrow || e.text == Key.RightArrow {
+            root.pressed = "";
             if keep.has-focus { stop.focus-button(); } else { keep.focus-button(); }
             return accept;
         }
-        if (e.text == Key.Return || e.text == " ") && !e.repeat { return reject; }
+        return accept;
+    }
+    capture-key-released(e) => {
+        if root.pressed == "" || e.text != root.pressed { return reject; }
+        root.pressed = "";
+        CloseQuestion.cut-off(e.text != Key.Escape && stop.has-focus);
         return accept;
     }
     Rectangle {
@@ -234,18 +247,26 @@ export component CloseBar inherits Rectangle {
         // Each question starts at the answer that changes nothing.
         property <int> turn: root.asked;
         init => { if !root.typing { first.focus-button(); } }
-        changed turn => { if !root.typing { first.focus-button(); } }
-        // A key that is held down since before the question came answers nothing.
-        capture-key-pressed(e) => {
-            if e.repeat && (e.text == Key.Return || e.text == " ") { return accept; }
-            return reject;
+        changed turn => {
+            self.pressed = "";
+            if !root.typing { first.focus-button(); }
         }
-        key-pressed(e) => {
-            if e.text == Key.Escape {
-                CloseQuestion.answer(CloseAnswer.cancel);
+        // A key that is held down since before the question came answers nothing. One that went down
+        // here answers when it is let go: held down, it would go on in what gets the keyboard next.
+        property <string> pressed;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape || e.text == Key.Return || e.text == " " {
+                if !e.repeat { self.pressed = e.text; }
                 return accept;
             }
+            self.pressed = "";
             return reject;
+        }
+        capture-key-released(e) => {
+            if self.pressed == "" || e.text != self.pressed { return reject; }
+            self.pressed = "";
+            CloseQuestion.answer(e.text != Key.Escape && go-on.has-focus ? CloseAnswer.discard : CloseAnswer.cancel);
+            return accept;
         }
         Rectangle {
             background: Tokens.warn-bg;
