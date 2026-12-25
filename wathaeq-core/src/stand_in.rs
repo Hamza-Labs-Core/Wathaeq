@@ -12,9 +12,8 @@ use std::sync::OnceLock;
 
 /// Leaving out one picture can make room for another to be checked, so this is repeated.
 const ROUNDS: usize = 4;
-/// Largest copy of one page, and of all pages of a document together.
+/// Largest copy of one page. [`crate::Limits::max_stand_in_bytes`] is for all pages together.
 const MAX_PAGE: usize = 64 * 1024 * 1024;
-const MAX_ALL: usize = 256 * 1024 * 1024;
 
 /// The copies made so far, one place for each page.
 #[derive(Default)]
@@ -24,6 +23,16 @@ pub(crate) struct StandIns {
 }
 
 impl StandIns {
+    /// Count a copy of `size` bytes, if all of them together stay within `most`.
+    fn take(&self, size: usize, most: usize) -> bool {
+        let used = self.bytes.fetch_add(size, Ordering::Relaxed);
+        let fits = used.saturating_add(size) <= most;
+        if !fits {
+            self.bytes.fetch_sub(size, Ordering::Relaxed);
+        }
+        fits
+    }
+
     pub(crate) fn new(pages: usize) -> Self {
         Self {
             pages: (0..pages).map(|_| OnceLock::new()).collect(),
@@ -59,12 +68,13 @@ impl Document {
                     None
                 }
             };
-            let made = made.filter(|(_, size)| {
-                let all = self.stand_ins.bytes.fetch_add(*size, Ordering::Relaxed);
-                all.saturating_add(*size) <= MAX_ALL
-            });
-            // Another thread may have been faster.
-            let _ = place.set(made.map(|(copy, _)| Box::new(copy)));
+            let most = self.limits().max_stand_in_bytes;
+            let made = made.filter(|(_, size)| self.stand_ins.take(*size, most));
+            let size = made.as_ref().map_or(0, |(_, size)| *size);
+            // Another thread may have been faster. Its copy is counted, this one is dropped.
+            if place.set(made.map(|(copy, _)| Box::new(copy))).is_err() {
+                self.stand_ins.bytes.fetch_sub(size, Ordering::Relaxed);
+            }
         }
         Ok(place.get().and_then(Option::as_deref))
     }
@@ -78,8 +88,14 @@ impl Document {
     ) -> Result<Option<(Document, usize)>> {
         let pdf = self.raw_pdf();
         let limits = self.limits();
+        let used = self.stand_ins.bytes.load(Ordering::Relaxed);
+        let most = MAX_PAGE
+            .min(limits.max_stand_in_bytes / 2)
+            .min(limits.max_stand_in_bytes.saturating_sub(used));
         let mut out = PdfBuilder::new();
         let mut copier = PdfCopier::new(pdf, limits);
+        // Nothing is copied that would be thrown away.
+        copier.keep_within(most);
         copier.mark_source_pages_tree_pruned();
         for (i, other) in pdf.pages().iter().enumerate() {
             if let Some(id) = other.raw().obj_id().filter(|_| i != page) {
@@ -130,7 +146,7 @@ impl Document {
         }
         let bytes = out.finish_compact(limits)?;
         let size = bytes.len();
-        if size > MAX_PAGE {
+        if size > most {
             return Ok(None);
         }
         let copy = Document::open(bytes, limits)?;
@@ -145,5 +161,81 @@ impl Document {
             return Ok(None);
         }
         copy.stand_in(0, &left, cancel, rounds - 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::Limits;
+    use pdf_writer::{Finish, Name, Pdf, Rect, Ref};
+
+    const PAGES: usize = 6;
+
+    /// Pages with 10 KB each and a picture that is far too large.
+    fn sample(limits: Limits) -> Document {
+        let mut pdf = Pdf::new();
+        let page = |i: usize| Ref::new(10 + i as i32 * 2);
+        pdf.catalog(Ref::new(1)).pages(Ref::new(2));
+        pdf.pages(Ref::new(2))
+            .kids((0..PAGES).map(page))
+            .count(PAGES as i32);
+        let content = format!("%{}\nq 100 0 0 100 0 0 cm /Im Do Q", "x".repeat(10_000));
+        for i in 0..PAGES {
+            let own = Ref::new(11 + i as i32 * 2);
+            let mut p = pdf.page(page(i));
+            p.media_box(Rect::new(0.0, 0.0, 200.0, 200.0));
+            p.parent(Ref::new(2)).contents(own);
+            p.resources().x_objects().pair(Name(b"Im"), Ref::new(3));
+            p.finish();
+            pdf.stream(own, content.as_bytes());
+        }
+        let mut image = pdf.stream(Ref::new(3), b"\0");
+        image.pair(Name(b"Type"), Name(b"XObject"));
+        image.pair(Name(b"Subtype"), Name(b"Image"));
+        image.pair(Name(b"Width"), 60_000);
+        image.pair(Name(b"Height"), 60_000);
+        image.pair(Name(b"ColorSpace"), Name(b"DeviceGray"));
+        image.pair(Name(b"BitsPerComponent"), 8);
+        image.finish();
+        Document::open(pdf.finish(), limits).unwrap()
+    }
+
+    /// How many pages get a copy, and how large all copies are.
+    fn copies(most: usize) -> (usize, usize) {
+        let limits = Limits {
+            max_stand_in_bytes: most,
+            ..Limits::attachment()
+        };
+        let doc = sample(limits);
+        let cancel = AtomicBool::new(false);
+        let count = || {
+            let made = |i: &usize| {
+                let page = &doc.raw_pdf().pages()[*i];
+                let report = preflight_page(page, limits, Some(&cancel)).unwrap();
+                assert_eq!(report.refused_images.len(), 1);
+                let copy = doc.without_refused_images(*i, &report, &cancel);
+                copy.unwrap().is_some()
+            };
+            (0..PAGES).filter(made).count()
+        };
+        let made = count();
+        assert_eq!(count(), made, "asked again");
+        (made, doc.stand_ins.bytes.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn copies_of_all_pages_together_stay_within_the_limit() {
+        let (all, bytes) = copies(Limits::attachment().max_stand_in_bytes);
+        assert_eq!(all, PAGES);
+        let one = bytes / PAGES;
+        assert!(one > 10_000);
+        // Room for three and a half.
+        let most = one * 7 / 2;
+        let (some, bytes) = copies(most);
+        assert_eq!(some, 3);
+        assert!(bytes <= most);
+        // A page gets half of the limit at most.
+        assert_eq!(copies(one * 3 / 2), (0, 0));
     }
 }

@@ -7,20 +7,23 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["logging"]
+default = ["logging", "write-text"]
+# Text that Wathaeq writes with a font of its own: typed text, form fields, typed signatures,
+# headers, watermarks and page numbers in any script. Without it, asking for that is an error.
+write-text = ["dep:harfrust", "dep:skrifa"]
 # Rolling file logging for native standalone apps. Has no effect on wasm32.
 logging = ["dep:tracing-subscriber", "dep:tracing-appender"]
 
 [dependencies]
 aes.workspace = true
 cbc.workspace = true
-harfrust.workspace = true
+harfrust = { workspace = true, optional = true }
 hayro-font.workspace = true
 hayro-interpret.workspace = true
 hayro-syntax.workspace = true
 miniz_oxide.workspace = true
 sha2.workspace = true
-skrifa.workspace = true
+skrifa = { workspace = true, optional = true }
 tracing.workspace = true
 unicode-bidi.workspace = true
 unicode-casefold.workspace = true
