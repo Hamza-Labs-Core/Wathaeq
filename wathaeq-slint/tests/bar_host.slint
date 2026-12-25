@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: MPL-2.0
+// The title bar alone, for tests/cashmere_states.rs. Here the name can be
+// changed, which no window of Wathaeq allows yet.
+import { Tokens, PageView } from "@maktab-kit/kit.slint";
+import { TitleBar } from "../ui/titlebar.slint";
+export { Tokens, PageView }
+
+export component BarHost inherits Window {
+    preferred-width: 1440px;
+    preferred-height: 40px;
+    default-font-family: Tokens.font;
+    background: Tokens.card;
+    init => {
+        Tokens.document-chrome = true;
+        PageView.samples = [
+            { name: "Graphite", arabic: "غرافيت", page: #393a3c, ink: #f0f0f0, selection: #3d62b5, highlight: #6b5a1e, edge: #55575a },
+        ];
+    }
+    TitleBar {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        app: 4;
+        document: "Report";
+        unsaved: true;
+        show-save: true;
+        can-rename: true;
+    }
+}
