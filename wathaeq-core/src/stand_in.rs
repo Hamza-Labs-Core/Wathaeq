@@ -168,7 +168,7 @@ impl Document {
 mod tests {
     use super::*;
     use crate::limits::Limits;
-    use pdf_writer::{Name, Pdf, Rect, Ref};
+    use pdf_writer::{Finish, Name, Pdf, Rect, Ref};
 
     const PAGES: usize = 6;
 
