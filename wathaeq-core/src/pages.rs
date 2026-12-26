@@ -5348,7 +5348,7 @@ pub(crate) fn apply_overlays_compact_preserving(
     doc: &Document,
     overlays: &[OverlayLayer],
     limits: Limits,
-) -> Result<Vec<u8>> {
+) -> Result<Written> {
     if doc.has_unexposed_pages() {
         return Err(Error::BudgetExceeded(format!(
             "cannot stamp truncated PDF ({} of {} pages exposed); increase max_pages limit",
@@ -5460,7 +5460,10 @@ pub(crate) fn apply_overlays_compact_preserving(
         }
     }
 
-    builder.finish_compact(limits)
+    Ok(Written {
+        bytes: builder.finish_compact(limits)?,
+        unclear: builder.is_unclear(),
+    })
 }
 
 /// Extract `selected` (0-based) pages from `doc` into a brand-new, compact standalone PDF,
