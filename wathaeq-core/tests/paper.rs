@@ -154,6 +154,33 @@ fn a_change_does_not_lift_what_the_author_forbids() {
     assert!(edit.may_print() && !edit.may_copy());
 }
 
+/// Independent qpdf fixtures (pikepdf), one blank page each. R4 leaves metadata clear.
+#[test]
+fn print_and_copy_rights_depend_on_the_authenticated_role() {
+    let (user, owner): (String, String) = (('p'..='w').collect(), ('a'..='h').collect());
+    let cases: &[(&[u8], bool)] = &[
+        (include_bytes!("fixtures/printing/r2.pdf"), false),
+        (include_bytes!("fixtures/printing/r3.pdf"), true),
+        (include_bytes!("fixtures/printing/r4.pdf"), false),
+        (include_bytes!("fixtures/printing/r5.pdf"), true),
+        (include_bytes!("fixtures/printing/r6.pdf"), false),
+    ];
+    for &(bytes, coarse) in cases {
+        let rights = |password: &str| {
+            EditSession::open_with_password(bytes.to_vec(), password, Limits::standalone())
+                .unwrap()
+                .rights()
+        };
+        let reader = rights(&user);
+        assert_eq!(
+            (reader.print, reader.only_coarse, reader.copy),
+            (coarse, coarse, false)
+        );
+        let writer = rights(&owner);
+        assert!(writer.print && writer.copy && !writer.only_coarse);
+    }
+}
+
 /// Who knows the password that sets the limits is not bound by them, wherever the pages go.
 #[test]
 fn the_owner_of_a_file_may_do_everything() {

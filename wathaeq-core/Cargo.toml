@@ -21,7 +21,9 @@ harfrust = { workspace = true, optional = true }
 hayro-font.workspace = true
 hayro-interpret.workspace = true
 hayro-syntax.workspace = true
+md-5.workspace = true
 miniz_oxide.workspace = true
+rc4.workspace = true
 sha2.workspace = true
 skrifa = { workspace = true, optional = true }
 tracing.workspace = true

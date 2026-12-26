@@ -3975,15 +3975,28 @@ fn parse_encrypt_dict(dict: &Dict<'_>) -> EncryptionInfo {
 /// Whether `password` is the one of the owner of this file. It is only asked after the file was
 /// opened with it, and what cannot be read says no.
 pub(crate) fn is_owner(pdf: &Pdf, raw_bytes: &[u8], password: &str) -> bool {
-    let entries = |dict: &Dict<'_>| {
-        let of = |key: &[u8]| Some(dict.get::<PdfString<'_>>(key)?.as_bytes().to_vec());
-        Some((dict.get::<i32>(b"R")?, of(b"O")?, of(b"U")?))
-    };
     let ctx = ReaderContext::dummy();
     let trailer = find_last_startxref_offset(raw_bytes)
         .and_then(|offset| read_trailer_dict_at(raw_bytes, offset, &ctx));
     let Some(trailer) = trailer else {
         return false;
+    };
+    let entries = |dict: &Dict<'_>| {
+        let revision = dict.get::<i32>(b"R")?;
+        tracing::debug!(revision, "checking PDF owner permissions");
+        if (2..=4).contains(&revision) {
+            let ids = trailer.get::<Array<'_>>(b"ID")?;
+            let id = ids.iter::<PdfString<'_>>().next()?;
+            return legacy_owner(dict, revision, id.as_bytes(), password);
+        }
+        let owner = dict.get::<PdfString<'_>>(b"O")?;
+        let user = dict.get::<PdfString<'_>>(b"U")?;
+        Some(crate::protect::is_owner_password(
+            password,
+            revision,
+            owner.as_bytes(),
+            user.as_bytes(),
+        ))
     };
     let found = match trailer.get_ref(b"Encrypt") {
         // Read again as it is in the file: its strings are not encrypted, but would be taken for
@@ -4000,9 +4013,104 @@ pub(crate) fn is_owner(pdf: &Pdf, raw_bytes: &[u8], password: &str) -> bool {
             .get::<Dict<'_>>(b"Encrypt")
             .and_then(|dict| entries(&dict)),
     };
-    found.is_some_and(|(revision, owner, user)| {
-        crate::protect::is_owner_password(password, revision, &owner, &user)
-    })
+    found.unwrap_or(false)
+}
+
+/// Standard security handler, ISO 32000-1 algorithms 2, 4, 5 and 7.
+/// Only a positive match against /U grants owner rights. A missing entry or
+/// unsupported key size leaves the author's restrictions in place.
+fn legacy_owner(dict: &Dict<'_>, revision: i32, id: &[u8], password: &str) -> Option<bool> {
+    use md5::{Digest, Md5};
+    const PAD: [u8; 32] = [
+        0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0, 0x4e, 0x56, 0xff, 0xfa, 1, 8,
+        0x2e, 0x2e, 0, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69,
+        0x7a,
+    ];
+    let bits = match dict.get::<u8>(b"V")? {
+        1 => 40,
+        2 => dict.get::<u16>(b"Length").unwrap_or(40),
+        4 => dict.get::<u16>(b"Length").unwrap_or(128),
+        _ => return None,
+    };
+    if !(40..=128).contains(&bits) || !bits.is_multiple_of(8) {
+        return None;
+    }
+    let n = usize::from(bits / 8);
+    let owner = dict.get::<PdfString<'_>>(b"O")?;
+    let user = dict.get::<PdfString<'_>>(b"U")?;
+    let permissions = dict.get::<i64>(b"P")? as u32;
+    let mut padded = [0; 32];
+    let mut chars = password.chars();
+    let mut padding = PAD.into_iter();
+    for byte in &mut padded {
+        *byte = match chars.next() {
+            Some(c) => (0..=u8::MAX).find(|&b| pdf_doc_encoding_char(b) == c)?,
+            None => padding.next()?,
+        };
+    }
+    let mut digest = Md5::digest(padded);
+    if revision >= 3 {
+        for _ in 0..50 {
+            digest = Md5::digest(digest);
+        }
+    }
+    let last = if revision == 2 { 0 } else { 19 };
+    let mut candidate: [u8; 32] = owner.as_bytes().try_into().ok()?;
+    for round in (0..=last).rev() {
+        legacy_round(
+            &digest[..if revision == 2 { 5 } else { n }],
+            round,
+            &mut candidate,
+        )?;
+    }
+    let mut hash = Md5::new()
+        .chain_update(candidate)
+        .chain_update(owner.as_bytes())
+        .chain_update(permissions.to_le_bytes())
+        .chain_update(id);
+    if revision == 4 && !dict.get::<bool>(b"EncryptMetadata").unwrap_or(true) {
+        hash.update([0xff; 4]);
+    }
+    digest = hash.finalize();
+    if revision >= 3 {
+        for _ in 0..50 {
+            digest = Md5::digest(&digest[..n]);
+        }
+    }
+    let mut check = if revision == 2 {
+        PAD.to_vec()
+    } else {
+        Md5::new()
+            .chain_update(PAD)
+            .chain_update(id)
+            .finalize()
+            .to_vec()
+    };
+    for round in 0..=last {
+        legacy_round(&digest[..n], round, &mut check)?;
+    }
+    Some(user.as_bytes().get(..check.len())? == check)
+}
+
+// RC4 takes its key size as a type. Older PDFs allow every whole byte from 5 to 16.
+fn legacy_round(key: &[u8], round: u8, bytes: &mut [u8]) -> Option<()> {
+    use rc4::{consts, KeyInit, Rc4, StreamCipher};
+    let mut adjusted = [0u8; 16];
+    for (out, byte) in adjusted.iter_mut().zip(key) {
+        *out = byte ^ round;
+    }
+    let adjusted = adjusted.get(..key.len())?;
+    macro_rules! sizes {
+        ($($n:literal => $size:ident),*) => {
+            match key.len() {
+                $($n => Rc4::<consts::$size>::new_from_slice(adjusted).ok()?.apply_keystream(bytes),)*
+                _ => return None,
+            }
+        };
+    }
+    sizes!(5 => U5, 6 => U6, 7 => U7, 8 => U8, 9 => U9, 10 => U10,
+           11 => U11, 12 => U12, 13 => U13, 14 => U14, 15 => U15, 16 => U16);
+    Some(())
 }
 
 fn inspect_array_security(
