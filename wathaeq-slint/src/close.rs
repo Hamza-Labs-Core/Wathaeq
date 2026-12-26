@@ -113,6 +113,22 @@ pub fn is_closing(ui: &ViewerWindow) -> bool {
         || is_running(ui, question.get_asks_file() > 0 && has_unsaved(ui))
 }
 
+/// Said when the window was asked to close under a window of the system, in English and Arabic.
+const FILE_WINDOW_OPEN: [&str; 2] = [
+    "Finish in the file window first.",
+    "أكمل في نافذة الملفات أولًا.",
+];
+
+/// A window of the system that asked for a place or a file is gone. With the last one goes the line
+/// that asked to finish there.
+pub fn file_window_closed(ui: &ViewerWindow) {
+    let question = ui.global::<CloseQuestion>();
+    let is_open = question.get_asks_place() > 0 || question.get_asks_file() > 0;
+    if !is_open && FILE_WINDOW_OPEN.contains(&ui.get_error_text().as_str()) {
+        ui.set_error_text("".into());
+    }
+}
+
 /// [`holds`], or the question was just answered. The next one, or the end of the window, comes at once.
 pub(crate) fn settles(ui: &ViewerWindow) -> bool {
     holds(ui) || ui.global::<CloseQuestion>().get_settling()
@@ -373,6 +389,9 @@ impl CloseGuard {
         let question = ui.global::<CloseQuestion>();
         if question.get_asks_place() > 0 || question.get_asks_file() > 0 {
             self.stops.set(None);
+            // Quit from the Dock, or a file window that does not answer: say what is waited for.
+            show(&ui);
+            ui.set_error_text(FILE_WINDOW_OPEN[usize::from(ui.get_rtl())].into());
             return CloseRequestResponse::KeepWindowShown;
         }
         if discards && !self.writes_on() {

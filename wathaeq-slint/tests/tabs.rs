@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
-    after_update, drives::silence, save_target, update::saved_as,
+    after_update, drives::silence, file_window_closed, save_target, update::saved_as,
     window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, DriveAnswer, ExportQuestion,
     ExportTarget, Forms, Markup, PartsWriter, Protecting, Signing, Splitting, TabItem, TabSet,
     Tabs, ViewerWindow, Waiting,
@@ -592,11 +592,21 @@ fn the_window_stays_while_the_system_asks_for_a_place_or_a_file() {
                 settle(ui.window());
             };
             asks(1);
-            for _ in 0..2 {
+            for (rtl, line) in [
+                (false, "Finish in the file window first."),
+                (true, "أكمل في نافذة الملفات أولًا."),
+            ] {
+                ui.set_rtl(rtl);
                 close();
                 assert!(ui.window().is_visible() && !question.get_open(), "{case}");
+                // It says what it waits for.
+                assert_eq!(ui.get_error_text(), line, "{case}");
+                assert!(find(ui.window(), line).is_some(), "{case}");
             }
+            ui.set_rtl(false);
             asks(0);
+            file_window_closed(&ui);
+            assert_eq!(ui.get_error_text(), "", "{case}");
             if chosen {
                 let to = folder.0.join(format!("saved-{changes}.pdf"));
                 tabs.save_as(&path, to.clone());

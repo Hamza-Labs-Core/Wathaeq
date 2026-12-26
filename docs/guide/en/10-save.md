@@ -84,7 +84,7 @@ On a Mac, <kbd>Cmd+Q</kbd> asks the same question. So does **Quit** from the Doc
 
 When the computer shuts down or restarts, or when you sign out, Wathaeq asks about unsaved changes as it does when you close it, on Windows and on a Mac. An installer that closes open apps on Windows waits for the same question. A print job or a save that is still running holds up the shutdown too. Otherwise nothing is held up.
 
-- On Windows, the shutdown screen says that Wathaeq has unsaved changes. Choose Cancel there to get to the question. If you choose “Shut down anyway” instead, Wathaeq closes without an answer and offers a copy of your work the next time.
+- On Windows, the shutdown screen says that Wathaeq has unsaved changes. Choose Cancel there to get to the question. If you choose “Shut down anyway” instead, Wathaeq closes without an answer and offers a copy of the changes in your document the next time.
 - A Mac stops the shutdown. Answer the question, then shut down again.
 
 On Linux there is no question at a shutdown. Wathaeq keeps a copy of your changes at once and offers it the next time you open Wathaeq.

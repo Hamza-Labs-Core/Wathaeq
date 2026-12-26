@@ -3,7 +3,7 @@
 //! the end of the session waits for the answer to one that saves.
 
 use slint::{ComponentHandle, Weak};
-use wathaeq_slint::{CloseQuestion, ViewerWindow};
+use wathaeq_slint::{file_window_closed, CloseQuestion, ViewerWindow};
 
 /// One of these windows. It is open until this is dropped.
 #[must_use]
@@ -48,6 +48,9 @@ impl Asking {
 impl Drop for Asking {
     fn drop(&mut self) {
         self.count(-1);
+        if let Some(win) = self.win.upgrade() {
+            file_window_closed(&win);
+        }
     }
 }
 
@@ -68,5 +71,27 @@ mod tests {
         assert_eq!(open(), (0, 2));
         drop(files);
         assert_eq!(open(), (0, 0));
+    }
+
+    /// Only the line about these windows, and only with the last of them.
+    #[test]
+    fn the_line_about_an_open_window_goes_with_it() {
+        i_slint_backend_testing::init_no_event_loop();
+        let win = ViewerWindow::new().unwrap();
+        for line in [
+            "Finish in the file window first.",
+            "أكمل في نافذة الملفات أولًا.",
+        ] {
+            let (place, file) = (for_place(&win), for_file(&win));
+            win.set_error_text(line.into());
+            drop(place);
+            assert_eq!(win.get_error_text(), line);
+            drop(file);
+            assert_eq!(win.get_error_text(), "");
+        }
+        let place = for_place(&win);
+        win.set_error_text("Save failed".into());
+        drop(place);
+        assert_eq!(win.get_error_text(), "Save failed");
     }
 }
