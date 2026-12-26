@@ -2033,6 +2033,8 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "Ctrl+Shift+Tab",
         false,
     ),
+    ("external-tabs", "Open files in new tabs", "فتح الملفات في علامات تبويب جديدة", "", false),
+    ("external-windows", "Open files in separate windows", "فتح الملفات في نوافذ منفصلة", "", false),
     (
         "reopen-tabs",
         "Open these files next time, or stop",
@@ -2285,7 +2287,9 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 10] = [
+const TAB_COMMANDS: [&str; 12] = [
+    "external-tabs",
+    "external-windows",
     "open",
     "close-tab",
     "next-tab",
