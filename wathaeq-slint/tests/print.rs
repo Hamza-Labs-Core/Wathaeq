@@ -1198,6 +1198,33 @@ fn a_protected_file_is_not_saved_open_in_silence() {
     assert!(!Paper::new(&banned, 0).allowed());
 }
 
+#[test]
+fn agreeing_to_an_open_copy_cannot_override_a_copy_ban() {
+    let bytes = include_bytes!("../../wathaeq-core/tests/fixtures/printing/r3.pdf");
+    let user: String = ('p'..='w').collect();
+    let job = |password: &str| {
+        let session = Session::open_with(
+            bytes.to_vec(),
+            Some(password),
+            Limits::standalone(),
+            "Print.pdf".into(),
+        )
+        .unwrap();
+        let paper = Paper::new(&session, 0);
+        assert!(paper.allowed());
+        let mut setup = with("open-copy", 1);
+        setup.scale = Scale::Actual;
+        build(&paper, &setup)
+    };
+    let limited = job(&user);
+    assert!(limited.paper_only.is_some());
+    let printed = Document::open(limited.pdf, Limits::standalone()).unwrap();
+    let images = extract_embedded_images(&printed, Some(&[0])).unwrap();
+    assert_eq!(images.len(), 1);
+    assert!(images[0].width <= 301 && images[0].height <= 301);
+    assert!(job(&owner()).paper_only.is_none());
+}
+
 /// Such a file is printed as pictures, and a PDF from it is not better than the paper.
 #[test]
 fn a_file_for_low_quality_only_is_printed_as_pictures() {
@@ -1215,7 +1242,8 @@ fn a_file_for_low_quality_only_is_printed_as_pictures() {
     let session = open(None);
     let paper = Paper::new(&session, 0);
     assert!(paper.allowed());
-    let job = build(&paper, &Setup::default());
+    let job = build(&paper, &with("open-copy", 1));
+    assert!(job.paper_only.is_none());
     assert!(says_so(&job) && !job.partial);
     let printed = Document::open(job.pdf.clone(), Limits::standalone()).unwrap();
     assert_eq!(printed.page_count(), job.sheets.len());
