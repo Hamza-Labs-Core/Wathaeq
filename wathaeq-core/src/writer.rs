@@ -370,6 +370,21 @@ impl PdfBuilder {
             .expect("PdfBuilder object identifier space exhausted")
     }
 
+    /// Append a temporary print layout to a builder containing only prepared forms.
+    pub(crate) fn with_layout<T>(
+        &mut self,
+        write: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let start = self.next_id;
+        let result = write(self);
+        drop(self.objects.split_off(&start));
+        self.next_id = start;
+        self.exhausted = false;
+        self.catalog_id = 0;
+        self.info_id = None;
+        result
+    }
+
     /// Highest allocated object ID + 1.
     pub fn next_id(&self) -> u32 {
         self.next_id
@@ -562,7 +577,7 @@ impl PdfBuilder {
         } else {
             self.version
         };
-        // Write 4 high-bit binary comment bytes per PDF 1.7 ยง7.5.2.
+        // Write 4 high-bit binary comment bytes per PDF 1.7 ง7.5.2.
         out.extend_from_slice(format!("%PDF-{maj}.{min}\n%").as_bytes());
         out.extend_from_slice(&[0xE2, 0xE3, 0xCF, 0xD3, b'\n']);
 
@@ -775,6 +790,13 @@ impl PdfBuilder {
     }
 }
 
+/// Source references belonging to one print builder, without borrowing the document.
+pub(crate) struct PrintImports {
+    map: HashMap<ObjectIdentifier, u32>,
+    pruned: HashSet<ObjectIdentifier>,
+    copied_count: usize,
+}
+
 /// Lossless, cycle-safe, depth-bounded copier importing objects from a source `hayro_syntax::Pdf`
 /// into a destination `PdfBuilder`.
 pub struct PdfCopier<'a> {
@@ -850,6 +872,25 @@ impl<'a> PdfCopier<'a> {
             fields: None,
             typed_with: None,
             layers: None,
+        }
+    }
+
+    pub(crate) fn resume_print(&mut self, imports: Option<PrintImports>) {
+        self.drop_layers();
+        if let Some(saved) = imports {
+            self.map = saved.map;
+            self.pruned = saved.pruned;
+            self.copied_count = saved.copied_count;
+        } else {
+            self.mark_source_pages_tree_pruned();
+        }
+    }
+
+    pub(crate) fn print_imports(self) -> PrintImports {
+        PrintImports {
+            map: self.map,
+            pruned: self.pruned,
+            copied_count: self.copied_count,
         }
     }
 
@@ -2013,7 +2054,7 @@ impl IncrementalWriter<'_> {
         }
 
         if base_uses_xref_stream {
-            // ISO 32000-1 ยง7.5.8.1: incremental update to an XRef-stream PDF must also use an XRef stream.
+            // ISO 32000-1 ง7.5.8.1: incremental update to an XRef-stream PDF must also use an XRef stream.
             let xref_stream_id = max_id.checked_add(1).ok_or_else(|| {
                 Error::BudgetExceeded(
                     "PDF object identifier space exhausted for XRef stream".to_string(),
@@ -2428,7 +2469,7 @@ pub fn write_atomic_with(
 /// Unix and Windows, returning `ErrorKind::AlreadyExists` if `out_path` already exists) before
 /// unlinking the temp file. If atomic publication fails for any reason (including `AlreadyExists`
 /// or a filesystem that does not support hard links), the temp file is removed and the error is
-/// returned โ€” never falling back to a non-atomic direct write to `out_path`.
+/// returned — never falling back to a non-atomic direct write to `out_path`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic_create_new(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_create_new_by(out_path, bytes, |src, dst| std::fs::hard_link(src, dst))

@@ -69,7 +69,8 @@ fn turned((w, h): (f32, f32), landscape: bool) -> (f32, f32) {
 /// How many times its own `size` a page is on paper, in this room of a sheet.
 pub fn enlargement(size: (f32, f32), room: [f32; 4], scale: PrintScale) -> f32 {
     let [_, _, w, h] = room.map(f64::from);
-    placed_scale((size.0.into(), size.1.into()), (w, h), scale) as f32
+    let size = (size.0.into(), size.1.into());
+    placed_scale(size, (w, h), tile_scale(scale, size, room)) as f32
 }
 
 /// Lays the `chosen` pages, whose sizes are in `sizes`, on sheets.
@@ -123,9 +124,17 @@ pub fn arrange(sizes: &[(f32, f32)], chosen: &[usize], options: &SheetOptions) -
                 let sheet = turned(paper, side);
                 for &grid in grids {
                     let (w, h) = room(sheet, grid);
-                    let scale = (w / page.0).min(h / page.1);
-                    if scale > best.0 * 1.001 {
-                        best = (scale, sheet, grid);
+                    // Compare the total occupied area across all selected pages.
+                    let area = chosen
+                        .iter()
+                        .map(|&index| {
+                            let (pw, ph) = size(index);
+                            let fit = (w / pw).min(h / ph);
+                            f64::from(pw * fit) * f64::from(ph * fit)
+                        })
+                        .sum::<f64>();
+                    if area > best.0 * 1.001 {
+                        best = (area, sheet, grid);
                     }
                 }
             }
@@ -178,6 +187,74 @@ pub fn arrange(sizes: &[(f32, f32)], chosen: &[usize], options: &SheetOptions) -
     }
 }
 
+/// Forms and their referenced objects share one ID space for the life of a print window.
+#[derive(Default)]
+pub(crate) struct Prepared {
+    builder: PdfBuilder,
+    imports: Option<crate::writer::PrintImports>,
+    forms: HashMap<usize, (u32, f64, f64)>,
+}
+
+impl Prepared {
+    fn prepare(
+        &mut self,
+        paper: &PaperDocument,
+        sheets: &[Sheet],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let doc = paper.document();
+        let mut copier = PdfCopier::new(doc.raw_pdf(), doc.limits());
+        copier.resume_print(self.imports.take());
+        let before = self.forms.len();
+        for &(page, _) in sheets.iter().flat_map(|sheet| &sheet.pages) {
+            if cancelled() {
+                self.imports = Some(copier.print_imports());
+                return Err(Error::Cancelled);
+            }
+            if self.forms.contains_key(&page) {
+                continue;
+            }
+            if !paper.source.is_clear(page) {
+                return Err(Error::InvalidPdf("not all of a page is known".into()));
+            }
+            let form = page_to_form_xobject_opts(
+                doc,
+                page,
+                &mut copier,
+                &mut self.builder,
+                true,
+                false,
+                doc.limits(),
+                Some(&paper.source),
+            )?;
+            self.forms.insert(page, form);
+        }
+        self.imports = Some(copier.print_imports());
+        tracing::debug!(
+            prepared = self.forms.len() - before,
+            cached = self.forms.len(),
+            sheets = sheets.len(),
+            "prepared print forms"
+        );
+        Ok(())
+    }
+}
+
+// A reduced percentage still applies, but a tile must never overflow its cell.
+// N-up cells have an inset even when the last sheet has only one page.
+fn tile_scale(scale: PrintScale, size: (f64, f64), room: [f32; 4]) -> PrintScale {
+    let [x, y, w, h] = room;
+    let cell = (w.into(), h.into());
+    if x > 0.
+        && y > 0.
+        && placed_scale(size, cell, scale) > placed_scale(size, cell, PrintScale::Fit)
+    {
+        PrintScale::Fit
+    } else {
+        scale
+    }
+}
+
 /// Writes the sheets as a PDF. The text stays text, and what is printed of
 /// the comments and form fields is drawn too.
 pub fn write_sheets(
@@ -191,67 +268,63 @@ pub fn write_sheets(
     if sheets.is_empty() {
         return Err(Error::InvalidPdf("no page to print".into()));
     }
-    let doc = &*paper.0.doc;
-    let limits = doc.limits();
-    let mut builder = PdfBuilder::new();
-    let catalog = builder.try_alloc_id()?;
-    let tree = builder.try_alloc_id()?;
-    let mut copier = PdfCopier::new(doc.raw_pdf(), limits);
-    copier.mark_source_pages_tree_pruned();
-    copier.drop_layers();
-    let mut forms: HashMap<usize, (u32, f64, f64)> = HashMap::new();
-    let mut kids = Vec::with_capacity(sheets.len());
-    for sheet in sheets {
-        let mut ops = String::new();
-        let mut names = Vec::new();
-        for (place, &(page, [x, y, w, h])) in sheet.pages.iter().enumerate() {
-            if cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let (form, width, height) = match forms.get(&page) {
-                Some(&form) => form,
-                None => {
-                    // What is meant to be hidden must not be printed.
-                    if !paper.0.is_clear(page) {
-                        return Err(Error::InvalidPdf("not all of a page is known".into()));
-                    }
-                    let form = page_to_form_xobject_opts(
-                        doc,
-                        page,
-                        &mut copier,
-                        &mut builder,
-                        true,
-                        false,
-                        limits,
-                        Some(&paper.0),
-                    )?;
-                    forms.insert(page, form);
-                    form
+    let mut cache = paper
+        .prepared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut can_retry = !cache.forms.is_empty();
+    loop {
+        match cache.prepare(paper, sheets, cancelled) {
+            Ok(()) => break,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(error) => {
+                // A failed import can leave dangling references. Retry without old
+                // pages if their resources consumed the copy budget.
+                *cache = Prepared::default();
+                if !can_retry || !matches!(error, Error::BudgetExceeded(_)) {
+                    return Err(error);
                 }
-            };
-            let name = format!("P{place}");
-            append_placed_form_ops(
-                &mut ops,
-                &name,
-                width,
-                height,
-                x.into(),
-                y.into(),
-                w.into(),
-                h.into(),
-                scale,
-            );
-            names.push((name.into_bytes(), PdfVal::obj_ref(form)));
+                can_retry = false;
+            }
         }
-        let (w, h) = sheet.size;
-        let id = finish_imposed_sheet(&mut builder, tree, w, h, ops.as_bytes(), names)?;
-        kids.push(PdfVal::obj_ref(id));
     }
-    finish(&mut builder, (catalog, tree), kids, title, rtl)?;
-    if cancelled() {
-        return Err(Error::Cancelled);
-    }
-    builder.finish_compact(limits)
+    let Prepared { builder, forms, .. } = &mut *cache;
+    builder.with_layout(|builder| {
+        let catalog = builder.try_alloc_id()?;
+        let tree = builder.try_alloc_id()?;
+        let mut kids = Vec::with_capacity(sheets.len());
+        for sheet in sheets {
+            let mut ops = String::new();
+            let mut names = Vec::new();
+            for (place, &(page, [x, y, w, h])) in sheet.pages.iter().enumerate() {
+                if cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let (form, width, height) = forms[&page];
+                let name = format!("P{place}");
+                append_placed_form_ops(
+                    &mut ops,
+                    &name,
+                    width,
+                    height,
+                    x.into(),
+                    y.into(),
+                    w.into(),
+                    h.into(),
+                    tile_scale(scale, (width, height), [x, y, w, h]),
+                );
+                names.push((name.into_bytes(), PdfVal::obj_ref(form)));
+            }
+            let (w, h) = sheet.size;
+            let id = finish_imposed_sheet(builder, tree, w, h, ops.as_bytes(), names)?;
+            kids.push(PdfVal::obj_ref(id));
+        }
+        finish(builder, (catalog, tree), kids, title, rtl)?;
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        builder.finish_compact(paper.document().limits())
+    })
 }
 
 /// One page as a picture.
@@ -309,7 +382,7 @@ pub fn write_pictures<'a>(
                 y.into(),
                 w.into(),
                 h.into(),
-                scale,
+                tile_scale(scale, (width.into(), height.into()), [x, y, w, h]),
             );
             names.push((name.into_bytes(), PdfVal::obj_ref(form)));
         }
@@ -466,6 +539,99 @@ mod tests {
             for (_, [x, y, width, height]) in &sheets[0].pages {
                 assert!(*x >= 0. && *y >= 0. && x + width <= w && y + height <= h);
             }
+        }
+    }
+
+    fn mixed_paper() -> PaperDocument {
+        let limits = Limits::standalone();
+        let mut source = PdfBuilder::new();
+        let catalog = source.alloc_id();
+        let tree = source.alloc_id();
+        let mut kids = Vec::new();
+        for (w, h, rotation) in [
+            (595., 842., 0),
+            (792., 612., 0),
+            (842., 1191., 90),
+            (595., 842., 270),
+        ] {
+            let id =
+                finish_imposed_sheet(&mut source, tree, w, h, b"0 0 10 10 re f", vec![]).unwrap();
+            source
+                .get_object_mut(id)
+                .unwrap()
+                .dict_set(b"Rotate", PdfVal::Int(rotation));
+            kids.push(PdfVal::obj_ref(id));
+        }
+        finish(&mut source, (catalog, tree), kids, "", false).unwrap();
+        let doc = std::sync::Arc::new(
+            Document::open(source.finish_compact(limits).unwrap(), limits).unwrap(),
+        );
+        PaperDocument::new(&doc).unwrap()
+    }
+
+    #[test]
+    fn changing_selection_and_layout_reuses_prepared_streams() {
+        let paper = mixed_paper();
+        let sizes = [A4, (792., 612.), (1191., 842.), (842., 595.)];
+        let first = arrange(&sizes, &[2], &SheetOptions::default());
+        let original = write_sheets(&paper, &first, PrintScale::Fit, "", false, &|| false).unwrap();
+        let form = paper.prepared.lock().unwrap().forms[&2];
+        assert_eq!((form.1, form.2), (1191., 842.));
+        let options = SheetOptions {
+            arrangement: Arrangement::Several(2),
+            ..Default::default()
+        };
+        let expanded = arrange(&sizes, &[0, 2], &options);
+        write_sheets(
+            &paper,
+            &expanded,
+            PrintScale::Actual,
+            "other",
+            true,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(paper.prepared.lock().unwrap().forms[&2], form);
+        // Previously selected pages and metadata must not leak into the next job.
+        assert_eq!(
+            write_sheets(&paper, &first, PrintScale::Fit, "", false, &|| false).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn mixed_tiles_fit_after_rotation() {
+        let paper = mixed_paper();
+        let sizes = [A4, (792., 612.), (1191., 842.), (842., 595.)];
+        let options = SheetOptions {
+            paper: Some(A4),
+            arrangement: Arrangement::Several(4),
+            ..Default::default()
+        };
+        let sheets = arrange(&sizes, &[0, 1, 2, 3], &options);
+        assert_eq!(sheets[0].size, (842., 595.));
+        let bytes = write_sheets(&paper, &sheets, PrintScale::Actual, "", true, &|| false).unwrap();
+        let result = Document::open(bytes, Limits::standalone()).unwrap();
+        let pages = result.raw_pdf().pages();
+        let page = pages.get(0).unwrap();
+        let ops = page.page_stream().unwrap();
+        let matrices: Vec<_> = std::str::from_utf8(ops)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_suffix(" cm"))
+            .map(|line| {
+                line.split_whitespace()
+                    .map(|v| v.parse::<f32>().unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(matrices.len(), 4);
+        for (&(page, [x, y, w, h]), m) in sheets[0].pages.iter().zip(matrices) {
+            let (pw, ph) = sizes[page];
+            assert_eq!(m[0], m[3]);
+            assert!((m[0] - (w / pw).min(h / ph)).abs() < 0.00001);
+            assert!((m[4] + pw * m[0] / 2. - x - w / 2.).abs() < 0.01);
+            assert!((m[5] + ph * m[3] / 2. - y - h / 2.).abs() < 0.01);
         }
     }
 

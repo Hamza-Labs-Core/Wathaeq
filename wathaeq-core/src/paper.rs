@@ -27,7 +27,10 @@ pub(crate) fn look_of<'a>(annot: &Dict<'a>) -> Option<Stream<'a>> {
 
 /// A document as it goes on paper: without what is on layers that are off for
 /// printing. Making it can take a while.
-pub struct PaperDocument(pub(crate) OnPaper);
+pub struct PaperDocument {
+    pub(crate) source: OnPaper,
+    pub(crate) prepared: std::sync::Mutex<crate::print::Prepared>,
+}
 
 /// What people see on the screen, but not on the paper.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,19 +46,22 @@ pub struct NotPrinted {
 impl PaperDocument {
     /// Of the document as it is on screen.
     pub fn new(doc: &Arc<Document>) -> Result<Self> {
-        on_paper(doc).map(Self)
+        Ok(Self {
+            source: on_paper(doc)?,
+            prepared: Default::default(),
+        })
     }
 
     /// What is left to draw. It has the pages of the document it is made from.
     pub fn document(&self) -> &Document {
-        &self.0.doc
+        &self.source.doc
     }
 
     /// Those of `pages` that cannot be printed as they are meant to be: they
     /// are damaged, a part of them is missing, or it is not clear what their
     /// layers hide.
     pub fn damaged(&self, pages: &[usize], cancelled: &dyn Fn() -> bool) -> Result<Vec<usize>> {
-        let doc = &*self.0.doc;
+        let doc = &*self.source.doc;
         let mut bad = Vec::new();
         for &page in pages {
             if cancelled() {
@@ -72,9 +78,9 @@ impl PaperDocument {
                 true,
                 false,
                 doc.limits(),
-                Some(&self.0),
+                Some(&self.source),
             );
-            if form.is_err() || !self.0.is_clear(page) {
+            if form.is_err() || !self.source.is_clear(page) {
                 bad.push(page);
             }
         }
@@ -83,20 +89,20 @@ impl PaperDocument {
 
     /// Whether the page has a picture with more pixels than Wathaeq draws.
     pub fn is_picture_too_large(&self, page: usize) -> bool {
-        self.0.has_too_large_picture(page)
+        self.source.has_too_large_picture(page)
     }
 
     /// The page as it is printed, if some of its comments are only for paper. Drawing
     /// [`Self::document`] does not show those.
     pub fn with_paper_comments(&self, page: usize) -> Result<Option<Document>> {
-        let doc = &*self.0.doc;
+        let doc = &*self.source.doc;
         let Some(raw) = doc.raw_pdf().pages().get(page) else {
             return Ok(None);
         };
         // To be printed, and not to be seen.
         let is_one = |annot: Dict<'_>| {
             let flags = annot.get::<i32>(b"F").unwrap_or(0);
-            flags & (2 | 4 | 32) == (4 | 32) && !self.0.hides(&annot)
+            flags & (2 | 4 | 32) == (4 | 32) && !self.source.hides(&annot)
         };
         let annots = raw.raw().get::<Array<'_>>(b"Annots");
         if !annots.is_some_and(|all| all.iter::<Dict<'_>>().any(is_one)) {
@@ -107,7 +113,7 @@ impl PaperDocument {
 
     /// One page as it is printed, in a document of its own.
     pub fn alone(&self, page: usize, cancelled: &dyn Fn() -> bool) -> Result<Document> {
-        let doc = &*self.0.doc;
+        let doc = &*self.source.doc;
         let info = doc.page_info(page)?;
         let size = (info.width, info.height);
         let sheet = Sheet {
@@ -121,7 +127,7 @@ impl PaperDocument {
     /// What of `pages` does not get on the paper.
     pub fn not_printed(&self, pages: &[usize]) -> NotPrinted {
         let mut found = NotPrinted::default();
-        let all = self.0.doc.raw_pdf().pages();
+        let all = self.source.doc.raw_pdf().pages();
         for page in pages.iter().filter_map(|&page| all.get(page)) {
             let Some(annots) = page.raw().get::<Array<'_>>(b"Annots") else {
                 continue;
@@ -139,7 +145,7 @@ impl PaperDocument {
             .get::<[f64; 4]>(b"Rect")
             .is_some_and(|r| r[0] != r[2] && r[1] != r[3]);
         // Hidden, or not on the screen either.
-        if flags & (2 | 32) != 0 || !has_size || self.0.hides(annot) {
+        if flags & (2 | 32) != 0 || !has_size || self.source.hides(annot) {
             return;
         }
         let kind = annot.get::<Name<'_>>(b"Subtype");
@@ -154,7 +160,7 @@ impl PaperDocument {
                 .get::<Dict<'_>>(b"AP")
                 .is_some_and(|looks| looks.get::<Dict<'_>>(b"N").is_some());
         let has_look = match look_of(annot) {
-            Some(look) => drawing_data(&look, self.0.doc.limits()).is_some(),
+            Some(look) => drawing_data(&look, self.source.doc.limits()).is_some(),
             None => is_off,
         };
         if flags & 4 != 0 && has_look {
