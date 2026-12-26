@@ -364,11 +364,18 @@ impl CloseGuard {
 
     fn decide(&self) -> CloseRequestResponse {
         // An answer counts for the request that follows it, whatever comes of that.
-        let drops = self.drops.take();
+        let (drops, discards) = (self.drops.take(), self.discard.take());
         let Some(ui) = self.window.upgrade() else {
             return CloseRequestResponse::HideWindow;
         };
-        if self.discard.take() && !self.writes_on() {
+        // A window of the system asks for a place or a file. It would go with this one, before a
+        // save is done, and a question would come up under it, about work it may be saving.
+        let question = ui.global::<CloseQuestion>();
+        if question.get_asks_place() > 0 || question.get_asks_file() > 0 {
+            self.stops.set(None);
+            return CloseRequestResponse::KeepWindowShown;
+        }
+        if discards && !self.writes_on() {
             return CloseRequestResponse::HideWindow;
         }
         // A job on its way to the printer: the print window asks first. So does
@@ -377,7 +384,6 @@ impl CloseGuard {
             return CloseRequestResponse::KeepWindowShown;
         }
         // Someone who does not see that a job was held back would believe that it was printed.
-        let question = ui.global::<CloseQuestion>();
         if crate::print::is_held(&ui) && !question.get_keeps_print() {
             let state = ui.global::<crate::PrintState>();
             if !drops {

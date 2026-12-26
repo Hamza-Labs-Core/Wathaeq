@@ -3,6 +3,8 @@
 //! none it holds nothing up. Real windows on Windows and macOS, with the messages of the system.
 mod system;
 
+use maktab_kit::settings;
+use maktab_kit::shared::{Choices, Language};
 use maktab_kit::update::{StagedUpdate, TransferError, UpdateConfig};
 use slint::ComponentHandle;
 use std::path::{Path, PathBuf};
@@ -42,6 +44,15 @@ fn child(case: &str, folder: &Path) {
     // No display there. The signal needs none.
     #[cfg(target_os = "linux")]
     i_slint_backend_testing::init_integration_test_with_system_time();
+    // In English, whatever the system speaks, and kept nowhere. The reason on
+    // the screen of the system is in the language of these settings.
+    settings::start_in(
+        None,
+        Choices {
+            language: Some(Language::English),
+            ..Choices::default()
+        },
+    );
     let updates = UpdateConfig::with_dirs(
         "Wathaeq",
         "وثائق",
@@ -83,8 +94,9 @@ fn child(case: &str, folder: &Path) {
     later(3000, move || {
         let ui = weak.unwrap();
         assert!(ui.get_pages() > 0 && !ui.get_dirty());
+        let changes = matches!(case.as_str(), "changed" | "arabic" | "kept");
         match case.as_str() {
-            "changed" => ui.invoke_organize_insert_blank(),
+            _ if changes => ui.invoke_organize_insert_blank(),
             // A watermark that is not applied.
             "typed" => ui.set_watermark_text("Draft 7".into()),
             // On its way to the printer, for as long as this program runs.
@@ -94,17 +106,22 @@ fn child(case: &str, folder: &Path) {
             }
             _ => {}
         }
-        assert_eq!(ui.get_dirty(), case == "changed");
+        assert_eq!(ui.get_dirty(), changes);
+        // Chosen while the window is open: the reason has to follow.
+        if case == "arabic" {
+            settings::toggle_language();
+        }
+        assert_eq!(ui.get_rtl(), case == "arabic", "the language");
         log("ready");
         let weak = ui.as_weak();
-        let is_changed = case == "changed";
+        let keeps = case == "kept";
         later(2500, move || {
-            see(&weak.unwrap(), is_changed.then_some(&*copies));
+            see(&weak.unwrap(), changes.then_some(&*copies), keeps);
         });
-        let reason = if case == "job" {
-            "being printed"
-        } else {
-            "unsaved changes"
+        let reason = match case.as_str() {
+            "job" => "being printed",
+            "arabic" => "تغييرات غير محفوظة",
+            _ => "unsaved changes",
         };
         end(ui.window(), reason);
     });
@@ -114,12 +131,15 @@ fn child(case: &str, folder: &Path) {
 }
 
 /// What is on screen some time later, for a program that is still there.
-fn see(ui: &ViewerWindow, copies: Option<&Path>) {
+fn see(ui: &ViewerWindow, copies: Option<&Path>, keeps: bool) {
     assert!(ui.window().is_visible());
     let question = ui.global::<CloseQuestion>();
     if question.get_open() {
         assert!(copies.is_none_or(is_kept), "no recovery copy");
         log("asks");
+        if keeps {
+            return keep_editing(ui);
+        }
         // Closed by the answer, the last window ends the loop.
         return question.invoke_answer(CloseAnswer::Discard);
     }
@@ -131,6 +151,23 @@ fn see(ui: &ViewerWindow, copies: Option<&Path>) {
     slint::quit_event_loop().unwrap();
 }
 
+/// The other answer. The session goes on, and so does the work, and the next
+/// shutdown asks again.
+fn keep_editing(ui: &ViewerWindow) {
+    ui.global::<CloseQuestion>()
+        .invoke_answer(CloseAnswer::Cancel);
+    let weak = ui.as_weak();
+    later(1500, move || {
+        let ui = weak.unwrap();
+        assert!(ui.window().is_visible() && ui.get_dirty());
+        assert!(!ui.global::<CloseQuestion>().get_open());
+        log("goes on");
+        let weak = ui.as_weak();
+        later(2500, move || see(&weak.unwrap(), None, false));
+        end(ui.window(), "unsaved changes");
+    });
+}
+
 fn main() {
     if let Some((case, folder)) = system::case() {
         return child(&case, &folder);
@@ -139,6 +176,13 @@ fn main() {
         &[
             ("clean", &["ready", "may end", "goes on", "left"]),
             ("changed", &["ready", "not yet", "asks", "left"]),
+            ("arabic", &["ready", "not yet", "asks", "left"]),
+            (
+                "kept",
+                &[
+                    "ready", "not yet", "asks", "goes on", "not yet", "asks", "left",
+                ],
+            ),
             ("typed", &["ready", "not yet", "asks", "left"]),
             (
                 "job",
@@ -150,6 +194,7 @@ fn main() {
         &[
             ("clean", &["ready"]),
             ("changed", &["ready", "asks", "left"]),
+            ("kept", &["ready", "asks", "goes on", "asks", "left"]),
             ("typed", &["ready", "asks", "left"]),
             ("job", &["ready", "asks about the print job", "left"]),
         ]

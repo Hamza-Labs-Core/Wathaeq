@@ -553,6 +553,69 @@ fn changes_of_a_file_on_a_lost_drive_can_be_saved_elsewhere() {
     });
 }
 
+/// The window of the system lies over this one and belongs to it. Asked to close, this one stays
+/// without a question under it, and asks or closes once the other one is gone.
+#[test]
+fn the_window_stays_while_the_system_asks_for_a_place_or_a_file() {
+    on_ui_thread(|| {
+        let folder = Folder::new("asks");
+        let path = folder.form("a.pdf");
+        // Whether it asks where to save, whether there are changes, and whether a place is chosen.
+        for (saves, changes, chosen) in [
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            let case = format!("saves {saves}, changes {changes}, chosen {chosen}");
+            let (ui, tabs, _) = saving(Limits::attachment());
+            tabs.open(path.clone());
+            settle(ui.window());
+            if changes {
+                fill(&ui, "Amal");
+                ui.invoke_finish_typing();
+                settle(ui.window());
+            }
+            assert_eq!(ui.get_dirty(), changes, "{case}");
+            let question = ui.global::<CloseQuestion>();
+            let asks = |count| {
+                if saves {
+                    question.set_asks_place(count);
+                } else {
+                    question.set_asks_file(count);
+                }
+            };
+            let close = || {
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                settle(ui.window());
+            };
+            asks(1);
+            for _ in 0..2 {
+                close();
+                assert!(ui.window().is_visible() && !question.get_open(), "{case}");
+            }
+            asks(0);
+            if chosen {
+                let to = folder.0.join(format!("saved-{changes}.pdf"));
+                tabs.save_as(&path, to.clone());
+                settle(ui.window());
+                assert_eq!(ui.get_error_text(), "", "{case}");
+                assert!(to.exists() && !ui.get_dirty(), "{case}");
+            }
+            close();
+            let is_asked = changes && !chosen;
+            assert_eq!(question.get_open(), is_asked, "{case}");
+            assert_eq!(ui.window().is_visible(), is_asked, "{case}");
+            if is_asked {
+                answer(&ui, CloseAnswer::Discard);
+                wait_until("end of the window", || !ui.window().is_visible());
+            }
+        }
+    });
+}
+
 /// The window goes on while a save waits, and saves once the drive answers or is given up.
 #[test]
 fn a_save_waits_for_its_drive_beside_the_window() {

@@ -356,12 +356,21 @@ fn the_end_of_the_session_hears_of_a_value_that_cannot_be_used() {
         forms.invoke_focus(boxes.iter().find(|b| b.label == label).unwrap().place);
         settle(ui.window());
         type_text(ui.window(), "soon");
-        assert!(!tabs.keep_for_shutdown(Duration::from_secs(60)));
-        assert_eq!(tabs.would_lose(), (true, false));
-        assert_eq!(forms.get_draft(), "soon");
-        ui.window().dispatch_event(WindowEvent::CloseRequested);
-        settle(ui.window());
-        assert!(ui.window().is_visible() && is_closing(&ui));
+        let question = ui.global::<CloseQuestion>();
+        // The copy comes first and the request to close after it, each time.
+        for _ in 0..2 {
+            assert!(!tabs.keep_for_shutdown(Duration::from_secs(60)));
+            assert_eq!(tabs.would_lose(), (true, false));
+            assert_eq!(forms.get_draft(), "soon");
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            assert!(ui.window().is_visible() && is_closing(&ui));
+            assert!(question.get_open());
+            assert_eq!(forms.get_draft(), "soon");
+            question.invoke_answer(CloseAnswer::Cancel);
+            settle(ui.window());
+            assert!(ui.window().is_visible() && !question.get_open());
+        }
         tabs.finish();
         ui.hide().unwrap();
     });
