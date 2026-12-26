@@ -2029,9 +2029,27 @@ fn run() -> ExitCode {
 
     let limits = Limits::standalone();
     let arabic = asked_for_arabic(cli.lang.as_deref());
+    // A receiver acknowledges delivery, not readability. Keep CLI read
+    // failures on this process's stderr even when another window is open.
+    let input = match cli
+        .file
+        .map(|path| read_bounded(&path, limits.max_input_bytes).map(|bytes| (path, bytes)))
+        .transpose()
+    {
+        Ok(input) => input,
+        Err(err) => {
+            tracing::error!(error_kind = %err, "failed to read input PDF");
+            report(&format!("Failed to read input PDF: {err}"));
+            return ExitCode::from(1);
+        }
+    };
+
     // Exports have no window. A password belongs only to this process.
     let owner = if cli.render_png.is_none() {
-        let send = cli.file.as_deref().filter(|_| cli.password.is_none());
+        let send = input
+            .as_ref()
+            .filter(|_| cli.password.is_none())
+            .map(|(path, _)| path.as_path());
         match handoff::launch(send) {
             Ok(handoff::Launch::Sent) => return ExitCode::SUCCESS,
             Ok(handoff::Launch::Local(owner)) => owner,
@@ -2077,7 +2095,7 @@ fn run() -> ExitCode {
         }
     };
 
-    let Some(file_path) = cli.file else {
+    let Some((file_path, bytes)) = input else {
         let (win, tabs) = match tabbed() {
             Ok(made) => made,
             Err(code) => return code,
@@ -2091,15 +2109,6 @@ fn run() -> ExitCode {
             tabs.restore(paths, current);
         }
         return show(&win, &tabs, owner);
-    };
-
-    let bytes = match read_bounded(&file_path, limits.max_input_bytes) {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::error!(error_kind = %err, "failed to read input PDF");
-            report(&format!("Failed to read input PDF: {err}"));
-            return ExitCode::from(1);
-        }
     };
 
     let password = cli.password.as_deref();
