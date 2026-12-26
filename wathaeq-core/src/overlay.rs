@@ -308,6 +308,8 @@ pub struct BatesLogEntry {
     pub last_bates: String,
     /// Number of stamped pages in this document.
     pub stamped_pages: usize,
+    /// A part could not be read to its end, so content from other or deleted pages may remain.
+    pub unclear: bool,
 }
 
 /// Deterministic numbering audit log produced by [`apply_bates_batch`].
@@ -4123,9 +4125,9 @@ pub fn apply_bates_batch(
             (String::new(), String::new(), counter)
         };
 
-        let stamped_bytes =
+        let stamped =
             apply_overlays_compact_preserving(doc, &[OverlayLayer::Bates(local_cfg)], limits)?;
-        outputs.push(stamped_bytes);
+        outputs.push(stamped.bytes);
 
         counter = next_counter;
         log.entries.push(BatesLogEntry {
@@ -4133,6 +4135,7 @@ pub fn apply_bates_batch(
             first_bates,
             last_bates,
             stamped_pages: stamped_count,
+            unclear: stamped.unclear,
         });
     }
     log.next_number = counter;

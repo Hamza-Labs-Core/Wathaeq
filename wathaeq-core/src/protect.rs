@@ -412,8 +412,7 @@ fn encrypt_blocks(key: &[u8; 32], data: &[u8]) -> Vec<u8> {
 }
 
 /// Whether this is the password that lifts all limits of a file, by its `/O` and `/U`. Asked in the
-/// same way as when the file is opened. Older revisions than 5 need methods that are not here, so
-/// for them it says no, and the limits stay.
+/// same way as when a revision 5 or 6 file is opened.
 pub(crate) fn is_owner_password(password: &str, revision: i32, owner: &[u8], user: &[u8]) -> bool {
     let (Some(owner), Some(user)) = (owner.get(..USER), user.get(..USER)) else {
         return false;

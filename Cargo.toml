@@ -37,6 +37,9 @@ url = "2.5"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 sha2 = "0.10"
+# Reading legacy Standard security handlers only.
+md-5 = "0.10"
+rc4 = "0.1"
 getrandom = "0.3"
 rfd = "0.18"
 pdf-writer = "0.16.0"

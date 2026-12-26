@@ -1,2 +1,3 @@
 # Copies of unsaved changes made by older versions. Never change them.
 *.unsaved binary
+wathaeq-core/tests/fixtures/printing/*.pdf binary

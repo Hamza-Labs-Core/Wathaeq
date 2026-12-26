@@ -705,9 +705,17 @@ fn write_pdf_safely(inputs: &[PathBuf], output: &Path, bytes: &[u8]) -> Result<(
 
 /// The bytes of a new file. Says so when something in it could not be read to its end.
 fn noted(new: Written) -> Vec<u8> {
+    noted_for(new, None)
+}
+
+fn noted_for(new: Written, input: Option<&Path>) -> Vec<u8> {
     if new.unclear {
+        let label = input
+            .and_then(Path::file_name)
+            .map(|name| format!("{}: ", name.to_string_lossy()))
+            .unwrap_or_default();
         eprintln!(
-            "note: part of the file could not be read, so the result may also contain content \
+            "note: {label}part of the file could not be read, so the result may also contain content \
              from other pages or from deleted ones"
         );
     }
@@ -1628,10 +1636,11 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
                     ..Default::default()
                 }))
                 .map_err(|e| e.to_string())?;
-            let out_bytes = noted(
+            let out_bytes = noted_for(
                 session
                     .save_checked(save_options)
                     .map_err(|e| e.to_string())?,
+                Some(inp),
             );
             write_pdf_safely(&protected_inputs, &out_path, &out_bytes)?;
             Ok("Applied Bates numbering".to_string())

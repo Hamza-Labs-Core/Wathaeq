@@ -152,6 +152,7 @@ impl Document {
         // decompression bombs before `Pdf` decodes them.
         let xref_outcome = verify_xref_prev_chain(&bytes, limits)?;
 
+        let mut normalized = None;
         let loaded = match password {
             Some(password) => {
                 // Other apps change a password before they use it: "é" typed in two parts is the
@@ -166,7 +167,7 @@ impl Document {
                         let bytes = Arc::new(bytes);
                         match Pdf::new_with_password(Arc::clone(&bytes), password) {
                             Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => {
-                                Pdf::new_with_password(bytes, &other)
+                                Pdf::new_with_password(bytes, normalized.insert(other))
                             }
                             loaded => loaded,
                         }
@@ -258,7 +259,10 @@ impl Document {
         }
         security.embedded_files = embedded_files.len();
         security.encryption.opened_by_owner = security.encryption.encrypted
-            && password.is_some_and(|p| is_owner(&pdf, pdf.data().as_ref(), p));
+            && normalized
+                .as_deref()
+                .or(password)
+                .is_some_and(|p| is_owner(&pdf, pdf.data().as_ref(), p));
         if truncated_pages
             || dests_truncated
             || ef_truncated
@@ -331,7 +335,9 @@ impl Document {
 
     /// What `look` found out about the page. It is asked only once.
     pub(crate) fn can_look(&self, page: usize, look: impl FnOnce() -> bool) -> bool {
-        self.looks.get(page).is_some_and(|known| *known.get_or_init(look))
+        self.looks
+            .get(page)
+            .is_some_and(|known| *known.get_or_init(look))
     }
 
     /// Underlying `hayro_syntax::Pdf` for `wathaeq-render`.
