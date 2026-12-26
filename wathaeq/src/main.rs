@@ -31,6 +31,7 @@
 mod asking;
 mod attached;
 mod edited_copy;
+mod handoff;
 mod open_files;
 mod parts;
 mod signing;
@@ -2028,6 +2029,38 @@ fn run() -> ExitCode {
 
     let limits = Limits::standalone();
     let arabic = asked_for_arabic(cli.lang.as_deref());
+    // A receiver acknowledges delivery, not readability. Keep CLI read
+    // failures on this process's stderr even when another window is open.
+    let input = match cli
+        .file
+        .map(|path| read_bounded(&path, limits.max_input_bytes).map(|bytes| (path, bytes)))
+        .transpose()
+    {
+        Ok(input) => input,
+        Err(err) => {
+            tracing::error!(error_kind = %err, "failed to read input PDF");
+            report(&format!("Failed to read input PDF: {err}"));
+            return ExitCode::from(1);
+        }
+    };
+
+    // Exports have no window. A password belongs only to this process.
+    let owner = if cli.render_png.is_none() {
+        let send = input
+            .as_ref()
+            .filter(|_| cli.password.is_none())
+            .map(|(path, _)| path.as_path());
+        match handoff::launch(send) {
+            Ok(handoff::Launch::Sent) => return ExitCode::SUCCESS,
+            Ok(handoff::Launch::Local(owner)) => owner,
+            Err(_) => {
+                tracing::warn!("document handoff unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let tabbed = move || {
         let made = window_with_tabs(
@@ -2062,7 +2095,7 @@ fn run() -> ExitCode {
         }
     };
 
-    let Some(file_path) = cli.file else {
+    let Some((file_path, bytes)) = input else {
         let (win, tabs) = match tabbed() {
             Ok(made) => made,
             Err(code) => return code,
@@ -2075,16 +2108,7 @@ fn run() -> ExitCode {
         } else if let Some((paths, current)) = last_time {
             tabs.restore(paths, current);
         }
-        return show(&win, &tabs);
-    };
-
-    let bytes = match read_bounded(&file_path, limits.max_input_bytes) {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::error!(error_kind = %err, "failed to read input PDF");
-            report(&format!("Failed to read input PDF: {err}"));
-            return ExitCode::from(1);
-        }
+        return show(&win, &tabs, owner);
     };
 
     let password = cli.password.as_deref();
@@ -2189,11 +2213,11 @@ fn run() -> ExitCode {
             tabs.open(file_path);
         }
     }
-    show(&win, &tabs)
+    show(&win, &tabs, owner)
 }
 
 /// Run the window until it closes.
-fn show(win: &ViewerWindow, tabs: &Rc<TabSet>) -> ExitCode {
+fn show(win: &ViewerWindow, tabs: &Rc<TabSet>, owner: Option<File>) -> ExitCode {
     // The window outlives the terminal the app was started from.
     maktab_kit::console::detach();
     if let Some(folder) = signing::own_file("unsaved") {
@@ -2201,7 +2225,14 @@ fn show(win: &ViewerWindow, tabs: &Rc<TabSet>) -> ExitCode {
     }
     // Shutdown, sign-out and Quit from the Dock do not close the window.
     wathaeq_slint::leaving::hear_the_end(win, tabs);
+    #[cfg(target_os = "macos")]
+    let _finder = handoff::finder(win, tabs);
+    let listener = handoff::listen(win, tabs, owner);
+    if listener.is_err() {
+        tracing::warn!("document listener unavailable");
+    }
     let ran = win.run();
+    drop(listener);
     tabs.finish();
     // Files that are still being written get a moment to end. Then nothing half done may stay.
     if !tabs.stop_writing(Duration::from_secs(5)) {

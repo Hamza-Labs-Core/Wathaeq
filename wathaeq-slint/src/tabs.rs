@@ -449,6 +449,15 @@ impl TabSet {
         );
     }
 
+    /// A document requested by the desktop uses the same tab and edit state as Open.
+    pub fn open_external(self: &Rc<Self>, path: PathBuf) {
+        if let Some(win) = self.free_window() {
+            tracing::info!("received external document request");
+            crate::close::raise(&win);
+            self.open(path);
+        }
+    }
+
     /// Open a file in a tab of its own, or show the tab it is already open in.
     pub fn open(self: &Rc<Self>, path: PathBuf) {
         self.open_or(path, |win, path, err, chosen| {

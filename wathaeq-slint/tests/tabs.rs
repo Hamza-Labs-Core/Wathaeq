@@ -96,6 +96,51 @@ fn answer(ui: &ViewerWindow, answer: CloseAnswer) {
 }
 
 #[test]
+fn both_opening_preferences_are_commands_in_an_empty_window_in_either_language() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _tabs, _, _) = common::tabbed(rtl);
+            let changes = Rc::new(RefCell::new(Vec::new()));
+            let seen = Rc::clone(&changes);
+            ui.global::<Tabs>().on_set_external_tabs(move |on| seen.borrow_mut().push(on));
+            for name in ["external-windows", "external-tabs"] {
+                let item = wathaeq_slint::palette_items()
+                    .into_iter()
+                    .find(|item| wathaeq_slint::command_name(item.id) == Some(name))
+                    .unwrap();
+                let label = if rtl { item.ar } else { item.en };
+                assert!(!label.is_empty());
+                ui.invoke_command(item.id);
+            }
+            assert_eq!(*changes.borrow(), [false, true]);
+            let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
+fn external_opens_select_existing_tabs_without_losing_edits() {
+    on_ui_thread(|| {
+        let folder = Folder::new("external");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        let first = folder.form("first.pdf");
+        tabs.open_external(first.clone());
+        settle(ui.window());
+        fill(&ui, "Sara");
+        tabs.open_external(folder.book("second.pdf"));
+        settle(ui.window());
+        assert_eq!(ui.get_pages(), 6);
+        assert_eq!(titles(&ui).len(), 2);
+        tabs.open_external(first.clone());
+        settle(ui.window());
+        assert_eq!(tabs.path(), Some(first));
+        assert_eq!(titles(&ui).len(), 2);
+        assert_eq!(filled(&ui), "Sara");
+        assert!(ui.get_dirty());
+    });
+}
+
+#[test]
 fn every_tab_keeps_its_own_changes_and_place() {
     on_ui_thread(|| {
         let folder = Folder::new("own");

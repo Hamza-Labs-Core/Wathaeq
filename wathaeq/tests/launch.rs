@@ -10,6 +10,37 @@ use std::{
 
 const EXE: &str = env!("CARGO_BIN_EXE_wathaeq");
 
+// Each child gets its own app data, including the window lock and inbox.
+struct Profile(std::path::PathBuf);
+
+impl Profile {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "wathaeq-launch-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(EXE);
+        cmd.env("LOCALAPPDATA", &self.0)
+            .env("XDG_DATA_HOME", &self.0)
+            .env("HOME", &self.0);
+        cmd
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Runs the app with its three streams redirected, as a script does, and
 /// waits for it to end. A window or a message box left open fails the test.
 fn run<I, S>(args: I) -> Output
@@ -17,7 +48,12 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut child = Command::new(EXE)
+    run_in(&Profile::new(), args)
+}
+
+fn run_in(profile: &Profile, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Output {
+    let mut child = profile
+        .command()
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -65,18 +101,36 @@ fn an_error_reaches_standard_error_and_ends_the_app() {
     let help = run(["--help"]);
     assert_eq!(help.status.code(), Some(2));
     assert!(stderr(&help).contains("Usage:"));
-    let missing = std::env::temp_dir().join(format!("wathaeq-none-{}.pdf", std::process::id()));
-    let _ = std::fs::remove_file(&missing);
-    let failed = run([missing.as_os_str()]);
-    assert_eq!(failed.status.code(), Some(1));
-    assert!(stderr(&failed).contains("Failed to read input PDF"));
+}
+
+#[test]
+fn unreadable_inputs_fail_before_contacting_a_running_window() {
+    let profile = Profile::new();
+    let base = if cfg!(target_os = "macos") {
+        profile.0.join("Library/Application Support")
+    } else {
+        profile.0.clone()
+    };
+    let inbox = base.join("Wathaeq/inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let owner = std::fs::File::create(inbox.join("window.lock")).unwrap();
+    owner.try_lock().unwrap();
+    for path in [profile.0.join("missing.pdf"), profile.0.clone()] {
+        let failed = run_in(&profile, [path]);
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(stderr(&failed).contains("Failed to read input PDF"));
+        // A timeout would also fail locally, but would leave this lock file.
+        assert!(!inbox.join("sender.lock").exists());
+    }
 }
 
 /// Started with no arguments (e.g. from the Start menu or `maktab-setup --relaunch`),
 /// Wathaeq opens an empty viewer window instead of printing help and exiting with code 2.
 #[test]
 fn empty_args_launches_viewer_instead_of_exiting_with_code_2() {
-    let mut child = Command::new(EXE)
+    let profile = Profile::new();
+    let mut child = profile
+        .command()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -152,7 +206,9 @@ fn a_protected_file_opens_the_window_that_asks() {
         env!("CARGO_MANIFEST_DIR"),
         "/../wathaeq-slint/tests/data/locked.pdf"
     );
-    let mut child = Command::new(EXE)
+    let profile = Profile::new();
+    let mut child = profile
+        .command()
         .arg(locked)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -81,6 +81,12 @@ Press **Ctrl+P** (macOS **⌘P**) or choose **Print** in the toolbar. The previe
 
 اضغط **Ctrl+P** (macOS **⌘P**) أو اختر **طباعة** من شريط الأدوات. تعرض المعاينة الأوراق كما ستخرج من الطابعة. اختر الطابعة وعدد النسخ والصفحات والورق والاتجاه والحجم والوجهين واللون. يمكنك وضع صفحتين أو 4 أو 6 أو 9 أو 16 صفحة على الوجه الواحد، أو طباعة كتيّب يُجلَّد من اليمين إذا كان المستند عربيًا. وإن كان المستند صورًا ممسوحة بلا نص، فاختر اتجاه القراءة بنفسك. وإن كانت طابعتك تطبع على وجه واحد، فاطبع الأوجه الأمامية ثم أعد الورق واطبع الأوجه الخلفية. يحفظ **حفظ بصيغة PDF** الأوراق نفسها بنص قابل للتحديد والبحث. وتُطبع أيضًا التغييرات التي لم تُحفظ بعد. ولا يُطبع مستند لا يسمح صاحبه بطباعته.
 
+## Opening files from the desktop
+
+Double-click a PDF to open it in the running window. Opening the same file again selects its tab and keeps your edits. Press **Ctrl+K** and choose **Open files in separate windows** or **Open files in new tabs**. The choice is remembered. You can also change it in **All open files** when several tabs are open.
+
+انقر مرتين على ملف PDF لفتحه في النافذة الحالية. إذا كان الملف مفتوحًا، يظهر في علامة تبويبه مع الاحتفاظ بتعديلاتك. اضغط **Ctrl+K** واختر **فتح الملفات في نوافذ منفصلة** أو **فتح الملفات في علامات تبويب جديدة**. يحفظ التطبيق اختيارك. يمكنك أيضًا تغييره من قائمة **كل الملفات المفتوحة** عند فتح عدة علامات تبويب.
+
 ## Page view and shortcuts
 
 In dark mode, pages open on a dark gray page. For the original colors, press **Ctrl+Shift+9** (macOS **⌘⇧9**) or choose **White page** in the title toolbar. Open the adjacent **Page view** arrow to choose Graphite, Slate or Warm charcoal. The app remembers the last choice. Press **Ctrl+K** to find the same commands by name.
