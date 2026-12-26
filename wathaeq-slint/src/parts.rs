@@ -4,7 +4,7 @@
 
 use super::{tabs::TabSet, ExportFlightGuard, Splitting, ViewerWindow};
 use slint::{ComponentHandle, Weak};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -99,6 +99,8 @@ fn part_name(stem: &str, title: Option<&str>, index: usize, width: usize) -> Str
 /// What came of it, said in the window.
 pub(crate) struct Said {
     failed: bool,
+    /// The files are there.
+    made: bool,
     en: String,
     ar: String,
 }
@@ -106,6 +108,7 @@ pub(crate) struct Said {
 pub(crate) fn done(en: String, ar: String) -> Said {
     Said {
         failed: false,
+        made: true,
         en,
         ar,
     }
@@ -114,6 +117,7 @@ pub(crate) fn done(en: String, ar: String) -> Said {
 pub(crate) fn failed(en: &str, ar: &str) -> Said {
     Said {
         failed: true,
+        made: false,
         en: en.into(),
         ar: ar.into(),
     }
@@ -145,10 +149,13 @@ pub(crate) fn not_written(err: &std::io::Error) -> Said {
 }
 
 fn stopped() -> Said {
-    done(
-        "Stopped. No new files were kept.".into(),
-        "أُوقف العمل، ولم تبقَ أي ملفات جديدة.".into(),
-    )
+    Said {
+        made: false,
+        ..done(
+            "Stopped. No new files were kept.".into(),
+            "أُوقف العمل، ولم تبقَ أي ملفات جديدة.".into(),
+        )
+    }
 }
 
 fn not_made(err: &Error) -> Said {
@@ -278,6 +285,8 @@ struct Cutter {
     weak: Weak<ViewerWindow>,
     writer: Arc<dyn PartsWriter>,
     stop: RefCell<Arc<AtomicBool>>,
+    /// The number of the last job.
+    job: Cell<i32>,
 }
 
 impl Cutter {
@@ -313,12 +322,14 @@ impl Cutter {
         Ok((path, Arc::clone(&s.doc), selected.collect()))
     }
 
-    /// Do the work beside the window, which stays usable.
+    /// Do the work beside the window, which stays usable. `typed` is what the files are made of,
+    /// if it was typed: the pages, or the lists. It is done with once they are there.
     fn start(
         &self,
         source: PathBuf,
         doc: Arc<Document>,
         work: impl FnOnce(&Job, &mut dyn FnMut(f32)) -> Said + Send + 'static,
+        typed: [String; 2],
     ) {
         let (Some(win), Some(tabs)) = (self.weak.upgrade(), self.tabs.upgrade()) else {
             return;
@@ -330,9 +341,17 @@ impl Cutter {
             stop: Arc::default(),
         };
         self.stop.replace(Arc::clone(&job.stop));
+        let number = self.job.get().wrapping_add(1);
+        self.job.set(number);
+        if let Some((_, state)) = tabs.showing() {
+            state.borrow_mut().aside.job = number;
+        }
         let ui = win.global::<Splitting>();
         ui.set_done(0.0);
         ui.set_busy(true);
+        let [pages, lists] = typed;
+        ui.set_making_pages(pages.into());
+        ui.set_making_lists(lists.into());
         win.set_error_text("".into());
         win.set_status("".into());
         // An update waits until the files are written.
@@ -353,11 +372,14 @@ impl Cutter {
                 });
                 drop(flight);
                 let _ = weak.upgrade_in_event_loop(move |win| {
-                    win.global::<Splitting>().set_busy(false);
+                    let ui = win.global::<Splitting>();
+                    ui.invoke_ended(number, said.made);
+                    ui.set_busy(false);
                     say(&win, said);
                 });
             });
         if spawned.is_err() {
+            ui.invoke_ended(number, false);
             ui.set_busy(false);
             say(
                 &win,
@@ -389,7 +411,12 @@ impl Cutter {
                 "حدد الصفحات أولًا، أو اكتبها هنا، مثل 1-3، 5.",
             )));
         }
-        self.start(path, doc, move |job, _| job.extract(&pages));
+        self.start(
+            path,
+            doc,
+            move |job, _| job.extract(&pages),
+            [typed, String::new()],
+        );
         Ok(())
     }
 
@@ -464,7 +491,16 @@ impl Cutter {
                 )
             }));
         }
-        self.start(path, doc, move |job, show| job.split(&by, parts, show));
+        let lists = match way {
+            3 => self.typed(|ui| ui.get_lists()),
+            _ => String::new(),
+        };
+        self.start(
+            path,
+            doc,
+            move |job, show| job.split(&by, parts, show),
+            [String::new(), lists],
+        );
         Ok(())
     }
 }
@@ -488,6 +524,7 @@ impl TabSet {
             weak: win.as_weak(),
             writer,
             stop: RefCell::default(),
+            job: Cell::new(0),
         });
         let ui = win.global::<Splitting>();
         ui.set_available(true);
@@ -495,6 +532,12 @@ impl TabSet {
         ui.on_extract(move || c.run(Cutter::extract));
         let c = Rc::clone(&cutter);
         ui.on_split(move || c.run(Cutter::split));
+        let tabs = Rc::downgrade(self);
+        ui.on_ended(move |job, made| {
+            if let Some(tabs) = tabs.upgrade() {
+                tabs.parts_ended(job, made);
+            }
+        });
         ui.on_cancel(move || cutter.stop.borrow().store(true, Ordering::Relaxed));
     }
 }

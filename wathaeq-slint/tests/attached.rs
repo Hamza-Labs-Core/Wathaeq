@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wathaeq_slint::{
-    is_closing, Attached, AttachedStore, Chosen, CloseAnswer, CloseQuestion, NotStored, TabSet,
-    ViewerWindow,
+    is_closing, Attached, AttachedStore, Chosen, CloseAnswer, CloseQuestion, CloseWaits, NotStored,
+    Splitting, TabSet, Tabs, ViewerWindow,
 };
 
 /// Stands in for the windows of the system and the disk.
@@ -409,17 +409,83 @@ fn pump_for(ms: u64) {
     }
 }
 
+/// Whether the question about files that are being written shows. Its title is on screen then.
+fn asks(own: &Opened) -> bool {
+    let is_open = own.ui.global::<CloseQuestion>().get_waits() == CloseWaits::Files;
+    let title = if own.ui.get_rtl() {
+        "ما زال وثائق يكتب ملفات"
+    } else {
+        "Wathaeq is still writing files"
+    };
+    assert_eq!(own.sees(title), is_open);
+    is_open
+}
+
 fn close(own: &Opened) {
     let window = own.ui.window();
     window.dispatch_event(WindowEvent::CloseRequested);
     settle(window);
 }
 
+/// A tab asks, and then the whole window is to close while files are written: there is one question
+/// at a time, and none is left behind it.
 #[test]
-fn a_window_that_writes_files_closes_when_asked_again() {
+fn the_question_about_files_takes_the_place_of_the_one_of_a_tab() {
+    on_ui_thread(|| {
+        let files = [("a.csv", "1"), ("b.csv", "2")];
+        for (typed, goes_back) in [(false, true), (true, true), (false, false), (true, false)] {
+            let own = Opened::new("one-question", false, &files, Shelf::default());
+            let window = own.ui.window();
+            let shelf = Arc::clone(&own.shelf);
+            let slow = shelf.slow.lock().unwrap();
+            click(window, "Save All Files");
+            wait_until("the first file", || shelf.writing.load(Ordering::Relaxed));
+            settle(window);
+            let cut = own.ui.global::<Splitting>();
+            if typed {
+                cut.set_pages("1".into());
+            } else {
+                own.ui.invoke_organize_insert_blank();
+            }
+            let question = own.ui.global::<CloseQuestion>();
+            own.tabs.close(0);
+            settle(window);
+            assert!(question.get_open() && question.get_unapplied() == typed);
+            close(&own);
+            assert!(asks(&own) && !question.get_open() && !own.ui.get_unsaved_open());
+            if goes_back {
+                // Held down, the key goes on nowhere.
+                let text = slint::SharedString::from(Key::Return);
+                window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                window.dispatch_event(WindowEvent::KeyPressRepeated { text: text.clone() });
+                settle(window);
+                assert!(asks(&own));
+                window.dispatch_event(WindowEvent::KeyReleased { text });
+                settle(window);
+                assert!(!asks(&own));
+            }
+            drop(slow);
+            own.finish();
+            wait_until("no question", || !asks(&own));
+            settle(window);
+            assert!(window.is_visible() && !question.get_open());
+            assert!(!own.ui.global::<Tabs>().get_closing_tab());
+            assert_eq!(cut.get_pages(), if typed { "1" } else { "" });
+            assert_eq!(own.ui.get_dirty(), !typed);
+            // Now there is only the one about the changes.
+            close(&own);
+            assert!(question.get_open() && !asks(&own));
+            question.invoke_answer(CloseAnswer::Discard);
+            wait_until("closed window", || !window.is_visible());
+        }
+    });
+}
+
+#[test]
+fn a_window_that_writes_files_asks_before_it_closes() {
     on_ui_thread(|| {
         let files = [("a.csv", "1"), ("b.csv", "2"), ("c.csv", "3")];
-        for waits in [true, false] {
+        for answer in ["", "Keep waiting", "Stop and close"] {
             let own = Opened::new("close", false, &files, Shelf::default());
             let shelf = Arc::clone(&own.shelf);
             let slow = shelf.slow.lock().unwrap();
@@ -431,18 +497,29 @@ fn a_window_that_writes_files_closes_when_asked_again() {
             window.dispatch_event(WindowEvent::CloseRequested);
             window.dispatch_event(WindowEvent::CloseRequested);
             assert!(window.is_visible());
-            assert!(own.ui.get_error_text().contains("still writing files"));
+            settle(window);
+            assert!(asks(&own) && own.ui.get_error_text().is_empty());
             // Quit from the Dock waits for the files.
             assert!(is_closing(&own.ui));
-            if waits {
+            // A click that was meant for what was here before is no answer.
+            click(window, "Stop and close");
+            settle(window);
+            assert!(asks(&own) && window.is_visible());
+            pump_for(700);
+            if !answer.is_empty() {
+                click(window, answer);
+                settle(window);
+                assert!(!asks(&own));
+            }
+            if answer != "Stop and close" {
+                assert!(window.is_visible() && is_closing(&own.ui));
                 drop(slow);
                 own.finish();
                 assert_eq!(shelf.names(), ["a.csv", "b.csv", "c.csv"]);
+                // The question has gone by itself.
+                wait_until("no question", || !asks(&own));
                 assert_eq!(own.ui.get_error_text(), "");
-                assert!(!is_closing(&own.ui));
-                close(&own);
-            } else {
-                pump_for(1300);
+                assert!(!is_closing(&own.ui) && window.is_visible());
                 close(&own);
             }
             wait_until("closed window", || !own.ui.window().is_visible());
@@ -450,15 +527,14 @@ fn a_window_that_writes_files_closes_when_asked_again() {
     });
 }
 
-/// What the window said about one job is no warning about the next one, and a key that is held
-/// down does not say it twice.
+/// Only the button stops the files: not closing again, however late and often, and not a key that
+/// is held down. The answer about one job is none about the next.
 #[test]
-fn each_job_is_warned_about_and_a_held_key_stops_nothing() {
+fn each_job_is_asked_about_and_closing_again_stops_nothing() {
     on_ui_thread(|| {
         let files = [("a.csv", "1"), ("b.csv", "2"), ("c.csv", "3")];
         let own = Opened::new("next", false, &files, Shelf::default());
         let (window, shelf) = (own.ui.window(), Arc::clone(&own.shelf));
-        let warned = || own.ui.get_error_text().contains("still writing files");
         let start = || {
             shelf.writing.store(false, Ordering::Relaxed);
             click(window, "Save All Files");
@@ -468,15 +544,15 @@ fn each_job_is_warned_about_and_a_held_key_stops_nothing() {
         let slow = shelf.slow.lock().unwrap();
         start();
         close(&own);
-        assert!(window.is_visible() && warned());
-        // The line follows the language, and goes away in the other one too.
+        assert!(window.is_visible() && asks(&own));
+        // The question follows the language, and goes away in the other one too.
         own.ui.set_rtl(true);
         pump_for(300);
-        assert!(own.ui.get_error_text().contains("يكتب ملفات"));
+        assert!(asks(&own));
         drop(slow);
         own.finish();
         pump_for(300);
-        assert_eq!(own.ui.get_error_text(), "");
+        assert!(!asks(&own) && own.ui.get_error_text().is_empty());
         own.ui.set_rtl(false);
         settle(window);
         assert_eq!(shelf.names().len(), 3);
@@ -485,7 +561,7 @@ fn each_job_is_warned_about_and_a_held_key_stops_nothing() {
         start();
         pump_for(1300);
         close(&own);
-        assert!(window.is_visible() && warned());
+        assert!(window.is_visible() && asks(&own));
         // Some systems wait a second before a held key repeats, then it goes fast.
         pump_for(1000);
         for _ in 0..12 {
@@ -495,6 +571,25 @@ fn each_job_is_warned_about_and_a_held_key_stops_nothing() {
         }
         pump_for(1300);
         close(&own);
+        assert!(window.is_visible() && asks(&own));
+        // It starts at the answer that stops nothing, also when it is asked again.
+        key(window, Key::Tab);
+        close(&own);
+        for held in [Key::Return.into(), slint::SharedString::from(" ")] {
+            window.dispatch_event(WindowEvent::KeyPressRepeated { text: held });
+        }
+        settle(window);
+        assert!(window.is_visible() && asks(&own));
+        for answer in [Key::Return, Key::Escape] {
+            key(window, answer);
+            settle(window);
+            assert!(window.is_visible() && !asks(&own));
+            assert!(own.ui.global::<Attached>().get_busy());
+            close(&own);
+            assert!(window.is_visible() && asks(&own));
+        }
+        key(window, Key::Tab);
+        key(window, Key::Return);
         wait_until("closed window", || !window.is_visible());
         drop(slow);
         assert!(own.tabs.stop_writing(Duration::from_secs(20)));
@@ -520,8 +615,9 @@ fn closing_leaves_whole_files_or_none() {
         wait_until("the first file", || shelf.writing.load(Ordering::Relaxed));
         assert_eq!(std::fs::read(folder.join("a.csv")).unwrap(), b"");
         close(&own);
-        pump_for(1300);
-        close(&own);
+        assert!(asks(&own));
+        key(window, Key::Tab);
+        key(window, Key::Return);
         wait_until("closed window", || !window.is_visible());
         assert!(!own.tabs.stop_writing(Duration::from_millis(50)));
         drop(slow);

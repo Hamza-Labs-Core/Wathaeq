@@ -14,6 +14,7 @@ use maktab_kit::print::{
 };
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, Model};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,8 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use wathaeq_core::{Allowed, EditSession, Error, Limits, Protection, SaveMode};
 use wathaeq_slint::{
-    is_closing, print::Paper, print_window, CloseAnswer, CloseQuestion, Forms, Markup, PrintState,
-    Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
+    is_closing, print::Paper, print_window, CloseAnswer, CloseQuestion, CloseWaits, Forms, Markup,
+    PrintState, Protecting, Recover, RecoverAnswer, TabSet, Tabs, ViewerWindow,
 };
 
 struct Folder(PathBuf);
@@ -535,6 +536,7 @@ fn the_end_of_the_session_and_quit_while_something_is_printed() {
             assert_eq!(folder.copies().len(), 1);
             settle(ui.window());
             // The shutdown was called off. The window is as it was, and asks nothing.
+            assert!(!question.get_asks());
             assert!(state.get_open() && !state.get_asking() && !question.get_open());
             assert_eq!(state.get_printing(), !held);
             assert_eq!(state.get_why_not_printed().is_empty(), !held);
@@ -555,19 +557,50 @@ fn the_end_of_the_session_and_quit_while_something_is_printed() {
                 // Nobody asks any more, and the window stays.
                 assert!(ui.window().is_visible() && !is_closing(&ui));
             } else {
-                let notice = "Nothing was printed yet. Close again";
-                assert!(ui.get_print_notice().starts_with(notice));
-                assert!(state.get_open() && !question.get_open());
-                // The second click of a double-click drops nothing.
+                let asks = || {
+                    let is_open = question.get_waits() == CloseWaits::Print;
+                    let title = find(ui.window(), "Nothing was printed yet");
+                    assert_eq!(title.is_some(), is_open);
+                    is_open && state.get_open() && !question.get_open()
+                };
+                assert!(asks());
+                // The second click of a double-click drops nothing, and neither does closing
+                // again later.
                 close();
-                assert!(state.get_open() && !question.get_open());
+                assert!(asks());
                 std::thread::sleep(Duration::from_millis(1300));
+                close();
+                assert!(asks());
+                // The Enter that goes back does not print, and the job is still held.
+                key(ui.window(), Key::Return);
+                settle(ui.window());
+                assert!(!asks() && !is_closing(&ui) && state.get_open());
+                assert!(!state.get_printing() && !state.get_why_not_printed().is_empty());
+                close();
+                assert!(asks());
+                key(ui.window(), Key::Tab);
+                key(ui.window(), Key::Return);
+                settle(ui.window());
             }
-            close();
+            if !held {
+                close();
+            }
             assert!(!state.get_open() && question.get_open() && is_closing(&ui));
             question.invoke_answer(CloseAnswer::Cancel);
             settle(ui.window());
             assert!(!is_closing(&ui));
+            if held {
+                // The window stays, and so does the job that waits.
+                wait_until("held job again", || state.get_open());
+                settle(ui.window());
+                assert!(!state.get_why_not_printed().is_empty() && !state.get_printing());
+                close();
+                assert!(question.get_waits() == CloseWaits::Print && !question.get_open());
+                question.invoke_cut_off(false);
+                state.invoke_close();
+                settle(ui.window());
+                assert!(!state.get_open());
+            }
             tabs.stop_at_once();
             ui.hide().unwrap();
 
@@ -578,6 +611,210 @@ fn the_end_of_the_session_and_quit_while_something_is_printed() {
             tabs.finish();
             ui.hide().unwrap();
         }
+    });
+}
+
+/// A key that is still down after the question does nothing to the job, and a job that was given up
+/// is gone when the window closes.
+#[test]
+fn a_held_escape_does_not_drop_the_held_job() {
+    on_ui_thread(|| {
+        let folder = Folder::new("print-key");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        fill(&ui, "Mona");
+        print(&ui, true);
+        let state = ui.global::<PrintState>();
+        let question = ui.global::<CloseQuestion>();
+        let window = ui.window();
+        for key in [Key::Escape, Key::Return] {
+            window.dispatch_event(WindowEvent::CloseRequested);
+            settle(window);
+            assert!(question.get_waits() == CloseWaits::Print);
+            let text = slint::SharedString::from(key);
+            // One that is down since before the question is no answer, also when it is let go.
+            window.dispatch_event(WindowEvent::KeyPressRepeated { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text: text.clone() });
+            settle(window);
+            assert!(question.get_waits() == CloseWaits::Print);
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            for _ in 0..3 {
+                window.dispatch_event(WindowEvent::KeyPressRepeated { text: text.clone() });
+                settle(window);
+            }
+            assert!(question.get_waits() == CloseWaits::Print && state.get_open());
+            window.dispatch_event(WindowEvent::KeyReleased { text: text.clone() });
+            settle(window);
+            assert!(question.get_waits() == CloseWaits::None && state.get_open());
+            assert!(!state.get_printing() && !state.get_why_not_printed().is_empty());
+        }
+        let text = slint::SharedString::from(Key::Escape);
+        window.dispatch_event(WindowEvent::KeyPressRepeated { text });
+        settle(window);
+        assert!(state.get_open() && !state.get_why_not_printed().is_empty());
+
+        window.dispatch_event(WindowEvent::CloseRequested);
+        settle(window);
+        question.invoke_cut_off(true);
+        settle(window);
+        assert!(question.get_open() && !state.get_open());
+        question.invoke_answer(CloseAnswer::Discard);
+        wait_until("closed window", || !window.is_visible());
+        assert!(!state.get_open() && !question.get_keeps_print());
+        tabs.finish();
+    });
+}
+
+/// The print window comes back over the line that says why nothing was saved, so it says it too.
+#[test]
+fn a_save_that_failed_is_named_above_the_print_window() {
+    on_ui_thread(|| {
+        for fails in [true, false] {
+            let folder = Folder::new("print-full");
+            let full = Rc::new(Cell::new(fails));
+            let (ui, tabs, saved, _) = common::tabbed_on(false, Rc::clone(&full));
+            tabs.open(folder.form("a.pdf"));
+            settle(ui.window());
+            fill(&ui, "Mona");
+            print(&ui, true);
+            let state = ui.global::<PrintState>();
+            let question = ui.global::<CloseQuestion>();
+            let close = || {
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                settle(ui.window());
+            };
+            close();
+            question.invoke_cut_off(true);
+            settle(ui.window());
+            assert!(question.get_open() && !state.get_open());
+            question.invoke_answer(if fails {
+                CloseAnswer::Save
+            } else {
+                CloseAnswer::Cancel
+            });
+            wait_until("held job again", || state.get_open());
+            settle(ui.window());
+            assert!(ui.window().is_visible() && ui.get_dirty() && saved.borrow().is_empty());
+            assert_eq!(ui.get_print_notice() == common::DISK_FULL, fails);
+            let shown = common::text_starting(ui.window(), common::DISK_FULL);
+            assert_eq!(shown.is_some(), fails);
+
+            // It is about that save only.
+            state.invoke_close();
+            settle(ui.window());
+            assert_ne!(ui.get_print_notice(), common::DISK_FULL);
+            full.set(false);
+            close();
+            question.invoke_answer(CloseAnswer::Save);
+            wait_until("closed window", || !ui.window().is_visible());
+            assert_eq!(saved.borrow().len(), 1);
+        }
+    });
+}
+
+/// A save can stop without a line of its own. An older one says nothing about it.
+#[test]
+fn an_older_error_is_not_named_as_the_reason() {
+    on_ui_thread(|| {
+        let folder = Folder::new("print-old");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        fill(&ui, "Mona");
+        print(&ui, true);
+        let state = ui.global::<PrintState>();
+        let question = ui.global::<CloseQuestion>();
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        question.invoke_cut_off(true);
+        settle(ui.window());
+        assert!(question.get_open());
+        ui.set_error_text("Something else went wrong.".into());
+        ui.on_save_answered(|_, _| false);
+        question.invoke_answer(CloseAnswer::Save);
+        wait_until("held job again", || state.get_open());
+        settle(ui.window());
+        assert_eq!(ui.get_print_notice(), "Nothing was saved yet.");
+        state.invoke_close();
+        tabs.finish();
+        let _ = ui.hide();
+    });
+}
+
+/// The print job of a file that was closed without saving does not come back over another file.
+#[test]
+fn a_held_job_goes_with_its_file() {
+    on_ui_thread(|| {
+        for (first, comes_back) in [(CloseAnswer::Discard, false), (CloseAnswer::Save, true)] {
+            let folder = Folder::new("print-file");
+            let (a, b) = (folder.form("a.pdf"), folder.form("b.pdf"));
+            let (ui, tabs, _) = folder.window(false, &[&a, &b]);
+            fill(&ui, "Mona");
+            tabs.select(0);
+            settle(ui.window());
+            fill(&ui, "Sara");
+            print(&ui, true);
+            let state = ui.global::<PrintState>();
+            let question = ui.global::<CloseQuestion>();
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            question.invoke_cut_off(true);
+            settle(ui.window());
+            assert!(question.get_open() && tabs.path() == Some(a.clone()));
+            question.invoke_answer(first);
+            settle(ui.window());
+            assert!(question.get_open() && tabs.path() == Some(b.clone()));
+            assert_eq!(question.get_keeps_print(), comes_back);
+            question.invoke_answer(CloseAnswer::Cancel);
+            wait_until("end of the question", || !question.get_settling());
+            settle(ui.window());
+            assert_eq!(state.get_open(), comes_back);
+            assert_eq!(count(&ui), if comes_back { 2 } else { 1 });
+            state.invoke_close();
+            tabs.finish();
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// A password that was typed and not applied waits in memory with its tab. No file has it.
+#[test]
+fn a_typed_password_is_in_no_copy() {
+    fn holds(dir: &Path, word: &[u8]) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().any(|file| {
+            let path = file.path();
+            if path.is_dir() {
+                return holds(&path, word);
+            }
+            // A lock file cannot be read everywhere.
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            bytes.windows(word.len()).any(|part| part == word)
+        })
+    }
+    on_ui_thread(|| {
+        let folder = Folder::new("secret");
+        let (a, b) = (folder.form("a.pdf"), folder.form("b.pdf"));
+        let (ui, tabs, _) = folder.window(false, &[&b, &a]);
+        fill(&ui, "Mona");
+        ui.invoke_run_command("password".into());
+        settle(ui.window());
+        let word = password();
+        type_text(ui.window(), &word);
+        let panel = ui.global::<Protecting>();
+        assert_eq!(panel.get_password(), word.as_str());
+        for i in [1, 0] {
+            tabs.select(i);
+            settle(ui.window());
+            assert_eq!(panel.get_password().is_empty(), i == 0);
+            tabs.keep_now();
+            assert!(tabs.keep_for_shutdown(Duration::from_secs(60)));
+            assert_eq!(folder.copies().len(), 1);
+            assert!(!holds(&folder.unsaved(), word.as_bytes()));
+        }
+        tabs.select(1);
+        settle(ui.window());
+        assert_eq!(panel.get_password(), word.as_str());
+        tabs.stop_at_once();
+        ui.hide().unwrap();
     });
 }
 
@@ -1252,6 +1489,27 @@ fn screenshots() {
                 picture(&ui, &dir.join(format!("retina-{lang}-recover-{theme}.png")));
             }
             tabs.finish();
+
+            // Closing over a print job that was held back.
+            let folder = Folder::new(&format!("shot-held-{lang}"));
+            let path = folder.form("a.pdf");
+            let (ui, tabs, _) = folder.window(rtl, &[&path]);
+            print(&ui, true);
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            let question = ui.global::<CloseQuestion>();
+            assert!(question.get_waits() == CloseWaits::Print);
+            let paper = ui.global::<wathaeq_slint::PageView>();
+            paper.on_remember(|_| {});
+            for (theme, dark) in [("dark", true), ("light", false)] {
+                ui.set_dark(dark);
+                paper.set_choice(if dark { 1 } else { -1 });
+                let name = format!("retina-{lang}-close-held-{theme}.png");
+                picture(&ui, &dir.join(name));
+            }
+            ui.global::<PrintState>().invoke_close();
+            tabs.finish();
+            ui.hide().unwrap();
 
             // Names that need more than one line.
             let folder = Folder::new(&format!("shot-three-{lang}"));

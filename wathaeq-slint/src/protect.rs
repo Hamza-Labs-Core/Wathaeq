@@ -62,6 +62,7 @@ fn show(ui: &Protecting<'_>, session: &Session) {
     ui.set_copy(allowed.copy);
     ui.set_change(allowed.change);
     ui.set_comment(allowed.comment);
+    ui.set_ticked_before(ui.get_ticked());
 }
 
 /// The passwords in the panel, or what is wrong with them. `open_copy` says that the person agreed

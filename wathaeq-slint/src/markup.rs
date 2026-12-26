@@ -1488,6 +1488,8 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     // Whether the typed words don't fit, and whether a comment or an answer has them.
     let finish = Rc::new(move || {
         if let Some(win) = d.weak.upgrade() {
+            // Leaving the field would drop a word that an input method has not finished.
+            super::composing::finish(win.window());
             super::bookmarks::settle(&win);
         }
         let typed = super::writing::settle(&d);

@@ -545,7 +545,7 @@ fn the_bar_about_closing_follows_the_new_file() {
             if typed {
                 wait_until("the shorter question", || {
                     ui.get_close_question()
-                        == "Some files or text are not in the document yet. Close anyway?"
+                        == "Something you entered or chose is not in the document yet. Close anyway?"
                 });
                 assert!(question.get_open() && files() == 1);
                 question.invoke_answer(CloseAnswer::Cancel);

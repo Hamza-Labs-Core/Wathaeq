@@ -18,7 +18,8 @@ use std::{
 use wathaeq_core::{encode_png, Document, Limits};
 use wathaeq_slint::{
     update::{parse_release_public_key, UpdateBackend, RELEASE_PUB_HEX},
-    window_editable_with_update_backend, CloseQuestion, Session, ViewerWindow,
+    window_editable_with_update_backend, CloseAnswer, CloseQuestion, CloseWaits, Numbering,
+    Protecting, Session, Signing, Splitting, ViewerWindow,
 };
 
 type UiJob = Box<dyn FnOnce() + Send>;
@@ -206,6 +207,14 @@ fn close(ui: &ViewerWindow) {
     pump();
 }
 
+/// Everything on the window is made and has taken the keyboard if it wants it.
+fn settle(ui: &ViewerWindow) {
+    for _ in 0..3 {
+        pump();
+        let _ = find(ui.window(), "\0");
+    }
+}
+
 fn asking(ui: &ViewerWindow) -> bool {
     let open = ui.global::<CloseQuestion>().get_open();
     let text = if ui.get_rtl() {
@@ -251,6 +260,130 @@ fn a_window_without_changes_closes_at_once() {
         close(&ui);
         assert!(!ui.window().is_visible());
         assert!(disk.files.borrow().is_empty() && saved.files.borrow().is_empty());
+    });
+}
+
+/// Asked to close once more, the window does not take that for an answer.
+#[test]
+fn closing_again_answers_nothing() {
+    on_ui_thread(|| {
+        let (ui, disk) = window(false);
+        ui.invoke_organize_insert_blank();
+        for _ in 0..3 {
+            close(&ui);
+            assert!(asking(&ui) && ui.window().is_visible() && ui.get_dirty());
+            wait_for_the_pointer();
+        }
+        key(ui.window(), Key::Escape);
+        pump();
+        assert!(!asking(&ui) && ui.window().is_visible() && ui.get_dirty());
+        assert!(disk.files.borrow().is_empty());
+        ui.hide().unwrap();
+    });
+}
+
+/// What was typed, ticked or drawn in a panel and not applied is not dropped without a word.
+#[test]
+fn a_panel_that_was_changed_is_asked_about() {
+    on_ui_thread(|| {
+        let panels = [
+            "", "password", "limits", "numbers", "place", "look", "pages", "sign",
+        ];
+        for (panel, changes) in panels.into_iter().flat_map(|p| [(p, false), (p, true)]) {
+            let (ui, _) = window(false);
+            match panel {
+                "password" | "limits" => ui.global::<Protecting>().invoke_start(),
+                "sign" => ui.global::<Signing>().invoke_start(),
+                _ => {}
+            }
+            pump();
+            if changes {
+                match panel {
+                    "password" => ui.global::<Protecting>().set_password("abc".into()),
+                    "limits" => ui.global::<Protecting>().set_copy(false),
+                    "numbers" => ui.global::<Numbering>().set_header("Draft".into()),
+                    "place" => ui.global::<Numbering>().set_place(2),
+                    "look" => ui.global::<Numbering>().set_look(1),
+                    "pages" => ui.global::<Splitting>().set_lists("1; 2".into()),
+                    "sign" => {
+                        let pad = ui.global::<Signing>();
+                        for (step, x) in [(0, 10.), (1, 40.), (2, 90.)] {
+                            pad.invoke_pen(step, x, 20.);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let asks = changes && !panel.is_empty();
+            let question = ui.global::<CloseQuestion>();
+            // Closing again answers nothing here either.
+            for _ in 0..2 {
+                close(&ui);
+                assert_eq!(ui.window().is_visible(), asks, "{panel}");
+                assert_eq!(question.get_open() && question.get_unapplied(), asks);
+            }
+            if !asks {
+                continue;
+            }
+            question.invoke_answer(CloseAnswer::Cancel);
+            pump();
+            assert!(ui.window().is_visible() && !question.get_open());
+            match panel {
+                "password" => assert_eq!(ui.global::<Protecting>().get_password(), "abc"),
+                "limits" => assert!(!ui.global::<Protecting>().get_copy()),
+                "numbers" => assert_eq!(ui.global::<Numbering>().get_header(), "Draft"),
+                "place" => assert_eq!(ui.global::<Numbering>().get_place(), 2),
+                "look" => assert_eq!(ui.global::<Numbering>().get_look(), 1),
+                "pages" => assert_eq!(ui.global::<Splitting>().get_lists(), "1; 2"),
+                _ => assert!(!ui.global::<Signing>().get_strokes().is_empty()),
+            }
+            close(&ui);
+            assert!(question.get_open());
+            question.invoke_answer(CloseAnswer::Discard);
+            gone(&ui);
+        }
+    });
+}
+
+/// A key answers when it is let go. Held down, it would go on in the field that has the keyboard
+/// next, or close the panel with what is typed there.
+#[test]
+fn a_key_that_is_held_down_answers_the_bar_only_once() {
+    on_ui_thread(|| {
+        for typed in [true, false] {
+            let (ui, _) = window(false);
+            let panel = ui.global::<Protecting>();
+            if typed {
+                // The first field has the keyboard.
+                ui.invoke_run_command("password".into());
+                settle(&ui);
+                for letter in "abc".chars() {
+                    key(ui.window(), letter);
+                }
+                assert_eq!(panel.get_password(), "abc");
+            } else {
+                ui.set_watermark_text("Draft 7".into());
+            }
+            let question = ui.global::<CloseQuestion>();
+            close(&ui);
+            settle(&ui);
+            assert!(question.get_open() && question.get_unapplied());
+            let down = if typed { Key::Escape } else { Key::Return };
+            let text = SharedString::from(down);
+            let window = ui.window();
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            for _ in 0..3 {
+                window.dispatch_event(WindowEvent::KeyPressRepeated { text: text.clone() });
+                settle(&ui);
+            }
+            assert!(question.get_open());
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+            settle(&ui);
+            assert!(!question.get_open() && window.is_visible());
+            assert_eq!(panel.get_open(), typed);
+            assert_eq!(panel.get_password(), if typed { "abc" } else { "" });
+            ui.hide().unwrap();
+        }
     });
 }
 
@@ -501,7 +634,7 @@ fn the_language_can_change_while_the_question_is_open() {
     });
 }
 
-/// `retina-{ar,en}-close-{dark,light}.png`, made on CI beside the other pictures.
+/// `retina-{ar,en}-close{,-files}-{dark,light}.png`, made on CI beside the other pictures.
 #[test]
 #[ignore = "writes pictures to WATHAEQ_SHOTS"]
 fn screenshots() {
@@ -510,13 +643,27 @@ fn screenshots() {
     };
     std::fs::create_dir_all(&dir).unwrap();
     on_ui_thread(move || {
-        for (lang, rtl) in [("ar", true), ("en", false)] {
+        for (lang, rtl, files) in [
+            ("ar", true, false),
+            ("en", false, false),
+            ("ar", true, true),
+            ("en", false, true),
+        ] {
             let (ui, _) = window(rtl);
             let paper = ui.global::<wathaeq_slint::PageView>();
             paper.on_remember(|_| {});
-            ui.invoke_organize_insert_blank();
-            close(&ui);
-            assert!(asking(&ui));
+            let kind = if files {
+                // As the window asks while files are being written.
+                let question = ui.global::<CloseQuestion>();
+                question.invoke_wait_for(CloseWaits::Files);
+                pump();
+                "close-files"
+            } else {
+                ui.invoke_organize_insert_blank();
+                close(&ui);
+                assert!(asking(&ui));
+                "close"
+            };
             let size = LogicalSize::new(1440., 900.);
             let scale_factor = 2.;
             ui.window()
@@ -534,7 +681,7 @@ fn screenshots() {
                 }
                 let shot = ui.window().take_snapshot().unwrap();
                 let png = encode_png(shot.width(), shot.height(), shot.as_bytes()).unwrap();
-                std::fs::write(dir.join(format!("retina-{lang}-close-{theme}.png")), png).unwrap();
+                std::fs::write(dir.join(format!("retina-{lang}-{kind}-{theme}.png")), png).unwrap();
             }
             let _ = ui.hide();
         }

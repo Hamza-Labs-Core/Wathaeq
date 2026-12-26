@@ -3,6 +3,7 @@
 mod common;
 
 use common::{click, find, key, on_ui_thread, picture, settle, tap, type_text};
+use i_slint_core::input::{InternalKeyEvent, KeyEventType};
 use slint::{
     platform::{Key, WindowEvent},
     ComponentHandle,
@@ -560,5 +561,58 @@ fn screenshots() {
             }
             let _ = ui.hide();
         }
+    });
+}
+
+/// A word as an input method shows it before it is finished.
+fn compose(ui: &ViewerWindow, word: &str) {
+    let event = InternalKeyEvent {
+        event_type: KeyEventType::UpdateComposition,
+        preedit_text: word.into(),
+        ..Default::default()
+    };
+    ui.window().dispatch_event(WindowEvent::internal(event));
+    settle(ui.window());
+}
+
+#[test]
+fn a_word_that_is_still_composed_is_asked_about() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        let typing = ui.global::<Writing>();
+        ui.invoke_run_command("text".into());
+        settle(ui.window());
+        assert!(typing.get_open());
+        compose(&ui, "وثائق");
+        assert!(typing.get_draft().is_empty() && !ui.get_dirty());
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        assert!(ui.window().is_visible() && ui.get_unsaved_open());
+        assert!(ui.get_dirty());
+        key(ui.window(), Key::Escape);
+        settle(ui.window());
+        assert!(!ui.get_unsaved_open());
+        ui.invoke_organize_save(false, false);
+        let marks = typed(&saved.borrow()[0]);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].text, "وثائق");
+        let _ = ui.hide();
+    });
+}
+
+#[test]
+fn a_text_field_that_is_only_open_is_not_asked_about() {
+    on_ui_thread(|| {
+        let (ui, saved) = open(false);
+        ui.invoke_run_command("text".into());
+        settle(ui.window());
+        assert!(ui.global::<Writing>().get_open());
+        // The input method was called off.
+        compose(&ui, "وثائق");
+        compose(&ui, "");
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        assert!(!ui.get_unsaved_open() && !ui.window().is_visible());
+        assert!(saved.borrow().is_empty());
     });
 }

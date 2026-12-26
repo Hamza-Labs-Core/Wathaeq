@@ -5,8 +5,13 @@
 
 import { Tokens, IconLabelButton, StateIcon, StateKind, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
 import { Tabs } from "tabs.slint";
+import { Typing } from "typing.slint";
 
 export enum CloseAnswer { save, discard, cancel }
+
+// What the window would cut off if it closed now: files that are being written, or a print job or
+// a PDF that was held back.
+export enum CloseWaits { none, files, print, pdf }
 
 export global CloseQuestion {
     in-out property <bool> open;
@@ -14,6 +19,15 @@ export global CloseQuestion {
     in-out property <bool> updating;
     // Saving would not help: queued files or typed text are not in the document yet.
     in-out property <bool> unapplied;
+    // The person closes over a print job that was held back. It is out of sight until the window
+    // closes, and comes back if the window stays.
+    in-out property <bool> keeps-print;
+    // The file it is about is still the one that is showing.
+    in-out property <bool> print-is-here;
+    // The last answer was to save, and that needs a look: it failed, or not all could be read.
+    in-out property <bool> save-failed;
+    // Why, shown above the print window that came back.
+    in-out property <string> print-reason;
     // What is left out: places marked to black out, and other things.
     in property <bool> marks;
     in property <bool> others;
@@ -36,9 +50,23 @@ export global CloseQuestion {
     callback answer(CloseAnswer);
     // Show the question about the file that is showing.
     callback ask();
+    // The question about what closing would cut off, which comes before the one about changes.
+    in-out property <CloseWaits> waits: CloseWaits.none;
+    // True: cut it off and close. False: the window stays.
+    callback cut-off(bool);
+    out property <int> waits-asked;
+    public function wait-for(what: CloseWaits) {
+        // Before the question takes the keys.
+        if what == CloseWaits.files { Typing.asking = true; }
+        root.waits = what;
+        root.waits-asked += 1;
+    }
+    // One of the questions shows.
+    out property <bool> asks: root.open || root.waits != CloseWaits.none;
     // Counts up each time the question is asked, also when it was open already.
     out property <int> asked;
     public function show() {
+        root.waits = CloseWaits.none;
         root.open = true;
         root.asked += 1;
     }
@@ -50,12 +78,12 @@ export global CloseQuestion {
         : Tokens.rtl ? " هل تريد الإغلاق على أي حال؟" : " Close anyway?");
     private property <string> left-out: !root.marks
         ? (Tokens.rtl
-            ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد."
-            : "Some files or text are not in the document yet.")
+            ? "بعض ما أدخلته أو اخترته لم يُضف إلى المستند بعد."
+            : "Something you entered or chose is not in the document yet.")
         : root.others
             ? (Tokens.rtl
-                ? "لم تُضف بعض الملفات أو النصوص إلى المستند بعد، وما حدّدته للحجب لم يُحجب."
-                : "Some files or text are not in the document yet, and what you marked is not blacked out.")
+                ? "بعض ما أدخلته أو اخترته لم يُضف إلى المستند بعد، وما حدّدته للحجب لم يُحجب."
+                : "Something you entered or chose is not in the document yet, and what you marked is not blacked out.")
             : Tokens.rtl
                 ? "ما حدّدته للحجب لم يُحجب بعد."
                 : "What you marked to black out is not blacked out yet.";
@@ -63,6 +91,137 @@ export global CloseQuestion {
     public function count(left: int) {
         root.left = left;
         root.total = max(root.total, left);
+    }
+}
+
+// Closing again is no answer, and neither is a key that is held down or a click that was meant for
+// what was here before.
+export component WaitQuestion inherits FocusScope {
+    private property <bool> files: CloseQuestion.waits == CloseWaits.files;
+    private property <bool> pdf: CloseQuestion.waits == CloseWaits.pdf;
+    private property <string> title: root.files
+        ? (Tokens.rtl ? "ما زال وثائق يكتب ملفات" : "Wathaeq is still writing files")
+        : root.pdf
+            ? (Tokens.rtl ? "لم يُحفظ ملف PDF بعد" : "The PDF is not saved yet")
+            : Tokens.rtl ? "لم يُطبع شيء بعد" : "Nothing was printed yet";
+    private property <string> text: root.files
+        ? (Tokens.rtl
+            ? "إذا أغلقت النافذة الآن، فلن تُكتب الملفات المتبقية."
+            : "If you close the window now, the remaining files are not written.")
+        : root.pdf
+            ? (Tokens.rtl
+                ? "ينتظر ملف PDF أن تقرأ الملاحظة في نافذة الطباعة. هل تريد الإغلاق دون حفظه؟"
+                : "The PDF waits until you have read the note in the print window. Close without saving it?")
+            : Tokens.rtl
+                ? "تنتظر الطباعة أن تقرأ الملاحظة في نافذة الطباعة. هل تريد الإغلاق دون طباعة؟"
+                : "Printing waits until you have read the note in the print window. Close without printing?";
+    private property <int> asked: CloseQuestion.waits-asked;
+    private property <int> read-for: -1;
+    private property <bool> awake: root.read-for == root.asked;
+    // The key that went down here answers when it is let go. Held down, it would go on in what gets
+    // the keyboard after the question.
+    private property <string> pressed;
+    function start() {
+        root.pressed = "";
+        wait.restart();
+        keep.focus-button();
+    }
+    changed asked => { root.start(); }
+    init => { root.start(); }
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    wait := Timer {
+        interval: 500ms;
+        running: !root.awake;
+        triggered => { root.read-for = root.asked; }
+    }
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape || e.text == Key.Return || e.text == " " {
+            if !e.repeat { root.pressed = e.text; }
+            return accept;
+        }
+        if e.text == Key.Tab || e.text == Key.Backtab || e.text == Key.LeftArrow || e.text == Key.RightArrow {
+            root.pressed = "";
+            if keep.has-focus { stop.focus-button(); } else { keep.focus-button(); }
+            return accept;
+        }
+        return accept;
+    }
+    capture-key-released(e) => {
+        if root.pressed == "" || e.text != root.pressed { return reject; }
+        root.pressed = "";
+        CloseQuestion.cut-off(e.text != Key.Escape && stop.has-focus);
+        return accept;
+    }
+    Rectangle {
+        background: Tokens.scrim;
+        TouchArea { scroll-event(e) => { accept } }
+    }
+    Rectangle {
+        width: min(460px, root.width - 32px);
+        height: heading.height + words.height + 98px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Tokens.popover;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Tokens.border-strong;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #0006;
+        accessible-role: groupbox;
+        accessible-label: root.title;
+        accessible-description: root.text;
+        heading := Text {
+            x: 22px;
+            y: 20px;
+            width: parent.width - 44px;
+            height: self.preferred-height;
+            text: root.title;
+            wrap: word-wrap;
+            color: Tokens.ink;
+            font-size: 15px;
+            font-weight: 600;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        words := Text {
+            x: 22px;
+            y: heading.y + heading.height + 8px;
+            width: parent.width - 44px;
+            height: self.preferred-height;
+            text: root.text;
+            wrap: word-wrap;
+            color: Tokens.ink-secondary;
+            font-size: 13px;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        Rectangle {
+            x: 22px;
+            y: parent.height - 50px;
+            width: parent.width - 44px;
+            height: 28px;
+            keep := IconLabelButton {
+                x: Tokens.rtl ? parent.width - self.width : 0px;
+                primary: true;
+                icon: root.files ? AppIcons.check : EditIcons.undo;
+                label: root.files
+                    ? (Tokens.rtl ? "متابعة الانتظار" : "Keep waiting")
+                    : Tokens.rtl ? "العودة" : "Go back";
+                description: root.text;
+                clicked => { CloseQuestion.cut-off(false); }
+            }
+            stop := IconLabelButton {
+                x: Tokens.rtl ? keep.x - self.width - 10px : keep.width + 10px;
+                icon: AppIcons.close;
+                label: root.files
+                    ? (Tokens.rtl ? "إيقاف وإغلاق" : "Stop and close")
+                    : root.pdf
+                        ? (Tokens.rtl ? "الإغلاق دون حفظ" : "Close without saving")
+                        : Tokens.rtl ? "الإغلاق دون طباعة" : "Close without printing";
+                clicked => { CloseQuestion.cut-off(true); }
+            }
+            // Takes the presses that come too early.
+            TouchArea { enabled: !root.awake; }
+        }
     }
 }
 
@@ -94,18 +253,26 @@ export component CloseBar inherits Rectangle {
         // Each question starts at the answer that changes nothing.
         property <int> turn: root.asked;
         init => { if !root.typing { first.focus-button(); } }
-        changed turn => { if !root.typing { first.focus-button(); } }
-        // A key that is held down since before the question came answers nothing.
-        capture-key-pressed(e) => {
-            if e.repeat && (e.text == Key.Return || e.text == " ") { return accept; }
-            return reject;
+        changed turn => {
+            self.pressed = "";
+            if !root.typing { first.focus-button(); }
         }
-        key-pressed(e) => {
-            if e.text == Key.Escape {
-                CloseQuestion.answer(CloseAnswer.cancel);
+        // A key that is held down since before the question came answers nothing. One that went down
+        // here answers when it is let go: held down, it would go on in what gets the keyboard next.
+        property <string> pressed;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape || e.text == Key.Return || e.text == " " {
+                if !e.repeat { self.pressed = e.text; }
                 return accept;
             }
+            self.pressed = "";
             return reject;
+        }
+        capture-key-released(e) => {
+            if self.pressed == "" || e.text != self.pressed { return reject; }
+            self.pressed = "";
+            CloseQuestion.answer(e.text != Key.Escape && go-on.has-focus ? CloseAnswer.discard : CloseAnswer.cancel);
+            return accept;
         }
         Rectangle {
             background: Tokens.warn-bg;

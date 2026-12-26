@@ -12,7 +12,7 @@ import {
 import { Bookmarks, BookmarkStep, OutlineEntry } from "bookmarks.slint";
 import { Place, Places } from "places.slint";
 import { TitleBar } from "titlebar.slint";
-import { CloseBar, CloseQuestion, CloseAnswer } from "close.slint";
+import { CloseBar, CloseQuestion, CloseAnswer, CloseWaits, WaitQuestion } from "close.slint";
 import { Markup, MarkBox, MarkCard } from "markup.slint";
 import { Forms, FormBox, FormOption, FormMonth } from "forms.slint";
 import { Signing } from "sign.slint";
@@ -43,7 +43,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, PagesToCheck, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Waiting, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace, PrintState, PrintRow, PrintRowKind }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, PagesToCheck, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Waiting, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, CloseWaits, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace, PrintState, PrintRow, PrintRowKind }
 // The Settings and help windows of the Kit, and what fills them.
 export { FileNames, CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
@@ -124,6 +124,7 @@ export component ViewerWindow inherits Window {
     out property <bool> inline-editor-focused: view.inline-editor-focused;
     out property <bool> inline-edit-dirty: view.inline-edit-dirty;
     out property <bool> range-edit-dirty: view.range-edit-dirty;
+    out property <bool> file-values-wait: view.file-values-wait;
     out property <bool> has-unresolved-inline-edits: view.has-unresolved-inline-edits;
     callback check-updates();
     callback retry-update();
@@ -132,23 +133,26 @@ export component ViewerWindow inherits Window {
     callback update-lang-changed(bool);
     // An update waits until the print window closes.
     in property <bool> update-waits-for-print: false;
-    // The window was asked to close while a job is held back, and says once that this drops it.
-    in-out property <bool> close-waits-for-print: false;
-    // Why a job is held back. Another reason, or none, and closing is asked about anew.
+    // Why a job is held back. With another reason, or none, the question whether to close over it
+    // is about nothing any more.
     property <string> held-back: PrintState.open ? PrintState.why-not-printed + PrintState.why-not-saved : "";
-    changed held-back => { root.close-waits-for-print = false; }
+    changed held-back => {
+        if CloseQuestion.waits == CloseWaits.print || CloseQuestion.waits == CloseWaits.pdf {
+            CloseQuestion.waits = CloseWaits.none;
+        }
+    }
     // Why there is nothing to print, for a message of the print window; empty when it says all.
     pure callback why-no-pages(message: string, arabic: bool) -> string;
     // Shown above the print window.
     out property <string> print-notice:
-        root.close-waits-for-print
-            ? (PrintState.why-not-printed != ""
-                ? (Tokens.rtl ? "لم يُطبع شيء بعد. أغلق مرة أخرى للخروج دون طباعة." : "Nothing was printed yet. Close again to leave without printing.")
-                : (Tokens.rtl ? "لم يُحفظ ملف PDF بعد. أغلق مرة أخرى للخروج دون حفظه." : "The PDF is not saved yet. Close again to leave without saving it."))
+        CloseQuestion.print-reason != "" ? CloseQuestion.print-reason
         : root.update-waits-for-print
             ? (Tokens.rtl ? "هناك تحديث ينتظر هذه النافذة. اطبع، أو أغلقها ليتابع." : "An update is waiting for this window. Print, or close it, and the update goes on.")
         : root.why-no-pages(PrintState.message, Tokens.rtl);
-    private property <length> print-bar-height: root.print-notice != "" ? 36px : 0px;
+    private property <length> print-bar-height: CloseQuestion.print-reason != "" ? 52px
+        : root.print-notice != "" ? 36px : 0px;
+    property <bool> prints: PrintState.open;
+    changed prints => { if !root.prints { CloseQuestion.print-reason = ""; } }
 
     // Focus the update banner directly (F6 / Alt+U) without synthetic Tab timers.
     // Never transfer focus while any text input / inline editor has keyboard focus
@@ -195,7 +199,7 @@ export component ViewerWindow inherits Window {
         Typing.asking = true;
         unsaved.ask();
     }
-    private property <bool> asks-to-close: CloseQuestion.open;
+    private property <bool> asks-to-close: CloseQuestion.asks;
     changed asks-to-close => { if !root.asks-to-close { CloseQuestion.ended(); } }
     // The keys go back to what was typed in when the question came.
     public function give-keys-back() {
@@ -626,11 +630,21 @@ export component ViewerWindow inherits Window {
             height: max(0px, root.height - self.y);
             forward-focus: view;
             focus-on-click: false;
+            // Escape goes back when it is let go. Held down, it would close the panel that the
+            // question came from, with what is typed there.
+            property <bool> escaping;
+            capture-key-released(e) => {
+                if !self.escaping || e.text != Key.Escape { return reject; }
+                self.escaping = false;
+                if CloseQuestion.open { CloseQuestion.answer(CloseAnswer.cancel); }
+                return accept;
+            }
             capture-key-pressed(e) => {
                 if CloseQuestion.open && e.text == Key.Escape {
-                    CloseQuestion.answer(CloseAnswer.cancel);
+                    if !e.repeat { self.escaping = true; }
                     return accept;
                 }
+                self.escaping = false;
                 if ExportQuestion.open && e.text == Key.Escape {
                     ExportQuestion.answer(ExportAnswer.cancel);
                     return accept;
@@ -702,26 +716,45 @@ export component ViewerWindow inherits Window {
                 font-weight: 500;
                 horizontal-alignment: Tokens.rtl ? right : left;
                 vertical-alignment: center;
+                wrap: CloseQuestion.print-reason != "" ? word-wrap : no-wrap;
                 overflow: elide;
             }
         }
     }
     // Over the document and under the title bar, which still moves the window.
-    if PrintState.open: PrintPanel {
+    if PrintState.open: FocusScope {
         y: (root.custom-chrome ? Tokens.titlebar-height : 0px) + root.print-bar-height;
         width: parent.width;
         height: parent.height - self.y;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        // The keys come back from the question about a job that was held back. Not to the Print
+        // button: the Enter that answered must not print.
+        property <bool> asked: CloseQuestion.asks;
+        changed asked => { if !self.asked && PrintState.open { self.focus(); } }
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                // Held down since before, it does not mean this window.
+                if !e.repeat { PrintState.close(); }
+                return accept;
+            }
+            return reject;
+        }
+        PrintPanel {
+            width: 100%;
+            height: 100%;
+        }
     }
 
     // A recent file that is not where it was.
-    if RecentFiles.missing != "" && !CloseQuestion.open: GoneQuestion {
+    if RecentFiles.missing != "" && !CloseQuestion.asks: GoneQuestion {
         width: 100%;
         height: 100%;
         answered => { root.focus-viewer(); }
     }
 
     // An attached file that can run something, before it is saved.
-    if Attached.title != "" && !CloseQuestion.open: AttachedQuestion {
+    if Attached.title != "" && !CloseQuestion.asks: AttachedQuestion {
         width: 100%;
         height: 100%;
         answered => { root.focus-viewer(); }
@@ -752,6 +785,10 @@ export component ViewerWindow inherits Window {
             CloseQuestion.answer(chosen == UnsavedAnswer.save ? CloseAnswer.save
                 : chosen == UnsavedAnswer.discard ? CloseAnswer.discard : CloseAnswer.cancel);
         }
+    }
+    if CloseQuestion.waits != CloseWaits.none: WaitQuestion {
+        width: 100%;
+        height: 100%;
     }
 
 

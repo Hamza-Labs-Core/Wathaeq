@@ -4,7 +4,7 @@
 //! again when another tab is chosen.
 
 use super::{
-    bind_session, compare::Desk, drives, forms, markup, read_bounded_local_file, save_as,
+    aside, bind_session, compare::Desk, drives, forms, markup, read_bounded_local_file, save_as,
     save_target,
     update::{
         restore_place, saved_as, take_saved_as, view, Left, WindowUpdaterBinding, NEXT_TIME,
@@ -122,11 +122,14 @@ impl Tab {
         self.left_out() || self.unsaved()
     }
 
-    /// Files wait in the merge queue, or places are marked to black out. Saving leaves them out.
+    /// Files wait in the merge queue, places are marked to black out, or something waits in a
+    /// panel. Saving leaves them out.
     fn left_out(&self) -> bool {
         matches!(&self.held, Held::Open(o) if {
             let session = o.state.borrow();
-            !session.merge_queue().is_empty() || session.marked.is_unused()
+            !session.merge_queue().is_empty()
+                || session.marked.is_unused()
+                || session.aside.waits()
         })
     }
 
@@ -826,6 +829,31 @@ impl TabSet {
         others.count() as i32 + 1
     }
 
+    /// The job that made files out of a document is over. Another tab can show by now.
+    pub(crate) fn parts_ended(&self, job: i32, made: bool) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        let current = self.current.get();
+        for (i, tab) in self.tabs.borrow().iter().enumerate() {
+            let Held::Open(open) = &tab.held else {
+                continue;
+            };
+            let aside = &mut open.state.borrow_mut().aside;
+            if aside.job != job {
+                continue;
+            }
+            if Some(i) == current {
+                aside.pages = aside::Pages::of(&win);
+            }
+            aside.pages.end(made);
+            if Some(i) == current {
+                std::mem::take(&mut aside.pages).show(&win);
+            }
+            return;
+        }
+    }
+
     fn other_unsaved(&self) -> Option<usize> {
         let current = self.current.get();
         self.tabs
@@ -884,6 +912,14 @@ impl TabSet {
             || !win.global::<Markup>().get_question().is_empty()
         {
             return false;
+        }
+        let state = match &self.tabs.borrow()[i].held {
+            Held::Open(open) => Some(Rc::clone(&open.state)),
+            _ => None,
+        };
+        if let Some(state) = state {
+            // Also when an update asked: it can still be cancelled.
+            aside::set_aside(&win, &state);
         }
         let layout = win.global::<PageLayout>();
         let place = view(&win);
@@ -1049,6 +1085,7 @@ impl TabSet {
             return;
         };
         self.current.set(Some(i));
+        win.global::<CloseQuestion>().set_print_is_here(false);
         let (view, locked, title) = {
             let tabs = self.tabs.borrow();
             let tab = &tabs[i];
@@ -1102,6 +1139,7 @@ impl TabSet {
             if let Some(back) = back {
                 restore_place(&win, &back);
             }
+            aside::bring_back(&win, &state);
             // Another tab may have come before the user could read it.
             let session = state.borrow();
             if let Some(unread) = session.unread.as_ref().filter(|_| !session.edit.is_dirty()) {
@@ -1253,18 +1291,23 @@ impl TabSet {
         // The answer is about this tab alone, also when the window asked before.
         self.drop_question();
         let changes = stuck || self.tabs.borrow()[i].unsaved();
-        let asks = changes || self.tabs.borrow()[i].left_out();
-        if asks {
-            win.global::<Tabs>().set_closing_tab(true);
+        let left_out = self.tabs.borrow()[i].left_out();
+        win.global::<Tabs>().set_closing_tab(true);
+        if changes || left_out || (open && crate::close::has_left_out(&win)) {
             win.global::<CloseQuestion>().set_unapplied(!changes);
             win.global::<CloseQuestion>().invoke_ask();
         } else {
+            win.global::<Tabs>().set_closing_tab(false);
             self.remove(i);
         }
     }
 
     fn remove(self: &Rc<Self>, i: usize) {
         self.asked_from.set(None);
+        let shows = self.current.get() == Some(i);
+        if let Some(win) = self.weak.upgrade().filter(|_| shows) {
+            crate::close::file_goes(&win);
+        }
         let gone = self.tabs.borrow_mut().remove(i);
         if matches!(gone.held, Held::Waiting) {
             self.stop_waiting();
@@ -1420,6 +1463,10 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     let splitting = win.global::<Splitting>();
     splitting.set_pages("".into());
     splitting.set_lists("".into());
+    splitting.set_applied_pages("".into());
+    splitting.set_applied_lists("".into());
+    splitting.set_making_pages("".into());
+    splitting.set_making_lists("".into());
     let forms = win.global::<Forms>();
     forms.set_available(false);
     forms.set_note("".into());

@@ -16,7 +16,8 @@ use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
     after_update, drives::silence, save_target, update::saved_as,
     window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, DriveAnswer, ExportQuestion,
-    ExportTarget, Forms, Markup, Splitting, TabItem, TabSet, Tabs, ViewerWindow, Waiting,
+    ExportTarget, Forms, Markup, PartsWriter, Protecting, Signing, Splitting, TabItem, TabSet,
+    Tabs, ViewerWindow, Waiting,
 };
 
 struct Folder(PathBuf);
@@ -135,6 +136,8 @@ fn every_tab_keeps_its_own_changes_and_place() {
         click(ui.window(), "book.pdf");
         settle(ui.window());
         assert_eq!((ui.get_current_page(), ui.get_zoom()), (4, 0.5));
+        assert_eq!(splitting.get_pages(), "2-3");
+        assert_eq!(splitting.get_lists(), "1; 2-3");
 
         // The same file is never open twice.
         tabs.open(folder.0.join("form.pdf"));
@@ -1023,7 +1026,7 @@ fn a_merge_queue_is_asked_about_before_it_goes() {
             assert!(question.get_open() && question.get_unapplied());
             assert_eq!(
                 ui.get_close_question(),
-                "Some files or text are not in the document yet. Close anyway?"
+                "Something you entered or chose is not in the document yet. Close anyway?"
             );
             answer(&ui, CloseAnswer::Cancel);
             assert_eq!(titles(&ui), ["a.pdf", "b.pdf"]);
@@ -1056,6 +1059,360 @@ fn a_window_for_one_file_leaves_the_remembered_files_alone() {
         tabs.open_session(path, session);
         settle(ui.window());
         assert!(kept.borrow().is_none(), "{:?}", kept.borrow());
+        let _ = ui.hide();
+    });
+}
+
+/// What was typed, ticked or drawn for a file goes with its tab, also with the last one. A text
+/// that stays in the window for the next file is asked about with the last tab only.
+#[test]
+fn what_is_not_applied_is_asked_about_before_its_tab_closes() {
+    on_ui_thread(|| {
+        let kinds = [
+            "nothing",
+            "panel",
+            "password",
+            "limits",
+            "pages",
+            "signature",
+            "watermark",
+        ];
+        for (kind, several) in kinds.into_iter().flat_map(|k| [(k, true), (k, false)]) {
+            let folder = Folder::new("values");
+            let (ui, tabs, _, _) = common::tabbed(false);
+            tabs.set_parts_writer(Arc::new(NoFiles));
+            if several {
+                tabs.open(folder.form("other.pdf"));
+            }
+            tabs.open(folder.book("book.pdf"));
+            settle(ui.window());
+            let mine = usize::from(several);
+            let panel = ui.global::<Protecting>();
+            let pad = ui.global::<Signing>();
+            match kind {
+                "panel" | "password" | "limits" => ui.invoke_run_command("password".into()),
+                "pages" => ui.invoke_run_command("split".into()),
+                "signature" => pad.invoke_start(),
+                "watermark" => ui.set_watermark_text("Draft 7".into()),
+                _ => {}
+            }
+            settle(ui.window());
+            match kind {
+                // The first field has the keyboard.
+                "password" => {
+                    common::type_text(ui.window(), "abc");
+                    assert_eq!(panel.get_password(), "abc");
+                }
+                "limits" => panel.set_copy(false),
+                "pages" => {
+                    common::type_text(ui.window(), "2-3");
+                    assert_eq!(ui.global::<Splitting>().get_pages(), "2-3");
+                }
+                "signature" => {
+                    for (step, x) in [(0, 10.), (1, 40.), (2, 90.)] {
+                        pad.invoke_pen(step, x, 20.);
+                    }
+                }
+                _ => {}
+            }
+            let asks = match kind {
+                "nothing" | "panel" => false,
+                "watermark" => !several,
+                _ => true,
+            };
+            let question = ui.global::<CloseQuestion>();
+            tabs.close(mine);
+            settle(ui.window());
+            assert_eq!(question.get_open(), asks, "{kind} {several}");
+            assert_eq!(titles(&ui).len(), mine + usize::from(asks));
+            if asks {
+                assert!(question.get_unapplied());
+                assert_eq!(
+                    ui.get_close_question(),
+                    "Something you entered or chose is not in the document yet. Close anyway?"
+                );
+                answer(&ui, CloseAnswer::Cancel);
+                assert_eq!(titles(&ui).len(), mine + 1);
+                match kind {
+                    "password" => assert_eq!(panel.get_password(), "abc"),
+                    "limits" => assert!(panel.get_open() && !panel.get_copy()),
+                    "pages" => assert_eq!(ui.global::<Splitting>().get_pages(), "2-3"),
+                    "signature" => assert!(pad.get_open() && !pad.get_strokes().is_empty()),
+                    _ => assert_eq!(ui.get_watermark_text(), "Draft 7"),
+                }
+                tabs.close(mine);
+                settle(ui.window());
+                answer(&ui, CloseAnswer::Discard);
+            }
+            assert_eq!(titles(&ui).len(), mine);
+            assert!(!question.get_open() && !ui.global::<Tabs>().get_closing_tab());
+            assert!(!panel.get_open() && panel.get_password().is_empty());
+            if kind == "watermark" {
+                assert_eq!(ui.get_watermark_text(), "Draft 7");
+            } else if several {
+                // Nothing of it is asked about with the other file.
+                tabs.close(0);
+                settle(ui.window());
+                assert!(titles(&ui).is_empty() && !question.get_open());
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// The window shows the fields for page lists only where new files can be written. No test here
+/// writes any.
+struct NoFiles;
+impl PartsWriter for NoFiles {
+    fn extracted(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn redacted(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn smaller(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn folder(&self, _: &Path) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn part(&self, _: &Path, _: &str, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn abandon(&self, _: &Path, _: &[String]) {}
+}
+
+fn choose_picture(ui: &ViewerWindow, folder: &Folder) {
+    let dots = [[20, 30, 90, 255], [0, 0, 0, 0]].concat().repeat(60);
+    let png = wathaeq_core::encode_png(12, 10, &dots).unwrap();
+    let path = folder.file("sign.png", &png);
+    let path = path.to_str().unwrap();
+    ui.global::<Signing>().invoke_picture_chosen(path.into());
+}
+
+/// The name typed as a signature in one file is not offered in the next one, whether it was placed
+/// or dropped.
+#[test]
+fn a_typed_signature_does_not_show_in_another_file() {
+    on_ui_thread(|| {
+        for placed in [true, false] {
+            let folder = Folder::new("name");
+            let (ui, tabs, _, _) = common::tabbed(false);
+            tabs.open(folder.form("other.pdf"));
+            tabs.open(folder.book("book.pdf"));
+            settle(ui.window());
+            let pad = ui.global::<Signing>();
+            pad.invoke_start();
+            pad.set_mode(1);
+            pad.set_typed("Sara".into());
+            pad.set_touched(true);
+            if placed {
+                pad.invoke_add(0, 100.);
+                assert!(pad.get_placed() && ui.get_dirty());
+                tabs.select(0);
+                settle(ui.window());
+            } else {
+                tabs.close(1);
+                settle(ui.window());
+                answer(&ui, CloseAnswer::Discard);
+            }
+            assert!(tabs.path().unwrap().ends_with("other.pdf"));
+            pad.invoke_start();
+            settle(ui.window());
+            assert!(pad.get_open() && pad.get_typed().is_empty(), "{placed}");
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// Each of three files keeps its own, and closing the window goes through all of them.
+#[test]
+fn three_tabs_each_keep_what_waits_in_them() {
+    on_ui_thread(|| {
+        let folder = Folder::new("three");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        let panel = ui.global::<Protecting>();
+        let pad = ui.global::<Signing>();
+        let cut = ui.global::<Splitting>();
+        let show = |i: usize| {
+            tabs.select(i);
+            settle(ui.window());
+        };
+        tabs.open(folder.book("a.pdf"));
+        settle(ui.window());
+        ui.invoke_run_command("password".into());
+        settle(ui.window());
+        common::type_text(ui.window(), "abc");
+        tabs.open(folder.book("b.pdf"));
+        settle(ui.window());
+        pad.invoke_start();
+        choose_picture(&ui, &folder);
+        tabs.open(folder.book("c.pdf"));
+        settle(ui.window());
+        cut.set_pages("2-3".into());
+
+        show(0);
+        assert!(panel.get_password() == "abc" && !pad.get_open());
+        assert!(cut.get_pages().is_empty());
+        show(1);
+        assert!(!panel.get_open() && pad.get_has_picture() && pad.get_waits());
+        // It is still the picture itself, not only what the panel shows.
+        pad.invoke_add(0, 100.);
+        assert!(pad.get_placed() && ui.get_dirty());
+        show(2);
+        assert!(!panel.get_open() && !pad.get_open() && cut.get_pages() == "2-3");
+
+        let question = ui.global::<CloseQuestion>();
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        for (name, unapplied, left) in [("c.pdf", true, 3), ("a.pdf", true, 2), ("b.pdf", false, 1)]
+        {
+            assert!(tabs.path().unwrap().ends_with(name), "{name}");
+            assert_eq!(question.get_unapplied(), unapplied, "{name}");
+            assert_eq!((question.get_total(), question.get_left()), (3, left));
+            answer(&ui, CloseAnswer::Discard);
+        }
+        wait_until("closed window", || !ui.window().is_visible());
+    });
+}
+
+/// What was typed, ticked or drawn for a file is there again when its tab shows again, and is asked
+/// about when that tab or the window closes from another one.
+#[test]
+fn what_is_not_applied_stays_with_its_tab() {
+    on_ui_thread(|| {
+        let kinds = [
+            "panel", "password", "owner", "limits", "pages", "lists", "drawn", "typed", "picture",
+        ];
+        for kind in kinds {
+            let folder = Folder::new("aside");
+            let (ui, tabs, _, _) = common::tabbed(false);
+            tabs.set_parts_writer(Arc::new(NoFiles));
+            tabs.open(folder.form("other.pdf"));
+            tabs.open(folder.book("book.pdf"));
+            settle(ui.window());
+            let panel = ui.global::<Protecting>();
+            let pad = ui.global::<Signing>();
+            let cut = ui.global::<Splitting>();
+            match kind {
+                "panel" | "password" | "owner" | "limits" => {
+                    ui.invoke_run_command("password".into())
+                }
+                "pages" | "lists" => ui.invoke_run_command("split".into()),
+                _ => pad.invoke_start(),
+            }
+            settle(ui.window());
+            match kind {
+                "password" => common::type_text(ui.window(), "abc"),
+                "limits" => panel.set_copy(false),
+                "owner" => {
+                    panel.set_print(false);
+                    panel.set_owner("own".into());
+                    panel.set_owner_again("ow".into());
+                }
+                "pages" => common::type_text(ui.window(), "2-3"),
+                "lists" => {
+                    cut.set_way(3);
+                    cut.set_lists("1-2; 3".into());
+                }
+                "drawn" => {
+                    for (step, x) in [(0, 10.), (1, 40.), (2, 90.)] {
+                        pad.invoke_pen(step, x, 20.);
+                    }
+                }
+                "typed" => {
+                    pad.set_mode(1);
+                    pad.set_typed("Sara".into());
+                    pad.set_touched(true);
+                }
+                "picture" => choose_picture(&ui, &folder),
+                _ => {}
+            }
+            let drawn = pad.get_strokes();
+            let asks = kind != "panel";
+            let there = || {
+                assert!(tabs.path().unwrap().ends_with("book.pdf"), "{kind}");
+                assert_eq!(ui.get_file_values_wait(), asks, "{kind}");
+                match kind {
+                    "panel" => assert!(!panel.get_open()),
+                    "password" => assert_eq!(panel.get_password(), "abc"),
+                    "limits" => assert!(!panel.get_copy() && panel.get_print()),
+                    "owner" => {
+                        assert!(!panel.get_print() && panel.get_copy());
+                        assert_eq!(panel.get_owner(), "own");
+                        assert_eq!(panel.get_owner_again(), "ow");
+                    }
+                    "pages" => assert_eq!(cut.get_pages(), "2-3"),
+                    "lists" => assert!(cut.get_lists() == "1-2; 3" && cut.get_way() == 3),
+                    "drawn" => assert!(!drawn.is_empty() && pad.get_strokes() == drawn),
+                    "picture" => assert!(pad.get_has_picture() && pad.get_mode() == 2),
+                    _ => assert!(pad.get_typed() == "Sara" && pad.get_mode() == 1),
+                }
+            };
+            let away = || {
+                tabs.select(0);
+                settle(ui.window());
+                assert!(tabs.path().unwrap().ends_with("other.pdf"));
+                assert!(!ui.get_file_values_wait(), "{kind}");
+                assert!(!panel.get_open() && !pad.get_open());
+                assert!(panel.get_password().is_empty() && cut.get_pages().is_empty());
+                assert!(cut.get_lists().is_empty() && pad.get_typed().is_empty());
+                assert!(pad.get_strokes().is_empty() && !pad.get_has_picture());
+                assert!(panel.get_owner().is_empty() && panel.get_owner_again().is_empty());
+            };
+            away();
+            tabs.select(1);
+            settle(ui.window());
+            there();
+
+            let question = ui.global::<CloseQuestion>();
+            away();
+            if asks {
+                tabs.close(1);
+                settle(ui.window());
+                assert!(question.get_open() && question.get_unapplied(), "{kind}");
+                there();
+                answer(&ui, CloseAnswer::Cancel);
+                there();
+                away();
+            }
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            assert_eq!(question.get_open() && question.get_unapplied(), asks);
+            assert_eq!(ui.window().is_visible(), asks);
+            if asks {
+                there();
+                answer(&ui, CloseAnswer::Discard);
+                wait_until("closed window", || !ui.window().is_visible());
+            }
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// Another tab that has to be asked about comes to the front, and takes nothing with it.
+#[test]
+fn closing_another_tab_keeps_what_was_typed_in_this_one() {
+    on_ui_thread(|| {
+        let folder = Folder::new("aside-other");
+        let (ui, tabs, _, _) = common::tabbed(false);
+        tabs.open(folder.form("other.pdf"));
+        settle(ui.window());
+        fill(&ui, "Sara");
+        tabs.open(folder.book("book.pdf"));
+        settle(ui.window());
+        ui.invoke_run_command("password".into());
+        settle(ui.window());
+        common::type_text(ui.window(), "abc");
+        ui.global::<Splitting>().set_pages("2-3".into());
+        tabs.close(0);
+        settle(ui.window());
+        assert!(tabs.path().unwrap().ends_with("other.pdf"));
+        assert!(!ui.global::<CloseQuestion>().get_unapplied());
+        answer(&ui, CloseAnswer::Discard);
+        assert_eq!(titles(&ui), ["book.pdf"]);
+        assert_eq!(ui.global::<Protecting>().get_password(), "abc");
+        assert_eq!(ui.global::<Splitting>().get_pages(), "2-3");
         let _ = ui.hide();
     });
 }

@@ -22,6 +22,12 @@ export global Protecting {
     in-out property <bool> comment: true;
     in-out property <string> problem;
     out property <bool> limits: !self.print || !self.copy || !self.change || !self.comment;
+    // What the ticks say as one number, and what they said when the panel came up.
+    out property <int> ticked: (self.print ? 1 : 0) + (self.copy ? 2 : 0) + (self.change ? 4 : 0) + (self.comment ? 8 : 0);
+    in property <int> ticked-before: 15;
+    // Something was typed or ticked, and waits for the button.
+    out property <bool> waits: self.open && (self.password != "" || self.password-again != ""
+        || self.owner != "" || self.owner-again != "" || self.ticked != self.ticked-before);
 
     // Open the panel, unless this file takes no password.
     callback start();

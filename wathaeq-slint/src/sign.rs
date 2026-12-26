@@ -2,6 +2,7 @@
 //! Signing with a picture: the panel where it is drawn, typed or chosen, keeping it for next
 //! time when asked to, and where it lies on the page.
 
+use super::aside::Signature;
 use super::markup::{pdf_date, Action, Desk};
 use super::{MarkBox, Session, Signing, ViewerWindow};
 use slint::{Color, ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer};
@@ -335,7 +336,56 @@ impl Signer {
         ui.set_problem("".into());
         self.recall();
         win.global::<super::Protecting>().invoke_close();
+        ui.set_touched(false);
         ui.set_open(true);
+    }
+
+    /// Keep what waits with its file, and leave none of it for the next one.
+    fn set_aside(&self) {
+        let Some(win) = self.window() else { return };
+        let ui = win.global::<Signing>();
+        if !ui.get_waits() {
+            return;
+        }
+        let kept = Signature {
+            strokes: self.strokes.take(),
+            typed: ui.get_typed(),
+            picture: self.picture.take(),
+            mode: ui.get_mode(),
+            ink: ui.get_ink(),
+            keep: ui.get_keep(),
+        };
+        self.desk.parts.state.borrow_mut().aside.signature = Some(kept);
+        ui.set_typed("".into());
+        ui.set_touched(false);
+        ui.set_open(false);
+    }
+
+    fn bring_back(&self) {
+        if self.desk.parts.state.borrow().aside.signature.is_none() {
+            return;
+        }
+        self.start();
+        let Some(win) = self.window() else { return };
+        let ui = win.global::<Signing>();
+        if !ui.get_open() {
+            // It stays aside, and is still asked about.
+            return;
+        }
+        let kept = self.desk.parts.state.borrow_mut().aside.signature.take();
+        let Some(kept) = kept else { return };
+        ui.set_problem("".into());
+        ui.set_strokes(stroke_commands(&kept.strokes).into());
+        *self.strokes.borrow_mut() = kept.strokes;
+        let shown = kept.picture.as_deref().and_then(preview);
+        ui.set_has_picture(shown.is_some());
+        ui.set_picture(shown.unwrap_or_default());
+        *self.picture.borrow_mut() = kept.picture;
+        ui.set_typed(kept.typed);
+        ui.set_mode(kept.mode);
+        ui.set_ink(kept.ink);
+        ui.set_keep(kept.keep);
+        ui.set_touched(true);
     }
 
     fn pen(&self, step: i32, x: f32, y: f32) {
@@ -354,6 +404,7 @@ impl Signer {
         }
         let ui = win.global::<Signing>();
         ui.set_problem("".into());
+        ui.set_touched(true);
         ui.set_strokes(stroke_commands(&strokes).into());
     }
 
@@ -383,6 +434,9 @@ impl Signer {
             Some(art) => {
                 self.say("", "");
                 self.show(art);
+                if let Some(win) = self.window() {
+                    win.global::<Signing>().set_touched(true);
+                }
             }
             None => self.unusable(),
         }
@@ -469,8 +523,17 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>) {
         looked: Cell::new(false),
     });
     let ui = win.global::<Signing>();
+    // Drawn, typed or chosen for the last file. The next one must not show whose name it was.
+    ui.set_strokes("".into());
+    ui.set_typed("".into());
+    ui.set_has_picture(false);
+    ui.set_picture(Image::default());
     let s = Rc::clone(&signer);
     ui.on_start(move || s.start());
+    let s = Rc::clone(&signer);
+    ui.on_set_aside(move || s.set_aside());
+    let s = Rc::clone(&signer);
+    ui.on_bring_back(move || s.bring_back());
     let s = Rc::clone(&signer);
     ui.on_pen(move |step, x, y| s.pen(step, x, y));
     let s = Rc::clone(&signer);

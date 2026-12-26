@@ -13,10 +13,12 @@
 #![deny(unsafe_code)]
 
 mod adding;
+mod aside;
 mod attached;
 mod bookmarks;
 mod close;
 mod compare;
+mod composing;
 mod data;
 mod exports;
 mod files;
@@ -483,6 +485,8 @@ pub struct Session {
     lock: Option<wathaeq_core::Protection>,
     /// The next change is only one of the outline.
     only_titles: bool,
+    /// What waits in the panels for this file, while another tab shows.
+    aside: aside::Aside,
 }
 
 impl Session {
@@ -586,6 +590,7 @@ impl Session {
             marked,
             lock: None,
             only_titles: false,
+            aside: aside::Aside::default(),
         };
         session.note_opened();
         session

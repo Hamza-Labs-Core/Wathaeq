@@ -16,7 +16,7 @@ use slint::{
     ComponentHandle, LogicalPosition, LogicalSize, SharedString,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ops::ControlFlow,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -133,18 +133,29 @@ pub type SavedFiles = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
 /// What the window asked to keep for the next start.
 pub type Kept = Rc<RefCell<Option<(Vec<PathBuf>, usize)>>>;
 
+/// Said when a save fails.
+pub const DISK_FULL: &str = "The disk is full, so the file was not saved.";
+
 /// An empty window for several files.
 pub fn tabbed(rtl: bool) -> (ViewerWindow, Rc<TabSet>, SavedFiles, Kept) {
+    tabbed_on(rtl, Rc::default())
+}
+
+/// The same, and saving fails while the disk is `full`.
+pub fn tabbed_on(rtl: bool, full: Rc<Cell<bool>>) -> (ViewerWindow, Rc<TabSet>, SavedFiles, Kept) {
     let (saved, kept) = (SavedFiles::default(), Kept::default());
     let (sink, keep) = (Rc::clone(&saved), Rc::clone(&kept));
     let (ui, tabs) = window_with_tabs_and_update_backend(
         rtl,
         Limits::attachment(),
         move |path: PathBuf, _| {
-            let sink = Rc::clone(&sink);
+            let (sink, full) = (Rc::clone(&sink), Rc::clone(&full));
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             (
                 move |bytes: Vec<u8>, _: bool, _: &[PathBuf]| {
+                    if full.get() {
+                        return Err(DISK_FULL.to_string());
+                    }
                     sink.borrow_mut().push((name.clone(), bytes));
                     Ok("Saved".to_string())
                 },
