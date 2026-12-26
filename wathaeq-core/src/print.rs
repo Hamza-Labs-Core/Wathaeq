@@ -613,7 +613,7 @@ mod tests {
         let bytes = write_sheets(&paper, &sheets, PrintScale::Actual, "", true, &|| false).unwrap();
         let result = Document::open(bytes, Limits::standalone()).unwrap();
         let pages = result.raw_pdf().pages();
-        let page = pages.get(0).unwrap();
+        let page = pages.first().unwrap();
         let ops = page.page_stream().unwrap();
         let matrices: Vec<_> = std::str::from_utf8(ops)
             .unwrap()
