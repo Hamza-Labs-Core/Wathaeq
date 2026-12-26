@@ -390,6 +390,22 @@ fn nothing_is_left_out_of_a_page_that_cannot_be_read() {
     assert_eq!(open(&new.bytes).page_count(), 1);
 }
 
+#[test]
+fn bates_reports_incomplete_reads_for_each_file() {
+    let mut book = Book::new(false);
+    let clear = open(&book.file());
+    book.extra = "/Im1 Do (never closed";
+    let broken = open(&book.file());
+    let docs = [(&broken, "broken.pdf"), (&clear, "clear.pdf")];
+    let (outputs, log) =
+        apply_bates_batch(&docs, &BatesConfig::default(), Limits::standalone()).unwrap();
+
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(log.entries[0].document, "broken.pdf");
+    assert!(log.entries[0].unclear);
+    assert!(!log.entries[1].unclear);
+}
+
 /// Fields of one page and of both, a group of buttons, and all values a second time.
 fn form(inherited: bool) -> Book {
     let mut book = Book::new(inherited);
