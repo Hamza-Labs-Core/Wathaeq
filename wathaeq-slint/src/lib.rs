@@ -24,6 +24,8 @@ mod exports;
 mod files;
 mod forms;
 mod layout;
+#[cfg(feature = "winit")]
+pub mod leaving;
 mod markup;
 mod numbering;
 mod paper;

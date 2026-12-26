@@ -2,7 +2,7 @@
 //! What tabs need from this computer: a dialog to choose files, and the list of files to open
 //! again the next time, kept only when the person asks for that.
 
-use crate::{path_occupied, signing::own_file};
+use crate::{asking, path_occupied, signing::own_file};
 use slint::{ComponentHandle, SharedString, Weak};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,6 +20,7 @@ fn pick(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
     } else {
         "Choose PDF files"
     };
+    let asking = asking::for_file(&win);
     let dialog = rfd::AsyncFileDialog::new()
         .set_parent(&win.window().window_handle())
         .set_title(title)
@@ -28,6 +29,7 @@ fn pick(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
     let tabs = Rc::clone(tabs);
     let _ = slint::spawn_local(async move {
         let files = dialog.await.unwrap_or_default();
+        drop(asking);
         tabs.open_all(files.iter().map(|f| f.path().to_path_buf()).collect());
     });
 }
@@ -42,6 +44,7 @@ fn pick_pages(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>, range: SharedString,
     } else {
         ("Choose files to add", "PDF files and pictures")
     };
+    let asking = asking::for_file(&win);
     let dialog = rfd::AsyncFileDialog::new()
         .set_parent(&win.window().window_handle())
         .set_title(title)
@@ -50,6 +53,7 @@ fn pick_pages(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>, range: SharedString,
     let tabs = Rc::clone(tabs);
     let _ = slint::spawn_local(async move {
         let files = dialog.await.unwrap_or_default();
+        drop(asking);
         // Not every system keeps the window still while its dialog is open.
         if tabs.path().is_some_and(|now| now == document) {
             let files = files.iter().map(|file| file.path().to_path_buf());
@@ -66,6 +70,7 @@ fn pick_to_compare(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
     } else {
         "Choose the old file"
     };
+    let asking = asking::for_file(&win);
     let dialog = rfd::AsyncFileDialog::new()
         .set_parent(&win.window().window_handle())
         .set_title(title)
@@ -73,7 +78,9 @@ fn pick_to_compare(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
         .pick_file();
     let tabs = Rc::clone(tabs);
     let _ = slint::spawn_local(async move {
-        if let Some(file) = dialog.await {
+        let file = dialog.await;
+        drop(asking);
+        if let Some(file) = file {
             tabs.compare(file.path().to_path_buf());
         }
     });
@@ -95,6 +102,7 @@ fn save_as(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
     } else {
         "Save As"
     };
+    let asking = asking::for_place(&win);
     let dialog = rfd::AsyncFileDialog::new()
         .set_parent(&win.window().window_handle())
         .set_title(title)
@@ -107,7 +115,9 @@ fn save_as(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
     let dialog = dialog.save_file();
     let (weak, tabs) = (weak.clone(), Rc::clone(tabs));
     let _ = slint::spawn_local(async move {
-        let Some(file) = dialog.await else { return };
+        let file = dialog.await;
+        drop(asking);
+        let Some(file) = file else { return };
         let Some(win) = weak.upgrade() else { return };
         match as_pdf(file.path()) {
             Ok(to) => tabs.save_as(&from, to),

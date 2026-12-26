@@ -6,7 +6,7 @@
 //! a change and goes as soon as the changes are saved or not wanted any more.
 
 use super::{Held, Tab, TabSet};
-use crate::{markup::Action, Markup, Recover, RecoverAnswer, Session, ViewerWindow};
+use crate::{markup::Action, CloseQuestion, Markup, Recover, RecoverAnswer, Session, ViewerWindow};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
@@ -828,19 +828,12 @@ impl TabSet {
     pub fn keep_for_shutdown(self: &Rc<Self>, left: Duration) -> bool {
         let start = Instant::now();
         // In the middle of a command, the last regular copies are what is left.
-        let free = |tab: &Tab| match &tab.held {
-            Held::Open(open) => open.state.try_borrow_mut().is_ok(),
-            _ => true,
-        };
-        let idle = self
-            .tabs
-            .try_borrow_mut()
-            .is_ok_and(|tabs| tabs.iter().all(free));
-        let Some(win) = self.weak.upgrade().filter(|_| idle) else {
+        let Some(win) = self.weak.upgrade().filter(|_| self.is_idle()) else {
             return false;
         };
         // Typed words that don't fit their field are in no copy.
         let stuck = win.invoke_finish_last_words();
+        win.global::<CloseQuestion>().set_stuck(stuck);
         // A copy on its way can be older than the changes, and its report must not pass for
         // that of the next one.
         self.heard_all(start, left);
@@ -852,6 +845,29 @@ impl TabSet {
             self.heard_all(start, left);
         }
         !stuck && self.all_kept()
+    }
+
+    /// No command is changing a file at this moment.
+    fn is_idle(&self) -> bool {
+        let free = |tab: &Tab| match &tab.held {
+            Held::Open(open) => open.state.try_borrow_mut().is_ok(),
+            _ => true,
+        };
+        let tabs = self.tabs.try_borrow_mut();
+        tabs.is_ok_and(|tabs| tabs.iter().all(free))
+    }
+
+    /// Whether closing the window now would lose something, and whether it would cut off something
+    /// that runs. [`TabSet::keep_for_shutdown`] comes right before it: that finishes what is typed.
+    pub fn would_lose(&self) -> (bool, bool) {
+        // It has asked already, before it agreed to the update.
+        let win = self.weak.upgrade();
+        let Some(win) = win.filter(|win| !win.get_update_installing()) else {
+            return (false, false);
+        };
+        // In the middle of a command nobody can tell.
+        let changes = !self.is_idle() || crate::close::has_unsaved(&win);
+        (changes, crate::close::is_running(&win, changes))
     }
 
     /// Every change that is wanted is in a copy now.

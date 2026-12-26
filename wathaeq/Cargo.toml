@@ -27,3 +27,14 @@ xattr = "1.7"
 wathaeq-slint = { workspace = true, features = ["test-probe"] }
 # Finds title-bar controls by their accessible names and drives them with window events.
 i-slint-backend-testing = "=1.19.1"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Shutdown", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6"
+
+# Starts copies of itself, which the end of the session then reaches.
+[[test]]
+name = "session_end"
+harness = false

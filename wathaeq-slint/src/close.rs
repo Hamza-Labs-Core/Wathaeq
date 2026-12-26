@@ -23,6 +23,28 @@ pub(crate) fn has_left_out(ui: &ViewerWindow) -> bool {
     ui.get_pages() > 0 && (has_typed(ui) || has_queue(ui) || has_marks(ui))
 }
 
+/// Closing the window now would lose something: changes, what is not applied, a change that waits
+/// for an answer, or a print job that was held back.
+pub(crate) fn has_unsaved(ui: &ViewerWindow) -> bool {
+    ui.global::<CloseQuestion>().get_stuck()
+        || has_changes(ui)
+        || has_left_out(ui)
+        || !ui.global::<Markup>().get_question().is_empty()
+        || crate::print::is_held(ui)
+}
+
+/// Closing the window now would cut something off: files that are being written, a save, a print
+/// job, or a window of the system that asks where to save. One that asks for a file to open has
+/// nothing to lose, but no question can be answered under it, so it counts with `changes`.
+pub(crate) fn is_running(ui: &ViewerWindow, changes: bool) -> bool {
+    let question = ui.global::<CloseQuestion>();
+    question.invoke_writing()
+        || ui.global::<Tabs>().get_saves_waiting() > 0
+        || crate::print_window::busy(ui)
+        || question.get_asks_place() > 0
+        || (changes && question.get_asks_file() > 0)
+}
+
 /// Something typed, ticked or drawn is not applied, and goes with what closes. With one tab of
 /// several, that is only what belongs to its file.
 fn has_typed(ui: &ViewerWindow) -> bool {
@@ -86,11 +108,9 @@ pub(crate) fn holds(ui: &ViewerWindow) -> bool {
 pub fn is_closing(ui: &ViewerWindow) -> bool {
     let question = ui.global::<CloseQuestion>();
     question.get_asks()
-        || question.invoke_writing()
         || ui.get_update_installing()
         || !ui.global::<Markup>().get_question().is_empty()
-        || ui.global::<Tabs>().get_saves_waiting() > 0
-        || crate::print_window::busy(ui)
+        || is_running(ui, question.get_asks_file() > 0 && has_unsaved(ui))
 }
 
 /// [`holds`], or the question was just answered. The next one, or the end of the window, comes at once.
@@ -388,6 +408,7 @@ impl CloseGuard {
             return CloseRequestResponse::KeepWindowShown;
         }
         let stuck = ui.invoke_finish_typing();
+        question.set_stuck(stuck);
         if !ui.global::<Markup>().get_question().is_empty() {
             // A change still waits for an answer about a signed file.
             self.stops.set(None);

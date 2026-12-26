@@ -80,7 +80,14 @@ The bar also asks when you marked places to black out and did not make the new f
 
 While Wathaeq still writes files, such as a smaller copy or all attached files, Wathaeq asks before the window closes. **Keep waiting** leaves the window open, and you can close it when the files are done. **Stop and close** stops the writing. Files that are finished stay, and no half-written file is left behind. The parts of a split that is not finished are removed.
 
-On a Mac, <kbd>Cmd+Q</kbd> asks the same question. So does **Quit** from the Dock. Shutting down or signing out does not ask: Wathaeq keeps a copy of your changes at once and offers it the next time you open Wathaeq.
+On a Mac, <kbd>Cmd+Q</kbd> asks the same question. So does **Quit** from the Dock.
+
+When the computer shuts down or restarts, or when you sign out, Wathaeq asks about unsaved changes as it does when you close it, on Windows and on a Mac. An installer that closes open apps on Windows waits for the same question. Without unsaved changes nothing is asked.
+
+- On Windows, the shutdown screen says that Wathaeq has unsaved changes. Choose Cancel there to get to the question.
+- A Mac stops the shutdown. Answer the question, then shut down again.
+
+On Linux there is no question at a shutdown. Wathaeq keeps a copy of your changes at once and offers it the next time you open Wathaeq.
 
 ## If Wathaeq stops before you save
 
@@ -92,7 +99,7 @@ If Wathaeq or the computer stops first, a bar asks the next time you open Wathae
 - **Don't keep them** deletes the copies. The bar names the files first, and you confirm with **Delete them** or go **Back**.
 - **Later**, or <kbd>Esc</kbd> while the bar has the keyboard, keeps them and asks again the next time.
 
-Wathaeq also makes the copy at once when the computer shuts down or restarts, or when you sign out. The computer does not wait long, so with a very large file the last changes can be missing. On Linux it depends on the desktop: some close apps without telling them first, and then the last changes can be missing too. If Wathaeq stops in another way, the changes of the last few seconds can be missing, and so can words that you were still typing. The larger the file, the less often it is copied: one of 500 MB about every two minutes. The copy of a file with a password opens only with that password.
+Wathaeq also makes the copy at once when the computer shuts down or restarts, or when you sign out, in case you shut down without an answer to its question. The computer does not wait long, so with a very large file the last changes can be missing. On Linux it depends on the desktop: some close apps without telling them first, and then the last changes can be missing too. If Wathaeq stops in another way, the changes of the last few seconds can be missing, and so can words that you were still typing. The larger the file, the less often it is copied: one of 500 MB about every two minutes. The copy of a file with a password opens only with that password.
 
 The copy holds only changes that are in the document. It does not hold files that wait in the merge list, a watermark that you typed but did not apply, or places that you marked to black out but did not black out yet. If a question about a signed file or a form is still open, the words you typed are in the copy. Clearing the form and deleting a comment are not, until you agree.
 

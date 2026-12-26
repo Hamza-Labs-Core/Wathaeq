@@ -2,7 +2,7 @@
 //! Writes the files that were inside a PDF, where the person chose. Each gets the mark of a file
 //! that came from elsewhere, so the system asks before it opens one.
 
-use crate::{default_managed_install_dir, edited_copy, path_occupied};
+use crate::{asking, default_managed_install_dir, edited_copy, path_occupied};
 use rfd::AsyncFileDialog;
 use slint::ComponentHandle;
 use std::io::ErrorKind;
@@ -36,15 +36,19 @@ fn outside_app(path: &Path) -> Result<(), NotStored> {
 
 impl AttachedStore for ChosenPlace {
     fn ask_file(&self, win: &ViewerWindow, source: &Path, name: &str, then: Chosen) {
+        let asking = asking::for_place(win);
         let dialog = dialog(win, source, "Save the attached file", "حفظ الملف المرفق")
             .set_file_name(name)
             .save_file();
         let _ = slint::spawn_local(async move {
-            then(dialog.await.map(|file| file.path().to_path_buf()));
+            let file = dialog.await;
+            drop(asking);
+            then(file.map(|file| file.path().to_path_buf()));
         });
     }
 
     fn ask_folder(&self, win: &ViewerWindow, source: &Path, then: Chosen) {
+        let asking = asking::for_place(win);
         let dialog = dialog(
             win,
             source,
@@ -53,7 +57,9 @@ impl AttachedStore for ChosenPlace {
         )
         .pick_folder();
         let _ = slint::spawn_local(async move {
-            then(dialog.await.map(|folder| folder.path().to_path_buf()));
+            let folder = dialog.await;
+            drop(asking);
+            then(folder.map(|folder| folder.path().to_path_buf()));
         });
     }
 
