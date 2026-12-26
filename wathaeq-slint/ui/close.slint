@@ -36,6 +36,12 @@ export global CloseQuestion {
     // The last save could not read all of the file, and the status line says what that means. The
     // window or the tab stays open once for it.
     in-out property <bool> unread;
+    // Something typed could not be used when the window was asked to close, or for the copy at the
+    // end of the session.
+    in-out property <bool> stuck;
+    // Windows of the system that are open now: where to save, and which file to open.
+    in-out property <int> asks-place;
+    in-out property <int> asks-file;
     // The question is over. What came meanwhile can show now.
     callback ended();
     // Whether files are being written beside the window.

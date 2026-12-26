@@ -28,6 +28,7 @@
 // window. `maktab_kit::console` keeps the command line and the errors working.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod asking;
 mod attached;
 mod edited_copy;
 mod open_files;
@@ -2199,16 +2200,7 @@ fn show(win: &ViewerWindow, tabs: &Rc<TabSet>) -> ExitCode {
         tabs.keep_unsaved(&folder);
     }
     // Shutdown, sign-out and Quit from the Dock do not close the window.
-    let keeps = Rc::downgrade(tabs);
-    maktab_kit::session::install(
-        win,
-        move |_, left| {
-            keeps
-                .upgrade()
-                .is_none_or(|tabs| tabs.keep_for_shutdown(left))
-        },
-        wathaeq_slint::is_closing,
-    );
+    wathaeq_slint::leaving::hear_the_end(win, tabs);
     let ran = win.run();
     tabs.finish();
     // Files that are still being written get a moment to end. Then nothing half done may stay.

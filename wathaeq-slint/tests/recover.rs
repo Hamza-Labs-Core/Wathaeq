@@ -271,6 +271,140 @@ fn the_end_of_the_session_keeps_what_waits_for_an_answer() {
     });
 }
 
+/// At the end of the session the window asks when something would be lost, in any of its tabs, or
+/// cut off. The copy comes first, as there.
+#[test]
+fn the_end_of_the_session_hears_what_would_be_lost() {
+    const NOTHING: (bool, bool) = (false, false);
+    const CHANGES: (bool, bool) = (true, false);
+    const RUNS: (bool, bool) = (false, true);
+    on_ui_thread(|| {
+        let folder = Folder::new("hears");
+        let (a, b) = (folder.form("a.pdf"), folder.form("b.pdf"));
+        let (ui, tabs, _) = folder.window(false, &[&a, &b]);
+        let heard = || {
+            tabs.keep_for_shutdown(Duration::from_secs(60));
+            settle(ui.window());
+            (tabs.would_lose(), is_closing(&ui))
+        };
+        let show = |tab: usize| {
+            tabs.select(tab);
+            settle(ui.window());
+        };
+        let question = ui.global::<CloseQuestion>();
+        assert_eq!(heard(), (NOTHING, false));
+        // Typed and not applied, here and in the tab behind.
+        let first = ui.get_watermark_text();
+        ui.set_watermark_text("Draft 7".into());
+        assert_eq!(heard(), (CHANGES, false));
+        ui.set_watermark_text(first);
+        assert_eq!(heard(), (NOTHING, false));
+        show(0);
+        ui.global::<Protecting>().invoke_start();
+        assert_eq!(heard(), (NOTHING, false));
+        ui.global::<Protecting>().set_password("abc".into());
+        assert_eq!(heard(), (CHANGES, false));
+        show(1);
+        assert_eq!(heard(), (CHANGES, false));
+        show(0);
+        ui.global::<Protecting>().set_password("".into());
+        show(1);
+        assert_eq!(heard(), (NOTHING, false));
+        // A window of the system that only opens a file holds nothing up. One that saves does,
+        // and so does a save that waits for its drive.
+        question.set_asks_file(1);
+        assert_eq!(heard(), (NOTHING, false));
+        question.set_asks_place(1);
+        assert_eq!(heard(), (RUNS, true));
+        question.set_asks_place(0);
+        ui.global::<Tabs>().set_saves_waiting(1);
+        assert_eq!(heard(), (RUNS, true));
+        ui.global::<Tabs>().set_saves_waiting(0);
+        // Changes in the tab behind.
+        show(0);
+        fill(&ui, "Mona");
+        show(1);
+        assert_eq!(heard(), ((true, true), true));
+        question.set_asks_file(0);
+        assert_eq!(heard(), (CHANGES, false));
+        ui.window().dispatch_event(WindowEvent::CloseRequested);
+        settle(ui.window());
+        assert!(question.get_open());
+        assert_eq!(heard(), (CHANGES, true));
+        question.invoke_answer(CloseAnswer::Cancel);
+        settle(ui.window());
+        assert_eq!(heard(), (CHANGES, false));
+        // The question is over once the window agreed to an update.
+        ui.set_update_installing(true);
+        assert_eq!(tabs.would_lose(), NOTHING);
+        ui.set_update_installing(false);
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+/// Letters where a date belongs stay in their field, and count.
+#[test]
+fn the_end_of_the_session_hears_of_a_value_that_cannot_be_used() {
+    on_ui_thread(|| {
+        let folder = Folder::new("stuck");
+        let path = folder.form("a.pdf");
+        let (ui, tabs, _) = folder.window(false, &[&path]);
+        let forms = ui.global::<Forms>();
+        let label = sample_form::words(false).birth;
+        let boxes = forms.invoke_boxes(0, forms.get_version());
+        forms.invoke_focus(boxes.iter().find(|b| b.label == label).unwrap().place);
+        settle(ui.window());
+        type_text(ui.window(), "soon");
+        let question = ui.global::<CloseQuestion>();
+        // The copy comes first and the request to close after it, each time.
+        for _ in 0..2 {
+            assert!(!tabs.keep_for_shutdown(Duration::from_secs(60)));
+            assert_eq!(tabs.would_lose(), (true, false));
+            assert_eq!(forms.get_draft(), "soon");
+            ui.window().dispatch_event(WindowEvent::CloseRequested);
+            settle(ui.window());
+            assert!(ui.window().is_visible() && is_closing(&ui));
+            assert!(question.get_open());
+            assert_eq!(forms.get_draft(), "soon");
+            question.invoke_answer(CloseAnswer::Cancel);
+            settle(ui.window());
+            assert!(ui.window().is_visible() && !question.get_open());
+        }
+        tabs.finish();
+        ui.hide().unwrap();
+    });
+}
+
+/// A print job without any change: one that runs is cut off, one that was held back is lost.
+#[test]
+fn the_end_of_the_session_hears_of_a_print_job() {
+    on_ui_thread(|| {
+        for held in [false, true] {
+            let folder = Folder::new(if held { "hears-held" } else { "hears-job" });
+            let path = folder.form("a.pdf");
+            let (ui, tabs, _) = folder.window(false, &[&path]);
+            let may_end = print(&ui, held);
+            assert!(tabs.keep_for_shutdown(Duration::from_secs(60)));
+            assert_eq!(tabs.would_lose(), (held, !held));
+            assert_eq!(is_closing(&ui), !held);
+            may_end.store(true, Ordering::SeqCst);
+            let state = ui.global::<PrintState>();
+            if held {
+                state.invoke_close();
+            }
+            wait_until("closed print window", || {
+                state.invoke_refresh();
+                !state.get_open()
+            });
+            settle(ui.window());
+            assert_eq!(tabs.would_lose(), (false, false));
+            tabs.finish();
+            ui.hide().unwrap();
+        }
+    });
+}
+
 /// Nobody said yes to losing something, so the copy has not lost it.
 #[test]
 fn what_would_delete_something_is_in_no_copy_before_the_answer() {
@@ -306,9 +440,12 @@ fn what_would_delete_something_is_in_no_copy_before_the_answer() {
             // It is missing, and there is nothing else to offer.
             assert!(!tabs.keep_for_shutdown(long));
             assert!(folder.copies().is_empty(), "clear: {clear}");
+            assert_eq!((tabs.would_lose(), is_closing(&ui)), ((true, false), true));
             marks.invoke_answer(0);
             settle(ui.window());
             assert!(tabs.keep_for_shutdown(long));
+            assert_eq!(tabs.would_lose(), (false, false));
+            assert!(!is_closing(&ui));
         }
 
         // With words that wait too, there is a copy, and it says that something is missing.

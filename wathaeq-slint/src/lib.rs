@@ -24,6 +24,8 @@ mod exports;
 mod files;
 mod forms;
 mod layout;
+#[cfg(feature = "winit")]
+pub mod leaving;
 mod markup;
 mod numbering;
 mod paper;
@@ -42,7 +44,7 @@ mod smaller;
 mod tabs;
 mod waiting;
 mod writing;
-pub use close::is_closing;
+pub use close::{file_window_closed, is_closing};
 pub use data::data_folder;
 use exports::ExportFlightGuard;
 pub mod drives;

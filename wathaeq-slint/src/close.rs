@@ -23,6 +23,28 @@ pub(crate) fn has_left_out(ui: &ViewerWindow) -> bool {
     ui.get_pages() > 0 && (has_typed(ui) || has_queue(ui) || has_marks(ui))
 }
 
+/// Closing the window now would lose something: changes, what is not applied, a change that waits
+/// for an answer, or a print job that was held back.
+pub(crate) fn has_unsaved(ui: &ViewerWindow) -> bool {
+    ui.global::<CloseQuestion>().get_stuck()
+        || has_changes(ui)
+        || has_left_out(ui)
+        || !ui.global::<Markup>().get_question().is_empty()
+        || crate::print::is_held(ui)
+}
+
+/// Closing the window now would cut something off: files that are being written, a save, a print
+/// job, or a window of the system that asks where to save. One that asks for a file to open has
+/// nothing to lose, but no question can be answered under it, so it counts with `changes`.
+pub(crate) fn is_running(ui: &ViewerWindow, changes: bool) -> bool {
+    let question = ui.global::<CloseQuestion>();
+    question.invoke_writing()
+        || ui.global::<Tabs>().get_saves_waiting() > 0
+        || crate::print_window::busy(ui)
+        || question.get_asks_place() > 0
+        || (changes && question.get_asks_file() > 0)
+}
+
 /// Something typed, ticked or drawn is not applied, and goes with what closes. With one tab of
 /// several, that is only what belongs to its file.
 fn has_typed(ui: &ViewerWindow) -> bool {
@@ -86,11 +108,25 @@ pub(crate) fn holds(ui: &ViewerWindow) -> bool {
 pub fn is_closing(ui: &ViewerWindow) -> bool {
     let question = ui.global::<CloseQuestion>();
     question.get_asks()
-        || question.invoke_writing()
         || ui.get_update_installing()
         || !ui.global::<Markup>().get_question().is_empty()
-        || ui.global::<Tabs>().get_saves_waiting() > 0
-        || crate::print_window::busy(ui)
+        || is_running(ui, question.get_asks_file() > 0 && has_unsaved(ui))
+}
+
+/// Said when the window was asked to close under a window of the system, in English and Arabic.
+const FILE_WINDOW_OPEN: [&str; 2] = [
+    "Finish in the file window first.",
+    "أكمل في نافذة الملفات أولًا.",
+];
+
+/// A window of the system that asked for a place or a file is gone. With the last one goes the line
+/// that asked to finish there.
+pub fn file_window_closed(ui: &ViewerWindow) {
+    let question = ui.global::<CloseQuestion>();
+    let is_open = question.get_asks_place() > 0 || question.get_asks_file() > 0;
+    if !is_open && FILE_WINDOW_OPEN.contains(&ui.get_error_text().as_str()) {
+        ui.set_error_text("".into());
+    }
 }
 
 /// [`holds`], or the question was just answered. The next one, or the end of the window, comes at once.
@@ -344,11 +380,21 @@ impl CloseGuard {
 
     fn decide(&self) -> CloseRequestResponse {
         // An answer counts for the request that follows it, whatever comes of that.
-        let drops = self.drops.take();
+        let (drops, discards) = (self.drops.take(), self.discard.take());
         let Some(ui) = self.window.upgrade() else {
             return CloseRequestResponse::HideWindow;
         };
-        if self.discard.take() && !self.writes_on() {
+        // A window of the system asks for a place or a file. It would go with this one, before a
+        // save is done, and a question would come up under it, about work it may be saving.
+        let question = ui.global::<CloseQuestion>();
+        if question.get_asks_place() > 0 || question.get_asks_file() > 0 {
+            self.stops.set(None);
+            // Quit from the Dock, or a file window that does not answer: say what is waited for.
+            show(&ui);
+            ui.set_error_text(FILE_WINDOW_OPEN[usize::from(ui.get_rtl())].into());
+            return CloseRequestResponse::KeepWindowShown;
+        }
+        if discards && !self.writes_on() {
             return CloseRequestResponse::HideWindow;
         }
         // A job on its way to the printer: the print window asks first. So does
@@ -357,7 +403,6 @@ impl CloseGuard {
             return CloseRequestResponse::KeepWindowShown;
         }
         // Someone who does not see that a job was held back would believe that it was printed.
-        let question = ui.global::<CloseQuestion>();
         if crate::print::is_held(&ui) && !question.get_keeps_print() {
             let state = ui.global::<crate::PrintState>();
             if !drops {
@@ -388,6 +433,7 @@ impl CloseGuard {
             return CloseRequestResponse::KeepWindowShown;
         }
         let stuck = ui.invoke_finish_typing();
+        question.set_stuck(stuck);
         if !ui.global::<Markup>().get_question().is_empty() {
             // A change still waits for an answer about a signed file.
             self.stops.set(None);

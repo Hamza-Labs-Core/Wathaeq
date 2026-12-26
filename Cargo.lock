@@ -1845,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "guide-build"
-version = "0.1.61"
+version = "0.1.62"
 dependencies = [
  "maktab-kit",
 ]
@@ -2983,8 +2983,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.42"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.42#883e3754b9cceedb09a4ad2a03076d6d4745c397"
+version = "0.9.44"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.44#5be4b3139f6f9d7a8adde1299dc2369a39e58b5b"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -3012,8 +3012,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-print"
-version = "0.9.42"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.42#883e3754b9cceedb09a4ad2a03076d6d4745c397"
+version = "0.9.44"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.44#5be4b3139f6f9d7a8adde1299dc2369a39e58b5b"
 dependencies = [
  "hayro",
  "hayro-write",
@@ -5769,22 +5769,24 @@ dependencies = [
 
 [[package]]
 name = "wathaeq"
-version = "0.1.61"
+version = "0.1.62"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
+ "objc2 0.6.5",
  "rfd",
  "slint",
  "tracing",
  "wathaeq-core",
  "wathaeq-render",
  "wathaeq-slint",
+ "windows-sys 0.61.2",
  "xattr",
 ]
 
 [[package]]
 name = "wathaeq-core"
-version = "0.1.61"
+version = "0.1.62"
 dependencies = [
  "aes",
  "cbc",
@@ -5808,7 +5810,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-render"
-version = "0.1.61"
+version = "0.1.62"
 dependencies = [
  "hayro",
  "image",
@@ -5819,7 +5821,7 @@ dependencies = [
 
 [[package]]
 name = "wathaeq-slint"
-version = "0.1.61"
+version = "0.1.62"
 dependencies = [
  "arboard",
  "chrono",

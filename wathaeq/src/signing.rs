@@ -2,6 +2,7 @@
 //! What signing needs from this computer: a file dialog, and a place to keep a signature when
 //! the person asks for that.
 
+use crate::asking;
 use slint::{ComponentHandle, Weak};
 use std::path::PathBuf;
 use wathaeq_slint::{Signing, ViewerWindow};
@@ -18,6 +19,7 @@ fn pick(weak: &Weak<ViewerWindow>) {
     } else {
         "Choose a picture of your signature"
     };
+    let asking = asking::for_file(&win);
     let dialog = rfd::AsyncFileDialog::new()
         .set_parent(&win.window().window_handle())
         .set_title(title)
@@ -28,7 +30,9 @@ fn pick(weak: &Weak<ViewerWindow>) {
         .pick_file();
     let weak = weak.clone();
     let _ = slint::spawn_local(async move {
-        if let (Some(file), Some(win)) = (dialog.await, weak.upgrade()) {
+        let file = dialog.await;
+        drop(asking);
+        if let (Some(file), Some(win)) = (file, weak.upgrade()) {
             if let Some(path) = file.path().to_str() {
                 win.global::<Signing>().invoke_picture_chosen(path.into());
             }

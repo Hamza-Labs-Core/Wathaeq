@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wathaeq_core::{EditSession, Limits};
 use wathaeq_slint::{
-    after_update, drives::silence, save_target, update::saved_as,
+    after_update, drives::silence, file_window_closed, save_target, update::saved_as,
     window_with_tabs_and_update_backend, CloseAnswer, CloseQuestion, DriveAnswer, ExportQuestion,
     ExportTarget, Forms, Markup, PartsWriter, Protecting, Signing, Splitting, TabItem, TabSet,
     Tabs, ViewerWindow, Waiting,
@@ -550,6 +550,79 @@ fn changes_of_a_file_on_a_lost_drive_can_be_saved_elsewhere() {
         assert_eq!(*kept_out.borrow(), [other]);
         assert_eq!(titles(&ui), ["b.pdf", "safe.pdf"]);
         let _ = ui.hide();
+    });
+}
+
+/// The window of the system lies over this one and belongs to it. Asked to close, this one stays
+/// without a question under it, and asks or closes once the other one is gone.
+#[test]
+fn the_window_stays_while_the_system_asks_for_a_place_or_a_file() {
+    on_ui_thread(|| {
+        let folder = Folder::new("asks");
+        let path = folder.form("a.pdf");
+        // Whether it asks where to save, whether there are changes, and whether a place is chosen.
+        for (saves, changes, chosen) in [
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            let case = format!("saves {saves}, changes {changes}, chosen {chosen}");
+            let (ui, tabs, _) = saving(Limits::attachment());
+            tabs.open(path.clone());
+            settle(ui.window());
+            if changes {
+                fill(&ui, "Amal");
+                ui.invoke_finish_typing();
+                settle(ui.window());
+            }
+            assert_eq!(ui.get_dirty(), changes, "{case}");
+            let question = ui.global::<CloseQuestion>();
+            let asks = |count| {
+                if saves {
+                    question.set_asks_place(count);
+                } else {
+                    question.set_asks_file(count);
+                }
+            };
+            let close = || {
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                settle(ui.window());
+            };
+            asks(1);
+            for (rtl, line) in [
+                (false, "Finish in the file window first."),
+                (true, "أكمل في نافذة الملفات أولًا."),
+            ] {
+                ui.set_rtl(rtl);
+                close();
+                assert!(ui.window().is_visible() && !question.get_open(), "{case}");
+                // It says what it waits for.
+                assert_eq!(ui.get_error_text(), line, "{case}");
+                assert!(find(ui.window(), line).is_some(), "{case}");
+            }
+            ui.set_rtl(false);
+            asks(0);
+            file_window_closed(&ui);
+            assert_eq!(ui.get_error_text(), "", "{case}");
+            if chosen {
+                let to = folder.0.join(format!("saved-{changes}.pdf"));
+                tabs.save_as(&path, to.clone());
+                settle(ui.window());
+                assert_eq!(ui.get_error_text(), "", "{case}");
+                assert!(to.exists() && !ui.get_dirty(), "{case}");
+            }
+            close();
+            let is_asked = changes && !chosen;
+            assert_eq!(question.get_open(), is_asked, "{case}");
+            assert_eq!(ui.window().is_visible(), is_asked, "{case}");
+            if is_asked {
+                answer(&ui, CloseAnswer::Discard);
+                wait_until("end of the window", || !ui.window().is_visible());
+            }
+        }
     });
 }
 
