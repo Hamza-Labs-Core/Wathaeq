@@ -577,7 +577,7 @@ impl PdfBuilder {
         } else {
             self.version
         };
-        // Write 4 high-bit binary comment bytes per PDF 1.7 ง7.5.2.
+        // Write 4 high-bit binary comment bytes per PDF 1.7 ยง7.5.2.
         out.extend_from_slice(format!("%PDF-{maj}.{min}\n%").as_bytes());
         out.extend_from_slice(&[0xE2, 0xE3, 0xCF, 0xD3, b'\n']);
 
@@ -2054,7 +2054,7 @@ impl IncrementalWriter<'_> {
         }
 
         if base_uses_xref_stream {
-            // ISO 32000-1 ง7.5.8.1: incremental update to an XRef-stream PDF must also use an XRef stream.
+            // ISO 32000-1 ยง7.5.8.1: incremental update to an XRef-stream PDF must also use an XRef stream.
             let xref_stream_id = max_id.checked_add(1).ok_or_else(|| {
                 Error::BudgetExceeded(
                     "PDF object identifier space exhausted for XRef stream".to_string(),
@@ -2469,7 +2469,7 @@ pub fn write_atomic_with(
 /// Unix and Windows, returning `ErrorKind::AlreadyExists` if `out_path` already exists) before
 /// unlinking the temp file. If atomic publication fails for any reason (including `AlreadyExists`
 /// or a filesystem that does not support hard links), the temp file is removed and the error is
-/// returned — never falling back to a non-atomic direct write to `out_path`.
+/// returned โ€” never falling back to a non-atomic direct write to `out_path`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic_create_new(out_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_create_new_by(out_path, bytes, |src, dst| std::fs::hard_link(src, dst))
