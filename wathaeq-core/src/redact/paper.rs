@@ -67,6 +67,25 @@ impl OnPaper {
     }
 }
 
+/// Only layered sources need a replacement document before copying pages into forms.
+/// Unlike the print window, exports cannot ask the user to skip damaged pages.
+#[tracing::instrument(level = "debug", skip_all, fields(pages = pages.len()))]
+pub(crate) fn for_export(doc: &Document, pages: &[usize]) -> Result<Option<OnPaper>> {
+    if Layers::read(doc).is_none() {
+        return Ok(None);
+    }
+    let paper = on_paper(&Arc::new(doc.without_caches()))?;
+    for &page in pages {
+        if !paper.is_clear(page) {
+            return Err(Error::InvalidPdf(format!(
+                "cannot determine printable content of page {}",
+                page + 1
+            )));
+        }
+    }
+    Ok(Some(paper))
+}
+
 /// The document for paper. One without layers stays as it is.
 pub(crate) fn on_paper(doc: &Arc<Document>) -> Result<OnPaper> {
     without_hidden(doc).map_err(|error| match error {
