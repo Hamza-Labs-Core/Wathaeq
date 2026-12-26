@@ -20,6 +20,8 @@ slint = { workspace = true, features = ["backend-winit", "renderer-software", "a
 rfd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Finder's open-documents Apple events, without replacing the winit delegate.
+fmv-macos-events = "0.2.0"
 # Marks saved attachments as files that came from elsewhere.
 xattr = "1.7"
 
