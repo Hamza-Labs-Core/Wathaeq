@@ -1430,6 +1430,8 @@ pub fn impose_for_print_checked(
     }
     let margin = opts.margin_pt.clamp(0.0, sw.min(sh) * 0.25);
 
+    let paper = crate::redact::paper::for_export(doc, &selected)?;
+    let doc = paper.as_ref().map_or(doc, |paper| paper.doc.as_ref());
     let mut builder = PdfBuilder::new();
     let catalog_id = builder.try_alloc_id()?;
     let pages_id = builder.try_alloc_id()?;
@@ -1450,7 +1452,7 @@ pub fn impose_for_print_checked(
             opts.include_annotations,
             opts.grayscale,
             limits,
-            None,
+            paper.as_ref(),
         )?;
         form_cache.insert(src_idx, (fid, pw, ph));
     }
@@ -1625,30 +1627,6 @@ pub(crate) fn finish_imposed_sheet(
             PdfVal::Dict(vec![(b"XObject".to_vec(), PdfVal::Dict(xobjs))]),
         ),
     ]))
-}
-
-/// Convert a source page into a self-contained, upright Form XObject `(form_id, vis_w, vis_h)` in
-/// `builder`, applying CropBox clipping + origin shift + `/Rotate` (`0/90/180/270`), propagating
-/// preflight violations or unreadable content streams explicitly as `Err(...)`, and optionally
-/// rendering printable annotation normal appearances (`/AP /N`).
-pub(crate) fn page_to_form_xobject(
-    doc: &Document,
-    page_idx: usize,
-    copier: &mut PdfCopier<'_>,
-    builder: &mut PdfBuilder,
-    include_annotations: bool,
-    limits: Limits,
-) -> Result<(u32, f64, f64)> {
-    page_to_form_xobject_opts(
-        doc,
-        page_idx,
-        copier,
-        builder,
-        include_annotations,
-        false,
-        limits,
-        None,
-    )
 }
 
 /// `paper` says which annotations are on layers that are not printed. With it, only what the page

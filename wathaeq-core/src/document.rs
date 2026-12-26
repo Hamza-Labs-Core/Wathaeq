@@ -333,6 +333,30 @@ impl Document {
         })
     }
 
+    /// Share the parsed PDF with an editing session when only a borrowed document is
+    /// available. Keep the caller's text, link and rendering caches out of the copy.
+    pub(crate) fn without_caches(&self) -> Self {
+        let count = self.page_count();
+        Self {
+            pdf: Arc::clone(&self.pdf),
+            limits: self.limits,
+            metadata: self.metadata.clone(),
+            pages: self.pages.clone(),
+            total_pages: self.total_pages,
+            page_ids: self.page_ids.clone(),
+            named_dests: self.named_dests.clone(),
+            security: self.security.clone(),
+            outline: self.outline.clone(),
+            embedded_files: self.embedded_files.clone(),
+            more_embedded_files: self.more_embedded_files,
+            text_cache: (0..count).map(|_| OnceLock::new()).collect(),
+            links_cache: (0..count).map(|_| OnceLock::new()).collect(),
+            looks: (0..count).map(|_| OnceLock::new()).collect(),
+            stand_ins: StandIns::new(count),
+            truncated: self.truncated,
+        }
+    }
+
     /// What `look` found out about the page. It is asked only once.
     pub(crate) fn can_look(&self, page: usize, look: impl FnOnce() -> bool) -> bool {
         self.looks

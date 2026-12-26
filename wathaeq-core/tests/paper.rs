@@ -68,6 +68,60 @@ fn layered_from(contents: &str, set: &str, layer: &str) -> Vec<u8> {
     ])
 }
 
+fn print_layers() -> Vec<u8> {
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R 7 0 R 8 0 R] \
+         /D << /OFF [6 0 R 8 0 R] /AS [<< /Event /Print /Category [/Print] \
+         /OCGs [7 0 R 8 0 R] >>] >> >> >>"
+            .into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> /Properties << /A 6 0 R /B 7 0 R /C 8 0 R >> >> >>"
+            .into(),
+        stream(
+            "",
+            "/OC /A BDC BT /F1 10 Tf 40 200 Td (DEFAULTOFF) Tj ET EMC \
+                    /OC /B BDC BT /F1 10 Tf 40 100 Td (SCREENONLY) Tj ET EMC \
+                    /OC /C BDC BT /F1 10 Tf 40 50 Td (PAPERONLY) Tj ET EMC",
+        ),
+        FONT.into(),
+        "<< /Type /OCG /Name (Hidden) >>".into(),
+        "<< /Type /OCG /Name (Screen) /Usage << /Print << /PrintState /OFF >> >> >>".into(),
+        "<< /Type /OCG /Name (Paper) /Usage << /View << /ViewState /OFF >> \
+         /Print << /PrintState /ON >> >> >>"
+            .into(),
+    ])
+}
+
+fn assert_print_layers(bytes: &[u8]) {
+    let all = inside(bytes);
+    assert!(find(&all, "PAPERONLY"));
+    assert!(!find(&all, "DEFAULTOFF"));
+    assert!(!find(&all, "SCREENONLY"));
+}
+
+#[test]
+fn imposed_pages_use_the_print_windows_layers() {
+    let doc = open(print_layers());
+    assert_print_layers(&printed(&doc));
+    let sheet = wathaeq_core::impose_for_print_checked(&doc, None, Default::default()).unwrap();
+    assert_print_layers(&sheet.bytes);
+}
+
+#[test]
+fn pdf_watermarks_use_the_print_windows_layers() {
+    let mut edit = EditSession::open(layered("", ""), Limits::standalone()).unwrap();
+    edit.add_overlay(OverlayLayer::Watermark(WatermarkConfig {
+        content: WatermarkContent::PdfPage {
+            bytes: print_layers(),
+            page_index: 0,
+        },
+        ..Default::default()
+    }))
+    .unwrap();
+    assert_print_layers(&edit.save_bytes(SaveMode::Compact).unwrap());
+}
+
 #[test]
 fn a_layer_that_is_off_is_not_in_the_printed_file() {
     let print = |state: &str| format!("/Usage << /Print << /PrintState /{state} >> >>");

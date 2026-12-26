@@ -3726,15 +3726,19 @@ pub(crate) fn apply_overlays_to_builder(
                                 count: wm_doc.page_count(),
                             });
                         }
-                        let mut wm_copier = PdfCopier::new(wm_doc.raw_pdf(), limits);
+                        let paper = crate::redact::paper::for_export(&wm_doc, &[*page_index])?;
+                        let source = paper.as_ref().map_or(&wm_doc, |paper| paper.doc.as_ref());
+                        let mut wm_copier = PdfCopier::new(source.raw_pdf(), limits);
                         wm_copier.mark_source_pages_tree_pruned();
-                        let (fid, fw, fh) = crate::export::page_to_form_xobject(
-                            &wm_doc,
+                        let (fid, fw, fh) = crate::export::page_to_form_xobject_opts(
+                            source,
                             *page_index,
                             &mut wm_copier,
                             builder,
                             true,
+                            false,
                             limits,
+                            paper.as_ref(),
                         )?;
                         PreparedWatermarkAsset::XObj {
                             id: fid,
