@@ -1023,9 +1023,16 @@ mod tests {
         let again = build(&setup);
         assert_eq!(first.len(), again.len());
         assert!(first.iter().zip(&again).all(|(a, b)| Arc::ptr_eq(a, b)));
-        // Twice as large needs more dots.
+        // Four-up still fits each tile to its cell, even at 200%.
         setup.scale = Scale::Percent(200);
+        let fitted = build(&setup);
+        assert_eq!(first.len(), fitted.len());
+        assert!(first.iter().zip(&fitted).all(|(a, b)| Arc::ptr_eq(a, b)));
+
+        // On its own sheet the same page really does need more dots.
+        setup.options.insert("layout", 0);
         let larger = build(&setup);
+        assert_eq!(first.len(), larger.len());
         assert!(first
             .iter()
             .zip(&larger)

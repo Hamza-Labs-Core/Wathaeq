@@ -370,6 +370,21 @@ impl PdfBuilder {
             .expect("PdfBuilder object identifier space exhausted")
     }
 
+    /// Append a temporary print layout to a builder containing only prepared forms.
+    pub(crate) fn with_layout<T>(
+        &mut self,
+        write: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let start = self.next_id;
+        let result = write(self);
+        drop(self.objects.split_off(&start));
+        self.next_id = start;
+        self.exhausted = false;
+        self.catalog_id = 0;
+        self.info_id = None;
+        result
+    }
+
     /// Highest allocated object ID + 1.
     pub fn next_id(&self) -> u32 {
         self.next_id
@@ -775,6 +790,13 @@ impl PdfBuilder {
     }
 }
 
+/// Source references belonging to one print builder, without borrowing the document.
+pub(crate) struct PrintImports {
+    map: HashMap<ObjectIdentifier, u32>,
+    pruned: HashSet<ObjectIdentifier>,
+    copied_count: usize,
+}
+
 /// Lossless, cycle-safe, depth-bounded copier importing objects from a source `hayro_syntax::Pdf`
 /// into a destination `PdfBuilder`.
 pub struct PdfCopier<'a> {
@@ -850,6 +872,25 @@ impl<'a> PdfCopier<'a> {
             fields: None,
             typed_with: None,
             layers: None,
+        }
+    }
+
+    pub(crate) fn resume_print(&mut self, imports: Option<PrintImports>) {
+        self.drop_layers();
+        if let Some(saved) = imports {
+            self.map = saved.map;
+            self.pruned = saved.pruned;
+            self.copied_count = saved.copied_count;
+        } else {
+            self.mark_source_pages_tree_pruned();
+        }
+    }
+
+    pub(crate) fn print_imports(self) -> PrintImports {
+        PrintImports {
+            map: self.map,
+            pruned: self.pruned,
+            copied_count: self.copied_count,
         }
     }
 
