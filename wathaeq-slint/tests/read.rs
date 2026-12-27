@@ -670,3 +670,50 @@ fn a_file_that_forbids_copying_is_still_read_aloud() {
         assert_eq!(names(&all[..2]), ["Page 1", "For your ears"]);
     });
 }
+
+#[test]
+fn one_column_uses_paragraph_direction_and_keeps_the_reading_page() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let text = [
+                "Annual report",
+                "المجموع النهائي",
+                "Read this paragraph in a narrow window.",
+            ];
+            let (ui, _) = common::window(pdf(&[&text, &[]]), "Reflow.pdf", rtl);
+            ui.set_dark(rtl);
+            ui.window().set_size(slint::LogicalSize::new(630., 640.));
+            ui.invoke_run_command("reflow".into());
+            settle(ui.window());
+            let read = ui.global::<ReadAloud>();
+            assert!(read.get_reflow());
+            let lines = || read.invoke_paragraphs(0, rtl, read.get_version());
+            wait_until("reflow paragraphs", || lines().row_count() == 3);
+            let p: Vec<_> = lines().iter().collect();
+            assert_eq!(p[1].text, text[1]);
+            assert_eq!(p[1].language, "ar");
+            assert!(p[1].rtl && !p[0].rtl && !p[2].rtl);
+            let original = read.get_print_size();
+            key(ui.window(), "+");
+            assert!(read.get_print_size() > original);
+            key(ui.window(), Key::PageDown);
+            settle(ui.window());
+            assert_eq!(ui.get_current_page(), 2);
+            let notice = if rtl {
+                "لا يوجد نص قابل للاستخراج"
+            } else {
+                "No extractable text"
+            };
+            wait_until("empty page notice", || {
+                read.invoke_paragraphs(1, rtl, read.get_version())
+                    .iter()
+                    .any(|p| p.text.contains(notice))
+            });
+            key(ui.window(), Key::Escape);
+            settle(ui.window());
+            assert!(!read.get_reflow());
+            assert_eq!(ui.get_current_page(), 2);
+            assert!(!ui.get_dirty());
+        }
+    });
+}

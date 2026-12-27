@@ -8,6 +8,17 @@ use hayro_syntax::object::{Dict as HDict, Name as HName};
 /// Pages looked at to tell the language of a document.
 const LOOKED_AT: usize = 3;
 
+fn rtl_letter(c: char) -> bool {
+    // Hebrew, Arabic and related scripts, including their presentation forms.
+    matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}' | '\u{1ee00}'..='\u{1eeff}')
+}
+
+/// Paragraph alignment follows the first letter. Numbers and punctuation alone have
+/// no preferred side, so the reader can fall back to the interface direction.
+pub fn paragraph_from_right(text: &str) -> Option<bool> {
+    text.chars().find(|c| c.is_alphabetic()).map(rtl_letter)
+}
+
 impl Document {
     /// Whether the pages of this document turn from right to left. The file says so, or else
     /// its first pages are mostly in a script written that way.
@@ -29,9 +40,7 @@ impl Document {
                     continue;
                 };
                 for c in text.text.chars().filter(|c| c.is_alphabetic()) {
-                    // Hebrew to Arabic Extended-A, and the presentation forms.
-                    if matches!(c, '\u{590}'..='\u{8FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
-                    {
+                    if rtl_letter(c) {
                         right += 1;
                     } else {
                         left += 1;

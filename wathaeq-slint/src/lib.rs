@@ -2217,6 +2217,27 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "Ctrl+P",
         false,
     ),
+    (
+        "reflow",
+        "Read in one column (reflow)",
+        "قراءة في عمود واحد",
+        "",
+        false,
+    ),
+    (
+        "paper-size",
+        "Paper size and margins",
+        "حجم الورق والهوامش",
+        "",
+        false,
+    ),
+    (
+        "folder-search",
+        "Search in many files",
+        "البحث في عدة ملفات",
+        "",
+        false,
+    ),
     ("inspector", "Inspector", "لوحة الخصائص", "", true),
     (
         "page-numbers",
@@ -2398,7 +2419,14 @@ pub fn palette_rows(
             && (can_save
                 || !matches!(
                     name,
-                    "save" | "save-as" | "password" | "redact" | "add-title" | "edit-links" | "edit-content"
+                    "save"
+                        | "save-as"
+                        | "paper-size"
+                        | "password"
+                        | "redact"
+                        | "add-title"
+                        | "edit-links"
+                        | "edit-content"
                 ))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
@@ -2406,7 +2434,8 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 17] = [
+const TAB_COMMANDS: [&str; 18] = [
+    "folder-search",
     "new-blank",
     "new-pictures",
     "external-tabs",
@@ -3527,6 +3556,19 @@ fn bind_session(
         });
     }
 
+    // A folder hit identifies the original UTF-8 range, even among repeated words.
+    let requested = Rc::new(std::cell::Cell::new(None::<SearchMatch>));
+    {
+        let requested = Rc::clone(&requested);
+        win.global::<FolderSearch>()
+            .on_reveal(move |page, start, end| {
+                requested.set(Some(SearchMatch {
+                    page: page as usize,
+                    start: start as usize,
+                    end: end as usize,
+                }));
+            });
+    }
     // Append in document order. A user choice during scanning survives completion.
     {
         let state = Rc::clone(&state);
@@ -3534,6 +3576,7 @@ fn bind_session(
         let results = Rc::clone(&results);
         let marks = Rc::clone(&marks);
         let weak = win.as_weak();
+        let requested = Rc::clone(&requested);
         win.on_drain_search(move || {
             let Some(w) = weak.upgrade() else { return };
             let rtl = w.get_rtl();
@@ -3549,10 +3592,26 @@ fn bind_session(
                 }
                 let page = outcome.matches.first().map(|m| m.page);
                 let mut s = state.borrow_mut();
+                let target = requested.get().and_then(|wanted| {
+                    outcome
+                        .matches
+                        .iter()
+                        .position(|hit| *hit == wanted)
+                        .map(|i| i + s.matches.len())
+                });
                 s.matches.extend(outcome.matches);
                 let done = outcome.finished.is_some();
                 s.matches_capped = outcome.finished == Some(Ok(true));
-                let jump = if s.active_match.is_none()
+                let missing = done && requested.get().is_some() && target.is_none();
+                let jump = if let Some(index) = target {
+                    requested.set(None);
+                    Some(s.select_match(index, rtl))
+                } else if requested.get().is_some() {
+                    if done {
+                        requested.set(None);
+                    }
+                    None
+                } else if s.active_match.is_none()
                     && !s.matches.is_empty()
                     && (done || !outcome.backward)
                 {
@@ -3560,7 +3619,14 @@ fn bind_session(
                 } else {
                     None
                 };
-                let status = if outcome.finished == Some(Err(())) {
+                let status = if missing {
+                    if rtl {
+                        "تغيّر الملف أو لم تعد النتيجة موجودة"
+                    } else {
+                        "File changed or match no longer available"
+                    }
+                    .to_string()
+                } else if outcome.finished == Some(Err(())) {
                     s.last_query.clear();
                     if rtl {
                         "تعذّر إكمال البحث"
@@ -3801,6 +3867,7 @@ fn bind_session(
         let weak = win.as_weak();
         let last_options = std::cell::Cell::new(SearchOptions::default());
         win.on_find(move |query, back| {
+            requested.set(None);
             let Some(w) = weak.upgrade() else { return -1 };
             let options = SearchOptions {
                 exact: w.get_exact_letters(),
@@ -4593,6 +4660,60 @@ fn bind_session(
         let refresh = Rc::clone(&refresh_reader);
         let weak = win.as_weak();
         let installing = Arc::clone(&installing_flag);
+        let resize = win.global::<PaperResize>();
+        resize.set_problem(Default::default());
+        resize.on_apply(move |request| {
+            let Some(w) = weak.upgrade() else { return };
+            if installing.load(Ordering::SeqCst) || !w.get_can_save() || !writing::make_way(&w) {
+                return;
+            }
+            let mut s = state.borrow_mut();
+            let ui = w.global::<PaperResize>();
+            let paper = match request.preset {
+                0 => PageSize::A4,
+                1 => PageSize::A3,
+                2 => PageSize::A5,
+                3 => PageSize::Letter,
+                4 => PageSize::Legal,
+                _ => PageSize::Custom(request.wide as f32, request.tall as f32),
+            };
+            let spec = wathaeq_core::ResizeSpec {
+                paper,
+                margins: [request.left, request.top, request.right, request.bottom].map(|v| v as f32),
+                center: request.center,
+                scale: request.scale,
+            };
+            let targets: Vec<_> = if request.all {
+                (0..s.edit.page_count()).collect()
+            } else {
+                s.selected_pages.iter().copied().collect()
+            };
+            match s.edit.resize_pages(&targets, spec) {
+                Ok(()) => {
+                    ui.set_problem(Default::default());
+                    ui.set_open(false);
+                    w.set_error_text(Default::default());
+                    refresh(&w, &mut s);
+                    let done = if w.get_rtl() { "تم تغيير حجم الصفحات" } else { "Pages resized" };
+                    w.set_status(done.into());
+                }
+                Err(err) => {
+                    let message = match (err, w.get_rtl()) {
+                        (Error::EncryptionUnsupported(_), true) => "أنشئ نسخة غير مشفّرة قبل تغيير حجم الورق.",
+                        (Error::EncryptionUnsupported(_), false) => "Make an unencrypted copy before resizing.",
+                        (_, true) => "تعذّر تغيير الحجم. تحقّق من الأبعاد والهوامش أو فعّل ملاءمة المحتوى.",
+                        (_, false) => "Could not resize. Check dimensions and margins or enable scaling to fit.",
+                    };
+                    ui.set_problem(message.into());
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh_reader);
+        let weak = win.as_weak();
+        let installing = Arc::clone(&installing_flag);
         win.on_organize_crop_margins(move |margin_pt| {
             if installing.load(Ordering::SeqCst) {
                 return;
@@ -5113,6 +5234,17 @@ fn read_in_steps(
     limits: Limits,
     mut arrived: impl FnMut(),
 ) -> Result<Vec<u8>> {
+    read_until(path, limits, || {
+        arrived();
+        Ok(())
+    })
+}
+
+fn read_until(
+    path: &std::path::Path,
+    limits: Limits,
+    mut proceed: impl FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
     use std::io::Read;
     const STEP: u64 = 256 * 1024;
     let file = std::fs::File::open(path)
@@ -5127,7 +5259,7 @@ fn read_in_steps(
     }
     let mut buf = Vec::new();
     let max_read = (limits.max_input_bytes as u64).saturating_add(1);
-    arrived();
+    proceed()?;
     let mut file = file.take(max_read);
     while (&mut file)
         .take(STEP)
@@ -5135,7 +5267,7 @@ fn read_in_steps(
         .map_err(|e| Error::InvalidPdf(format!("failed to read source file: {e}")))?
         > 0
     {
-        arrived();
+        proceed()?;
         #[cfg(feature = "test-probe")]
         drives::hold(path);
     }

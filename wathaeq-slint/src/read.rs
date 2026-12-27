@@ -7,8 +7,8 @@
 
 use super::selection::{off_page, on_paper};
 use super::{
-    ask_to_open, page_rect_to_view, ActivatedTarget, ReadAloud, ReadLine, ReadLink, Session,
-    ViewerWindow,
+    ask_to_open, page_rect_to_view, ActivatedTarget, ReadAloud, ReadLine, ReadLink, ReadParagraph,
+    Session, ViewerWindow,
 };
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -304,6 +304,65 @@ fn around(a: Rect, b: Rect) -> Rect {
     }
 }
 
+/// Join soft line endings but keep gaps, changes of direction and paragraph endings.
+/// Direction follows the first strong letter, independent of the language of the window.
+fn paragraphs(text: &PageText, info: PageInfo, rtl: bool) -> Vec<ReadParagraph> {
+    let mut result = Vec::new();
+    let mut paragraph = String::new();
+    let mut right = rtl;
+    let mut previous: Option<Rect> = None;
+    let mut glyphs = text.glyphs.iter().peekable();
+    let flush = |buffer: &mut String, right: bool, out: &mut Vec<ReadParagraph>| {
+        if !buffer.is_empty() {
+            out.push(ReadParagraph {
+                text: buffer.as_str().into(),
+                language: line_language(buffer).into(),
+                rtl: right,
+                longest: buffer
+                    .split_whitespace()
+                    .map(|w| w.chars().count())
+                    .max()
+                    .unwrap_or(0) as i32,
+            });
+            buffer.clear();
+        }
+    };
+    for range in on_paper(text, info, 0..text.text.len()) {
+        let mut start = range.start;
+        for line in text.slice(range).split('\n') {
+            let end = start + line.len();
+            while glyphs.next_if(|g| g.byte_end <= start).is_some() {}
+            let place = glyphs.peek().filter(|g| g.byte_start < end).map(|g| g.rect);
+            start = end + 1;
+            let line = line.trim();
+            let direction = wathaeq_core::paragraph_from_right(line);
+            let gap = previous
+                .zip(place)
+                .is_some_and(|(a, b)| b.y < a.y - a.h || b.y - a.y > 1.7 * a.h.max(b.h));
+            if line.is_empty()
+                || gap
+                || direction.is_some_and(|d| d != right)
+                || paragraph.ends_with(['.', '!', '?', '؟', ':', '۔'])
+                || paragraph.len() > 8192
+            {
+                flush(&mut paragraph, right, &mut result);
+            }
+            if line.is_empty() {
+                continue;
+            }
+            if paragraph.is_empty() {
+                right = direction.unwrap_or(rtl);
+            } else if !paragraph.ends_with('-') {
+                paragraph.push(' ');
+            }
+            paragraph.push_str(line);
+            previous = place;
+        }
+    }
+    flush(&mut paragraph, right, &mut result);
+    result
+}
+
 fn name(page: usize, text: Option<&PageText>, failed: bool, rtl: bool) -> String {
     let n = page + 1;
     let (en, ar) = match text {
@@ -500,6 +559,7 @@ fn bind_link_keys(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
 pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
     let ui = win.global::<ReadAloud>();
     bind_link_keys(win, state);
+    ui.set_reflow(false);
     let listening = Rc::new(Cell::new(false));
     let pages = Pages::default();
     // What is known of a page. Reading it starts now if a screen reader asks for the first time.
@@ -521,6 +581,44 @@ pub(crate) fn bind(win: &ViewerWindow, state: &Rc<RefCell<Session>>) {
             known
         })
     };
+    {
+        let (state, ask) = (Rc::clone(state), Rc::clone(&ask));
+        ui.on_paragraphs(move |page, rtl, _| {
+            let page = page.max(0) as usize;
+            let state = state.borrow();
+            let Ok(info) = state.doc.page_info(page) else {
+                return ModelRc::default();
+            };
+            let wanted = Wanted::whole(&state.doc, page);
+            let read = ask(&wanted);
+            let mut lines = wanted
+                .with(&read, |t| paragraphs(t, info, rtl))
+                .unwrap_or_default();
+            tracing::debug!(
+                page,
+                paragraphs = lines.len(),
+                waiting = matches!(read, Read::Waiting),
+                "reflow page"
+            );
+            if lines.is_empty() {
+                let message = match (read, rtl) {
+                    (Read::Waiting, true) => "جارٍ قراءة الصفحة…",
+                    (Read::Waiting, false) => "Reading page…",
+                    (Read::Failed, true) => "تعذّر استخراج نص هذه الصفحة.",
+                    (Read::Failed, false) => "Could not extract text from this page.",
+                    (_, true) => "لا يوجد نص قابل للاستخراج في هذه الصفحة. إذا كانت صورة أو صفحة ممسوحة ضوئيًا، جرّب التعرّف على النص (OCR).",
+                    (_, false) => "No extractable text on this page. For a scan or picture, try text recognition (OCR).",
+                };
+                lines.push(ReadParagraph {
+                    text: message.into(),
+                    rtl,
+                    longest: 0,
+                    language: line_language(message).into(),
+                });
+            }
+            Rc::new(VecModel::from(lines)).into()
+        });
+    }
     {
         let (state, ask) = (Rc::clone(state), Rc::clone(&ask));
         ui.on_name(move |page, rtl, fields, _| {
@@ -690,6 +788,25 @@ mod tests {
         height: 600.0,
         rotation: 0,
     };
+
+    #[test]
+    fn soft_breaks_join_but_scripts_and_blank_lines_start_paragraphs() {
+        let text = page(&["A long", "sentence.", "١٢٣ ـ عربي", "آخر", "", "Next"]);
+        for rtl in [false, true] {
+            let rows = paragraphs(&text, PAPER, rtl);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].text, "A long sentence.");
+            assert_eq!(rows[1].text, "١٢٣ ـ عربي آخر");
+            assert!(!rows[0].rtl && rows[1].rtl && !rows[2].rtl);
+            let cropped = PageInfo {
+                height: 15.,
+                ..PAPER
+            };
+            let rows = paragraphs(&text, cropped, rtl);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].text, "A long");
+        }
+    }
 
     #[test]
     fn what_a_cropped_page_hides_is_not_in_its_lines() {

@@ -3,6 +3,8 @@
 // Built from the Wathaeq warm paper-and-ink design system (light & dark, EN LTR & AR RTL).
 
 import { Button, CheckBox, LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
+import { PaperResize, PaperPanel } from "resize.slint";
+import { FolderPanel, FolderSearch } from "folder.slint";
 import { Secret } from "secret.slint";
 import { Slide } from "slide.slint";
 import { KeptEdit, Typing } from "typing.slint";
@@ -21,7 +23,7 @@ import {
 import { CommentsPanel, HighlightButton, Markup, MarkupBar, QuestionBar } from "markup.slint";
 import { FormDesigner, FormBar, FormField, FormMenu, Forms } from "forms.slint";
 import { LayoutMenu, PageLayout } from "layout.slint";
-import { LinkKeys, PageLink, ReadAloud } from "read.slint";
+import { LinkKeys, PageLink, ReadAloud, ColumnReader } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { TypeField, Writing } from "writing.slint";
 import { RecentList } from "recent.slint";
@@ -466,6 +468,7 @@ export component WathaeqViewer inherits Rectangle {
     callback choose-files(string, int);
     // The host can ask for a name and a folder to save to.
     in property <bool> can-save-as: false;
+    in property <bool> can-resize;
     callback save-as();
 
     // Phase 2 Organizer, Overlays, Save & Export callbacks
@@ -532,9 +535,9 @@ export component WathaeqViewer inherits Rectangle {
     private property <bool> compact: root.width < 760px;
     private property <length> gap: 18px;
     // The comments at the end side of the page. In a narrow window they take the sidebar's place.
-    private property <bool> comments-open: Markup.available && Markup.open && !root.organize-mode && root.pages > 0;
+    private property <bool> comments-open: !ReadAloud.reflow && Markup.available && Markup.open && !root.organize-mode && root.pages > 0;
     private property <length> comments-w: root.comments-open ? (root.compact ? 232px : 272px) : 0px;
-    private property <bool> show-sidebar: root.sidebar-open && !(root.compact && root.comments-open);
+    private property <bool> show-sidebar: !ReadAloud.reflow && root.sidebar-open && !(root.compact && root.comments-open);
     private property <length> sidebar-w: root.show-sidebar ? (root.compact ? 184px : 224px) : 0px;
     private property <length> inspector-w: (root.organize-mode && root.inspector-open) ? (root.compact ? 236px : 288px) : 0px;
     private property <int> grid-cols: root.compact ? 2 : 4;
@@ -597,8 +600,23 @@ export component WathaeqViewer inherits Rectangle {
         return root.page-top(last) + root.row-height(last) * root.scale * 1px + root.gap;
     }
 
+    function toggle-reflow() {
+        if root.pages < 1 || root.password-required { return; }
+        Writing.finish(false);
+        if Writing.open { return; }
+        Markup.commit();
+        Bookmarks.settle(true);
+        root.organize-mode = false;
+        ReadAloud.reflow = !ReadAloud.reflow;
+        if !ReadAloud.reflow {
+            root.jump(root.current-page - 1, 0);
+            keys.focus();
+        }
+    }
+
     // Go on by whole rows.
     function turn(by: int) {
+        if ReadAloud.reflow { root.jump(root.current-page - 1 + by, 0); return; }
         let row = PageLayout.row-of(max(0, root.current-page - 1)) + by;
         root.jump(PageLayout.first-of(max(0, min(PageLayout.rows(root.pages) - 1, row))), 0);
     }
@@ -616,7 +634,7 @@ export component WathaeqViewer inherits Rectangle {
     public function report() {
         // The list can still report the previous document's viewport while it replaces
         // the rows. Do not let that transient position choose the current page.
-        if root.restoring-place { return; }
+        if root.restoring-place || ReadAloud.reflow { return; }
         root.scrolled(root.view-top, root.view-height, root.scale, root.gap / 1px);
     }
     changed view-top => { root.report(); }
@@ -707,6 +725,7 @@ export component WathaeqViewer inherits Rectangle {
     }
     // The comment editor and the name of a title close, and their words are kept.
     changed organize-mode => {
+        if root.organize-mode { ReadAloud.reflow = false; } else { PaperResize.open = false; }
         if root.organize-mode { ContentEditor.open = false; }
         if root.organize-mode && Linking.open { Linking.close(); }
         Markup.commit();
@@ -852,6 +871,10 @@ export component WathaeqViewer inherits Rectangle {
             }
         }
         if id == "print" { root.request-print(); }
+        else if id == "folder-search" && FolderSearch.available && !root.update-installing {
+            root.results-open = false;
+            FolderSearch.open = true;
+        }
         else if id == "find" { root.results-open = root.standalone; query.focus(); }
         else if id == "find-next" { root.search(false); }
         else if id == "find-previous" { root.search(true); }
@@ -879,6 +902,7 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "zoom-out" { root.zoom = max(0.25, root.scale / 1.2); }
         else if id == "fit-width" { root.zoom = 0; }
         else if id == "fit-page" { root.fit(-1); }
+        else if id == "reflow" { root.toggle-reflow(); }
         else if id == "two-pages" { root.toggle-two(); }
         else if id == "rotate-cw" { root.step-rotation(false); }
         else if id == "rotate-ccw" { root.step-rotation(true); }
@@ -932,6 +956,10 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "undo" { root.organize-undo(); }
         else if id == "redo" { root.organize-redo(); }
         else if id == "inspector" { root.organize(); if root.organize-mode { root.inspector-open = !root.inspector-open; } }
+        else if id == "paper-size" && root.can-resize && !root.update-installing && root.pages > 0 {
+            root.organize();
+            if root.organize-mode { PaperResize.open = true; }
+        }
         else if id == "page-numbers" { root.organize(); if root.organize-mode { root.inspector-open = true; Numbering.wanted = 1; } }
         else if id == "split" { root.organize(); if root.organize-mode { root.inspector-open = true; Splitting.wanted = 1; } }
         else if id == "sanitize" { root.organize(); if root.organize-mode { root.inspector-open = true; Cleaning.wanted = 1; } }
@@ -1575,6 +1603,7 @@ export component WathaeqViewer inherits Rectangle {
                 return accept;
             }
             if e.text == Key.Escape {
+                if ReadAloud.reflow { root.toggle-reflow(); return accept; }
                 if root.security-popover-open {
                     root.security-popover-open = false;
                     return accept;
@@ -1654,6 +1683,12 @@ export component WathaeqViewer inherits Rectangle {
                         text: root.rtl ? "فتح ملف" : "Open a file";
                         enabled: !root.update-installing;
                         clicked => { root.open-file(); }
+                    }
+                    if FolderSearch.available && root.pages == 0: IconButton {
+                        icon: { path: "M2 5 H8 L10 7 H18 V16 H2 Z" };
+                        text: root.rtl ? "البحث في عدة ملفات" : "Search in many files";
+                        enabled: !root.update-installing;
+                        clicked => { root.run-command("folder-search"); }
                     }
                     if root.can-open && root.pages > 0: IconButton {
                         icon: InsertIcons.blank-page;
@@ -1859,19 +1894,21 @@ export component WathaeqViewer inherits Rectangle {
                     layout-button := IconButton {
                         icon: NavIcons.single-page;
                         text: root.rtl ? "تخطيط الصفحات" : "Page layout";
-                        checked: root.single-page-mode || PageLayout.two || root.zoom < 0;
+                        checked: ReadAloud.reflow || root.single-page-mode || PageLayout.two || root.zoom < 0;
                         clicked => { layout-menu.show(); }
                         layout-menu := PopupWindow {
                             x: (parent.width - self.width) / 2;
                             y: parent.height + 8px;
                             width: 236px;
-                            height: 201px;
+                            height: 231px;
                             close-policy: close-on-click-outside;
                             LayoutMenu {
                                 zoom: root.zoom;
                                 single: root.single-page-mode;
                                 fit-width => { root.fit(0); }
                                 fit-page => { root.fit(-1); }
+                                reflow: ReadAloud.reflow;
+                                toggle-reflow => { layout-menu.close(); root.toggle-reflow(); }
                                 toggle-single => { root.single-page-mode = !root.single-page-mode; }
                                 toggle-two => { root.toggle-two(); }
                                 toggle-cover => {
@@ -2020,9 +2057,14 @@ export component WathaeqViewer inherits Rectangle {
             background: root.border-hairline;
         }
 
+        if FolderSearch.open: FolderPanel {
+            height: min(318px, max(204px, root.height * 0.42));
+            done => { keys.focus(); }
+        }
+
         Rectangle {
-            visible: root.results-open;
-            height: !root.results-open ? 0px : (root.search-rows.length == 0 ? 42px : min(176px, root.height / 3));
+            visible: root.results-open && !FolderSearch.open;
+            height: !root.results-open || FolderSearch.open ? 0px : (root.search-rows.length == 0 ? 42px : min(176px, root.height / 3));
             background: Tokens.surface;
             clip: true;
             VerticalLayout {
@@ -2051,6 +2093,16 @@ export component WathaeqViewer inherits Rectangle {
                         horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                         accessible-role: text;
                         accessible-label: root.spoken-result;
+                    }
+                    if FolderSearch.available: IconButton {
+                        icon: { path: "M2 5 H8 L10 7 H18 V16 H2 Z" };
+                        text: root.rtl ? "البحث في عدة ملفات" : "Search in many files";
+                        clicked => {
+                            FolderSearch.query = query.text;
+                            FolderSearch.whole = root.whole-words;
+                            FolderSearch.exact = root.exact-letters;
+                            root.run-command("folder-search");
+                        }
                     }
                     IconButton {
                         icon: AppIcons.close;
@@ -2519,7 +2571,7 @@ export component WathaeqViewer inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 rtl: root.rtl;
-                enabled: !root.organize-mode && !root.update-installing;
+                enabled: !root.organize-mode && !ReadAloud.reflow && !root.update-installing;
                 press => {
                     keys.focus();
                     root.link-from-keys = true;
@@ -2560,7 +2612,7 @@ export component WathaeqViewer inherits Rectangle {
 
             // Main scrollable PDF canvas (Continuous or Single-Page — visible in Reader mode)
             book := ListView {
-                visible: !root.organize-mode;
+                visible: !root.organize-mode && !ReadAloud.reflow;
                 x: root.rtl ? root.comments-w : root.sidebar-w;
                 width: max(0px, parent.width - root.sidebar-w - root.comments-w);
                 height: max(0px, parent.height - (pan-bar.visible ? pan-bar.height : 0px));
@@ -2936,9 +2988,16 @@ export component WathaeqViewer inherits Rectangle {
                 }
             }
 
+            if ReadAloud.reflow && !root.organize-mode && root.pages > 0: ColumnReader {
+                page: root.current-page;
+                count: root.pages;
+                turn(by) => { root.turn(by); }
+                leave => { root.toggle-reflow(); }
+            }
+
             // Horizontal pan slider when widest page exceeds viewport width (starts from right in RTL)
             pan-bar := Rectangle {
-                visible: !root.organize-mode && (root.fit-width-ref * root.scale * 1px > book.width);
+                visible: !root.organize-mode && !ReadAloud.reflow && (root.fit-width-ref * root.scale * 1px > book.width);
                 x: book.x;
                 y: parent.height - 22px;
                 width: book.width;
@@ -3766,6 +3825,12 @@ export component WathaeqViewer inherits Rectangle {
 
                         Rectangle { height: 1px; background: root.border-hairline; }
 
+                        IconLabelButton {
+                            icon: FormatIcons.margins;
+                            enabled: root.can-resize && !root.update-installing && root.pages > 0;
+                            label: root.rtl ? "حجم الورق والهوامش" : "Paper size and margins";
+                            clicked => { root.run-command("paper-size"); }
+                        }
                         NumberingPanel {
                             enabled: !root.update-installing;
                             reveal => { inspector.show(self.y); }
@@ -4624,6 +4689,14 @@ export component WathaeqViewer inherits Rectangle {
                 done => { keys.focus(); }
             }
 
+            if PaperResize.open && root.organize-mode && root.pages > 0 && !root.update-installing: PaperPanel {
+                width: min(400px, parent.width - 24px);
+                height: min(548px, parent.height - 16px);
+                x: root.rtl ? 12px : parent.width - self.width - 12px;
+                y: 8px;
+                selected: root.selected-count;
+                done => { PaperResize.open = false; keys.focus(); }
+            }
             if DocumentProperties.open && root.pages > 0: PropertySheet {
                 width: min(500px, parent.width - 24px);
                 height: min(620px, parent.height - 16px);

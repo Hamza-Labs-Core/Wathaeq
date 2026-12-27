@@ -3407,7 +3407,7 @@ fn next_collision_free_overlay_names(
 /// Unpack a page's existing `/Contents` into a flat `Vec<PdfVal>` of stream references,
 /// resolving indirect `/Contents` arrays through `builder` or `base_xref` so we NEVER emit
 /// illegal nested arrays `[[stream1 stream2]]`.
-fn resolve_flat_contents(
+pub(crate) fn resolve_flat_contents(
     builder: &PdfBuilder,
     page_id: u32,
     base_xref: Option<&XRef>,

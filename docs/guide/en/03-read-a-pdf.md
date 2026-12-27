@@ -2,6 +2,14 @@
 
 Read in **Reader mode**.
 
+## Read in one column
+
+Open **Page layout** and choose **Read in one column**, or press <kbd>Ctrl+K</kbd> and find the same command. Text wraps to the width of the window. Arabic paragraphs start on the right and English paragraphs on the left, whatever language the menus use.
+
+Use <kbd>+</kbd> and <kbd>−</kbd> to change the text size. Scroll with <kbd>↑</kbd> and <kbd>↓</kbd>. Press <kbd>Page Down</kbd> or <kbd>Page Up</kbd> to turn one page at a time. Press <kbd>Esc</kbd> to return to the original layout on the same page.
+
+This view follows the text the PDF supplies. Pictures and table layouts stay in the original view. If the page has no extractable text, try [recognizing scanned text](04-find-in-the-document.md).
+
 ## Present in full screen
 
 In Reader mode, press <kbd>F5</kbd> or <kbd>Ctrl+L</kbd>, or choose **Full screen presentation** in the command field. The current page fills the available space without toolbars or sidebars. A screen reader announces the page number and total as you move.
@@ -94,7 +102,7 @@ A link to another page of the PDF jumps to that page. Other links, such as ones 
 ## Add, change or remove a link
 
 1. Select words on one page. Press <kbd>Ctrl+K</kbd> and choose **Edit links**.
-2. Type a web address starting with `https://` or `http://`, a mail address starting with `mailto:`, or a page number. A page link follows the page if you move it.
+2. Type a complete HTTPS or HTTP web address, a mail address starting with `mailto:`, or a page number. A page link follows the page if you move it.
 3. Leave the area blank for selected words. For a picture or another area, drag a rectangle on the page while the panel is open. You can also type four numbers separated by spaces. For example, `40 60 120 20` starts 40 points from the left and 60 from the top and covers 120 by 20 points.
 4. Press <kbd>Enter</kbd> or choose **Add link**, then [save](10-save.md). The words and pictures look the same.
 
@@ -180,7 +188,7 @@ If you click **Print** or **Save as PDF** before all pages are checked, Wathaeq 
 Limits of printing:
 
 - The window counts pages from the first one. In **Pages**, type these numbers, not page labels such as iv or A-3.
-- A PDF has its margins on the page, so there is no choice of margins.
+- The print window uses the margins in the PDF. [Change the paper size and margins](07-crop-pages.md) before printing.
 - A page that is cropped is printed cropped, but the text outside the crop stays in the saved PDF. To take it out, [black it out](20-black-out.md).
 - On Windows, each page goes to the printer as a picture of up to 600 dots per inch.
 - On macOS and Linux, a print job uses one paper size: that of the first page, or the usual paper of the printer if it does not have that size. A larger page becomes smaller to fit.

@@ -104,6 +104,8 @@ export component LayoutMenu inherits Rectangle {
     in property <bool> single;
     callback fit-width();
     callback fit-page();
+    in property <bool> reflow;
+    callback toggle-reflow();
     callback toggle-single();
     callback toggle-two();
     callback toggle-cover();
@@ -121,7 +123,8 @@ export component LayoutMenu inherits Rectangle {
         if row <= 0 { a.take(); }
         else if row == 1 { b.take(); }
         else if row == 2 { c.take(); }
-        else if row == 3 || !PageLayout.two { d.take(); }
+        else if row == 3 { d.take(); }
+        else if row >= 6 || !PageLayout.two { column.take(); }
         else if row == 4 { e.take(); }
         else { f.take(); }
     }
@@ -180,6 +183,12 @@ export component LayoutMenu inherits Rectangle {
                 enabled: PageLayout.two;
                 pick => { root.toggle-side(); }
                 go(by) => { root.focus-row(5 + by); }
+            }
+            column := Choice {
+                label: Tokens.rtl ? "قراءة في عمود واحد" : "Read in one column";
+                chosen: root.reflow;
+                pick => { root.toggle-reflow(); }
+                go(by) => { root.focus-row((PageLayout.two ? 6 : 4) + by); }
             }
         }
     }

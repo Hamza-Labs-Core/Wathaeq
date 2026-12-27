@@ -60,8 +60,8 @@ impl TabSet {
             let size = match paper {
                 1 => PageSize::Letter,
                 2 => PageSize::Legal,
-                3 => PageSize::Custom(841.89, 1190.55),
-                4 => PageSize::Custom(419.53, 595.28),
+                3 => PageSize::A3,
+                4 => PageSize::A5,
                 _ => PageSize::A4,
             };
             let limits = set.limits;

@@ -18,6 +18,15 @@ The **Search results** panel opens under the toolbar. Choose either or both opti
 
 Rows appear as pages are searched. Each shows the page number and nearby text. Click a row, or press <kbd>Tab</kbd> until the list has focus. Use <kbd>↑</kbd> and <kbd>↓</kbd> to jump between matches and <kbd>Enter</kbd> to return to the selected match. Press <kbd>Esc</kbd> in the list to close it. A plus sign after 10,000 means there are more matches. Narrow the search to see them.
 
+## Search in many files
+
+1. Press <kbd>Ctrl+K</kbd> and choose **Search in many files**. You can also use the folder button in the search results.
+2. Choose **Choose folder**. Turn on **Subfolders** to include PDFs inside its folders.
+3. Type the words. The same Arabic spelling rules apply as in the open document. Choose **Whole words** or **Exact letters** if needed, then press <kbd>Enter</kbd> or choose **Search**.
+4. Results appear as the search runs. Click a match, or use <kbd>Tab</kbd> to reach the list, the arrow keys to choose a row and <kbd>Enter</kbd> to open the PDF at the highlighted match.
+
+**Stop** keeps the results already found. Press <kbd>Esc</kbd> in the panel to stop and close it. The list names locked and unreadable files and flags partial results, including files with more than 10,000 matches. Search reads saved files on disk. Save your changes and search again if the open copy differs.
+
 ## Writing the search
 
 By default, you do not need to write the text exactly as it appears:
