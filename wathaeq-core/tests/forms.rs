@@ -38,9 +38,7 @@ fn form(acro: &str, page: &str, annots: usize, fields: &[&str]) -> Vec<u8> {
              /DR << /Font << /Helv 4 0 R >> >> /Kept (yes) {acro} >> >>"
         ),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [{refs}] {page} >>"
-        ),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Annots [{refs}] {page} >>"),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
     ];
     objects.extend(fields.iter().map(|f| f.to_string()));
@@ -68,9 +66,7 @@ fn text(t: &str) -> FieldValue {
 }
 
 fn contains(bytes: &[u8], needle: &str) -> bool {
-    bytes
-        .windows(needle.len())
-        .any(|w| w == needle.as_bytes())
+    bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
 const NAME: &str = "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /TU (Full name) /Ff 2 \
@@ -121,12 +117,18 @@ fn every_kind_of_field_is_filled_in_and_read_back() {
     );
     assert_eq!(before.order.len(), 8, "every box but the locked one");
 
-    assert_eq!(fill(&mut edit, "Full name", text("سارة Ahmed (2)")), Ok(true));
+    assert_eq!(
+        fill(&mut edit, "Full name", text("سارة Ahmed (2)")),
+        Ok(true)
+    );
     assert_eq!(fill(&mut edit, "when", text("5-3-27")), Ok(true));
     assert_eq!(fill(&mut edit, "agree", FieldValue::On(Some(0))), Ok(true));
     assert_eq!(fill(&mut edit, "size", FieldValue::On(Some(1))), Ok(true));
     assert_eq!(fill(&mut edit, "city", text("Cairo")), Ok(true));
-    assert_eq!(fill(&mut edit, "days", FieldValue::Items(vec![2, 0])), Ok(true));
+    assert_eq!(
+        fill(&mut edit, "days", FieldValue::Items(vec![2, 0])),
+        Ok(true)
+    );
     assert_eq!(fill(&mut edit, "notes", text("one\r\ntwo")), Ok(true));
     assert_eq!(fill(&mut edit, "notes", text("one\ntwo")), Ok(false));
 
@@ -135,10 +137,17 @@ fn every_kind_of_field_is_filled_in_and_read_back() {
     let added = &out[bytes.len()..];
     assert!(contains(added, "/Custom 7"), "what is not understood stays");
     assert!(!contains(added, "/RV"), "the old formatted twin is gone");
-    assert!(contains(added, "(cai)"), "the stored value, not the shown one");
+    assert!(
+        contains(added, "(cai)"),
+        "the stored value, not the shown one"
+    );
     assert!(contains(added, "/Ja"), "the box's own name for on");
     assert!(contains(added, "/FontFile2"));
-    assert!(added.len() < 40_000, "only the letters used: {}", added.len());
+    assert!(
+        added.len() < 40_000,
+        "only the letters used: {}",
+        added.len()
+    );
 
     for saved in [out, edit.save_bytes(SaveMode::Compact).unwrap()] {
         let form = open(&saved).form();
@@ -161,9 +170,18 @@ fn wrong_values_are_explained_and_change_nothing() {
         fill(&mut edit, "when", text("31/02/2027")),
         Err(FieldProblem::Date("dd/mm/yyyy".into()))
     );
-    assert_eq!(fill(&mut edit, "locked", text("x")), Err(FieldProblem::ReadOnly));
-    assert_eq!(fill(&mut edit, "city", text("Paris")), Err(FieldProblem::ReadOnly));
-    assert_eq!(fill(&mut edit, "Full name", text("漢")), Err(FieldProblem::Letter('漢')));
+    assert_eq!(
+        fill(&mut edit, "locked", text("x")),
+        Err(FieldProblem::ReadOnly)
+    );
+    assert_eq!(
+        fill(&mut edit, "city", text("Paris")),
+        Err(FieldProblem::ReadOnly)
+    );
+    assert_eq!(
+        fill(&mut edit, "Full name", text("漢")),
+        Err(FieldProblem::Letter('漢'))
+    );
     assert!(!edit.is_dirty());
 }
 
@@ -180,7 +198,11 @@ fn undo_redo_and_clear_go_through_whole_steps() {
     let form = edit.form();
     assert!(field(&form.fields, "Full name").is_empty());
     assert!(field(&form.fields, "city").is_empty());
-    assert_eq!(field(&form.fields, "notes").text, "start", "its starting value");
+    assert_eq!(
+        field(&form.fields, "notes").text,
+        "start",
+        "its starting value"
+    );
     assert_eq!(field(&form.fields, "locked").text, "fixed");
     assert!(!edit.clear_form(&font()).unwrap(), "nothing left to clear");
     let again = open(&edit.save_bytes(SaveMode::Incremental).unwrap()).form();
@@ -237,7 +259,11 @@ fn filled_text_is_drawn_and_can_be_read_from_the_page() {
                 hayro_syntax::object::ObjectIdentifier::new(n, 0),
             )
         })
-        .filter_map(|s| s.decoded().ok().map(|d| String::from_utf8_lossy(&d).into_owned()))
+        .filter_map(|s| {
+            s.decoded()
+                .ok()
+                .map(|d| String::from_utf8_lossy(&d).into_owned())
+        })
         .filter(|s| s.contains("beginbfchar"))
         .collect();
     assert_eq!(maps.len(), 1, "one font for the whole form");
@@ -264,10 +290,16 @@ fn turned_boxes_comb_cells_and_damaged_settings_are_drawn() {
     );
     let mut edit = open(&bytes);
     assert_eq!(fill(&mut edit, "turned", text("sideways")), Ok(true));
-    assert_eq!(fill(&mut edit, "cells", text("12345")), Err(FieldProblem::TooLong(4)));
+    assert_eq!(
+        fill(&mut edit, "cells", text("12345")),
+        Err(FieldProblem::TooLong(4))
+    );
     assert_eq!(fill(&mut edit, "cells", text("1234")), Ok(true));
     assert_eq!(fill(&mut edit, "odd", text("ok")), Ok(true));
-    assert_eq!(fill(&mut edit, "tiny", text(&"many words ".repeat(400))), Ok(true));
+    assert_eq!(
+        fill(&mut edit, "tiny", text(&"many words ".repeat(400))),
+        Ok(true)
+    );
     let out = edit.save_bytes(SaveMode::Incremental).unwrap();
     assert!(contains(&out, "/Matrix"));
     assert_eq!(field(&open(&out).form().fields, "odd").text, "ok");
@@ -380,7 +412,9 @@ fn a_list_in_any_script_can_be_chosen_from_and_saved() {
     .into();
     let id = field(&edit.form().fields, "country").id;
     // Taken or refused with a reason, it must never stop the file from being saved.
-    let _ = edit.fill_field(id, FieldValue::Items(vec![0]), &bundled).unwrap();
+    let _ = edit
+        .fill_field(id, FieldValue::Items(vec![0]), &bundled)
+        .unwrap();
     assert!(edit.live_document().is_ok());
     assert!(edit.save_bytes(SaveMode::Incremental).is_ok());
 }
@@ -635,6 +669,8 @@ fn dependent_totals_are_saved_and_undone_with_the_input() {
 
 #[test]
 fn accessibility_repairs_a_missing_field_label_and_tab_order() {
+    use hayro_syntax::object::{Array, Dict, Name, Object};
+
     let bytes = form(
         "",
         "",
@@ -650,8 +686,29 @@ fn accessibility_repairs_a_missing_field_label_and_tab_order() {
     assert!(review.findings.iter().any(|f| f.item == Some(index + 1)));
     review.edit(index, "Field", "المدينة").unwrap();
     let copy = review.repair("عنوان", "ar", true).unwrap();
-    assert!(contains(&copy, "/StructParent") && contains(&copy, "/OBJR"));
     let reopened = open(&copy);
+
+    // Follow both directions of the widget association, including compressed objects.
+    let pdf = reopened.base_document().raw_pdf();
+    let page = pdf.pages()[0].raw();
+    assert_eq!(page.get::<Name<'_>>(b"Tabs").unwrap().as_str(), "S");
+    let annots = page.get::<Array<'_>>(b"Annots").unwrap();
+    let widget = annots.iter::<Dict<'_>>().next().unwrap();
+    let key = widget.get::<i32>(b"StructParent").unwrap();
+    let xref = pdf.xref();
+    let catalog = xref.get::<Dict<'_>>(xref.root_id()).unwrap();
+    let root = catalog.get::<Dict<'_>>(b"StructTreeRoot").unwrap();
+    let tree = root.get::<Dict<'_>>(b"ParentTree").unwrap();
+    let nums = tree.get::<Array<'_>>(b"Nums").unwrap();
+    let mut entries = nums.iter::<Object<'_>>();
+    assert_eq!(entries.next().unwrap().into_i32(), Some(key));
+    let tag = entries.next().unwrap().into_dict().unwrap();
+    assert_eq!(tag.get::<Name<'_>>(b"S").unwrap().as_str(), "Form");
+    let objr = tag.get::<Dict<'_>>(b"K").unwrap();
+    assert_eq!(objr.get::<Name<'_>>(b"Type").unwrap().as_str(), "OBJR");
+    let target = objr.get::<Dict<'_>>(b"Obj").unwrap();
+    assert_eq!(target.obj_id(), Some(widget.obj_id().unwrap()));
+
     let checked = reopened.accessibility().unwrap();
     assert!(checked
         .items()

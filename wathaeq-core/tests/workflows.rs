@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Reopen the saved bytes so the tests include object renumbering, content
 //! stream decoding, outline remapping and annotation hit testing.
+use hayro_syntax::object::{Array, Dict, Name as PdfName, Object, Stream, String as PdfString};
 use pdf_writer::{Name, Pdf, Rect, Ref};
 use wathaeq_core::{create, EditSession, Limits, PageSize};
 
@@ -23,6 +24,26 @@ fn text_pdf() -> Vec<u8> {
     pdf.finish()
 }
 
+fn assert_xmp(edit: &EditSession, title: &str, expected_part: Option<&str>) {
+    let xref = edit.base_document().raw_pdf().xref();
+    let catalog = xref.get::<Dict<'_>>(xref.root_id()).unwrap();
+    let metadata = catalog.get::<Stream<'_>>(b"Metadata").unwrap();
+    let bytes = metadata.decoded().unwrap();
+    let xml = roxmltree::Document::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    let mut parts = xml
+        .descendants()
+        .filter(|n| n.has_tag_name(("http://www.aiim.org/pdfua/ns/id/", "part")));
+    assert_eq!(parts.next().map(|n| n.text().unwrap()), expected_part);
+    assert!(parts.next().is_none());
+    let dc_title = xml
+        .descendants()
+        .find(|n| n.has_tag_name(("http://purl.org/dc/elements/1.1/", "title")))
+        .unwrap();
+    assert!(dc_title
+        .descendants()
+        .any(|n| n.is_text() && n.text() == Some(title)));
+}
+
 #[test]
 fn size_and_weight_then_tagged_order_override_size() {
     let limits = Limits::attachment();
@@ -41,9 +62,9 @@ fn size_and_weight_then_tagged_order_override_size() {
     review.edit(2, "H2", "").unwrap();
     assert!(review.edit(2, "H7", "").is_err());
     let bytes = review.repair("Guide", "en-GB", true).unwrap();
-    // The two Helvetica fonts in this input are not embedded.
-    assert!(!String::from_utf8_lossy(&bytes).contains("pdfuaid:part"));
     let mut tagged = EditSession::open(bytes, limits).unwrap();
+    // The two Helvetica fonts in this input are not embedded.
+    assert_xmp(&tagged, "Guide", None);
     assert_eq!(tagged.bookmarks_from_headings().unwrap(), 2);
     let view = tagged.live_document().unwrap();
     assert_eq!(view.outline()[0].title, "Section");
@@ -128,22 +149,42 @@ fn repaired_picture_has_alt_parent_tree_title_and_language() {
     if let Some(path) = std::env::var_os("WATHAEQ_UA_FIXTURE") {
         std::fs::write(path, &bytes).unwrap();
     }
-    let data = String::from_utf8_lossy(&bytes);
-    for token in [
-        "/ParentTree",
-        "/StructParents",
-        "/MCID",
-        "/DisplayDocTitle",
-        "/Marked",
-        "/Document",
-        "/Figure",
-        "/Alt",
-        "pdfuaid:part",
-        "dc:title",
-    ] {
-        assert!(data.contains(token), "{token}");
-    }
     let reopened = EditSession::open(bytes, limits).unwrap();
+    assert_xmp(&reopened, "صورة", Some("1"));
+
+    // Resolve the Figure through the document tree and back through the page's MCID.
+    let pdf = reopened.base_document().raw_pdf();
+    let page = pdf.pages()[0].raw();
+    let key = page.get::<i32>(b"StructParents").unwrap();
+    let xref = pdf.xref();
+    let catalog = xref.get::<Dict<'_>>(xref.root_id()).unwrap();
+    let prefs = catalog.get::<Dict<'_>>(b"ViewerPreferences").unwrap();
+    assert_eq!(prefs.get::<bool>(b"DisplayDocTitle"), Some(true));
+    let info = catalog.get::<Dict<'_>>(b"MarkInfo").unwrap();
+    assert_eq!(info.get::<bool>(b"Marked"), Some(true));
+    let root = catalog.get::<Dict<'_>>(b"StructTreeRoot").unwrap();
+    let document = root.get::<Dict<'_>>(b"K").unwrap();
+    assert_eq!(
+        document.get::<PdfName<'_>>(b"S").unwrap().as_str(),
+        "Document"
+    );
+    let children = document.get::<Array<'_>>(b"K").unwrap();
+    let figure = children.iter::<Dict<'_>>().next().unwrap();
+    assert_eq!(figure.get::<PdfName<'_>>(b"S").unwrap().as_str(), "Figure");
+    let alt = figure.get::<PdfString<'_>>(b"Alt").unwrap();
+    assert_eq!(wathaeq_core::decode_pdf_string(alt.as_bytes()), description);
+    let mcid = figure.get::<usize>(b"K").unwrap();
+    let tree = root.get::<Dict<'_>>(b"ParentTree").unwrap();
+    let nums = tree.get::<Array<'_>>(b"Nums").unwrap();
+    let mut entries = nums.iter::<Object<'_>>();
+    assert_eq!(entries.next().unwrap().into_i32(), Some(key));
+    let Some(Object::Array(parents)) = entries.next() else {
+        panic!("Missing parent array for the picture page");
+    };
+    let owner = parents.iter::<Dict<'_>>().nth(mcid).unwrap();
+    assert_eq!(owner.obj_id(), Some(figure.obj_id().unwrap()));
+
+    // Re-scan the actual marked content to check the MCID and reading order.
     let mut second = reopened.accessibility().unwrap();
     assert!(
         second.findings.is_empty(),
@@ -160,16 +201,9 @@ fn repaired_picture_has_alt_parent_tree_title_and_language() {
     assert_eq!(second.items()[0].description, description);
     second.edit(0, "Figure", "Blue and red squares").unwrap();
     let next = second.repair("Two colours", "en", true).unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&next)
-            .matches("<pdfuaid:part>")
-            .count(),
-        1
-    );
-    let check = EditSession::open(next, limits)
-        .unwrap()
-        .accessibility()
-        .unwrap();
+    let repaired = EditSession::open(next, limits).unwrap();
+    assert_xmp(&repaired, "Two colours", Some("1"));
+    let check = repaired.accessibility().unwrap();
     assert_eq!(check.items()[0].description, "Blue and red squares");
     assert!(!edit.is_dirty());
 }
