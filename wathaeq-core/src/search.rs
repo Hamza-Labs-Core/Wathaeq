@@ -31,11 +31,12 @@ pub struct SearchMatch {
 /// - Latin ligatures such as `ﬁ` -> `fi`
 /// - Eastern Arabic-Indic (`٠-٩`) and Persian (`۰-۹`) digits -> ASCII (`0-9`)
 pub fn normalize_for_search(input: &str) -> (String, Vec<(usize, usize)>) {
-    normalize_for_search_cancellable(input, None).unwrap_or_default()
+    normalize_for_search_cancellable(input, false, None).unwrap_or_default()
 }
 
 fn normalize_for_search_cancellable(
     input: &str,
+    exact: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<(String, Vec<(usize, usize)>)> {
     let mut normalized = String::with_capacity(input.len());
@@ -59,6 +60,13 @@ fn normalize_for_search_cancellable(
         }
 
         let cluster = &input[byte_idx..group_end];
+        if exact {
+            let start = normalized.len();
+            normalized.extend(cluster.nfc());
+            map.resize(normalized.len(), (byte_idx, group_end));
+            i = next;
+            continue;
+        }
         let has_pres = cluster
             .chars()
             .any(|c| matches!(c, '\u{FB00}'..='\u{FB06}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'));
@@ -97,7 +105,10 @@ fn normalize_for_search_cancellable(
 }
 
 /// One space for any spaces and line ends in a row, and where in the original text it all is.
-pub(crate) fn with_single_spaces(text: &str, map: &[(usize, usize)]) -> (String, Vec<(usize, usize)>) {
+pub(crate) fn with_single_spaces(
+    text: &str,
+    map: &[(usize, usize)],
+) -> (String, Vec<(usize, usize)>) {
     let mut out = String::with_capacity(text.len());
     let mut places: Vec<(usize, usize)> = Vec::with_capacity(map.len());
     for (at, ch) in text.char_indices() {
@@ -182,17 +193,73 @@ pub fn find_matches_bounded(
     max_matches: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<(Vec<SearchMatch>, bool)> {
+    find_with_options(
+        page,
+        haystack,
+        query,
+        max_matches,
+        cancel,
+        SearchOptions::default(),
+    )
+}
+
+/// Independent filters for document search.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SearchOptions {
+    /// Require boundaries on both sides.
+    pub whole_words: bool,
+    /// Preserve case, letter variants and marks.
+    pub exact: bool,
+}
+
+/// A bounded single-line excerpt in the original spelling.
+pub fn snippet(text: &str, hit: SearchMatch) -> String {
+    let start = text[..hit.start]
+        .char_indices()
+        .rev()
+        .nth(23)
+        .map_or(0, |(i, _)| i);
+    let end = hit.end
+        + text[hit.end..]
+            .char_indices()
+            .nth(24)
+            .map_or(text.len() - hit.end, |(i, _)| i);
+    let mut excerpt = String::new();
+    if start > 0 {
+        excerpt.push('…');
+    }
+    let mut chars = text[start..end].chars();
+    excerpt.extend(chars.by_ref().take(100));
+    if end < text.len() || chars.next().is_some() {
+        excerpt.push('…');
+    }
+    excerpt.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || unicode_normalization::char::is_combining_mark(c)
+}
+
+/// Bounded and cancellable search with optional filters.
+pub fn find_with_options(
+    page: usize,
+    haystack: &str,
+    query: &str,
+    max_matches: usize,
+    cancel: Option<&AtomicBool>,
+    options: SearchOptions,
+) -> Result<(Vec<SearchMatch>, bool)> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(Error::Cancelled);
     }
-    let needle = normalize_for_search_cancellable(query.trim(), cancel)?;
+    let needle = normalize_for_search_cancellable(query.trim(), options.exact, cancel)?;
     let (needle, _) = with_single_spaces(&needle.0, &needle.1);
     if needle.is_empty() {
         return Ok((Vec::new(), false));
     }
 
     // Words that follow each other can stand on two lines.
-    let whole = normalize_for_search_cancellable(haystack, cancel)?;
+    let whole = normalize_for_search_cancellable(haystack, options.exact, cancel)?;
     let (norm_haystack, offset_map) = with_single_spaces(&whole.0, &whole.1);
     if norm_haystack.len() < needle.len() {
         return Ok((Vec::new(), false));
@@ -216,7 +283,19 @@ pub fn find_matches_bounded(
         if let (Some(&(orig_start, _)), Some(&(_, orig_end))) =
             (offset_map.get(norm_start), offset_map.get(norm_end - 1))
         {
-            if orig_start >= last_orig_end && orig_end > orig_start {
+            let boundaries = !options.whole_words
+                || (!norm_haystack[..norm_start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(word)
+                    && !norm_haystack[norm_end..].chars().next().is_some_and(word));
+            // A literal match cannot split a base from its trailing vowel marks.
+            let complete = !options.exact
+                || (offset_map
+                    .get(norm_end)
+                    .is_none_or(|next| next.0 >= orig_end)
+                    && (norm_start == 0 || offset_map[norm_start - 1].1 <= orig_start));
+            if complete && boundaries && orig_start >= last_orig_end && orig_end > orig_start {
                 if matches.len() >= max_matches {
                     return Ok((matches, true));
                 }
@@ -241,4 +320,70 @@ pub fn find_matches_bounded(
     }
 
     Ok((matches, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hits(text: &str, query: &str, exact: bool, whole_words: bool) -> Vec<SearchMatch> {
+        find_with_options(
+            2,
+            text,
+            query,
+            100,
+            None,
+            SearchOptions { exact, whole_words },
+        )
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn literal_arabic_variants_and_final_marks() {
+        for (text, query, count) in [
+            ("أ إ آ ا", "ا", 4),
+            ("ة ه", "ه", 2),
+            ("ى ي", "ي", 2),
+            ("علم عِلْم علمٌ", "علم", 3),
+            ("Cat cat CAT", "cat", 3),
+        ] {
+            assert_eq!(hits(text, query, false, false).len(), count);
+            let found = hits(text, query, true, false);
+            assert_eq!(found.len(), 1);
+            assert_eq!(&text[found[0].start..found[0].end], query);
+        }
+        assert_eq!(hits("ا\u{654}", "أ", true, true).len(), 1);
+        assert!(hits("علمٌ", "علم", true, false).is_empty());
+    }
+
+    #[test]
+    fn word_edges_use_normalized_neighbors() {
+        for exact in [false, true] {
+            assert_eq!(
+                hits("cat cats bobcat cat_2 (cat) 2cat", "cat", exact, true).len(),
+                2
+            );
+            assert_eq!(
+                hits("بيت، البيت بيتنا وبيت «بيت»", "بيت", exact, true).len(),
+                2
+            );
+        }
+        assert_eq!(hits("بَيْتٌ، بَيْتان", "بيت", false, true).len(), 1);
+        assert!(hits("ß", "s", false, true).is_empty());
+        assert_eq!(hits("one\n two!", "one two", true, true).len(), 1);
+    }
+
+    #[test]
+    fn snippets_preserve_spelling_and_bound_both_sides() {
+        let text = "قبل\n  أَمَل بعد";
+        assert_eq!(
+            snippet(text, hits(text, "امل", false, true)[0]),
+            "قبل أَمَل بعد"
+        );
+        let text = format!("{} Cat {}", "س".repeat(90), "😀".repeat(90));
+        let shown = snippet(&text, hits(&text, "cat", false, true)[0]);
+        assert!(shown.starts_with('…') && shown.ends_with('…') && shown.contains(" Cat "));
+        assert_eq!(shown.chars().count(), 53);
+    }
 }
