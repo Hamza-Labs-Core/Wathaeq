@@ -224,7 +224,7 @@ fn words_in(text: &PageText, info: PageInfo, area: Rect) -> String {
 
 /// Estimate a voice for Arabic and English documents independently of the UI.
 /// Ignore punctuation and digits. Leave other scripts and neutral lines to the reader.
-fn line_language(text: &str) -> &'static str {
+pub(crate) fn line_language(text: &str) -> &'static str {
     use unicode_script::{Script, UnicodeScript};
 
     let mut counts = [0usize; 3];

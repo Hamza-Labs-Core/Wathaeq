@@ -46,7 +46,7 @@ impl Span {
 
     /// The text of the pages in order, each page on lines of its own. `None` when `go_on` said
     /// to stop. With it, whether some text of these pages could not be read.
-    fn text(&self, doc: &Document, go_on: impl Fn() -> bool) -> Option<(String, bool)> {
+    pub(crate) fn text(&self, doc: &Document, go_on: impl Fn() -> bool) -> Option<(String, bool)> {
         let (mut out, mut unread) = (String::new(), false);
         for page in self.pages() {
             if !go_on() {

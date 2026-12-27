@@ -43,6 +43,7 @@ mod selection;
 mod shared;
 mod sign;
 mod smaller;
+mod speech;
 mod tabs;
 mod waiting;
 mod watermark;
@@ -2069,6 +2070,14 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
     ("outline", "Outline", "الفهرس", "", false),
     ("edit-content", "Edit page content", "تحرير محتوى الصفحة", "", false),
+    ("speech-play", "Read aloud", "القراءة بصوت عالٍ", "F8", false),
+    (
+        "speech-stop",
+        "Stop reading aloud",
+        "إيقاف القراءة بصوت عالٍ",
+        "Shift+F8",
+        false,
+    ),
     ("edit-links", "Edit links", "تحرير الروابط", "", false),
     ("add-title", "Add a title", "إضافة عنوان", "", false),
     ("attachments", "Attached files", "الملفات المرفقة", "", false),
@@ -4624,6 +4633,7 @@ fn bind_session(
     bookmarks::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
     read::bind(win, &state);
+    speech::bind(win, &state);
     protect::bind(win, &state, &installing_flag, can_save);
     redact::bind(win, &state, &installing_flag);
     markup::bind(
