@@ -32,6 +32,7 @@ mod markup;
 mod numbering;
 mod paper;
 mod parts;
+mod picture;
 mod places;
 mod protect;
 mod read;
@@ -2021,6 +2022,20 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("zoom-in", "Zoom in", "تكبير العرض", "Ctrl+=", false),
     ("zoom-out", "Zoom out", "تصغير العرض", "Ctrl+-", false),
     ("fit-width", "Fit width", "ملاءمة العرض", "Ctrl+0", false),
+    (
+        "new-blank",
+        "New Blank PDF…",
+        "ملف PDF فارغ جديد…",
+        "Ctrl+N",
+        false,
+    ),
+    (
+        "new-pictures",
+        "New PDF from Pictures…",
+        "ملف PDF جديد من صور…",
+        "",
+        false,
+    ),
     ("open", "Open a file", "فتح ملف", "Ctrl+O", false),
     ("close-tab", "Close this file", "إغلاق هذا الملف", "Ctrl+W", false),
     ("next-tab", "Next open file", "الملف المفتوح التالي", "Ctrl+Tab", false),
@@ -2266,6 +2281,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
+    (
+        "present",
+        "Full screen presentation",
+        "عرض بملء الشاشة",
+        "F5",
+        false,
+    ),
     ("about", "About Wathaeq", "حول وثائق", "", false),
 ];
 
@@ -2334,7 +2356,9 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 14] = [
+const TAB_COMMANDS: [&str; 16] = [
+    "new-blank",
+    "new-pictures",
     "external-tabs",
     "external-windows",
     "open",
@@ -3520,7 +3544,9 @@ fn bind_session(
                 .map(|w| (w.get_single_page_mode(), w.get_current_page()))
                 .unwrap_or((false, 1));
 
-            let visible = if single_mode {
+            let visible = if weak.upgrade().is_some_and(|w| w.get_presenting()) {
+                vec![(cur_page_1based.max(1) as usize - 1).min(total - 1)]
+            } else if single_mode {
                 let idx = (cur_page_1based.max(1) as usize - 1).min(total - 1);
                 s.row_mates(idx)
             } else {
@@ -3564,6 +3590,7 @@ fn bind_session(
         });
     }
 
+    picture::bind(win, &state, export_sink.clone(), &active_exports);
     selection::bind(win, &state, &updater_binding.copying);
 
     // What an update brings back of the selection.
