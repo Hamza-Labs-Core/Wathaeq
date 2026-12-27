@@ -243,6 +243,9 @@ impl TabSet {
     /// otherwise one that keeps the original apart.
     pub fn name_to_save(&self) -> Option<(PathBuf, PathBuf)> {
         let (path, _) = self.showing()?;
+        if self.untitled() {
+            return Some((path.clone(), PathBuf::from(crate::tabs::name(&path))));
+        }
         let saved = self.saved().unwrap_or_else(|| {
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             path.with_file_name(format!("{stem}-edited.pdf"))

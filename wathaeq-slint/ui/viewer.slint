@@ -457,6 +457,7 @@ export component WathaeqViewer inherits Rectangle {
     // The host lets people choose files to open.
     in property <bool> can-open: false;
     callback open-file();
+    callback new-file(bool);
     // Choose files to insert in front of a page, or for the merge list (-1), with a page range.
     callback choose-files(string, int);
     // The host can ask for a name and a folder to save to.
@@ -1344,6 +1345,9 @@ export component WathaeqViewer inherits Rectangle {
     forward-focus: keys;
 
     keys := FocusScope {
+        accessible-role: groupbox;
+        accessible-label: root.doc-title;
+        accessible-description: root.error-text != "" ? root.error-text : root.status;
         width: 100%;
         height: 100%;
         // A press on a page takes the keyboard. It goes when something else opens or the window
@@ -1598,6 +1602,18 @@ export component WathaeqViewer inherits Rectangle {
                         text: root.rtl ? "فتح ملف" : "Open a file";
                         enabled: !root.update-installing;
                         clicked => { root.open-file(); }
+                    }
+                    if root.can-open && root.pages > 0: IconButton {
+                        icon: InsertIcons.blank-page;
+                        text: root.rtl ? "ملف PDF فارغ جديد…" : "New Blank PDF…";
+                        enabled: !root.update-installing;
+                        clicked => { root.new-file(false); }
+                    }
+                    if root.can-open && root.pages > 0: IconButton {
+                        icon: InsertIcons.image;
+                        text: root.rtl ? "ملف PDF جديد من صور…" : "New PDF from Pictures…";
+                        enabled: !root.update-installing;
+                        clicked => { root.new-file(true); }
                     }
                     if root.can-save-as && root.width >= 900px: IconButton {
                         icon: { path: "M9.5 17 H4.5 A1.5 1.5 0 0 1 3 15.5 V4.5 A1.5 1.5 0 0 1 4.5 3 H13 L16.5 6.5 V8.5 M6.5 3 V7 H12 V3 M11.5 17.5 L12 15 L16 11 L18 13 L14 17 Z" };
@@ -2738,15 +2754,15 @@ export component WathaeqViewer inherits Rectangle {
                 property <length> gap: 14px;
                 // The files opened last, when there is room for two of them.
                 property <length> list: RecentFiles.files.length > 0
-                    ? min(self.recent-full, parent.height - 196px - self.gap - 48px) : 0px;
+                    ? min(self.recent-full, parent.height - (root.can-open ? 282px : 196px) - self.gap - 48px) : 0px;
                 property <length> recent-full: 46px + RecentFiles.files.length * 44px;
                 property <bool> listed: self.list >= min(self.recent-full, 134px);
                 property <length> top: max(0px,
-                    (self.height - 196px - (self.listed ? self.gap + self.list : 0px)) / 2);
+                    (self.height - (root.can-open ? 282px : 196px) - (self.listed ? self.gap + self.list : 0px)) / 2);
 
                 if welcome.listed: RecentList {
                     x: (parent.width - self.width) / 2;
-                    y: welcome.top + 196px + welcome.gap;
+                    y: welcome.top + (root.can-open ? 282px : 196px) + welcome.gap;
                     width: min(460px, max(280px, parent.width - 48px));
                     height: welcome.list;
                     enabled: !root.update-installing;
@@ -2754,7 +2770,7 @@ export component WathaeqViewer inherits Rectangle {
 
                 Rectangle {
                     width: min(460px, max(280px, parent.width - 48px));
-                    height: 196px;
+                    height: (root.can-open ? 282px : 196px);
                     x: (parent.width - self.width) / 2;
                     y: welcome.top;
                     border-radius: 10px;
@@ -2785,6 +2801,18 @@ export component WathaeqViewer inherits Rectangle {
                             color: root.ink-secondary;
                             horizontal-alignment: center;
                             wrap: word-wrap;
+                        }
+                        if root.can-open: IconLabelButton {
+                            icon: InsertIcons.blank-page;
+                            label: root.rtl ? "ملف PDF فارغ جديد…" : "New Blank PDF…";
+                            enabled: !root.update-installing;
+                            clicked => { root.new-file(false); }
+                        }
+                        if root.can-open: IconLabelButton {
+                            icon: InsertIcons.image;
+                            label: root.rtl ? "ملف PDF جديد من صور…" : "New PDF from Pictures…";
+                            enabled: !root.update-installing;
+                            clicked => { root.new-file(true); }
                         }
                         Across {
                             spacing: 6px;
