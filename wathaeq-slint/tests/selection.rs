@@ -603,7 +603,12 @@ fn only_pages_with_copied_letters_count() {
 #[test]
 fn a_hundred_pages_are_prepared_after_returning_to_the_window() {
     on_ui_thread(|| {
-        let (ui, _) = window_of(common::sample_book::bytes(false, 100, ""));
+        // The rendering sample uses Identity-H glyph IDs without a ToUnicode map.
+        // Give every page selectable Helvetica text, including the first page.
+        let lines = "(Each line of this page contributes to the selected text.) Tj T* ".repeat(20);
+        let body = format!("BT /F1 10 Tf 30 225 Td 11 TL {lines} ET");
+        let (ui, _) = window_of(cropped(&["Selected words"; 100], "", &body));
+        assert_eq!(ui.get_pages(), 100);
         ui.invoke_select_document();
         let marks = ui.global::<Markup>();
         let start = std::time::Instant::now();
@@ -613,7 +618,17 @@ fn a_hundred_pages_are_prepared_after_returning_to_the_window() {
             start.elapsed().as_micros()
         );
         assert_eq!(marks.get_cards().row_count(), 0);
-        wait_until("all highlights", || marks.get_cards().row_count() == 100);
+        // A batch is published in one step. Report errors or missing pages directly.
+        wait_until("the highlight batch", || {
+            marks.get_cards().row_count() != 0 || !ui.get_error_text().is_empty()
+        });
+        assert_eq!(ui.get_error_text(), "");
+        let cards = marks.get_cards();
+        assert_eq!(cards.row_count(), 100);
+        for (page, card) in cards.iter().enumerate() {
+            assert_eq!(card.page, page as i32);
+            assert!(card.excerpt.contains("Each line"), "page {page}");
+        }
         ui.invoke_organize_undo();
         assert_eq!(marks.get_cards().row_count(), 0);
     });
