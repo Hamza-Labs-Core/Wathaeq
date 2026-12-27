@@ -832,3 +832,58 @@ fn a_large_picture_is_made_smaller_and_keeps_its_ink() {
     let alpha = image.alpha.as_ref().unwrap();
     assert!(alpha.iter().any(|a| *a > 60) && alpha.contains(&0));
 }
+
+#[test]
+fn exchange_keeps_geometry_unicode_and_undo_across_reopen() {
+    use wathaeq_core::marks::exchange::{export, import};
+    let base = simple();
+    let mut source = open(&base);
+    let doc = source.live_document().unwrap();
+    for kind in [
+        MarkKind::Note,
+        MarkKind::Highlight,
+        MarkKind::Underline,
+        MarkKind::StrikeOut,
+    ] {
+        let mut m = mark(&doc, 0, kind, WORD);
+        m.author = "A & \"B\"".into();
+        m.text.push_str("\n<طلب>");
+        source.add_mark(0, m).unwrap();
+    }
+    for fdf in [false, true] {
+        let bytes = export(&source.marks().0, fdf).unwrap();
+        let mut target = open(&base);
+        assert_eq!(import(&mut target, &bytes).unwrap(), 4);
+        assert_eq!(import(&mut target, &bytes).unwrap(), 0);
+        target.undo();
+        assert!(target.marks().0.is_empty());
+        target.redo();
+        let mut saved = open(&target.save_bytes(SaveMode::Incremental).unwrap());
+        assert_eq!(import(&mut saved, &bytes).unwrap(), 0);
+        for (a, b) in source.marks().0.iter().zip(saved.marks().0) {
+            assert_eq!(
+                (&a.kind, &a.text, &a.author, a.color),
+                (&b.kind, &b.text, &b.author, b.color)
+            );
+            assert_eq!(a.quads, b.quads);
+        }
+    }
+}
+
+#[test]
+fn adobe_namespace_and_bad_batches() {
+    use wathaeq_core::marks::exchange::import;
+    let mut target = open(&simple());
+    let xfdf = r#"<xfdf xmlns="http://ns.adobe.com/xfdf/"><annots><text page="0" rect="1,2,21,22" title="ليلى"><contents>A &amp; B</contents><popup/></text></annots></xfdf>"#;
+    for bad in [
+        xfdf.replace("21", "NaN"),
+        xfdf.replace("</annots>", r#"<text page="999" rect="1,2,3,4"/></annots>"#),
+        "<html/>".into(),
+    ] {
+        assert!(import(&mut target, bad.as_bytes()).is_err());
+        assert!(target.marks().0.is_empty());
+    }
+    assert_eq!(import(&mut target, xfdf.as_bytes()).unwrap(), 1);
+    assert_eq!(target.marks().0[0].text, "A & B");
+    assert_eq!(target.marks().0[0].author, "ليلى");
+}

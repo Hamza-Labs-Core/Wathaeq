@@ -2,7 +2,7 @@
 // Highlights, underlines, strikes and notes: the tool bar, the list at the side of the page
 // and their state. A host that embeds the viewer leaves `Markup.available` off and sees none
 // of it.
-import { ListView } from "std-widgets.slint";
+import { ComboBox, ListView } from "std-widgets.slint";
 import { TextEdit } from "text-box.slint";
 import {
     Tokens, Icon, IconShape, IconButton, Tooltip, TooltipState,
@@ -64,6 +64,13 @@ export global Markup {
     // More comments are in the file than the list shows.
     in property <bool> capped;
     // Row of the selected comment, or -1.
+    in-out property <string> search-comments;
+    in-out property <int> filter-kind;
+    in-out property <int> sort-comments;
+    in property <bool> can-share;
+    callback refilter();
+    callback choose-comments(int);
+    callback exchange(int, string);
     in property <int> selected: -1;
     in property <int> version;
     in-out property <string> draft;
@@ -515,6 +522,26 @@ export component CommentsPanel inherits Rectangle {
                     vertical-alignment: center;
                     accessible-role: text;
                 }
+                if Markup.can-share: Across {
+                    IconButton {
+                        icon: AppIcons.import;
+                        text: root.rtl ? "استيراد التعليقات" : "Import comments";
+                        enabled: root.enabled;
+                        clicked => { Markup.choose-comments(0); }
+                    }
+                    IconButton {
+                        icon: AppIcons.export;
+                        text: root.rtl ? "تصدير التعليقات" : "Export comments";
+                        enabled: root.enabled && Markup.cards.length > 0;
+                        clicked => { Markup.choose-comments(1); }
+                    }
+                    IconButton {
+                        icon: AppIcons.save;
+                        text: root.rtl ? "حفظ الملخص" : "Save summary";
+                        enabled: root.enabled && Markup.cards.length > 0;
+                        clicked => { Markup.choose-comments(2); }
+                    }
+                }
                 VerticalLayout {
                     alignment: center;
                     IconButton {
@@ -532,10 +559,42 @@ export component CommentsPanel inherits Rectangle {
         }
         Rectangle { height: 1px; background: Tokens.border-card; }
 
+        VerticalLayout {
+            padding: 5px;
+            spacing: 4px;
+            KeptEdit {
+                place: 51;
+                enabled: root.enabled;
+                horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                text <=> Markup.search-comments;
+                placeholder-text: root.rtl ? "بحث بالنص أو الاسم" : "Find text or author";
+                accessible-label: root.rtl ? "بحث بالنص أو الاسم" : "Find text or author";
+                edited(value) => { Markup.refilter(); }
+            }
+            Across {
+                spacing: 4px;
+                ComboBox {
+                    enabled: root.enabled;
+                    width: (root.width - 14px) / 2;
+                    accessible-label: root.rtl ? "نوع التعليق" : "Comment kind";
+                    model: [root.rtl ? "كل الأنواع" : "All kinds", Markup.kind-name(1, root.rtl), Markup.kind-name(2, root.rtl), Markup.kind-name(3, root.rtl), Markup.kind-name(4, root.rtl), Markup.kind-name(5, root.rtl), Markup.kind-name(6, root.rtl), Markup.kind-name(7, root.rtl)];
+                    current-index <=> Markup.filter-kind;
+                    selected(value) => { Markup.refilter(); }
+                }
+                ComboBox {
+                    enabled: root.enabled;
+                    width: (root.width - 14px) / 2;
+                    accessible-label: root.rtl ? "ترتيب حسب" : "Sort by";
+                    model: [root.rtl ? "الصفحة" : "Page", root.rtl ? "الكاتب" : "Author", root.rtl ? "النوع" : "Kind", root.rtl ? "الأحدث" : "Newest"];
+                    current-index <=> Markup.sort-comments;
+                    selected(value) => { Markup.refilter(); }
+                }
+            }
+        }
         if Markup.cards.length == 0: Text {
             vertical-stretch: 1;
             width: root.width;
-            text: root.rtl
+            text: Markup.search-comments != "" || Markup.filter-kind != 0 ? (root.rtl ? "لا توجد تعليقات مطابقة" : "No matching comments") : root.rtl
                 ? "حدد نصًّا ثم اضغط «تظليل»، أو اختر «ملاحظة» واضغط على الصفحة."
                 : "Select text and press Highlight, or choose Note and click the page.";
             font-size: 12px;

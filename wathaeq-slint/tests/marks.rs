@@ -787,3 +787,35 @@ fn the_arrows_and_home_follow_arabic_text_in_a_note() {
         let _ = ui.hide();
     });
 }
+
+#[test]
+fn filtered_rows_edit_the_right_comment_and_share_only_matches() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _) = window(agreement("en"), "Agreement.pdf", rtl);
+            let m = ui.global::<Markup>();
+            m.set_author("ليلى".into());
+            m.invoke_place_note(0, -1., -1.);
+            m.set_draft("Review <script>".into());
+            m.invoke_commit();
+            m.set_search_comments("@ليلى".into());
+            m.set_filter_kind(4);
+            m.set_sort_comments(1);
+            m.invoke_refilter();
+            assert_eq!(m.get_cards().row_count(), 1);
+            m.invoke_select(0);
+            assert_eq!(m.get_draft(), "Review <script>");
+            let path =
+                std::env::temp_dir().join(format!("wathaeq-{}-{rtl}.html", std::process::id()));
+            m.invoke_exchange(2, path.to_str().unwrap().into());
+            let html = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert!(html.contains(if rtl { "dir=\"rtl\"" } else { "dir=\"ltr\"" }));
+            assert!(html.contains("&lt;script&gt;"));
+            assert_eq!(html.matches("<article>").count(), 1);
+            m.invoke_remove(0);
+            assert_eq!(m.get_cards().row_count(), 0);
+            ui.hide().unwrap();
+        }
+    });
+}

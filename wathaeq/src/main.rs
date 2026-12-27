@@ -30,6 +30,7 @@
 
 mod asking;
 mod attached;
+mod comment_files;
 mod edited_copy;
 mod handoff;
 mod open_files;
@@ -2086,6 +2087,7 @@ fn run() -> ExitCode {
         match made {
             Ok((win, tabs)) => {
                 signing::wire(&win);
+                comment_files::wire(&win);
                 open_files::wire(&win, &tabs);
                 wathaeq_slint::recent::install(&win, &tabs, wathaeq_slint::data_folder());
                 tabs.set_parts_writer(Arc::new(parts::BesideSource::default()));
