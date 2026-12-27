@@ -425,6 +425,9 @@ export component ViewerWindow inherits Window {
     callback select <=> view.select;
     callback select-all <=> view.select-all;
     callback select-far <=> view.select-far;
+    in-out property <bool> speaking <=> view.speaking;
+    in-out property <bool> speech-paused <=> view.speech-paused;
+    callback speech <=> view.speech;
     callback select-document <=> view.select-document;
     // The text of many pages was read for the clipboard.
     callback text-read();
