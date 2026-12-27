@@ -87,7 +87,7 @@ fn aligned_tables_invoices_and_contents_keep_their_rows() {
         ],
         "First section ... Page one\nNext section ... Page two",
         "Next section ... Page two",
-        "one Next",
+        "Page one Page two",
     );
     layout(
         &[
