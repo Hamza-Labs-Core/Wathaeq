@@ -44,6 +44,8 @@ fn zoom_marquee_and_lens_use_the_page_keys_in_both_languages() {
             ui.invoke_run_command("zoom-area".into());
             settle(ui.window());
             let width = tools.get_box_w();
+            move_to(&ui, (at.0 + 24., at.1 + 12.));
+            assert_eq!(tools.get_box_w(), width);
             shifted(&ui, Key::RightArrow);
             assert!(tools.get_box_w() > width);
             key(ui.window(), Key::Return);
@@ -180,11 +182,15 @@ fn moving_a_guide_keeps_the_document_clean_until_a_measurement_is_made() {
         let (x, y) = common::line_at(&ui, "Drawing");
         move_to(&ui, (x, y));
         let start = tools.get_pos_x();
+        move_to(&ui, (x + 12., y));
+        assert!((tools.get_pos_x() - start - 12.).abs() < 1.);
+        assert_eq!(tools.get_count(), 0);
         tools.set_guide_x(start);
         tools.set_guide_y(240.);
         settle(ui.window());
         hold(&ui, (x, y));
         move_to(&ui, (x + 24., y));
+        assert!((tools.get_guide_x() - start - 24.).abs() < 1.);
         let_go(&ui, (x + 24., y));
         assert!((tools.get_guide_x() - start - 24.).abs() < 1.);
         tools.invoke_move_by(1., 0., false, true, 400., 300.);
