@@ -3128,7 +3128,7 @@ impl EditSession {
         self.build_whole()?.finish_compact(self.limits)
     }
 
-    fn build_whole(&self) -> Result<PdfBuilder> {
+    pub(crate) fn build_whole(&self) -> Result<PdfBuilder> {
         let mut builder = PdfBuilder::new();
         let catalog_id = builder.try_alloc_id()?;
         let pages_id = builder.try_alloc_id()?;
@@ -3536,6 +3536,9 @@ impl EditSession {
                 .cloned();
             let id = self.write_properties(&mut builder, catalog_id, info, fields)?;
             builder.set_info_id(Some(id));
+        }
+        if self.current.structural_edit {
+            crate::overlay::contents::refresh(&mut builder, &slot_page_ids)?;
         }
         Ok(builder)
     }
@@ -4124,6 +4127,9 @@ impl EditSession {
                 self.write_properties(&mut builder, root_ref.0, info, fields)?,
                 0,
             ));
+        }
+        if needs_new_pages_tree {
+            crate::overlay::contents::refresh(&mut builder, &page_ids)?;
         }
         change(&mut builder)?;
         for (&id, val) in builder.objects() {
