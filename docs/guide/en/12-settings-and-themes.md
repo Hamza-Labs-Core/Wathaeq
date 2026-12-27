@@ -49,7 +49,7 @@ In the light theme, click **Night paper contrast** in the toolbar to show the pa
 
 ## Side pane
 
-Click **Sidebar** to show or hide it. The tabs are **Page thumbnails**, **Outline**, **Attached files** and **Signatures**.
+Click **Sidebar** to show or hide it. The tabs are **Page thumbnails**, **Outline**, **Attached files**, **Signatures** and **Layers**.
 
 ## Inspector
 

@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: MPL-2.0
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "@maktab-kit/kit.slint";
+import { TickLine } from "across.slint";
+
+export struct LayerEntry {
+    name: string,
+    shown: bool,
+    locked: bool,
+}
+export global Layers {
+    in property <[LayerEntry]> items;
+    callback toggle(int) -> bool;
+}
+
+export component LayersPane inherits VerticalLayout {
+    padding: 8px;
+    spacing: 6px;
+    Text {
+        text: Layers.items.length == 0
+            ? (Tokens.rtl ? "لا توجد طبقات في هذا الملف." : "This PDF has no layers.")
+            : (Tokens.rtl ? "الطبقات المعروضة على الشاشة" : "Layers shown on screen");
+        horizontal-alignment: Tokens.rtl ? right : left;
+        color: Tokens.ink-body;
+        font-size: 12px;
+        wrap: word-wrap;
+        accessible-role: text;
+        accessible-label: self.text;
+    }
+    list := ListView {
+        vertical-stretch: 1;
+        for layer[i] in Layers.items: item := Rectangle {
+            height: 36px;
+            width: list.width - 6px;
+            TickLine {
+                x: 4px;
+                y: (parent.height - self.height) / 2;
+                width: parent.width - 8px;
+                text: (layer.name == "" ? (Tokens.rtl ? "الطبقة " : "Layer ") + (i + 1)
+                    : "\u{2068}" + layer.name + "\u{2069}")
+                    + (layer.locked ? (Tokens.rtl ? " (مقفلة)" : " (locked)") : "");
+                enabled: !layer.locked;
+                checked: layer.shown;
+                toggled => { self.checked = Layers.toggle(i); }
+                reveal => {
+                    if item.y + list.content-y < 0px { list.content-y = -item.y; }
+                    else if item.y + item.height + list.content-y > list.height {
+                        list.content-y = list.height - item.y - item.height;
+                    }
+                }
+            }
+        }
+    }
+}

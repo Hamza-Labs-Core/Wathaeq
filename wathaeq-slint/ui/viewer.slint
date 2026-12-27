@@ -25,6 +25,7 @@ import { LinkKeys, PageLink, ReadAloud } from "read.slint";
 import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { TypeField, Writing } from "writing.slint";
 import { RecentList } from "recent.slint";
+import { LayersPane } from "layers.slint";
 import { AttachmentEntry, AttachedPane } from "attached.slint";
 import { ContentEditor, ContentPanel, Linking, LinkPanel } from "links.slint";
 import { WorkflowTools, WorkflowSheet } from "workflows.slint";
@@ -320,7 +321,7 @@ export component WathaeqViewer inherits Rectangle {
     in-out property <int> current-page: 1;
     in-out property <bool> single-page-mode: false;
     in-out property <bool> sidebar-open: true;
-    in-out property <int> sidebar-tab: 0; // 0=Thumbs, 1=Outline, 2=Attachments, 3=Signatures
+    in-out property <int> sidebar-tab: 0; // 0=Thumbs, 1=Outline, 2=Attachments, 3=Signatures, 4=Layers
     in-out property <bool> security-popover-open: false;
     // True when a host window draws the Maktab title bar above this viewer. The app name,
     // document title, saved state, theme and language toggles then live in that title bar.
@@ -910,7 +911,8 @@ export component WathaeqViewer inherits Rectangle {
                 Bookmarks.add(root.current-page - 1, root.page-offset);
             }
         }
-        else if id == "attachments" { root.sidebar-open = true; root.sidebar-tab = 2; }
+        else if id == "layers" { root.organize-mode = false; root.sidebar-open = true; root.sidebar-tab = 4; }
+        else if id == "attachments" { root.organize-mode = false; root.sidebar-open = true; root.sidebar-tab = 2; }
         else if id == "signatures" { root.sidebar-open = true; root.sidebar-tab = 3; }
         else if id == "reader" { root.organize-mode = false; }
         else if id == "organize" { root.organize(); }
@@ -3007,6 +3009,12 @@ export component WathaeqViewer inherits Rectangle {
                                 checked: root.sidebar-tab == 3;
                                 clicked => { root.sidebar-tab = 3; }
                             }
+                            IconButton {
+                                icon: { path: "M2 6 L10 2 L18 6 L10 10 Z M2 10 L10 14 L18 10 M2 14 L10 18 L18 14" };
+                                text: root.rtl ? "الطبقات" : "Layers";
+                                checked: root.sidebar-tab == 4;
+                                clicked => { root.sidebar-tab = 4; }
+                            }
                         }
                     }
 
@@ -3114,6 +3122,11 @@ export component WathaeqViewer inherits Rectangle {
                         files: root.attachments;
                         jump(page) => { root.travel(page, 0, false); }
                         enabled: !root.update-installing;
+                    }
+
+                    if root.sidebar-tab == 4: LayersPane {
+                        vertical-stretch: 1;
+                        width: root.sidebar-w;
                     }
 
                     // Tab 3: Cryptographic Signatures (never claims verified unless `verified == true`)

@@ -785,3 +785,81 @@ fn page_comments_have_accessible_details_navigation_and_the_same_question() {
         }
     });
 }
+
+#[test]
+fn additions_and_removals_update_the_real_file_list() {
+    use slint::Model;
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let own = Opened::new("changes", rtl, &[], Shelf::default());
+            let path = own.file.with_file_name("بيانات.txt");
+            std::fs::write(&path, b"row one").unwrap();
+            let attachment = own.ui.global::<Attached>();
+            assert!(attachment.get_editable());
+            for comment in [false, true] {
+                own.ui.set_dark(comment);
+                attachment.invoke_add_file(comment, path.to_str().unwrap().into());
+                settle(own.ui.window());
+                let files = own.ui.get_attachments();
+                assert_eq!(files.row_count(), 1);
+                assert_eq!(files.row_data(0).unwrap().page, i32::from(comment));
+                let label = if rtl { "إزالة" } else { "Remove" };
+                let page = match (comment, rtl) {
+                    (false, _) => "",
+                    (true, true) => " · الصفحة 1",
+                    (true, false) => " · Page 1",
+                };
+                own.click(&format!("{label} \u{2068}بيانات.txt\u{2069}{page}"));
+                assert_eq!(own.ui.get_attachments().row_count(), 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn changing_an_ordinary_destination_to_a_script_needs_a_new_answer() {
+    on_ui_thread(|| {
+        let own = Opened::new("renamed", false, &[("list.csv", "ok")], Shelf::default());
+        own.shelf
+            .choice
+            .lock()
+            .unwrap()
+            .replace(own.file.with_file_name("saved.cmd"));
+        own.click(LIST);
+        assert_eq!(own.title(), "Security warning");
+        key(own.ui.window(), Key::Escape);
+        own.finish();
+        assert!(own.shelf.names().is_empty());
+    });
+}
+
+#[test]
+fn keyboard_layer_changes_are_temporary_and_accessible() {
+    use slint::Model;
+    use wathaeq_slint::Layers;
+    on_ui_thread(|| {
+        let bytes = assemble(&[
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [4 0 R] /D << /OFF [4 0 R] >> >> >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] >>".into(),
+            "<< /Type /OCG /Name (Walls) >>".into(),
+        ]);
+        for rtl in [false, true] {
+            let (ui, _) = common::window(bytes.clone(), "layers.pdf", rtl);
+            ui.invoke_run_command("layers".into());
+            let state = || ui.global::<Layers>().get_items().row_data(0).unwrap().shown;
+            for dark in [true, false] {
+                ui.set_dark(dark);
+                settle(ui.window());
+                assert!(!state());
+                common::tick(ui.window(), "\u{2068}Walls\u{2069}");
+                settle(ui.window());
+                assert!(state());
+                key(ui.window(), Key::Space);
+                settle(ui.window());
+                assert!(!state());
+                assert!(!ui.get_dirty());
+            }
+        }
+    });
+}

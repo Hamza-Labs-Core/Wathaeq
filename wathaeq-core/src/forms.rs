@@ -7,6 +7,7 @@
 
 mod calculate;
 pub(crate) mod design;
+pub mod exchange;
 use crate::document::{Document, Rect};
 use crate::error::{Error, Result};
 use crate::limits::Limits;
@@ -2317,6 +2318,17 @@ impl EditSession {
         let gone = || Error::InvalidPdf("that field no longer exists".into());
         let form = read_form(self.form_source(id.source)?.as_ref());
         let field = form.get(id.field).ok_or_else(gone)?;
+        self.prepare_field(id, field, value, font, false)
+    }
+
+    fn prepare_field(
+        &self,
+        id: FieldId,
+        field: &RawField,
+        value: FieldValue,
+        font: &[u8],
+        imported: bool,
+    ) -> Result<std::result::Result<Option<FieldValue>, FieldProblem>> {
         if field.read_only {
             return Ok(Err(FieldProblem::ReadOnly));
         }
@@ -2335,7 +2347,12 @@ impl EditSession {
             return Ok(Ok(None));
         }
         if let FieldValue::Text(t) = &mut value {
-            let (stored, drawn) = match accept(&field.format, t) {
+            let validated = if imported {
+                settled(&field.format, t)
+            } else {
+                accept(&field.format, t)
+            };
+            let (stored, drawn) = match validated {
                 Ok(pair) => pair,
                 Err(problem) => return Ok(Err(problem)),
             };

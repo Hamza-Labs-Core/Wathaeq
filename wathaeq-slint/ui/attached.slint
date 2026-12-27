@@ -3,7 +3,7 @@
 // can run something. They are never opened from here.
 import { ListView, ScrollView } from "std-widgets.slint";
 import {
-    Tokens, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons,
+    Tokens, EditIcons, MailIcons, IconButton, IconLabelButton, StateIcon, StateKind, AppIcons,
 } from "@maktab-kit/kit.slint";
 import { Across } from "across.slint";
 
@@ -30,6 +30,10 @@ export global Attached {
     in property <bool> can-stop: false;
     // The PDF has more files than are listed.
     in property <bool> more: false;
+    in property <bool> editable;
+    callback choose-file(bool);
+    callback add-file(bool, string);
+    callback remove-file(int);
     callback save(int);
     callback save-all();
     callback stop();
@@ -60,6 +64,22 @@ export component AttachedPane inherits VerticalLayout {
     callback jump(int);
     in property <bool> enabled: true;
 
+    if Attached.available && Attached.editable: VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+        IconLabelButton {
+            icon: MailIcons.attach;
+            label: Tokens.rtl ? "إرفاق بالملف" : "Attach to document";
+            enabled: root.enabled && !Attached.busy;
+            clicked => { Attached.choose-file(false); }
+        }
+        IconLabelButton {
+            icon: MailIcons.attach;
+            label: Tokens.rtl ? "إرفاق بتعليق هنا" : "Attach as comment here";
+            enabled: root.enabled && !Attached.busy;
+            clicked => { Attached.choose-file(true); }
+        }
+    }
     if Attached.available && root.files.length > 1: VerticalLayout {
         padding: 8px;
         padding-bottom: 4px;
@@ -152,6 +172,13 @@ export component AttachedPane inherits VerticalLayout {
                     text: (Tokens.rtl ? "انتقل إلى الصفحة " : "Go to page ") + file.page;
                     enabled: root.enabled;
                     clicked => { root.jump(file.page - 1); }
+                }
+                if Attached.editable: IconButton {
+                    icon: EditIcons.delete;
+                    text: (Tokens.rtl ? "إزالة " : "Remove ") + "\u{2068}" + file.name + "\u{2069}"
+                        + (row.location == "" ? "" : " · " + row.location);
+                    enabled: root.enabled && !Attached.busy;
+                    clicked => { Attached.remove-file(i); }
                 }
                 if Attached.available && file.here: IconButton {
                     icon: AppIcons.save;

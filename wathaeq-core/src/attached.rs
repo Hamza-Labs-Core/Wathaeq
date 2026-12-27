@@ -396,6 +396,12 @@ pub(crate) fn stream_of<'a>(filespec: &Dict<'a>) -> Option<Stream<'a>> {
         })
 }
 
+/// Check a proposed output name too, in case the destination changed in the file chooser.
+pub fn attachment_warning(name: &str) -> bool {
+    let file = named(name);
+    file.misleading || file.risk.is_some()
+}
+
 impl Document {
     /// Read the attached file at `index` of [`Document::embedded_files`].
     pub fn attached_file(&self, index: usize, cancel: &AtomicBool) -> Result<AttachedFile> {

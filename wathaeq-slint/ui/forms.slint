@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Filling in form fields: the boxes on the page, their lists and calendar, and the bar.
 import { Choices } from "parts.slint";
-import { ListView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import {
     Tokens, Icon, IconShape, IconButton, IconLabelButton, AppIcons, EditIcons, NavIcons, Field,
 } from "@maktab-kit/kit.slint";
@@ -100,6 +100,10 @@ export global Forms {
     callback pick-day(int);
     callback next-missing();
     callback clear();
+    in property <bool> can-share;
+    callback choose-data(bool);
+    callback exchange(bool, string);
+    in-out property <string> report;
 }
 
 global FormIcons {
@@ -520,6 +524,18 @@ export component FormBar inherits Rectangle {
             enabled: root.enabled;
             clicked => { Forms.next-missing(); }
         }
+        if Forms.available && Forms.can-share: IconButton {
+            icon: AppIcons.import;
+            text: root.rtl ? "استيراد بيانات النموذج" : "Import form data";
+            enabled: root.enabled;
+            clicked => { if Forms.commit() { Forms.choose-data(false); } }
+        }
+        if Forms.available && Forms.can-share: IconButton {
+            icon: AppIcons.export;
+            text: root.rtl ? "تصدير بيانات النموذج" : "Export form data";
+            enabled: root.enabled;
+            clicked => { if Forms.commit() { Forms.choose-data(true); } }
+        }
         if Forms.available: IconButton {
             icon: FormIcons.clear;
             text: root.rtl ? "مسح النموذج" : "Clear form";
@@ -591,6 +607,65 @@ export component FormDesigner inherits VerticalLayout {
             label: tool.current == 6 ? (Tokens.rtl ? "حذف" : "Remove") : tool.current == 5 ? (Tokens.rtl ? "نقل" : "Move") : (Tokens.rtl ? "إضافة" : "Add");
             enabled: root.enabled && name.text != "";
             clicked => { Forms.design(tool.current,name.text,options.text,position.text); }
+        }
+    }
+}
+
+// A rejected field should still be readable when there are many of them.
+export component ImportReport inherits FocusScope {
+    callback closed();
+    function dismiss() { Forms.report = ""; root.closed(); }
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    init => { close-button.focus-button(); }
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape { root.dismiss(); return accept; }
+        if e.text == Key.Tab || e.text == Key.Backtab { close-button.focus-button(); return accept; }
+        if e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.PageUp || e.text == Key.PageDown {
+            let step = e.text == Key.PageUp || e.text == Key.PageDown ? view.height : 36px;
+            view.content-y = clamp(view.content-y + (e.text == Key.UpArrow || e.text == Key.PageUp ? step : -step),
+                min(0px, view.height - view.content-height), 0px);
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        background: #00000066;
+        TouchArea {}
+        Rectangle {
+            width: min(520px, parent.width - 32px);
+            height: min(420px, parent.height - 32px);
+            background: Tokens.popover;
+            border-radius: 10px;
+            border-color: Tokens.border-strong;
+            border-width: 1px;
+            accessible-role: groupbox;
+            accessible-label: Tokens.rtl ? "نتيجة استيراد النموذج" : "Form import results";
+            view := ScrollView {
+                x: 16px;
+                y: 16px;
+                width: parent.width - 32px;
+                height: parent.height - 80px;
+                content-width: self.width;
+                content-height: report-text.preferred-height;
+                report-text := Text {
+                    width: view.width - 16px;
+                    text: Forms.report;
+                    color: Tokens.ink;
+                    font-size: 14px;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                    wrap: char-wrap;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+            }
+            close-button := IconLabelButton {
+                x: Tokens.rtl ? 16px : parent.width - self.width - 16px;
+                y: parent.height - 48px;
+                icon: AppIcons.close;
+                label: Tokens.rtl ? "إغلاق" : "Close";
+                clicked => { root.dismiss(); }
+            }
         }
     }
 }

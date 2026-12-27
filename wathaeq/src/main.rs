@@ -2283,7 +2283,7 @@ fn run() -> ExitCode {
         match made {
             Ok((win, tabs)) => {
                 signing::wire(&win);
-                comment_files::wire(&win);
+                comment_files::wire(&win, &tabs);
                 open_files::wire(&win, &tabs);
                 wathaeq_slint::recent::install(&win, &tabs, wathaeq_slint::data_folder());
                 tabs.set_parts_writer(Arc::new(parts::BesideSource::default()));
@@ -2350,8 +2350,17 @@ fn run() -> ExitCode {
         }
         let cancel = AtomicBool::new(false);
         let page_idx = cli.page.saturating_sub(1);
-        let rendered = match render_checked(&doc, page_idx, cli.scale, RenderOptions::default(), &cancel)
-        {
+        let rendered = match doc
+            .layer_snapshot(wathaeq_core::LayerIntent::Export, &[])
+            .and_then(|snapshot| {
+                render_checked(
+                    snapshot.as_ref().unwrap_or(&doc),
+                    page_idx,
+                    cli.scale,
+                    RenderOptions::default(),
+                    &cancel,
+                )
+            }) {
             Ok(r) => r,
             Err(err) => {
                 tracing::error!(page = page_idx, %err, "failed to render PDF page");

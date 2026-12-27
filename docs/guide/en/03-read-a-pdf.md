@@ -133,10 +133,25 @@ The shield in the toolbar shows what Wathaeq found in the file. Click it for the
 
 Wathaeq never runs the scripts of a PDF.
 
+## Show and hide layers
+
+Press <kbd>Ctrl+K</kbd> and choose **Layers**, or open **Layers** in the sidebar. On a floor plan, for example, you can hide the wiring to see the walls. Use <kbd>Tab</kbd> to reach a layer and <kbd>Space</kbd> to show or hide it. A locked layer stays as the author set it.
+
+The page and thumbnails change immediately. These choices last only in this tab. Printing, text export and image export use the PDF’s own settings for each purpose. Hiding a layer does not remove its contents or protect private information.
+
 ## Attached files and signatures
 
 - **Attached files** lists the files inside the PDF. A warning marks one that may be unsafe. You can save them, as described below.
 - **Signatures** lists the signatures of the file and whether each one was verified.
+
+## Add or remove a file
+
+1. Go to the page where you want a comment. Press <kbd>Ctrl+K</kbd> and choose **Attached files**.
+2. Choose **Attach to document** for the whole PDF or **Attach as comment here** for this page. Choose a file from your computer. A comment appears near the top of the page. You can edit its text in **Comments**.
+3. To remove either kind, choose **Remove** beside its name. Use <kbd>Tab</kbd> and <kbd>Enter</kbd> to operate the buttons. **Undo** reverses the change.
+4. Save the PDF. An incremental save keeps earlier versions, including removed files. Use a compact save to discard earlier versions. A file used by another comment or entry remains in the PDF.
+
+Programs and scripts can run commands when opened. If a warning appears, cancel unless you trust the source. Wathaeq never launches an attachment.
 
 ## Save an attached file
 

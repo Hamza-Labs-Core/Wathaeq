@@ -668,3 +668,39 @@ fn a_field_without_a_look_for_its_state_is_counted() {
         assert_eq!(printed_as(&field), expected, "{field}");
     }
 }
+
+#[test]
+fn layer_usage_is_specific_to_view_print_and_export() {
+    use wathaeq_core::LayerIntent::{Export, Print, View};
+    let settings = "/AS [<< /Event /Print /Category [/Print] >> << /Event /View /Category [/View] >> << /Event /Export /Category [/Export] /OCGs [6 0 R] >>] /Locked [7 0 R]";
+    let usage = "/Usage << /View << /ViewState /OFF >> /Print << /PrintState /ON >> /Export << /ExportState /OFF >> >>";
+    let doc = open(layered(settings, usage));
+    let layers = doc.layers();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].name, "Prices");
+    assert!(!layers[0].visible && layers[1].locked);
+    let snapshot = |intent, overrides: &[(usize, bool)]| {
+        let result = doc.layer_snapshot(intent, overrides).unwrap();
+        result.map_or_else(|| Arc::clone(&doc), Arc::new)
+    };
+    let screen = snapshot(View, &[]);
+    assert!(!screen.layers()[0].visible);
+    // A usage hint must not be re-applied to the rendering configuration.
+    let standalone = open(layered("", "/Usage << /View << /ViewState /ON >> >>"));
+    let hidden = standalone
+        .layer_snapshot(View, &[(0, false)])
+        .unwrap()
+        .unwrap();
+    assert!(!hidden.layers()[0].visible);
+    let toggled = snapshot(View, &[(0, true), (1, false)]);
+    assert!(toggled.layers()[1].visible);
+    let export = snapshot(Export, &[(0, true)]);
+    assert!(!export.layers()[0].visible);
+    let text =
+        wathaeq_core::export_text(&doc, None, wathaeq_core::TextExportFormat::PlainText).unwrap();
+    assert!(text.contains("VISIBLE") && text.contains("OTHER"));
+    assert!(!text.contains("SECRET"));
+    assert!(doc.layer_snapshot(Print, &[(0, false)]).unwrap().is_none());
+    assert!(find(&inside(&printed(&doc)), "SECRET"));
+    assert!(!doc.layers()[0].visible);
+}
