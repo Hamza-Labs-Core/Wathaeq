@@ -58,6 +58,14 @@ jobs:
                 openbox & sleep 2
                 /usr/bin/python3 .github/drag/drag.py "target/release/wathaeq" "$RUNNER_TEMP/drag"' ;;
           esac
+      - name: Drag files onto Wathaeq on native Wayland at double scale
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        timeout-minutes: 5
+        run: |
+          mkdir -p "$RUNNER_TEMP/drag/wayland"
+          exec > >(tee "$RUNNER_TEMP/drag/wayland/log.txt") 2>&1
+          sudo apt-get install -y sway grim wtype dbus python3-pil python3-gi gir1.2-gtk-3.0
+          dbus-run-session -- bash .github/drag/wayland.sh target/release/wathaeq "$RUNNER_TEMP/drag/wayland"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
         with:
@@ -286,7 +294,7 @@ jobs:
       # The same check as in the release, with the Kit of release.yml.
       - name: Every library in the app has its license text
         if: ${{ !cancelled() }}
-        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.45
+        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.46
         with:
           package: wathaeq
           title: Wathaeq

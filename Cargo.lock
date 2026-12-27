@@ -3402,8 +3402,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.45"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.45#5a54ed95b7a400417afc76cfae5c6f2e6564bac0"
+version = "0.9.46"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.46#6bc5afa692b704e1a5be3d3c34e241fddf36c26f"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -3425,14 +3425,15 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "url",
+ "wayland-client",
  "windows-sys 0.61.2",
  "x11rb",
 ]
 
 [[package]]
 name = "maktab-print"
-version = "0.9.45"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.45#5a54ed95b7a400417afc76cfae5c6f2e6564bac0"
+version = "0.9.46"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.46#6bc5afa692b704e1a5be3d3c34e241fddf36c26f"
 dependencies = [
  "hayro",
  "hayro-write",
