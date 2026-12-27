@@ -39,6 +39,14 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// Whether this box lies wholly outside the visible, rotated page.
+    pub fn off_page(&self, info: PageInfo) -> bool {
+        self.x >= info.width
+            || self.y >= info.height
+            || self.x + self.w <= 0.0
+            || self.y + self.h <= 0.0
+    }
+
     /// True if `(px, py)` lies inside this rectangle.
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
@@ -566,11 +574,27 @@ impl Document {
             }
             let remaining = MAX_SEARCH_MATCHES.saturating_sub(count);
             let pt = self.page_text_cancellable(page_idx, cancel)?;
+            // Glyphs are already relative to the rotated intersection of CropBox and
+            // MediaBox. Blank each hidden byte so snippets omit it and highlights
+            // keep their original UTF-8 offsets, including after Arabic letters.
+            let info = self.page_info(page_idx)?;
+            let mut masked = None;
+            for glyph in &pt.glyphs {
+                if glyph.rect.off_page(info) {
+                    let bytes = masked.get_or_insert_with(|| pt.text.as_bytes().to_vec());
+                    bytes[glyph.byte_start..glyph.byte_end].fill(b' ');
+                }
+            }
+            let text = match masked.as_deref() {
+                Some(bytes) => std::str::from_utf8(bytes)
+                    .map_err(|_| Error::InvalidPdf("invalid glyph range".into()))?,
+                None => pt.text.as_str(),
+            };
             let (page_matches, page_capped) =
-                find_with_options(page_idx, &pt.text, query, remaining, Some(cancel), options)?;
+                find_with_options(page_idx, text, query, remaining, Some(cancel), options)?;
             count += page_matches.len();
             if !page_matches.is_empty() {
-                emit(&pt.text, page_matches);
+                emit(text, page_matches);
             }
             if page_capped {
                 capped = true;

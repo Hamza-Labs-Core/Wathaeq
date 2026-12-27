@@ -2074,6 +2074,10 @@ fn unrelated_range_selections_do_not_clear_unapplied_typed_range_dirty_state() {
         pump();
         assert!(!ui.get_has_unresolved_inline_edits());
 
+        // A focused editor with neither edits nor preedit needs no question.
+        click(ui.window(), "Select pages");
+        assert!(ui.get_inline_editor_focused());
+        assert!(!ui.get_inline_edit_dirty());
         ui.invoke_retry_update();
         wait_until(Duration::from_secs(5), || !ui.window().is_visible());
         assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 1);

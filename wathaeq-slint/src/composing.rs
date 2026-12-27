@@ -8,6 +8,16 @@ use i_slint_core::{
 };
 use slint::platform::WindowEvent;
 
+/// Whether moving focus now would discard an unfinished word.
+pub(crate) fn active(window: &slint::Window) -> bool {
+    WindowInner::from_pub(window)
+        .focus_item
+        .borrow()
+        .upgrade()
+        .and_then(|item| item.downcast::<TextInput>())
+        .is_some_and(|field| !field.as_pin_ref().preedit_text().is_empty())
+}
+
 /// Put the word in its field, as if it was finished. The field keeps the keyboard. It tells about
 /// its new text, so nothing of the window may be borrowed.
 pub(crate) fn finish(window: &slint::Window) {

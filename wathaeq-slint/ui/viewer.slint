@@ -2422,7 +2422,8 @@ export component WathaeqViewer inherits Rectangle {
             init => { link-bar.take(); }
             // Another link was chosen while the question was there.
             private property <int> asks: root.link-asks;
-            changed asks => { link-bar.take(); }
+            private property <bool> expanded: false;
+            changed asks => { link-bar.expanded = false; address-view.content-y = 0px; link-bar.take(); }
             FocusScope {
                 focus-on-click: false;
                 focus-on-tab-navigation: false;
@@ -2436,30 +2437,41 @@ export component WathaeqViewer inherits Rectangle {
                     if e.repeat && (e.text == Key.Return || e.text == " ") {
                         return accept;
                     }
+                    if e.text == Key.PageDown || e.text == Key.PageUp {
+                        address-view.content-y = clamp(address-view.content-y
+                            + (e.text == Key.PageUp ? 1 : -1) * address-view.height * 0.8,
+                            min(0px, address-view.height - address-view.content-height), 0px);
+                        return accept;
+                    }
                     return reject;
                 }
-                Across {
+                VerticalLayout {
                     padding: 6px;
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    spacing: 8px;
-                    alignment: space-between;
-                    if root.pending-link-warning: StateIcon {
-                        state: StateKind.warning;
-                        text: root.rtl ? "رابط غير آمن" : "Unsafe link";
-                    }
-                    Text {
-                        horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                        horizontal-stretch: 1;
-                        text: root.link-question;
-                        color: root.ink-primary;
-                        font-size: 12px;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                        overflow: elide;
+                    spacing: 4px;
+                    address-view := ScrollView {
+                        height: min(address-text.preferred-height + 4px, link-bar.expanded ? 180px : 76px);
+                        content-width: self.visible-width;
+                        content-height: address-text.preferred-height;
+                        address-text := Text {
+                            width: max(1px, link-bar.width - 36px);
+                            horizontal-alignment: root.rtl ? right : left;
+                            wrap: char-wrap;
+                            text: root.link-question;
+                            color: root.ink-primary;
+                            font-size: 12px;
+                            font-weight: 500;
+                        }
                     }
                     Across {
                         spacing: 6px;
+                        if root.pending-link-warning: StateIcon {
+                            state: StateKind.warning;
+                            text: root.rtl ? "رابط غير آمن" : "Unsafe link";
+                        }
+                        if address-text.preferred-height > 72px: Button {
+                            text: link-bar.expanded ? (root.rtl ? "عرض أقل" : "Show less") : (root.rtl ? "عرض الكل" : "Show all");
+                            clicked => { link-bar.expanded = !link-bar.expanded; }
+                        }
                         // The answers to a question keep their words.
                         open-link-button := IconLabelButton {
                             icon: InsertIcons.link;

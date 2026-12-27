@@ -609,3 +609,26 @@ fn flatten_refuses_to_drop_a_visible_value_without_a_drawing() {
     ));
     assert!(edit.flattened(false, &false.into(), &mut |_| {}).is_err());
 }
+
+#[test]
+fn dependent_totals_are_saved_and_undone_with_the_input() {
+    let bytes = form("", "", 5, &[
+        r#"<< /Subtype /Widget /FT /Tx /Ff 1 /T (Grand) /Rect [10 20 110 40] /AA << /C << /S /JavaScript /JS (event.value = this.getField("Subtotal").value * (2 + 1);) >> >> >>"#,
+        r#"<< /Subtype /Widget /FT /Tx /Ff 1 /T (Subtotal) /Rect [10 50 110 70] /AA << /C << /S /JavaScript /JS (AFSimple_Calculate("SUM", new Array("A","B"));) >> >> >>"#,
+        "<< /Subtype /Widget /FT /Tx /T (A) /Rect [10 80 110 100] >>",
+        "<< /Subtype /Widget /FT /Tx /T (B) /V (4) /Rect [10 110 110 130] >>",
+        "<< /Subtype /Widget /FT /Tx /T (Custom) /V (old) /Rect [10 140 110 160] /AA << /C << /S /JavaScript /JS (event.value = app.alert(1);) >> >> >>",
+    ]);
+    let mut edit = open(&bytes);
+    assert_eq!(fill(&mut edit, "A", text("2")), Ok(true));
+    assert_eq!(edit.form().review, ["Custom"]);
+    assert_eq!(field(&edit.form().fields, "Grand").text, "18");
+    let saved = edit.save_bytes(SaveMode::Incremental).unwrap();
+    let reopened = open(&saved).form();
+    assert_eq!(field(&reopened.fields, "Grand").text, "18");
+    assert_eq!(field(&reopened.fields, "Subtotal").text, "6");
+    assert_eq!(field(&reopened.fields, "Custom").text, "old");
+    assert!(contains(&saved[bytes.len()..], "/AP"));
+    assert!(edit.undo());
+    assert_eq!(field(&edit.form().fields, "Grand").text, "");
+}

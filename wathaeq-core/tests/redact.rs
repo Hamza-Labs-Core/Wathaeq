@@ -39,6 +39,25 @@ fn one_page(content: &str, resources: &str, extra: &str, more: &[String]) -> Vec
     pdf(&objects)
 }
 
+#[test]
+fn search_sees_only_letters_inside_the_rotated_crop() {
+    for rotation in [0, 90, 180, 270] {
+        let bytes = one_page(
+            "BT /F1 10 Tf 40 150 Td (ABCD) Tj 0 130 Td (Hidden) Tj ET",
+            "",
+            &format!("/CropBox [52 10 500 240] /Rotate {rotation}"),
+            &[],
+        );
+        let doc = Document::open(bytes, Limits::standalone()).unwrap();
+        assert!(doc.search("Hidden").is_empty());
+        assert!(doc.search("ABCD").is_empty());
+        let hits = doc.search("CD");
+        assert_eq!(hits.len(), 1);
+        let page = doc.page_text(0).unwrap();
+        assert_eq!(&page.text[hits[0].start..hits[0].end], "CD");
+    }
+}
+
 /// Courier letters are 0.6 of the size wide, so at size 10 letter `n` starts at 40 + 6n.
 fn letters(from: u16, count: u16, top: f32) -> RedactArea {
     RedactArea {

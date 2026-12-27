@@ -490,6 +490,25 @@ fn links_are_named_reached_and_opened_with_the_keyboard() {
 }
 
 #[test]
+fn a_long_address_can_expand_and_be_cancelled_in_either_language() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _) = common::window(with_annotations(&LINKS, &[]), "Links.pdf", rtl);
+            ui.window().set_size(slint::LogicalSize::new(640., 720.));
+            let address = format!("https://example.com/{}?end=verify", "a".repeat(1600));
+            ui.set_pending_link_url(address.as_str().into());
+            settle(ui.window());
+            click(ui.window(), if rtl { "عرض الكل" } else { "Show all" });
+            settle(ui.window());
+            assert!(find(ui.window(), if rtl { "عرض أقل" } else { "Show less" }).is_some());
+            assert_eq!(ui.get_pending_link_url(), address.as_str());
+            click(ui.window(), if rtl { "إلغاء" } else { "Cancel" });
+            assert!(ui.get_pending_link_url().is_empty());
+        }
+    });
+}
+
+#[test]
 fn holding_enter_on_a_link_is_no_answer_to_the_question() {
     on_ui_thread(|| {
         for text in [SharedString::from(Key::Return), " ".into()] {
