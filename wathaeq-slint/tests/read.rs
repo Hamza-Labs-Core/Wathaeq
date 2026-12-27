@@ -2,6 +2,9 @@
 //! What a screen reader finds on the pages, through the real window.
 mod common;
 
+#[path = "../../vendor/accesskit_winit/src/page_language.rs"]
+mod page_language;
+
 use common::{click, find, key, on_ui_thread, settle, wait_until};
 use i_slint_core::{
     accessibility::{accessible_descendents, AccessibleStringProperty},
@@ -210,6 +213,71 @@ fn a_screen_reader_gets_the_lines_of_a_page_in_reading_order() {
             assert!(all[0].2 < all[1].2 && all[1].2 < all[2].2 && all[2].2 < all[3].2);
         }
     });
+}
+
+#[test]
+fn page_languages_reach_accesskit_in_either_interface_language() {
+    fn collect(item: &ItemRc, lines: &mut Vec<(String, String)>) {
+        for child in accessible_descendents(item) {
+            if child.accessible_role() == AccessibleRole::Text && child.is_visible() {
+                if let Some(id) = child.accessible_string_property(AccessibleStringProperty::Id) {
+                    let mut node = accesskit::Node::new(accesskit::Role::Label);
+                    node.set_author_id(id.to_string());
+                    let label = child
+                        .accessible_string_property(AccessibleStringProperty::Label)
+                        .unwrap_or_default();
+                    node.set_value(label.to_string());
+                    page_language::apply(&mut node);
+                    if let Some(language) = node.language() {
+                        lines.push((node.value().unwrap().to_owned(), language.to_owned()));
+                    }
+                }
+            }
+            collect(&child, lines);
+        }
+    }
+
+    on_ui_thread(|| {
+        let text = ["Annual report", "المجموع النهائي", "123", "Signed"];
+        for (rtl, page) in [(false, "Page 1"), (true, "صفحة 1")] {
+            let (ui, _) = common::window(pdf(&[&text]), "Report.pdf", rtl);
+            settle(ui.window());
+            pages(&ui, page, "Signed");
+            let mut lines = Vec::new();
+            collect(
+                &ItemRc::new_root(WindowInner::from_pub(ui.window()).component()),
+                &mut lines,
+            );
+            assert_eq!(
+                lines,
+                [
+                    (text[0].to_owned(), "en".to_owned()),
+                    (text[1].to_owned(), "ar".to_owned()),
+                    (text[3].to_owned(), "en".to_owned()),
+                ]
+            );
+        }
+    });
+}
+
+#[test]
+fn language_bridge_leaves_other_nodes_alone() {
+    use accesskit::{Node, Role};
+    for (role, id) in [
+        (Role::Button, "wathaeq-line-ar-0-0"),
+        (Role::Label, "other-en"),
+        (Role::Label, "wathaeq-line-xx-0-0"),
+    ] {
+        let mut node = Node::new(role);
+        node.set_author_id(id);
+        page_language::apply(&mut node);
+        assert_eq!(node.language(), None);
+    }
+    let mut node = Node::new(Role::Label);
+    node.set_author_id("wathaeq-line-en-0-0");
+    node.set_language("fr");
+    page_language::apply(&mut node);
+    assert_eq!(node.language(), Some("fr"));
 }
 
 #[test]
