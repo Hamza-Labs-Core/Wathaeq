@@ -1531,7 +1531,7 @@ impl EditSession {
     /// Pages, labels and overlays are exactly those of the base file.
     pub fn pages_untouched(&self) -> bool {
         let c = &self.current;
-        !c.structural_edit
+        c.links.is_empty() && !c.structural_edit
             && c.overlays.is_empty()
             && c.added_bookmarks.is_empty()
             && c.bookmarks.is_none()

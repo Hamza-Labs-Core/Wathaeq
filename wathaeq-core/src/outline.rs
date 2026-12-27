@@ -608,6 +608,7 @@ pub(crate) fn extract_page_links(
     };
     let transform = page.initial_transform(true).to_kurbo();
     let mut links = Vec::new();
+    let mut count = 0;
 
     for annot in annots
         .filter_iter::<Dict<'_>>()
@@ -619,6 +620,8 @@ pub(crate) fn extract_page_links(
         {
             continue;
         }
+        let ordinal = count;
+        count += 1;
         let Some(pdf_rect) = annot.get::<PdfRect>(b"Rect") else {
             continue;
         };
@@ -668,7 +671,11 @@ pub(crate) fn extract_page_links(
             continue;
         };
 
-        links.push(PageLink { rect, target });
+        links.push(PageLink {
+            rect,
+            target,
+            ordinal,
+        });
     }
 
     links

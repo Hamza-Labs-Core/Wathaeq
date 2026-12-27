@@ -28,6 +28,7 @@ mod handwriting;
 mod handwriting;
 pub mod image_io;
 pub mod limits;
+mod links;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
 pub mod logging;
 pub mod marks;

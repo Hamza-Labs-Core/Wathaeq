@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Tokens, Field, IconButton, IconLabelButton, AppIcons, EditIcons, NavIcons } from "@maktab-kit/kit.slint";
+import { ReadLink } from "read.slint";
+import { Across } from "across.slint";
+
+export global Linking {
+    in property <bool> open;
+    in property <int> page;
+    in property <int> index: -1;
+    in property <int> count;
+    in property <ReadLink> chosen;
+    pure callback preview(string) -> ReadLink;
+    out property <ReadLink> frame: self.index < 0 ? self.preview(self.area) : self.chosen;
+    in property <int> focus-request;
+    in property <string> problem;
+    in-out property <string> address;
+    in-out property <string> area;
+    callback choose(int, int);
+    callback region(int, float, float, float, float, bool);
+    callback apply(bool) -> bool;
+    callback close();
+}
+
+component Caption inherits Text {
+    color: Tokens.ink;
+    wrap: word-wrap;
+    font-size: 13px;
+    horizontal-alignment: Tokens.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    accessible-role: text;
+    accessible-label: self.text;
+}
+
+component LinkInput inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> label;
+    callback submit();
+    public function take() { input.focus(); input.select-all(); }
+    height: 32px;
+    border-radius: 4px;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Tokens.focus : Tokens.border-control;
+    background: Tokens.control;
+    input := Field {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        accessible-role: text-input;
+        accessible-label: root.label;
+        accepted => { root.submit(); }
+    }
+}
+
+export component LinkPanel inherits Rectangle {
+    callback done();
+    private property <bool> adding: Linking.index < 0;
+    private property <int> request: Linking.focus-request;
+    changed request => { address.take(); }
+    function finish(remove: bool) {
+        if Linking.apply(remove) { root.done(); }
+    }
+    function leave() { Linking.close(); root.done(); }
+    background: Tokens.popover;
+    border-color: Tokens.border-control;
+    border-width: 1px;
+    border-radius: 8px;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: Tokens.rtl ? "تحرير الروابط" : "Edit links";
+    TouchArea { }
+    FocusScope {
+        focus-on-click: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape { root.leave(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            Across {
+                spacing: 4px;
+                Caption {
+                    horizontal-stretch: 1;
+                    font-weight: 600;
+                    text: (Tokens.rtl ? "صفحة " : "Page ") + (Linking.page + 1) + " · "
+                        + (root.adding ? (Tokens.rtl ? "رابط جديد" : "New link")
+                        : (Tokens.rtl ? "رابط " : "Link ") + (Linking.index + 1)
+                            + (Tokens.rtl ? " من " : " of ") + Linking.count);
+                }
+                IconButton {
+                    icon: EditIcons.new;
+                    text: Tokens.rtl ? "رابط جديد" : "New link";
+                    clicked => { Linking.choose(Linking.page, -1); }
+                }
+                IconButton {
+                    icon: NavIcons.next;
+                    text: Tokens.rtl ? "الرابط التالي" : "Next link";
+                    enabled: Linking.count > 0;
+                    clicked => { Linking.choose(Linking.page, Linking.index + 1 < Linking.count ? Linking.index + 1 : 0); }
+                }
+                IconButton {
+                    icon: AppIcons.close;
+                    text: Tokens.rtl ? "إغلاق" : "Close";
+                    clicked => { root.leave(); }
+                }
+            }
+            dest := Caption {
+                text: Tokens.rtl ? "عنوان ويب أو بريد (mailto:) أو رقم صفحة" : "Web address, mailto: address or page number";
+            }
+            address := LinkInput {
+                text <=> Linking.address;
+                label: dest.text + (Linking.problem == "" ? "" : ". " + Linking.problem);
+                init => { self.take(); }
+                submit => { root.finish(false); }
+            }
+            if root.adding: Caption {
+                text: Tokens.rtl ? "اسحب على الصفحة أو أدخل المسافة من اليسار ثم من الأعلى ثم العرض والارتفاع بالنقاط. اترك الحقل فارغًا للنص المحدد."
+                    : "Drag on the page or enter left, top, width and height in points, separated by spaces. Leave blank for selected text.";
+            }
+            if root.adding: LinkInput {
+                text <=> Linking.area;
+                label: Tokens.rtl ? "المسافة من اليسار ومن الأعلى والعرض والارتفاع" : "Left, top, width and height";
+                submit => { root.finish(false); }
+            }
+            if Linking.problem != "": Caption { text: Linking.problem; color: Tokens.err-ink; }
+            Across {
+                alignment: end;
+                spacing: 8px;
+                if !root.adding: IconLabelButton {
+                    icon: EditIcons.delete;
+                    label: Tokens.rtl ? "إزالة الرابط" : "Remove link";
+                    clicked => { root.finish(true); }
+                }
+                IconLabelButton {
+                    icon: AppIcons.check;
+                    label: root.adding ? (Tokens.rtl ? "إضافة الرابط" : "Add link")
+                        : (Tokens.rtl ? "تغيير الرابط" : "Change link");
+                    primary: true;
+                    clicked => { root.finish(false); }
+                }
+            }
+        }
+    }
+}

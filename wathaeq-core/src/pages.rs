@@ -1611,6 +1611,7 @@ pub(crate) struct DocumentPatch {
     pub(crate) structural_edit: bool,
     /// Highlights, notes and other comments added, changed or deleted.
     pub(crate) marks: Arc<crate::marks::Marks>,
+    pub(crate) links: Arc<std::collections::BTreeMap<u64, crate::links::PageLinks>>,
 }
 
 impl DocumentPatch {
@@ -1750,6 +1751,7 @@ impl EditSession {
                 bookmarks: None,
                 structural_edit: false,
                 marks: Arc::default(),
+                links: Arc::default(),
             },
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -3231,6 +3233,7 @@ impl EditSession {
             }
         }
 
+        self.write_links(&mut builder, slot_page_ids.iter().map(|&id| (id, 0)), None)?;
         // Apply any non-destructive overlay layers (Headers/Footers, Watermarks, Bates) as Form XObjects + OCGs.
         let mut created_ocgs: Vec<CreatedOcg> = Vec::new();
         if !self.current.overlays.is_empty() {
@@ -3614,7 +3617,8 @@ impl EditSession {
                     let raw_page = &base_pdf.pages()[page_idx];
                     let (orig_id, orig_gen) = (planned_pid, planned_gen);
 
-                    let modified = slot.rotation_delta != 0
+                    let modified = self.current.links.contains_key(&slot.slot_id)
+                        || slot.rotation_delta != 0
                         || slot.crop_override.is_some()
                         || needs_new_pages_tree
                         || !self.current.overlays.is_empty();
@@ -3819,6 +3823,7 @@ impl EditSession {
             }
         }
 
+        self.write_links(&mut builder, page_refs.iter().copied(), Some(base_xref))?;
         let mut created_ocgs: Vec<CreatedOcg> = Vec::new();
         if !self.current.overlays.is_empty() {
             apply_overlays_to_builder(
@@ -4168,7 +4173,7 @@ fn copy_base_annots_incremental(
 type ResolvedPdfObj = (Option<(u32, u16)>, PdfVal);
 
 /// Resolve a `PdfVal` that may be an indirect reference from either `builder` or `base_xref`.
-fn resolve_pdf_val(
+pub(crate) fn resolve_pdf_val(
     builder: &PdfBuilder,
     base_xref: Option<&XRef>,
     val: &PdfVal,
