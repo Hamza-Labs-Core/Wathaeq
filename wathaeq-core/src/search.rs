@@ -61,7 +61,6 @@ fn normalize_for_search_cancellable(
 
         let cluster = &input[byte_idx..group_end];
         if exact {
-            let start = normalized.len();
             normalized.extend(cluster.nfc());
             map.resize(normalized.len(), (byte_idx, group_end));
             i = next;
