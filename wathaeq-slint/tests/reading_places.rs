@@ -48,8 +48,9 @@ fn close_reopen_then_restart_with_a_shorter_book() {
         ui.set_zoom(1.5);
         ui.invoke_come_back(6, 120., 0., false);
         settle(ui.window());
+        assert_eq!(ui.get_current_page(), 6);
         let offset = ui.get_page_offset();
-        assert!(offset > 10.);
+        assert!((offset - 120.).abs() < 1.);
         ui.invoke_focus_viewer();
         let control = Key::Control;
         ui.window().dispatch_event(WindowEvent::KeyPressed {
@@ -62,8 +63,16 @@ fn close_reopen_then_restart_with_a_shorter_book() {
         settle(ui.window());
         assert!(tabs.path().is_none());
         let data = fs::read_to_string(folder.0.join("reading-places")).unwrap();
+        assert_eq!(data.split_ascii_whitespace().nth(2), Some("6"));
         assert!(!data.contains("private-title") && !data.contains("%PDF"));
         tabs.open(path.clone());
+        settle(ui.window());
+        // Check both the initial layout and the final viewport report. A stale
+        // report from the empty tab used to replace the saved page with page 1.
+        assert_eq!(ui.get_current_page(), 6);
+        common::wait_until("the restored book to finish layout", || {
+            !ui.get_restoring_place()
+        });
         settle(ui.window());
         assert_eq!((ui.get_current_page(), ui.get_zoom()), (6, 1.5));
         assert!((ui.get_page_offset() - offset).abs() < 1.);
@@ -82,10 +91,18 @@ fn close_reopen_then_restart_with_a_shorter_book() {
         let (ui, tabs, _, _) = tabbed(true);
         tabs.restore(vec![path.clone()], 0);
         settle(ui.window());
+        common::wait_until("the restarted book to finish layout", || {
+            !ui.get_restoring_place()
+        });
+        settle(ui.window());
         assert_eq!((ui.get_current_page(), ui.get_zoom()), (8, -1.));
         tabs.close(0);
         folder.book(3);
         tabs.open(path);
+        settle(ui.window());
+        common::wait_until("the shorter book to finish layout", || {
+            !ui.get_restoring_place()
+        });
         settle(ui.window());
         assert_eq!(ui.get_current_page(), 3);
         assert!(find(ui.window(), "استؤنفت القراءة من الصفحة 3.").is_some());

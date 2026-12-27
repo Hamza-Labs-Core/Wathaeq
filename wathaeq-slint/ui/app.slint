@@ -257,6 +257,7 @@ export component ViewerWindow inherits Window {
     // What an update brings back: how far the view is into the current page (in page points),
     // the sideways position and the selected text as "page from to".
     out property <float> page-offset: view.page-offset;
+    out property <bool> restoring-place: view.restoring-place;
     out property <float> sideways: view.sideways;
     callback selected-range() -> string;
     callback select-range-again(int, int, int);
