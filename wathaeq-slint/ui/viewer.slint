@@ -26,6 +26,7 @@ import { SignFrame, SignPanel, Signing } from "sign.slint";
 import { TypeField, Writing } from "writing.slint";
 import { RecentList } from "recent.slint";
 import { AttachmentEntry, AttachedPane } from "attached.slint";
+import { Linking, LinkPanel } from "links.slint";
 import { ProtectPanel, Protecting } from "protect.slint";
 import { Dropping, DropNote } from "drop.slint";
 import { Waiting, WaitingBar } from "waiting.slint";
@@ -622,6 +623,7 @@ export component WathaeqViewer inherits Rectangle {
     }
     // The comment editor and the name of a title close, and their words are kept.
     changed organize-mode => {
+        if root.organize-mode && Linking.open { Linking.close(); }
         Markup.commit();
         Bookmarks.settle(true);
         if root.organize-mode && Markup.tool == 5 { Markup.tool = 0; }
@@ -633,6 +635,7 @@ export component WathaeqViewer inherits Rectangle {
         root.rtl-changed(root.rtl);
     }
     changed rotation => {
+        if Linking.open { Linking.close(); }
         root.drag-check();
         let typing = Writing.open;
         root.rotate-changed(root.rotation);
@@ -795,6 +798,18 @@ export component WathaeqViewer inherits Rectangle {
         else if id == "sidebar" { root.sidebar-open = !root.sidebar-open; }
         else if id == "thumbnails" { root.sidebar-open = true; root.sidebar-tab = 0; }
         else if id == "outline" { root.sidebar-open = true; root.sidebar-tab = 1; }
+        else if id == "edit-links" {
+            if Bookmarks.available && !root.update-installing && root.pages > 0 {
+                Writing.finish(false);
+                if Writing.open { return; }
+                root.organize-mode = false;
+                Bookmarks.settle(true);
+                Markup.commit();
+                Markup.tool = 0;
+                root.security-popover-open = false;
+                Linking.choose(root.current-page - 1, -1);
+            }
+        }
         else if id == "add-title" {
             if Bookmarks.available && !root.update-installing && root.pages > 0 {
                 root.organize-mode = false;
@@ -988,6 +1003,7 @@ export component WathaeqViewer inherits Rectangle {
         root.from-y = y / 1px / root.scale;
         root.extending = shift && !root.marking;
         root.current-page = page + 1;
+        if Linking.open { root.boxing = true; return; }
         root.boxing = root.marking && Markup.tool != 4 && Markup.tool != 6
             && !Markup.on-text(page, root.from-x, root.from-y);
         root.select(page, root.from-x, root.from-y, root.extending);
@@ -1090,7 +1106,9 @@ export component WathaeqViewer inherits Rectangle {
         let boxed = root.boxing;
         let click = !root.extending && root.near-start();
         root.drag-cancel();
-        if root.marking {
+        if Linking.open {
+            Linking.region(page, root.from-x, root.from-y, x, y, click);
+        } else if root.marking {
             if Markup.tool == 4 {
                 Markup.place-note(page, max(0, x), max(0, y));
             } else if Markup.tool == 6 {
@@ -1172,6 +1190,7 @@ export component WathaeqViewer inherits Rectangle {
 
     // Mark with a tool from the keyboard or the command field.
     function mark(tool: int) {
+        if Linking.open { Linking.close(); }
         if !Markup.available || root.pages == 0 || root.update-installing || root.organize-mode { return; }
         if tool == 4 {
             Markup.place-note(max(0, root.current-page - 1), -1, -1);
@@ -1409,6 +1428,7 @@ export component WathaeqViewer inherits Rectangle {
                     root.security-popover-open = false;
                     return accept;
                 }
+                if Linking.open { Linking.close(); return accept; }
                 if Protecting.open {
                     Protecting.close();
                     return accept;
@@ -2191,7 +2211,7 @@ export component WathaeqViewer inherits Rectangle {
                 width: book.width;
                 height: book.height;
                 enabled: root.held && !root.organize-mode;
-                mouse-cursor: root.marking ? crosshair : default;
+                mouse-cursor: root.marking || Linking.open ? crosshair : default;
                 pointer-event(e) => {
                     if e.kind == PointerEventKind.down {
                         // Another button ends the drag: Slint lets go of the mouse with any of
@@ -2312,6 +2332,16 @@ export component WathaeqViewer inherits Rectangle {
                             border-color: Tokens.focus;
                             visible: !Signing.placed;
                         }
+                        if Linking.open && Linking.page == page-idx && Linking.frame.w > 0 && !root.dragging: Rectangle {
+                            x: Linking.frame.x * root.scale * 1px;
+                            y: Linking.frame.y * root.scale * 1px;
+                            width: Linking.frame.w * root.scale * 1px;
+                            height: Linking.frame.h * root.scale * 1px;
+                            border-width: 2px;
+                            border-color: Tokens.focus;
+                            background: Tokens.focus.with-alpha(0.15);
+                        }
+
                         // The area being marked
                         if root.dragging && root.boxing && root.drag-page == page-idx: Rectangle {
                             x: min(root.from-x, root.to-x()) * root.scale * 1px;
@@ -2320,7 +2350,7 @@ export component WathaeqViewer inherits Rectangle {
                             height: abs(root.to-y() - root.from-y) * root.scale * 1px;
                             border-width: 1px;
                             border-color: Tokens.focus;
-                            background: Markup.tool == 5 ? #00000099 : Markup.colors[Markup.chosen[Markup.tool]].with-alpha(0.4);
+                            background: Linking.open ? Tokens.focus.with-alpha(0.25) : Markup.tool == 5 ? #00000099 : Markup.colors[Markup.chosen[Markup.tool]].with-alpha(0.4);
                         }
 
                         // Pointer interaction for selection & link clicks
@@ -2328,7 +2358,7 @@ export component WathaeqViewer inherits Rectangle {
                             // Turned off by its own press, it leaves the mouse to `follow`. A
                             // finger stays here.
                             enabled: !root.held;
-                            mouse-cursor: root.marking ? crosshair : default;
+                            mouse-cursor: root.marking || Linking.open ? crosshair : default;
                             function go-on() {
                                 root.drag-x = root.sheet-left(page-idx) + self.mouse-x;
                                 root.drag-y = strip.top + root.gap / 2 + self.mouse-y;
@@ -3934,6 +3964,14 @@ export component WathaeqViewer inherits Rectangle {
                         accessible-label: root.partial-text;
                     }
                 }
+            }
+
+            if Linking.open && root.pages > 0 && !root.organize-mode: LinkPanel {
+                x: root.rtl ? 12px : parent.width - self.width - 12px;
+                y: 8px;
+                width: min(408px, parent.width - 24px);
+                height: min(self.preferred-height, parent.height - 16px);
+                done => { keys.focus(); }
             }
 
             if Protecting.open && root.pages > 0: ProtectPanel {

@@ -26,6 +26,7 @@ mod forms;
 mod layout;
 #[cfg(feature = "winit")]
 pub mod leaving;
+mod links;
 mod markup;
 mod numbering;
 mod paper;
@@ -2062,6 +2063,7 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("sidebar", "Sidebar", "الشريط الجانبي", "", false),
     ("thumbnails", "Page thumbnails", "مصغرات الصفحات", "", false),
     ("outline", "Outline", "الفهرس", "", false),
+    ("edit-links", "Edit links", "تحرير الروابط", "", false),
     ("add-title", "Add a title", "إضافة عنوان", "", false),
     ("attachments", "Attached files", "الملفات المرفقة", "", false),
     ("signatures", "Signatures", "التوقيعات", "", false),
@@ -2280,7 +2282,11 @@ pub fn palette_rows(
             return false;
         };
         (organize || !organize_only)
-            && (can_save || !matches!(name, "save" | "save-as" | "password" | "redact" | "add-title"))
+            && (can_save
+                || !matches!(
+                    name,
+                    "save" | "save-as" | "password" | "redact" | "add-title" | "edit-links"
+                ))
             && maktab_kit::commands::matches(query, &[&item.ar, &item.en, &item.keys])
     }));
     out
@@ -3768,6 +3774,7 @@ fn bind_session(
                     layout::show_sizes(w, s);
                     read::refresh(w);
                     w.set_outline(Rc::new(VecModel::from(s.visible_outline())).into());
+                    links::close(w);
                     bookmarks::forget(w, s.document().outline().len());
                     w.set_footer_meta(s.footer_meta(rtl_now).into());
                     w.set_partial_notice(false);
@@ -4465,6 +4472,7 @@ fn bind_session(
     };
     layout::bind(win, &state);
     places::bind(win, &state);
+    links::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     bookmarks::bind(win, &state, &refresh_reader, &installing_flag, can_save);
     numbering::bind(win, &state, &refresh_reader, &installing_flag);
     read::bind(win, &state);

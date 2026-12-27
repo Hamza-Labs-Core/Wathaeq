@@ -175,10 +175,13 @@ const FROM_0_1_36: &[u8] = include_bytes!("data/recovery-1.unsaved");
 /// place for changed titles, which is empty.
 const FROM_0_1_38: &[u8] = include_bytes!("data/recovery-2.unsaved");
 
+/// Version 2 with an empty typed-text option after the mark artwork.
+const BEFORE_LINKS: &[u8] = include_bytes!("data/recovery-3.unsaved");
+
 /// An update must not cost anyone the changes that an older version kept.
 #[test]
 fn copies_of_older_versions_come_back() {
-    for copy in [FROM_0_1_36, FROM_0_1_38] {
+    for copy in [FROM_0_1_36, FROM_0_1_38, BEFORE_LINKS] {
         comes_back(copy);
     }
 }

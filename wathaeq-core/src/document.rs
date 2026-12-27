@@ -52,6 +52,8 @@ pub struct PageLink {
     pub rect: Rect,
     /// Validated destination or blocked action kind.
     pub target: LinkTarget,
+    // Position among all Link dictionaries, including destinations we could not read.
+    pub(crate) ordinal: usize,
 }
 
 /// Decoded document metadata (Debug output is redacted to avoid leaking document titles/authors).

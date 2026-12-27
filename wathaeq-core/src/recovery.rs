@@ -30,7 +30,7 @@ use std::sync::Arc;
 const HEAD: &[u8] = b"wathaeq-unsaved ";
 /// To be raised with every change to what is packed. What is new says since when it is there, in
 /// [`packed!`], and a copy made by the version before is added to `tests/data`.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 packed!(struct PdfBox { x0, y0, x1, y1 });
 packed!(enum PageOrigin {
@@ -80,7 +80,7 @@ packed!(enum OverlayLayer {
 });
 packed!(struct DocumentPatch {
     pages, page_labels, overlays, overlay_slot_targets, added_bookmarks,
-    bookmarks since 2, structural_edit, marks,
+    bookmarks since 2, structural_edit, marks, links since 4,
 });
 packed!(enum ImageColor { 0: Gray {}, 1: Rgb {}, 2: Cmyk {} });
 packed!(struct DecodedImage { width, height, color, pixels, alpha, raw_jpeg });
