@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #![cfg(not(target_arch = "wasm32"))]
-use openssl::{
-    asn1::Asn1Time,
-    bn::BigNum,
-    hash::MessageDigest,
-    pkcs12::Pkcs12,
-    pkey::{PKey, Private},
-    rsa::Rsa,
-    x509::{X509NameBuilder, X509},
-};
+use p12_keystore::{rand, KeyStore, KeyStoreEntry, PrivateKeyChain};
+use pkcs8::{EncodePrivateKey, LineEnding};
+use rsa::{pkcs1::EncodeRsaPrivateKey, pkcs1v15::SigningKey, sha2::Sha256, PrivateKey};
 use std::{
     io::{Cursor, Read},
     sync::atomic::AtomicBool,
@@ -20,26 +14,71 @@ use wathaeq_core::{
     recipients::{recipient_ids, Identity, Recipient},
     Allowed, Document, EditSession, Error, Limits, PageSize,
 };
+use x509_cert::{
+    builder::{self, profile::BuilderProfile, Builder, CertificateBuilder},
+    der::{Encode, EncodePem},
+    ext::{
+        pkix::{KeyUsage, KeyUsages},
+        Extension,
+    },
+    name::Name,
+    serial_number::SerialNumber,
+    spki::SubjectPublicKeyInfoRef,
+    time::Validity,
+    Certificate, SubjectPublicKeyInfo, TbsCertificate,
+};
 use zip::ZipArchive;
 
-fn pair(name: &str, serial: u32) -> (PKey<Private>, X509) {
-    let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-    let mut subject = X509NameBuilder::new().unwrap();
-    subject.append_entry_by_text("CN", name).unwrap();
-    let subject = subject.build();
-    let mut cert = X509::builder().unwrap();
-    cert.set_version(2).unwrap();
-    let serial = BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap();
-    cert.set_serial_number(&serial).unwrap();
-    cert.set_subject_name(&subject).unwrap();
-    cert.set_issuer_name(&subject).unwrap();
-    cert.set_pubkey(&key).unwrap();
-    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    cert.set_not_after(&Asn1Time::days_from_now(7).unwrap())
-        .unwrap();
-    cert.sign(&key, MessageDigest::sha256()).unwrap();
-    (key, cert.build())
+struct SelfSigned(Name);
+
+impl BuilderProfile for SelfSigned {
+    fn get_issuer(&self, subject: &Name) -> Name {
+        subject.clone()
+    }
+
+    fn get_subject(&self) -> Name {
+        self.0.clone()
+    }
+
+    fn build_extensions(
+        &self,
+        _: SubjectPublicKeyInfoRef<'_>,
+        _: SubjectPublicKeyInfoRef<'_>,
+        _: &TbsCertificate,
+    ) -> builder::Result<Vec<Extension>> {
+        Ok(Vec::new())
+    }
+}
+
+fn issue(key: &PrivateKey, name: &str, serial: u32, usage: KeyUsages) -> Certificate {
+    let profile = SelfSigned(format!("CN={name}").parse().unwrap());
+    let validity = Validity::from_now(std::time::Duration::from_secs(604_800)).unwrap();
+    let public = SubjectPublicKeyInfo::from_key(&key.to_public_key()).unwrap();
+    let mut builder =
+        CertificateBuilder::new(profile, SerialNumber::from(serial), validity, public).unwrap();
+    builder.add_extension(KeyUsage(usage.into())).unwrap();
+    builder
+        .build(&SigningKey::<Sha256>::new(key.clone()))
+        .unwrap()
+}
+
+fn pair(name: &str, serial: u32) -> (PrivateKey, Certificate) {
+    let key = PrivateKey::new(&mut rand::rng(), 2048).unwrap();
+    let cert = issue(&key, name, serial, KeyUsages::KeyEncipherment);
+    (key, cert)
+}
+
+fn pfx_bytes(key: &PrivateKey, cert: &Certificate, passphrase: &str) -> Vec<u8> {
+    let mut store = KeyStore::new();
+    let private = key.to_pkcs8_der().unwrap();
+    let identity = PrivateKeyChain::new(
+        rand::random::<[u8; 16]>().to_vec(),
+        p12_keystore::PrivateKey::from_der(private.as_bytes()).unwrap(),
+        [p12_keystore::Certificate::from_der(&cert.to_der().unwrap()).unwrap()],
+    );
+    let alias = cert.tbs_certificate().subject().to_string();
+    store.add_entry(&alias, KeyStoreEntry::PrivateKeyChain(identity));
+    store.writer(passphrase).write().unwrap()
 }
 
 fn sample() -> Vec<u8> {
@@ -53,6 +92,8 @@ fn two_independent_identities_and_a_stranger() {
     let (key_a, a) = pair("First", 1);
     let (key_b, b) = pair("Second", 2);
     let (key_c, c) = pair("Other", 3);
+    let signing_only = issue(&key_c, "Signing", 4, KeyUsages::DigitalSignature);
+    assert!(Recipient::new(&signing_only.to_der().unwrap(), Allowed::default()).is_err());
     let people = [
         Recipient::new(
             &a.to_der().unwrap(),
@@ -62,7 +103,11 @@ fn two_independent_identities_and_a_stranger() {
             },
         )
         .unwrap(),
-        Recipient::new(&b.to_pem().unwrap(), Allowed::default()).unwrap(),
+        Recipient::new(
+            b.to_pem(LineEnding::LF).unwrap().as_bytes(),
+            Allowed::default(),
+        )
+        .unwrap(),
     ];
     assert!(people[0].label().unwrap().contains("First"));
     assert!(edit.save_for_recipients(&[], false).is_err());
@@ -83,8 +128,8 @@ fn two_independent_identities_and_a_stranger() {
     assert!(ids[0].contains("First") && ids[1].contains("Second"));
     let empty = String::new();
     let wrong = Identity::read(
-        &key_c.private_key_to_pem_pkcs8().unwrap(),
-        Some(&c.to_pem().unwrap()),
+        key_c.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes(),
+        Some(c.to_pem(LineEnding::LF).unwrap().as_bytes()),
         &empty,
     )
     .unwrap();
@@ -92,9 +137,15 @@ fn two_independent_identities_and_a_stranger() {
         Document::open_with_identity(bytes.clone(), &wrong, limits),
         Err(Error::CertificateRequired { .. })
     ));
-    let pem = key_a.private_key_to_pem_pkcs8().unwrap();
-    assert!(Identity::read(&pem, Some(&c.to_der().unwrap()), &empty).is_err());
-    let identity = Identity::read(&pem, Some(&a.to_der().unwrap()), &empty).unwrap();
+    let certificate_first = [
+        a.to_pem(LineEnding::CRLF).unwrap().as_bytes(),
+        key_a.to_pkcs1_pem(LineEnding::CRLF).unwrap().as_bytes(),
+    ]
+    .concat();
+    assert!(Identity::read(&certificate_first, None, &empty).is_ok());
+    let pem = key_a.to_pkcs8_pem(LineEnding::LF).unwrap();
+    assert!(Identity::read(pem.as_bytes(), Some(&c.to_der().unwrap()), &empty).is_err());
+    let identity = Identity::read(pem.as_bytes(), Some(&a.to_der().unwrap()), &empty).unwrap();
     let doc = Document::open_with_identity(bytes.clone(), &identity, limits).unwrap();
     assert_eq!(
         doc.page_text(0).unwrap().text,
@@ -106,26 +157,21 @@ fn two_independent_identities_and_a_stranger() {
         archive::check(&doc, &AtomicBool::default()),
         Check::Violations(_)
     ));
-    let passphrase = std::process::id().to_string();
+    let passphrase = rand::random::<u128>().to_string();
     let encrypted_pem = key_a
-        .private_key_to_pem_pkcs8_passphrase(
-            openssl::symm::Cipher::aes_256_cbc(),
-            passphrase.as_bytes(),
-        )
+        .to_pkcs8_encrypted_pem(passphrase.as_bytes(), LineEnding::LF)
         .unwrap();
-    let bundle = [encrypted_pem, a.to_pem().unwrap()].concat();
+    let bundle = [
+        encrypted_pem.as_bytes(),
+        a.to_pem(LineEnding::LF).unwrap().as_bytes(),
+    ]
+    .concat();
     assert!(Identity::read(&bundle, None, &empty).is_err());
     assert!(Identity::read(&bundle, None, &passphrase).is_ok());
     let restricted = EditSession::from_document(doc.into(), bytes.clone());
     assert!(restricted.recovery_bytes(None).is_err());
     assert!(restricted.save_for_recipients(&people, true).is_err());
-    let pfx = Pkcs12::builder()
-        .pkey(&key_b)
-        .cert(&b)
-        .build2(&passphrase)
-        .unwrap()
-        .to_der()
-        .unwrap();
+    let pfx = pfx_bytes(&key_b, &b, &passphrase);
     assert!(Identity::read(&pfx, None, &empty).is_err());
     let identity = Identity::read(&pfx, None, &passphrase).unwrap();
     let doc = Document::open_with_identity(bytes, &identity, limits).unwrap();

@@ -9,137 +9,17 @@ use crate::writer::{write_indirect_object, RealFormat};
 use crate::{Allowed, Document, EditSession, Error, Limits, PdfVal as V, Protection, Result};
 use hayro_syntax::object::{Array, Dict, Name, ObjectIdentifier, String as PdfString};
 use hayro_syntax::reader::{Reader, ReaderContext, ReaderExt};
-use openssl::{
-    asn1::Asn1Time,
-    cms::{CMSOptions, CmsContentInfo},
-    pkcs12::Pkcs12,
-    pkey::{Id, PKey, Private},
-    stack::Stack,
-    symm::Cipher,
-    x509::X509,
-};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
+
+mod credentials;
+pub use credentials::{Identity, Recipient};
 
 const MAX_RECIPIENTS: usize = 256;
 pub const MAX_IDENTITY_BYTES: usize = 4 * 1024 * 1024;
 
 fn invalid() -> Error {
     Error::EncryptionUnsupported("invalid or unsupported recipient certificate or identity".into())
-}
-
-fn certificate(bytes: &[u8]) -> Result<X509> {
-    if bytes.len() > MAX_IDENTITY_BYTES {
-        return Err(invalid());
-    }
-    X509::from_der(bytes)
-        .or_else(|_| X509::from_pem(bytes))
-        .map_err(|_| invalid())
-}
-
-/// A verified key type and the separate permission mask for this recipient.
-/// The caller must confirm the identity and fingerprint with its owner.
-#[derive(Clone)]
-pub struct Recipient {
-    cert: X509,
-    pub allowed: Allowed,
-}
-
-impl Recipient {
-    pub fn new(bytes: &[u8], allowed: Allowed) -> Result<Self> {
-        let cert = certificate(bytes)?;
-        let key = cert.public_key().map_err(|_| invalid())?;
-        let now = Asn1Time::days_from_now(0).map_err(|_| invalid())?;
-        if key.id() != Id::RSA
-            || key.bits() < 2048
-            || cert
-                .key_usage()
-                .is_some_and(|u| !u.contains(openssl::x509::X509KeyUsage::KEY_ENCIPHERMENT))
-            || cert.not_before() > now.as_ref()
-            || cert.not_after() < now.as_ref()
-        {
-            return Err(invalid());
-        }
-        Ok(Self { cert, allowed })
-    }
-
-    pub fn label(&self) -> Result<String> {
-        let mut parts: Vec<_> = self
-            .cert
-            .subject_name()
-            .entries()
-            .take(12)
-            .filter_map(|e| e.data().to_string().ok())
-            .collect();
-        if let Some(names) = self.cert.subject_alt_names() {
-            parts.extend(
-                names
-                    .iter()
-                    .filter_map(|n| n.email())
-                    .take(4)
-                    .map(str::to_owned),
-            );
-        }
-        let label: String = parts
-            .join(", ")
-            .chars()
-            .filter(|c| c.is_alphanumeric() || " @,.-_+".contains(*c))
-            .take(200)
-            .collect();
-        let hash = self
-            .cert
-            .digest(openssl::hash::MessageDigest::sha256())
-            .map_err(|_| invalid())?;
-        let fingerprint: String = hash.iter().map(|b| format!("{b:02X}")).collect();
-        Ok(format!("{label}\nSHA-256 {fingerprint}"))
-    }
-
-    fn envelope(&self, seed: &[u8]) -> Result<Vec<u8>> {
-        let mut payload = Zeroizing::new(seed.to_vec());
-        // Bit 2 permits changing security. Do not grant it to a restricted recipient.
-        let permissions = self.allowed.bits()
-            | if self.allowed == Allowed::default() {
-                2
-            } else {
-                0
-            };
-        payload.extend(permissions.to_be_bytes());
-        let mut certs = Stack::new().map_err(|_| invalid())?;
-        certs.push(self.cert.clone()).map_err(|_| invalid())?;
-        CmsContentInfo::encrypt(&certs, &payload, Cipher::aes_256_cbc(), CMSOptions::BINARY)
-            .and_then(|cms| cms.to_der())
-            .map_err(|_| invalid())
-    }
-}
-
-pub struct Identity {
-    cert: X509,
-    key: PKey<Private>,
-}
-
-impl Identity {
-    /// PKCS#12, or a PEM key with a certificate in the same file or supplied separately.
-    pub fn read(data: &[u8], separate_cert: Option<&[u8]>, passphrase: &str) -> Result<Self> {
-        if data.len() > MAX_IDENTITY_BYTES || passphrase.contains('\0') {
-            return Err(invalid());
-        }
-        let (key, cert) = if let Ok(container) = Pkcs12::from_der(data) {
-            let parsed = container.parse2(passphrase).map_err(|_| invalid())?;
-            (
-                parsed.pkey.ok_or_else(invalid)?,
-                parsed.cert.ok_or_else(invalid)?,
-            )
-        } else {
-            let key = PKey::private_key_from_pem_passphrase(data, passphrase.as_bytes())
-                .map_err(|_| invalid())?;
-            (key, certificate(separate_cert.unwrap_or(data))?)
-        };
-        let public = cert.public_key().map_err(|_| invalid())?;
-        if !key.public_eq(&public) {
-            return Err(invalid());
-        }
-        Ok(Self { key, cert })
-    }
 }
 
 fn file_key(seed: &[u8], envelopes: &[Vec<u8>]) -> [u8; 32] {
@@ -165,12 +45,7 @@ impl EditSession {
         let mut seen = std::collections::HashSet::new();
         let mut envelopes = Vec::new();
         for person in people {
-            let der = person
-                .cert
-                .public_key()
-                .and_then(|k| k.public_key_to_der())
-                .map_err(|_| invalid())?;
-            if !seen.insert(der) {
+            if !seen.insert(&person.public) {
                 return Err(invalid());
             }
             envelopes.push(person.envelope(&seed[..])?);
@@ -278,10 +153,7 @@ pub fn recipient_ids(data: &[u8], limits: Limits) -> Option<Vec<String>> {
         array
             .iter::<PdfString<'_>>()
             .take(MAX_RECIPIENTS)
-            .map(|s| {
-                crate::signature::certificate::recipient_id(s.as_bytes())
-                    .unwrap_or_else(|| "—".into())
-            })
+            .map(|s| credentials::recipient_id(s.as_bytes()).unwrap_or_else(|| "—".into()))
             .collect(),
     )
 }
@@ -322,12 +194,7 @@ impl Document {
         }
         let payload = envelopes
             .iter()
-            .find_map(|cms| {
-                CmsContentInfo::from_der(cms)
-                    .and_then(|c| c.decrypt(&identity.key, &identity.cert))
-                    .ok()
-                    .map(Zeroizing::new)
-            })
+            .find_map(|cms| identity.open_envelope(cms))
             .ok_or_else(refused)?;
         if payload.len() != 24 {
             return Err(refused());

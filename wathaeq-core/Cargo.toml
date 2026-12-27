@@ -35,7 +35,11 @@ unicode-normalization.workspace = true
 url.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-openssl = { version = "0.10.83", features = ["vendored"] }
+cms = { version = "0.3.0-rc.2", features = ["builder"] }
+p12-keystore = "0.4.4"
+pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+x509-cert = "0.3.2"
 getrandom.workspace = true
 chrono.workspace = true
 ring = "0.17"
@@ -46,6 +50,8 @@ tracing-subscriber = { workspace = true, optional = true }
 tracing-appender = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+pkcs8 = { version = "0.11", features = ["getrandom"] }
+x509-cert = { version = "0.3.2", features = ["builder"] }
 tempfile = "3"
 
 [dev-dependencies]
