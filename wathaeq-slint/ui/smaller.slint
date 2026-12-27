@@ -12,6 +12,9 @@ export global Shrinking {
     // From 0 to 1.
     in property <float> done;
     callback start();
+    callback recognize(int);
+    in property <bool> recognizing;
+    in-out property <int> want-ocr;
     callback flatten();
     in property <bool> flattening;
     in-out property <int> want-flat;
@@ -84,7 +87,7 @@ export component ShrinkingPanel inherits VerticalLayout {
             clicked => { Shrinking.start(); }
         }
     }
-    if Shrinking.busy && !Shrinking.flattening: Across {
+    if Shrinking.busy && !Shrinking.flattening && !Shrinking.recognizing: Across {
         spacing: 6px;
         VerticalLayout {
             horizontal-stretch: 1;
@@ -105,6 +108,73 @@ export component ShrinkingPanel inherits VerticalLayout {
                     background: Tokens.accent;
                 }
             }
+        }
+        IconButton {
+            icon: AppIcons.close;
+            text: Tokens.rtl ? "إيقاف" : "Stop";
+            clicked => { Shrinking.cancel(); }
+        }
+    }
+    Rectangle { height: 1px; background: Tokens.border-card; }
+}
+
+export component RecognitionPanel inherits VerticalLayout {
+    in property <bool> enabled: true;
+    callback reveal();
+    private property <int> wanted: Shrinking.want-ocr;
+    function take() {
+        if self.wanted != 0 {
+            Shrinking.want-ocr = 0;
+            self.reveal();
+            make.focus-button();
+        }
+    }
+    changed wanted => { self.take(); }
+    init => { self.take(); }
+
+    spacing: 8px;
+    accessible-role: groupbox;
+    accessible-label: heading.text;
+    heading := Words {
+        font-weight: 600;
+        text: Tokens.rtl ? "التعرّف على النص في الصفحات الممسوحة (OCR)" : "Recognize text in scanned pages (OCR)";
+    }
+    Words {
+        text: Tokens.rtl ? "على جهازك فقط. افتح النسخة الجديدة للبحث وتحقّق من النتائج. لا تحتفظ النسخة بصلاحية التوقيع الرقمي." : "On this device only. Open the new copy to search and check the results. Digital signatures lose validity.";
+    }
+    Across {
+        alignment: start;
+        make := IconLabelButton {
+            icon: { path: "M3 7 V3 H7 M13 3 H17 V7 M17 13 V17 H13 M7 17 H3 V13 M6 8 H14 M6 12 H14" };
+            enabled: root.enabled && !Shrinking.busy;
+            label: Tokens.rtl ? "تعرّف على الصفحة الحالية" : "Recognize current page";
+            clicked => { Shrinking.recognize(0); }
+        }
+    }
+    Across {
+        alignment: start;
+        IconLabelButton {
+            icon: { path: "M3 7 V3 H7 M13 3 H17 V7 M17 13 V17 H13 M7 17 H3 V13 M6 8 H14 M6 12 H14" };
+            enabled: root.enabled && !Shrinking.busy;
+            label: Tokens.rtl ? "تعرّف على الصفحات المحددة" : "Recognize selected pages";
+            clicked => { Shrinking.recognize(1); }
+        }
+    }
+    Across {
+        alignment: start;
+        IconLabelButton {
+            icon: { path: "M3 7 V3 H7 M13 3 H17 V7 M17 13 V17 H13 M7 17 H3 V13 M6 8 H14 M6 12 H14" };
+            enabled: root.enabled && !Shrinking.busy;
+            label: Tokens.rtl ? "تعرّف على كل الصفحات" : "Recognize all pages";
+            clicked => { Shrinking.recognize(2); }
+        }
+    }
+    if Shrinking.busy && Shrinking.recognizing: Across {
+        Words {
+            accessible-role: progress-indicator;
+            accessible-label: heading.text;
+            accessible-value: Math.round(Shrinking.done * 100) + "%";
+            text: (Tokens.rtl ? "جارٍ التعرّف " : "Recognizing ") + Math.round(Shrinking.done * 100) + "%";
         }
         IconButton {
             icon: AppIcons.close;

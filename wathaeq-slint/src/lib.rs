@@ -1606,6 +1606,19 @@ impl Session {
         }
         // Only pages that were searched are asked, so nothing is read here.
         let known = AtomicBool::new(true);
+        if self.matches.is_empty()
+            && (0..self.doc.page_count()).any(|page| {
+                self.doc
+                    .page_text_cancellable(page, &known)
+                    .is_ok_and(wathaeq_render::ocr::scanned)
+            })
+        {
+            found.push_str(if rtl {
+                " · صفحات ممسوحة. اختر التعرّف على النص من الأوامر"
+            } else {
+                " · Scanned pages. Try Recognize text in scanned pages (OCR) in commands"
+            });
+        }
         let unread = (0..self.doc.page_count()).any(|page| {
             let text = self.doc.page_text_cancellable(page, &known);
             text.is_ok_and(|t| t.unknown_letters || t.truncated)
@@ -2212,6 +2225,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     (
+        "ocr",
+        "Recognize text in scanned pages (OCR)",
+        "التعرّف على النص في الصفحات الممسوحة (OCR)",
+        "",
+        false,
+    ),
+    (
         "flatten",
         "Flatten comments and forms",
         "تثبيت التعليقات وحقول النماذج",
@@ -2364,7 +2384,7 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 16] = [
+const TAB_COMMANDS: [&str; 17] = [
     "new-blank",
     "new-pictures",
     "external-tabs",
@@ -2378,6 +2398,7 @@ const TAB_COMMANDS: [&str; 16] = [
     "split",
     "sanitize",
     "smaller",
+    "ocr",
     "flatten",
     "redact",
     "compare",

@@ -21,6 +21,7 @@ pub(crate) mod form_text;
 #[path = "overlay/no_text.rs"]
 pub(crate) mod form_text;
 pub(crate) mod wrap;
+pub mod recognized;
 
 use self::form_text::{can_write, TextFont};
 use crate::document::Document;

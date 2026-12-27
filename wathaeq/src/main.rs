@@ -81,9 +81,10 @@ const APP: &str = "Wathaeq · وثائق";
 const USAGE: &str = "Usage:
   wathaeq [--lang=ar|en] [--password <pw>] [file.pdf]
   wathaeq [--lang=ar|en] [--password <pw>] --render-png out.png [--page 1] [--scale 2.0] <file.pdf>
-  wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose> [options]";
+  wathaeq <ocr|rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose> [options]";
 
 const SUBCOMMANDS: &[&str] = &[
+    "ocr",
     "rotate",
     "extract",
     "delete",
@@ -805,6 +806,7 @@ fn parse_label_style(val: &str) -> Result<Option<PageLabelStyle>, String> {
 
 fn allowed_flags_for(subcmd: &str) -> &'static [&'static str] {
     match subcmd {
+        "ocr" => &["-o", "--password", "--pages", "--allow-decrypt"],
         "rotate" => &["-o", "--password", "--pages", "--deg", "--incremental", "--compact", "--allow-decrypt"],
         "extract" => &["-o", "--password", "--pages", "--allow-decrypt"],
         "delete" => &["-o", "--password", "--pages", "--incremental", "--compact", "--allow-decrypt"],
@@ -1220,6 +1222,31 @@ fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
     };
 
     match subcmd {
+        "ocr" => {
+            let inp = require_single_input(subcmd, &inputs)?;
+            check_output_not_input(&inputs, &out_path)?;
+            let bytes = read_bounded(inp, limits.max_input_bytes).map_err(|e| e.to_string())?;
+            let session = EditSession::open_with_password(bytes, &password, limits)
+                .map_err(|e| e.to_string())?;
+            let pages = match &pages_spec {
+                Some(s) => {
+                    parse_page_selection(s, session.page_count()).map_err(|e| e.to_string())?
+                }
+                None => (0..session.page_count()).collect(),
+            };
+            check_doc_rewrite_allowed(session.base_document(), allow_decrypt)?;
+            let (copy, count) = wathaeq_render::ocr::searchable(
+                &session,
+                &pages,
+                allow_decrypt,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or("No scanned text recognized")?;
+            write_pdf_safely(&inputs, &out_path, &noted(copy))?;
+            Ok(format!("Recognized text on {count} scanned page(s)"))
+        }
         "rotate" => {
             let inp = require_single_input(subcmd, &inputs)?;
             check_output_not_input(&inputs, &out_path)?;

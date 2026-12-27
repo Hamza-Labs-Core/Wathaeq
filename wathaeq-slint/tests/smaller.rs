@@ -369,3 +369,31 @@ fn flatten_waits_for_confirmation_in_both_languages() {
         }
     });
 }
+
+#[test]
+fn recognition_waits_for_confirmation_in_both_languages() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let bytes = report(rtl);
+            let (ui, _tabs, shelf, _folder) =
+                window(if rtl { "flat-ar" } else { "flat" }, rtl, &bytes, false);
+            ui.invoke_run_command("ocr".into());
+            settle(ui.window());
+            assert!(find(
+                ui.window(),
+                if rtl {
+                    "تعرّف على الصفحة الحالية"
+                } else {
+                    "Recognize current page"
+                }
+            )
+            .is_some());
+            assert!(shelf.made.lock().unwrap().is_empty());
+            key(ui.window(), Key::Return);
+            finish(&ui);
+            assert!(shelf.made.lock().unwrap().is_empty());
+            assert!(!ui.get_status().is_empty());
+            ui.hide().unwrap();
+        }
+    });
+}
