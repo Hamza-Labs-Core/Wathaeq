@@ -473,6 +473,10 @@ export component ViewerWindow inherits Window {
     callback organize-merge-move <=> view.organize-merge-move;
     callback organize-merge-remove <=> view.organize-merge-remove;
     callback organize-merge-apply <=> view.organize-merge-apply;
+    callback picture <=> view.picture;
+    in property <bool> picture-busy <=> view.picture-busy;
+    in property <bool> can-copy-picture <=> view.can-copy-picture;
+    in property <bool> can-save-picture <=> view.can-save-picture;
     callback organize-crop-margins <=> view.organize-crop-margins;
     callback organize-crop-rect <=> view.organize-crop-rect;
     callback organize-set-labels <=> view.organize-set-labels;

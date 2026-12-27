@@ -32,6 +32,7 @@ mod markup;
 mod numbering;
 mod paper;
 mod parts;
+mod picture;
 mod places;
 mod protect;
 mod read;
@@ -3555,6 +3556,7 @@ fn bind_session(
         });
     }
 
+    picture::bind(win, &state, export_sink.clone(), &active_exports);
     selection::bind(win, &state, &updater_binding.copying);
 
     // What an update brings back of the selection.
