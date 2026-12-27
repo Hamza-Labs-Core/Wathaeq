@@ -27,11 +27,11 @@ permissions:
 jobs:
   release:
     # kit-ref must name the same Maktab-Kit ref as `uses:`.
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.44
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.45
     permissions:
       contents: write
     with:
-      kit-ref: v0.9.44
+      kit-ref: v0.9.45
       app-name: Wathaeq
       app-name-ar: وثائق
       package: wathaeq
