@@ -28,6 +28,10 @@ pub trait PartsWriter: Send + Sync {
     fn redacted(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf>;
     /// Write a copy of `source` that takes less room as one new file, and tell which.
     fn smaller(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf>;
+    /// Save fixed appearances in a new file without replacing any existing file.
+    fn flattened(&self, _source: &Path, _bytes: &[u8]) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     /// Make a new empty folder for the parts of `source`.
     fn folder(&self, source: &Path) -> std::io::Result<PathBuf>;
     /// Write one part in that folder.

@@ -210,7 +210,7 @@ fn looked_at(doc: &Document, page: usize, cancel: &AtomicBool) -> Result<Option<
 }
 
 /// Take out signatures, which cover bytes that the copy does not have. What they look like stays.
-fn unsign(builder: &mut PdfBuilder) {
+pub(crate) fn unsign(builder: &mut PdfBuilder) {
     let signs = |val: &PdfVal| val.dict_get(b"ByteRange").is_some();
     let signatures: HashSet<u32> = builder
         .objects()

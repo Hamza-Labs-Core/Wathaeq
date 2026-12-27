@@ -12,6 +12,9 @@ export global Shrinking {
     // From 0 to 1.
     in property <float> done;
     callback start();
+    callback flatten();
+    in property <bool> flattening;
+    in-out property <int> want-flat;
     callback cancel();
     // Goes up to show and focus the button.
     in-out property <int> wanted;
@@ -81,7 +84,7 @@ export component ShrinkingPanel inherits VerticalLayout {
             clicked => { Shrinking.start(); }
         }
     }
-    if Shrinking.busy: Across {
+    if Shrinking.busy && !Shrinking.flattening: Across {
         spacing: 6px;
         VerticalLayout {
             horizontal-stretch: 1;
@@ -102,6 +105,53 @@ export component ShrinkingPanel inherits VerticalLayout {
                     background: Tokens.accent;
                 }
             }
+        }
+        IconButton {
+            icon: AppIcons.close;
+            text: Tokens.rtl ? "إيقاف" : "Stop";
+            clicked => { Shrinking.cancel(); }
+        }
+    }
+    Rectangle { height: 1px; background: Tokens.border-card; }
+}
+
+export component FlattenPanel inherits VerticalLayout {
+    in property <bool> enabled: true;
+    callback reveal();
+    private property <int> wanted: Shrinking.want-flat;
+    function take() {
+        if self.wanted != 0 {
+            Shrinking.want-flat = 0;
+            self.reveal();
+            make.focus-button();
+        }
+    }
+    changed wanted => { self.take(); }
+    init => { self.take(); }
+
+    spacing: 12px;
+    Words {
+        font-weight: 600;
+        text: Tokens.rtl ? "تثبيت التعليقات وحقول النماذج" : "Flatten comments and forms";
+    }
+    warning := Words {
+        text: Tokens.rtl
+            ? "في الملف الجديد تصبح التعليقات والتوقيعات والحقول جزءًا ثابتًا من الصفحة. تفقد النسخة نصوص الملاحظات المنبثقة والردود وصلاحية التوقيعات الرقمية. يبقى الأصل كما هو."
+            : "In the new file, comments, signatures and fields become fixed page content. Pop-up text, replies and digital signature validity are lost. The original stays editable.";
+    }
+    Across {
+        alignment: start;
+        make := IconLabelButton {
+            icon: { path: "M2 6 L10 2 L18 6 L10 10 Z M2 10 L10 14 L18 10 M2 14 L10 18 L18 14" };
+            enabled: root.enabled && !Shrinking.busy;
+            label: Tokens.rtl ? "إنشاء نسخة ثابتة" : "Make a Flattened Copy";
+            tooltip: warning.text;
+            clicked => { Shrinking.flatten(); }
+        }
+    }
+    if Shrinking.busy && Shrinking.flattening: Across {
+        Words {
+            text: (Tokens.rtl ? "إنشاء النسخة الثابتة " : "Flattening ") + Math.round(Shrinking.done * 100) + "%";
         }
         IconButton {
             icon: AppIcons.close;

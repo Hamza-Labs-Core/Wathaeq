@@ -34,6 +34,10 @@ impl PartsWriter for Shelf {
     fn redacted(&self, _: &Path, _: &[u8]) -> std::io::Result<PathBuf> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+    fn flattened(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        self.made.lock().unwrap().push(bytes.into());
+        Ok(source.with_file_name("report-flat.pdf"))
+    }
     fn smaller(&self, source: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
         if self.full {
             return Err(std::io::ErrorKind::StorageFull.into());
@@ -327,7 +331,41 @@ fn screenshots() {
                 paper.set_choice(if dark { 1 } else { -1 });
                 picture(&ui, &dir.join(format!("retina-{lang}-smaller-{theme}.png")));
             }
+            ui.invoke_run_command("flatten".into());
+            settle(ui.window());
+            for (theme, dark) in [("dark", true), ("light", false)] {
+                ui.set_dark(dark);
+                paper.set_choice(if dark { 1 } else { -1 });
+                picture(&ui, &dir.join(format!("retina-{lang}-flatten-{theme}.png")));
+            }
             let _ = ui.hide();
+        }
+    });
+}
+
+#[test]
+fn flatten_waits_for_confirmation_in_both_languages() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let bytes = report(rtl);
+            let (ui, _tabs, shelf, _folder) =
+                window(if rtl { "flat-ar" } else { "flat" }, rtl, &bytes, false);
+            ui.invoke_run_command("flatten".into());
+            settle(ui.window());
+            assert!(find(
+                ui.window(),
+                if rtl {
+                    "إنشاء نسخة ثابتة"
+                } else {
+                    "Make a Flattened Copy"
+                }
+            )
+            .is_some());
+            assert!(shelf.made.lock().unwrap().is_empty());
+            key(ui.window(), Key::Return);
+            finish(&ui);
+            assert_eq!(shelf.made.lock().unwrap().len(), 1);
+            ui.hide().unwrap();
         }
     });
 }
