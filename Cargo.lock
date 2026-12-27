@@ -1358,15 +1358,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "des"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
-dependencies = [
- "cipher 0.5.3",
-]
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4348,7 +4339,6 @@ dependencies = [
  "pbkdf2",
  "rand_core",
  "scrypt",
- "sha1",
  "sha2 0.11.3",
  "spki",
 ]
@@ -4618,15 +4608,6 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
-]
-
-[[package]]
-name = "rc2"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ceda21af1ae61033b63175653a1af86cae399d79cd03ca80ba347eb3a6c4a7fe"
-dependencies = [
- "cipher 0.5.3",
 ]
 
 [[package]]
@@ -6437,10 +6418,8 @@ version = "0.1.65"
 dependencies = [
  "aes 0.8.4",
  "cbc 0.1.2",
- "cbc 0.2.1",
  "chrono",
  "cms",
- "des",
  "getrandom 0.3.4",
  "harfrust",
  "hayro-font",
@@ -6452,14 +6431,12 @@ dependencies = [
  "pkcs12",
  "pkcs8",
  "rand",
- "rc2",
  "rc4",
  "ring",
  "roxmltree",
  "rsa",
  "rustls-pki-types",
  "rustls-webpki",
- "sha1",
  "sha2 0.10.9",
  "skrifa 0.44.0",
  "tempfile",

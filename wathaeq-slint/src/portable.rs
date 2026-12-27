@@ -96,9 +96,9 @@ pub(crate) fn unlock(
 
 pub(crate) fn key_error(ar: bool) -> slint::SharedString {
     if ar {
-        "الملف محمي بشهادة. تعذّر فتحه. تحقّق من شهادة المستلم والمفتاح الخاص وعبارة المرور."
+        "الملف محمي بشهادة. تحقّق من المفتاح الخاص وعبارة المرور. لملفات P12 وPFX، استخدم PBES2 مع AES-CBC وSHA-256."
     } else {
-        "Certificate-protected PDF. Check the recipient certificate, private key and passphrase."
+        "Certificate-protected PDF. Check the key and passphrase. For P12 or PFX, use PBES2 with AES-CBC and SHA-256."
     }
     .into()
 }

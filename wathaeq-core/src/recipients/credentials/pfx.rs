@@ -5,21 +5,20 @@
 
 use super::{certificate, public_key, Identity};
 use cms::{content_info::ContentInfo, encrypted_data::EncryptedData};
-use pfx_cbc::cipher::{block_padding::Pkcs7, BlockModeDecrypt, InnerIvInit, KeyIvInit};
 use pkcs12::{
     kdf::{derive_key_utf8, Pkcs12KeyType},
-    pbe_params::{EncryptedPrivateKeyInfo, Pkcs12PbeParams},
-    BagType, CertBag, MacData, Pfx, PKCS_12_PBEWITH_SHAAND40_BIT_RC2_CBC,
-    PKCS_12_PBE_WITH_SHAAND128_BIT_RC2_CBC, PKCS_12_PBE_WITH_SHAAND3_KEY_TRIPLE_DES_CBC,
-    PKCS_12_X509_CERT_OID,
+    pbe_params::EncryptedPrivateKeyInfo,
+    BagType, CertBag, MacData, Pfx, PKCS_12_X509_CERT_OID,
 };
-use pkcs8::{pkcs5::pbes2, DecodePrivateKey};
+use pkcs8::{
+    pkcs5::pbes2::{self, EncryptionScheme, Pbkdf2Prf},
+    DecodePrivateKey,
+};
 use ring::hmac;
 use rsa::{
     sha2::{Sha256, Sha384, Sha512},
     PrivateKey,
 };
-use sha1::Sha1;
 use x509_cert::{
     der::{
         asn1::{ObjectIdentifier, OctetStringRef},
@@ -48,12 +47,7 @@ pub(super) fn read(bytes: &[u8], passphrase: &str) -> Option<Identity> {
         .decode_as::<&OctetStringRef>()
         .ok()?
         .as_bytes();
-    let mut import = Import {
-        passphrase,
-        remaining: 4_000_000,
-        key: None,
-        certs: Vec::new(),
-    };
+    let mut import = Import::new(passphrase);
     import.authenticate(data, pfx.mac_data.as_ref()?)?;
     let mut safes = sequence(data)?;
     // Cap the number of top-level safes independently of their bag counts.
@@ -99,22 +93,29 @@ fn sequence(bytes: &[u8]) -> Option<SliceReader<'_>> {
     SliceReader::new(seq.value()).ok()
 }
 
-impl Import<'_> {
-    fn charge(&mut self, iterations: u32, blocks: u32) -> Option<()> {
+impl<'a> Import<'a> {
+    fn new(passphrase: &'a str) -> Self {
+        Self {
+            passphrase,
+            remaining: 4_000_000,
+            key: None,
+            certs: Vec::new(),
+        }
+    }
+
+    // The supported MAC and AES key lengths require just one KDF output block.
+    fn charge(&mut self, iterations: u32) -> Option<()> {
         if iterations == 0 {
             return None;
         }
-        self.remaining = self
-            .remaining
-            .checked_sub(iterations.checked_mul(blocks)?)?;
+        self.remaining = self.remaining.checked_sub(iterations)?;
         Some(())
     }
 
     fn authenticate(&mut self, data: &[u8], mac: &MacData) -> Option<()> {
         type Derive = fn(&str, &[u8], Pkcs12KeyType, i32, usize) -> x509_cert::der::Result<Vec<u8>>;
-        self.charge(mac.iterations.try_into().ok()?, 1)?;
+        self.charge(mac.iterations.try_into().ok()?)?;
         let (alg, derive): (_, Derive) = match mac.mac.algorithm.oid {
-            rfc5912::ID_SHA_1 => (hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, derive_key_utf8::<Sha1>),
             rfc5912::ID_SHA_256 => (hmac::HMAC_SHA256, derive_key_utf8::<Sha256>),
             rfc5912::ID_SHA_384 => (hmac::HMAC_SHA384, derive_key_utf8::<Sha384>),
             rfc5912::ID_SHA_512 => (hmac::HMAC_SHA512, derive_key_utf8::<Sha512>),
@@ -181,65 +182,123 @@ impl Import<'_> {
     }
 
     fn decrypt(&mut self, alg: &AlgorithmIdentifier, data: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        let params = alg.parameters.as_ref()?;
+        // Both encrypted safes and shrouded keys pass through this allowlist.
+        // Reject other algorithms before processing their parameters or deriving keys.
+        if alg.oid != pbes2::PBES2_OID {
+            return None;
+        }
+        let pbe: pbes2::Parameters = alg.parameters.as_ref()?.decode_as().ok()?;
+        let kdf = pbe.kdf.pbkdf2()?;
+        if !matches!(
+            kdf.prf,
+            Pbkdf2Prf::HmacWithSha256 | Pbkdf2Prf::HmacWithSha384 | Pbkdf2Prf::HmacWithSha512
+        ) || !matches!(
+            pbe.encryption,
+            EncryptionScheme::Aes128Cbc { .. }
+                | EncryptionScheme::Aes192Cbc { .. }
+                | EncryptionScheme::Aes256Cbc { .. }
+        ) {
+            return None;
+        }
+        self.charge(kdf.iteration_count)?;
         let mut plain = Zeroizing::new(data.to_vec());
-        let len = if alg.oid == pbes2::PBES2_OID {
-            let pbe: pbes2::Parameters = params.decode_as().ok()?;
-            let kdf = pbe.kdf.pbkdf2()?;
-            // A SHA-1 or SHA-224 PRF can need two blocks for an AES key.
-            let block_len = match kdf.prf {
-                pbes2::Pbkdf2Prf::HmacWithSha1 => 20,
-                pbes2::Pbkdf2Prf::HmacWithSha224 => 28,
-                _ => 32,
-            };
-            let blocks = pbe.encryption.key_size().div_ceil(block_len);
-            self.charge(kdf.iteration_count, blocks.try_into().ok()?)?;
-            pbe.decrypt_in_place(self.passphrase.as_bytes(), &mut plain)
-                .ok()?
-                .len()
-        } else {
-            // Older Windows and PKCS#12 exports use 3DES for keys and RC2
-            // for certificate bags. Only read these after verifying the MAC.
-            let pbe: Pkcs12PbeParams = params.decode_as().ok()?;
-            let size = match alg.oid {
-                PKCS_12_PBE_WITH_SHAAND3_KEY_TRIPLE_DES_CBC => 24,
-                PKCS_12_PBE_WITH_SHAAND128_BIT_RC2_CBC => 16,
-                PKCS_12_PBEWITH_SHAAND40_BIT_RC2_CBC => 5,
-                _ => return None,
-            };
-            self.charge(
-                pbe.iterations.try_into().ok()?,
-                if size == 24 { 3 } else { 2 },
-            )?;
-            let derive = |purpose, len| {
-                derive_key_utf8::<Sha1>(
-                    self.passphrase,
-                    pbe.salt.as_bytes(),
-                    purpose,
-                    pbe.iterations,
-                    len,
-                )
-                .ok()
-                .map(Zeroizing::new)
-            };
-            let key = derive(Pkcs12KeyType::EncryptionKey, size)?;
-            let iv = derive(Pkcs12KeyType::Iv, 8)?;
-            if size == 24 {
-                pfx_cbc::Decryptor::<des::TdesEde3>::new_from_slices(&key, &iv)
-                    .ok()?
-                    .decrypt_padded::<Pkcs7>(&mut plain)
-                    .ok()?
-                    .len()
-            } else {
-                let cipher = rc2::Rc2::new_with_eff_key_len(&key, size * 8);
-                pfx_cbc::Decryptor::<rc2::Rc2>::inner_iv_slice_init(cipher, &iv)
-                    .ok()?
-                    .decrypt_padded::<Pkcs7>(&mut plain)
-                    .ok()?
-                    .len()
-            }
-        };
+        let len = pbe
+            .decrypt_in_place(self.passphrase.as_bytes(), &mut plain)
+            .ok()?
+            .len();
         plain.truncate(len);
         Some(plain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x509_cert::der::{asn1::OctetString, Any};
+
+    fn parameters(prf: Pbkdf2Prf, encryption: EncryptionScheme) -> pbes2::Parameters {
+        let mut kdf = pbes2::Pbkdf2Params::hmac_sha256(1024, &rand::random::<[u8; 16]>()).unwrap();
+        kdf.prf = prf;
+        pbes2::Parameters {
+            kdf: kdf.into(),
+            encryption,
+        }
+    }
+
+    #[test]
+    fn aes_cbc_and_sha2_profiles_decrypt_and_share_the_iteration_limit() {
+        let passphrase = rand::random::<u128>().to_string();
+        let mut import = Import::new(&passphrase);
+        import.remaining = 3 * 1024;
+        let data = rand::random::<[u8; 21]>();
+        for (prf, encryption) in [
+            (
+                Pbkdf2Prf::HmacWithSha256,
+                EncryptionScheme::Aes128Cbc { iv: rand::random() },
+            ),
+            (
+                Pbkdf2Prf::HmacWithSha384,
+                EncryptionScheme::Aes192Cbc { iv: rand::random() },
+            ),
+            (
+                Pbkdf2Prf::HmacWithSha512,
+                EncryptionScheme::Aes256Cbc { iv: rand::random() },
+            ),
+        ] {
+            let params = parameters(prf, encryption);
+            let alg = AlgorithmIdentifier {
+                oid: pbes2::PBES2_OID,
+                parameters: Some(Any::encode_from(&params).unwrap()),
+            };
+            let encrypted = params.encrypt(passphrase.as_bytes(), &data).unwrap();
+            let plain = import.decrypt(&alg, &encrypted).unwrap();
+            assert_eq!(plain.as_slice(), data.as_slice());
+        }
+        assert_eq!(import.remaining, 0);
+        assert!(import.charge(1).is_none());
+    }
+
+    #[test]
+    fn unsupported_protection_is_rejected_before_key_derivation() {
+        let passphrase = rand::random::<u128>().to_string();
+        let mut import = Import::new(&passphrase);
+        let budget = import.remaining;
+        let ciphertext = rand::random::<[u8; 32]>();
+        let mut reject = |oid, params| {
+            let alg = AlgorithmIdentifier {
+                oid,
+                parameters: Some(params),
+            };
+            assert!(import.decrypt(&alg, &ciphertext).is_none());
+            assert_eq!(import.remaining, budget);
+        };
+
+        // Only encode identifiers and salt/rounds. Never instantiate a legacy cipher.
+        let legacy = pkcs12::pbe_params::Pkcs12PbeParams {
+            salt: OctetString::new(rand::random::<[u8; 16]>()).unwrap(),
+            iterations: 1024,
+        };
+        for oid in [
+            pkcs12::PKCS_12_PBE_WITH_SHAAND3_KEY_TRIPLE_DES_CBC,
+            pkcs12::PKCS_12_PBE_WITH_SHAAND128_BIT_RC2_CBC,
+            pkcs12::PKCS_12_PBEWITH_SHAAND40_BIT_RC2_CBC,
+        ] {
+            reject(oid, Any::encode_from(&legacy).unwrap());
+        }
+
+        for params in [
+            parameters(
+                Pbkdf2Prf::HmacWithSha224,
+                EncryptionScheme::Aes256Cbc { iv: rand::random() },
+            ),
+            parameters(
+                Pbkdf2Prf::HmacWithSha256,
+                EncryptionScheme::Aes256Gcm {
+                    nonce: rand::random(),
+                },
+            ),
+        ] {
+            reject(pbes2::PBES2_OID, Any::encode_from(&params).unwrap());
+        }
     }
 }

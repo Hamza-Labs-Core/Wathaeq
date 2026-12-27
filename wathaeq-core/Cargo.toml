@@ -37,16 +37,10 @@ url.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cms = { version = "0.3.0-rc.2", features = ["builder"] }
 pkcs12 = { version = "0.2.0-rc.0", features = ["kdf"] }
-pkcs8 = { version = "0.11", features = ["encryption", "pem", "sha1-insecure"] }
+pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
 rand = "0.10"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 x509-cert = "0.3.2"
-# Legacy PKCS#12 imports only. PDF encryption uses AES-256.
-pfx-cbc = { package = "cbc", version = "0.2" }
-des = "0.9"
-rc2 = "0.9"
-sha1 = "0.11"
-
 getrandom.workspace = true
 chrono.workspace = true
 ring = "0.17"
