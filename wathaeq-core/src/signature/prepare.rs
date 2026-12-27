@@ -185,6 +185,15 @@ pub fn prepare(
     plan: &FieldPlan,
     capacity: HexCapacity,
 ) -> Result<PreparedRevision> {
+    prepare_metadata(base, plan, capacity, None)
+}
+
+pub(super) fn prepare_metadata(
+    base: &VerifiedBase,
+    plan: &FieldPlan,
+    capacity: HexCapacity,
+    metadata: Option<(&str, &str)>,
+) -> Result<PreparedRevision> {
     if !valid_time(&plan.signing_time_utc) {
         return Err(invalid("invalid UTC signing time"));
     }
@@ -214,6 +223,12 @@ pub fn prepare(
             (b"Reference".to_vec(), transforms),
         ]),
     );
+    if let Some((reason, location)) = metadata {
+        let dict = builder.get_object_mut(sig).unwrap();
+        dict.dict_set(b"SubFilter", V::name(b"adbe.pkcs7.detached"));
+        dict.dict_set(b"Reason", V::text_str(reason));
+        dict.dict_set(b"Location", V::text_str(location));
+    }
     if builder.next_id() as usize + usize::from(info.uses_xref_stream) > base.limits.max_objects {
         return Err(budget("signature exceeds object budget"));
     }

@@ -79,11 +79,15 @@ use wathaeq_slint::{
 const APP: &str = "Wathaeq · وثائق";
 
 const USAGE: &str = "Usage:
+  wathaeq verify-cert input.pdf [--ca roots.pem] [--lang=ar]
+  wathaeq sign-cert input.pdf --cert chain.pem --key private.pem --output new.pdf [--reason text] [--location text] [--visible]
   wathaeq [--lang=ar|en] [--password <pw>] [file.pdf]
   wathaeq [--lang=ar|en] [--password <pw>] --render-png out.png [--page 1] [--scale 2.0] <file.pdf>
   wathaeq <rotate|extract|delete|merge|split|crop|watermark|header-footer|bates|strip-overlays|replace|page-labels|export-images|export-text|extract-images|impose> [options]";
 
 const SUBCOMMANDS: &[&str] = &[
+    "verify-cert",
+    "sign-cert",
     "rotate",
     "extract",
     "delete",
@@ -865,7 +869,87 @@ fn require_single_input<'a>(subcmd: &str, inputs: &'a [PathBuf]) -> Result<&'a P
     }
 }
 
+fn certificate_command(signing: bool, rest: Vec<String>) -> Result<String, String> {
+    use wathaeq_core::signature::certificate;
+    let mut args = rest.into_iter();
+    let input = args.next().filter(|x| !x.starts_with('-')).ok_or(USAGE)?;
+    let mut values = std::collections::BTreeMap::new();
+    let mut ar = false;
+    let mut visible = false;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--lang=ar" => ar = true,
+            "--lang=en" => ar = false,
+            "--visible" if signing => visible = true,
+            "--ca" if !signing => {
+                if values
+                    .insert(flag, next_flag_val(&mut args, "--ca")?)
+                    .is_some()
+                {
+                    return Err(USAGE.into());
+                }
+            }
+            "--output" | "--cert" | "--key" | "--reason" | "--location" if signing => {
+                let value = next_flag_val(&mut args, &flag)?;
+                if values.insert(flag, value).is_some() {
+                    return Err(USAGE.into());
+                }
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let path = |f: &str| values.get(f).map(Path::new);
+    if signing
+        && ["--output", "--cert", "--key"]
+            .iter()
+            .any(|f| path(f).is_none())
+    {
+        return Err(USAGE.into());
+    }
+    let pdf = read_bounded(Path::new(&input), Limits::standalone().max_input_bytes)
+        .map_err(|e| e.to_string())?;
+    if !signing {
+        return certificate::check(&pdf, path("--ca"), ar);
+    }
+    let result = certificate::sign(
+        pdf,
+        path("--cert").ok_or(USAGE)?,
+        path("--key").ok_or(USAGE)?,
+        values.get("--reason").map_or("", String::as_str),
+        values.get("--location").map_or("", String::as_str),
+        visible,
+    )?;
+    wathaeq_core::write_atomic_create_new(path("--output").ok_or(USAGE)?, &result)
+        .map_err(|e| e.to_string())?;
+    Ok(if ar {
+        "حُفظت نسخة موقعة"
+    } else {
+        "Signed copy saved"
+    }
+    .into())
+}
+
+#[cfg(test)]
+#[test]
+fn certificate_cli_rejects_missing_or_ambiguous_options() {
+    for (command, args) in [
+        ("sign-cert", "x.pdf --cert leaf.pem"),
+        ("verify-cert", "x.pdf --ca a --ca b"),
+        ("verify-cert", "x.pdf --key file"),
+        ("sign-cert", "x.pdf --visible"),
+    ] {
+        assert!(
+            run_subcommand(command, args.split_whitespace().map(String::from).collect())
+                .unwrap_err()
+                .contains("Usage")
+        );
+    }
+}
+
 fn run_subcommand(subcmd: &str, rest: Vec<String>) -> Result<String, String> {
+    if matches!(subcmd, "sign-cert" | "verify-cert") {
+        return certificate_command(subcmd == "sign-cert", rest);
+    }
     if !SUBCOMMANDS.contains(&subcmd) {
         return Err(format!("unknown subcommand\n{USAGE}"));
     }

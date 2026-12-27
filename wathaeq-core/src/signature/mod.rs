@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 mod appearance;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod certificate;
 mod diff;
 mod dss;
 mod history;

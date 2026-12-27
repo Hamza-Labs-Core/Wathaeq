@@ -35,8 +35,16 @@ url.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom.workspace = true
+chrono.workspace = true
+ring = "0.17"
+rustls-pki-types = { version = "1", features = ["std"] }
+rustls-webpki = { version = "0.103", features = ["ring"] }
+zeroize = "1"
 tracing-subscriber = { workspace = true, optional = true }
 tracing-appender = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tempfile = "3"
 
 [dev-dependencies]
 pdf-writer.workspace = true

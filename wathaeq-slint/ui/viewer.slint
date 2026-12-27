@@ -2,7 +2,7 @@
 // Wathaeq (وثائق) embeddable read-only PDF viewer component.
 // Built from the Wathaeq warm paper-and-ink design system (light & dark, EN LTR & AR RTL).
 
-import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 import { Secret } from "secret.slint";
 import { Slide } from "slide.slint";
 import { KeptEdit, Typing } from "typing.slint";
@@ -241,6 +241,9 @@ export component WathaeqViewer inherits Rectangle {
     in property <[int]> marks;
     in property <[OutlineEntry]> outline;
     in property <[AttachmentEntry]> attachments;
+    callback certificate-action(int,string,string,bool);
+    in property <string> certificate-report;
+    in property <bool> certificate-enabled;
     in property <[SignatureEntry]> signatures;
     in property <[OrganizerCard]> organizer-cards;
 
@@ -3049,7 +3052,58 @@ export component WathaeqViewer inherits Rectangle {
                     }
 
                     // Tab 3: Cryptographic Signatures (never claims verified unless `verified == true`)
-                    if root.sidebar-tab == 3: ListView {
+                    if root.sidebar-tab == 3 && root.certificate-enabled && !root.update-installing: VerticalLayout {
+                        spacing: 4px;
+                        padding: 6px;
+                        Button {
+                            text: root.rtl ? "فحص دون اتصال" : "Check offline";
+                            accessible-role: button;
+                            accessible-label: self.text;
+                            clicked => { root.certificate-action(0, "", "", false); }
+                        }
+                        Button {
+                            text: root.rtl ? "فحص بشهادة موثوقة…" : "Check with CA bundle…";
+                            accessible-role: button;
+                            accessible-label: self.text;
+                            clicked => { root.certificate-action(1, "", "", false); }
+                        }
+                        cert-reason := LineEdit {
+                            placeholder-text: root.rtl ? "سبب التوقيع" : "Reason for signing";
+                            accessible-label: self.placeholder-text;
+                            horizontal-alignment: root.rtl ? right : left;
+                        }
+                        cert-location := LineEdit {
+                            placeholder-text: root.rtl ? "المكان" : "Location";
+                            accessible-label: self.placeholder-text;
+                            horizontal-alignment: root.rtl ? right : left;
+                        }
+                        cert-visible := CheckBox {
+                            text: root.rtl ? "ختم في الصفحة الأولى" : "Stamp first page";
+                            accessible-label: self.text;
+                        }
+                        Button {
+                            text: root.rtl ? "توقيع نسخة بشهادة…" : "Sign a copy with PEM…";
+                            accessible-role: button;
+                            accessible-label: self.text;
+                            clicked => { root.certificate-action(2, cert-reason.text, cert-location.text, cert-visible.checked); }
+                        }
+                    }
+                    if root.sidebar-tab == 3 && root.certificate-report != "": ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        content-height: cert-details.preferred-height;
+                        cert-details := Text {
+                            width: root.sidebar-w - 26px;
+                            accessible-live-region: polite;
+                            wrap: char-wrap;
+                            color: root.ink-secondary;
+                            horizontal-alignment: root.rtl ? right : left;
+                            text: root.certificate-report;
+                            accessible-role: text;
+                            accessible-label: self.text;
+                        }
+                    }
+                    if root.sidebar-tab == 3 && root.certificate-report == "": ListView {
                         vertical-stretch: 1;
                         for sig in root.signatures: Rectangle {
                             height: 60px;

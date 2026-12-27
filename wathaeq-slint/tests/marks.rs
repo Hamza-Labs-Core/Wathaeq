@@ -819,3 +819,16 @@ fn filtered_rows_edit_the_right_comment_and_share_only_matches() {
         }
     });
 }
+
+#[test]
+fn certificate_panel_checks_loaded_document_in_both_languages() {
+    on_ui_thread(|| {
+        for (lang, expected) in [("en", "No signatures"), ("ar", "لا توجد توقيعات")] {
+            let (ui, saved) = window(agreement(lang), "Agreement.pdf", lang == "ar");
+            assert!(ui.get_certificate_enabled());
+            ui.invoke_certificate_action(0, "".into(), "".into(), false);
+            assert_eq!(ui.get_certificate_report().as_str(), expected);
+            assert!(saved.borrow().is_empty());
+        }
+    });
+}

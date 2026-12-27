@@ -338,6 +338,7 @@ pub(super) struct Candidate {
     pub field_name: Option<String>,
     pub changes: ChangeClassification,
     pub supported: bool,
+    pub legacy: bool,
 }
 
 fn cms(gap: &[u8]) -> Option<Vec<u8>> {
@@ -413,7 +414,9 @@ fn check(
             report.vri = dss
                 .and_then(|d| d.vri.get(&super::dss::vri_key(&der)))
                 .cloned();
-            if verifier.is_some() && !candidate.supported {
+            if candidate.legacy {
+                report.crypto_integrity = Unsupported("Legacy SHA-1".into());
+            } else if verifier.is_some() && !candidate.supported {
                 report.crypto_integrity =
                     Unsupported("unsupported signature type or subfilter".into());
             } else if let Some(backend) = verifier {
