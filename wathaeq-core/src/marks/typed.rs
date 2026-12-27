@@ -222,6 +222,13 @@ pub(super) struct Writer {
 }
 
 impl Writer {
+    pub(super) fn font(&mut self, builder: &mut PdfBuilder) -> Result<&mut TextFont> {
+        Ok(match &mut self.font {
+            Some(font) => font,
+            none => none.insert(TextFont::new(builder, ARABIC_FONT)?),
+        })
+    }
+
     /// Put the look of `mark`, with letters of this size, into `d`.
     pub(super) fn show(
         &mut self,
@@ -236,10 +243,7 @@ impl Writer {
             width_of(&quad),
             (quad[4] - quad[0]).hypot(quad[5] - quad[1]),
         );
-        let font = match &mut self.font {
-            Some(font) => font,
-            none => none.insert(TextFont::new(builder, ARABIC_FONT)?),
-        };
+        let font = self.font(builder)?;
         let rtl = reads_right_to_left(&mark.text);
         let [r, g, b] = mark.color.map(|c| f64::from(c) / 255.0);
         let color = format!("{r:.4} {g:.4} {b:.4} rg");
@@ -427,7 +431,14 @@ impl EditSession {
         let (text, quad) = checked(&mark.text, mark.quads[0], size, mark.kind)?;
         mark.text = text;
         mark.quads = vec![quad];
-        self.add_any(index, mark, None, Some(clean_size(size)? as f32), None)
+        self.add_any(
+            index,
+            mark,
+            None,
+            Some(clean_size(size)? as f32),
+            None,
+            None,
+        )
     }
 
     /// Change text that was typed with this app: its words, size, colour and place. Returns

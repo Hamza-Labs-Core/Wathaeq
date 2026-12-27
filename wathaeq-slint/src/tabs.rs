@@ -1500,6 +1500,7 @@ fn clear(win: &ViewerWindow, view: Option<View>) {
     win.invoke_drag_stop();
     win.global::<crate::ReadAloud>().set_reflow(false);
     win.global::<crate::PaperResize>().set_open(false);
+    win.global::<crate::PageTools>().invoke_reset();
     win.invoke_forget_place();
     win.global::<Waiting>().set_held(false);
     win.global::<Comparing>().invoke_close();

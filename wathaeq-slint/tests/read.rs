@@ -18,7 +18,7 @@ use slint::{
 };
 use std::{cell::RefCell, rc::Rc};
 use wathaeq_core::{Allowed, EditSession, Limits, Protection, SaveMode};
-use wathaeq_slint::{Forms, ReadAloud, ViewerWindow};
+use wathaeq_slint::{Forms, PageTools, ReadAloud, ViewerWindow};
 
 /// Pages of lines from top to bottom. Text that is not English is written as `/ActualText`.
 fn pdf(pages: &[&[&str]]) -> Vec<u8> {
@@ -714,6 +714,17 @@ fn one_column_uses_paragraph_direction_and_keeps_the_reading_page() {
             assert!(!read.get_reflow());
             assert_eq!(ui.get_current_page(), 2);
             assert!(!ui.get_dirty());
+            // The page tools need the page itself: each of the two ends the other.
+            let tools = ui.global::<PageTools>();
+            ui.invoke_run_command("reflow".into());
+            settle(ui.window());
+            ui.invoke_run_command("magnifier".into());
+            settle(ui.window());
+            assert_eq!((read.get_reflow(), tools.get_mode()), (false, 2));
+            assert_eq!(ui.get_current_page(), 2);
+            ui.invoke_run_command("reflow".into());
+            settle(ui.window());
+            assert_eq!((read.get_reflow(), tools.get_mode()), (true, 0));
         }
     });
 }

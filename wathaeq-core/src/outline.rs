@@ -61,6 +61,7 @@ pub struct EmbeddedFile {
     pub misleading: bool,
     /// Where its bytes are. `None` when they are not in this PDF.
     pub(crate) stream: Option<ObjectIdentifier>,
+    pub(crate) tree_key: Option<Vec<u8>>,
 }
 
 impl EmbeddedFile {
@@ -571,6 +572,7 @@ fn embedded_file(filespec: &Dict<'_>, fallback: String, limits: Limits) -> Embed
         risk,
         misleading,
         stream: stream.map(|s| s.obj_id()),
+        tree_key: None,
     }
 }
 
@@ -602,14 +604,20 @@ fn walk_name_tree(
                 *truncated = true;
                 break;
             }
-            let fallback_name = match key_obj {
+            let fallback_name = match &key_obj {
                 Object::String(s) => {
                     decode_pdf_string_bounded(s.as_bytes(), limits.max_string_bytes)
                 }
                 _ => String::new(),
             };
             if let Some(filespec) = val_obj.into_dict() {
-                out.push(embedded_file(&filespec, fallback_name, limits));
+                let mut file = embedded_file(&filespec, fallback_name, limits);
+                if let Object::String(key) = key_obj {
+                    if key.as_bytes().len() <= limits.max_string_bytes {
+                        file.tree_key = Some(key.as_bytes().to_vec());
+                    }
+                }
+                out.push(file);
             }
         }
     }
