@@ -3151,6 +3151,11 @@ fn assemble_logical_page_text(
         });
     }
 
+    // A piece can extend across a gutter or several cells on one baseline.
+    // Look for overlaps on the physical lines, before rearranging or
+    // trimming them for reading. Keep the original glyphs for any
+    // alternate reading too.
+    let mut torn = over::Torn::default();
     for (idx, line) in lines.iter_mut().enumerate() {
         if idx.is_multiple_of(64) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return PageText {
@@ -3165,13 +3170,23 @@ fn assemble_logical_page_text(
                 .total_cmp(&b.rect.x)
                 .then_with(|| a.stream_idx.cmp(&b.stream_idx))
         });
+        torn.look(&line.items);
     }
+    let apart = torn.found().then(|| {
+        let items = lines.iter().flat_map(|line| &line.items);
+        Box::new(over::read_apart(
+            items,
+            (base_w, base_h, page_rot),
+            limits,
+            cancel,
+        ))
+    });
+
     let lines = columns::arrange(lines, paints);
 
     // Precompute per-line bounds & pure/stream directions so mixed-script lines can use
     // neighboring-line & page-edge alignment before falling back to majority script.
     let mut dir_inputs: Vec<LineDirectionInput> = Vec::with_capacity(lines.len());
-    let mut torn = over::Torn::default();
     for (line_idx, line) in lines.iter().enumerate() {
         if line_idx.is_multiple_of(64) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return PageText {
@@ -3180,7 +3195,6 @@ fn assemble_logical_page_text(
                 ..Default::default()
             };
         }
-        torn.look(&line.items);
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut rtl_strong = 0usize;
@@ -3244,11 +3258,6 @@ fn assemble_logical_page_text(
             latin_label: known_rtl.is_none() && starts_with_latin_label(&line.items),
         });
     }
-
-    let apart = torn.found().then(|| {
-        let items = lines.iter().flat_map(|line| &line.items);
-        Box::new(over::read_apart(items, (base_w, base_h, page_rot), limits, cancel))
-    });
 
     let (line_dirs, _dir_steps, dir_cancelled) =
         resolve_line_directions(&dir_inputs, base_w, cancel);

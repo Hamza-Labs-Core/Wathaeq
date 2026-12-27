@@ -13,6 +13,8 @@ fn layout(rows: &[(i32, i32, &str)], expected: &str, selection: &str, absent: &s
             expected
         );
         let text = doc.page_text(0).unwrap();
+        // Independent lines and table cells can share a physical baseline.
+        assert!(!text.over && text.apart.is_none(), "{expected}");
         let range = doc.search(&selection.replace('\n', " "))[0];
         assert_eq!(text.slice(range.start..range.end), selection);
         let boxes = text.selection_rects(range.start..range.end);
@@ -119,6 +121,8 @@ fn table_direction_is_independent_of_the_scripts_of_the_values() {
     );
     let expected = "الخدمة المدة المبلغ\nVPN 86 3 SAR\nمستشفى [Outlook] -9.75 86 USD";
     check_copy_search(&doc, expected, "VPN 86 3 SAR", 3);
+    let text = doc.page_text(0).unwrap();
+    assert!(!text.over && text.apart.is_none(), "{expected}");
     assert_eq!(
         export_text(&doc, None, TextExportFormat::PlainText).unwrap(),
         expected
