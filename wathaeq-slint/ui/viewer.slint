@@ -4340,7 +4340,6 @@ export component WathaeqViewer inherits Rectangle {
                 y: (status-bar.height - self.height) / 2;
                 width: max(1px, status-bar.width - status-side.width - 36px);
                 height: self.preferred-height;
-                accessible-role: text;
                 text: root.status != "" ? root.status : root.footer-meta;
                 font-size: 11px;
                 color: root.ink-secondary;
