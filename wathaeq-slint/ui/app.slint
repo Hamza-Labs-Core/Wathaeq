@@ -3,6 +3,7 @@
 // `WathaeqViewer`. Hosts that embed the viewer (Bareed) import `viewer.slint` directly.
 import { AboutSlint, Button, Palette } from "std-widgets.slint";
 import {
+    SearchRow,
     HighlightBox,
     OrganizerCard,
     PageMetrics,
@@ -44,7 +45,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { ContentEditor, Linking, PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, PagesToCheck, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Waiting, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, CloseWaits, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace, PrintState, PrintRow, PrintRowKind }
+export { SearchRow, ContentEditor, Linking, PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, PagesToCheck, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Waiting, Shrinking, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, CloseWaits, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace, PrintState, PrintRow, PrintRowKind }
 // The Settings and help windows of the Kit, and what fills them.
 export { FileNames, CaretKeys, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
@@ -437,6 +438,14 @@ export component ViewerWindow inherits Window {
     callback copy-text(string);
     callback copy-version();
     callback find <=> view.find;
+    callback choose-result <=> view.choose-result;
+    in property <[SearchRow]> search-rows <=> view.search-rows;
+    in property <int> selected-result <=> view.selected-result;
+    in property <bool> search-busy <=> view.search-busy;
+    in-out property <bool> exact-letters <=> view.exact-letters;
+    in-out property <bool> whole-words <=> view.whole-words;
+    in-out property <bool> results-open <=> view.results-open;
+    public function focus-results() { view.focus-results(); }
     callback activate <=> view.activate;
     callback rotate-changed <=> view.rotate-changed;
     callback invert-changed <=> view.invert-changed;

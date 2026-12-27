@@ -7,7 +7,7 @@ use crate::outline::{
     extract_embedded_files, extract_named_dests, extract_outline, extract_page_links, page_id_map,
     EmbeddedFile, OutlineItem,
 };
-use crate::search::{find_matches_bounded, SearchMatch};
+use crate::search::{find_with_options, SearchMatch, SearchOptions};
 use crate::security::{
     decode_pdf_string_bounded, is_owner, scan_security, verify_xref_prev_chain, LinkTarget,
     SecurityReport, XrefChainOutcome,
@@ -531,10 +531,31 @@ impl Document {
         page_order: &[usize],
         cancel: &AtomicBool,
     ) -> Result<(Vec<SearchMatch>, bool)> {
-        if query.trim().is_empty() {
-            return Ok((Vec::new(), false));
-        }
         let mut out = Vec::new();
+        let capped = self.search_progressive(
+            query,
+            page_order,
+            cancel,
+            SearchOptions::default(),
+            |_, matches| out.extend(matches),
+        )?;
+        out.sort_by_key(|m| (m.page, m.start));
+        Ok((out, capped))
+    }
+
+    /// Deliver matching pages in the requested order. Returns whether the cap was exceeded.
+    pub fn search_progressive(
+        &self,
+        query: &str,
+        page_order: &[usize],
+        cancel: &AtomicBool,
+        options: SearchOptions,
+        mut emit: impl FnMut(&str, Vec<SearchMatch>),
+    ) -> Result<bool> {
+        if query.trim().is_empty() {
+            return Ok(false);
+        }
+        let mut count = 0;
         let mut capped = false;
         for &page_idx in page_order {
             if cancel.load(Ordering::Relaxed) {
@@ -543,18 +564,20 @@ impl Document {
             if page_idx >= self.pages.len() {
                 continue;
             }
-            let remaining = MAX_SEARCH_MATCHES.saturating_sub(out.len());
+            let remaining = MAX_SEARCH_MATCHES.saturating_sub(count);
             let pt = self.page_text_cancellable(page_idx, cancel)?;
             let (page_matches, page_capped) =
-                find_matches_bounded(page_idx, &pt.text, query, remaining, Some(cancel))?;
-            out.extend(page_matches);
+                find_with_options(page_idx, &pt.text, query, remaining, Some(cancel), options)?;
+            count += page_matches.len();
+            if !page_matches.is_empty() {
+                emit(&pt.text, page_matches);
+            }
             if page_capped {
                 capped = true;
                 break;
             }
         }
-        out.sort_by_key(|m| (m.page, m.start));
-        Ok((out, capped))
+        Ok(capped)
     }
 }
 
