@@ -56,6 +56,7 @@ fn the_licenses_of_bundled_parts_are_shipped() {
         "The above copyright notice and this permission notice shall be included",
         "The Alexandria Project Authors",
         "Aref Ruqaa",
+        "Wathaeq Signs",
         // Drawn into the frames of windows on Linux by a library.
         "Copyright (c) 2009-2011, Understanding Limited",
         "SIL OPEN FONT LICENSE",
@@ -92,7 +93,7 @@ fn the_licenses_of_bundled_parts_are_shipped() {
             assert!(all.contains(&flat(&license)), "the license of {name}");
         }
     }
-    assert_eq!(fonts, 2, "Alexandria and Aref Ruqaa");
+    assert_eq!(fonts, 3, "Alexandria, Aref Ruqaa and Wathaeq Signs");
 
     let release = read(".github/workflows/release.yml");
     let files = release.split("extra-files: |\n").nth(1).unwrap();

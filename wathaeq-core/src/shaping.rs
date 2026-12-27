@@ -4,9 +4,9 @@
 #[cfg(feature = "write-text")]
 mod letters;
 #[cfg(feature = "write-text")]
-pub(crate) use letters::shape;
-#[cfg(feature = "write-text")]
 pub use letters::ARABIC_FONT;
+#[cfg(feature = "write-text")]
+pub(crate) use letters::{is_sign, shape, shape_with_fallback};
 
 /// There is no font in this build. Whoever asks for text gets [`crate::Error::NoTextWriting`].
 #[cfg(not(feature = "write-text"))]

@@ -308,9 +308,11 @@ impl EditSession {
                         out.extend_from_slice(b"> Tj");
                     } else {
                         fallback = true;
-                        let name = resource(b, p, b"Font", self.limits.max_depth)?;
-                        let (id, ops) = overlay::replacement_run(b, text, size, &name)?;
-                        register(b, p, b"Font", &name, id)?;
+                        let ops = overlay::replacement_run(b, text, size, |b, id| {
+                            let name = resource(b, p, b"Font", self.limits.max_depth)?;
+                            register(b, p, b"Font", &name, id)?;
+                            Ok(name)
+                        })?;
                         out.extend_from_slice(ops.as_bytes());
                         out.extend_from_slice(&data[restore]);
                         out.extend_from_slice(b"\nEMC");

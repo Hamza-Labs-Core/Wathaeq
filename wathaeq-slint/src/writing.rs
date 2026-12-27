@@ -774,9 +774,9 @@ mod tests {
 
     #[test]
     fn a_letter_the_font_lacks_does_not_slow_typing_down() {
-        let text = "كلمة عربية ".repeat(300) + "\u{FDFA}";
+        let text = "كلمة عربية ".repeat(300) + "漢";
         let none = fonts_read();
-        assert_eq!(untypable_letters("a\u{FDFA}b\u{FDFA}漢").unwrap().len(), 2);
+        assert_eq!(untypable_letters("aﷺbﷺ漢").unwrap(), ['漢']);
         let before = fonts_read();
         assert!(before - none <= 1);
         let start = Instant::now();

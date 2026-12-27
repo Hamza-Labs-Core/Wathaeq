@@ -313,7 +313,7 @@ packed!(struct NewMark { kind, quads, color, text, author, date });
 packed!(enum ReviewState {
     0: None {}, 1: Accepted {}, 2: Rejected {}, 3: Cancelled {}, 4: Completed {},
 });
-packed!(struct Added { id, source, page, mark, art, typed since 3, drawing since 5, answers, state });
+packed!(struct Added { id, source, page, mark, art, typed since 3, drawing since 6, answers, state });
 packed!(struct Change { quad, typed since 3, color, text, date, deleted });
 packed!(struct Marks { added, changed, entries });
 

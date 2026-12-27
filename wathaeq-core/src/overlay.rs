@@ -1862,7 +1862,7 @@ impl OverlayFonts {
             }
             _ => return Ok(None),
         };
-        self.fonts[at].prepare(text, size, rtl).map(Some)
+        self.fonts[at].prepare(builder, text, size, rtl).map(Some)
     }
 
     fn finish(self, builder: &mut PdfBuilder) -> Result<()> {
@@ -2093,19 +2093,24 @@ pub(crate) fn replacement_run(
     builder: &mut PdfBuilder,
     text: &str,
     size: f64,
-    name: &str,
-) -> Result<(u32, String)> {
+    mut register: impl FnMut(&mut PdfBuilder, u32) -> Result<String>,
+) -> Result<String> {
     let mut font = form_text::TextFont::new(builder, crate::shaping::ARABIC_FONT)?;
-    let line = font.prepare(text, size as f32, false)?;
-    let id = font.resource().1;
+    let line = font.prepare(builder, text, size as f32, false)?;
+    let mut names = HashMap::new();
+    for (local, id) in line.fonts {
+        names.insert(local, register(builder, id)?);
+    }
     font.finish(builder)?;
     let mut ops = String::from("/Span <</ActualText <FEFF");
     for u in text.encode_utf16() {
         ops.push_str(&format!("{u:04X}"));
     }
-    ops.push_str(&format!(">>> BDC\n/{name} {size:.6} Tf\n"));
+    ops.push_str(">>> BDC\n");
     let (mut x, mut y) = (0., 0.);
     for part in line.segments {
+        let name = &names[&part.font];
+        ops.push_str(&format!("/{name} {size:.6} Tf\n"));
         let (a, b) = (part.x * size / 1000., part.y * size / 1000.);
         let op = if part.token.starts_with('[') {
             "TJ"
@@ -2123,7 +2128,7 @@ pub(crate) fn replacement_run(
     // Restore the line origin so subsequent relative moves retain their anchor.
     ops.push_str(&format!("{:.6} {:.6} Td\n", -x, -y));
     // The caller restores the original Tf inside the marked span and closes it.
-    Ok((id, ops))
+    Ok(ops)
 }
 
 impl PreparedText {
@@ -2241,7 +2246,7 @@ fn glyph_bounds(entry: &EmbeddedFont, shaped: &[(u16, String)]) -> Result<Vec<[f
 /// One line for a signature, with a font of its own.
 fn signature_ttf(builder: &mut PdfBuilder, font: &[u8], text: &str) -> Result<PreparedText> {
     let mut face = TextFont::new(builder, font)?;
-    let line = face.prepare(text, 1.0, false)?;
+    let line = face.prepare(builder, text, 1.0, false)?;
     face.finish(builder)?;
     Ok(line)
 }

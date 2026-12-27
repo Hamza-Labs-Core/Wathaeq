@@ -47,6 +47,7 @@ pub mod parts;
 mod png_rows;
 pub mod preflight;
 pub mod print;
+pub mod properties;
 mod protect;
 mod reading;
 mod layers;

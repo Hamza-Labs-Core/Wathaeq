@@ -111,6 +111,10 @@ fn pdf(files: &[(&str, &str)]) -> Vec<u8> {
             text.len()
         ));
     }
+    assemble(&objects)
+}
+
+fn assemble(objects: &[String]) -> Vec<u8> {
     let mut out = "%PDF-1.7\n".to_string();
     let mut table = "0000000000 65535 f \n".to_string();
     for (i, object) in objects.iter().enumerate() {
@@ -663,7 +667,13 @@ fn what_is_ready_waits_for_the_question_about_closing() {
         assert_eq!(own.shelf.names(), ["chosen"]);
         // The question about closing comes over the one about the file, which then has the
         // keyboard again.
-        let shows = || common::text_starting(window, "\u{2068}setup.exe\u{2069}. ").is_some();
+        // The attachment row also starts with the filename. Match the whole warning.
+        let warning = format!(
+            "{}. {}",
+            own.title(),
+            own.ui.global::<Attached>().get_text()
+        );
+        let shows = || own.sees(&warning);
         assert!(shows());
         close(&own);
         assert!(question.get_open() && !shows());
@@ -724,6 +734,53 @@ fn screenshots() {
                     let name = format!("retina-{lang}-attached{part}-{theme}.png");
                     picture(ui, &dir.join(name));
                 }
+            }
+        }
+    });
+}
+
+#[test]
+fn page_comments_have_accessible_details_navigation_and_the_same_question() {
+    on_ui_thread(|| {
+        let bytes = assemble(&[
+            "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(list) 5 0 R] >> >> >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Annots [<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 30 30] /Contents (Review) /FS << /F (../setup.exe) /EF << /F 7 0 R >> >> >>] >>".into(),
+            "<< /F (list.csv) /EF << /F 6 0 R >> >>".into(),
+            "<< /Length 3 >>\nstream\na,b\nendstream".into(),
+            "<< /Length 2 >>\nstream\nMZ\nendstream".into(),
+        ]);
+        for (rtl, page, jump, save, size) in [
+            (false, "Page 2", "Go to page 2", "Save", "2 B"),
+            (true, "الصفحة 2", "انتقل إلى الصفحة 2", "حفظ", "2 بايت"),
+        ] {
+            let own = Opened::of("comment", rtl, &bytes, Shelf::default());
+            for dark in [true, false] {
+                own.ui.set_dark(dark);
+                settle(own.ui.window());
+                assert!(own.sees(&format!(
+                    "\u{2068}setup.exe\u{2069}. {page} · {size}. \u{2068}Review\u{2069}"
+                )));
+            }
+            own.click(jump);
+            assert_eq!(own.ui.get_current_page(), 2);
+            own.click(&format!("{save} \u{2068}setup.exe\u{2069} · {page}"));
+            assert_eq!(own.title(), "\u{2068}setup.exe\u{2069}");
+            assert!(own.shelf.asked().is_empty());
+            key(own.ui.window(), Key::Escape);
+            settle(own.ui.window());
+            assert!(own.shelf.names().is_empty());
+            if !rtl {
+                own.click("Save All Files");
+                own.click("Save only the others");
+                assert_eq!(own.shelf.names(), ["list.csv"]);
+                own.click("Save \u{2068}setup.exe\u{2069} · Page 2");
+                key(own.ui.window(), Key::Tab);
+                key(own.ui.window(), Key::Return);
+                own.finish();
+                assert_eq!(own.shelf.asked(), ["folder", "setup.exe"]);
+                assert_eq!(own.shelf.stored.lock().unwrap()[1].1, b"MZ");
             }
         }
     });
