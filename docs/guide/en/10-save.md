@@ -109,7 +109,7 @@ A copy that can't be read, such as one from another version of Wathaeq, is offer
 
 ## Flatten comments and forms
 
-Press <kbd>Ctrl+K</kbd> and choose **Flatten comments and forms**. Read the warning, then press Enter on **Make a Flattened Copy**. Wathaeq saves a new file such as **report-flattened.pdf** beside the original, adding a number if needed.
+Press <kbd>Ctrl+K</kbd> and choose **Flatten comments and forms**. Read the warning, then press <kbd>Enter</kbd> on **Make a Flattened Copy**. Wathaeq saves a new file such as **report-flattened.pdf** beside the original, adding a number if needed.
 
 Visible comments, signature pictures and field answers become part of the page. You lose pop-up text, replies, editable fields and digital signature validity in the copy. Keep the original for later edits and signature verification. Flattening does not redact information or prevent someone from editing the PDF with other tools. If a drawing is missing, Wathaeq may refuse to make the copy.
 

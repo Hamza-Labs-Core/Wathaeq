@@ -616,3 +616,29 @@ fn a_text_field_that_is_only_open_is_not_asked_about() {
         assert!(saved.borrow().is_empty());
     });
 }
+
+#[test]
+fn review_tools_place_and_move_marks_in_both_languages() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, saved) = open(rtl);
+            let tools = ui.global::<Markup>();
+            let frame = ui.global::<Signing>();
+            tools.invoke_apply(9);
+            tools.invoke_center_mark();
+            settle(ui.window());
+            assert!(frame.get_placed());
+            let x = frame.get_box().x;
+            key(ui.window(), Key::RightArrow);
+            settle(ui.window());
+            assert!(frame.get_box().x > x);
+            tools.invoke_apply(13);
+            tools.invoke_center_mark();
+            settle(ui.window());
+            ui.invoke_organize_save(false, false);
+            let marks = typed(&saved.borrow()[0]);
+            assert_eq!(marks[0].kind, wathaeq_core::MarkKind::Stamp);
+            assert_eq!(marks[0].text, if rtl { "معتمد" } else { "Approved" });
+        }
+    });
+}

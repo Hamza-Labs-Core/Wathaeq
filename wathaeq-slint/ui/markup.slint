@@ -5,7 +5,7 @@
 import { ComboBox, ListView } from "std-widgets.slint";
 import { TextEdit } from "text-box.slint";
 import {
-    Tokens, Icon, IconShape, IconButton, Tooltip, TooltipState,
+    Tokens, Icon, IconShape, IconButton, IconLabelButton, Tooltip, TooltipState,
     AppIcons, EditIcons, FormatIcons, InsertIcons, MailIcons,
 } from "@maktab-kit/kit.slint";
 import { Across, Answers } from "across.slint";
@@ -56,7 +56,21 @@ export global Markup {
     in-out property <int> tool: 0;
     in-out property <int> last-tool: 1;
     // Colour position chosen for each tool.
-    in-out property <[int]> chosen: [0, 0, 4, 4, 0];
+    in-out property <[int]> chosen: [0, 0, 4, 4, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4];
+    // 7 pen, 8 line, 9 arrow, 10 rectangle, 11 oval, 12 callout, 13 stamp.
+    in-out property <int> thickness: 1;
+    in-out property <int> alpha;
+    in-out property <int> interior;
+    in-out property <int> stamp;
+    in-out property <string> label-text;
+    in property <string> trail;
+    callback trace(bool, float, float);
+    callback center-mark();
+    public pure function stamps(rtl: bool) -> [string] {
+        return [rtl ? "معتمد" : "Approved", rtl ? "مسودة" : "Draft", rtl ? "سري" : "Confidential",
+            rtl ? "نهائي" : "Final", rtl ? "تمت المراجعة" : "Reviewed", rtl ? "ملغى" : "Void", rtl ? "نص مخصص" : "Custom text"];
+    }
+    out property <string> caption: self.tool == 13 && self.stamp < 6 ? self.stamps(Tokens.rtl)[self.stamp] : self.label-text;
     // Yellow, green, blue, pink, red.
     out property <[color]> colors: [#ffe266, #a8e6a1, #9fd3ff, #ffb3d1, #e5484d];
 
@@ -121,6 +135,13 @@ export global Markup {
             : kind == 4 ? (rtl ? "ملاحظة" : "Note")
             : kind == 5 ? (rtl ? "مربع نص" : "Text box")
             : kind == 7 ? (rtl ? "توقيع" : "Signature")
+            : kind == 8 ? (rtl ? "قلم حبر" : "Ink pen")
+            : kind == 9 ? (rtl ? "خط" : "Line")
+            : kind == 10 ? (rtl ? "سهم" : "Arrow")
+            : kind == 11 ? (rtl ? "مستطيل" : "Rectangle")
+            : kind == 12 ? (rtl ? "شكل بيضاوي" : "Oval")
+            : kind == 13 ? (rtl ? "تعليق بسهم" : "Callout")
+            : kind == 14 ? (rtl ? "ختم" : "Stamp")
             : (rtl ? "رسم أو ختم" : "Drawing or stamp");
     }
     public pure function state-name(state: int, rtl: bool) -> string {
@@ -498,6 +519,7 @@ export component CommentsPanel inherits Rectangle {
     in property <bool> enabled: true;
     // Back to the page: the page takes the keyboard again.
     callback done();
+    callback pen-keys();
 
     private property <bool> editing: Markup.selected >= 0 && Markup.selected < Markup.cards.length;
     private property <MarkCard> card: Markup.cards[max(0, Markup.selected)];
@@ -562,6 +584,61 @@ export component CommentsPanel inherits Rectangle {
         VerticalLayout {
             padding: 5px;
             spacing: 4px;
+            ComboBox {
+                enabled: root.enabled;
+                accessible-label: root.rtl ? "أدوات الرسم والختم" : "Drawing and stamp tools";
+                model: [root.rtl ? "رسم وختم" : "Draw and stamp", Markup.kind-name(8, root.rtl), Markup.kind-name(9, root.rtl), Markup.kind-name(10, root.rtl), Markup.kind-name(11, root.rtl), Markup.kind-name(12, root.rtl), Markup.kind-name(13, root.rtl), Markup.kind-name(14, root.rtl)];
+                private property <int> picked: Markup.tool >= 7 ? Markup.tool - 6 : 0;
+                current-index: self.picked;
+                changed picked => { self.current-index = self.picked; }
+                selected(value) => {
+                    if self.current-index == 0 { Markup.tool = 0; }
+                    else if Markup.tool != self.current-index + 6 { Markup.press(self.current-index + 6); }
+                }
+            }
+            if Markup.tool >= 7: IconLabelButton {
+                icon: AppIcons.check;
+                label: Markup.tool == 7 ? (root.rtl ? "رسم بالمفاتيح" : "Draw with keys") : (root.rtl ? "وضع في الوسط" : "Place at center");
+                enabled: root.enabled && (Markup.tool < 12 || Markup.caption != "");
+                clicked => { if Markup.tool == 7 { root.pen-keys(); } else { Markup.center-mark(); } }
+            }
+            if Markup.tool >= 7 && Markup.tool <= 11: Across {
+                spacing: 4px;
+                ComboBox {
+                    width: (root.width - 18px) / 3;
+                    accessible-label: root.rtl ? "السماكة بالنقاط" : "Width in points";
+                    model: ["1 pt", "2 pt", "4 pt", "8 pt"];
+                    current-index <=> Markup.thickness;
+                }
+                ComboBox {
+                    width: (root.width - 18px) / 3;
+                    accessible-label: root.rtl ? "العتامة" : "Opacity";
+                    model: ["100%", "75%", "50%", "25%"];
+                    current-index <=> Markup.alpha;
+                }
+                if Markup.tool >= 10: ComboBox {
+                    width: (root.width - 18px) / 3;
+                    accessible-label: root.rtl ? "لون التعبئة" : "Fill color";
+                    model: [root.rtl ? "بلا تعبئة" : "No fill", Markup.color-name(0,root.rtl), Markup.color-name(1,root.rtl), Markup.color-name(2,root.rtl), Markup.color-name(3,root.rtl), Markup.color-name(4,root.rtl)];
+                    current-index <=> Markup.interior;
+                }
+            }
+            if Markup.tool == 13: ComboBox {
+                accessible-label: root.rtl ? "نص الختم" : "Stamp label";
+                model: Markup.stamps(root.rtl);
+                current-index <=> Markup.stamp;
+            }
+            if Markup.tool == 12 || (Markup.tool == 13 && Markup.stamp == 6): KeptEdit {
+                place: 52;
+                text <=> Markup.label-text;
+                horizontal-alignment: root.rtl ? right : left;
+                placeholder-text: root.rtl ? "اكتب النص ثم ضعه" : "Enter text, then place it";
+                accessible-label: self.placeholder-text;
+            }
+        }
+        VerticalLayout {
+            padding: 5px;
+            spacing: 4px;
             KeptEdit {
                 place: 51;
                 enabled: root.enabled;
@@ -577,7 +654,7 @@ export component CommentsPanel inherits Rectangle {
                     enabled: root.enabled;
                     width: (root.width - 14px) / 2;
                     accessible-label: root.rtl ? "نوع التعليق" : "Comment kind";
-                    model: [root.rtl ? "كل الأنواع" : "All kinds", Markup.kind-name(1, root.rtl), Markup.kind-name(2, root.rtl), Markup.kind-name(3, root.rtl), Markup.kind-name(4, root.rtl), Markup.kind-name(5, root.rtl), Markup.kind-name(6, root.rtl), Markup.kind-name(7, root.rtl)];
+                    model: [root.rtl ? "كل الأنواع" : "All kinds", Markup.kind-name(1, root.rtl), Markup.kind-name(2, root.rtl), Markup.kind-name(3, root.rtl), Markup.kind-name(4, root.rtl), Markup.kind-name(5, root.rtl), Markup.kind-name(6, root.rtl), Markup.kind-name(7, root.rtl), Markup.kind-name(8, root.rtl), Markup.kind-name(9, root.rtl), Markup.kind-name(10, root.rtl), Markup.kind-name(11, root.rtl), Markup.kind-name(12, root.rtl), Markup.kind-name(13, root.rtl), Markup.kind-name(14, root.rtl)];
                     current-index <=> Markup.filter-kind;
                     selected(value) => { Markup.refilter(); }
                 }

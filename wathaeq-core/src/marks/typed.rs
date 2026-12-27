@@ -28,6 +28,29 @@ const PAD: f64 = 2.0;
 const STEP: f64 = 1.45;
 /// From the top of a line to the foot of its letters.
 const FOOT: f64 = 1.05;
+const LEADER: f64 = 26.0;
+
+pub(super) fn decoration(d: &PdfVal) -> MarkKind {
+    if d.dict_get(b"Subtype") == Some(&PdfVal::name(b"Stamp")) {
+        MarkKind::Stamp
+    } else if d.dict_get(b"IT") == Some(&PdfVal::name(b"FreeTextCallout")) {
+        MarkKind::Callout
+    } else {
+        MarkKind::TextBox
+    }
+}
+
+fn stamp_name(label: &str) -> &'static [u8] {
+    match label.trim() {
+        "Approved" | "معتمد" => b"Approved",
+        "Draft" | "مسودة" => b"Draft",
+        "Confidential" | "سري" => b"Confidential",
+        "Final" | "نهائي" => b"Final",
+        "Reviewed" | "تمت المراجعة" => b"Reviewed",
+        "Void" | "ملغى" => b"Void",
+        _ => b"Custom",
+    }
+}
 
 /// Measure with the font of typed text. It is read once on each thread, because this is asked
 /// after every key.
@@ -143,10 +166,15 @@ fn width_of(quad: &Quad) -> f64 {
 }
 
 /// The same box as high as its text, with the upper side where it was.
-fn fitted(quad: Quad, text: &str, size: f64) -> Result<Quad> {
+fn fitted(quad: Quad, text: &str, size: f64, kind: MarkKind) -> Result<Quad> {
     let wide = width_of(&quad);
     let lines = with_ruler(|ruler| lines(&|piece: &str| ruler.width(piece), text, size, wide))?;
-    let high = height(lines.len(), size);
+    let high = height(lines.len(), size)
+        + if kind == MarkKind::Callout {
+            LEADER
+        } else {
+            0.
+        };
     let (cos, sin) = direction(&quad);
     let [ax, ay, bx, by, ..] = quad;
     let (dx, dy) = (sin * high, -cos * high);
@@ -216,12 +244,55 @@ impl Writer {
         let [r, g, b] = mark.color.map(|c| f64::from(c) / 255.0);
         let color = format!("{r:.4} {g:.4} {b:.4} rg");
         let mut content = format!("q {color}\n");
+        let (cos, sin) = direction(&quad);
+        if matches!(mark.kind, MarkKind::Stamp | MarkKind::Callout) {
+            let bottom = if mark.kind == MarkKind::Callout {
+                LEADER
+            } else {
+                0.
+            };
+            content.push_str(&format!(
+                "{r:.4} {g:.4} {b:.4} RG 1.2 w 1 j 0.7 {:.4} {:.4} {:.4} re S\n",
+                bottom + 0.7,
+                wide - 1.4,
+                high - bottom - 1.4
+            ));
+            if mark.kind == MarkKind::Stamp {
+                d.dict_set(b"Name", PdfVal::name(stamp_name(&mark.text)));
+            } else {
+                let side = |f: f64| if rtl { wide * (1. - f) } else { wide * f };
+                let (tip, knee) = (side(0.05), side(0.36));
+                content.push_str(&format!(
+                    "{tip:.4} 1 m {knee:.4} 12 l {knee:.4} {LEADER} l S\n"
+                ));
+                let mut cl = Vec::new();
+                for (x, y) in [(tip, 1.), (knee, 12.), (knee, LEADER)] {
+                    cl.extend([
+                        PdfVal::Real(quad[4] + cos * x - sin * y),
+                        PdfVal::Real(quad[5] + sin * x + cos * y),
+                    ]);
+                }
+                d.dict_set(b"CL", PdfVal::Array(cl));
+                d.dict_set(b"LE", PdfVal::name(b"None"));
+                let rd = [(-sin).max(0.), cos.max(0.), sin.max(0.), (-cos).max(0.)];
+                d.dict_set(
+                    b"RD",
+                    PdfVal::Array(rd.map(|v| PdfVal::Real(v * LEADER)).to_vec()),
+                );
+                d.dict_set(
+                    b"BS",
+                    PdfVal::Dict(vec![(b"W".to_vec(), PdfVal::Real(1.2))]),
+                );
+            }
+        }
         let lines = lines(&|piece: &str| font.width(piece), &mark.text, size, wide)?;
         for (i, line) in lines.iter().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
-            let x = if rtl {
+            let x = if mark.kind == MarkKind::Stamp {
+                (wide - font.width(line)? * size) * 0.5
+            } else if rtl {
                 wide - PAD - font.width(line)? * size
             } else {
                 PAD
@@ -232,7 +303,6 @@ impl Writer {
         }
         content.push('Q');
         let fonts = font.resources();
-        let (cos, sin) = direction(&quad);
         let ap = builder.try_add_object(PdfVal::Stream {
             dict: vec![
                 (b"Type".to_vec(), PdfVal::name(b"XObject")),
@@ -286,8 +356,7 @@ impl Writer {
     ) -> Result<PdfVal> {
         let mut d = PdfVal::Dict(vec![
             (b"Type".to_vec(), PdfVal::name(b"Annot")),
-            (b"Subtype".to_vec(), PdfVal::name(b"FreeText")),
-            (b"IT".to_vec(), PdfVal::name(b"FreeTextTypeWriter")),
+            (b"Subtype".to_vec(), PdfVal::name(mark.kind.subtype())),
             (b"F".to_vec(), PdfVal::Int(4)),
             (b"P".to_vec(), PdfVal::Ref(page.0, page.1)),
             (
@@ -299,6 +368,11 @@ impl Writer {
                 PdfVal::Dict(vec![(b"W".to_vec(), PdfVal::Int(0))]),
             ),
         ]);
+        match mark.kind {
+            MarkKind::Callout => d.dict_set(b"IT", PdfVal::name(b"FreeTextCallout")),
+            MarkKind::TextBox => d.dict_set(b"IT", PdfVal::name(b"FreeTextTypewriter")),
+            _ => {}
+        }
         if !mark.author.is_empty() {
             d.dict_set(b"T", PdfVal::text_str(&mark.author));
         }
@@ -330,16 +404,30 @@ impl EditSession {
         author: &str,
         date: &str,
     ) -> Result<MarkId> {
-        let (text, quad) = checked(text, quad, size)?;
         let mark = NewMark {
             kind: MarkKind::TextBox,
             quads: vec![quad],
             color,
-            text,
+            text: text.into(),
             author: author.into(),
             date: date.into(),
         };
-        self.add_any(index, mark, None, Some(clean_size(size)? as f32))
+        self.add_label(index, mark, size)
+    }
+
+    /// Add a typewriter box, callout or rubber stamp with embedded, shaped text.
+    pub fn add_label(&mut self, index: usize, mut mark: NewMark, size: f32) -> Result<MarkId> {
+        if !matches!(
+            mark.kind,
+            MarkKind::TextBox | MarkKind::Callout | MarkKind::Stamp
+        ) || mark.quads.len() != 1
+        {
+            return Err(Error::InvalidPdf("expected a single text box".into()));
+        }
+        let (text, quad) = checked(&mark.text, mark.quads[0], size, mark.kind)?;
+        mark.text = text;
+        mark.quads = vec![quad];
+        self.add_any(index, mark, None, Some(clean_size(size)? as f32), None)
     }
 
     /// Change text that was typed with this app: its words, size, colour and place. Returns
@@ -362,7 +450,7 @@ impl EditSession {
         let size = clean_size(size)? as f32;
         // The page may have been turned since. The writing keeps its direction on the paper.
         let quad = along(&old.quads, quads_bounds(&[quad]));
-        let (text, quad) = checked(text, quad, size)?;
+        let (text, quad) = checked(text, quad, size, old.kind)?;
         if same(&old, &text, &quad) && was == size && old.color == Some(color) {
             return Ok(false);
         }
@@ -398,7 +486,7 @@ fn same(old: &Mark, text: &str, quad: &Quad) -> bool {
 }
 
 /// The text as it is kept, and the box as high as it needs to be.
-fn checked(text: &str, quad: Quad, size: f32) -> Result<(String, Quad)> {
+fn checked(text: &str, quad: Quad, size: f32, kind: MarkKind) -> Result<(String, Quad)> {
     let text = typed_text(text);
     if text.trim().is_empty() || quad.iter().any(|v| !v.is_finite()) {
         return Err(Error::InvalidPdf("no text to type".into()));
@@ -409,6 +497,6 @@ fn checked(text: &str, quad: Quad, size: f32) -> Result<(String, Quad)> {
     if let Some(letter) = untypable_letters(&text)?.first() {
         return Err(Error::InvalidPdf(format!("the font has no {letter:?}")));
     }
-    let quad = fitted(quad, &text, clean_size(size)?)?;
+    let quad = fitted(quad, &text, clean_size(size)?, kind)?;
     Ok((text, quad))
 }

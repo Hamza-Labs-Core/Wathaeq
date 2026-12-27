@@ -535,6 +535,7 @@ impl EditSession {
             },
             art: None,
             typed: None,
+            drawing: None,
             answers: Some(to.mark),
             state,
         });

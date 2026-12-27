@@ -39,6 +39,17 @@ You can still change the text after you save the file and open it again. Arabic 
 
 This text lies on top of the page. The text that was already in the file does not change.
 
+## Draw, add shapes and stamp a page
+
+In **Comments**, open **Draw and stamp**. Pick a color in the bar. For a pen or shape, choose the width and opacity. Rectangles and ovals can also have a fill color.
+
+- Drag the **Ink pen** to draw one stroke. Select it and press <kbd>Delete</kbd> to erase the stroke. Use **Undo** or **Redo** to reverse or restore the change.
+- Drag a **Line** or **Arrow** from its start to its end. For a **Rectangle** or **Oval**, drag between opposite corners.
+- Choose **Callout**, enter the text and click the page. Drag to set the box width. The bent leader moves with the box.
+- Choose **Stamp** and pick Approved, Draft, Confidential, Final, Reviewed or Void in the language of the window. Choose **Custom text** for your own Arabic or English label. Click to place it.
+
+With the keyboard, use <kbd>Tab</kbd> to reach the controls. Choose **Place at center** or, for the pen, **Draw with keys**. Draw with the arrow keys and press <kbd>Enter</kbd> to finish or <kbd>Esc</kbd> to cancel. Once placed, move the mark with the arrow keys, hold <kbd>Shift</kbd> for smaller steps and resize with <kbd>+</kbd> or <kbd>-</kbd>. Press <kbd>Enter</kbd> to edit a callout or stamp. Save the PDF to share the marks and their embedded appearances.
+
 ## Change or delete a comment
 
 - Click a comment on the page or in the list to select it.

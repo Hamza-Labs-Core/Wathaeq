@@ -6,8 +6,7 @@ use super::{
     page_rect_to_view,
     save_as::{self, take_chosen, with_target, LateSave, Later, SaveTarget},
     selection::{Span, MOST_PAGES},
-    view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session, Signing,
-    ViewerWindow,
+    view_to_page, MarkBox, MarkCard, Markup, Pixels, RefreshReader, Session, Signing, ViewerWindow,
 };
 use slint::{Color, ComponentHandle, Model, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
@@ -17,9 +16,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use wathaeq_core::marks::Drawing;
 use wathaeq_core::{
-    EditNotice, EditSession, Error, FieldId, FieldValue, Mark, MarkId, MarkKind, NewMark, Quad, Rect, Result,
-    ReviewState, SignPicture, NOTE_SIZE,
+    EditNotice, EditSession, Error, FieldId, FieldValue, Mark, MarkId, MarkKind, NewMark, Quad,
+    Rect, Result, ReviewState, SignPicture, NOTE_SIZE,
 };
 
 /// Smallest free area worth marking, in points.
@@ -93,9 +93,7 @@ pub(crate) fn pdf_date() -> String {
 fn day(date: &str) -> String {
     let d = date.strip_prefix("D:").unwrap_or(date);
     match (d.get(..4), d.get(4..6), d.get(6..8)) {
-        (Some(y), Some(m), Some(day))
-            if d.as_bytes()[..8].iter().all(u8::is_ascii_digit) =>
-        {
+        (Some(y), Some(m), Some(day)) if d.as_bytes()[..8].iter().all(u8::is_ascii_digit) => {
             format!("{y}-{m}-{day}")
         }
         _ => String::new(),
@@ -112,7 +110,7 @@ fn tool_kind(tool: i32) -> Option<MarkKind> {
     })
 }
 
-fn kind_id(kind: MarkKind) -> i32 {
+pub(crate) fn kind_id(kind: MarkKind) -> i32 {
     match kind {
         MarkKind::Highlight => 1,
         MarkKind::Underline => 2,
@@ -121,6 +119,13 @@ fn kind_id(kind: MarkKind) -> i32 {
         MarkKind::TextBox => 5,
         MarkKind::Other => 6,
         MarkKind::Signature => 7,
+        MarkKind::Ink => 8,
+        MarkKind::Line => 9,
+        MarkKind::Arrow => 10,
+        MarkKind::Rectangle => 11,
+        MarkKind::Oval => 12,
+        MarkKind::Callout => 13,
+        MarkKind::Stamp => 14,
     }
 }
 
@@ -165,7 +170,14 @@ impl Session {
         self.markup
             .list
             .iter()
-            .filter(|m| m.page == page && m.kind == MarkKind::TextBox && !m.text.trim().is_empty())
+            .filter(|m| {
+                m.page == page
+                    && matches!(
+                        m.kind,
+                        MarkKind::TextBox | MarkKind::Callout | MarkKind::Stamp
+                    )
+                    && !m.text.trim().is_empty()
+            })
             .flat_map(|m| m.quads.iter().copied())
             .collect()
     }
@@ -184,7 +196,12 @@ impl Session {
     /// What waits for an answer and would change the document.
     pub(crate) fn waiting(&self) -> Vec<Action> {
         let pending = self.pending.borrow();
-        let changes = |a: &&Action| !matches!(a, Action::Save(..) | Action::Write(..) | Action::Rewrite(..));
+        let changes = |a: &&Action| {
+            !matches!(
+                a,
+                Action::Save(..) | Action::Write(..) | Action::Rewrite(..)
+            )
+        };
         pending.iter().filter(changes).cloned().collect()
     }
 
@@ -203,12 +220,16 @@ impl Session {
                     matches!(filled, Ok(Ok(_)))
                 }
                 Action::Text(id, text) => copy.edit_mark(*id, None, Some(text), &date).is_ok(),
-                Action::Recolor(id, color) => copy.edit_mark(*id, Some(*color), None, &date).is_ok(),
-                Action::Reply(to, text) => copy.add_reply(*to, text, author.trim(), &date).is_ok(),
-                Action::State(id, state) => {
-                    copy.set_review_state(*id, *state, author.trim(), &date).is_ok()
+                Action::Recolor(id, color) => {
+                    copy.edit_mark(*id, Some(*color), None, &date).is_ok()
                 }
-                Action::Type(..) | Action::Retype(..) => self.write_into(&mut copy, &action, author),
+                Action::Reply(to, text) => copy.add_reply(*to, text, author.trim(), &date).is_ok(),
+                Action::State(id, state) => copy
+                    .set_review_state(*id, *state, author.trim(), &date)
+                    .is_ok(),
+                Action::Type(..) | Action::Retype(..) => {
+                    self.write_into(&mut copy, &action, author)
+                }
                 // Nobody agreed yet to clear the form or delete a comment. The others are one
                 // click, and nothing that was typed: they are made from what is selected.
                 _ => false,
@@ -228,9 +249,7 @@ impl Session {
 
     /// Answer a comment, and select the answer.
     fn reply(&mut self, to: MarkId, text: &str, author: &str) -> Result<bool> {
-        let id = self
-            .edit
-            .add_reply(to, text, author.trim(), &pdf_date())?;
+        let id = self.edit.add_reply(to, text, author.trim(), &pdf_date())?;
         self.select_comment(Some(id));
         Ok(true)
     }
@@ -413,7 +432,8 @@ impl Session {
         if rect.w < MIN_AREA || rect.h < MIN_AREA {
             return Ok(None);
         }
-        self.add_comment(page, kind, &[rect], color, author).map(Some)
+        self.add_comment(page, kind, &[rect], color, author)
+            .map(Some)
     }
 
     /// Put a note's icon at a point of the turned view, or in the first free place at the
@@ -595,6 +615,13 @@ fn summary(rows: &[Mark], rtl: bool) -> Vec<u8> {
                 "مربع نص",
                 "أخرى",
                 "توقيع",
+                "قلم حبر",
+                "خط",
+                "سهم",
+                "مستطيل",
+                "شكل بيضاوي",
+                "تعليق بسهم",
+                "ختم",
             ],
         )
     } else {
@@ -611,6 +638,13 @@ fn summary(rows: &[Mark], rtl: bool) -> Vec<u8> {
                 "Text box",
                 "Other",
                 "Signature",
+                "Ink pen",
+                "Line",
+                "Arrow",
+                "Rectangle",
+                "Oval",
+                "Callout",
+                "Stamp",
             ],
         )
     };
@@ -776,6 +810,7 @@ fn state_id(state: ReviewState) -> i32 {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
     Import(Vec<u8>),
+    Review(usize, NewMark, Option<Drawing>),
     Selection(i32),
     Area(usize, i32, (f32, f32), (f32, f32)),
     Note(usize, Option<(f32, f32)>),
@@ -873,7 +908,9 @@ fn warning(notice: EditNotice, pages: bool, compact: bool, rtl: bool) -> &'stati
 fn replies_gone(n: usize, rtl: bool) -> String {
     match (rtl, n) {
         (false, 1) => "The comment and its reply were deleted. Undo brings them back.".into(),
-        (false, n) => format!("The comment and its {n} replies were deleted. Undo brings them back."),
+        (false, n) => {
+            format!("The comment and its {n} replies were deleted. Undo brings them back.")
+        }
         (true, 1) => "حُذف التعليق مع الرد عليه. يعيدهما «تراجع».".into(),
         (true, 2) => "حُذف التعليق مع ردّين عليه. يعيدها «تراجع».".into(),
         (true, 3..=10) => format!("حُذف التعليق مع {n} ردود عليه. يعيدها «تراجع»."),
@@ -957,7 +994,11 @@ impl Desk {
     fn ask(&self, win: &ViewerWindow, asked: Asked, action: Action, question: &str) {
         self.wait(action);
         self.asked.set(asked);
-        let answer = if win.get_rtl() { "متابعة" } else { "Continue" };
+        let answer = if win.get_rtl() {
+            "متابعة"
+        } else {
+            "Continue"
+        };
         let ui = win.global::<Markup>();
         ui.set_question_action(answer.into());
         ui.set_question(question.into());
@@ -1005,7 +1046,7 @@ impl Desk {
             Action::Move(id, _) => {
                 let s = self.parts.state.borrow();
                 let mark = s.markup.list.iter().find(|m| m.id == *id);
-                mark.is_none_or(|m| m.size.is_none())
+                mark.is_none_or(|m| m.kind == MarkKind::Signature)
             }
             _ => false,
         };
@@ -1083,7 +1124,11 @@ impl Desk {
         let state = &self.parts.state;
         let place = match &target {
             Some(target) => Some(target.path.clone()),
-            None => state.borrow().save_place.as_ref().map(|p| p.borrow().clone()),
+            None => state
+                .borrow()
+                .save_place
+                .as_ref()
+                .map(|p| p.borrow().clone()),
         };
         if let Some(path) = place {
             if super::drives::keeps_waiting(&path) {
@@ -1195,6 +1240,16 @@ impl Desk {
                 .edit
                 .design_field(*page, name, tool.clone(), *rect, rtl)
                 .map(|()| true),
+            Action::Review(page, mark, drawing) => {
+                let added = match drawing {
+                    Some(path) => s.edit.add_drawing(*page, mark.clone(), path.clone()),
+                    None => s.edit.add_label(*page, mark.clone(), 16.),
+                };
+                added.map(|id| {
+                    s.select_comment(Some(id));
+                    true
+                })
+            }
             Action::Selection(tool) => tool_kind(*tool).map_or(Ok(false), |kind| {
                 s.mark_selection(kind, ink(*tool), &author)
                     .map(|m| m.is_some())
@@ -1246,6 +1301,18 @@ impl Desk {
                     if let Action::Sign(art, ..) = &action {
                         super::sign::store(win, art);
                     }
+                }
+                if changed && matches!(action, Action::Review(..)) {
+                    ui.set_tool(0);
+                    win.global::<Signing>().set_grab(true);
+                    win.set_status(
+                        if rtl {
+                            "تمت إضافة التعليق. استخدم الأسهم لنقله."
+                        } else {
+                            "Mark added. Use the arrow keys to move it."
+                        }
+                        .into(),
+                    );
                 }
                 if matches!(action, Action::Design(..)) {
                     win.set_status(
@@ -1335,6 +1402,116 @@ impl Desk {
         };
         let done = self.request_now(Action::Text(id, draft));
         (typed && (done || !on_page), typed && done)
+    }
+
+    fn review(&self, page: usize, mut points: Vec<(f32, f32)>) {
+        let Some(win) = self.weak.upgrade() else {
+            return;
+        };
+        let ui = win.global::<Markup>();
+        let tool = ui.get_tool();
+        let kind = match tool {
+            7 => MarkKind::Ink,
+            8 => MarkKind::Line,
+            9 => MarkKind::Arrow,
+            10 => MarkKind::Rectangle,
+            11 => MarkKind::Oval,
+            12 => MarkKind::Callout,
+            13 => MarkKind::Stamp,
+            _ => return,
+        };
+        let color = |i: i32| {
+            ui.get_colors()
+                .row_data(i as usize)
+                .map(|c| [c.red(), c.green(), c.blue()])
+        };
+        let ink = ui
+            .get_chosen()
+            .row_data(tool as usize)
+            .and_then(color)
+            .unwrap_or_default();
+        let mut mark = new_mark(kind, Vec::new(), ink, ui.get_author().as_str());
+        let s = self.parts.state.borrow();
+        let Ok(info) = s.doc.page_info(page) else {
+            return;
+        };
+        let rotation = s.options.rotation;
+        let (w, h) = if rotation.is_multiple_of(180) {
+            (info.width, info.height)
+        } else {
+            (info.height, info.width)
+        };
+        let centered = points.is_empty();
+        if centered {
+            let (dx, dy) = ((w * 0.2).min(72.), (h * 0.1).min(30.));
+            points = vec![(w / 2. - dx, h / 2. - dy), (w / 2. + dx, h / 2. + dy)];
+        }
+        let drawing = if matches!(kind, MarkKind::Stamp | MarkKind::Callout) {
+            mark.text = ui.get_caption().trim().to_string();
+            let Ok((natural, _)) = wathaeq_core::measure_text(&mark.text, 16., None) else {
+                return;
+            };
+            let (x, y) = points[0];
+            let drag = (points[1].0 - x).abs();
+            let width = if centered || drag < 12. {
+                natural.max(48.)
+            } else {
+                drag
+            }
+            .min(w);
+            let Ok((_, height)) = wathaeq_core::measure_text(&mark.text, 16., Some(width)) else {
+                return;
+            };
+            let height = height + if kind == MarkKind::Callout { 26. } else { 0. };
+            if mark.text.is_empty() || height > h {
+                win.set_error_text(
+                    if win.get_rtl() {
+                        "أدخل نصًا يتسع له الموضع."
+                    } else {
+                        "Enter text that fits on this page."
+                    }
+                    .into(),
+                );
+                return;
+            }
+            let (x, y) = if centered {
+                ((w - width) / 2., (h - height) / 2.)
+            } else {
+                (x.min(points[1].0), y.min(points[1].1))
+            };
+            let (x, y) = (x.clamp(0., w - width), y.clamp(0., h - height));
+            let Ok(rect) = s.page_rect(page, (x, y), (x + width, y + height)) else {
+                return;
+            };
+            let Ok(quad) = s.doc.display_quad(page, rect) else {
+                return;
+            };
+            mark.quads.push(super::sign::upright(quad, rotation));
+            None
+        } else {
+            let path = points
+                .into_iter()
+                .map(|(x, y)| {
+                    let (x, y) = view_to_page(info, rotation, x.clamp(0., w), y.clamp(0., h));
+                    s.doc.display_to_user(page, x, y).map(|(x, y)| [x, y])
+                })
+                .collect::<Result<Vec<_>>>();
+            let Ok(points) = path else { return };
+            Some(Drawing {
+                points,
+                width: f64::from(1 << ui.get_thickness().clamp(0, 3)),
+                opacity: 1. - 0.25 * f64::from(ui.get_alpha().clamp(0, 3)),
+                fill: if matches!(kind, MarkKind::Rectangle | MarkKind::Oval)
+                    && ui.get_interior() > 0
+                {
+                    color(ui.get_interior() - 1)
+                } else {
+                    None
+                },
+            })
+        };
+        drop(s);
+        self.request(Action::Review(page, mark, drawing));
     }
 
     fn id_at(&self, row: i32) -> Option<MarkId> {
@@ -1470,13 +1647,55 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
             .is_on_text(page.max(0) as usize, x, y)
     });
     let d = Rc::clone(&desk);
+    ui.on_center_mark(move || {
+        if let Some(win) = d.weak.upgrade() {
+            d.review((win.get_current_page() - 1).max(0) as usize, Vec::new());
+        }
+    });
+    let stroke = Rc::new(RefCell::new(Vec::<(f32, f32)>::new()));
+    let path = Rc::clone(&stroke);
+    let weak = win.as_weak();
+    ui.on_trace(move |start, x, y| {
+        let Some(win) = weak.upgrade() else { return };
+        let mut path = path.borrow_mut();
+        if start {
+            path.clear();
+            win.set_status(
+                if win.get_rtl() {
+                    "استخدم الأسهم للرسم ثم اضغط Enter للتثبيت أو Esc للإلغاء."
+                } else {
+                    "Use arrow keys to draw, Enter to place or Esc to cancel."
+                }
+                .into(),
+            );
+        }
+        if path.len() >= 32767
+            || path
+                .last()
+                .is_some_and(|&(a, b)| (a - x).hypot(b - y) < 0.65)
+        {
+            return;
+        }
+        path.push((x, y));
+        win.global::<Markup>()
+            .set_trail(wathaeq_core::stroke_commands(std::slice::from_ref(&*path)).into());
+    });
+    let d = Rc::clone(&desk);
     ui.on_free(move |page, tool, x0, y0, x1, y1| {
-        d.request(Action::Area(
-            page.max(0) as usize,
-            tool,
-            (x0, y0),
-            (x1, y1),
-        ));
+        if tool >= 7 {
+            let mut points = if tool == 7 {
+                std::mem::take(&mut *stroke.borrow_mut())
+            } else {
+                Vec::new()
+            };
+            if points.is_empty() {
+                points.push((x0, y0));
+            }
+            points.push((x1, y1));
+            d.review(page.max(0) as usize, points);
+            return;
+        }
+        d.request(Action::Area(page.max(0) as usize, tool, (x0, y0), (x1, y1)));
     });
     let d = Rc::clone(&desk);
     ui.on_place_note(move |page, x, y| {
@@ -1535,7 +1754,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
             win.invoke_travel(page as i32, y, false);
         }
         // Its frame has the keys that change it.
-        if win.global::<Signing>().get_text() {
+        if win.global::<Signing>().get_placed() {
             win.global::<Signing>().set_grab(true);
         }
     });
@@ -1604,11 +1823,7 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
     ui.on_commit(move || d.commit());
     let d = Rc::clone(&desk);
     ui.on_boxes(move |page, _| {
-        let boxes = d
-            .parts
-            .state
-            .borrow()
-            .selected_boxes(page.max(0) as usize);
+        let boxes = d.parts.state.borrow().selected_boxes(page.max(0) as usize);
         Rc::new(VecModel::from(boxes)).into()
     });
     let d = Rc::clone(&desk);

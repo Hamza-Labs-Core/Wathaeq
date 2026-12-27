@@ -39,6 +39,7 @@ export global Signing {
 
     // The selected signature on the page.
     in property <bool> placed: false;
+    in property <int> frame-kind: 7;
     // It is text that was typed on the page, which the frame moves in the same way.
     in property <bool> text: false;
     in property <int> page: -1;
@@ -429,12 +430,12 @@ export component SignFrame inherits Rectangle {
         border-width: keys.has-focus ? 2px : 1px;
         border-color: Tokens.focus;
         accessible-role: image;
-        accessible-label: Signing.text ? (root.rtl
+        accessible-label: (Signing.frame-kind >= 13 ? Markup.kind-name(Signing.frame-kind, root.rtl) + ". " : "") + (Signing.text ? (root.rtl
             ? "نص على الصفحة. Enter يعدّله، والأسهم تنقله، وزائد وناقص يغيّران حجمه، و Delete يحذفه."
             : "Text on the page. Enter edits it, arrow keys move it, plus and minus resize it, Delete removes it.")
-            : root.rtl
-            ? "توقيع. الأسهم تنقله، وزائد وناقص يغيّران حجمه، و Delete يحذفه."
-            : "Signature. Arrow keys move it, plus and minus resize it, Delete removes it.";
+            : Markup.kind-name(Signing.frame-kind,root.rtl) + ". " + (root.rtl
+            ? "الأسهم تنقله، وزائد وناقص يغيّران حجمه، و Delete يحذفه."
+            : "Arrow keys move it, plus and minus resize it, Delete removes it."));
         keys := FocusScope {
             enabled: root.enabled;
             init => {
