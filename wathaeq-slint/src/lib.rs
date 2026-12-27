@@ -2030,6 +2030,20 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
     ("zoom-in", "Zoom in", "تكبير العرض", "Ctrl+=", false),
     ("zoom-out", "Zoom out", "تصغير العرض", "Ctrl+-", false),
     ("fit-width", "Fit width", "ملاءمة العرض", "Ctrl+0", false),
+    (
+        "new-blank",
+        "New Blank PDF…",
+        "ملف PDF فارغ جديد…",
+        "Ctrl+N",
+        false,
+    ),
+    (
+        "new-pictures",
+        "New PDF from Pictures…",
+        "ملف PDF جديد من صور…",
+        "",
+        false,
+    ),
     ("open", "Open a file", "فتح ملف", "Ctrl+O", false),
     ("close-tab", "Close this file", "إغلاق هذا الملف", "Ctrl+W", false),
     ("next-tab", "Next open file", "الملف المفتوح التالي", "Ctrl+Tab", false),
@@ -2336,7 +2350,9 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 13] = [
+const TAB_COMMANDS: [&str; 15] = [
+    "new-blank",
+    "new-pictures",
     "external-tabs",
     "external-windows",
     "open",

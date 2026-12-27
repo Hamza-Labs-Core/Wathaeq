@@ -68,38 +68,45 @@ pub(crate) struct Drawing {
 }
 
 /// How to turn a photo so that it stands upright: its EXIF orientation, or 1.
-fn upright(jpeg: &[u8]) -> u8 {
+pub(crate) fn upright(jpeg: &[u8]) -> u8 {
     fn find(jpeg: &[u8]) -> Option<u8> {
-        let mut at = 2;
-        loop {
-            let head = jpeg.get(at..at + 4)?;
-            // Segments up to the picture itself.
-            if head[0] != 0xFF || matches!(head[1], 0xD9 | 0xDA) {
-                return None;
-            }
-            let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
-            let body = jpeg.get(at + 4..at + 2 + len)?;
-            at += 2 + len;
-            let Some(tiff) = body.strip_prefix(b"Exif\0\0").filter(|_| head[1] == 0xE1) else {
-                continue;
-            };
-            let big = tiff.starts_with(b"MM");
-            let n16 = |at: usize| {
-                let b = [*tiff.get(at)?, *tiff.get(at + 1)?];
-                Some(if big { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) })
-            };
-            let (a, b) = (usize::from(n16(4)?), usize::from(n16(6)?));
-            let table = if big { (a << 16) | b } else { (b << 16) | a };
-            if table > tiff.len() {
-                return None;
-            }
-            return (0..usize::from(n16(table)?))
-                .map(|i| table + 2 + i * 12)
-                .find(|e| n16(*e) == Some(0x0112))
-                .and_then(|e| u8::try_from(n16(e + 8)?).ok());
+        let tiff = crate::image_io::jpeg_segments(jpeg)
+            .filter(|(marker, _)| *marker == 0xe1)
+            .find_map(|(_, body)| body.strip_prefix(b"Exif\0\0"))?;
+        let big = tiff.starts_with(b"MM");
+        let n16 = |at: usize| {
+            let b = [*tiff.get(at)?, *tiff.get(at + 1)?];
+            Some(if big {
+                u16::from_be_bytes(b)
+            } else {
+                u16::from_le_bytes(b)
+            })
+        };
+        let (a, b) = (usize::from(n16(4)?), usize::from(n16(6)?));
+        let table = if big { (a << 16) | b } else { (b << 16) | a };
+        if table > tiff.len() {
+            return None;
         }
+        (0..usize::from(n16(table)?))
+            .map(|i| table + 2 + i * 12)
+            .find(|e| n16(*e) == Some(0x0112))
+            .and_then(|e| u8::try_from(n16(e + 8)?).ok())
     }
     find(jpeg).filter(|t| (1..=8).contains(t)).unwrap_or(1)
+}
+
+/// Map a unit image to an upright PDF rectangle, including mirrored EXIF orientations.
+pub(crate) fn picture_matrix(turn: u8, w: f32, h: f32) -> [f32; 6] {
+    match turn {
+        2 => [-w, 0., 0., h, w, 0.],
+        3 => [-w, 0., 0., -h, w, h],
+        4 => [w, 0., 0., -h, 0., h],
+        5 => [0., -h, -w, 0., w, h],
+        6 => [0., -h, w, 0., 0., h],
+        7 => [0., h, w, 0., 0., 0.],
+        8 => [0., h, -w, 0., w, 0.],
+        _ => [w, 0., 0., h, 0., 0.],
+    }
 }
 
 /// Fewer pixels and shades for a signature: large pictures are scaled down, and what cannot
@@ -350,18 +357,7 @@ impl SignPicture {
             Self::Image { image, turn, .. } => {
                 let id = builder.embed_image_with_limits(image, Limits::attachment())?;
                 let (w, h) = self.size()?;
-                let cm = match turn {
-                    2 => [-w, 0., 0., h, w, 0.],
-                    3 => [-w, 0., 0., -h, w, h],
-                    4 => [w, 0., 0., -h, 0., h],
-                    5 => [0., -h, -w, 0., w, h],
-                    6 => [0., -h, w, 0., 0., h],
-                    7 => [0., h, w, 0., 0., 0.],
-                    8 => [0., h, -w, 0., w, 0.],
-                    _ => [w, 0., 0., h, 0., 0.],
-                }
-                .map(|v| v.to_string())
-                .join(" ");
+                let cm = picture_matrix(*turn, w, h).map(|v| v.to_string()).join(" ");
                 let images = PdfVal::Dict(vec![(b"Im0".to_vec(), PdfVal::obj_ref(id))]);
                 Ok(Drawing {
                     content: format!("q\n{cm} cm\n/Im0 Do\nQ").into_bytes(),

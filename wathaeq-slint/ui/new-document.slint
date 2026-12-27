@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Button, CheckBox, ComboBox, SpinBox } from "std-widgets.slint";
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Across } from "across.slint";
+import { Tabs } from "tabs.slint";
+
+component Caption inherits Text {
+    color: Tokens.ink;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    vertical-alignment: center;
+    accessible-role: text;
+}
+
+export component NewDocument inherits FocusScope {
+    private property <bool> rtl: Tokens.rtl;
+    private property <bool> fit: Tabs.pictures && natural.checked;
+    in-out property <int> position: 0;
+    function move-selection(by: int) {
+        let to = root.position + by;
+        Tabs.move-picture(root.position, by);
+        root.position = to;
+    }
+    accessible-role: groupbox;
+    accessible-label: heading.text;
+    init => { if Tabs.pictures { natural.focus(); } else { paper.focus(); } }
+    key-pressed(e) => {
+        if e.text == Key.Escape { Tabs.creating = false; return accept; }
+        return reject;
+    }
+    Rectangle {
+        background: Tokens.popover;
+        border-color: Tokens.border-control;
+        border-width: 1px;
+        border-radius: 8px;
+        VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+            heading := Caption {
+                font-size: 17px;
+                font-weight: 700;
+                text: Tabs.pictures ? (root.rtl ? "ملف PDF جديد من صور" : "New PDF from Pictures")
+                    : (root.rtl ? "ملف PDF فارغ جديد" : "New Blank PDF");
+            }
+            if Tabs.pictures: ComboBox {
+                model: Tabs.picture-names;
+                current-index <=> root.position;
+                accessible-label: root.rtl ? "ترتيب الصور" : "Picture order";
+            }
+            if Tabs.pictures: Across {
+                spacing: 8px;
+                Button {
+                    text: root.rtl ? "نقل للأعلى" : "Move up";
+                    enabled: root.position > 0;
+                    clicked => {
+                        root.move-selection(-1);
+                    }
+                }
+                Button {
+                    text: root.rtl ? "نقل للأسفل" : "Move down";
+                    enabled: root.position + 1 < Tabs.picture-names.length;
+                    clicked => {
+                        root.move-selection(1);
+                    }
+                }
+            }
+            natural := CheckBox {
+                visible: Tabs.pictures;
+                checked: true;
+                text: root.rtl ? "ملاءمة حجم الصفحة لكل صورة" : "Fit page size to each picture";
+            }
+            Across {
+                spacing: 10px;
+                sheet := Caption { text: root.rtl ? "حجم الورق" : "Paper size"; }
+                paper := ComboBox {
+                    model: ["A4", "Letter", "Legal", "A3", "A5"];
+                    accessible-label: sheet.text;
+                    enabled: !root.fit;
+                }
+            }
+            landscape := CheckBox {
+                text: root.rtl ? "أفقي" : "Landscape";
+                enabled: !root.fit;
+            }
+            Across {
+                spacing: 10px;
+                amount := Caption {
+                    text: Tabs.pictures ? (root.rtl ? "الهامش (مم)" : "Margin (mm)")
+                        : (root.rtl ? "عدد الصفحات" : "Page count");
+                }
+                number := SpinBox {
+                    minimum: Tabs.pictures ? 0 : 1;
+                    maximum: Tabs.pictures ? 70 : 1000;
+                    value: Tabs.pictures ? 0 : 1;
+                    accessible-label: amount.text;
+                    enabled: !root.fit;
+                }
+            }
+            Across {
+                spacing: 8px;
+                alignment: end;
+                Button {
+                    text: root.rtl ? "إلغاء" : "Cancel";
+                    clicked => { Tabs.creating = false; }
+                }
+                Button {
+                    text: root.rtl ? "إنشاء" : "Create";
+                    clicked => {
+                        Tabs.creating = false;
+                        Tabs.create-pdf(paper.current-index, landscape.checked,
+                            Tabs.pictures ? 0 : number.value, number.value, root.fit);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // The standalone Wathaeq window: the Maktab title bar above the embeddable
 // `WathaeqViewer`. Hosts that embed the viewer (Bareed) import `viewer.slint` directly.
+import { NewDocument } from "new-document.slint";
 import { AboutSlint, Button, Palette } from "std-widgets.slint";
 import {
     HighlightBox,
@@ -268,6 +269,7 @@ export component ViewerWindow inherits Window {
         if e.modifiers.shift {
             return (e.text == "s" || e.text == "S" || e.text == "س") && Tabs.can-save-as && Tabs.run("save-as");
         }
+        if e.text == "n" || e.text == "N" || e.text == "ى" { return Tabs.run("new-blank"); }
         if e.text == "o" || e.text == "خ" { return Tabs.run("open"); }
         if e.text == "w" || e.text == "ص" { return Tabs.run("close-tab"); }
         return false;
@@ -690,6 +692,7 @@ export component ViewerWindow inherits Window {
                 standalone: true;
                 can-open: Tabs.available;
                 open-file => { Tabs.pick(); }
+                new-file(pictures) => { Tabs.start(pictures); }
                 choose-files(range, at) => { Tabs.pick-pages(range, at); }
                 can-save-as: Tabs.can-save-as && root.can-save;
                 save-as => { Tabs.save-as(); }
@@ -811,6 +814,20 @@ export component ViewerWindow inherits Window {
         height: 100%;
     }
 
+
+    private property <bool> creating: Tabs.creating;
+    changed creating => {
+        if root.creating { new-popup.show(); }
+        else { new-popup.close(); root.focus-viewer(); }
+    }
+    new-popup := PopupWindow {
+        close-policy: no-auto-close;
+        width: min(440px, root.width);
+        height: Tabs.pictures ? 390px : 290px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        NewDocument { width: 100%; height: 100%; }
+    }
 
     about-popup := PopupWindow {
         width: 380px;

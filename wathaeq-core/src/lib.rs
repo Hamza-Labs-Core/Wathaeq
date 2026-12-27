@@ -17,6 +17,7 @@ mod attached;
 mod bookmarks;
 mod divided;
 pub mod compare;
+pub mod create;
 pub mod document;
 pub mod error;
 pub mod export;
