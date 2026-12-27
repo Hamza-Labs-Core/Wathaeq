@@ -124,7 +124,7 @@ fn invalid() -> Error {
     Error::InvalidPdf("cannot safely update document metadata".into())
 }
 
-fn read_xml(xml: &str) -> Result<roxmltree::Document<'_>> {
+pub(crate) fn read_xml(xml: &str) -> Result<roxmltree::Document<'_>> {
     roxmltree::Document::parse_with_options(
         xml,
         roxmltree::ParsingOptions {
@@ -175,7 +175,7 @@ fn escape(s: &str) -> String {
         .replace('\r', "&#13;")
 }
 
-fn rewrite(xml: &str, f: &Fields) -> Result<String> {
+pub(crate) fn rewrite(xml: &str, f: &Fields) -> Result<String> {
     let doc = read_xml(xml)?;
     let rdf = doc
         .descendants()
@@ -293,7 +293,7 @@ fn inspect(obj: &Object<'_>, depth: usize, fonts: &mut BTreeSet<Font>, signed: &
 }
 
 impl EditSession {
-    fn xmp(&self) -> Result<Option<String>> {
+    pub(crate) fn xmp(&self) -> Result<Option<String>> {
         let x = self.base_document().raw_pdf().xref();
         let cat = x.get::<Dict<'_>>(x.root_id()).ok_or_else(invalid)?;
         if !cat.contains_key(b"Metadata") {

@@ -13,7 +13,10 @@
 // First, so that the others have its macro.
 #[macro_use]
 mod pack;
+pub mod accessibility;
 mod attached;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod batch;
 mod bookmarks;
 mod divided;
 pub mod compare;

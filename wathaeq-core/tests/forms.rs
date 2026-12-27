@@ -632,3 +632,33 @@ fn dependent_totals_are_saved_and_undone_with_the_input() {
     assert!(edit.undo());
     assert_eq!(field(&edit.form().fields, "Grand").text, "");
 }
+
+#[test]
+fn accessibility_repairs_a_missing_field_label_and_tab_order() {
+    let bytes = form(
+        "",
+        "",
+        1,
+        &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (city) /Rect [20 60 220 80] >>"],
+    );
+    let mut review = open(&bytes).accessibility().unwrap();
+    let index = review
+        .items()
+        .iter()
+        .position(|item| item.role == "Field")
+        .unwrap();
+    assert!(review.findings.iter().any(|f| f.item == Some(index + 1)));
+    review.edit(index, "Field", "المدينة").unwrap();
+    let copy = review.repair("عنوان", "ar", true).unwrap();
+    assert!(contains(&copy, "/StructParent") && contains(&copy, "/OBJR"));
+    let reopened = open(&copy);
+    let checked = reopened.accessibility().unwrap();
+    assert!(checked
+        .items()
+        .iter()
+        .any(|item| item.role == "Field" && item.description == "المدينة"));
+    assert!(!checked
+        .findings
+        .iter()
+        .any(|f| f.en.contains("Tab order") || f.en.contains("no label")));
+}

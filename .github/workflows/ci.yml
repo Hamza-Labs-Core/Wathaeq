@@ -68,6 +68,15 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           WATHAEQ_PRINT_OUT: ${{ runner.temp }}/print
+          WATHAEQ_UA_FIXTURE: ${{ runner.temp }}/repaired.pdf
+      - name: Check the repaired picture with veraPDF against PDF/UA-1
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/repaired.pdf"
+          docker run --rm --network none -v "$RUNNER_TEMP/repaired.pdf:/data/repaired.pdf:ro" \
+            verapdf/cli:v1.30.2 --format xml -f ua1 /data/repaired.pdf | tee "$RUNNER_TEMP/ua.xml"
+          grep -q 'isCompliant="true"' "$RUNNER_TEMP/ua.xml"
       # Text, fonts and pages as programs that share no code with ours read them.
       - name: Read the PDFs with Poppler and PDFium
         if: ${{ !cancelled() && runner.os == 'Linux' }}
