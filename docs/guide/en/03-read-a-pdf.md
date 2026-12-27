@@ -102,7 +102,7 @@ A link to another page of the PDF jumps to that page. Other links, such as ones 
 ## Add, change or remove a link
 
 1. Select words on one page. Press <kbd>Ctrl+K</kbd> and choose **Edit links**.
-2. Type a complete HTTPS or HTTP web address, a mail address starting with `mailto:`, or a page number. A page link follows the page if you move it.
+2. Type a full web address (HTTPS or HTTP), a mail address starting with `mailto:`, or a page number. A page link follows the page if you move it.
 3. Leave the area blank for selected words. For a picture or another area, drag a rectangle on the page while the panel is open. You can also type four numbers separated by spaces. For example, `40 60 120 20` starts 40 points from the left and 60 from the top and covers 120 by 20 points.
 4. Press <kbd>Enter</kbd> or choose **Add link**, then [save](10-save.md). The words and pictures look the same.
 
