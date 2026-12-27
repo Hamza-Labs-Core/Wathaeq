@@ -2259,6 +2259,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         "",
         false,
     ),
+    (
+        "present",
+        "Full screen presentation",
+        "عرض بملء الشاشة",
+        "F5",
+        false,
+    ),
     ("about", "About Wathaeq", "حول وثائق", "", false),
 ];
 
@@ -3512,7 +3519,9 @@ fn bind_session(
                 .map(|w| (w.get_single_page_mode(), w.get_current_page()))
                 .unwrap_or((false, 1));
 
-            let visible = if single_mode {
+            let visible = if weak.upgrade().is_some_and(|w| w.get_presenting()) {
+                vec![(cur_page_1based.max(1) as usize - 1).min(total - 1)]
+            } else if single_mode {
                 let idx = (cur_page_1based.max(1) as usize - 1).min(total - 1);
                 s.row_mates(idx)
             } else {
