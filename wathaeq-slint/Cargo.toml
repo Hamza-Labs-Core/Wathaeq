@@ -9,7 +9,7 @@ license.workspace = true
 [features]
 default = ["desktop-clipboard"]
 # Desktop clipboard fallback (`arboard`). Mobile hosts disable this and handle `copy-text`.
-desktop-clipboard = ["dep:arboard"]
+desktop-clipboard = ["dep:arboard", "arboard/image-data"]
 # Bring a desktop window to the front when an update asks about its changes.
 winit = ["slint/unstable-winit-030", "maktab-kit/winit"]
 # The files opened last, on the start page and in the command field.

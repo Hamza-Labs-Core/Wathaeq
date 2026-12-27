@@ -82,6 +82,7 @@ In notes, form fields with several lines and text typed on a page, <kbd>Home</kb
 
 | Keys | Action |
 | --- | --- |
+| <kbd>Ctrl+N</kbd> | Start a blank PDF |
 | <kbd>Ctrl+O</kbd> | Open a file |
 | <kbd>Ctrl+Tab</kbd>, <kbd>Ctrl+Shift+Tab</kbd> | Next open file, or the one before |
 | <kbd>Ctrl+W</kbd> | Close this file |

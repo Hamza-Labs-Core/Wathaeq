@@ -1314,3 +1314,77 @@ fn the_buttons_ask_for_files_when_no_path_is_typed() {
         assert!(find(ui.window(), "Insert Here").is_some());
     });
 }
+
+#[test]
+fn new_documents_from_the_keyboard_and_picture_picker() {
+    on_ui_thread(|| {
+        let folder = Folder::new("new-documents");
+        let picture = |name, w, h| {
+            folder.file(
+                name,
+                &wathaeq_core::image_io::encode_png(w, h, &vec![255; (w * h * 4) as usize])
+                    .unwrap(),
+            )
+        };
+        let first = picture("a.png", 24, 12);
+        let second = picture("z.png", 12, 36);
+        for rtl in [false, true] {
+            let (ui, tabs, saved, _) = common::tabbed(rtl);
+            ui.set_dark(rtl);
+            let controls = ui.global::<Tabs>();
+            let blank = if rtl {
+                "ملف PDF فارغ جديد…"
+            } else {
+                "New Blank PDF…"
+            };
+            let pictures = if rtl {
+                "ملف PDF جديد من صور…"
+            } else {
+                "New PDF from Pictures…"
+            };
+            assert!(find(ui.window(), blank).is_some());
+            assert!(find(ui.window(), pictures).is_some());
+            ui.invoke_focus_viewer();
+            ui.window().dispatch_event(WindowEvent::KeyPressed {
+                text: Key::Control.into(),
+            });
+            key(ui.window(), if rtl { "ى" } else { "n" });
+            ui.window().dispatch_event(WindowEvent::KeyReleased {
+                text: Key::Control.into(),
+            });
+            assert!(controls.get_creating());
+            assert!(!controls.get_pictures());
+            controls.set_creating(false);
+            controls.invoke_create_pdf(1, true, 3, 0, false);
+            settle(ui.window());
+            assert!(ui.get_dirty() && controls.get_untitled());
+            assert_eq!(ui.get_pages(), 3);
+            assert!(find(ui.window(), pictures).is_some());
+            let asked = Rc::new(std::cell::Cell::new(false));
+            let called = Rc::clone(&asked);
+            controls.on_save_as(move || called.set(true));
+            ui.invoke_organize_save(false, false);
+            assert!(asked.get() && saved.borrow().is_empty());
+            let picked = Rc::clone(&tabs);
+            let paths = vec![first.clone(), second.clone()];
+            controls.on_pick_pictures(move || picked.start_pictures(paths.clone()));
+            ui.invoke_run_command("new-pictures".into());
+            assert!(controls.get_creating() && controls.get_pictures());
+            controls.invoke_move_picture(1, -1);
+            assert!(controls
+                .get_picture_names()
+                .row_data(0)
+                .unwrap()
+                .contains("z.png"));
+            controls.set_creating(false);
+            controls.invoke_create_pdf(0, false, 0, 0, true);
+            wait_until("picture tab", || controls.get_items().row_count() == 2);
+            assert_eq!(ui.get_pages(), 2);
+            assert!(ui.get_paper_height() > ui.get_paper_width());
+            assert!(controls.get_items().iter().all(|item| item.unsaved));
+            tabs.select(0);
+            assert_eq!(ui.get_pages(), 3);
+            assert!(ui.get_dirty());
+        }
+    });
+}

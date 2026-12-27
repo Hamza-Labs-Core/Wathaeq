@@ -23,6 +23,19 @@ export global Tabs {
 
     // Choose files to open.
     callback pick();
+    callback pick-pictures();
+    in-out property <bool> creating: false;
+    in-out property <bool> pictures: false;
+    in property <[string]> picture-names;
+    in property <bool> untitled;
+    callback move-picture(int, int);
+    callback create-pdf(int, bool, int, int, bool);
+    public function start(pictures: bool) {
+        if self.creating { return; }
+        self.pictures = pictures;
+        if pictures { self.pick-pictures(); }
+        else { self.creating = true; }
+    }
     // Choose files to insert in front of a page, or for the merge list (-1), with a page range.
     callback pick-pages(string, int);
     // Choose where to save the current file, and save it there.
@@ -61,6 +74,8 @@ export global Tabs {
     // Commands of the window that are about its files. False for any other.
     public function run(id: string) -> bool {
         if !self.available { return false; }
+        if id == "new-blank" { self.start(false); return true; }
+        if id == "new-pictures" { self.start(true); return true; }
         if id == "open" { self.pick(); return true; }
         if id == "save-as" {
             if self.can-save-as && self.current >= 0 { self.save-as(); }

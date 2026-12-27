@@ -1117,6 +1117,10 @@ impl Desk {
     /// Write the file, once its drive answers. Everything is asked and finished by now, so that
     /// the answer disturbs nobody.
     fn save(&self, win: &ViewerWindow, compact: bool, decrypt: bool, target: Option<SaveTarget>) {
+        if target.is_none() && win.global::<crate::Tabs>().get_untitled() {
+            win.global::<crate::Tabs>().invoke_save_as();
+            return;
+        }
         let state = &self.parts.state;
         let place = match &target {
             Some(target) => Some(target.path.clone()),
@@ -1928,6 +1932,10 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         let Some(win) = d.weak.upgrade() else {
             return false;
         };
+        if win.global::<crate::Tabs>().get_untitled() {
+            win.global::<crate::Tabs>().invoke_save_as();
+            return false;
+        }
         let place = d.parts.state.borrow().save_place.clone();
         if place.is_some_and(|place| super::drives::keeps_waiting(&place.borrow())) {
             let said = if win.get_rtl() {

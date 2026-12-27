@@ -25,7 +25,7 @@ After you save, search finds the text of the watermark. Arabic text is written w
 3. For a solid fill instead, choose **Background** and enter six hexadecimal digits, such as `#CDE9FF` for pale blue. The color fills the page behind its contents. An opaque scan or white rectangle can hide it.
 4. Set **Opacity**. Choose **Preview** to see the first selected page, or page 1 if nothing is selected. Preview again after changing a setting. Only **Apply** changes the document.
 
-Use **Tab** and **Shift+Tab** to move between controls, the arrow keys to adjust sliders, and **Space** or **Enter** to activate a button. Choose **Text** to return to the text watermark.
+Use <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> to move between controls, the arrow keys to adjust sliders, and <kbd>Space</kbd> or <kbd>Enter</kbd> to activate a button. Choose **Text** to return to the text watermark.
 
 ## Add Bates numbers
 

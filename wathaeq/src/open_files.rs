@@ -115,10 +115,11 @@ fn save_as(weak: &Weak<ViewerWindow>, tabs: &Rc<TabSet>) {
         return;
     };
     // When the drive of the file is gone, the system offers a folder it knows.
-    let folder = drives::answers(&name, drives::SOON).then(|| {
-        let folder = safe_default_output_dir(&name, default_managed_install_dir().as_deref());
-        std::path::absolute(&folder).unwrap_or(folder)
-    });
+    let folder = (!win.global::<Tabs>().get_untitled() && drives::answers(&name, drives::SOON))
+        .then(|| {
+            let folder = safe_default_output_dir(&name, default_managed_install_dir().as_deref());
+            std::path::absolute(&folder).unwrap_or(folder)
+        });
     let title = if win.get_rtl() {
         "حفظ باسم"
     } else {
@@ -208,6 +209,27 @@ pub(crate) fn wire(win: &ViewerWindow, tabs: &Rc<TabSet>) {
     let weak = win.as_weak();
     let ui = win.global::<Tabs>();
     ui.set_can_save_as(true);
+    let (w, t) = (weak.clone(), Rc::clone(tabs));
+    ui.on_pick_pictures(move || {
+        let Some(win) = w.upgrade() else { return };
+        let asking = asking::for_file(&win);
+        let title = if win.get_rtl() {
+            "اختيار صور"
+        } else {
+            "Choose pictures"
+        };
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_parent(&win.window().window_handle())
+            .set_title(title)
+            .add_filter(title, &["jpg", "jpeg", "png", "webp", "tif", "tiff"])
+            .pick_files();
+        let tabs = Rc::clone(&t);
+        let _ = slint::spawn_local(async move {
+            let files = dialog.await.unwrap_or_default();
+            drop(asking);
+            tabs.start_pictures(files.iter().map(|file| file.path().to_path_buf()).collect());
+        });
+    });
     let (w, t) = (weak.clone(), Rc::clone(tabs));
     ui.on_save_as(move || save_as(&w, &t));
     let ui_compare = win.global::<Comparing>();

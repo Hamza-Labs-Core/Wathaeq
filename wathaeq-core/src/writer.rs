@@ -503,8 +503,8 @@ impl PdfBuilder {
                 (b"BitsPerComponent".to_vec(), PdfVal::Int(8)),
                 (b"Filter".to_vec(), PdfVal::name(b"DCTDecode")),
             ];
-            if img.color == ImageColor::Cmyk {
-                // Adobe CMYK JPEGs commonly invert channels; keep standard default decode.
+            if img.color == ImageColor::Cmyk && crate::image_io::adobe_jpeg(jpeg) {
+                // Adobe CMYK and YCCK use inverted samples. Plain CMYK does not.
                 dict.push((
                     b"Decode".to_vec(),
                     PdfVal::Array(vec![
