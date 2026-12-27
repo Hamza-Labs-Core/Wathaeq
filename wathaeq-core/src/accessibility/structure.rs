@@ -45,12 +45,12 @@ fn parent_entries<'a>(
             }
         }
         if let Some(V::Array(nums)) = get(b, node, b"Nums") {
-            for pair in nums.chunks_exact(2) {
-                let value = match &pair[1] {
+            for [key, value] in nums.as_chunks::<2>().0 {
+                let value = match value {
                     V::Ref(id, _) => b.get_object(*id),
                     other => Some(other),
                 };
-                if let (Some(key), Some(V::Array(array))) = (pair[0].as_i64(), value) {
+                if let (Some(key), Some(V::Array(array))) = (key.as_i64(), value) {
                     entries.insert(key, array.as_slice());
                 }
             }

@@ -165,7 +165,7 @@ impl Workflow {
                     }
                     Step::Protect => {
                         // Fresh key and salts for each document, never stored in the workflow.
-                        let lock = Protection::new(password, &String::new(), Allowed::default())
+                        let lock = Protection::new(password, password, Allowed::default())
                             .map_err(|_| {
                                 invalid(
                                     "Supply a valid opening password / أدخل كلمة مرور صالحة للفتح",
