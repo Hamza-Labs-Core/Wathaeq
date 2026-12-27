@@ -207,6 +207,15 @@ fn printed_state(doc: &Document, base: &[u8]) -> Outcome<Vec<u8>> {
     let Some(layers) = Layers::on_paper(doc) else {
         return Ok(base.to_vec());
     };
+    layer_state(doc, base, layers.numbers_off())
+}
+
+/// Apply a rendering configuration without changing any page or source stream.
+pub(crate) fn layer_state(
+    doc: &Document,
+    base: &[u8],
+    hidden: Vec<hayro_syntax::object::ObjectIdentifier>,
+) -> Outcome<Vec<u8>> {
     let mut change = Change::new(doc, base)?;
     let root = change.xref().root_id();
     let gen = checked_pdf_gen(root.gen_number)?;
@@ -217,10 +226,14 @@ fn printed_state(doc: &Document, base: &[u8]) -> Outcome<Vec<u8>> {
         return Ok(base.to_vec());
     };
     let mut off = Vec::new();
-    for id in layers.numbers_off() {
+    for id in hidden {
         off.push(PdfVal::Ref(id.obj_number, checked_pdf_gen(id.gen_number)?));
     }
-    let state = vec![(b"OFF".to_vec(), PdfVal::Array(off))];
+    // This transient rendering configuration has already evaluated any usage rules.
+    let state = vec![
+        (b"OFF".to_vec(), PdfVal::Array(off)),
+        (b"AS".to_vec(), PdfVal::Array(Vec::new())),
+    ];
     all.dict_set(b"D", PdfVal::Dict(state));
     catalog.dict_set(b"OCProperties", all);
     change.put(root.obj_number, gen, catalog);

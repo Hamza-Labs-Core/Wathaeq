@@ -265,6 +265,42 @@ fn problem_text(problem: &FieldProblem, rtl: bool) -> String {
     }
 }
 
+fn import_summary(report: &wathaeq_core::forms::exchange::Report, rtl: bool) -> String {
+    use std::fmt::Write;
+    use wathaeq_core::forms::exchange::Rejection;
+    let count = report.changed;
+    let mut summary = if rtl {
+        format!("عدد الحقول التي تغيّرت: {count}")
+    } else {
+        format!("Fields changed: {count}")
+    };
+    if !report.rejected.is_empty() {
+        summary.push_str(if rtl {
+            "\n\nتعذّر استيراد الحقول التالية"
+        } else {
+            "\n\nThese fields could not be imported"
+        });
+    }
+    for (name, why) in &report.rejected {
+        let explanation = match (why, rtl) {
+            (Rejection::Unknown, false) => "Field not found.".into(),
+            (Rejection::Unknown, true) => "الحقل غير موجود.".into(),
+            (Rejection::Ambiguous, false) => "The field name is repeated.".into(),
+            (Rejection::Ambiguous, true) => "اسم الحقل مكرّر.".into(),
+            (Rejection::Choice, false) => "The value is not an allowed choice.".into(),
+            (Rejection::Choice, true) => "القيمة ليست من الخيارات المسموح بها.".into(),
+            (Rejection::Type, false) => "The value does not match the field type.".into(),
+            (Rejection::Type, true) => "القيمة لا تناسب نوع الحقل.".into(),
+            (Rejection::Field(FieldProblem::ReadOnly), false) => "This field is read-only.".into(),
+            (Rejection::Field(FieldProblem::ReadOnly), true) => "هذا الحقل للقراءة فقط.".into(),
+            (Rejection::Field(problem), _) => problem_text(problem, rtl),
+        };
+        let name = name.replace(['\r', '\n'], " ");
+        let _ = write!(summary, "\n\u{2068}{name}\u{2069} — {explanation}");
+    }
+    summary
+}
+
 /// Said before the first change to a form with a second copy.
 pub(crate) fn copy_warning(rtl: bool) -> &'static str {
     if rtl {
@@ -391,6 +427,31 @@ pub(crate) fn run(desk: &Desk, win: &ViewerWindow, action: &Action) -> bool {
     let result = match action {
         Action::Fill(id, value) => s.edit.fill_field(*id, value.clone(), font()),
         Action::ClearForm => s.edit.clear_form(font()).map(Ok),
+        Action::ImportData(bytes) => {
+            match wathaeq_core::forms::exchange::import(&mut s.edit, bytes, font()) {
+                Ok(report) => {
+                    let summary = import_summary(&report, rtl);
+                    if report.rejected.is_empty() {
+                        win.set_status(summary.into());
+                    } else {
+                        ui.set_report(summary.into());
+                    }
+                    s.forms.edited = None;
+                    Ok(Ok(report.changed != 0))
+                }
+                Err(_) => {
+                    win.set_error_text(
+                        if rtl {
+                            "تعذّر استيراد البيانات. اختر ملف XFDF أو FDF صالحًا."
+                        } else {
+                            "Could not import data. Choose a valid XFDF or FDF file."
+                        }
+                        .into(),
+                    );
+                    return false;
+                }
+            }
+        }
         _ => return false,
     };
     match result {
@@ -710,6 +771,67 @@ pub(crate) fn bind(win: &ViewerWindow, desk: &Rc<Desk>, can_save: bool) -> Rc<Fi
     let ui = win.global::<Forms>();
     ui.set_options(Rc::new(VecModel::<FormOption>::default()).into());
     ui.on_month_of(month);
+    ui.set_report("".into());
+    let f = Rc::clone(&filler);
+    ui.on_exchange(move |export, path| {
+        use wathaeq_core::forms::exchange::{self, Format};
+        let Some(win) = f.window() else { return };
+        if !f.settle()
+            || !f.desk.parts.state.borrow().pending.borrow().is_empty()
+            || f.desk
+                .parts
+                .installing
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let path = std::path::Path::new(path.as_str());
+        let rtl = win.get_rtl();
+        if export {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let format = match ext.as_str() {
+                "xfdf" => Some(Format::Xfdf),
+                "fdf" => Some(Format::Fdf),
+                "csv" => Some(Format::Csv),
+                _ => None,
+            };
+            let state = f.desk.parts.state.borrow();
+            let bytes = format.and_then(|kind| exchange::export(&state.edit, kind).ok());
+            if bytes.is_some_and(|bytes| wathaeq_core::write_atomic(path, &bytes).is_ok()) {
+                win.set_error_text("".into());
+                win.set_status(
+                    if rtl {
+                        "صُدّرت بيانات النموذج."
+                    } else {
+                        "Form data exported."
+                    }
+                    .into(),
+                );
+                return;
+            }
+        } else {
+            let limits = wathaeq_core::Limits {
+                max_input_bytes: exchange::MAX_BYTES,
+                ..Default::default()
+            };
+            if let Ok(bytes) = super::read_bounded_local_file(path, limits) {
+                f.desk.request(Action::ImportData(bytes.into()));
+                return;
+            }
+        }
+        win.set_error_text(
+            if rtl {
+                "تعذّر نقل بيانات النموذج. تحقّق من الأذونات واستخدم XFDF أو FDF. يتوفر CSV للتصدير فقط."
+            } else {
+                "Could not transfer form data. Check permissions and use XFDF or FDF. CSV is for export only."
+            }
+            .into(),
+        );
+    });
     let f = Rc::clone(&filler);
     ui.on_design(move |kind, name, options, position| {
         use wathaeq_core::FieldTool;

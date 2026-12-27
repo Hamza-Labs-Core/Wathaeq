@@ -60,25 +60,14 @@ pub trait AttachedStore: Send + Sync {
 }
 
 /// The files of the document, as the window lists them.
-pub(crate) fn entries(edit: &wathaeq_core::EditSession) -> ModelRc<AttachmentEntry> {
-    let files = edit.base_document().embedded_files();
-    // Extraction indices stay in the original document even after a page move.
-    let mut positions = std::collections::HashMap::new();
-    if files.iter().any(|file| file.page.is_some()) {
-        for page in edit.page_summaries() {
-            if let Some(base) = page.base_page {
-                positions.entry(base).or_insert(page.index);
-            }
-        }
-    }
+pub(crate) fn entries(doc: &Document) -> ModelRc<AttachmentEntry> {
+    let files = doc.embedded_files();
     let entries: Vec<AttachmentEntry> = files
         .iter()
         .map(|f| AttachmentEntry {
             name: f.name.as_str().into(),
-            page: f
-                .page
-                .map_or(0, |p| (positions.get(&p).copied().unwrap_or(p) + 1) as i32),
-            can_jump: f.page.is_some_and(|p| positions.contains_key(&p)),
+            page: f.page.map_or(0, |p| (p + 1) as i32),
+            can_jump: f.page.is_some(),
             description: f
                 .description
                 .as_deref()
@@ -325,6 +314,7 @@ enum Ready {
 /// What is saved after the question.
 enum Waiting {
     One(Origin, AttachedFile),
+    Renamed(AttachedFile, PathBuf, bool),
     All(Origin, Vec<Look>),
 }
 
@@ -477,7 +467,7 @@ impl Saver {
             return None;
         }
         let (source, state) = self.tabs.upgrade()?.showing()?;
-        let doc = Arc::clone(state.borrow().edit.base_document());
+        let doc = Arc::clone(state.borrow().document());
         Some(Origin { doc, source })
     }
 
@@ -632,12 +622,24 @@ impl Saver {
         };
         match (answer, waiting) {
             (AttachedAnswer::Cancel, _) => {}
+            (_, Waiting::Renamed(file, to, new)) => self.write_one(file, to, new),
             (AttachedAnswer::Others, Waiting::All(from, mut looks)) => {
                 looks.retain(|look| !look.asks());
                 self.choose(Waiting::All(from, looks));
             }
             (_, waiting) => self.choose(waiting),
         }
+    }
+
+    fn write_one(&self, file: AttachedFile, to: PathBuf, new: bool) {
+        let Some(in_use) = self.in_use() else { return };
+        let store = Arc::clone(&self.store);
+        self.start(move |stop| {
+            if stop.load(Ordering::Relaxed) {
+                return Ready::Said(nothing_saved());
+            }
+            Ready::Said(save_one(store.as_ref(), &file, &to, new, &in_use))
+        });
     }
 
     /// Let the system ask where, and save there.
@@ -657,6 +659,7 @@ impl Saver {
             Some((saver, chosen?))
         };
         match waiting {
+            Waiting::Renamed(..) => unreachable!("a destination was already chosen"),
             Waiting::One(from, file) => {
                 let name = file.name.clone();
                 let then = move |chosen: Option<PathBuf>| {
@@ -666,16 +669,26 @@ impl Saver {
                     // Without an answer nothing is replaced.
                     let there = crate::drives::answers(&to, crate::drives::PATIENT);
                     let new = !there || to.symlink_metadata().is_err();
-                    let Some(in_use) = saver.in_use() else {
-                        return;
-                    };
-                    let store = Arc::clone(&saver.store);
-                    saver.start(move |stop| {
-                        if stop.load(Ordering::Relaxed) {
-                            return Ready::Said(nothing_saved());
+                    if to.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                        name != file.name && wathaeq_core::attachment_warning(name)
+                    }) {
+                        if let Some(win) = saver.weak.upgrade() {
+                            let ui = win.global::<Attached>();
+                            saver.waiting.replace(Some(Waiting::Renamed(file, to, new)));
+                            ui.set_of_many(false);
+                            ui.set_text(if win.get_rtl() { "قد يشغّل الاسم الجديد برامج أو أوامر عند فتح الملف. لا تحفظه إلا إذا كنت تثق بمصدره." } else { "With the new name this file may run programs or commands when opened. Save only if you trust its source." }.into());
+                            ui.set_title(
+                                if win.get_rtl() {
+                                    "تحذير أمني"
+                                } else {
+                                    "Security warning"
+                                }
+                                .into(),
+                            );
                         }
-                        Ready::Said(save_one(store.as_ref(), &file, &to, new, &in_use))
-                    });
+                        return;
+                    }
+                    saver.write_one(file, to, new);
                 };
                 self.store
                     .ask_file(&win, &from.source, &name, Box::new(then));

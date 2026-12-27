@@ -576,3 +576,44 @@ fn a_refused_picture_is_a_grey_box_on_a_readable_page() {
         }
     }
 }
+
+#[test]
+fn view_overrides_change_pixels_without_leaking_into_export() {
+    use wathaeq_core::LayerIntent;
+    use wathaeq_render::{export_pages_to_images, ImageExportOptions};
+    let drawing = "/OC /Plan BDC 0 0 0 rg 0 0 40 40 re f EMC";
+    let mut bytes = String::from("%PDF-1.7\n");
+    let mut xref = String::from("0000000000 65535 f \n");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /ON [5 0 R] >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R /Resources << /Properties << /Plan 5 0 R >> >> >>".into(),
+        format!("<< /Length {} >>\nstream\n{drawing}\nendstream",drawing.len()),
+        "<< /Type /OCG /Name (Plan) /Usage << /View << /ViewState /ON >> /Export << /ExportState /OFF >> >> >>".into(),
+    ];
+    for (i, obj) in objects.iter().enumerate() {
+        xref += &format!("{:010} 00000 n \n", bytes.len());
+        bytes += &format!("{} 0 obj\n{obj}\nendobj\n", i + 1);
+    }
+    bytes += &format!(
+        "xref\n0 6\n{xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        bytes.len()
+    );
+    let doc = Document::open(bytes.into_bytes(), Limits::standalone()).unwrap();
+    let stop = AtomicBool::new(false);
+    let render = |d: &Document| render_checked(d, 0, 1., RenderOptions::default(), &stop).unwrap();
+    let off = doc
+        .layer_snapshot(LayerIntent::View, &[(0, false)])
+        .unwrap()
+        .unwrap();
+    let (dark, blank) = (render(&doc), render(&off));
+    assert!(dark.rgba.chunks_exact(4).any(|p| p[0] < 20));
+    assert!(blank.rgba.chunks_exact(4).all(|p| p[0] > 240));
+    let opts = ImageExportOptions {
+        dpi: 72,
+        ..Default::default()
+    };
+    let exported = export_pages_to_images(&doc, None, opts, &stop).unwrap();
+    assert_eq!(exported[0].bytes, blank.to_png().unwrap());
+    assert_eq!(render(&doc).rgba, dark.rgba);
+}

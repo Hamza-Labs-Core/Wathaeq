@@ -633,3 +633,38 @@ fn design_on_the_current_page_in_both_languages() {
         }
     });
 }
+
+#[test]
+fn form_import_reports_each_rejection_in_the_chosen_language() {
+    on_ui_thread(|| {
+        for rtl in [false, true] {
+            let (ui, _) = open(rtl);
+            let words = sample_form::words(rtl);
+            let form = ui.global::<Forms>();
+            let path =
+                std::env::temp_dir().join(format!("wathaeq-exchange-{}.xfdf", std::process::id()));
+            let xml = format!(
+                r#"<xfdf><fields><field name="{}"><value>Sara</value></field><field name="{}"><value>xyz</value></field><field name="missing"><value>?</value></field></fields></xfdf>"#,
+                words.name, words.city
+            );
+            std::fs::write(&path, xml).unwrap();
+            form.invoke_exchange(false, path.to_str().unwrap().into());
+            settle(ui.window());
+            assert!(ui.get_dirty());
+            let report = form.get_report();
+            assert!(report.contains(words.city) && report.contains("missing"));
+            assert!(report.contains(if rtl {
+                "الخيارات"
+            } else {
+                "allowed choice"
+            }));
+            press(&ui, Key::Escape);
+            assert!(form.get_report().is_empty());
+            form.invoke_exchange(true, path.to_str().unwrap().into());
+            assert!(std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("<value>Sara</value>"));
+            std::fs::remove_file(path).unwrap();
+        }
+    });
+}

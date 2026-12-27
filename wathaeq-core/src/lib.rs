@@ -51,6 +51,7 @@ pub mod properties;
 mod protect;
 mod reading;
 mod layers;
+pub use layers::{LayerInfo, LayerIntent};
 mod left_out;
 mod needs;
 pub mod redact;
@@ -69,7 +70,7 @@ pub mod text;
 mod unfinished;
 pub mod writer;
 
-pub use attached::{AttachedFile, AttachedLook, Risk};
+pub use attached::{attachment_warning, AttachedFile, AttachedLook, Risk};
 #[cfg(feature = "write-text")]
 pub use shaping::ARABIC_FONT;
 pub use shrink::Smaller;

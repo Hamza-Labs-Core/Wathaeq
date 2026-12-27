@@ -126,6 +126,7 @@ pub(crate) fn kind_id(kind: MarkKind) -> i32 {
         MarkKind::Oval => 12,
         MarkKind::Callout => 13,
         MarkKind::Stamp => 14,
+        MarkKind::FileAttachment => 15,
     }
 }
 
@@ -471,6 +472,11 @@ impl Session {
         color: [u8; 3],
         author: &str,
     ) -> Result<MarkId> {
+        let rect = self.note_rect(page, at, rtl)?;
+        self.add_comment(page, MarkKind::Note, &[rect], color, author)
+    }
+
+    fn note_rect(&mut self, page: usize, at: Option<(f32, f32)>, rtl: bool) -> Result<Rect> {
         let info = self.doc.page_info(page)?;
         let size = NOTE_SIZE.min(info.width).min(info.height);
         let mut rect = match at {
@@ -494,7 +500,9 @@ impl Session {
             let taken: Vec<Rect> = self
                 .comments()
                 .iter()
-                .filter(|m| m.page == page && m.kind == MarkKind::Note)
+                .filter(|m| {
+                    m.page == page && matches!(m.kind, MarkKind::Note | MarkKind::FileAttachment)
+                })
                 .flat_map(|m| m.quads.clone())
                 .collect::<Vec<_>>()
                 .iter()
@@ -506,7 +514,24 @@ impl Session {
         }
         rect.x = rect.x.clamp(0.0, info.width - size);
         rect.y = rect.y.clamp(0.0, info.height - size);
-        self.add_comment(page, MarkKind::Note, &[rect], color, author)
+        Ok(rect)
+    }
+
+    fn attach(
+        &mut self,
+        name: &str,
+        bytes: &Arc<[u8]>,
+        page: Option<usize>,
+        rtl: bool,
+    ) -> Result<bool> {
+        let at = if let Some(p) = page {
+            let rect = self.note_rect(p, None, rtl)?;
+            Some((p, self.doc.display_quad(p, rect)?))
+        } else {
+            None
+        };
+        self.edit.attach_file(name, Arc::clone(bytes), at)?;
+        Ok(true)
     }
 
     pub(crate) fn view_rects(&self, mark: &Mark) -> Vec<Rect> {
@@ -835,6 +860,9 @@ fn state_id(state: ReviewState) -> i32 {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
     Import(Vec<u8>),
+    ImportData(Arc<[u8]>),
+    Attach(String, Arc<[u8]>, Option<usize>),
+    Detach(usize),
     Review(usize, NewMark, Option<Drawing>),
     Selection(i32),
     Area(usize, i32, (f32, f32), (f32, f32)),
@@ -1065,7 +1093,10 @@ impl Desk {
             self.wait(action);
             return true;
         }
-        let filling = matches!(action, Action::Fill(..) | Action::ClearForm);
+        let filling = matches!(
+            action,
+            Action::Fill(..) | Action::ImportData(..) | Action::ClearForm
+        );
         let signing = match &action {
             Action::Sign(..) => true,
             Action::Move(id, _) => {
@@ -1206,7 +1237,10 @@ impl Desk {
     }
 
     fn run(&self, win: &ViewerWindow, action: Action) -> bool {
-        if matches!(action, Action::Fill(..) | Action::ClearForm) {
+        if matches!(
+            action,
+            Action::Fill(..) | Action::ImportData(..) | Action::ClearForm
+        ) {
             return super::forms::run(self, win, &action);
         }
         // Asked about a signed file first, so that no words wait for the answer.
@@ -1297,6 +1331,8 @@ impl Desk {
         let mut placed = false;
         let mut replies = 0;
         let result = match &action {
+            Action::Attach(name, bytes, page) => s.attach(name, bytes, *page, rtl),
+            Action::Detach(index) => s.edit.remove_attachment(*index).map(|()| true),
             Action::Import(bytes) => {
                 wathaeq_core::marks::exchange::import(&mut s.edit, bytes).map(|count| {
                     win.set_status(
@@ -1361,6 +1397,7 @@ impl Desk {
                 .map(|_| true),
             Action::Retype(id, text, size, color) => s.retype(*id, text, *size, *color),
             Action::Fill(..)
+            | Action::ImportData(..)
             | Action::ClearForm
             | Action::Save(..)
             | Action::Write(..)
@@ -1384,6 +1421,21 @@ impl Desk {
                             "تمت إضافة التعليق. استخدم الأسهم لنقله."
                         } else {
                             "Mark added. Use the arrow keys to move it."
+                        }
+                        .into(),
+                    );
+                }
+                if matches!(action, Action::Attach(..) | Action::Detach(_)) {
+                    win.set_status(
+                        match (matches!(action, Action::Attach(..)), rtl) {
+                            (true, false) => "File attached. Save the PDF to keep the change.",
+                            (true, true) => "أُرفق الملف. احفظ ملف PDF للاحتفاظ بالتغيير.",
+                            (false, false) => {
+                                "Attachment removed. Use compact save to discard earlier revisions."
+                            }
+                            (false, true) => {
+                                "أُزيل المرفق. استخدم الحفظ المضغوط لحذف النسخ السابقة."
+                            }
                         }
                         .into(),
                     );
@@ -1421,6 +1473,7 @@ impl Desk {
             Err(err) => {
                 drop(s);
                 let text = match action {
+                    Action::Attach(..) | Action::Detach(_) => if rtl { "تعذّر تعديل المرفق. تحقّق من حجم الملف والأذونات." } else { "Could not change the attachment. Check the file size and permissions." }.to_string(),
                     Action::Import(..)=>if rtl {"تعذّر استيراد التعليقات. تحقّق من الملف والصفحات."}else{"Cannot import comments. Check the file and page numbers."}.to_string(),
                     Action::Design(..) => if rtl {"تعذّر تعديل الحقل. تحقّق من الاسم والخيارات والموضع وصلاحية تعديل الملف."} else {"Cannot edit this field. Check its name, choices, position and document permissions."}.to_string(),
                     Action::Sign(..) | Action::Move(..) => super::sign::failure(&err, rtl),
@@ -1624,6 +1677,42 @@ pub(crate) fn bind(win: &ViewerWindow, parts: Parts, can_save: bool) {
         typing: Cell::default(),
     });
 
+    let attached = win.global::<super::Attached>();
+    attached.set_editable(can_save);
+    let d = Rc::clone(&desk);
+    attached.on_remove_file(move |index| {
+        if let Ok(index) = usize::try_from(index) {
+            if can_save && d.keep_all().1 && d.pending().borrow().is_empty() {
+                d.request_now(Action::Detach(index));
+            }
+        }
+    });
+    let d = Rc::clone(&desk);
+    attached.on_add_file(move |comment, path| {
+        let Some(win) = d.weak.upgrade() else { return };
+        if !can_save || !d.keep_all().1 || !d.pending().borrow().is_empty() {
+            return;
+        }
+        let path = std::path::Path::new(path.as_str());
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let mut limits = d.parts.state.borrow().doc.limits();
+        limits.max_input_bytes = limits.max_stream_bytes;
+        let Ok(bytes) = super::read_bounded_local_file(path, limits) else {
+            win.set_error_text(
+                if win.get_rtl() {
+                    "تعذّرت قراءة الملف أو تجاوز الحجم المسموح."
+                } else {
+                    "Could not read the file or it is too large."
+                }
+                .into(),
+            );
+            return;
+        };
+        let page = comment.then(|| win.get_current_page().saturating_sub(1).max(0) as usize);
+        d.request_now(Action::Attach(name.into(), bytes.into(), page));
+    });
     let d = Rc::clone(&desk);
     ui.on_refilter(move || {
         if let Some(win) = d.weak.upgrade() {
