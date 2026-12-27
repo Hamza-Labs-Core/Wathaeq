@@ -15,8 +15,8 @@ A page range works for one PDF file at a time. If one of several files cannot be
 
 ## Drop files between the pages
 
-1. Drag one or more files from a folder onto the page cards. A line shows where the pages will go. Near the upper or lower edge, the cards scroll.
-2. Let go.
+1. Drag one or more files from a folder onto the page cards. Near the upper or lower edge, the cards scroll.
+2. Move the pointer until the line shows where you want the new pages, then let go.
 
 If the drive of the files is slow, a line above the page says **Waiting for…**, and you can go on. **Cancel** stops it. This is also true for files that you choose with a button.
 
@@ -28,8 +28,6 @@ If the drive of the files is slow, a line above the page says **Waiting for…**
 - If the drive does not answer for about 10 seconds, a line says so, and nothing is added.
 
 Places that you marked to black out stay on their pages when files are added at once.
-
-Dragging files does not work on Linux with Wayland. Use **Choose Files to Insert** there.
 
 ## Merge files in order
 
