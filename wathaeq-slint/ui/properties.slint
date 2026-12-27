@@ -19,13 +19,17 @@ export global DocumentProperties {
     callback apply();
 }
 
-component Detail inherits Text {
+// Across needs a single-line label whose height is independent of the row width.
+component RowLabel inherits Text {
     color: Tokens.ink-body;
     font-size: 13px;
     horizontal-alignment: Tokens.rtl ? right : left;
-    wrap: word-wrap;
     accessible-role: text;
     accessible-label: self.text;
+}
+
+component Detail inherits RowLabel {
+    wrap: word-wrap;
 }
 
 component Field inherits VerticalLayout {
@@ -69,7 +73,8 @@ export component PropertySheet inherits Rectangle {
             padding: 14px;
             spacing: 10px;
             Across {
-                Detail {
+                RowLabel {
+                    overflow: elide;
                     horizontal-stretch: 1;
                     text: Tokens.rtl ? "خصائص المستند" : "Document Properties";
                     font-weight: 600;
@@ -117,7 +122,7 @@ export component PropertySheet inherits Rectangle {
             if DocumentProperties.problem != "": Detail { text: DocumentProperties.problem; }
             Across {
                 alignment: end;
-                if !DocumentProperties.editable: Detail { text: Tokens.rtl ? "للقراءة فقط" : "Read only"; }
+                if !DocumentProperties.editable: RowLabel { text: Tokens.rtl ? "للقراءة فقط" : "Read only"; }
                 if DocumentProperties.editable: IconLabelButton {
                     icon: AppIcons.check;
                     label: Tokens.rtl ? "تطبيق" : "Apply";

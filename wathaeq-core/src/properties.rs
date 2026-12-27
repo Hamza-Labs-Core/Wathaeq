@@ -359,6 +359,7 @@ impl EditSession {
             for obj in self.sources[idx]
                 .raw_pdf()
                 .objects()
+                .into_iter()
                 .take(self.limits.max_objects)
             {
                 inspect(&obj, self.limits.max_depth, &mut fonts, &mut signed);
