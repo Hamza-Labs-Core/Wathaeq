@@ -138,6 +138,8 @@ Wathaeq never runs the scripts of a PDF.
 
 ## Save an attached file
 
+The list also includes files attached to a page as comments, often marked with a paperclip. Each shows its page number, name, size and any description. Choose **Go to page** to see the page. Use <kbd>Tab</kbd> to reach the page or save button and <kbd>Enter</kbd> to activate it. The same warnings apply to both kinds of attachment.
+
 1. Press <kbd>Ctrl+K</kbd> and run **Attached files**.
 2. Click the save button next to the file. Or click **Save All Files** to save all of them in one folder.
 3. Choose where to save.

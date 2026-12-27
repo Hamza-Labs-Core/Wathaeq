@@ -3050,7 +3050,7 @@ fn bind_session(
 
     win.set_outline(Rc::new(VecModel::from(session.visible_outline())).into());
 
-    win.set_attachments(attached::entries(session.edit.base_document()));
+    win.set_attachments(attached::entries(&session.edit));
     win.global::<Attached>()
         .set_more(session.edit.base_document().has_more_embedded_files());
 
@@ -3915,6 +3915,7 @@ fn bind_session(
                     layout::show_sizes(w, s);
                     read::refresh(w);
                     w.set_outline(Rc::new(VecModel::from(s.visible_outline())).into());
+                    w.set_attachments(attached::entries(&s.edit));
                     links::close(w);
                     bookmarks::forget(w, s.document().outline().len());
                     w.set_footer_meta(s.footer_meta(rtl_now).into());
