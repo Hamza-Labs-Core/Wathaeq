@@ -454,6 +454,12 @@ impl PdfBuilder {
         &self.objects
     }
 
+    /// Snapshot live IDs before a compact rewrite. The writer recomputes reachability
+    /// after the caller has removed links.
+    pub(crate) fn live_ids(&self, limits: Limits) -> Result<Vec<u32>> {
+        Ok(self.surviving(limits)?.0)
+    }
+
     /// Set the root `/Catalog` object ID.
     pub fn set_catalog_id(&mut self, id: u32) {
         self.catalog_id = id;

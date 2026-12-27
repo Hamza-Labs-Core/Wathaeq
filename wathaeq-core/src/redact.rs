@@ -11,6 +11,20 @@
 //! A page that cannot be read well enough is refused, unless the person agrees that it becomes a
 //! picture: see [`RedactOptions::pictures`].
 
+/// Remove hidden drawing operations before the final compact copy. Never publish
+/// the intermediate revision, which still contains the original streams.
+pub(crate) fn clear_layers(doc: &Document, base: &[u8]) -> Outcome<Option<Vec<u8>>> {
+    bounds::check(doc)?;
+    let Some(cleaned) = layers::clear(doc, base, &BTreeSet::new())? else {
+        return Ok(None);
+    };
+    if !cleaned.bad.is_empty() {
+        return Err(RedactError::Unreadable(cleaned.bad.into_iter().collect()));
+    }
+    let tidy = drawn::tidy(&cleaned.doc, &cleaned.bytes, &cleaned.gone, &cleaned.prints)?;
+    Ok(Some(tidy.unwrap_or(cleaned.bytes)))
+}
+
 mod bounds;
 pub(crate) mod calls;
 mod cff;

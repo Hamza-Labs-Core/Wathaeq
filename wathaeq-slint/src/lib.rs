@@ -38,6 +38,7 @@ mod read;
 #[cfg(feature = "recent-files")]
 pub mod recent;
 mod redact;
+mod sanitize;
 mod save_as;
 mod selection;
 mod shared;
@@ -2184,6 +2185,13 @@ const COMMANDS: &[(&str, &str, &str, &str, bool)] = &[
         false,
     ),
     (
+        "sanitize",
+        "Remove Hidden Information…",
+        "إزالة المعلومات المخفية…",
+        "",
+        false,
+    ),
+    (
         "smaller",
         "Make a smaller copy",
         "إنشاء نسخة أصغر",
@@ -2336,7 +2344,7 @@ pub fn palette_rows(
 }
 
 /// Commands about the open files, for a window with tabs.
-const TAB_COMMANDS: [&str; 13] = [
+const TAB_COMMANDS: [&str; 14] = [
     "external-tabs",
     "external-windows",
     "open",
@@ -2346,6 +2354,7 @@ const TAB_COMMANDS: [&str; 13] = [
     "reopen-tabs",
     "save-as",
     "split",
+    "sanitize",
     "smaller",
     "flatten",
     "redact",
@@ -4895,6 +4904,7 @@ fn sync_organizer_ui(win: &ViewerWindow, session: &Session) {
     win.set_dirty(session.edit.is_dirty());
     win.set_doc_encrypted(session.edit.requires_decrypt_consent());
     smaller::sync(win, session);
+    sanitize::sync(win, session);
     win.set_can_undo(session.edit.can_undo());
     win.set_can_redo(session.edit.can_redo());
     TabSet::changed(win);
