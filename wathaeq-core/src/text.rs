@@ -26,7 +26,9 @@ use std::sync::Arc;
 use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 use unicode_normalization::UnicodeNormalization;
 
+mod columns;
 mod over;
+mod phrases;
 
 pub use over::covers;
 
@@ -608,11 +610,18 @@ pub(crate) fn extract_page_text(
     }
 
     let sheet = (base_w, base_h, page.rotation());
-    let drawn = (!device.instead.is_empty())
-        .then(|| over::as_drawn(&device.clusters, device.instead));
-    let mut result = read_page(device.clusters, sheet, limits, device.truncated, cancel);
+    let drawn =
+        (!device.instead.is_empty()).then(|| over::as_drawn(&device.clusters, device.instead));
+    let mut result = read_page(
+        device.clusters,
+        sheet,
+        limits,
+        device.truncated,
+        cancel,
+        &device.paints,
+    );
     if let Some(drawn) = drawn {
-        let other = read_page(drawn, sheet, limits, false, cancel);
+        let other = read_page(drawn, sheet, limits, false, cancel, &device.paints);
         // Letters that the first reading knows nothing of can lie over others as well.
         result.over |= device.hides && other.over;
         over::add_reading(&mut result.apart, Box::new(other));
@@ -645,13 +654,14 @@ fn read_page(
     limits: Limits,
     truncated: bool,
     cancel: Option<&AtomicBool>,
+    paints: &[(Rect, SourcePaint)],
 ) -> PageText {
     let common = over::common_turn(&clusters);
     let mut unsure = over::find_pieces(&mut clusters, (w, h), common.is_some());
     let turned = if let Some(turn) = common {
         // Such a page is read like any other once it is laid level.
         let level = over::laid_level(&clusters, turn, (w, h));
-        let mut all = assemble_logical_page_text(level, w, h, rot, limits, false, cancel);
+        let mut all = assemble_logical_page_text(level, (w, h, rot), limits, false, cancel, &[]);
         unsure |= all.over;
         // The way its lines run on the page as it is shown.
         all.rotation = (rotation_degrees(rot) + over::degrees(turn)) % 360;
@@ -663,7 +673,8 @@ fn read_page(
         over::has_turned(&clusters)
             .then(|| Box::new(over::read_apart(clusters.iter(), (w, h, rot), limits, cancel)))
     };
-    let mut result = assemble_logical_page_text(clusters, w, h, rot, limits, truncated, cancel);
+    let mut result =
+        assemble_logical_page_text(clusters, (w, h, rot), limits, truncated, cancel, paints);
     // The lines of a turned page say nothing when they are read as if it were level.
     result.over = unsure || result.over && common.is_none();
     if turned.is_some() {
@@ -1700,6 +1711,12 @@ fn may_cover_a_space(c: &RawCluster) -> bool {
     }
 }
 
+/// Separators that can have a space on both sides, unlike a comma,
+/// percent sign or closing quote attached to the preceding word.
+fn spaced_symbol(c: &RawCluster) -> bool {
+    matches!(c.text.as_str(), "*" | "•" | "·" | "×" | "÷" | "=" | "±")
+}
+
 /// Word draws some glyphs of an Arabic string in one place: the letters of "\u{644}\u{627}",
 /// and a space with the last letter of a word. By position alone their order is a
 /// coin toss; the drawing order, from left to right, settles it. The real space is
@@ -1713,7 +1730,10 @@ fn order_overlapping_glyphs(items: &mut Vec<RawCluster>) {
     let only = |symbol: &RawCluster, after: Option<&RawCluster>| {
         !arabic(symbol)
             && after.is_some_and(|c| {
-                arabic(c) && c.rect.x - (symbol.rect.x + symbol.rect.w) > symbol.font_size * 0.1
+                !blank(c)
+                    && (spaced_symbol(symbol)
+                        || arabic(c)
+                            && c.rect.x - (symbol.rect.x + symbol.rect.w) > symbol.font_size * 0.1)
             })
     };
     for i in 1..items.len() {
@@ -1759,9 +1779,20 @@ fn order_overlapping_glyphs(items: &mut Vec<RawCluster>) {
     }
     let extra: Vec<bool> = (0..items.len())
         .map(|i| {
-            let (true, Some(next)) = (i > 0 && blank(&items[i]), items.get(i + 1)) else {
+            let (true, Some(next)) = (blank(&items[i]), items.get(i + 1)) else {
                 return false;
             };
+            // A second space makes the one on the symbol redundant,
+            // even at the very left edge of the line.
+            if spaced_symbol(next)
+                && on_top_of(&items[i], next)
+                && items.get(i + 2).is_some_and(blank)
+            {
+                return true;
+            }
+            if i == 0 {
+                return false;
+            }
             let (left, space) = (&items[i - 1], &items[i]);
             let size = next.font_size;
             let dot = space.rect.w < size * 0.1
@@ -1780,7 +1811,13 @@ fn order_overlapping_glyphs(items: &mut Vec<RawCluster>) {
                 && space.rect.x + space.rect.w <= left.rect.x + left.rect.w
                 && arabic(left)
                 && arabic(next);
-            twice || (next.run_id == space.run_id && (dot || on_letter || inside))
+            let decimal = left.text == "."
+                && left.run_id == space.run_id
+                && (left.rect.x - space.rect.x).abs() < size * 0.05
+                && i >= 2
+                && classify_cluster(&items[i - 2].text) == ClusterKind::Num
+                && classify_cluster(&next.text) == ClusterKind::Num;
+            twice || decimal || (next.run_id == space.run_id && (dot || on_letter || inside))
         })
         .collect();
     if extra.contains(&true) {
@@ -1813,6 +1850,19 @@ fn restore_drawn_spaces(items: &mut [RawCluster]) {
         let latin = items[at + lone..end]
             .iter()
             .any(|c| matches!(classify_cluster(&c.text), ClusterKind::Ltr | ClusterKind::Num));
+        // The last symbol of "* word *" can also have its space
+        // drawn separately, just outside it, with a final line space.
+        if lone == 1
+            && end == at + 2
+            && spaced_symbol(&items[at + 1])
+            && items.get(end).is_some_and(|c| {
+                classify_cluster(&c.text) == ClusterKind::Rtl
+                    || items.get(end + 1).is_some_and(|next| on_top_of(c, next))
+            })
+            && (at == 0 || blank(&items[at - 1]))
+        {
+            items.swap(at, at + 1);
+        }
         // The first word of the line has nothing on its right.
         if end == items.len()
             && end - at > 1
@@ -2247,6 +2297,7 @@ fn schedule_runs(
         let mut i = 0usize;
         let marked_spans = items.iter().any(|c| c.in_reversed_chars);
         let reads_from_left = starts_with_latin_label(items) || has_latin_edges(items);
+        let phone = phrases::contact_phone(items).map(|range| range.start);
         let mut opt_runs: Vec<Option<Run>> = runs.into_iter().map(Some).collect();
         // Where the numbers and spaces after a number end. The next number is often one of them.
         let mut word = 0usize;
@@ -2303,7 +2354,10 @@ fn schedule_runs(
                         && (!marked_spans
                             || (reads_from_left && drawn_after_latin(items, r.items.start)))
                 });
-            let is_rtl = kind_of(i) == Some(ClusterKind::Rtl) || after_mark || ends_arabic;
+            let phone_start =
+                phone.is_some_and(|p| opt_runs[i].as_ref().is_some_and(|r| r.items.start == p));
+            let is_rtl =
+                kind_of(i) == Some(ClusterKind::Rtl) || after_mark || ends_arabic || phone_start;
             if is_rtl {
                 let mut last_rtl = i;
                 let mut j = i + 1;
@@ -2785,6 +2839,16 @@ fn number_first(items: &[RawCluster], in_cells: bool) -> Vec<bool> {
             first -= 1;
         }
         let start = price.unwrap_or(strings[first].start);
+        // A hyphenated product name and its generation are one Latin
+        // phrase even when Chrome draws the space as a separate string.
+        if items[start..middle.start].windows(3).any(|w| {
+            w[1].text == "-" && kind(&w[0]) == ClusterKind::Ltr && kind(&w[2]) == ClusterKind::Ltr
+        }) && items[number.clone()]
+            .iter()
+            .all(|c| kind(c) == ClusterKind::Num)
+        {
+            continue;
+        }
         let before = start.checked_sub(1).map(|i| &items[i]);
         let after = items.get(end);
         let cell_starts = before.is_none_or(|c| far(c, &items[start]));
@@ -2997,6 +3061,14 @@ fn choose_reading(
     }
 }
 
+struct Line {
+    baseline_y: f32,
+    font_size: f32,
+    items: Vec<RawCluster>,
+    table: bool,
+    same_row: bool,
+}
+
 /// Group positioned clusters into horizontal lines in O(N log N) time (no quadratic scan),
 /// reconstruct visual-to-logical reading order per line (supporting pure RTL, pure LTR,
 /// mixed Arabic/English/numbers on both RTL and LTR lines, Lam-Alef ligatures, attached
@@ -3005,12 +3077,11 @@ fn choose_reading(
 /// glyph rectangles into display coordinates.
 fn assemble_logical_page_text(
     clusters: Vec<RawCluster>,
-    base_w: f32,
-    base_h: f32,
-    page_rot: Rotation,
+    (base_w, base_h, page_rot): (f32, f32, Rotation),
     limits: Limits,
     collection_truncated: bool,
     cancel: Option<&AtomicBool>,
+    paints: &[(Rect, SourcePaint)],
 ) -> PageText {
     if clusters.is_empty() {
         return PageText {
@@ -3053,12 +3124,6 @@ fn assemble_logical_page_text(
             .then_with(|| a.stream_idx.cmp(&b.stream_idx))
     });
 
-    struct Line {
-        baseline_y: f32,
-        font_size: f32,
-        items: Vec<RawCluster>,
-    }
-
     let mut lines: Vec<Line> = Vec::new();
     for (idx, c) in clusters.into_iter().enumerate() {
         if idx.is_multiple_of(1024) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -3081,15 +3146,13 @@ fn assemble_logical_page_text(
             baseline_y: c.baseline_y,
             font_size: c.font_size,
             items: vec![c],
+            table: false,
+            same_row: false,
         });
     }
 
-    // Precompute per-line bounds & pure/stream directions so mixed-script lines can use
-    // neighboring-line & page-edge alignment before falling back to majority script.
-    let mut dir_inputs: Vec<LineDirectionInput> = Vec::with_capacity(lines.len());
-    let mut torn = over::Torn::default();
-    for (line_idx, line) in lines.iter_mut().enumerate() {
-        if line_idx.is_multiple_of(64) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+    for (idx, line) in lines.iter_mut().enumerate() {
+        if idx.is_multiple_of(64) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return PageText {
                 rotation: rotation_degrees(page_rot),
                 truncated: true,
@@ -3102,6 +3165,21 @@ fn assemble_logical_page_text(
                 .total_cmp(&b.rect.x)
                 .then_with(|| a.stream_idx.cmp(&b.stream_idx))
         });
+    }
+    let lines = columns::arrange(lines, paints);
+
+    // Precompute per-line bounds & pure/stream directions so mixed-script lines can use
+    // neighboring-line & page-edge alignment before falling back to majority script.
+    let mut dir_inputs: Vec<LineDirectionInput> = Vec::with_capacity(lines.len());
+    let mut torn = over::Torn::default();
+    for (line_idx, line) in lines.iter().enumerate() {
+        if line_idx.is_multiple_of(64) && cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return PageText {
+                rotation: rotation_degrees(page_rot),
+                truncated: true,
+                ..Default::default()
+            };
+        }
         torn.look(&line.items);
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -3129,7 +3207,9 @@ fn assemble_logical_page_text(
                 }
             }
         }
-        let known_rtl = if rtl_strong > 0 && ltr_strong == 0 {
+        let known_rtl = if rtl_strong > 0
+            && (ltr_strong == 0 || line.table || phrases::rtl_start(&line.items))
+        {
             Some(true)
         } else if ltr_strong > 0 && rtl_strong == 0 {
             Some(false)
@@ -3196,15 +3276,9 @@ fn assemble_logical_page_text(
                 assembly_truncated = true;
                 break;
             }
-            out.text.push('\n');
+            out.text.push(if line.same_row { ' ' } else { '\n' });
         }
 
-        let line_is_rtl = line_dirs[line_idx];
-        let base_kind = if line_is_rtl {
-            ClusterKind::Rtl
-        } else {
-            ClusterKind::Ltr
-        };
         // Outlined text is drawn twice, filled and then stroked. Keep one copy,
         // or "15/03" would be read as "1155//0033".
         if line_dirs[line_idx] {
@@ -3216,6 +3290,17 @@ fn assemble_logical_page_text(
             restore_drawn_spaces(&mut line.items);
         }
         order_overlapping_glyphs(&mut line.items);
+        let quantity = if line.table {
+            phrases::table_quantity(&line.items)
+        } else {
+            None
+        };
+        let line_is_rtl = line_dirs[line_idx] || quantity.is_some();
+        let base_kind = if line_is_rtl {
+            ClusterKind::Rtl
+        } else {
+            ClusterKind::Ltr
+        };
         // Without right-to-left text the visual order is the reading order.
         let ltr_only = dir_inputs[line_idx].rtl_strong == 0;
         let line_has_explicit_spaces = line.items.iter().any(|c| c.text.trim().is_empty());
@@ -3672,6 +3757,16 @@ fn assemble_logical_page_text(
                 line_is_rtl,
             )
         };
+        if let Some(number) = quantity {
+            kinds[..number.start].fill(ClusterKind::Ltr);
+            if number.start > 0 {
+                kinds[number.start - 1] = ClusterKind::Space;
+            }
+            kinds[number.clone()].fill(ClusterKind::Num);
+            kinds[number.end..].fill(ClusterKind::Rtl);
+        } else {
+            phrases::resolve(&line.items, &mut kinds, line_is_rtl);
+        }
         let ordered_runs = schedule_runs(&line.items, &kinds, &breaks, line_is_rtl);
 
         let mut prev_run_bounds: Option<(f32, f32, f32)> = None;

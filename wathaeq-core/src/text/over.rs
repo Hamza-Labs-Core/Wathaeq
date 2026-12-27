@@ -911,7 +911,7 @@ pub(super) fn read_apart<'a>(
             .filter(|(_, is_under)| !is_under)
             .map(|(c, _)| on_line(&first, c))
             .collect();
-        let line = assemble_logical_page_text(letters, w, h, rot, limits, false, cancel);
+        let line = assemble_logical_page_text(letters, (w, h, rot), limits, false, cancel, &[]);
         let before = out.text.len();
         out.text.push_str(&line.text);
         out.truncated |= line.truncated;
