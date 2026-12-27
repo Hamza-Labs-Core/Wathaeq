@@ -175,18 +175,19 @@ impl Job {
                         Default::default(),
                         &self.stop,
                     )?;
-                    if page.partial {
+                    let (pixels, trailing) = page.rgba.as_chunks::<4>();
+                    if page.partial
+                        || !trailing.is_empty()
+                        || (page.width as usize).checked_mul(page.height as usize)
+                            != Some(pixels.len())
+                    {
                         return Err(Error::InvalidPdf("incomplete page".into()));
                     }
                     Ok(wathaeq_core::DecodedImage {
                         width: page.width,
                         height: page.height,
                         color: wathaeq_core::ImageColor::Rgb,
-                        pixels: page
-                            .rgba
-                            .chunks_exact(4)
-                            .flat_map(|p| [p[0], p[1], p[2]])
-                            .collect(),
+                        pixels: pixels.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect(),
                         alpha: None,
                         raw_jpeg: None,
                     })

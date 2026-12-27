@@ -20,6 +20,7 @@ import { Markup, MarkBox, MarkCard } from "markup.slint";
 import { Forms, FormBox, FormOption, FormMonth } from "forms.slint";
 import { Signing } from "sign.slint";
 import { Writing, WritingRoom } from "writing.slint";
+import { WorkflowTools } from "workflows.slint";
 import { DocumentProperties } from "properties.slint";
 import { Protecting } from "protect.slint";
 import { PagesToCheck, RedactBox, Redacting } from "redact.slint";
@@ -48,7 +49,7 @@ import {
 
 // The globals the app sets from Rust (and the chrome strings, which tests look controls up by;
 // the tooltip state, which tests read the shown tooltip from).
-export { Portable, SearchRow, DocumentProperties, ContentEditor, Linking, PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, PagesToCheck, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Waiting, Shrinking, Cleaning, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, CloseWaits, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace, PrintState, PrintRow, PrintRowKind }
+export { Portable, SearchRow, WorkflowTools, DocumentProperties, ContentEditor, Linking, PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, Markup, MarkBox, MarkCard, Forms, FormBox, FormOption, FormMonth, Signing, Writing, WritingRoom, Protecting, Bookmarks, BookmarkStep, Redacting, RedactBox, PagesToCheck, Typing, Place, Places, PageLayout, ReadAloud, ReadLine, ReadLink, Tabs, TabItem, Numbering, Splitting, Dropping, Waiting, Shrinking, Cleaning, Attached, AttachedAnswer, CloseQuestion, CloseAnswer, CloseWaits, ExportQuestion, ExportAnswer, Recover, RecoverAnswer, RecentFile, RecentFiles, RecentGone, Comparing, CompareFile, CompareSheet, CompareRow, CompareBox, ComparePlace, PrintState, PrintRow, PrintRowKind }
 // The Settings and help windows of the Kit, and what fills them.
 export { FileNames, CaretKeys, MaktabSettings, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
 
